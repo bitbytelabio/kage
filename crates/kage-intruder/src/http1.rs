@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::bytes::find;
+use crate::log::Log;
 
 /// Largest response (head plus body) an engine accepts.
 pub(crate) const MAX_RESPONSE: usize = 10 * 1024 * 1024;
@@ -203,6 +204,7 @@ pub(crate) async fn read_response(
     ignore_length: bool,
     timeout: Duration,
     on_chunk: &mut (dyn FnMut(&[u8]) + Send),
+    log: &Log,
 ) -> Result<RawResponse, ReadError> {
     if reader.unreported > 0 {
         let len = reader.buf.len();
@@ -263,8 +265,8 @@ pub(crate) async fn read_response(
         reader.ensure(cl, timeout, on_chunk).await?;
         reader.buf.drain(..cl).collect()
     } else {
-        eprintln!(
-            "Response has no content-length - doing a one-second socket read instead. This is slow!"
+        log.line(
+            "Response has no content-length - doing a one-second socket read instead. This is slow!",
         );
         reader
             .read_until_idle(Duration::from_secs(1), on_chunk)
@@ -400,7 +402,7 @@ mod tests {
     }
 
     async fn read(r: &mut ResponseReader, head: bool) -> Result<RawResponse, ReadError> {
-        read_response(r, head, false, T, &mut |_| {}).await
+        read_response(r, head, false, T, &mut |_| {}, &Log::default()).await
     }
 
     #[tokio::test]

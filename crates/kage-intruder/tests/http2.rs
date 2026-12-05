@@ -45,8 +45,7 @@ async fn thirty_requests_over_two_connections() {
         script: script.to_owned(),
         request: b"GET /%s HTTP/1.1\r\nHost: test\r\nConnection: keep-alive\r\n\r\n".to_vec(),
         endpoint,
-        base_input: String::new(),
-        on_table_add: None,
+        ..RunConfig::default()
     };
     let rt = tokio::runtime::Handle::current();
     let out = tokio::task::spawn_blocking(move || run(cfg, rt))

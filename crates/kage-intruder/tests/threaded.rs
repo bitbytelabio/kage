@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kage_intruder::{Error, RunConfig, RunOutcome, run};
+use kage_intruder::{
+    CancellationToken, CheckRequest, Error, LogSink, OpenFile, Resolve, RunConfig, RunOutcome, run,
+};
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -142,12 +144,15 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, opts: Opts, log: Arc<
 }
 
 async fn run_script(script: &str, endpoint: String) -> Result<RunOutcome, Error> {
+    run_with(script, endpoint, RunConfig::default()).await
+}
+
+async fn run_with(script: &str, endpoint: String, base: RunConfig) -> Result<RunOutcome, Error> {
     let cfg = RunConfig {
         script: script.to_owned(),
         request: REQ.as_bytes().to_vec(),
         endpoint,
-        base_input: String::new(),
-        on_table_add: None,
+        ..base
     };
     let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || run(cfg, rt))
@@ -342,4 +347,164 @@ async fn tls_without_verification() {
     .unwrap();
     assert_eq!(out.rows.len(), 10);
     assert!(out.rows.iter().all(|r| r.status == 200), "{:?}", out.rows);
+}
+
+const THREE: &str = r#"
+    fn queue_requests(target, wordlists) {
+        let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 1,
+            max_retries_per_request: 1 });
+        for x in 0..3 { engine.queue(target.req, x); }
+    }
+    fn handle_response(req, interesting) { table.add(req); }
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_pins_address() {
+    let srv = serve(Opts::default()).await;
+    let addr = srv.addr;
+    let resolve: Resolve = Arc::new(move |_, _| Box::pin(async move { Ok(vec![addr]) }));
+    let base = RunConfig {
+        resolve: Some(resolve),
+        ..RunConfig::default()
+    };
+    let endpoint = format!("http://gated.invalid:{}", addr.port());
+    let out = run_with(THREE, endpoint, base).await.unwrap();
+    assert_eq!(out.rows.len(), 3);
+    assert!(out.rows.iter().all(|r| r.status == 200), "{:?}", out.rows);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_refusal_fails_rows() {
+    let srv = serve(Opts::default()).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let resolve: Resolve = Arc::new(move |_, _| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err("refused".to_owned()) })
+    });
+    let base = RunConfig {
+        resolve: Some(resolve),
+        ..RunConfig::default()
+    };
+    let out = run_with(THREE, srv.endpoint("http"), base).await.unwrap();
+    assert_eq!(out.rows.len(), 3);
+    assert!(
+        out.rows
+            .iter()
+            .all(|r| r.error.as_deref().is_some_and(|e| e.contains("refused"))),
+        "{:?}",
+        out.rows
+    );
+    assert_eq!(srv.log.accepted.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_stops_run() {
+    let srv = serve(Opts::default()).await;
+    let script = r#"
+        fn queue_requests(target, wordlists) {
+            let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 2 });
+            queue_forever(engine, target.req);
+        }
+        fn handle_response(req, interesting) { }
+    "#;
+    let cancel = CancellationToken::new();
+    let c = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.cancel();
+    });
+    let base = RunConfig {
+        cancel,
+        ..RunConfig::default()
+    };
+    let began = Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_with(script, srv.endpoint("http"), base),
+    )
+    .await
+    .expect("run stops within 5 s");
+    assert!(began.elapsed() < Duration::from_secs(5));
+    out.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn log_sink_captures_print() {
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let l = Arc::clone(&lines);
+    let log: LogSink = Arc::new(move |s| l.lock().unwrap().push(s.to_owned()));
+    let script = r#"
+        print("hello");
+        fn queue_requests(target, wordlists) { }
+        fn handle_response(req, interesting) { }
+    "#;
+    let base = RunConfig {
+        log: Some(log),
+        ..RunConfig::default()
+    };
+    let out = run_with(script, "http://127.0.0.1:1".to_owned(), base)
+        .await
+        .unwrap();
+    assert_eq!(out.script_error, None);
+    assert!(lines.lock().unwrap().iter().any(|s| s == "hello"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_file_hook() {
+    let open_file: OpenFile = Arc::new(|_| Err("denied".to_owned()));
+    let script = r#"
+        fn queue_requests(target, wordlists) { read_file("x"); }
+        fn handle_response(req, interesting) { }
+    "#;
+    let base = RunConfig {
+        open_file: Some(open_file),
+        ..RunConfig::default()
+    };
+    let out = run_with(script, "http://127.0.0.1:1".to_owned(), base)
+        .await
+        .unwrap();
+    let err = out.script_error.expect("script error");
+    assert!(err.contains("read_file: x: denied"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_request_vets_each_queued_request() {
+    let srv = serve(Opts::default()).await;
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let s = Arc::clone(&seen);
+    let check: CheckRequest = Arc::new(move |host, req| {
+        let method = String::from_utf8_lossy(req.split(|b| *b == b' ').next().unwrap_or_default())
+            .into_owned();
+        s.lock().unwrap().push((host.to_owned(), method.clone()));
+        if method == "POST" {
+            Err("mutation lease required".to_owned())
+        } else {
+            Ok(())
+        }
+    });
+    // The method arrives as a payload, so only the substituted bytes reveal it.
+    let script = r#"
+        fn queue_requests(target, wordlists) {
+            let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 1 });
+            engine.queue("%s /x HTTP/1.1\r\nHost: test\r\n\r\n", "GET");
+            engine.queue("%s /x HTTP/1.1\r\nHost: test\r\n\r\n", "POST");
+        }
+        fn handle_response(req, interesting) { table.add(req); }
+    "#;
+    let base = RunConfig {
+        check_request: Some(check),
+        ..RunConfig::default()
+    };
+    let out = run_with(script, srv.endpoint("http"), base).await.unwrap();
+    let err = out.script_error.expect("POST refused");
+    assert!(err.contains("queue: mutation lease required"), "{err}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            ("127.0.0.1".to_owned(), "GET".to_owned()),
+            ("127.0.0.1".to_owned(), "POST".to_owned())
+        ]
+    );
 }

@@ -1340,6 +1340,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "kage-capture",
  "kage-hook",
  "kage-mitm",
  "loona-hpack",

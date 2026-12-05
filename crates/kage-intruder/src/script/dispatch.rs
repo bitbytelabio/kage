@@ -26,7 +26,12 @@ pub(super) fn pump(engine: &Engine, shared: &RunShared, wait: Duration) -> bool 
 }
 
 fn watchdog(shared: &RunShared) {
+    let cancelled = shared.cancel.is_cancelled();
     for core in shared.engines() {
+        if cancelled {
+            core.cancel("Run cancelled");
+            continue;
+        }
         let idle = core.cfg.idle_timeout;
         if !idle.is_zero()
             && core.outstanding.load(Ordering::SeqCst) > 0
@@ -122,14 +127,14 @@ pub(super) fn complete(
     core.finish_summary();
 }
 
-/// Pumps events until `ms` milliseconds have passed.
+/// Pumps events until `ms` milliseconds have passed or the run is cancelled.
 pub(super) fn sleep(engine: &Engine, shared: &RunShared, ms: u64) {
     let end = Instant::now() + Duration::from_millis(ms);
     loop {
         let now = Instant::now();
-        if now >= end {
+        if now >= end || shared.cancel.is_cancelled() {
             return;
         }
-        pump(engine, shared, end - now);
+        pump(engine, shared, (end - now).min(Duration::from_millis(100)));
     }
 }

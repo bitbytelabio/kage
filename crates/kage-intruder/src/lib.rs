@@ -54,6 +54,8 @@
 
 mod bruteforce;
 mod bytes;
+#[cfg(feature = "capture")]
+mod capture;
 mod endpoint;
 mod engine;
 mod error;
@@ -62,11 +64,14 @@ mod fingerprint;
 mod gate;
 mod h2;
 mod http1;
+mod log;
 mod record;
 mod script;
 mod template;
 
 pub use error::Error;
 pub use http1::split_message;
+pub use log::LogSink;
 pub use record::TableRow;
-pub use script::{RunConfig, RunOutcome, TableSink, run};
+pub use script::{CheckRequest, OpenFile, Resolve, RunConfig, RunOutcome, TableSink, run};
+pub use tokio_util::sync::CancellationToken;

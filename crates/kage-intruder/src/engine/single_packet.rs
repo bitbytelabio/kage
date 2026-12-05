@@ -113,7 +113,7 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
             return;
         }
         if tokio::time::timeout(core.cfg.timeout, acked).await.is_err() {
-            eprintln!("PING warm-up timed out; sending anyway");
+            core.log.line("PING warm-up timed out; sending anyway");
         }
     }
 
@@ -275,8 +275,7 @@ mod tests {
             script: include_str!("../../scripts/race-single-packet-attack.rhai").to_owned(),
             request: request.as_bytes().to_vec(),
             endpoint: server.endpoint,
-            base_input: String::new(),
-            on_table_add: None,
+            ..RunConfig::default()
         };
         let rt = tokio::runtime::Handle::current();
         let out = tokio::task::spawn_blocking(move || run(cfg, rt))

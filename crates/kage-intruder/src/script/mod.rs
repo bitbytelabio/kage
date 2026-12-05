@@ -3,17 +3,22 @@
 mod api;
 mod dispatch;
 
+use std::fs::File;
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rhai::{AST, Array, CallFnOptions, Dynamic, Engine, Map, Scope};
 use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 
 use crate::Error;
 use crate::bytes::latin1_decode;
 use crate::engine::{EngineCore, Event, lock};
 use crate::filters::Filters;
+use crate::log::{Log, LogSink};
 use crate::record::TableRow;
 use crate::template::normalize_line_endings;
 use api::{ReqHandle, TargetHandle, WordlistsHandle};
@@ -21,6 +26,22 @@ use api::{ReqHandle, TargetHandle, WordlistsHandle};
 /// Called with each row as soon as the script adds it to the table.
 pub type TableSink = Arc<dyn Fn(&TableRow) + Send + Sync>;
 
+/// Opens a file for `read_lines` / `read_file`; the error becomes the script error's text.
+pub type OpenFile = Arc<dyn Fn(&str) -> Result<File, String> + Send + Sync>;
+
+/// Resolves an engine endpoint's host and port to the only addresses the engine may connect
+/// to. Called once per engine, before its first connection and outside the connect timeout.
+pub type Resolve = Arc<
+    dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Vets each request as it is queued, with the engine endpoint's host and the request bytes
+/// after payload substitution; an error fails that `queue` call.
+pub type CheckRequest = Arc<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync>;
+
+#[derive(Default)]
 pub struct RunConfig {
     /// Rhai source defining `queue_requests(target, wordlists)` and `handle_response(req, interesting)`.
     pub script: String,
@@ -31,6 +52,16 @@ pub struct RunConfig {
     /// `target.base_input`.
     pub base_input: String,
     pub on_table_add: Option<TableSink>,
+    /// Diagnostics and script output; stderr and stdout when `None`.
+    pub log: Option<LogSink>,
+    /// `None` lets `read_lines` / `read_file` open any path.
+    pub open_file: Option<OpenFile>,
+    /// `None` connects by host name.
+    pub resolve: Option<Resolve>,
+    /// `None` queues every request.
+    pub check_request: Option<CheckRequest>,
+    /// Cancelling it cancels every engine and stops the script.
+    pub cancel: CancellationToken,
 }
 
 #[derive(Debug)]
@@ -55,6 +86,11 @@ pub(crate) struct RunShared {
     callback_errors: AtomicU64,
     next_id: Arc<AtomicU64>,
     rt: Handle,
+    log: Log,
+    open_file: Option<OpenFile>,
+    resolve: Option<Resolve>,
+    check_request: Option<CheckRequest>,
+    cancel: CancellationToken,
 }
 
 impl RunShared {
@@ -69,7 +105,8 @@ impl RunShared {
     }
 
     fn callback_failed(&self, err: &dyn std::fmt::Display) {
-        eprintln!("Error in user-defined callback: {err}");
+        self.log
+            .line(&format!("Error in user-defined callback: {err}"));
         self.callback_errors.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -82,10 +119,11 @@ fn has_fn(ast: &AST, name: &str, params: usize) -> bool {
 /// Runs a script to the end on the calling thread; network tasks run on `rt`. Blocks, so call
 /// it through `spawn_blocking` from async code.
 pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
+    let log = Log(config.log);
     let (request, changed) = normalize_line_endings(&config.request);
     if changed {
-        eprintln!(
-            "TURBO NOTICE: the base request uses \\n instead of \\r\\n line endings; normalising"
+        log.line(
+            "TURBO NOTICE: the base request uses \\n instead of \\r\\n line endings; normalising",
         );
     }
     let (events_tx, events_rx) = mpsc::channel();
@@ -100,6 +138,11 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         callback_errors: AtomicU64::new(0),
         next_id: Arc::new(AtomicU64::new(0)),
         rt,
+        log,
+        open_file: config.open_file,
+        resolve: config.resolve,
+        check_request: config.check_request,
+        cancel: config.cancel,
     });
     let target = TargetHandle {
         req: latin1_decode(&request).into(),
@@ -160,7 +203,7 @@ fn run_compiled(
         Ok(_) => None,
         Err(e) => {
             let msg = e.to_string();
-            eprintln!("Script error: {msg}");
+            shared.log.line(&format!("Script error: {msg}"));
             for core in shared.engines() {
                 core.cancel("Run cancelled after a script error");
             }

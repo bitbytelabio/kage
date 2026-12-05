@@ -5,6 +5,7 @@ pub(crate) mod single_packet;
 pub(crate) mod threaded;
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -16,7 +17,7 @@ use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
@@ -24,7 +25,9 @@ use crate::endpoint::{Endpoint, Scheme};
 use crate::fingerprint::Learner;
 use crate::gate::Gate;
 use crate::http1::RawResponse;
+use crate::log::Log;
 use crate::record::ReqRecord;
+use crate::script::Resolve;
 
 pub(crate) const STATE_NEW: u8 = 0;
 pub(crate) const STATE_LIVE: u8 = 1;
@@ -345,6 +348,10 @@ pub(crate) struct EngineCore {
     pub(crate) unbounded: AtomicBool,
     pub(crate) user_state: Mutex<Map>,
     pub(crate) learner: Mutex<Learner>,
+    pub(crate) log: Log,
+    resolve: Option<Resolve>,
+    /// What `resolve` answered for the endpoint; asked once per engine.
+    addrs: OnceCell<Result<Vec<SocketAddr>, String>>,
 }
 
 impl EngineCore {
@@ -352,6 +359,8 @@ impl EngineCore {
         cfg: EngineConfig,
         events: mpsc::Sender<Event>,
         rt: Handle,
+        log: Log,
+        resolve: Option<Resolve>,
     ) -> Result<EngineCore, String> {
         let tls = match cfg.endpoint.scheme {
             Scheme::Http => None,
@@ -390,6 +399,9 @@ impl EngineCore {
             unbounded: AtomicBool::new(false),
             user_state: Mutex::new(Map::new()),
             learner: Mutex::new(Learner::default()),
+            log,
+            resolve,
+            addrs: OnceCell::new(),
         })
     }
 
@@ -422,10 +434,10 @@ impl EngineCore {
         {
             return;
         }
-        eprintln!(
+        self.log.line(&format!(
             "Establishing {} connections to {}",
             self.cfg.concurrent_connections, self.cfg.endpoint
-        );
+        ));
         for _ in 0..self.cfg.concurrent_connections {
             let core = Arc::clone(self);
             match self.cfg.kind {
@@ -505,13 +517,17 @@ impl EngineCore {
         let id = lock(&job.record).id;
         if job.attempts <= self.cfg.max_retries {
             self.retries.fetch_add(1, Ordering::Relaxed);
-            eprintln!("Autorecovering error ({err}); retrying request {id}");
+            self.log.line(&format!(
+                "Autorecovering error ({err}); retrying request {id}"
+            ));
             unreach_gate(&mut job);
             self.queue.push_retry(job);
             return;
         }
         self.perma_fails.fetch_add(1, Ordering::Relaxed);
-        eprintln!("Skipping word due to multiple failures: {id} ({err})");
+        self.log.line(&format!(
+            "Skipping word due to multiple failures: {id} ({err})"
+        ));
         if let Some(gate) = &job.gate
             && !job.gate_reached
         {
@@ -529,7 +545,7 @@ impl EngineCore {
         if self.is_finished() {
             return;
         }
-        eprintln!("{reason}");
+        self.log.line(reason);
         self.run_state.store(STATE_CANCELLED, Ordering::SeqCst);
         self.cancel.cancel();
         self.queue.clear();
@@ -542,25 +558,49 @@ impl EngineCore {
     pub(crate) fn finish_summary(&self) {
         let secs = self.start.elapsed().as_secs_f64();
         let sent = self.sent.load(Ordering::Relaxed);
-        eprintln!("Completed run on {}", self.cfg.endpoint);
-        eprintln!(
+        self.log
+            .line(&format!("Completed run on {}", self.cfg.endpoint));
+        self.log.line(&format!(
             "Sent {sent} requests over {} connections in {secs:.1} seconds",
             self.connections.load(Ordering::Relaxed)
-        );
-        eprintln!(
+        ));
+        self.log.line(&format!(
             "RPS: {:.0}",
             if secs > 0.0 { sent as f64 / secs } else { 0.0 }
-        );
+        ));
+    }
+
+    /// The addresses `resolve` allows for the endpoint, asked once per engine. Not under the
+    /// connect timeout: the answer may wait on a human approval.
+    async fn allowed_addrs(&self, resolve: &Resolve) -> Result<Vec<SocketAddr>, String> {
+        let ep = &self.cfg.endpoint;
+        let ask = self.addrs.get_or_init(|| resolve(ep.host.clone(), ep.port));
+        let addrs = tokio::select! {
+            res = ask => res.clone()?,
+            () = self.cancel.cancelled() => return Err("engine cancelled".to_owned()),
+        };
+        if addrs.is_empty() {
+            return Err(format!("no address allowed for {}", ep.host));
+        }
+        Ok(addrs)
     }
 
     /// Opens a TCP connection to the endpoint, plus TLS for https. Returns the negotiated ALPN.
     pub(crate) async fn connect(&self) -> Result<(BoxIo, Option<Vec<u8>>), String> {
         let ep = &self.cfg.endpoint;
-        let tcp = tokio::time::timeout(
-            self.cfg.timeout,
-            TcpStream::connect((ep.host.as_str(), ep.port)),
-        )
-        .await
+        let tcp = match &self.resolve {
+            Some(resolve) => {
+                let addrs = self.allowed_addrs(resolve).await?;
+                tokio::time::timeout(self.cfg.timeout, TcpStream::connect(&addrs[..])).await
+            }
+            None => {
+                tokio::time::timeout(
+                    self.cfg.timeout,
+                    TcpStream::connect((ep.host.as_str(), ep.port)),
+                )
+                .await
+            }
+        }
         .map_err(|_| "connect timed out".to_owned())?
         .map_err(|e| e.to_string())?;
         let _ = tcp.set_nodelay(true);

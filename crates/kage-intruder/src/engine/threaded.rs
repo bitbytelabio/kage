@@ -132,6 +132,7 @@ impl Conn {
                 ignore_length,
                 core.cfg.timeout,
                 &mut on_chunk,
+                &core.log,
             )
             .await;
             match res {

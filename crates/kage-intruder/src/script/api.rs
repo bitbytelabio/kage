@@ -1,7 +1,7 @@
 //! The Rhai API scripts see.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ use crate::template::{expand, random_string, substitute_random};
 type Fallible<T> = Result<T, Box<EvalAltResult>>;
 
 const FINISHED: &str = "Cannot queue any more items - the run has finished";
+const CANCELLED: &str = "run cancelled";
 
 /// `RequestEngine` in scripts.
 #[derive(Clone)]
@@ -111,8 +112,16 @@ pub(super) fn build(shared: &Arc<RunShared>, target: TargetHandle) -> Engine {
     engine.set_max_operations(0);
     engine.set_max_expr_depths(0, 0);
     engine.disable_symbol("eval");
-    engine.on_print(|s| println!("{s}"));
-    engine.on_debug(|s, _, _| eprintln!("{s}"));
+    let log = shared.log.clone();
+    engine.on_print(move |s| log.out(s));
+    let log = shared.log.clone();
+    engine.on_debug(move |s, _, _| log.line(s));
+    let cancel = shared.cancel.clone();
+    engine.on_progress(move |_| {
+        cancel
+            .is_cancelled()
+            .then(|| Dynamic::from("run cancelled"))
+    });
     kage_hook::register_stdlib(&mut engine);
 
     let table = TableHandle(Arc::clone(shared));
@@ -135,8 +144,17 @@ pub(super) fn build(shared: &Arc<RunShared>, target: TargetHandle) -> Engine {
 }
 
 fn new_engine(shared: &RunShared, opts: &Map) -> Fallible<EngineHandle> {
+    if shared.cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
     let cfg = EngineConfig::from_map(opts)?;
-    let core = EngineCore::new(cfg, shared.events_tx.clone(), shared.rt.clone())?;
+    let core = EngineCore::new(
+        cfg,
+        shared.events_tx.clone(),
+        shared.rt.clone(),
+        shared.log.clone(),
+        shared.resolve.clone(),
+    )?;
     let core = Arc::new(core);
     lock(&shared.engines).push(Arc::clone(&core));
     if core.cfg.auto_start {
@@ -240,6 +258,10 @@ fn queue(
     payloads: Dynamic,
     opts: Option<&Map>,
 ) -> Fallible<()> {
+    // Native loops such as `queue_forever` never reach the progress hook.
+    if shared.cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
     if core.state() > STATE_QUEUED {
         return Err(FINISHED.into());
     }
@@ -276,6 +298,9 @@ fn queue(
         .map(|w| substitute_random(w))
         .collect();
     let bytes = expand(&substitute_random(template), &words, o.fix_content_length)?;
+    if let Some(check) = &shared.check_request {
+        check(&core.cfg.endpoint.host, &bytes).map_err(|e| format!("queue: {e}"))?;
+    }
     let head_request = bytes.starts_with(b"HEAD ");
     let record = ReqRecord {
         id: shared.next_id.fetch_add(1, Ordering::Relaxed),
@@ -300,7 +325,9 @@ fn queue(
         && core.queue.main_len() >= max
     {
         if core.state() == STATE_NEW {
-            eprintln!("Looks like a non-streaming run, unlimiting the queue");
+            shared
+                .log
+                .line("Looks like a non-streaming run, unlimiting the queue");
             core.unbounded.store(true, Ordering::Relaxed);
         } else {
             let began = Instant::now();
@@ -428,7 +455,8 @@ fn register_engine(engine: &mut Engine, shared: &Arc<RunShared>) {
         if e.0.state() == STATE_NEW {
             e.0.start();
         } else {
-            eprintln!("start() ignored: the engine is already running");
+            e.0.log
+                .line("start() ignored: the engine is already running");
         }
     };
     engine.register_fn("start", start);
@@ -654,12 +682,25 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
         dispatch::sleep(ctx.engine(), &s, ms.max(0) as u64)
     });
 
-    engine.register_fn("read_lines", |path: &str| -> Fallible<LineReader> {
-        let file = File::open(path).map_err(|e| format!("read_lines: {path}: {e}"))?;
+    let s = Arc::clone(shared);
+    engine.register_fn("read_lines", move |path: &str| -> Fallible<LineReader> {
+        let file = open(&s, path).map_err(|e| format!("read_lines: {path}: {e}"))?;
         Ok(LineReader(Arc::new(Mutex::new(BufReader::new(file)))))
     });
-    engine.register_fn("read_file", |path: &str| -> Fallible<String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("read_file: {path}: {e}"))?;
+    let s = Arc::clone(shared);
+    engine.register_fn("read_file", move |path: &str| -> Fallible<String> {
+        let mut bytes = Vec::new();
+        open(&s, path)
+            .and_then(|mut f| f.read_to_end(&mut bytes).map_err(|e| e.to_string()))
+            .map_err(|e| format!("read_file: {path}: {e}"))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     });
+}
+
+/// Opens `path` for a script, through the run's opener when it has one.
+fn open(shared: &RunShared, path: &str) -> Result<File, String> {
+    match &shared.open_file {
+        Some(open_file) => open_file(path),
+        None => File::open(path).map_err(|e| e.to_string()),
+    }
 }
