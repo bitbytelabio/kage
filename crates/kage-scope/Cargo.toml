@@ -1,0 +1,24 @@
+[package]
+name = "kage-scope"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Target scope primitives for kage embedders: normalized targets, reserved addresses, DNS resolver and cache, and the ScopeGate policy trait"
+
+[dependencies]
+chrono = { workspace = true, features = ["serde"] }
+futures-util = { workspace = true }
+hickory-resolver = { workspace = true, features = ["system-config", "tokio"] }
+idna = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+url = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

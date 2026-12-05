@@ -16,6 +16,7 @@ capture = ["dep:kage-capture"]
 kage-capture = { workspace = true, optional = true }
 kage-hook = { workspace = true }
 kage-mitm = { workspace = true }
+kage-scope = { workspace = true }
 rhai = { workspace = true, features = ["std", "sync", "serde", "no_module", "no_time"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs", "logging", "tls12"] }

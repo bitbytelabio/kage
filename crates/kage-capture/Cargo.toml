@@ -25,6 +25,7 @@ kage-hook = { workspace = true }
 kage-http = { workspace = true }
 kage-mitm = { workspace = true }
 kage-rewrite = { workspace = true }
+kage-scope = { workspace = true }
 pem = { workspace = true }
 percent-encoding = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }

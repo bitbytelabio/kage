@@ -35,7 +35,7 @@ pub use export::har::{
 pub use natural_key::template_path;
 pub use net::{
     AsyncConn, BoxConn, CancellationToken, DialError, DialFn, Udp4ResolverFn, direct_dialer,
-    system_udp4_resolver,
+    gated_dialer, gated_udp4_resolver, system_udp4_resolver,
 };
 pub use pace::{NoopPacer, PaceGuard, Pacer};
 pub use proxy::pace::PACE_WAIT_MAX;

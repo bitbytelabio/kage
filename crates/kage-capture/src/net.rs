@@ -1,11 +1,13 @@
 //! Dial and resolve hooks of the SOCKS5 and transparent listeners. An embedder injects its own
 //! [`DialFn`] / [`Udp4ResolverFn`] (target gating, pinning); the defaults connect directly.
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::io;
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use kage_scope::{AddrError, AddrProblem, GateError, Route, ScopeGate, split_host_port};
 use tokio::net::TcpStream;
 pub use tokio_util::sync::CancellationToken;
 
@@ -99,6 +101,105 @@ pub fn system_udp4_resolver() -> Udp4ResolverFn {
     })
 }
 
+fn gate_dial_error(err: GateError) -> DialError {
+    match err {
+        GateError::Blocked { code, .. } => DialError::Blocked(code),
+        GateError::Other(e) => DialError::Other(e),
+    }
+}
+
+/// The port of `addr` (`host:port` or `[v6]:port`).
+fn addr_port(addr: &str) -> Result<u16, DialError> {
+    let (_, port) = split_host_port(addr).map_err(|e| DialError::Other(Box::new(e)))?;
+    port.parse::<u16>()
+        .map_err(|e| DialError::Other(Box::new(e)))
+}
+
+fn joined_ips(ips: &[IpAddr]) -> String {
+    ips.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A dialer asking `gate` where each connection may go before dialing through `base`: a
+/// refusal becomes [`DialError::Blocked`] with the gate's code; a pinned route dials only the
+/// pinned addresses (of the family `tcp4`/`tcp6` asks for), in order, until one connects.
+pub fn gated_dialer(gate: Arc<dyn ScopeGate>, base: DialFn) -> DialFn {
+    Arc::new(
+        move |cancel: CancellationToken, network: String, addr: String| {
+            let gate = Arc::clone(&gate);
+            let base = Arc::clone(&base);
+            Box::pin(async move {
+                let route = tokio::select! {
+                    () = cancel.cancelled() => return Err(DialError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        format!("dial {addr}: cancelled"),
+                    ))),
+                    res = gate.route(network.clone(), addr.clone()) => res.map_err(gate_dial_error)?,
+                };
+                let ips = match route {
+                    Route::System => return base(cancel, network, addr).await,
+                    Route::Pinned(ips) => ips,
+                };
+                let port = addr_port(&addr)?;
+                let mut last = None;
+                for &ip in &ips {
+                    if (network == "tcp4" && !ip.is_ipv4()) || (network == "tcp6" && !ip.is_ipv6())
+                    {
+                        continue;
+                    }
+                    let target = SocketAddr::new(ip, port).to_string();
+                    match base(cancel.clone(), network.clone(), target).await {
+                        Ok(conn) => return Ok(conn),
+                        Err(err) => last = Some(err),
+                    }
+                }
+                Err(last.unwrap_or_else(|| {
+                    DialError::Other(Box::new(AddrError {
+                        problem: AddrProblem::NoSuitableAddress,
+                        addr: joined_ips(&ips),
+                    }))
+                }))
+            })
+        },
+    )
+}
+
+/// A UDP resolver asking `gate` where each datagram may go: a refusal becomes
+/// [`DialError::Blocked`]; a pinned route yields its first IPv4 address; a system route uses
+/// [`system_udp4_resolver`].
+pub fn gated_udp4_resolver(gate: Arc<dyn ScopeGate>) -> Udp4ResolverFn {
+    Arc::new(move |cancel: CancellationToken, addr: String| {
+        let gate = Arc::clone(&gate);
+        Box::pin(async move {
+            let route = tokio::select! {
+                () = cancel.cancelled() => return Err(DialError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    format!("lookup {addr}: cancelled"),
+                ))),
+                res = gate.route("udp4".to_owned(), addr.clone()) => res.map_err(gate_dial_error)?,
+            };
+            let ips = match route {
+                Route::System => return system_udp4_resolver()(cancel, addr).await,
+                Route::Pinned(ips) => ips,
+            };
+            let port = addr_port(&addr)?;
+            ips.iter()
+                .find_map(|ip| match ip {
+                    IpAddr::V4(v4) => Some(SocketAddrV4::new(*v4, port)),
+                    IpAddr::V6(_) => None,
+                })
+                .ok_or_else(|| {
+                    DialError::Other(Box::new(AddrError {
+                        problem: AddrProblem::NoIpv4Address,
+                        addr: joined_ips(&ips),
+                    }))
+                })
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +221,83 @@ mod tests {
         // 192.0.2.1 (TEST-NET-1) never answers, so only the cancel can end the dial.
         let res = d(cancel, "tcp".to_owned(), "192.0.2.1:9".to_owned()).await;
         assert!(res.is_err());
+    }
+
+    /// Answers every route with the same decision; `Err(code)` is a refusal.
+    struct FixedGate(Result<Route, String>);
+
+    impl ScopeGate for FixedGate {
+        fn route(
+            &self,
+            _network: String,
+            _addr: String,
+        ) -> BoxFuture<'static, Result<Route, GateError>> {
+            let res = self.0.clone().map_err(|code| GateError::Blocked {
+                message: code.clone(),
+                code,
+            });
+            Box::pin(async move { res })
+        }
+    }
+
+    /// A base dialer recording each address it is asked to dial.
+    fn recording_dialer(dialed: Arc<std::sync::Mutex<Vec<String>>>) -> DialFn {
+        Arc::new(move |_cancel, _network, addr| {
+            let dialed = Arc::clone(&dialed);
+            Box::pin(async move {
+                dialed.lock().expect("dialed lock").push(addr);
+                Ok(Box::new(tokio::io::duplex(64).0) as BoxConn)
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn gated_dialer_dials_only_pinned_addresses() {
+        let dialed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gate = Arc::new(FixedGate(Ok(Route::Pinned(vec![
+            "203.0.113.7".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+        ]))));
+        let d = gated_dialer(gate, recording_dialer(Arc::clone(&dialed)));
+        let res = d(
+            CancellationToken::new(),
+            "tcp4".to_owned(),
+            "app.example:443".to_owned(),
+        )
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(*dialed.lock().unwrap(), vec!["203.0.113.7:443".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn gated_dialer_maps_refusal_to_blocked() {
+        let dialed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gate = Arc::new(FixedGate(Err("TARGET_RULE_BLOCKED".to_owned())));
+        let d = gated_dialer(gate, recording_dialer(Arc::clone(&dialed)));
+        let res = d(
+            CancellationToken::new(),
+            "tcp".to_owned(),
+            "blocked.example:443".to_owned(),
+        )
+        .await;
+        assert!(
+            matches!(&res, Err(DialError::Blocked(code)) if code == "TARGET_RULE_BLOCKED"),
+            "{:?}",
+            res.err()
+        );
+        assert!(dialed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gated_udp4_resolver_returns_first_pinned_ipv4() {
+        let gate = Arc::new(FixedGate(Ok(Route::Pinned(vec![
+            "2001:db8::1".parse().unwrap(),
+            "203.0.113.55".parse().unwrap(),
+        ]))));
+        let r = gated_udp4_resolver(gate);
+        let got = r(CancellationToken::new(), "ok.example:5353".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(got, "203.0.113.55:5353".parse::<SocketAddrV4>().unwrap());
     }
 }

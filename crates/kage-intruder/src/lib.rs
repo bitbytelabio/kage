@@ -66,6 +66,7 @@ mod h2;
 mod http1;
 mod log;
 mod record;
+mod scope;
 mod script;
 mod template;
 
@@ -73,5 +74,6 @@ pub use error::Error;
 pub use http1::split_message;
 pub use log::LogSink;
 pub use record::TableRow;
+pub use scope::gated_resolve;
 pub use script::{CheckRequest, OpenFile, Resolve, RunConfig, RunOutcome, TableSink, run};
 pub use tokio_util::sync::CancellationToken;
