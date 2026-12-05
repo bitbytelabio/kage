@@ -6,11 +6,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use kage_hook::{Headers as VmHeaders, Program, Request as VmRequest, Response as VmResponse};
 use kage_http::canonical_key;
 use kage_mitm::uri_hostname;
-use kage_hook::{
-    Headers as VmHeaders, Program, Request as VmRequest, Response as VmResponse,
-};
 use kage_rewrite::{
     ApplyResult, BODY_DEPENDENT_HEADERS, CompiledMatchers, ERR_CLASS_INVALID_URL, Header, Input,
     LastError, MAX_BODY_SIZE, Matchers, OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED,

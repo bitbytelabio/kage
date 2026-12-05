@@ -89,7 +89,10 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("kage: start runtime: {err}");
@@ -190,7 +193,10 @@ fn har(data: &Path, cmd: HarCmd) -> CliResult {
             };
             let (doc, meta) = tr.export_har(&q, HarExportOptions::default())?;
             std::fs::write(&out, serde_json::to_vec_pretty(&doc)?)?;
-            eprintln!("exported {} of {} exchanges", meta.exported, meta.total_matched);
+            eprintln!(
+                "exported {} of {} exchanges",
+                meta.exported, meta.total_matched
+            );
             Ok(())
         })(),
         HarCmd::Import { file } => (|| -> CliResult {

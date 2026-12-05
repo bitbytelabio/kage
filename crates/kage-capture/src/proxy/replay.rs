@@ -8,9 +8,9 @@ use std::future::Future;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use http::Uri;
 use kage_http::canonical_key;
 use kage_mitm::{uri_host_port, uri_hostname};
-use http::Uri;
 use reqwest::header::{HOST, HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Certificate, Method, Proxy, Url};

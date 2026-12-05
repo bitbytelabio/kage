@@ -2,8 +2,8 @@
 
 use std::net::SocketAddr;
 
-use kage_http::canonical_key;
 use http::uri::PathAndQuery;
+use kage_http::canonical_key;
 use regex::bytes::Regex;
 
 use crate::engine::hostname;

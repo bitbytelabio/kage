@@ -4,9 +4,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::panic::{self, AssertUnwindSafe};
 
-use kage_http::canonical_key;
 use http::Uri;
 use http::uri::{InvalidUriParts, PathAndQuery};
+use kage_http::canonical_key;
 use regex::bytes::Regex;
 
 use crate::rule::{

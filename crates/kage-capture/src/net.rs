@@ -49,25 +49,27 @@ const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A dialer connecting straight to the target with a 30 s timeout.
 pub fn direct_dialer() -> DialFn {
-    Arc::new(|cancel: CancellationToken, _network: String, addr: String| {
-        Box::pin(async move {
-            let connect = tokio::time::timeout(DIRECT_DIAL_TIMEOUT, TcpStream::connect(&addr));
-            tokio::select! {
-                () = cancel.cancelled() => Err(DialError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    format!("dial {addr}: cancelled"),
-                ))),
-                res = connect => match res {
-                    Err(_) => Err(DialError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!("dial {addr}: timed out"),
+    Arc::new(
+        |cancel: CancellationToken, _network: String, addr: String| {
+            Box::pin(async move {
+                let connect = tokio::time::timeout(DIRECT_DIAL_TIMEOUT, TcpStream::connect(&addr));
+                tokio::select! {
+                    () = cancel.cancelled() => Err(DialError::Io(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        format!("dial {addr}: cancelled"),
                     ))),
-                    Ok(Ok(stream)) => Ok(Box::new(stream) as BoxConn),
-                    Ok(Err(err)) => Err(DialError::Io(err)),
-                },
-            }
-        })
-    })
+                    res = connect => match res {
+                        Err(_) => Err(DialError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("dial {addr}: timed out"),
+                        ))),
+                        Ok(Ok(stream)) => Ok(Box::new(stream) as BoxConn),
+                        Ok(Err(err)) => Err(DialError::Io(err)),
+                    },
+                }
+            })
+        },
+    )
 }
 
 /// A resolver using the system resolver and taking the first IPv4 address.

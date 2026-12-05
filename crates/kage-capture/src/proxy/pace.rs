@@ -82,8 +82,11 @@ pub(crate) async fn governed_dial(
             Ok(Err(_)) | Err(_) => return Err(GovernedDialError::Paced),
         }
     };
-    match tokio::time::timeout(dial_timeout, dial(cancel.child_token(), "tcp".to_owned(), addr))
-        .await
+    match tokio::time::timeout(
+        dial_timeout,
+        dial(cancel.child_token(), "tcp".to_owned(), addr),
+    )
+    .await
     {
         Ok(res) => res.map_err(GovernedDialError::Dial),
         Err(_) => Err(GovernedDialError::Dial(DialError::Io(std::io::Error::new(

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use http::Uri;
 use kage_mitm::{
     Addon, BodyStream, ClientConn, Flow, FlowDone, FlowRequest, Headers, ProxyError, uri_hostname,
 };
@@ -16,7 +17,6 @@ use kage_rewrite::{
     OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED, PHASE_REQUEST, PHASE_RESPONSE,
     SOURCE_KIND_RULE, TraceLine,
 };
-use http::Uri;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};

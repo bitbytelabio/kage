@@ -17,10 +17,9 @@ use tracing::error;
 use crate::error::{Result, TransparentTcpError};
 use crate::proxy::raw_tcp::RawTcpCapture;
 use crate::proxy::socks5::{
-    DEFAULT_SOCKS5_DIAL_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT,
-    DEFAULT_SOCKS5_IDLE_TIMEOUT, DEFAULT_SOCKS5_MAX_BYTES_PER_DIR, DEFAULT_SOCKS5_MAX_CONCURRENT,
-    DEFAULT_SOCKS5_PACE_TIMEOUT, DEFAULT_SOCKS5_PREVIEW_BYTES, normalize_bind_addr, relay_half,
-    wait_stop,
+    DEFAULT_SOCKS5_DIAL_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT, DEFAULT_SOCKS5_IDLE_TIMEOUT,
+    DEFAULT_SOCKS5_MAX_BYTES_PER_DIR, DEFAULT_SOCKS5_MAX_CONCURRENT, DEFAULT_SOCKS5_PACE_TIMEOUT,
+    DEFAULT_SOCKS5_PREVIEW_BYTES, normalize_bind_addr, relay_half, wait_stop,
 };
 use crate::store::{Traffic, join_host_port, split_host_port_strict};
 

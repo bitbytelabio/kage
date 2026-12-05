@@ -80,7 +80,10 @@ mod tests {
 
     #[test]
     fn noop_key_omits_missing_port() {
-        assert_eq!(NoopPacer.key("https", "a.test", Some(8443)), "https://a.test:8443");
+        assert_eq!(
+            NoopPacer.key("https", "a.test", Some(8443)),
+            "https://a.test:8443"
+        );
         assert_eq!(NoopPacer.key("tcp", "a.test", None), "tcp://a.test");
     }
 

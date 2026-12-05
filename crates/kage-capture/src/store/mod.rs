@@ -16,12 +16,12 @@ pub(crate) use perms::{
 };
 pub(crate) use query::{BLOB_REF_RE, is_valid_blob_hash};
 pub use query::{REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL, REWRITE_FILTER_REWRITTEN};
-pub(crate) use schema::{
-    AUTO_VACUUM_INCREMENTAL, BLOB_PREVIEW, MAX_INDEX_BODY, MAX_STREAM_BYTES,
-    MAX_STREAM_MESSAGES, MAX_STREAM_PAYLOAD, MIN_TRIGRAM, RECLAIM_BUDGET, RECLAIM_CHUNK_PAGES,
-    RECLAIM_MAX_STEPS, RECLAIM_MERGE_PAGES, RECLAIM_MERGE_STEPS,
-};
 pub use schema::MAX_BLOB_READ;
+pub(crate) use schema::{
+    AUTO_VACUUM_INCREMENTAL, BLOB_PREVIEW, MAX_INDEX_BODY, MAX_STREAM_BYTES, MAX_STREAM_MESSAGES,
+    MAX_STREAM_PAYLOAD, MIN_TRIGRAM, RECLAIM_BUDGET, RECLAIM_CHUNK_PAGES, RECLAIM_MAX_STEPS,
+    RECLAIM_MERGE_PAGES, RECLAIM_MERGE_STEPS,
+};
 pub use views::{ExchangeMeta, HostCount, PageQuery, clip_bytes, is_binary_body, truncate_utf8};
 pub(crate) use views::{
     RequestView, ResponseView, binary_tag, flow_request_view, flow_response_view, header_lines,
@@ -39,9 +39,9 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use http::Uri;
 use kage_mitm::{Flow, Proxy, ProxyError, ProxyErrorKind, ProxyOptions, uri_hostname};
 use kage_rewrite as rewrite;
-use http::Uri;
 use tracing::warn;
 
 use schema::init_index;

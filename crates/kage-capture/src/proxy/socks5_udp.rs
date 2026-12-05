@@ -503,10 +503,11 @@ async fn resolve_and_pace_udp4(
     let pacer = srv.pacer.as_ref();
     if !pacer.is_off() {
         let pace_key = addr_host_key(pacer, "udp", target_addr);
-        let _guard = tokio::time::timeout(srv.cfg.pace_timeout, pacer.acquire(assoc_ctx, &pace_key))
-            .await
-            .ok()?
-            .ok()?;
+        let _guard =
+            tokio::time::timeout(srv.cfg.pace_timeout, pacer.acquire(assoc_ctx, &pace_key))
+                .await
+                .ok()?
+                .ok()?;
     }
     Some(dst_v4)
 }

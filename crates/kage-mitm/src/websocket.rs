@@ -13,10 +13,10 @@ use std::sync::Arc;
 
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use base64::Engine as _;
-use kage_http::canonical_key;
 use futures_util::{SinkExt, StreamExt};
 use http::Uri;
 use http::uri::PathAndQuery;
+use kage_http::canonical_key;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::WebSocketStream;

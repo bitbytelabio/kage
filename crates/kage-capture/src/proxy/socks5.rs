@@ -284,7 +284,11 @@ async fn serve_socks5(srv: Arc<Socks5Server>, listener: TcpListener) {
 
 async fn handle_socks5_conn(srv: Arc<Socks5Server>, mut client: TcpStream, remote: SocketAddr) {
     let hs_timeout = srv.cfg.handshake_timeout;
-    let auth_res = tokio::time::timeout(hs_timeout, negotiate_auth(&mut client, remote, srv.pacer.pace_user())).await;
+    let auth_res = tokio::time::timeout(
+        hs_timeout,
+        negotiate_auth(&mut client, remote, srv.pacer.pace_user()),
+    )
+    .await;
     let Ok(Some(paced)) = auth_res else {
         return;
     };

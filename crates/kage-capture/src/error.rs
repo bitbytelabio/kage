@@ -6,9 +6,9 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
-use kage_mitm::ProxyError;
-use kage_hook::CompileError;
 use http::uri::InvalidUri;
+use kage_hook::CompileError;
+use kage_mitm::ProxyError;
 #[cfg(target_os = "linux")]
 use nix::errno::Errno;
 use reqwest::header::InvalidHeaderValue;

@@ -12,11 +12,16 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use futures_util::future::BoxFuture;
+use http::{Request, Response};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use kage_capture::{
     ArchiveExchange, ArchiveSnapshot, BoxConn, CancellationToken, DbError, DialError, DialFn,
-    Error, ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InvalidReplay, MAX_REPLAY_BODY,
-    PaceGuard, Pacer, PageQuery, REPLAY_NONCE_HEADER, RawTcpFilter, RawUdpFilter, ReplayError,
-    ReplayHeader, ReplayRequest, Socks5Config, Socks5UdpError, SqlitePool, Traffic,
+    Error, ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InvalidReplay,
+    MAX_REPLAY_BODY, PaceGuard, Pacer, PageQuery, REPLAY_NONCE_HEADER, RawTcpFilter, RawUdpFilter,
+    ReplayError, ReplayHeader, ReplayRequest, Socks5Config, Socks5UdpError, SqlitePool, Traffic,
     TrafficOptions, TransparentTcpConfig, TransparentTcpError, Udp4ResolverFn,
     build_socks5_udp_packet, compile_hooks, decode_body, dry_run_hook, index_body,
     is_self_redirect, parse_original_dst_ipv4, parse_socks5_udp_header, validate_hook_def,
@@ -27,11 +32,6 @@ use kage_rewrite::{
     ACTION_SET_HEADER, Action, Header as RwHeader, Input as RwInput, Matchers, Options,
     PHASE_REQUEST, Request as RwRequest, Response as RwResponse, RewriteRule, Set,
 };
-use http::{Request, Response};
-use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use rusqlite::{Connection, ErrorCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -528,7 +528,8 @@ fn store_fts_resume_perms_staging_recovery_and_compact() {
         .expect("insert pending fts");
     }
 
-    let tr2 = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("reopen traffic for FTS resume");
+    let tr2 =
+        Traffic::open(tmp.path(), TrafficOptions::new("")).expect("reopen traffic for FTS resume");
     let hit = tr2
         .response_containing(&["resumed-fts-pending-needle".to_owned()], 0, i64::MAX)
         .expect("response_containing after resume");
@@ -1033,10 +1034,9 @@ async fn socks5_tcp_udp_and_transparent_tcp_relay() {
         }
     });
 
-    let resolver: Udp4ResolverFn =
-        Arc::new(move |_cancel: CancellationToken, _addr: String| {
-            Box::pin(async move { Ok(udp_echo_v4) })
-        });
+    let resolver: Udp4ResolverFn = Arc::new(move |_cancel: CancellationToken, _addr: String| {
+        Box::pin(async move { Ok(udp_echo_v4) })
+    });
     let s5_addr = tr
         .start_socks5(Socks5Config {
             addr: "127.0.0.1:0".to_owned(),
@@ -1396,7 +1396,11 @@ async fn paced_connect_uses_pacer() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    assert_eq!(waits, vec![expected_key], "the inner request is paced exactly once");
+    assert_eq!(
+        waits,
+        vec![expected_key],
+        "the inner request is paced exactly once"
+    );
 
     origin_task.abort();
     proxy_task.abort();

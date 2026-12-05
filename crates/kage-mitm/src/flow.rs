@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use kage_http::canonical_key;
 use http::Uri;
+use kage_http::canonical_key;
 use tokio::sync::Notify;
 use uuid::Uuid;
 

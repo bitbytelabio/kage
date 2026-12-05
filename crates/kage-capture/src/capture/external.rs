@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 
 use crate::natural_key::template_path;
+use http::Uri;
 use kage_mitm::uri_hostname;
 use kage_rewrite as rewrite;
-use http::Uri;
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
