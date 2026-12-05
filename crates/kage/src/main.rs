@@ -1,5 +1,7 @@
 //! `kage`: run the capture proxy standalone and read what it recorded.
 
+mod oast;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -44,6 +46,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: HarCmd,
     },
+    /// Print an Interactsh probe domain and its out-of-band interactions until Ctrl-C.
+    Oast(oast::OastArgs),
 }
 
 #[derive(clap::Args)]
@@ -144,6 +148,7 @@ async fn run(cli: Cli) -> CliResult {
             Ok(())
         }
         Cmd::Har { cmd } => har(&cli.data, cmd),
+        Cmd::Oast(args) => oast::run(args).await,
     }
 }
 

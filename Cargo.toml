@@ -17,8 +17,13 @@ kage-mitm = { path = "crates/kage-mitm" }
 kage-rewrite = { path = "crates/kage-rewrite" }
 kage-hook = { path = "crates/kage-hook" }
 kage-capture = { path = "crates/kage-capture" }
+kage-oast = { path = "crates/kage-oast" }
 
 # third-party
+aes = "0.9"
+cfb-mode = "0.9"
+ctr = "0.10"
+rsa = "0.10"
 aws-lc-rs = "1.19"
 base64 = "0.23"
 bytes = "1"

@@ -12,11 +12,16 @@ name = "kage"
 path = "src/main.rs"
 
 [dependencies]
-clap = { workspace = true }
+clap = { workspace = true, features = ["env"] }
 kage-capture = { workspace = true }
+kage-oast = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time"] }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+kage-oast = { workspace = true, features = ["mock"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }
 
 [lints]
 workspace = true
