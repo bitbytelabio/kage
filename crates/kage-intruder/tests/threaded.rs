@@ -1,0 +1,345 @@
+//! The threaded engine against a raw HTTP/1.1 test server.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use kage_intruder::{Error, RunConfig, RunOutcome, run};
+use rustls::ServerConfig;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+
+const REQ: &str = "GET /%s HTTP/1.1\r\nHost: test\r\n\r\n";
+
+#[derive(Clone, Copy, Default)]
+struct Opts {
+    /// Close the first connection after reading its first request, without answering.
+    drop_first: bool,
+    /// Answer 404 for odd numeric paths.
+    odd_404: bool,
+    tls: bool,
+}
+
+#[derive(Default)]
+struct Log {
+    accepted: AtomicUsize,
+    dropped: AtomicBool,
+    /// When the first byte of any request arrived.
+    first_byte: Mutex<Option<Instant>>,
+    /// When each request's final byte arrived.
+    completed: Mutex<Vec<Instant>>,
+}
+
+struct Server {
+    addr: SocketAddr,
+    log: Arc<Log>,
+}
+
+impl Server {
+    fn endpoint(&self, scheme: &str) -> String {
+        format!("{scheme}://{}", self.addr)
+    }
+}
+
+fn tls_acceptor() -> TlsAcceptor {
+    let ck =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("self-signed cert");
+    let cert: CertificateDer<'static> = ck.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("server cert");
+    TlsAcceptor::from(Arc::new(cfg))
+}
+
+async fn serve(opts: Opts) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let log = Arc::new(Log::default());
+    let acceptor = opts.tls.then(tls_acceptor);
+    let l = Arc::clone(&log);
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            l.accepted.fetch_add(1, Ordering::SeqCst);
+            let l = Arc::clone(&l);
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                match acceptor {
+                    Some(a) => {
+                        if let Ok(tls) = a.accept(tcp).await {
+                            conn(tls, opts, l).await;
+                        }
+                    }
+                    None => conn(tcp, opts, l).await,
+                }
+            });
+        }
+    });
+    Server { addr, log }
+}
+
+fn find(h: &[u8], n: &[u8]) -> Option<usize> {
+    h.windows(n.len()).position(|w| w == n)
+}
+
+async fn conn<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, opts: Opts, log: Arc<Log>) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match s.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        log.first_byte
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now);
+        buf.extend_from_slice(&chunk[..n]);
+        while let Some(end) = find(&buf, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let cl: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            if buf.len() < end + 4 + cl {
+                break;
+            }
+            buf.drain(..end + 4 + cl);
+            log.completed.lock().unwrap().push(Instant::now());
+            if opts.drop_first && !log.dropped.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
+            let odd = path
+                .trim_start_matches('/')
+                .parse::<u32>()
+                .is_ok_and(|n| n % 2 == 1);
+            let status = if opts.odd_404 && odd {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{path}",
+                path.len()
+            );
+            if s.write_all(resp.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+async fn run_script(script: &str, endpoint: String) -> Result<RunOutcome, Error> {
+    let cfg = RunConfig {
+        script: script.to_owned(),
+        request: REQ.as_bytes().to_vec(),
+        endpoint,
+        base_input: String::new(),
+        on_table_add: None,
+    };
+    let rt = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || run(cfg, rt))
+        .await
+        .expect("script thread")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn numbers_script() {
+    let srv = serve(Opts::default()).await;
+    let out = run_script(
+        include_str!("../scripts/numbers.rhai"),
+        srv.endpoint("http"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.script_error, None);
+    assert_eq!(out.rows.len(), 10);
+    let mut bodies: Vec<String> = out
+        .rows
+        .iter()
+        .map(|r| {
+            assert_eq!(r.status, 200, "{r:?}");
+            r.response
+                .as_deref()
+                .unwrap()
+                .rsplit("\r\n")
+                .next()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    bodies.sort();
+    let expected: Vec<String> = (10..20).map(|i| format!("/{i}")).collect();
+    assert_eq!(bodies, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelining_uses_one_connection() {
+    let srv = serve(Opts::default()).await;
+    let script = r#"
+        fn queue_requests(target, wordlists) {
+            let engine = request_engine(#{ endpoint: target.endpoint, pipeline: true,
+                concurrent_connections: 1, requests_per_connection: 10 });
+            for x in 0..10 { engine.queue(target.req, x); }
+        }
+        fn handle_response(req, interesting) { table.add(req); }
+    "#;
+    let out = run_script(script, srv.endpoint("http")).await.unwrap();
+    assert_eq!(out.rows.len(), 10);
+    assert!(out.rows.iter().all(|r| r.status == 200));
+    assert_eq!(srv.log.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_releases_last_bytes_together() {
+    let srv = serve(Opts::default()).await;
+    let script = r#"
+        fn queue_requests(target, wordlists) {
+            let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 5 });
+            for x in 0..5 { engine.queue(target.req, x, #{ gate: "g" }); }
+            sleep(300);
+            engine.open_gate("g");
+        }
+        fn handle_response(req, interesting) { table.add(req); }
+    "#;
+    let out = run_script(script, srv.endpoint("http")).await.unwrap();
+    assert_eq!(out.rows.len(), 5);
+    let first = srv.log.first_byte.lock().unwrap().expect("bytes arrived");
+    let done = srv.log.completed.lock().unwrap().clone();
+    assert_eq!(done.len(), 5);
+    for t in &done {
+        assert!(
+            t.duration_since(first) >= Duration::from_millis(300),
+            "{:?}",
+            t.duration_since(first)
+        );
+    }
+    let (lo, hi) = (done.iter().min().unwrap(), done.iter().max().unwrap());
+    assert!(
+        hi.duration_since(*lo) <= Duration::from_millis(100),
+        "spread {:?}",
+        hi.duration_since(*lo)
+    );
+}
+
+const RETRY: &str = r#"
+    fn queue_requests(target, wordlists) {
+        let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 1,
+            max_retries_per_request: MAXR });
+        engine.queue(target.req, "a");
+    }
+    fn handle_response(req, interesting) {
+        if type_of(req.error) == "string" && interesting { req.label = "error-interesting"; }
+        table.add(req);
+    }
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retries_dropped_connection() {
+    let srv = serve(Opts {
+        drop_first: true,
+        ..Opts::default()
+    })
+    .await;
+    let out = run_script(&RETRY.replace("MAXR", "3"), srv.endpoint("http"))
+        .await
+        .unwrap();
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.rows[0].status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_retries_reports_error() {
+    let srv = serve(Opts {
+        drop_first: true,
+        ..Opts::default()
+    })
+    .await;
+    let out = run_script(&RETRY.replace("MAXR", "0"), srv.endpoint("http"))
+        .await
+        .unwrap();
+    assert_eq!(out.rows.len(), 1);
+    let row = &out.rows[0];
+    assert_eq!(row.status, 0);
+    assert!(row.error.is_some());
+    assert_eq!(row.response, None);
+    assert_eq!(row.label, "error-interesting");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decorators_filter_and_dedupe() {
+    let srv = serve(Opts {
+        odd_404: true,
+        ..Opts::default()
+    })
+    .await;
+    let out = run_script(
+        include_str!("../scripts/decorators.rhai"),
+        srv.endpoint("http"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.rows.len(), 1, "{:?}", out.rows);
+    assert_eq!(out.rows[0].status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completed_and_closure_callback() {
+    let srv = serve(Opts::default()).await;
+    let script = r#"
+        fn queue_requests(target, wordlists) {
+            let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 2 });
+            for x in 0..3 {
+                engine.queue(target.req, x, #{ callback: |req, i| { req.engine.set_state("n", 1); table.add(req); } });
+            }
+        }
+        fn handle_response(req, interesting) { throw "not called"; }
+        fn completed(requests) {
+            for r in requests { r.label = `${requests.len()}:${r.engine.state("n")}`; }
+        }
+    "#;
+    let out = run_script(script, srv.endpoint("http")).await.unwrap();
+    assert_eq!(out.callback_errors, 0);
+    assert_eq!(out.rows.len(), 3);
+    assert!(out.rows.iter().all(|r| r.label == "3:1"), "{:?}", out.rows);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_queue_requests() {
+    let err = run_script(
+        "fn handle_response(req, interesting) {}",
+        "http://127.0.0.1:1".to_owned(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::MissingFunction(_)), "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_without_verification() {
+    let srv = serve(Opts {
+        tls: true,
+        ..Opts::default()
+    })
+    .await;
+    let out = run_script(
+        include_str!("../scripts/numbers.rhai"),
+        srv.endpoint("https"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.rows.len(), 10);
+    assert!(out.rows.iter().all(|r| r.status == 200), "{:?}", out.rows);
+}

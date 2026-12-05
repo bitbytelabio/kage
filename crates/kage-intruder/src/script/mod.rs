@@ -1,0 +1,210 @@
+//! Running an attack script: compile, run `queue_requests`, dispatch completions, collect rows.
+
+mod api;
+mod dispatch;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rhai::{AST, Array, CallFnOptions, Dynamic, Engine, Map, Scope};
+use tokio::runtime::Handle;
+
+use crate::Error;
+use crate::bytes::latin1_decode;
+use crate::engine::{EngineCore, Event, lock};
+use crate::filters::Filters;
+use crate::record::TableRow;
+use crate::template::normalize_line_endings;
+use api::{ReqHandle, TargetHandle, WordlistsHandle};
+
+/// Called with each row as soon as the script adds it to the table.
+pub type TableSink = Arc<dyn Fn(&TableRow) + Send + Sync>;
+
+pub struct RunConfig {
+    /// Rhai source defining `queue_requests(target, wordlists)` and `handle_response(req, interesting)`.
+    pub script: String,
+    /// The base request (`target.req`), raw HTTP/1.
+    pub request: Vec<u8>,
+    /// `target.endpoint`.
+    pub endpoint: String,
+    /// `target.base_input`.
+    pub base_input: String,
+    pub on_table_add: Option<TableSink>,
+}
+
+#[derive(Debug)]
+pub struct RunOutcome {
+    /// What the script added to the table, in `table.add` order.
+    pub rows: Vec<TableRow>,
+    /// Set when `queue_requests` threw; every engine was cancelled.
+    pub script_error: Option<String>,
+    /// Callbacks (`handle_response`, `completed`, ...) that threw; the run went on.
+    pub callback_errors: u64,
+}
+
+/// State one run's script handles and dispatcher share.
+pub(crate) struct RunShared {
+    ast: OnceLock<Arc<AST>>,
+    events_tx: mpsc::Sender<Event>,
+    events_rx: Mutex<mpsc::Receiver<Event>>,
+    engines: Mutex<Vec<Arc<EngineCore>>>,
+    table: Mutex<Vec<ReqHandle>>,
+    sink: Option<TableSink>,
+    filters: OnceLock<Filters>,
+    callback_errors: AtomicU64,
+    next_id: Arc<AtomicU64>,
+    rt: Handle,
+}
+
+impl RunShared {
+    fn ast(&self) -> &AST {
+        self.ast
+            .get()
+            .expect("the AST is stored right after compiling, before any script code runs")
+    }
+
+    fn engines(&self) -> Vec<Arc<EngineCore>> {
+        lock(&self.engines).clone()
+    }
+
+    fn callback_failed(&self, err: &dyn std::fmt::Display) {
+        eprintln!("Error in user-defined callback: {err}");
+        self.callback_errors.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn has_fn(ast: &AST, name: &str, params: usize) -> bool {
+    ast.iter_functions()
+        .any(|f| f.name == name && f.params.len() == params)
+}
+
+/// Runs a script to the end on the calling thread; network tasks run on `rt`. Blocks, so call
+/// it through `spawn_blocking` from async code.
+pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
+    let (request, changed) = normalize_line_endings(&config.request);
+    if changed {
+        eprintln!(
+            "TURBO NOTICE: the base request uses \\n instead of \\r\\n line endings; normalising"
+        );
+    }
+    let (events_tx, events_rx) = mpsc::channel();
+    let shared = Arc::new(RunShared {
+        ast: OnceLock::new(),
+        events_tx,
+        events_rx: Mutex::new(events_rx),
+        engines: Mutex::new(Vec::new()),
+        table: Mutex::new(Vec::new()),
+        sink: config.on_table_add,
+        filters: OnceLock::new(),
+        callback_errors: AtomicU64::new(0),
+        next_id: Arc::new(AtomicU64::new(0)),
+        rt,
+    });
+    let target = TargetHandle {
+        req: latin1_decode(&request).into(),
+        raw: config.request,
+        endpoint: config.endpoint.into(),
+        base_input: config.base_input.into(),
+    };
+    let engine = api::build(&shared, target.clone());
+
+    let ast = engine.compile(&config.script)?;
+    if !has_fn(&ast, "queue_requests", 2) {
+        return Err(Error::MissingFunction(
+            "script must define fn queue_requests(target, wordlists)",
+        ));
+    }
+    if !has_fn(&ast, "handle_response", 2) {
+        return Err(Error::MissingFunction(
+            "script must define fn handle_response(req, interesting)",
+        ));
+    }
+    let ast = Arc::new(ast);
+    let _ = shared.ast.set(Arc::clone(&ast));
+    let outcome = run_compiled(&engine, &shared, &ast, target);
+    for core in shared.engines() {
+        core.cancel.cancel();
+    }
+    outcome
+}
+
+fn run_compiled(
+    engine: &Engine,
+    shared: &Arc<RunShared>,
+    ast: &AST,
+    target: TargetHandle,
+) -> Result<RunOutcome, Error> {
+    let mut scope = Scope::new();
+    engine
+        .run_ast_with_scope(&mut scope, ast)
+        .map_err(|e| Error::Script(e.to_string()))?;
+    let call = || CallFnOptions::new().eval_ast(false);
+    if has_fn(ast, "decorators", 0) {
+        let map = engine
+            .call_fn_with_options::<Dynamic>(call(), &mut scope, ast, "decorators", ())
+            .map_err(|e| Error::Script(format!("decorators(): {e}")))?
+            .try_cast::<Map>()
+            .ok_or_else(|| Error::Script("decorators() must return a map".to_owned()))?;
+        let filters = Filters::from_map(&map).map_err(Error::Script)?;
+        let _ = shared.filters.set(filters);
+    }
+
+    let script_error = match engine.call_fn_with_options::<Dynamic>(
+        call(),
+        &mut scope,
+        ast,
+        "queue_requests",
+        (target, WordlistsHandle),
+    ) {
+        Ok(_) => None,
+        Err(e) => {
+            let msg = e.to_string();
+            eprintln!("Script error: {msg}");
+            for core in shared.engines() {
+                core.cancel("Run cancelled after a script error");
+            }
+            Some(msg)
+        }
+    };
+
+    if script_error.is_none() {
+        // Callbacks may create engines while earlier ones complete.
+        let mut done = 0;
+        loop {
+            let engines = shared.engines();
+            if done == engines.len() {
+                break;
+            }
+            for core in &engines[done..] {
+                if !core.is_finished() {
+                    dispatch::complete(engine, shared, core, -1);
+                }
+            }
+            done = engines.len();
+        }
+        if has_fn(ast, "completed", 1) {
+            let requests: Array = lock(&shared.table)
+                .iter()
+                .cloned()
+                .map(Dynamic::from)
+                .collect();
+            if let Err(e) = engine.call_fn_with_options::<Dynamic>(
+                call(),
+                &mut scope,
+                ast,
+                "completed",
+                (requests,),
+            ) {
+                shared.callback_failed(&e);
+            }
+        }
+    }
+
+    let rows: Vec<TableRow> = lock(&shared.table).iter().map(ReqHandle::row).collect();
+    Ok(RunOutcome {
+        rows,
+        script_error,
+        callback_errors: shared.callback_errors.load(Ordering::Relaxed),
+    })
+}

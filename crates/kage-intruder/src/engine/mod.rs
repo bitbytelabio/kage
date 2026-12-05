@@ -1,0 +1,592 @@
+//! State shared by an engine's script handle and its network workers.
+
+pub(crate) mod http2;
+pub(crate) mod single_packet;
+pub(crate) mod threaded;
+
+use std::collections::{HashMap, VecDeque};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use rhai::{Dynamic, FnPtr, Map};
+use rustls::ClientConfig;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+
+use crate::endpoint::{Endpoint, Scheme};
+use crate::fingerprint::Learner;
+use crate::gate::Gate;
+use crate::http1::RawResponse;
+use crate::record::ReqRecord;
+
+pub(crate) const STATE_NEW: u8 = 0;
+pub(crate) const STATE_LIVE: u8 = 1;
+pub(crate) const STATE_QUEUED: u8 = 2;
+pub(crate) const STATE_CANCELLED: u8 = 3;
+pub(crate) const STATE_COMPLETED: u8 = 4;
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Signed microseconds from `from` to `to`.
+pub(crate) fn signed_us(from: Instant, to: Instant) -> i64 {
+    match to.checked_duration_since(from) {
+        Some(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
+        None => -i64::try_from(from.duration_since(to).as_micros()).unwrap_or(i64::MAX),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EngineKind {
+    Threaded,
+    Http2,
+}
+
+#[derive(Clone)]
+pub(crate) struct EngineConfig {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) kind: EngineKind,
+    pub(crate) concurrent_connections: usize,
+    pub(crate) requests_per_connection: usize,
+    pub(crate) read_freq: usize,
+    pub(crate) max_queue_size: usize,
+    pub(crate) timeout: Duration,
+    pub(crate) max_retries: u32,
+    pub(crate) idle_timeout: Duration,
+    pub(crate) callback: FnPtr,
+    pub(crate) read_callback: Option<FnPtr>,
+    pub(crate) read_size: usize,
+    pub(crate) resume_ssl: bool,
+    pub(crate) auto_start: bool,
+    pub(crate) explode_on_early_read: bool,
+    pub(crate) warm_local_connection: bool,
+    pub(crate) fat_packet: bool,
+    pub(crate) verify_certificates: bool,
+}
+
+enum Opt {
+    Int(i64),
+    Bool(bool),
+    Str(String),
+    Fn(FnPtr),
+}
+
+fn option(key: &str, value: &Dynamic, kind: &str) -> Result<Opt, String> {
+    let wrong = || format!("request_engine: option '{key}' must be {kind}");
+    match kind {
+        "int" => value.as_int().map(Opt::Int).map_err(|_| wrong()),
+        "bool" => value.as_bool().map(Opt::Bool).map_err(|_| wrong()),
+        "string" => value
+            .clone()
+            .into_string()
+            .map(Opt::Str)
+            .map_err(|_| wrong()),
+        _ => value
+            .clone()
+            .try_cast::<FnPtr>()
+            .map(Opt::Fn)
+            .ok_or_else(wrong),
+    }
+}
+
+impl EngineConfig {
+    pub(crate) fn from_map(opts: &Map) -> Result<EngineConfig, String> {
+        let int = |key: &str, default: i64, min: i64| -> Result<i64, String> {
+            match opts.get(key) {
+                None => Ok(default),
+                Some(v) => match option(key, v, "int")? {
+                    Opt::Int(i) if i >= min => Ok(i),
+                    _ => Err(format!("request_engine: option '{key}' must be >= {min}")),
+                },
+            }
+        };
+        let boolean = |key: &str, default: bool| -> Result<bool, String> {
+            match opts.get(key) {
+                None => Ok(default),
+                Some(v) => match option(key, v, "bool")? {
+                    Opt::Bool(b) => Ok(b),
+                    _ => unreachable!("option() returns the requested kind"),
+                },
+            }
+        };
+        let func = |key: &str| -> Result<Option<FnPtr>, String> {
+            match opts.get(key) {
+                None => Ok(None),
+                Some(v) => match option(key, v, "function")? {
+                    Opt::Fn(f) => Ok(Some(f)),
+                    _ => unreachable!("option() returns the requested kind"),
+                },
+            }
+        };
+        const KNOWN: &[&str] = &[
+            "endpoint",
+            "engine",
+            "concurrent_connections",
+            "requests_per_connection",
+            "pipeline",
+            "max_queue_size",
+            "timeout",
+            "max_retries_per_request",
+            "idle_timeout",
+            "callback",
+            "read_callback",
+            "read_size",
+            "resume_ssl",
+            "auto_start",
+            "explode_on_early_read",
+            "warm_local_connection",
+            "fat_packet",
+            "verify_certificates",
+        ];
+        if let Some(key) = opts.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+            return Err(format!("request_engine: unknown option '{key}'"));
+        }
+
+        let endpoint = match opts.get("endpoint") {
+            None => return Err("request_engine: option 'endpoint' is required".to_owned()),
+            Some(v) => match option("endpoint", v, "string")? {
+                Opt::Str(s) => Endpoint::parse(&s).map_err(|e| e.to_string())?,
+                _ => unreachable!("option() returns the requested kind"),
+            },
+        };
+        let kind = match opts.get("engine") {
+            None => EngineKind::Threaded,
+            Some(v) => match option("engine", v, "string")? {
+                Opt::Str(s) => match s.to_ascii_lowercase().as_str() {
+                    "threaded" | "burp" => EngineKind::Threaded,
+                    "http2" | "burp2" | "spike" => EngineKind::Http2,
+                    _ => {
+                        return Err(format!(
+                            "engine '{s}' is not supported; use threaded or http2"
+                        ));
+                    }
+                },
+                _ => unreachable!("option() returns the requested kind"),
+            },
+        };
+        let requests_per_connection = int("requests_per_connection", 100, 1)? as usize;
+        let read_freq = match opts.get("pipeline") {
+            None => 1,
+            Some(v) => match (v.as_bool(), v.as_int()) {
+                (Ok(true), _) => requests_per_connection,
+                (Ok(false), _) => 1,
+                (_, Ok(n)) if n > 1 => n as usize,
+                (_, Ok(n)) if n >= 0 => 1,
+                _ => {
+                    return Err(
+                        "request_engine: option 'pipeline' must be bool or int >= 0".to_owned()
+                    );
+                }
+            },
+        };
+        let read_callback = func("read_callback")?;
+        if read_callback.is_some() && kind != EngineKind::Threaded {
+            return Err("read_callback needs the threaded engine".to_owned());
+        }
+        Ok(EngineConfig {
+            endpoint,
+            kind,
+            concurrent_connections: int("concurrent_connections", 50, 1)? as usize,
+            requests_per_connection,
+            read_freq,
+            max_queue_size: int("max_queue_size", 100, 0)? as usize,
+            timeout: Duration::from_secs(int("timeout", 10, 1)? as u64),
+            max_retries: u32::try_from(int("max_retries_per_request", 3, 0)?).unwrap_or(u32::MAX),
+            idle_timeout: Duration::from_secs(int("idle_timeout", 0, 0)? as u64),
+            callback: match func("callback")? {
+                Some(f) => f,
+                None => FnPtr::new("handle_response").map_err(|e| e.to_string())?,
+            },
+            read_callback,
+            read_size: int("read_size", 1024, 1)? as usize,
+            resume_ssl: boolean("resume_ssl", true)?,
+            auto_start: boolean("auto_start", true)?,
+            explode_on_early_read: boolean("explode_on_early_read", false)?,
+            warm_local_connection: boolean("warm_local_connection", true)?,
+            fat_packet: boolean("fat_packet", false)?,
+            verify_certificates: boolean("verify_certificates", false)?,
+        })
+    }
+}
+
+/// Who handles a completed request.
+#[derive(Clone)]
+pub(crate) enum Callback {
+    /// The engine's `callback` (default `handle_response`); decorators apply to `handle_response`.
+    Default(FnPtr),
+    /// A per-queue `callback`; decorators never apply.
+    Custom(FnPtr),
+}
+
+impl Callback {
+    pub(crate) fn fn_ptr(&self) -> &FnPtr {
+        match self {
+            Callback::Default(f) | Callback::Custom(f) => f,
+        }
+    }
+}
+
+pub(crate) struct Job {
+    pub(crate) record: Arc<Mutex<ReqRecord>>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) callback: Callback,
+    pub(crate) gate: Option<Arc<Gate>>,
+    /// The job was counted as ready on its gate.
+    pub(crate) gate_reached: bool,
+    pub(crate) pause_before: i64,
+    pub(crate) pause_time_ms: u64,
+    pub(crate) pause_markers: Vec<Vec<u8>>,
+    pub(crate) delay_ms: u64,
+    pub(crate) attempts: u32,
+    pub(crate) head_request: bool,
+}
+
+pub(crate) enum Event {
+    Completed {
+        engine: Arc<EngineCore>,
+        record: Arc<Mutex<ReqRecord>>,
+        callback: Callback,
+    },
+    Read {
+        callback: FnPtr,
+        data: String,
+    },
+}
+
+#[derive(Default)]
+struct Queues {
+    retry: VecDeque<Job>,
+    main: VecDeque<Job>,
+}
+
+#[derive(Default)]
+pub(crate) struct JobQueue {
+    inner: Mutex<Queues>,
+    notify: Notify,
+}
+
+impl JobQueue {
+    pub(crate) fn push(&self, job: Job) {
+        lock(&self.inner).main.push_back(job);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn push_retry(&self, job: Job) {
+        lock(&self.inner).retry.push_back(job);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn try_next(&self) -> Option<Job> {
+        let mut q = lock(&self.inner);
+        q.retry.pop_front().or_else(|| q.main.pop_front())
+    }
+
+    pub(crate) fn main_len(&self) -> usize {
+        lock(&self.inner).main.len()
+    }
+
+    fn clear(&self) {
+        let mut q = lock(&self.inner);
+        q.retry.clear();
+        q.main.clear();
+    }
+
+    /// Waits for the next job; `None` once `cancel` fires. Cancel-safe.
+    pub(crate) async fn next_job(&self, cancel: &CancellationToken) -> Option<Job> {
+        loop {
+            let mut notified = pin!(self.notify.notified());
+            notified.as_mut().enable();
+            if cancel.is_cancelled() {
+                return None;
+            }
+            if let Some(job) = self.try_next() {
+                return Some(job);
+            }
+            tokio::select! {
+                () = notified => {}
+                () = cancel.cancelled() => return None,
+            }
+        }
+    }
+}
+
+pub(crate) trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
+
+pub(crate) type BoxIo = Box<dyn Io>;
+
+pub(crate) struct EngineCore {
+    pub(crate) cfg: EngineConfig,
+    tls: Option<Arc<ClientConfig>>,
+    pub(crate) run_state: AtomicU8,
+    pub(crate) queue: JobQueue,
+    pub(crate) gates: Mutex<HashMap<String, Arc<Gate>>>,
+    /// Queued jobs whose completion has not been dispatched yet; touched on the script thread.
+    pub(crate) outstanding: AtomicUsize,
+    pub(crate) sent: AtomicU64,
+    pub(crate) connections: AtomicU64,
+    pub(crate) retries: AtomicU64,
+    pub(crate) perma_fails: AtomicU64,
+    pub(crate) start: Instant,
+    pub(crate) last_life: Mutex<Instant>,
+    pub(crate) cancel: CancellationToken,
+    events: mpsc::Sender<Event>,
+    pub(crate) rt: Handle,
+    pub(crate) ignore_length: AtomicBool,
+    /// Set when a non-streaming run lifted `max_queue_size`.
+    pub(crate) unbounded: AtomicBool,
+    pub(crate) user_state: Mutex<Map>,
+    pub(crate) learner: Mutex<Learner>,
+}
+
+impl EngineCore {
+    pub(crate) fn new(
+        cfg: EngineConfig,
+        events: mpsc::Sender<Event>,
+        rt: Handle,
+    ) -> Result<EngineCore, String> {
+        let tls = match cfg.endpoint.scheme {
+            Scheme::Http => None,
+            Scheme::Https => {
+                let alpn = match cfg.kind {
+                    EngineKind::Threaded => b"http/1.1".to_vec(),
+                    EngineKind::Http2 => b"h2".to_vec(),
+                };
+                let mut tls =
+                    kage_mitm::build_upstream_tls_config(!cfg.verify_certificates, vec![alpn])
+                        .map_err(|e| format!("request_engine: TLS setup: {e}"))?;
+                if !cfg.resume_ssl {
+                    tls.resumption = rustls::client::Resumption::disabled();
+                }
+                Some(Arc::new(tls))
+            }
+        };
+        let now = Instant::now();
+        Ok(EngineCore {
+            cfg,
+            tls,
+            run_state: AtomicU8::new(STATE_NEW),
+            queue: JobQueue::default(),
+            gates: Mutex::new(HashMap::new()),
+            outstanding: AtomicUsize::new(0),
+            sent: AtomicU64::new(0),
+            connections: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
+            perma_fails: AtomicU64::new(0),
+            start: now,
+            last_life: Mutex::new(now),
+            cancel: CancellationToken::new(),
+            events,
+            rt,
+            ignore_length: AtomicBool::new(false),
+            unbounded: AtomicBool::new(false),
+            user_state: Mutex::new(Map::new()),
+            learner: Mutex::new(Learner::default()),
+        })
+    }
+
+    pub(crate) fn state(&self) -> u8 {
+        self.run_state.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.state() == STATE_CANCELLED
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.state() >= STATE_CANCELLED
+    }
+
+    pub(crate) fn touch(&self) {
+        *lock(&self.last_life) = Instant::now();
+    }
+
+    pub(crate) fn us_since_start(&self, at: Instant) -> i64 {
+        signed_us(self.start, at)
+    }
+
+    /// Spawns the connection workers once; connections open when a worker holds a job.
+    pub(crate) fn start(self: &Arc<Self>) {
+        if self
+            .run_state
+            .compare_exchange(STATE_NEW, STATE_LIVE, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        eprintln!(
+            "Establishing {} connections to {}",
+            self.cfg.concurrent_connections, self.cfg.endpoint
+        );
+        for _ in 0..self.cfg.concurrent_connections {
+            let core = Arc::clone(self);
+            match self.cfg.kind {
+                EngineKind::Threaded => self.rt.spawn(threaded::worker(core)),
+                EngineKind::Http2 => self.rt.spawn(http2::worker(core)),
+            };
+        }
+    }
+
+    /// Sends a finished (or permanently failed) job to the script thread.
+    pub(crate) fn complete(self: &Arc<Self>, job: Job) {
+        self.touch();
+        let _ = self.events.send(Event::Completed {
+            engine: Arc::clone(self),
+            record: job.record,
+            callback: job.callback,
+        });
+    }
+
+    pub(crate) fn read_event(&self, data: &[u8]) {
+        if let Some(cb) = &self.cfg.read_callback {
+            let _ = self.events.send(Event::Read {
+                callback: cb.clone(),
+                data: crate::bytes::latin1_decode(data),
+            });
+        }
+    }
+
+    /// Stores the response of `job` and completes it.
+    pub(crate) fn finish(
+        self: &Arc<Self>,
+        job: Job,
+        connection_id: &str,
+        sent: Instant,
+        resp: RawResponse,
+    ) {
+        {
+            let mut rec = lock(&job.record);
+            rec.connection_id = connection_id.to_owned();
+            rec.sent_us = self.us_since_start(sent);
+            rec.ttfb_us = signed_us(sent, resp.header_end_at);
+            rec.ttlb_us = signed_us(sent, resp.body_end_at);
+            rec.arrival_us = self.us_since_start(resp.header_end_at);
+            let mut response = resp.head;
+            response.extend_from_slice(&resp.body);
+            rec.response = Some(response);
+            rec.error = None;
+        }
+        self.complete(job);
+    }
+
+    /// A retried gated HTTP/2 job would go out on an ordinary stream, without its gate.
+    fn retry_breaks_gate(&self, job: &Job) -> bool {
+        self.cfg.kind == EngineKind::Http2 && job.gate.is_some()
+    }
+
+    /// Puts back a job that the server never processed, without counting an attempt.
+    pub(crate) fn requeue(self: &Arc<Self>, mut job: Job) {
+        if self.is_cancelled() {
+            return;
+        }
+        if self.retry_breaks_gate(&job) {
+            return self.retry_or_fail(job, "not processed by the server".to_owned());
+        }
+        unreach_gate(&mut job);
+        self.queue.push_retry(job);
+    }
+
+    pub(crate) fn retry_or_fail(self: &Arc<Self>, mut job: Job, err: String) {
+        if self.is_cancelled() {
+            return;
+        }
+        job.attempts = job.attempts.saturating_add(1);
+        if self.retry_breaks_gate(&job) {
+            job.attempts = u32::MAX;
+        }
+        let id = lock(&job.record).id;
+        if job.attempts <= self.cfg.max_retries {
+            self.retries.fetch_add(1, Ordering::Relaxed);
+            eprintln!("Autorecovering error ({err}); retrying request {id}");
+            unreach_gate(&mut job);
+            self.queue.push_retry(job);
+            return;
+        }
+        self.perma_fails.fetch_add(1, Ordering::Relaxed);
+        eprintln!("Skipping word due to multiple failures: {id} ({err})");
+        if let Some(gate) = &job.gate
+            && !job.gate_reached
+        {
+            gate.report_ready_without_waiting();
+        }
+        {
+            let mut rec = lock(&job.record);
+            rec.error = Some(err);
+            rec.response = None;
+        }
+        self.complete(job);
+    }
+
+    pub(crate) fn cancel(&self, reason: &str) {
+        if self.is_finished() {
+            return;
+        }
+        eprintln!("{reason}");
+        self.run_state.store(STATE_CANCELLED, Ordering::SeqCst);
+        self.cancel.cancel();
+        self.queue.clear();
+        for gate in lock(&self.gates).values() {
+            lock(&gate.pending).clear();
+        }
+        self.outstanding.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn finish_summary(&self) {
+        let secs = self.start.elapsed().as_secs_f64();
+        let sent = self.sent.load(Ordering::Relaxed);
+        eprintln!("Completed run on {}", self.cfg.endpoint);
+        eprintln!(
+            "Sent {sent} requests over {} connections in {secs:.1} seconds",
+            self.connections.load(Ordering::Relaxed)
+        );
+        eprintln!(
+            "RPS: {:.0}",
+            if secs > 0.0 { sent as f64 / secs } else { 0.0 }
+        );
+    }
+
+    /// Opens a TCP connection to the endpoint, plus TLS for https. Returns the negotiated ALPN.
+    pub(crate) async fn connect(&self) -> Result<(BoxIo, Option<Vec<u8>>), String> {
+        let ep = &self.cfg.endpoint;
+        let tcp = tokio::time::timeout(
+            self.cfg.timeout,
+            TcpStream::connect((ep.host.as_str(), ep.port)),
+        )
+        .await
+        .map_err(|_| "connect timed out".to_owned())?
+        .map_err(|e| e.to_string())?;
+        let _ = tcp.set_nodelay(true);
+        let Some(tls) = &self.tls else {
+            return Ok((Box::new(tcp), None));
+        };
+        let name = kage_mitm::server_name_for_upstream("", &ep.host).map_err(|e| e.to_string())?;
+        let stream = tokio::time::timeout(
+            self.cfg.timeout,
+            TlsConnector::from(Arc::clone(tls)).connect(name, tcp),
+        )
+        .await
+        .map_err(|_| "TLS handshake timed out".to_owned())?
+        .map_err(|e| format!("TLS: {e}"))?;
+        let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+        Ok((Box::new(stream), alpn))
+    }
+}
+
+/// A job that reached its gate and must be sent again waits on the gate again.
+fn unreach_gate(job: &mut Job) {
+    if job.gate_reached
+        && let Some(gate) = &job.gate
+        && !gate.is_open()
+    {
+        gate.rewait();
+    }
+    job.gate_reached = false;
+}

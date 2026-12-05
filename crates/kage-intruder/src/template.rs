@@ -1,0 +1,195 @@
+//! Turning a request template and payloads into wire bytes.
+
+use crate::bytes::{find, wire_bytes};
+
+/// Upstream `Utils.normalizeLineEndings`: a request without any `\r\n` gets every `\n`
+/// replaced by `\r\n`. Returns whether anything changed.
+pub(crate) fn normalize_line_endings(raw: &[u8]) -> (Vec<u8>, bool) {
+    if find(raw, b"\r\n").is_some() || !raw.contains(&b'\n') {
+        return (raw.to_vec(), false);
+    }
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / 16);
+    for &b in raw {
+        if b == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    (out, true)
+}
+
+const RANDOM_MARKER: &str = "$randomplz";
+
+/// Replaces every case-insensitive `$randomplz` with one fresh 10-char `[a-z0-9]` value
+/// (the same value for every occurrence in `text`).
+pub(crate) fn substitute_random(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(RANDOM_MARKER) {
+        return text.to_owned();
+    }
+    let value = random_string(10, true);
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    // ASCII lowercasing keeps byte offsets, so positions in `lower` index `text`.
+    for (at, _) in lower.match_indices(RANDOM_MARKER) {
+        out.push_str(&text[last..at]);
+        out.push_str(&value);
+        last = at + RANDOM_MARKER.len();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// `len` random chars from `[a-z]`, plus `[0-9]` when `digits` is set.
+pub(crate) fn random_string(len: usize, digits: bool) -> String {
+    const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let alphabet = if digits { ALPHA } else { &ALPHA[..26] };
+    let mut raw = vec![0u8; len];
+    getrandom::fill(&mut raw).expect("OS random source");
+    raw.iter()
+        .map(|&b| char::from(alphabet[usize::from(b) % alphabet.len()]))
+        .collect()
+}
+
+/// Interleaves `words` into the `%s` markers of `template`, encodes it with [`wire_bytes`] and,
+/// when `fix_content_length` is set, rewrites an existing `Content-Length` to the body length.
+pub(crate) fn expand(
+    template: &str,
+    words: &[String],
+    fix_content_length: bool,
+) -> Result<Vec<u8>, String> {
+    let parts: Vec<&str> = template.split("%s").collect();
+    let markers = parts.len() - 1;
+    if markers != words.len() {
+        return Err(match (markers, words.len()) {
+            (0, _) => "The request has payloads specified, but no %s injection markers".to_owned(),
+            (_, 0) => "The request has a %s injection point, but no payloads specified".to_owned(),
+            (m, n) => format!("the request has {m} %s markers but {n} payloads"),
+        });
+    }
+    let mut text =
+        String::with_capacity(template.len() + words.iter().map(String::len).sum::<usize>());
+    for (i, part) in parts.iter().enumerate() {
+        text.push_str(part);
+        if let Some(word) = words.get(i) {
+            text.push_str(word);
+        }
+    }
+    let mut bytes = wire_bytes(&text);
+    if fix_content_length {
+        fix_length(&mut bytes);
+    }
+    Ok(bytes)
+}
+
+fn fix_length(bytes: &mut Vec<u8>) {
+    const NAME: &[u8] = b"Content-Length: ";
+    let Some(head_end) = find(bytes, b"\r\n\r\n") else {
+        return;
+    };
+    let body_len = bytes.len() - (head_end + 4);
+    let mut line_start = match find(&bytes[..head_end], b"\r\n") {
+        Some(i) => i + 2,
+        None => return,
+    };
+    while line_start <= head_end {
+        let line_end =
+            find(&bytes[line_start..head_end], b"\r\n").map_or(head_end, |i| line_start + i);
+        let line = &bytes[line_start..line_end];
+        let name_at = usize::from(line.first() == Some(&b' '));
+        if line[name_at..].starts_with(NAME) {
+            let value_at = line_start + name_at + NAME.len();
+            bytes.splice(value_at..line_end, body_len.to_string().into_bytes());
+            return;
+        }
+        line_start = line_end + 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn substitutes_one_marker() {
+        let out = expand("GET /?q=%s HTTP/1.1\r\nHost: a\r\n\r\n", &w(&["x"]), true).unwrap();
+        assert_eq!(out, b"GET /?q=x HTTP/1.1\r\nHost: a\r\n\r\n");
+    }
+
+    #[test]
+    fn payload_marker_stays_literal() {
+        let out = expand("a=%s&b", &w(&["%s"]), true).unwrap();
+        assert_eq!(out, b"a=%s&b");
+    }
+
+    #[test]
+    fn fixes_content_length() {
+        let out = expand(
+            "POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\nab%s",
+            &w(&["cde"]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out, b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nabcde");
+    }
+
+    #[test]
+    fn leaves_lowercase_or_disabled_length() {
+        let t = "POST / HTTP/1.1\r\ncontent-length: 1\r\n\r\nab%s";
+        assert_eq!(
+            expand(t, &w(&["cde"]), true).unwrap(),
+            b"POST / HTTP/1.1\r\ncontent-length: 1\r\n\r\nabcde"
+        );
+        let t = "POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\nab%s";
+        assert_eq!(
+            expand(t, &w(&["cde"]), false).unwrap(),
+            b"POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\nabcde"
+        );
+    }
+
+    #[test]
+    fn random_marker_uses_one_value_per_string() {
+        let out = substitute_random("$RandomPlz-$randomplz");
+        let (a, b) = out.split_once('-').unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 10);
+        assert!(
+            a.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
+            "{a}"
+        );
+        assert_eq!(substitute_random("plain"), "plain");
+    }
+
+    #[test]
+    fn count_mismatches() {
+        assert_eq!(
+            expand("GET /", &w(&["x"]), true).unwrap_err(),
+            "The request has payloads specified, but no %s injection markers"
+        );
+        assert_eq!(
+            expand("GET /%s", &[], true).unwrap_err(),
+            "The request has a %s injection point, but no payloads specified"
+        );
+        assert_eq!(
+            expand("GET /%s%s", &w(&["x"]), true).unwrap_err(),
+            "the request has 2 %s markers but 1 payloads"
+        );
+    }
+
+    #[test]
+    fn normalizes_bare_newlines() {
+        assert_eq!(
+            normalize_line_endings(b"a\nb\n\n"),
+            (b"a\r\nb\r\n\r\n".to_vec(), true)
+        );
+        assert_eq!(
+            normalize_line_endings(b"a\r\nb\n"),
+            (b"a\r\nb\n".to_vec(), false)
+        );
+    }
+}

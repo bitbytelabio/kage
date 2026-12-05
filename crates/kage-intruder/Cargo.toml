@@ -1,0 +1,38 @@
+[package]
+name = "kage-intruder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+description = "Turbo Intruder port: Rhai-scripted HTTP/1.1 and HTTP/2 request engines with gates and the single-packet attack"
+
+[dependencies]
+kage-hook = { workspace = true }
+kage-mitm = { workspace = true }
+rhai = { workspace = true, features = ["std", "sync", "serde", "no_module", "no_time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "logging", "tls12"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustls-pki-types = { workspace = true }
+tokio-util = { workspace = true }
+loona-hpack = { workspace = true }
+flate2 = { workspace = true }
+brotli-decompressor = { workspace = true }
+getrandom = { workspace = true }
+regex = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
+hyper = { workspace = true, features = ["server", "http2"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+
+[lints]
+workspace = true

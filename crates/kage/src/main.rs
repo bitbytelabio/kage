@@ -1,5 +1,6 @@
 //! `kage`: run the capture proxy standalone and read what it recorded.
 
+mod intruder;
 mod oast;
 
 use std::path::{Path, PathBuf};
@@ -48,6 +49,8 @@ enum Cmd {
     },
     /// Print an Interactsh probe domain and its out-of-band interactions until Ctrl-C.
     Oast(oast::OastArgs),
+    /// Run a Turbo Intruder-style Rhai attack script against an endpoint.
+    Intruder(intruder::IntruderArgs),
 }
 
 #[derive(clap::Args)]
@@ -149,6 +152,7 @@ async fn run(cli: Cli) -> CliResult {
         }
         Cmd::Har { cmd } => har(&cli.data, cmd),
         Cmd::Oast(args) => oast::run(args).await,
+        Cmd::Intruder(args) => intruder::run(&cli.data, args).await,
     }
 }
 

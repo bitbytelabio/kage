@@ -179,7 +179,7 @@ impl ServerCertVerifier for NoCertificateVerifier {
 }
 
 /// Builds a rustls `ClientConfig` (TLS 1.2/1.3 via `aws_lc_rs` per ADR-034).
-pub(crate) fn build_upstream_tls_config(
+pub fn build_upstream_tls_config(
     ssl_insecure: bool,
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<ClientConfig, ProxyError> {
@@ -209,7 +209,7 @@ pub(crate) fn build_upstream_tls_config(
 }
 
 /// Builds a `ServerName` for upstream TLS from SNI or target host (IP literals send no SNI).
-pub(crate) fn server_name_for_upstream(
+pub fn server_name_for_upstream(
     sni: &str,
     target_host: &str,
 ) -> Result<ServerName<'static>, ProxyError> {

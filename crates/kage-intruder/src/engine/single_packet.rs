@@ -1,0 +1,361 @@
+//! The single-packet attack: every gated HTTP/2 request goes out except its final frame, then
+//! all final frames leave in one write.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use super::http2::{FinalFrame, H2Conn};
+use super::{EngineCore, Job, lock};
+use crate::h2::frame;
+use crate::h2::hpack;
+use crate::h2::translate::to_h2;
+
+/// Sends `jobs` as one batch on a dedicated connection.
+pub(crate) async fn run_batch(core: Arc<EngineCore>, jobs: Vec<Job>) {
+    tokio::select! {
+        () = run(Arc::clone(&core), jobs) => {}
+        () = core.cancel.cancelled() => {}
+    }
+}
+
+fn fail_all(core: &Arc<EngineCore>, jobs: Vec<Job>, err: &str) {
+    for job in jobs {
+        core.retry_or_fail(job, err.to_owned());
+    }
+}
+
+async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
+    let conn = match H2Conn::open(&core).await {
+        Ok(c) => c,
+        Err(e) => return fail_all(&core, jobs, &e),
+    };
+    let shared = &conn.shared;
+    let mut seen = shared.settings_seen.subscribe();
+    let _ = tokio::time::timeout(core.cfg.timeout, seen.wait_for(|s| *s)).await;
+    let (max_concurrent, max_frame, closed, (mut conn_window, stream_window)) = {
+        let st = lock(&shared.state);
+        (
+            st.max_concurrent,
+            st.max_frame,
+            st.closed,
+            st.send_windows(),
+        )
+    };
+    if closed {
+        return fail_all(&core, jobs, "connection closed");
+    }
+    if jobs.len() > max_concurrent {
+        let err = format!("gate exceeds server SETTINGS_MAX_CONCURRENT_STREAMS ({max_concurrent})");
+        for mut job in jobs.split_off(max_concurrent) {
+            job.attempts = u32::MAX;
+            core.retry_or_fail(job, err.clone());
+        }
+    }
+
+    // Phase 1: everything but each request's final frame, in one write.
+    let mut phase1 = Vec::new();
+    let mut finals: BTreeMap<u64, Vec<(u32, Vec<u8>)>> = BTreeMap::new();
+    let mut id: u32 = 1;
+    for mut job in jobs {
+        let req = match to_h2(&job.bytes, &core.cfg.endpoint) {
+            Ok(r) => r,
+            Err(e) => {
+                job.attempts = u32::MAX;
+                core.retry_or_fail(job, e);
+                continue;
+            }
+        };
+        // Phase 1 and 2 bypass flow control, so every body must fit the windows up front.
+        let need = req.body.len() as i64;
+        if need > stream_window.min(conn_window) {
+            job.attempts = u32::MAX;
+            let err = format!(
+                "gated request body ({need} bytes) exceeds the server's flow-control window"
+            );
+            core.retry_or_fail(job, err);
+            continue;
+        }
+        conn_window -= need;
+        phase1.extend(frame::headers(
+            id,
+            &hpack::encode(&req.headers),
+            false,
+            max_frame,
+        ));
+        let held = match req.body.len() {
+            0 => 0,
+            n if core.cfg.fat_packet => (n - 1) % max_frame + 1,
+            _ => 1,
+        };
+        let (early, last) = req.body.split_at(req.body.len() - held);
+        for chunk in early.chunks(max_frame) {
+            phase1.extend(frame::data(id, chunk, false));
+        }
+        finals
+            .entry(job.delay_ms)
+            .or_default()
+            .push((id, frame::data(id, last, true)));
+        shared.register(id, job, req.body.len(), FinalFrame::Held);
+        id += 2;
+    }
+    if let Err(e) = shared.write(&phase1).await {
+        shared.fail_all(&format!("write: {e}"));
+        return;
+    }
+
+    if core.cfg.warm_local_connection {
+        let mut acked = std::pin::pin!(shared.ping_ack.notified());
+        acked.as_mut().enable();
+        if let Err(e) = shared.write(&frame::ping(*b"kageping", false)).await {
+            shared.fail_all(&format!("write: {e}"));
+            return;
+        }
+        if tokio::time::timeout(core.cfg.timeout, acked).await.is_err() {
+            eprintln!("PING warm-up timed out; sending anyway");
+        }
+    }
+
+    // Phase 2: the final frames, one write per delay group.
+    let start = Instant::now();
+    for (delay, group) in finals {
+        if delay > 0 {
+            tokio::time::sleep_until((start + Duration::from_millis(delay)).into()).await;
+        }
+        let bytes: Vec<u8> = group.iter().flat_map(|(_, f)| f.iter().copied()).collect();
+        if let Err(e) = shared.write(&bytes).await {
+            shared.fail_all(&format!("write: {e}"));
+            return;
+        }
+        let sent = Instant::now();
+        for (id, _) in group {
+            core.sent.fetch_add(1, Ordering::Relaxed);
+            shared.mark_sent(id, sent);
+        }
+    }
+    shared.wait_until(|st| st.in_flight() == 0).await;
+    // Streams registered while the connection was closing are still here.
+    shared.fail_all("connection closed");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::h2::frame::{self, Frame};
+    use crate::h2::hpack;
+    use crate::{RunConfig, run};
+
+    /// What one server `read()` held: whether the PING ACK had been written before it, and the
+    /// (stream, payload length) of every END_STREAM frame completed in it.
+    type ReadLog = Vec<(bool, Vec<(u32, usize)>)>;
+
+    /// When the test server answers a stream.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Answer {
+        /// On its END_STREAM frame.
+        AtEnd,
+        /// On its HEADERS frame, followed by RST_STREAM(NO_ERROR), as hyper/h2 does.
+        EarlyThenReset,
+    }
+
+    struct Logged {
+        endpoint: String,
+        reads: Arc<Mutex<ReadLog>>,
+        /// Request HEADERS frames received, retries included.
+        requests: Arc<AtomicUsize>,
+    }
+
+    async fn h2c_logging_server(answer: Answer) -> Logged {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let log = Arc::new(Mutex::new(ReadLog::new()));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let l = Arc::clone(&log);
+        let r = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let l = Arc::clone(&l);
+                let r = Arc::clone(&r);
+                tokio::spawn(async move {
+                    let mut preface = [0u8; 24];
+                    if tcp.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    let hello = frame::settings(&[(frame::SETTINGS_MAX_CONCURRENT_STREAMS, 100)]);
+                    if tcp.write_all(&hello).await.is_err() {
+                        return;
+                    }
+                    let mut buf = Vec::new();
+                    let mut chunk = vec![0u8; 64 * 1024];
+                    let mut ping_acked = false;
+                    loop {
+                        let n = match tcp.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        let acked_before = ping_acked;
+                        let mut ended = Vec::new();
+                        let mut out = Vec::new();
+                        while let Some(Frame {
+                            kind,
+                            flags,
+                            stream,
+                            payload,
+                            ..
+                        }) = frame::parse(&mut buf)
+                        {
+                            match kind {
+                                frame::SETTINGS if flags & frame::ACK == 0 => {
+                                    out.extend(frame::settings_ack())
+                                }
+                                frame::PING if flags & frame::ACK == 0 => {
+                                    let p: [u8; 8] =
+                                        payload.as_slice().try_into().expect("8-byte PING");
+                                    out.extend(frame::ping(p, true));
+                                    ping_acked = true;
+                                }
+                                frame::HEADERS | frame::DATA => {
+                                    let block = hpack::encode(&[(b":status", b"200")]);
+                                    if kind == frame::HEADERS {
+                                        r.fetch_add(1, Ordering::SeqCst);
+                                        if answer == Answer::EarlyThenReset {
+                                            out.extend(frame::headers(
+                                                stream, &block, true, 16_384,
+                                            ));
+                                            out.extend(frame::rst_stream(stream, 0));
+                                        }
+                                    }
+                                    if flags & frame::END_STREAM != 0 {
+                                        ended.push((stream, payload.len()));
+                                        if answer == Answer::AtEnd {
+                                            out.extend(frame::headers(
+                                                stream, &block, true, 16_384,
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !ended.is_empty() {
+                            l.lock().unwrap().push((acked_before, ended));
+                        }
+                        if tcp.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Logged {
+            endpoint: format!("http://{addr}"),
+            reads: log,
+            requests,
+        }
+    }
+
+    async fn race(request: &str) -> (Vec<crate::TableRow>, ReadLog) {
+        let (rows, reads, _) = race_with(request, Answer::AtEnd).await;
+        (rows, reads)
+    }
+
+    async fn race_with(request: &str, answer: Answer) -> (Vec<crate::TableRow>, ReadLog, usize) {
+        let server = h2c_logging_server(answer).await;
+        let cfg = RunConfig {
+            script: include_str!("../../scripts/race-single-packet-attack.rhai").to_owned(),
+            request: request.as_bytes().to_vec(),
+            endpoint: server.endpoint,
+            base_input: String::new(),
+            on_table_add: None,
+        };
+        let rt = tokio::runtime::Handle::current();
+        let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+            .await
+            .expect("script thread")
+            .expect("run");
+        assert_eq!(out.script_error, None);
+        let reads = server.reads.lock().unwrap().clone();
+        (out.rows, reads, server.requests.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn early_answer_then_reset_keeps_response() {
+        let (rows, _, requests) =
+            race_with("GET / HTTP/1.1\r\nHost: t\r\n\r\n", Answer::EarlyThenReset).await;
+        assert_eq!(rows.len(), 20);
+        assert!(
+            rows.iter().all(|r| r.status == 200 && r.error.is_none()),
+            "{rows:?}"
+        );
+        assert_eq!(requests, 20, "no request may be sent twice");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bodies_beyond_flow_control_window_fail_without_retry() {
+        let body = "a".repeat(20_000);
+        let req = format!("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 20000\r\n\r\n{body}");
+        let (rows, _, requests) = race_with(&req, Answer::AtEnd).await;
+        assert_eq!(rows.len(), 20);
+        // The default 65535-byte connection window fits three 20000-byte bodies.
+        let ok = rows.iter().filter(|r| r.status == 200).count();
+        assert_eq!(ok, 3, "{rows:?}");
+        assert!(rows.iter().filter(|r| r.status != 200).all(|r| {
+            r.error
+                .as_deref()
+                .is_some_and(|e| e.contains("flow-control window"))
+        }));
+        assert_eq!(requests, 3, "requests that don't fit are never sent");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gated_gets_end_in_one_read_after_ping() {
+        let (rows, reads) = race("GET / HTTP/1.1\r\nHost: t\r\n\r\n").await;
+        assert_eq!(rows.len(), 20);
+        assert!(rows.iter().all(|r| r.status == 200), "{rows:?}");
+        assert_eq!(
+            reads.len(),
+            1,
+            "END_STREAM frames spread over reads: {reads:?}"
+        );
+        let (acked_before, ended) = &reads[0];
+        assert!(
+            acked_before,
+            "final frames arrived before the PING ACK was written"
+        );
+        assert_eq!(ended.len(), 20);
+        assert!(ended.iter().all(|&(_, len)| len == 0), "{ended:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gated_posts_hold_one_body_byte() {
+        let (rows, reads) =
+            race("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nhello").await;
+        assert_eq!(rows.len(), 20);
+        assert!(rows.iter().all(|r| r.status == 200), "{rows:?}");
+        assert_eq!(
+            reads.len(),
+            1,
+            "END_STREAM frames spread over reads: {reads:?}"
+        );
+        assert!(
+            reads[0].0,
+            "final frames arrived before the PING ACK was written"
+        );
+        assert_eq!(reads[0].1.len(), 20);
+        assert!(
+            reads[0].1.iter().all(|&(_, len)| len == 1),
+            "{:?}",
+            reads[0].1
+        );
+    }
+}

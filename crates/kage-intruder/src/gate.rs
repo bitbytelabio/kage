@@ -1,0 +1,83 @@
+//! Port of upstream `Floodgate`: requests on a gate send all but their last byte (threaded) or
+//! their final frame (HTTP/2), then go out together once the gate opens.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use tokio::sync::watch;
+
+use crate::engine::Job;
+
+pub(crate) struct Gate {
+    /// Requests that have not reached the gate yet; starts at 1 for the first request.
+    remaining: AtomicUsize,
+    /// Requests queued on the gate.
+    requests: AtomicUsize,
+    opening: AtomicBool,
+    open: watch::Sender<bool>,
+    /// Gated HTTP/2 jobs, sent as one single-packet batch when the gate opens.
+    pub(crate) pending: Mutex<Vec<Job>>,
+}
+
+impl Gate {
+    pub(crate) fn new() -> Gate {
+        Gate {
+            remaining: AtomicUsize::new(1),
+            requests: AtomicUsize::new(1),
+            opening: AtomicBool::new(false),
+            open: watch::Sender::new(false),
+            pending: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn add_waiter(&self) {
+        self.remaining.fetch_add(1, Ordering::SeqCst);
+        self.requests.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Puts back a request that reached the gate but has to be sent again.
+    pub(crate) fn rewait(&self) {
+        self.remaining.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn report_ready_without_waiting(&self) {
+        let _ = self
+            .remaining
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
+
+    /// Counts this request as ready and waits for the gate to open. Returns at once, without
+    /// counting, when the gate is already open.
+    pub(crate) async fn wait_for_go(&self) {
+        if self.is_open() {
+            return;
+        }
+        let mut rx = self.open.subscribe();
+        self.report_ready_without_waiting();
+        let _ = rx.wait_for(|open| *open).await;
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        *self.open.borrow()
+    }
+
+    pub(crate) fn is_opening(&self) -> bool {
+        self.opening.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_opening(&self) {
+        self.opening.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn open(&self) {
+        self.open.send_replace(true);
+    }
+}

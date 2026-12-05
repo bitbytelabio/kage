@@ -35,5 +35,6 @@ pub use flow::{
 pub use sse::{MAX_SSE_BUFFER, SseParser, parse_sse_event};
 pub use upstream::{
     BoxUpstreamIo, PrefixedStream, UpstreamIo, UpstreamProxyFn, UpstreamRequestInfo,
-    dial_http_connect_upstream, dial_socks5_upstream, dial_upstream,
+    build_upstream_tls_config, dial_http_connect_upstream, dial_socks5_upstream, dial_upstream,
+    server_name_for_upstream,
 };

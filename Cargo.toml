@@ -18,6 +18,7 @@ kage-rewrite = { path = "crates/kage-rewrite" }
 kage-hook = { path = "crates/kage-hook" }
 kage-capture = { path = "crates/kage-capture" }
 kage-oast = { path = "crates/kage-oast" }
+kage-intruder = { path = "crates/kage-intruder" }
 
 # third-party
 aes = "0.9"
@@ -38,6 +39,7 @@ http-body-util = "0.1"
 hyper = "1.13"
 hyper-util = "0.1"
 infer = "0.19"
+loona-hpack = "0.4.3"
 nix = { version = "0.32", default-features = false }
 pem = "3"
 percent-encoding = "2.3.2"

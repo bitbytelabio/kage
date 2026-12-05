@@ -1,0 +1,72 @@
+//! Turbo Intruder ported to Rust, scripted in [Rhai](https://rhai.rs) instead of Python.
+//!
+//! Derived from PortSwigger Turbo Intruder (AGPL-3.0); see `NOTICE`.
+//!
+//! A script defines `fn queue_requests(target, wordlists)` and
+//! `fn handle_response(req, interesting)`, and optionally `fn completed(requests)` (called with
+//! every row once all engines finished) and `fn decorators()`. Top-level statements run once,
+//! before `queue_requests`. [`run`] runs a script to the end and returns the table rows.
+//!
+//! `table`, `target` and `wordlists` are reserved names visible everywhere, functions included:
+//!
+//! - `target.req` (the base request, Latin-1 text), `target.raw_req` (BLOB), `target.endpoint`,
+//!   `target.base_input`;
+//! - `wordlists.observed_words` and `wordlists.clipboard` (always empty), and
+//!   `wordlists.bruteforce.generate(seed, count)`, returning `#{ next, words }`;
+//! - `table.add(req)` adds a request to the results.
+//!
+//! `request_engine(#{ endpoint: ..., ... })` (or `request_engine(endpoint)`) creates an engine.
+//! Options: `engine` (`"threaded"` or `"http2"`), `concurrent_connections`,
+//! `requests_per_connection`, `pipeline`, `max_queue_size`, `timeout`,
+//! `max_retries_per_request`, `idle_timeout`, `callback`, `read_callback` (threaded),
+//! `read_size`, `resume_ssl`, `auto_start`, `explode_on_early_read`, `warm_local_connection`,
+//! `fat_packet` and `verify_certificates`. An engine has:
+//!
+//! - `queue(template)`, `queue(template, payloads)`, `queue(template, payloads, opts)`: each
+//!   `%s` in `template` takes one payload, and `$randomplz` a fresh random value. Options:
+//!   `learn`, `callback`, `gate`, `label`, `pause_before`, `pause_time`, `pause_marker`
+//!   (threaded), `delay` (gated HTTP/2) and `fix_content_length`;
+//! - `open_gate(name)`: a threaded gate sends every request's last byte together; an HTTP/2
+//!   gate sends its requests as one single-packet attack;
+//! - `start()`, `complete()`, `complete(timeout)`, `cancel()`, `apply_setting("ignore_length",
+//!   bool)`, and callback-shared state through `state(key)`, `set_state(key, value)` and
+//!   `user_state`.
+//!
+//! A `Request` (`req`) has `id`, `status` (`code`), `length`, `word_count`, `line_count`,
+//! `response`, `response_text`, `response_bytes`, `request`, `request_bytes`, `label` (also
+//! settable), `words`, `time` (`ttfb`), `ttlb`, `arrival` (microseconds), `connection_id`,
+//! `interesting`, `error`, `gate` and `engine`.
+//!
+//! `decorators()` returns a map filtering what reaches `handle_response`: `match_status`,
+//! `filter_status`, `match_size`, `filter_size`, `match_word_count`, `filter_word_count`,
+//! `match_line_count`, `filter_line_count` (an int or an array of ints), the `*_size_range`,
+//! `*_word_count_range` and `*_line_count_range` variants (`[min, max]`), `match_regex` and
+//! `filter_regex` (anchored at the start of the response, case-insensitive), and
+//! `unique_size`, `unique_word_count`, `unique_line_count` (instances per status and value).
+//!
+//! Helpers: `queue_forever(engine, template)`, `randstr()`, `randstr(len)`,
+//! `randstr(len, allow_digits)`, `mean(array)`, `stddev(array)`, `sleep(ms)` (callbacks keep
+//! running), `read_lines(path)` (lazy line iterator), `read_file(path)`, plus the `kage-hook`
+//! helpers (`regex_*`, `json_*`, `base64*`, `hex_*`, `url_*`, `query_*`, `sha256*`,
+//! `hmac_sha256*`).
+
+#![forbid(unsafe_code)]
+
+mod bruteforce;
+mod bytes;
+mod endpoint;
+mod engine;
+mod error;
+mod filters;
+mod fingerprint;
+mod gate;
+mod h2;
+mod http1;
+mod record;
+mod script;
+mod template;
+
+pub use error::Error;
+pub use http1::split_message;
+pub use record::TableRow;
+pub use script::{RunConfig, RunOutcome, TableSink, run};

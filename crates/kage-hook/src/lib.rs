@@ -42,3 +42,9 @@ mod tests;
 pub use error::{CompileError, RunError};
 pub use message::{Headers, Request, Response};
 pub use program::{MAX_SOURCE_BYTES, Phase, Program};
+
+/// Registers the helper functions hooks get besides Rhai's own (`regex_*`, `json_*`,
+/// `base64*`, `hex_*`, `url_*`, `query_*`, `sha256*`, `hmac_sha256*`) on another engine.
+pub fn register_stdlib(engine: &mut rhai::Engine) {
+    stdlib::register(engine)
+}
