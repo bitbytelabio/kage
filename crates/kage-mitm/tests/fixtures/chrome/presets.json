@@ -1,0 +1,3383 @@
+[
+ {
+  "id": "cffd2cf1-c120-4561-9ecc-44aed3e2176b",
+  "key": "TLS_CHROME_130_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "130",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_130_MACOS_10_15_7",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    11,
+    10,
+    16,
+    23,
+    5,
+    0,
+    45,
+    43,
+    65281,
+    35,
+    18,
+    17513,
+    65037,
+    13,
+    51,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     3,
+     1000
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ],
+    [
+     51898,
+     3641171202
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language"
+  ]
+ },
+ {
+  "id": "6125808d-ccc4-4f4b-9b26-e0c7abd3b279",
+  "key": "TLS_CHROME_131",
+  "product": "chrome",
+  "platform": "windows",
+  "version": "131",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_131",
+  "cross_check": "https://raw.githubusercontent.com/lexiforest/curl-impersonate/5e02a2bc11a4e860df5513388dbac4ec3a870755/tests/signatures/chrome_131.0.6778.86.yaml",
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    45,
+    10,
+    23,
+    35,
+    27,
+    16,
+    18,
+    13,
+    17513,
+    65037,
+    11,
+    51,
+    65281,
+    5,
+    0,
+    43,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "cache-control",
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "5759d36b-38b6-4141-8b9e-c89d7be00ab2",
+  "key": "TLS_CHROME_133",
+  "product": "chrome",
+  "platform": "windows",
+  "version": "133",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_133",
+  "cross_check": "https://raw.githubusercontent.com/lexiforest/curl-impersonate/5e02a2bc11a4e860df5513388dbac4ec3a870755/tests/signatures/chrome_133.0.6943.55.yaml",
+  "disputed": true,
+  "dispute": [
+   "cipher_suites differ: [4867, 4865, 4866, 52393, 52392, 49195, 49199, 49196, 49200, 49171, 49172, 156, 157, 47, 53] vs [4865, 4866, 4867, 49195, 49199, 49196, 49200, 52393, 52392, 49171, 49172, 156, 157, 47, 53]"
+  ],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4867,
+    4865,
+    4866,
+    52393,
+    52392,
+    49195,
+    49199,
+    49196,
+    49200,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    11,
+    17613,
+    27,
+    16,
+    23,
+    10,
+    43,
+    65281,
+    5,
+    35,
+    0,
+    65037,
+    45,
+    51,
+    18,
+    13,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "de2cd45c-ad7b-4eed-b590-94c9ef19a483",
+  "key": "TLS_CHROME_135",
+  "product": "chrome",
+  "platform": "windows",
+  "version": "135",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_135",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    0,
+    35,
+    18,
+    13,
+    16,
+    5,
+    43,
+    27,
+    10,
+    23,
+    45,
+    51,
+    65281,
+    17613,
+    11,
+    65037,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "dnt",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "726e01cd-2666-4430-89ea-09b91015a28b",
+  "key": "TLS_CHROME_138",
+  "product": "chrome",
+  "platform": "windows",
+  "version": "138",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_138",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    23,
+    5,
+    17613,
+    11,
+    27,
+    10,
+    35,
+    45,
+    18,
+    51,
+    13,
+    0,
+    65281,
+    16,
+    43,
+    65037,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "7430b911-f64b-4b87-9b89-96276a58bc80",
+  "key": "TLS_CHROME_140",
+  "product": "chrome",
+  "platform": "windows",
+  "version": "140",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_140",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    35,
+    0,
+    45,
+    23,
+    5,
+    65037,
+    18,
+    17613,
+    10,
+    13,
+    11,
+    51,
+    27,
+    16,
+    65281,
+    43
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "6125808d-ccc4-4f4b-9b26-e0c7abd3b279",
+  "key": "TLS_CHROME_141",
+  "product": "chrome",
+  "platform": "windows",
+  "version": "141",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_141",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    45,
+    10,
+    23,
+    35,
+    27,
+    16,
+    18,
+    13,
+    17613,
+    65037,
+    11,
+    51,
+    65281,
+    5,
+    0,
+    43,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "cache-control",
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "19cf3130-8505-465e-a71d-78aae3a8b594",
+  "key": "TLS_CHROME_141_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "141",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_141_MACOS_10_15_7",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    43,
+    35,
+    65281,
+    18,
+    5,
+    0,
+    51,
+    27,
+    17613,
+    65037,
+    45,
+    13,
+    10,
+    16,
+    23,
+    11,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority",
+   "origin"
+  ]
+ },
+ {
+  "id": "chrome142-macos-10-15-7",
+  "key": "TLS_CHROME_142_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "142",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_142_MACOS_10_15_7",
+  "cross_check": "https://raw.githubusercontent.com/lexiforest/curl-impersonate/5e02a2bc11a4e860df5513388dbac4ec3a870755/tests/signatures/chrome_142.0.7444.176.yaml",
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    51,
+    18,
+    65281,
+    16,
+    5,
+    23,
+    45,
+    43,
+    0,
+    17613,
+    35,
+    10,
+    27,
+    65037,
+    11,
+    13,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "TLS_CHROME_143_MACOS_15_05",
+  "key": "TLS_CHROME_143_MACOS_15_05",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "143",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_143_MACOS_15_05",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    27,
+    11,
+    10,
+    13,
+    0,
+    16,
+    23,
+    17613,
+    51,
+    43,
+    65037,
+    45,
+    18,
+    35,
+    5,
+    65281,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "user-agent",
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "TLS_CHROME_144_MACOS_10_15_7",
+  "key": "TLS_CHROME_144_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "144",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_144_MACOS_10_15_7",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    23,
+    27,
+    13,
+    17613,
+    65037,
+    16,
+    5,
+    10,
+    0,
+    51,
+    43,
+    45,
+    65281,
+    11,
+    18,
+    35,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "TLS_CHROME_149_0_7827_197_MACOS_10_15_7",
+  "key": "TLS_CHROME_149_0_7827_197_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "149.0.7827.197",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_149_0_7827_197_MACOS_10_15_7",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    18,
+    43,
+    35,
+    16,
+    11,
+    17613,
+    13,
+    5,
+    65037,
+    27,
+    10,
+    23,
+    45,
+    0,
+    65281,
+    51,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "tls.peet.ws-chrome-152-macos",
+  "key": "TLS_CHROME_152_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "152",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_152_MACOS_10_15_7",
+  "cross_check": "https://raw.githubusercontent.com/lexiforest/curl-impersonate/5e02a2bc11a4e860df5513388dbac4ec3a870755/tests/signatures/chrome152.yaml",
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    45,
+    17613,
+    13,
+    43,
+    10,
+    0,
+    51764,
+    18,
+    51,
+    35,
+    27,
+    11,
+    5,
+    65281,
+    16,
+    65037,
+    23,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    2570,
+    2308,
+    2309,
+    2310,
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [
+    1
+   ],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": "CIOaZIybLQEJCIOaZIybLQESBYLfEwIUCIOaZIybLQEHBYLfEwIOCIOaZIybLQEIBYLfEwIBBNZ5CQoIg5pkjJstARME1nkJBwTWeQkNBYLfEwIGBYLfEwIPBNZ5CQgFgt8TAhIE1nkJBQiDmmSMmy0BCgTWeQkMCIOaZIybLQENBYLfEwITBNZ5CQsIg5pkjJstAQsE1nkJDwTWeQkEBNZ5CQEE1nkJBgiDmmSMmy0BDAWC3xMCDQ=="
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "tls.peet.ws-chrome-153-macos",
+  "key": "TLS_CHROME_153_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "153",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_153_MACOS_10_15_7",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    65281,
+    27,
+    10,
+    11,
+    0,
+    35,
+    65037,
+    5,
+    51764,
+    43,
+    17613,
+    23,
+    45,
+    51,
+    16,
+    13,
+    18,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    2570,
+    2308,
+    2309,
+    2310,
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [
+    1
+   ],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": "BYLfEwIGBNZ5CQQFgt8TAhME1nkJCAiDmmSMmy0BEgTWeQkKBNZ5CQcE1nkJCwiDmmSMmy0BCAWC3xMCDwWC3xMCFAWC3xMCDgTWeQkFBYLfEwISCIOaZIybLQEJBNZ5CQYFgt8TAgEIg5pkjJstAQwIg5pkjJstARMIg5pkjJstAQcIg5pkjJstAQoFgt8TAg0E1nkJDAiDmmSMmy0BDQTWeQkBBNZ5CQ0Ig5pkjJstAQsE1nkJDw=="
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "tls.peet.ws-chrome-154-macos",
+  "key": "TLS_CHROME_154_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "154",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_154_MACOS_10_15_7",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    65037,
+    11,
+    17613,
+    51,
+    10,
+    23,
+    51764,
+    45,
+    27,
+    18,
+    16,
+    43,
+    13,
+    65281,
+    0,
+    35,
+    5,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    2570,
+    2308,
+    2309,
+    2310,
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [
+    1
+   ],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": "BYLfEwIBBYLfEwIGBYLfEwINBYLfEwIOBYLfEwIPBYLfEwISBYLfEwITBYLfEwIUCIOaZIybLQEHCIOaZIybLQEICIOaZIybLQEJCIOaZIybLQEKCIOaZIybLQELCIOaZIybLQEMCIOaZIybLQENCIOaZIybLQESCIOaZIybLQETBNZ5CQEE1nkJBATWeQkFBNZ5CQYE1nkJBwTWeQkIBNZ5CQoE1nkJCwTWeQkMBNZ5CQ0E1nkJDw=="
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "tls.peet.ws-chrome-155-macos",
+  "key": "TLS_CHROME_155_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "155",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_155_MACOS_10_15_7",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    11,
+    27,
+    45,
+    17613,
+    5,
+    51,
+    51764,
+    43,
+    23,
+    10,
+    65281,
+    0,
+    16,
+    35,
+    13,
+    65037,
+    18,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    2570,
+    2308,
+    2309,
+    2310,
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [
+    1
+   ],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": "BYLfEwIBBYLfEwIGBYLfEwINBYLfEwIOBYLfEwIPBYLfEwISBYLfEwITBYLfEwIUCIOaZIybLQEHCIOaZIybLQEICIOaZIybLQEJCIOaZIybLQEKCIOaZIybLQELCIOaZIybLQEMCIOaZIybLQENCIOaZIybLQESCIOaZIybLQETBNZ5CQEE1nkJBATWeQkFBNZ5CQYE1nkJBwTWeQkIBNZ5CQoE1nkJCwTWeQkMBNZ5CQ0E1nkJDw=="
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "tls.peet.ws-chrome-156-macos",
+  "key": "TLS_CHROME_156_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "156",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_156_MACOS_10_15_7",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    18,
+    5,
+    10,
+    51764,
+    45,
+    65281,
+    0,
+    13,
+    51,
+    23,
+    65037,
+    16,
+    27,
+    35,
+    17613,
+    11,
+    43,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    2570,
+    2308,
+    2309,
+    2310,
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [
+    1
+   ],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": "BYLfEwIBBYLfEwIGBYLfEwINBYLfEwIOBYLfEwIPBYLfEwISBYLfEwITBYLfEwIUCIOaZIybLQEHCIOaZIybLQEICIOaZIybLQEJCIOaZIybLQEKCIOaZIybLQELCIOaZIybLQEMCIOaZIybLQENCIOaZIybLQESCIOaZIybLQETBNZ5CQEE1nkJBATWeQkFBNZ5CQYE1nkJBwTWeQkIBNZ5CQoE1nkJCwTWeQkMBNZ5CQ0E1nkJDw=="
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "tls.peet.ws-chrome-157-macos",
+  "key": "TLS_CHROME_157_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "157",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_157_MACOS_10_15_7",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    43,
+    0,
+    27,
+    45,
+    18,
+    10,
+    16,
+    35,
+    65037,
+    65281,
+    13,
+    5,
+    23,
+    51764,
+    17613,
+    51,
+    11,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    2570,
+    2308,
+    2309,
+    2310,
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [
+    1
+   ],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": "BYLfEwIBBYLfEwIGBYLfEwINBYLfEwIOBYLfEwIPBYLfEwISBYLfEwITBYLfEwIUCIOaZIybLQEHCIOaZIybLQEICIOaZIybLQEJCIOaZIybLQEKCIOaZIybLQELCIOaZIybLQEMCIOaZIybLQENCIOaZIybLQESCIOaZIybLQETBNZ5CQEE1nkJBATWeQkFBNZ5CQYE1nkJBwTWeQkIBNZ5CQoE1nkJCwTWeQkMBNZ5CQ0E1nkJDw=="
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "tls.peet.ws-chrome-158-macos",
+  "key": "TLS_CHROME_158_MACOS_10_15_7",
+  "product": "chrome",
+  "platform": "macos",
+  "version": "158",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_CHROME_158_MACOS_10_15_7",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    51,
+    65037,
+    13,
+    5,
+    0,
+    16,
+    35,
+    10,
+    43,
+    45,
+    18,
+    17613,
+    11,
+    51764,
+    27,
+    23,
+    65281,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    2570,
+    2308,
+    2309,
+    2310,
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [
+    1
+   ],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": "BYLfEwIBBYLfEwIGBYLfEwINBYLfEwIOBYLfEwIPBYLfEwISBYLfEwITBYLfEwIUCIOaZIybLQEHCIOaZIybLQEICIOaZIybLQEJCIOaZIybLQEKCIOaZIybLQELCIOaZIybLQEMCIOaZIybLQENCIOaZIybLQESCIOaZIybLQETBNZ5CQEE1nkJBATWeQkFBNZ5CQYE1nkJBwTWeQkIBNZ5CQoE1nkJCwTWeQkMBNZ5CQ0E1nkJDw=="
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "3122d7de-081b-44d0-b68d-8ac227d3fcb7",
+  "key": "TLS_EDGE_131",
+  "product": "edge",
+  "platform": "windows",
+  "version": "131",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_EDGE_131",
+  "cross_check": "https://raw.githubusercontent.com/lexiforest/curl-impersonate/5e02a2bc11a4e860df5513388dbac4ec3a870755/tests/signatures/chrome_131.0.6778.86.yaml",
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    65281,
+    17513,
+    13,
+    65037,
+    43,
+    5,
+    35,
+    16,
+    11,
+    10,
+    23,
+    51,
+    0,
+    18,
+    45,
+    27,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "cache-control",
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "e30f906e-1b5c-4d6c-8b8a-6255dcf85809",
+  "key": "TLS_EDGE_141",
+  "product": "edge",
+  "platform": "windows",
+  "version": "141",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_EDGE_141",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    65281,
+    17613,
+    13,
+    65037,
+    43,
+    5,
+    35,
+    16,
+    11,
+    10,
+    23,
+    51,
+    0,
+    18,
+    45,
+    27,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "cache-control",
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "TLS_EDGE_144_MACOS_10_15_7",
+  "key": "TLS_EDGE_144_MACOS_10_15_7",
+  "product": "edge",
+  "platform": "macos",
+  "version": "144",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_EDGE_144_MACOS_10_15_7",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    0,
+    5,
+    23,
+    65281,
+    11,
+    65037,
+    45,
+    13,
+    16,
+    17613,
+    18,
+    35,
+    51,
+    43,
+    10,
+    27
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "TLS_EDGE_150_MACOS_10_15_7",
+  "key": "TLS_EDGE_150_MACOS_10_15_7",
+  "product": "edge",
+  "platform": "macos",
+  "version": "150",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_EDGE_150_MACOS_10_15_7",
+  "cross_check": "https://raw.githubusercontent.com/lexiforest/curl-impersonate/5e02a2bc11a4e860df5513388dbac4ec3a870755/tests/signatures/chrome_150.0.7871.127_macOS.yaml",
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    35,
+    10,
+    18,
+    0,
+    51,
+    65281,
+    11,
+    45,
+    43,
+    23,
+    65037,
+    16,
+    27,
+    5,
+    13,
+    17613
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    2308,
+    2309,
+    2310,
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "5b5d0b31-9b46-44b6-8688-24013b0609d0",
+  "key": "TLS_OPR_109",
+  "product": "opera",
+  "platform": "windows",
+  "version": "109",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_OPR_109",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    65037,
+    23,
+    0,
+    51,
+    65281,
+    16,
+    45,
+    35,
+    17513,
+    5,
+    18,
+    11,
+    43,
+    27,
+    10,
+    13,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language"
+  ]
+ },
+ {
+  "id": "fb90405e-80a6-422f-b1c4-36f12f4dfe1f",
+  "key": "TLS_OPR_110",
+  "product": "opera",
+  "platform": "windows",
+  "version": "110",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_OPR_110",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    65037,
+    18,
+    27,
+    65281,
+    43,
+    11,
+    0,
+    13,
+    51,
+    10,
+    45,
+    17513,
+    5,
+    35,
+    23,
+    16,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    25497,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ },
+ {
+  "id": "9b007218-185c-4565-9419-acb137bbdb66",
+  "key": "TLS_OPR_116",
+  "product": "opera",
+  "platform": "windows",
+  "version": "116",
+  "source": "https://raw.githubusercontent.com/lingulingo/tlsprint/b1c0b5f08cfe9884b71b6478ade3fde8739bacf5/preset/data/registry.json#TLS_OPR_116",
+  "cross_check": null,
+  "disputed": false,
+  "dispute": [],
+  "tls": {
+   "legacy_version": 771,
+   "cipher_suites": [
+    4865,
+    4866,
+    4867,
+    49195,
+    49199,
+    49196,
+    49200,
+    52393,
+    52392,
+    49171,
+    49172,
+    156,
+    157,
+    47,
+    53
+   ],
+   "extensions": [
+    0,
+    45,
+    43,
+    5,
+    65281,
+    65037,
+    51,
+    17513,
+    27,
+    16,
+    10,
+    18,
+    23,
+    35,
+    11,
+    13,
+    41
+   ],
+   "supported_groups": [
+    2570,
+    4588,
+    29,
+    23,
+    24
+   ],
+   "supported_versions": [
+    2570,
+    772,
+    771
+   ],
+   "signature_algorithms": [
+    1027,
+    2052,
+    1025,
+    1283,
+    2053,
+    1281,
+    2054,
+    1537
+   ],
+   "psk_key_exchange_modes": [],
+   "cert_compression": [
+    2
+   ],
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "trust_anchors_b64": null
+  },
+  "http2": {
+   "settings": [
+    [
+     1,
+     65536
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     4,
+     6291456
+    ],
+    [
+     6,
+     262144
+    ]
+   ],
+   "window_update": 15663105,
+   "pseudo_header_order": [
+    ":method",
+    ":authority",
+    ":scheme",
+    ":path"
+   ],
+   "header_priority": {
+    "stream_dep": 0,
+    "exclusive": true,
+    "weight": 255
+   }
+  },
+  "header_order": [
+   "sec-ch-ua",
+   "sec-ch-ua-mobile",
+   "sec-ch-ua-platform",
+   "upgrade-insecure-requests",
+   "user-agent",
+   "accept",
+   "sec-fetch-site",
+   "sec-fetch-mode",
+   "sec-fetch-user",
+   "sec-fetch-dest",
+   "accept-encoding",
+   "accept-language",
+   "priority"
+  ]
+ }
+]

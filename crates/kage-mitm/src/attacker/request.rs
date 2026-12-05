@@ -8,7 +8,7 @@ use hyper::body::{Body as HyperBody, Incoming};
 use hyper_util::rt::TokioIo;
 use tokio_rustls::TlsConnector;
 
-use super::body::HttpBody;
+use super::body::{HttpBody, RecvBody};
 use super::response::is_upstream_close;
 use super::{H1Slot, ProxyCore, UpstreamTransport};
 use crate::connection::{ConnContext, ServerConn};
@@ -19,6 +19,7 @@ use crate::upstream::{
     BoxUpstreamIo, UpstreamRequestInfo, build_upstream_tls_config, dial_upstream,
     server_name_for_upstream,
 };
+use kage_http::canonical_key;
 
 pub(super) fn build_flow_request(
     req: &Request<Incoming>,
@@ -50,7 +51,21 @@ pub(super) fn build_flow_request(
         uri.authority().map_or(fallback_host, Authority::as_str)
     };
 
-    FlowRequest::new(method, url, proto, header, raw_host.to_owned())
+    let mut flow_req = FlowRequest::new(method, url, proto, header, raw_host.to_owned());
+    flow_req.header_order = header_order(req.headers());
+    flow_req
+}
+
+/// Canonical header names of `headers` in insertion (= wire) order, without duplicates.
+fn header_order(headers: &http::HeaderMap) -> Vec<String> {
+    let mut order: Vec<String> = Vec::with_capacity(headers.keys_len());
+    for name in headers.keys() {
+        let key = canonical_key(name.as_str());
+        if !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    order
 }
 
 /// `uri` in absolute form: a missing scheme becomes `scheme`, a missing authority the first of
@@ -125,10 +140,30 @@ pub(super) fn build_outgoing_request(
     }
 
     let mut saw_user_agent = false;
-    // `Headers` is a BTreeMap, so iteration is in canonical sorted order.
-    for (k, vs) in req.header.iter() {
-        if k.eq_ignore_ascii_case("Host")
-            || k.eq_ignore_ascii_case("Content-Length")
+    // For buffered bodies on POST/PUT/PATCH, ensure Content-Length is set (even if 0); it keeps
+    // the client's position when the client sent one.
+    let content_length = exact_len
+        .filter(|&exact| exact > 0 || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH"))
+        .and_then(|exact| HeaderValue::from_str(&exact.to_string()).ok());
+    let mut content_length_pending = content_length.is_some();
+    // Client wire order first, then names an addon added (sorted).
+    let extra = req
+        .header
+        .iter()
+        .map(|(k, _)| k)
+        .filter(|k| !req.header_order.iter().any(|o| o == k));
+    let names = req.header_order.iter().map(String::as_str).chain(extra);
+    for k in names {
+        if k.eq_ignore_ascii_case("Content-Length") {
+            if let Some(cl) = content_length.clone().filter(|_| content_length_pending) {
+                headers.insert(http::header::CONTENT_LENGTH, cl);
+                content_length_pending = false;
+            }
+            continue;
+        }
+        let vs = req.header.values(k);
+        if vs.is_empty()
+            || k.eq_ignore_ascii_case("Host")
             || k.eq_ignore_ascii_case("Transfer-Encoding")
         {
             continue;
@@ -166,12 +201,18 @@ pub(super) fn build_outgoing_request(
         headers.insert(http::header::USER_AGENT, HeaderValue::from_static(ua));
     }
 
-    // For buffered bodies on POST/PUT/PATCH, ensure Content-Length is set (even if 0).
-    if let Some(exact) = exact_len
-        && (exact > 0 || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH"))
-        && let Ok(hv) = HeaderValue::from_str(&exact.to_string())
-    {
-        headers.insert(http::header::CONTENT_LENGTH, hv);
+    if let Some(cl) = content_length.filter(|_| content_length_pending) {
+        headers.insert(http::header::CONTENT_LENGTH, cl);
+    }
+    if use_h2 {
+        // HTTP/2 forbids connection-specific headers (RFC 9113 §8.2.2).
+        let te_trailers = headers
+            .get_all(http::header::TE)
+            .iter()
+            .all(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
+        if !te_trailers {
+            headers.remove(http::header::TE);
+        }
     }
 
     Ok(out_req)
@@ -183,9 +224,13 @@ pub(super) async fn send_on_transport(
     transport: &UpstreamTransport,
     flow_req: &FlowRequest,
     outgoing_req: Request<HttpBody>,
-) -> Result<Response<Incoming>, ProxyError> {
+) -> Result<Response<RecvBody>, ProxyError> {
     let is_head = flow_req.method.eq_ignore_ascii_case("HEAD");
-    match transport {
+    let resp = match transport {
+        #[cfg(feature = "browser-fingerprint")]
+        UpstreamTransport::MitmH2Mirror(sender) => {
+            return crate::fingerprint::h2client::send_request(sender, outgoing_req).await;
+        }
         UpstreamTransport::MitmH2(sender) => {
             let mut s = sender.clone();
             s.ready().await.map_err(|e| map_hyper_error(&e, is_head))?;
@@ -252,6 +297,7 @@ pub(super) async fn send_on_transport(
 
                 let (sender, h1_conn) = hyper::client::conn::http1::Builder::new()
                     .title_case_headers(true)
+                    .preserve_header_case(true)
                     .handshake(TokioIo::new(conn))
                     .await
                     .map_err(|e| map_hyper_error(&e, is_head))?;
@@ -288,14 +334,18 @@ pub(super) async fn send_on_transport(
             }
             Ok(resp)
         }
-    }
+    };
+    resp.map(|r| r.map(RecvBody::Hyper))
 }
 
 pub(super) async fn send_separate_upstream(
     core: &Arc<ProxyCore>,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] conn_ctx: &Arc<
+        ConnContext,
+    >,
     flow_req: &FlowRequest,
     outgoing_req: Request<HttpBody>,
-) -> Result<Response<Incoming>, ProxyError> {
+) -> Result<Response<RecvBody>, ProxyError> {
     let is_head = flow_req.method.eq_ignore_ascii_case("HEAD");
     let target_addr = uri_addr(&flow_req.url);
     let info = UpstreamRequestInfo {
@@ -311,9 +361,27 @@ pub(super) async fn send_separate_upstream(
         .scheme_str()
         .is_some_and(|s| s.eq_ignore_ascii_case("https"));
     let io: BoxUpstreamIo = if is_https {
+        let host = uri_hostname(&flow_req.url);
+        #[cfg(feature = "browser-fingerprint")]
+        let plain = match conn_ctx.client_hello() {
+            Some(spec) => {
+                let alpn = [b"http/1.1".to_vec()];
+                match crate::fingerprint::tls::connect(plain, spec, host, &alpn, core.ssl_insecure)
+                    .await
+                {
+                    Ok(tls) => return send_h1(Box::new(tls), outgoing_req, is_head).await,
+                    Err(err) => {
+                        tracing::debug!(
+                            "mirrored separate upstream TLS failed, using rustls: {err}"
+                        );
+                        dial_upstream(proxy_url.as_ref(), &target_addr, core.ssl_insecure).await?
+                    }
+                }
+            }
+            None => plain,
+        };
         let cfg = build_upstream_tls_config(core.ssl_insecure, vec![b"http/1.1".to_vec()])?;
         let connector = TlsConnector::from(Arc::new(cfg));
-        let host = uri_hostname(&flow_req.url);
         let server_name = server_name_for_upstream(host, host)?;
         let tls = connector
             .connect(server_name, plain)
@@ -323,9 +391,18 @@ pub(super) async fn send_separate_upstream(
     } else {
         plain
     };
+    send_h1(io, outgoing_req, is_head).await
+}
 
+/// Sends one request over a fresh HTTP/1.1 connection on `io`.
+async fn send_h1(
+    io: BoxUpstreamIo,
+    outgoing_req: Request<HttpBody>,
+    is_head: bool,
+) -> Result<Response<RecvBody>, ProxyError> {
     let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
         .title_case_headers(true)
+        .preserve_header_case(true)
         .handshake(TokioIo::new(io))
         .await
         .map_err(|e| map_hyper_error(&e, is_head))?;
@@ -339,5 +416,6 @@ pub(super) async fn send_separate_upstream(
     sender
         .send_request(outgoing_req)
         .await
+        .map(|r| r.map(RecvBody::Hyper))
         .map_err(|e| map_hyper_error(&e, is_head))
 }

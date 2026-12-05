@@ -7,17 +7,26 @@ publish.workspace = true
 repository.workspace = true
 description = "kage MITM proxy engine (go-mitmproxy v1.9.2 semantics)"
 
+[features]
+# Upstream TLS/HTTP-2 mirrors the client's own ClientHello and HTTP/2 preface (BoringSSL + http2).
+browser-fingerprint = ["dep:btls", "dep:tokio-btls", "dep:http2", "dep:brotli-decompressor", "dep:flate2", "dep:loona-hpack"]
+
 [dependencies]
 aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
+brotli-decompressor = { workspace = true, optional = true }
+btls = { workspace = true, optional = true }
 bytes = { workspace = true }
 kage-http = { workspace = true }
+flate2 = { workspace = true, optional = true }
 futures-util = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
+http2 = { workspace = true, optional = true, features = ["unstable"] }
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["client", "client-legacy", "http1", "http2", "server", "tokio"] }
 infer = { workspace = true }
+loona-hpack = { workspace = true, optional = true }
 pem = { workspace = true }
 percent-encoding = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem", "x509-parser"] }
@@ -27,6 +36,7 @@ rustls-pki-types = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-btls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs", "logging", "tls12"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "tokio-rustls"] }
 tracing = { workspace = true }
@@ -36,3 +46,6 @@ x509-parser = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+serde_json = { workspace = true }

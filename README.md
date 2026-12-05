@@ -60,6 +60,12 @@ kage proxy --upstream http://127.0.0.1:8888
 
 For the examples above, add `./target/release/` before `kage` or put the binary on your `PATH`. Run `kage proxy --help`, `kage oast --help`, or `kage intruder --help` for the available options.
 
+## Browser fingerprint
+
+Built with the `browser-fingerprint` feature (`cargo build --release -p kage --features browser-fingerprint`), the proxy's upstream connections present the client's own fingerprint instead of the proxy's: it parses each client's TLS ClientHello and HTTP/2 connection preface and replays them on a BoringSSL client and an HTTP/2 client (cipher, group and signature-algorithm lists, GREASE, extension order, ALPS, certificate compression, ECH GREASE, trust anchors, SETTINGS order, window update, stream priority and pseudo-header order). Chromium-based browsers behind the proxy keep their exact JA4 and Akamai HTTP/2 fingerprint; other clients (Firefox, curl, Python) get the closest BoringSSL equivalent of theirs, since BoringSSL lacks some of their cipher suites and always sends a few extensions of its own. Request headers reach the upstream in the client's order and, for HTTP/1.1, with the client's name case, with or without the feature.
+
+Building the feature needs CMake, a C++17 compiler and libclang (BoringSSL and its bindings). Without the feature, or with `KAGE_BROWSER_FINGERPRINT=0`, upstream connections use rustls and hyper. `KAGE_FP_DUMP_DIR=<dir>` saves each client's raw ClientHello and first HTTP/2 bytes there, for debugging.
+
 ## Workspace
 
 | Crate | Responsibility |

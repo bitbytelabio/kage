@@ -13,6 +13,8 @@ mod connection;
 mod detect;
 mod entry;
 mod error;
+#[cfg(feature = "browser-fingerprint")]
+mod fingerprint;
 mod flow;
 mod sse;
 mod upstream;

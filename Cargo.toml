@@ -66,6 +66,11 @@ tracing = "0.1.44"
 url = "2"
 uuid = "1"
 brotli-decompressor = "6"
+# BoringSSL client for the browser-fingerprint upstream (kage-mitm feature). Git pin: crates.io
+# btls 0.5.6 lacks the Chrome 152+ knobs (trust_anchors, sigalg GREASE, ML-DSA sigalgs).
+btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }
+http2 = "0.5.20"
 hmac = "0.13"
 rhai = { version = "1.27", default-features = false }
 x509-parser = "0.18"

@@ -11,6 +11,10 @@ description = "kage capture proxy CLI: MITM recording proxy, SOCKS5/transparent 
 name = "kage"
 path = "src/main.rs"
 
+[features]
+# Upstream connections mirror the client's TLS/HTTP-2 fingerprint (see kage-mitm).
+browser-fingerprint = ["kage-capture/browser-fingerprint"]
+
 [dependencies]
 clap = { workspace = true, features = ["env"] }
 kage-capture = { workspace = true }

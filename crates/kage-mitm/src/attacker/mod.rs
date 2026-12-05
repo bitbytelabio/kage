@@ -6,8 +6,8 @@ mod mitm;
 mod request;
 mod response;
 
-pub(crate) use body::{HttpBody, empty_body, full_body};
-pub(crate) use mitm::handle_https_mitm;
+pub(crate) use body::{HttpBody, RecvBody, empty_body, full_body};
+pub(crate) use mitm::{UpstreamTarget, handle_https_mitm};
 pub(crate) use response::empty_response;
 
 use std::sync::Arc;
@@ -97,6 +97,20 @@ pub(crate) enum UpstreamTransport {
     MitmH1(Arc<AsyncMutex<Option<hyper::client::conn::http1::SendRequest<HttpBody>>>>),
     /// MITM TLS HTTP/2: multiplexed over the established TLS upstream connection.
     MitmH2(hyper::client::conn::http2::SendRequest<HttpBody>),
+    /// MITM TLS HTTP/2 through the `http2` client that mirrors the client's HTTP/2 preface.
+    #[cfg(feature = "browser-fingerprint")]
+    MitmH2Mirror(http2::client::SendRequest<bytes::Bytes>),
+}
+
+impl UpstreamTransport {
+    fn is_h2(&self) -> bool {
+        match self {
+            Self::MitmH2(_) => true,
+            #[cfg(feature = "browser-fingerprint")]
+            Self::MitmH2Mirror(_) => true,
+            Self::PlainHttp(_) | Self::MitmH1(_) => false,
+        }
+    }
 }
 
 pub(crate) struct H1Slot {
@@ -115,6 +129,10 @@ pub(crate) async fn attack(
 ) -> Response<HttpBody> {
     let client_version = req.version();
     let flow_req = build_flow_request(&req, default_scheme, fallback_host);
+    // Extensions carry hyper's original header case (`preserve_header_case`) to the upstream h1
+    // client.
+    let (parts, incoming_body) = req.into_parts();
+    let client_extensions = parts.extensions;
     let flow = Flow::new(Arc::clone(&conn_ctx), flow_req);
     let _done_guard = FlowDoneGuard(flow.done());
     conn_ctx.flow_count.fetch_add(1, Ordering::Relaxed);
@@ -134,7 +152,7 @@ pub(crate) async fn attack(
     }
 
     // 2. Buffer request body up to exact StreamLargeBodies (5 MiB) threshold.
-    let incoming_body = req.into_body();
+    let incoming_body = RecvBody::Hyper(incoming_body);
     let mut req_body_stream: Option<BodyStream> = None;
     let mut buffered_req_body: Option<Vec<u8>> = None;
 
@@ -209,10 +227,15 @@ pub(crate) async fn attack(
         || flow.request.url.scheme() != orig_scheme.as_ref();
 
     let is_head = flow.request.method.eq_ignore_ascii_case("HEAD");
-    let use_h2 = !use_separate && matches!(transport, UpstreamTransport::MitmH2(_));
+    let use_h2 = !use_separate && transport.is_h2();
 
     let outgoing_req = match build_outgoing_request(&flow.request, outgoing_body, use_h2) {
-        Ok(r) => r,
+        Ok(mut r) => {
+            if !use_h2 {
+                r.extensions_mut().extend(client_extensions);
+            }
+            r
+        }
         Err(err) => {
             run_request_error(&addons, &flow, &err).await;
             return empty_response(StatusCode::BAD_GATEWAY);
@@ -221,7 +244,7 @@ pub(crate) async fn attack(
 
     // 5. Send upstream.
     let upstream_res = if use_separate {
-        send_separate_upstream(&core, &flow.request, outgoing_req).await
+        send_separate_upstream(&core, &conn_ctx, &flow.request, outgoing_req).await
     } else {
         send_on_transport(&core, &conn_ctx, &transport, &flow.request, outgoing_req).await
     };

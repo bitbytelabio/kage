@@ -1,8 +1,11 @@
 //! TLS MITM acceptor: client-hello inspection, upstream TLS dial, leaf issuance and inner HTTP serving.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+#[cfg(feature = "browser-fingerprint")]
+use std::time::Duration;
 
 use http::{HeaderValue, Request, Response, StatusCode, Version};
 use hyper::body::Incoming;
@@ -23,7 +26,10 @@ use super::response::{build_client_response, empty_response};
 use super::{ProxyCore, UpstreamTransport, attack};
 use crate::connection::ConnContext;
 use crate::detect::split_host_port;
+use crate::error::ProxyError;
 use crate::flow::{Flow, FlowResponse, Headers};
+#[cfg(feature = "browser-fingerprint")]
+use crate::upstream::PrefixedStream;
 use crate::upstream::{BoxUpstreamIo, build_upstream_tls_config, server_name_for_upstream};
 use crate::websocket::{dial_upstream_wss, run_upgraded_wss, wss_upstream_info};
 
@@ -37,14 +43,103 @@ impl ResolvesServerCert for SingleCertResolver {
     }
 }
 
+/// How the CONNECT target was dialed, so a failed mirrored handshake can re-dial once.
+#[cfg_attr(not(feature = "browser-fingerprint"), allow(dead_code))]
+pub(crate) struct UpstreamTarget {
+    pub(crate) proxy_url: Option<url::Url>,
+    pub(crate) addr: String,
+}
+
+/// Raw client-bytes capture for this tunnel (`KAGE_FP_DUMP_DIR`).
+#[cfg(feature = "browser-fingerprint")]
+type DumpSlot = Option<crate::fingerprint::Dump>;
+#[cfg(not(feature = "browser-fingerprint"))]
+type DumpSlot = Option<Infallible>;
+
+/// Upper bound for receiving the client's ClientHello.
+#[cfg(feature = "browser-fingerprint")]
+const HELLO_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Performs client-hello inspection, upstream TLS handshake, leaf cert issuance, and serves
 /// inner HTTP/1 or HTTP/2 over the MITM TLS tunnel (`attacker.httpsTlsDial`).
+///
+/// With the `browser-fingerprint` feature the raw ClientHello is read first and stored on the
+/// connection, so every upstream TLS dial for it mirrors the client's fingerprint.
 pub(crate) async fn handle_https_mitm<C>(
     core: Arc<ProxyCore>,
     conn_ctx: Arc<ConnContext>,
     connect_authority: String,
     client_io: C,
     upstream_tcp: BoxUpstreamIo,
+    target: UpstreamTarget,
+) where
+    C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    #[cfg(feature = "browser-fingerprint")]
+    if crate::fingerprint::enabled() {
+        use crate::fingerprint::Dump;
+        use crate::fingerprint::hello::{HelloSpec, read_client_hello};
+
+        let mut client_io = client_io;
+        let raw = match tokio::time::timeout(HELLO_READ_TIMEOUT, read_client_hello(&mut client_io))
+            .await
+        {
+            Ok(Ok(raw)) => raw,
+            Ok(Err(err)) => {
+                debug!("client hello read failed: {err}");
+                return;
+            }
+            Err(_) => {
+                debug!("client hello read timed out");
+                return;
+            }
+        };
+        let spec = HelloSpec::parse_records(&raw);
+        let dump = Dump::new(
+            spec.as_ref()
+                .and_then(|s| s.server_name.as_deref())
+                .unwrap_or(&connect_authority),
+        );
+        if let Some(d) = &dump {
+            d.write("hello", &raw);
+        }
+        if let Some(spec) = spec {
+            spec.report_unknown();
+            let _ = conn_ctx.client_hello.set(spec);
+        }
+        let client_io = PrefixedStream::new(raw, client_io);
+        mitm_tunnel(
+            core,
+            conn_ctx,
+            connect_authority,
+            client_io,
+            upstream_tcp,
+            target,
+            dump,
+        )
+        .await;
+        return;
+    }
+    mitm_tunnel(
+        core,
+        conn_ctx,
+        connect_authority,
+        client_io,
+        upstream_tcp,
+        target,
+        None,
+    )
+    .await;
+}
+
+async fn mitm_tunnel<C>(
+    core: Arc<ProxyCore>,
+    conn_ctx: Arc<ConnContext>,
+    connect_authority: String,
+    client_io: C,
+    upstream_tcp: BoxUpstreamIo,
+    target: UpstreamTarget,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] dump: DumpSlot,
 ) where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -65,31 +160,25 @@ pub(crate) async fn handle_https_mitm<C>(
         .unwrap_or_default();
 
     // Upstream TLS handshake mirroring client SNI and ALPN (TLS 1.2/1.3 per ADR-034).
-    let upstream_tls_cfg = match build_upstream_tls_config(core.ssl_insecure, client_alpn) {
-        Ok(c) => c,
-        Err(err) => {
-            debug!("build upstream TLS config failed: {err}");
-            return;
-        }
-    };
     let (target_host, _) = split_host_port(&connect_authority);
-    let server_name = match server_name_for_upstream(&sni, target_host) {
-        Ok(sn) => sn,
-        Err(err) => {
-            debug!("server_name_for_upstream failed: {err}");
-            return;
-        }
-    };
-    let connector = TlsConnector::from(Arc::new(upstream_tls_cfg));
-    let server_tls = match connector.connect(server_name, upstream_tcp).await {
-        Ok(s) => s,
+    let (server_tls, negotiated_alpn) = match upstream_tls(
+        &core,
+        &conn_ctx,
+        &sni,
+        target_host,
+        client_alpn,
+        upstream_tcp,
+        &target,
+    )
+    .await
+    {
+        Ok(pair) => pair,
         Err(err) => {
             debug!("upstream TLS handshake failed: {err}");
             return;
         }
     };
 
-    let negotiated_alpn = server_tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
     let negotiated_str = negotiated_alpn
         .as_deref()
         .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -144,6 +233,34 @@ pub(crate) async fn handle_https_mitm<C>(
     };
 
     if negotiated_str == "h2" {
+        #[cfg(feature = "browser-fingerprint")]
+        if crate::fingerprint::enabled() {
+            use crate::fingerprint::h2tap::{H2Spec, tap_client_h2};
+
+            let mut client_tls = client_tls;
+            let (spec, tapped) = tap_client_h2(&mut client_tls).await;
+            if let Some(d) = &dump {
+                d.write("h2", &tapped);
+            }
+            let spec = spec.unwrap_or_else(H2Spec::chrome);
+            let (sender, h2_conn) = match spec
+                .client_builder()
+                .handshake::<_, bytes::Bytes>(server_tls)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    debug!("upstream h2 handshake failed: {err}");
+                    return;
+                }
+            };
+            spawn_upstream_conn(&core, &conn_ctx, h2_conn);
+            let transport = UpstreamTransport::MitmH2Mirror(sender);
+            let client_io = PrefixedStream::new(tapped, client_tls);
+            serve_client_h2(core, conn_ctx, connect_authority, client_io, transport).await;
+            return;
+        }
+
         let (sender, h2_conn) = match hyper::client::conn::http2::Builder::new(TokioExecutor::new())
             .handshake(TokioIo::new(server_tls))
             .await
@@ -154,42 +271,13 @@ pub(crate) async fn handle_https_mitm<C>(
                 return;
             }
         };
-        let conn_ctx_close = Arc::clone(&conn_ctx);
-        let core_close = Arc::clone(&core);
-        tokio::spawn(async move {
-            let _ = h2_conn.await;
-            for addon in core_close.addons_snapshot() {
-                addon.server_disconnected(&conn_ctx_close);
-            }
-        });
-
+        spawn_upstream_conn(&core, &conn_ctx, h2_conn);
         let transport = UpstreamTransport::MitmH2(sender);
-        let core_srv = Arc::clone(&core);
-        let ctx_srv = Arc::clone(&conn_ctx);
-        let auth_srv = connect_authority;
-        let service = service_fn(move |req: Request<Incoming>| {
-            let core = Arc::clone(&core_srv);
-            let ctx = Arc::clone(&ctx_srv);
-            let transport = transport.clone();
-            let auth = auth_srv.clone();
-            async move {
-                Ok::<Response<HttpBody>, Infallible>(
-                    serve_mitm_http(core, ctx, transport, auth, true, req).await,
-                )
-            }
-        });
-
-        let mut h2_builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-        h2_builder.max_concurrent_streams(100);
-        if let Err(err) = h2_builder
-            .serve_connection(TokioIo::new(client_tls), service)
-            .await
-        {
-            debug!("client h2 serve ended: {err}");
-        }
+        serve_client_h2(core, conn_ctx, connect_authority, client_tls, transport).await;
     } else {
         let (sender, h1_conn) = match hyper::client::conn::http1::Builder::new()
             .title_case_headers(true)
+            .preserve_header_case(true)
             .handshake(TokioIo::new(server_tls))
             .await
         {
@@ -199,33 +287,15 @@ pub(crate) async fn handle_https_mitm<C>(
                 return;
             }
         };
-        let conn_ctx_close = Arc::clone(&conn_ctx);
-        let core_close = Arc::clone(&core);
-        tokio::spawn(async move {
-            let _ = h1_conn.await;
-            for addon in core_close.addons_snapshot() {
-                addon.server_disconnected(&conn_ctx_close);
-            }
-        });
+        spawn_upstream_conn(&core, &conn_ctx, h1_conn);
 
         let transport = UpstreamTransport::MitmH1(Arc::new(AsyncMutex::new(Some(sender))));
-        let core_srv = Arc::clone(&core);
-        let ctx_srv = Arc::clone(&conn_ctx);
-        let auth_srv = connect_authority;
-        let service = service_fn(move |req: Request<Incoming>| {
-            let core = Arc::clone(&core_srv);
-            let ctx = Arc::clone(&ctx_srv);
-            let transport = transport.clone();
-            let auth = auth_srv.clone();
-            async move {
-                Ok::<Response<HttpBody>, Infallible>(
-                    serve_mitm_http(core, ctx, transport, auth, true, req).await,
-                )
-            }
-        });
-
+        let service = mitm_service(core, conn_ctx, connect_authority, transport);
         let mut h1_builder = hyper::server::conn::http1::Builder::new();
-        h1_builder.title_case_headers(true).keep_alive(true);
+        h1_builder
+            .title_case_headers(true)
+            .preserve_header_case(true)
+            .keep_alive(true);
         if let Err(err) = h1_builder
             .serve_connection(TokioIo::new(client_tls), service)
             .with_upgrades()
@@ -233,6 +303,122 @@ pub(crate) async fn handle_https_mitm<C>(
         {
             debug!("client h1 MITM serve ended: {err}");
         }
+    }
+}
+
+/// Upstream TLS on `upstream_tcp`: the client's mirrored fingerprint (BoringSSL) when its hello
+/// is known, else rustls. A failed mirrored handshake re-dials once and falls back to rustls.
+/// Returns the stream and the negotiated ALPN protocol.
+async fn upstream_tls(
+    core: &ProxyCore,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
+    conn_ctx: &ConnContext,
+    sni: &str,
+    target_host: &str,
+    client_alpn: Vec<Vec<u8>>,
+    upstream_tcp: BoxUpstreamIo,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
+    target: &UpstreamTarget,
+) -> Result<(BoxUpstreamIo, Option<Vec<u8>>), ProxyError> {
+    #[cfg(feature = "browser-fingerprint")]
+    let upstream_tcp = match conn_ctx.client_hello() {
+        Some(spec) => {
+            let host = if sni.is_empty() { target_host } else { sni };
+            match crate::fingerprint::tls::connect(
+                upstream_tcp,
+                spec,
+                host,
+                &client_alpn,
+                core.ssl_insecure,
+            )
+            .await
+            {
+                Ok(tls) => {
+                    let alpn = tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
+                    return Ok((Box::new(tls), alpn));
+                }
+                Err(err) => {
+                    debug!("mirrored upstream TLS failed, retrying with rustls: {err}");
+                    crate::upstream::dial_upstream(
+                        target.proxy_url.as_ref(),
+                        &target.addr,
+                        core.ssl_insecure,
+                    )
+                    .await?
+                }
+            }
+        }
+        None => upstream_tcp,
+    };
+
+    let cfg = build_upstream_tls_config(core.ssl_insecure, client_alpn)?;
+    let server_name = server_name_for_upstream(sni, target_host)?;
+    let tls = TlsConnector::from(Arc::new(cfg))
+        .connect(server_name, upstream_tcp)
+        .await
+        .map_err(|e| ProxyError::Tls(format!("upstream tls handshake: {e}")))?;
+    let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+    Ok((Box::new(tls), alpn))
+}
+
+/// Drives an upstream connection task and reports `server_disconnected` when it ends.
+fn spawn_upstream_conn<F>(core: &Arc<ProxyCore>, conn_ctx: &Arc<ConnContext>, conn: F)
+where
+    F: Future + Send + 'static,
+{
+    let conn_ctx = Arc::clone(conn_ctx);
+    let core = Arc::clone(core);
+    tokio::spawn(async move {
+        let _ = conn.await;
+        for addon in core.addons_snapshot() {
+            addon.server_disconnected(&conn_ctx);
+        }
+    });
+}
+
+/// The hyper service answering the client inside the MITM tunnel.
+fn mitm_service(
+    core: Arc<ProxyCore>,
+    conn_ctx: Arc<ConnContext>,
+    connect_authority: String,
+    transport: UpstreamTransport,
+) -> impl hyper::service::Service<
+    Request<Incoming>,
+    Response = Response<HttpBody>,
+    Error = Infallible,
+    Future = impl Future<Output = Result<Response<HttpBody>, Infallible>> + Send,
+> + Clone {
+    service_fn(move |req: Request<Incoming>| {
+        let core = Arc::clone(&core);
+        let ctx = Arc::clone(&conn_ctx);
+        let transport = transport.clone();
+        let auth = connect_authority.clone();
+        async move {
+            Ok::<Response<HttpBody>, Infallible>(
+                serve_mitm_http(core, ctx, transport, auth, true, req).await,
+            )
+        }
+    })
+}
+
+/// Serves the client's HTTP/2 connection inside the MITM tunnel.
+async fn serve_client_h2<I>(
+    core: Arc<ProxyCore>,
+    conn_ctx: Arc<ConnContext>,
+    connect_authority: String,
+    client_io: I,
+    transport: UpstreamTransport,
+) where
+    I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let service = mitm_service(core, conn_ctx, connect_authority, transport);
+    let mut h2_builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+    h2_builder.max_concurrent_streams(100);
+    if let Err(err) = h2_builder
+        .serve_connection(TokioIo::new(client_io), service)
+        .await
+    {
+        debug!("client h2 serve ended: {err}");
     }
 }
 

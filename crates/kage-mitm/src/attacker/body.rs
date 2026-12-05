@@ -7,13 +7,55 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty, Full, StreamBody};
-use hyper::body::{Body as HyperBody, Frame, Incoming};
+use hyper::body::{Body as HyperBody, Frame, Incoming, SizeHint};
 
 use crate::addon::BodyStream;
 use crate::detect::map_hyper_error;
 use crate::error::ProxyError;
 
 pub(crate) type HttpBody = UnsyncBoxBody<Bytes, ProxyError>;
+
+/// A received body: from hyper (client requests, hyper upstream responses) or from the
+/// fingerprint-faithful `http2` upstream client.
+pub(crate) enum RecvBody {
+    Hyper(Incoming),
+    #[cfg(feature = "browser-fingerprint")]
+    H2(http2::RecvStream),
+}
+
+impl HyperBody for RecvBody {
+    type Data = Bytes;
+    type Error = ProxyError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, ProxyError>>> {
+        match self.get_mut() {
+            Self::Hyper(body) => Pin::new(body)
+                .poll_frame(cx)
+                .map_err(|e| map_hyper_error(&e, false)),
+            #[cfg(feature = "browser-fingerprint")]
+            Self::H2(stream) => crate::fingerprint::h2client::poll_frame(stream, cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Hyper(body) => body.is_end_stream(),
+            #[cfg(feature = "browser-fingerprint")]
+            Self::H2(stream) => stream.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Hyper(body) => body.size_hint(),
+            #[cfg(feature = "browser-fingerprint")]
+            Self::H2(_) => SizeHint::default(),
+        }
+    }
+}
 
 pub(crate) fn empty_body() -> HttpBody {
     Empty::<Bytes>::new()
@@ -33,12 +75,12 @@ pub(super) enum BufferedOrStream {
 }
 
 pub(super) async fn buffer_body_up_to_limit(
-    mut incoming: Incoming,
+    mut incoming: RecvBody,
     limit: usize,
 ) -> Result<BufferedOrStream, ProxyError> {
     let mut buf = Vec::new();
     while let Some(frame_res) = incoming.frame().await {
-        let frame = frame_res.map_err(|e| map_hyper_error(&e, false))?;
+        let frame = frame_res?;
         if let Ok(data) = frame.into_data()
             && !data.is_empty()
         {
@@ -52,12 +94,12 @@ pub(super) async fn buffer_body_up_to_limit(
     Ok(BufferedOrStream::Buffered(buf))
 }
 
-pub(super) fn incoming_to_stream(incoming: Incoming) -> BodyStream {
+pub(super) fn incoming_to_stream(incoming: RecvBody) -> BodyStream {
     Box::pin(IncomingStream { inner: incoming })
 }
 
 struct IncomingStream {
-    inner: Incoming,
+    inner: RecvBody,
 }
 
 impl Stream for IncomingStream {
@@ -68,9 +110,7 @@ impl Stream for IncomingStream {
             match Pin::new(&mut self.inner).poll_frame(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Some(Err(map_hyper_error(&e, false))));
-                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
                 Poll::Ready(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data()
                         && !data.is_empty()

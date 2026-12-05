@@ -18,8 +18,8 @@ use tracing::debug;
 
 use crate::addon::Addon;
 use crate::attacker::{
-    HttpBody, ProxyCore, UpstreamTransport, attack, empty_body, empty_response, full_body,
-    handle_https_mitm,
+    HttpBody, ProxyCore, UpstreamTarget, UpstreamTransport, attack, empty_body, empty_response,
+    full_body, handle_https_mitm,
 };
 use crate::ca::SelfSignCa;
 use crate::connection::{ClientConn, ConnContext, ServerConn};
@@ -241,7 +241,10 @@ async fn handle_client_connection(core: Arc<ProxyCore>, stream: TcpStream, remot
     });
 
     let mut builder = hyper::server::conn::http1::Builder::new();
-    builder.title_case_headers(true).keep_alive(true);
+    builder
+        .title_case_headers(true)
+        .preserve_header_case(true)
+        .keep_alive(true);
     if let Err(err) = builder
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades()
@@ -447,7 +450,11 @@ async fn handle_connect(
             conn_ctx.client_conn.set_tls(true);
             flow.finish();
             let prefixed = PrefixedStream::new(initial, client_io);
-            handle_https_mitm(core, conn_ctx, authority, prefixed, upstream).await;
+            let target = UpstreamTarget {
+                proxy_url,
+                addr: target_addr,
+            };
+            handle_https_mitm(core, conn_ctx, authority, prefixed, upstream, target).await;
             return;
         }
 

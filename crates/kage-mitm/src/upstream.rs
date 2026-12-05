@@ -123,6 +123,16 @@ impl<S: UpstreamIo> UpstreamIo for tokio_rustls::client::TlsStream<S> {
     }
 }
 
+#[cfg(feature = "browser-fingerprint")]
+impl<S: UpstreamIo> UpstreamIo for tokio_btls::SslStream<S> {
+    fn local_addr_opt(&self) -> Option<SocketAddr> {
+        self.get_ref().local_addr_opt()
+    }
+    fn peer_addr_opt(&self) -> Option<SocketAddr> {
+        self.get_ref().peer_addr_opt()
+    }
+}
+
 /// Request metadata passed to the dynamic upstream proxy callback.
 #[derive(Debug, Clone)]
 pub struct UpstreamRequestInfo {

@@ -150,6 +150,9 @@ pub struct FlowRequest {
     pub url: Uri,
     pub proto: String,
     pub header: Headers,
+    /// Canonical header names in the client's wire order (first occurrence). The upstream
+    /// request lists headers in this order, then any other names in `header`.
+    pub header_order: Vec<String>,
     pub body: Vec<u8>,
     pub raw: RawRequestInfo,
 }
@@ -167,6 +170,7 @@ impl FlowRequest {
             url,
             proto,
             header,
+            header_order: Vec::new(),
             body: Vec::new(),
             raw,
         }

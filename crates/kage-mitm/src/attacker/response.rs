@@ -1,14 +1,13 @@
 //! Upstream response inspection and the client-facing response builders.
 
 use http::{HeaderName, HeaderValue, Response, StatusCode, Version};
-use hyper::body::Incoming;
 
 use super::body::{HttpBody, empty_body, full_body, stream_to_http_body};
 use crate::addon::BodyStream;
 use crate::detect::{body_allowed_for_status, detect_content_type};
 use crate::flow::{FlowResponse, Headers};
 
-pub(super) fn is_upstream_close(resp: &Response<Incoming>) -> bool {
+pub(super) fn is_upstream_close<B>(resp: &Response<B>) -> bool {
     let has_close = resp
         .headers()
         .get_all(http::header::CONNECTION)

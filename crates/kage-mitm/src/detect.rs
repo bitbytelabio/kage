@@ -225,6 +225,15 @@ pub(crate) fn map_hyper_error(err: &hyper::Error, is_head_request: bool) -> Prox
     ProxyError::Other(text)
 }
 
+/// Maps an `http2` (fingerprint-mirroring client) error like [`map_hyper_error`] maps hyper's.
+#[cfg(feature = "browser-fingerprint")]
+pub(crate) fn map_h2_error(err: &http2::Error) -> ProxyError {
+    if err.is_io() {
+        return ProxyError::Other(err.to_string());
+    }
+    ProxyError::Http2(err.to_string())
+}
+
 /// Sniffs a `Content-Type` for a body that arrived without one: file signatures and HTML/XML
 /// markup via `infer`, then `text/plain` for UTF-8 text, else `application/octet-stream`.
 pub fn detect_content_type(data: &[u8]) -> &'static str {

@@ -1,0 +1,6 @@
+[submodule "data/url-cheatsheet-data"]
+	path = data/url-cheatsheet-data
+	url = https://github.com/PortSwigger/url-cheatsheet-data
+[submodule "data/xss-cheatsheet-data"]
+	path = data/xss-cheatsheet-data
+	url = https://github.com/PortSwigger/xss-cheatsheet-data

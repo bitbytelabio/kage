@@ -172,14 +172,7 @@ pub(crate) async fn dial_upstream_wss(
     upstream_proxy_url: Option<&url::Url>,
     ssl_insecure: bool,
     addons: &[Arc<dyn Addon>],
-) -> Result<
-    (
-        WebSocketStream<tokio_rustls::client::TlsStream<BoxUpstreamIo>>,
-        String,
-        Uri,
-    ),
-    ProxyError,
-> {
+) -> Result<(WebSocketStream<BoxUpstreamIo>, String, Uri), ProxyError> {
     let host_str = if !req.raw.host.is_empty() {
         req.raw.host.clone()
     } else {
@@ -203,14 +196,16 @@ pub(crate) async fn dial_upstream_wss(
         addon.server_connected(conn_ctx);
     }
 
-    let tls_cfg = build_upstream_tls_config(ssl_insecure, Vec::new())?;
-    let connector = TlsConnector::from(Arc::new(tls_cfg));
     let (hostname, _) = split_host_port(&host_str);
-    let server_name = server_name_for_upstream(hostname, hostname)?;
-    let tls_conn = connector
-        .connect(server_name, plain_conn)
-        .await
-        .map_err(|e| ProxyError::Tls(format!("wss upstream tls handshake: {e}")))?;
+    let tls_conn = wss_upstream_tls(
+        conn_ctx,
+        plain_conn,
+        hostname,
+        upstream_proxy_url,
+        &target_addr,
+        ssl_insecure,
+    )
+    .await?;
 
     let mut ws_req = server_url_str
         .as_str()
@@ -235,6 +230,45 @@ pub(crate) async fn dial_upstream_wss(
     let sec_key = req.header.get("Sec-WebSocket-Key");
     let accept = ws_accept_key(&sec_key);
     Ok((server_ws, accept, parsed_url))
+}
+
+/// TLS for an upstream `wss://` dial: the client's mirrored fingerprint (ALPN `http/1.1`, as
+/// browsers offer for WebSocket) when its hello is known, else rustls without ALPN. A failed
+/// mirrored handshake re-dials `target_addr` once and falls back to rustls.
+async fn wss_upstream_tls(
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
+    conn_ctx: &ConnContext,
+    plain_conn: BoxUpstreamIo,
+    hostname: &str,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
+    upstream_proxy_url: Option<&url::Url>,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] target_addr: &str,
+    ssl_insecure: bool,
+) -> Result<BoxUpstreamIo, ProxyError> {
+    #[cfg(feature = "browser-fingerprint")]
+    let plain_conn = match conn_ctx.client_hello() {
+        Some(spec) => {
+            let alpn = [b"http/1.1".to_vec()];
+            match crate::fingerprint::tls::connect(plain_conn, spec, hostname, &alpn, ssl_insecure)
+                .await
+            {
+                Ok(tls) => return Ok(Box::new(tls)),
+                Err(err) => {
+                    tracing::debug!("mirrored wss upstream TLS failed, using rustls: {err}");
+                    dial_upstream(upstream_proxy_url, target_addr, ssl_insecure).await?
+                }
+            }
+        }
+        None => plain_conn,
+    };
+    let tls_cfg = build_upstream_tls_config(ssl_insecure, Vec::new())?;
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let server_name = server_name_for_upstream(hostname, hostname)?;
+    let tls_conn = connector
+        .connect(server_name, plain_conn)
+        .await
+        .map_err(|e| ProxyError::Tls(format!("wss upstream tls handshake: {e}")))?;
+    Ok(Box::new(tls_conn))
 }
 
 /// Runs the post-upgrade `wss://` relay on a **new** Flow (distinct `id` from `Requestheaders`).

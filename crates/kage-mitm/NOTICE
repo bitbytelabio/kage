@@ -1,0 +1,3 @@
+The `browser-fingerprint` feature (src/fingerprint/) follows the BoringSSL knob order and uses the Chrome fallback TLS and HTTP/2 values of wreq (https://github.com/0x676e67/wreq) and wreq-util (https://github.com/0x676e67/wreq-util), Copyright 0x676e67 and contributors, licensed under Apache-2.0.
+
+Test fixtures in tests/fixtures/chrome/presets.json are derived from tlsprint (https://github.com/lingulingo/tlsprint, MIT) and cross-checked against curl-impersonate (https://github.com/lexiforest/curl-impersonate, MIT); each fixture records its source URL and commit.

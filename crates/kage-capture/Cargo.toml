@@ -7,6 +7,10 @@ publish.workspace = true
 repository.workspace = true
 description = "kage capture proxy: MITM recording, SQLite/FTS5 index, blobs, HAR, archive, tamper hooks, streams, SOCKS5, transparent TCP"
 
+[features]
+# Upstream connections mirror the client's TLS/HTTP-2 fingerprint (see kage-mitm).
+browser-fingerprint = ["kage-mitm/browser-fingerprint"]
+
 [dependencies]
 base64 = { workspace = true }
 brotli-decompressor = { workspace = true }

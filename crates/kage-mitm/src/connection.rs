@@ -1,6 +1,8 @@
 //! Client/server connection metadata and the per-connection context.
 
 use std::net::SocketAddr;
+#[cfg(feature = "browser-fingerprint")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -98,6 +100,10 @@ pub struct ConnContext {
     pub server_conn: Mutex<Option<Arc<ServerConn>>>,
     pub intercept: AtomicBool,
     pub flow_count: AtomicU32,
+    /// The client's TLS ClientHello on a MITM connection, mirrored by every upstream TLS dial
+    /// made for this connection.
+    #[cfg(feature = "browser-fingerprint")]
+    pub(crate) client_hello: OnceLock<crate::fingerprint::hello::HelloSpec>,
 }
 
 impl ConnContext {
@@ -107,6 +113,8 @@ impl ConnContext {
             server_conn: Mutex::new(None),
             intercept: AtomicBool::new(false),
             flow_count: AtomicU32::new(0),
+            #[cfg(feature = "browser-fingerprint")]
+            client_hello: OnceLock::new(),
         }
     }
 
@@ -116,6 +124,11 @@ impl ConnContext {
 
     pub fn set_server_conn(&self, conn: Arc<ServerConn>) {
         *self.server_conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn);
+    }
+
+    #[cfg(feature = "browser-fingerprint")]
+    pub(crate) fn client_hello(&self) -> Option<&crate::fingerprint::hello::HelloSpec> {
+        self.client_hello.get()
     }
 
     pub fn server_conn(&self) -> Option<Arc<ServerConn>> {
