@@ -1,0 +1,277 @@
+//! Protocol detection, canonical addresses, content sniffing and error-kind mapping.
+
+use std::error::Error as StdError;
+
+use http::Uri;
+
+use crate::error::ProxyError;
+
+/// Default `StreamLargeBodies` threshold (`5 << 20` = 5 MiB).
+pub const DEFAULT_STREAM_LARGE_BODIES: usize = 5 << 20;
+
+/// Exact body returned on direct non-proxy HTTP requests (48 UTF-8 bytes).
+pub const DIRECT_REQUEST_BODY: &str = "此为代理服务器，不能直接发起请求";
+
+/// Detects TLS record magic (`0x16 0x03 <=0x03`).
+pub fn is_tls(buf: &[u8]) -> bool {
+    buf.len() >= 3 && buf[0] == 0x16 && buf[1] == 0x03 && buf[2] <= 0x03
+}
+
+/// Detects a plain WebSocket upgrade request on peeked bytes (`Upgrade: websocket` and
+/// `Connection` *contains* `upgrade`, case-insensitive).
+pub fn is_websocket_plain(buf: &[u8]) -> bool {
+    let Some(parsed) = parse_http1_request_head(buf) else {
+        return false;
+    };
+    let mut upgrade_ok = false;
+    let mut conn_ok = false;
+    for (k, v) in parsed.headers {
+        if k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket") {
+            upgrade_ok = true;
+        } else if k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("upgrade")
+        {
+            conn_ok = true;
+        }
+    }
+    upgrade_ok && conn_ok
+}
+
+/// Parsed HTTP/1 request head used for plain WebSocket upgrades inside CONNECT.
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedHttp1Head {
+    pub target: String,
+    pub headers: Vec<(String, String)>,
+    pub head_len: usize,
+}
+
+/// Parses an HTTP/1.x request head if `\r\n\r\n` (or `\n\n`) is present.
+pub(crate) fn parse_http1_request_head(buf: &[u8]) -> Option<ParsedHttp1Head> {
+    let (head_end, sep_len) = find_header_end(buf)?;
+    let head = std::str::from_utf8(&buf[..head_end]).ok()?;
+    let mut lines = head.split('\n');
+    let req_line = lines.next()?.trim_end_matches('\r');
+    let mut parts = req_line.splitn(3, ' ');
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+    let version = parts.next()?.to_owned();
+    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/") {
+        return None;
+    }
+    let mut headers = Vec::new();
+    for raw_line in lines {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let colon = line.find(':')?;
+        let name = line[..colon].trim();
+        let val = line[colon + 1..].trim();
+        headers.push((name.to_owned(), val.to_owned()));
+    }
+    Some(ParsedHttp1Head {
+        target,
+        headers,
+        head_len: head_end + sep_len,
+    })
+}
+
+pub(crate) fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    for i in 0..buf.len() {
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        if i + 1 < buf.len() && buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+    }
+    None
+}
+
+/// Returns `host:port`, filling default ports for `http`, `https`, `socks5`, `ws`, `wss`
+/// (`host:` for another scheme without port).
+pub fn canonical_addr(scheme: &str, host: &str, port: Option<u16>) -> String {
+    const DEFAULT_PORTS: [(&str, u16); 5] = [
+        ("http", 80),
+        ("ws", 80),
+        ("https", 443),
+        ("wss", 443),
+        ("socks5", 1080),
+    ];
+    let port = port.or_else(|| {
+        DEFAULT_PORTS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(scheme))
+            .map(|&(_, p)| p)
+    });
+    join_host_port(host, &port.map(|p| p.to_string()).unwrap_or_default())
+}
+
+/// [`canonical_addr`] of a request target.
+pub fn uri_addr(u: &Uri) -> String {
+    canonical_addr(u.scheme_str().unwrap_or(""), uri_hostname(u), u.port_u16())
+}
+
+/// [`canonical_addr`] of an upstream proxy URL.
+pub fn url_addr(u: &url::Url) -> String {
+    canonical_addr(u.scheme(), url_hostname(u), u.port())
+}
+
+/// The host of a request target without the brackets of an IPv6 literal; empty without an
+/// authority.
+pub fn uri_hostname(u: &Uri) -> &str {
+    u.host().map_or("", strip_brackets)
+}
+
+/// The `host[:port]` of a request target (its authority without userinfo); empty without an
+/// authority.
+pub fn uri_host_port(u: &Uri) -> &str {
+    u.authority()
+        .and_then(|a| a.as_str().rsplit('@').next())
+        .unwrap_or("")
+}
+
+/// The host of a URL without the brackets of an IPv6 literal; empty without a host.
+pub fn url_hostname(u: &url::Url) -> &str {
+    u.host_str().map_or("", strip_brackets)
+}
+
+fn strip_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Formats `host:port`, bracketing IPv6 addresses.
+pub(crate) fn join_host_port(host: &str, port: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Splits `host:port` (supporting `[ipv6]:port`). Returns `(host, Some(port))` or `(raw, None)`.
+pub(crate) fn split_host_port(addr: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = addr.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        if let Some(port) = after.strip_prefix(':') {
+            return (host, Some(port));
+        }
+        return (host, None);
+    }
+    if let Some(idx) = addr.rfind(':')
+        && !addr[..idx].contains(':')
+    {
+        return (&addr[..idx], Some(&addr[idx + 1..]));
+    }
+    (addr, None)
+}
+
+/// Maps `http::Version` to its protocol string (`HTTP/1.1`, `HTTP/2.0`, …).
+pub fn proto_string(version: http::Version) -> &'static str {
+    match version {
+        http::Version::HTTP_10 => "HTTP/1.0",
+        http::Version::HTTP_11 => "HTTP/1.1",
+        http::Version::HTTP_2 => "HTTP/2.0",
+        _ => "HTTP/1.1",
+    }
+}
+
+/// Maps a hyper client error by error kind into a [`ProxyError`] carrying passthrough keywords.
+pub(crate) fn map_hyper_error(err: &hyper::Error, is_head_request: bool) -> ProxyError {
+    let text = err.to_string();
+    let low = text.to_ascii_lowercase();
+
+    if is_head_request
+        && (low.contains("unexpected") || low.contains("body") || low.contains("head"))
+    {
+        return ProxyError::HeadWithBody(text);
+    }
+
+    if err.is_parse() || err.is_parse_status() || err.is_parse_too_large() {
+        return ProxyError::Malformed(text);
+    }
+
+    // Walk source chain for HTTP/2 protocol / GOAWAY / RST errors.
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let s = e.to_string().to_ascii_lowercase();
+        if s.contains("http2")
+            || s.contains("http/2")
+            || s.contains("goaway")
+            || s.contains("protocol_error")
+            || s.contains("protocol error")
+            || s.contains("stream error")
+            || s.contains("frame")
+            || s.contains("h2")
+        {
+            return ProxyError::Http2(text);
+        }
+        cur = e.source();
+    }
+
+    if low.contains("malformed") || low.contains("invalid http") {
+        return ProxyError::Malformed(text);
+    }
+
+    ProxyError::Other(text)
+}
+
+/// Sniffs a `Content-Type` for a body that arrived without one: file signatures and HTML/XML
+/// markup via `infer`, then `text/plain` for UTF-8 text, else `application/octet-stream`.
+pub fn detect_content_type(data: &[u8]) -> &'static str {
+    match infer::get(data).map(|t| t.mime_type()) {
+        Some("text/html") => "text/html; charset=utf-8",
+        Some("text/xml") => "text/xml; charset=utf-8",
+        Some(mime) => mime,
+        None if is_utf8_prefix(data) => "text/plain; charset=utf-8",
+        None => "application/octet-stream",
+    }
+}
+
+/// Whether `data` is UTF-8, allowing a multi-byte character cut off by the sniff window.
+fn is_utf8_prefix(data: &[u8]) -> bool {
+    match std::str::from_utf8(data) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+/// Returns whether an HTTP status code permits a response body (RFC 9110).
+pub(crate) fn body_allowed_for_status(status: u16) -> bool {
+    !((100..=199).contains(&status) || status == 204 || status == 304)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_content_type;
+
+    #[test]
+    fn sniffs_markup_text_and_binary() {
+        assert_eq!(
+            detect_content_type(b"  <!DOCTYPE html><html></html>"),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            detect_content_type(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
+            "image/png"
+        );
+        // A window ending inside a multi-byte character is still text.
+        assert_eq!(
+            detect_content_type(&"plain é".as_bytes()[..7]),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            detect_content_type(&[0x80, 0x81, 0x00, 0x00]),
+            "application/octet-stream"
+        );
+    }
+}

@@ -1,0 +1,689 @@
+//! Opt-in RFC 1928/1929 SOCKS5 CONNECT (and UDP ASSOCIATE
+//! dispatch) listener enforcing loopback-only auth, the injected dialer (target pinning), the
+//! injected [`Pacer`], bounded capture, and `raw_tcp_streams` persistence.
+
+use crate::proxy::pace::addr_host_key;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, SystemTime};
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, watch};
+use tracing::error;
+
+use crate::error::{Error, Result};
+use crate::net::{
+    BoxConn, CancellationToken, DialError, DialFn, Udp4ResolverFn, direct_dialer,
+    system_udp4_resolver,
+};
+use crate::pace::Pacer;
+use crate::proxy::pace::{GovernedDialError, PACE_WAIT_MAX, governed_dial};
+use crate::proxy::raw_tcp::RawTcpCapture;
+use crate::proxy::raw_udp::RawUdpCapture;
+use crate::proxy::socks5_udp::handle_udp_associate;
+use crate::store::{BLOB_PREVIEW, Traffic, is_loopback_addr, join_host_port};
+
+pub const DEFAULT_SOCKS5_ADDR: &str = "127.0.0.1:1080";
+pub const DEFAULT_SOCKS5_MAX_CONCURRENT: usize = 64;
+pub const DEFAULT_SOCKS5_MAX_BYTES_PER_DIR: i64 = 4 * 1024 * 1024;
+pub const DEFAULT_SOCKS5_PREVIEW_BYTES: usize = BLOB_PREVIEW;
+pub const DEFAULT_SOCKS5_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_SOCKS5_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_SOCKS5_PACE_TIMEOUT: Duration = PACE_WAIT_MAX;
+pub const DEFAULT_SOCKS5_UDP_MAX_DATAGRAMS: usize = 1000;
+pub const DEFAULT_SOCKS5_UDP_MAX_BYTES: i64 = 4 * 1024 * 1024;
+pub const DEFAULT_SOCKS5_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE: usize = 65535;
+pub(crate) const SOCKS5_VERSION: u8 = 0x05;
+pub(crate) const SOCKS5_AUTH_NONE: u8 = 0x00;
+pub(crate) const SOCKS5_AUTH_USER_PASS: u8 = 0x02;
+pub(crate) const SOCKS5_AUTH_NO_ACCEPT: u8 = 0xFF;
+pub(crate) const SOCKS5_USER_PASS_VER: u8 = 0x01;
+pub(crate) const SOCKS5_CMD_CONNECT: u8 = 0x01;
+pub(crate) const SOCKS5_CMD_UDP_ASSOCIATE: u8 = 0x03;
+pub(crate) const SOCKS5_ATYP_IPV4: u8 = 0x01;
+pub(crate) const SOCKS5_ATYP_DOMAIN: u8 = 0x03;
+pub(crate) const SOCKS5_ATYP_IPV6: u8 = 0x04;
+pub(crate) const SOCKS5_REP_SUCCESS: u8 = 0x00;
+pub(crate) const SOCKS5_REP_GENERAL_FAILURE: u8 = 0x01;
+pub(crate) const SOCKS5_REP_NOT_ALLOWED: u8 = 0x02;
+pub(crate) const SOCKS5_REP_NETWORK_UNREACHABLE: u8 = 0x03;
+pub(crate) const SOCKS5_REP_HOST_UNREACHABLE: u8 = 0x04;
+pub(crate) const SOCKS5_REP_CONNECTION_REFUSED: u8 = 0x05;
+pub(crate) const SOCKS5_REP_TTL_EXPIRED: u8 = 0x06;
+pub(crate) const SOCKS5_REP_CMD_NOT_SUPPORTED: u8 = 0x07;
+pub(crate) const SOCKS5_REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
+
+pub type OnRecordTcpFn = Arc<dyn Fn(RawTcpCapture) + Send + Sync>;
+pub type OnRecordUdpFn = Arc<dyn Fn(RawUdpCapture) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct Socks5Config {
+    pub addr: String,
+    pub max_concurrent: usize,
+    pub max_bytes_per_dir: i64,
+    pub preview_bytes: usize,
+    pub idle_timeout: Duration,
+    pub handshake_timeout: Duration,
+    pub dial_timeout: Duration,
+    pub pace_timeout: Duration,
+    pub dial_context: Option<DialFn>,
+    pub on_record: Option<OnRecordTcpFn>,
+    pub enable_udp: bool,
+    pub udp_max_datagrams: usize,
+    pub udp_max_bytes: i64,
+    pub udp_idle_timeout: Duration,
+    pub udp_preview_bytes: usize,
+    pub resolve_udp4: Option<Udp4ResolverFn>,
+    pub on_record_udp: Option<OnRecordUdpFn>,
+}
+
+impl Socks5Config {
+    pub fn with_defaults(mut self) -> Self {
+        if self.addr.trim().is_empty() {
+            self.addr = DEFAULT_SOCKS5_ADDR.to_owned();
+        }
+        if self.max_concurrent == 0 {
+            self.max_concurrent = DEFAULT_SOCKS5_MAX_CONCURRENT;
+        }
+        if self.max_bytes_per_dir <= 0 {
+            self.max_bytes_per_dir = DEFAULT_SOCKS5_MAX_BYTES_PER_DIR;
+        }
+        if self.preview_bytes == 0 {
+            self.preview_bytes = DEFAULT_SOCKS5_PREVIEW_BYTES;
+        }
+        if self.idle_timeout.is_zero() {
+            self.idle_timeout = DEFAULT_SOCKS5_IDLE_TIMEOUT;
+        }
+        if self.handshake_timeout.is_zero() {
+            self.handshake_timeout = DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT;
+        }
+        if self.dial_timeout.is_zero() {
+            self.dial_timeout = DEFAULT_SOCKS5_DIAL_TIMEOUT;
+        }
+        if self.pace_timeout.is_zero() {
+            self.pace_timeout = DEFAULT_SOCKS5_PACE_TIMEOUT;
+        }
+        if self.dial_context.is_none() {
+            self.dial_context = Some(direct_dialer());
+        }
+        if self.udp_max_datagrams == 0 {
+            self.udp_max_datagrams = DEFAULT_SOCKS5_UDP_MAX_DATAGRAMS;
+        }
+        if self.udp_max_bytes <= 0 {
+            self.udp_max_bytes = DEFAULT_SOCKS5_UDP_MAX_BYTES;
+        }
+        if self.udp_idle_timeout.is_zero() {
+            self.udp_idle_timeout = DEFAULT_SOCKS5_UDP_IDLE_TIMEOUT;
+        }
+        if self.udp_preview_bytes == 0 {
+            self.udp_preview_bytes = self.preview_bytes;
+        }
+        if self.resolve_udp4.is_none() {
+            self.resolve_udp4 = Some(system_udp4_resolver());
+        }
+        self
+    }
+}
+
+pub(crate) fn normalize_bind_addr(addr: &str) -> String {
+    if addr.starts_with(':') {
+        format!("0.0.0.0{addr}")
+    } else {
+        addr.to_owned()
+    }
+}
+
+/// Level-triggered stop waiter on a `watch::Receiver<bool>` (cannot miss a signal).
+pub(crate) async fn wait_stop(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+pub(crate) struct Socks5Server {
+    pub(crate) t: Weak<Traffic>,
+    pub(crate) pacer: Arc<dyn Pacer>,
+    pub(crate) cfg: Socks5Config,
+    pub(crate) bound_addr: SocketAddr,
+    pub(crate) sem: Arc<Semaphore>,
+    pub(crate) stop_tx: watch::Sender<bool>,
+    pub(crate) stopped: AtomicBool,
+}
+
+impl Socks5Server {
+    pub(crate) fn close(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.stop_tx.send(true);
+    }
+
+    pub(crate) fn subscribe_stop(&self) -> watch::Receiver<bool> {
+        self.stop_tx.subscribe()
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn record_capture(&self, rec: RawTcpCapture) {
+        if let Some(t) = self.t.upgrade()
+            && let Err(err) = t.record_raw_tcp_stream(rec.clone(), self.cfg.preview_bytes)
+        {
+            error!(
+                host = %rec.host,
+                port = rec.port,
+                err = %err,
+                "[traffic/socks5] failed to record raw tcp stream"
+            );
+        }
+        if let Some(cb) = &self.cfg.on_record {
+            cb(rec);
+        }
+    }
+}
+
+impl Traffic {
+    /// Binds and starts the opt-in RFC 1928 SOCKS5 listener on this `Traffic` instance.
+    pub async fn start_socks5(self: &Arc<Self>, cfg: Socks5Config) -> Result<String> {
+        let cfg = cfg.with_defaults();
+        let bind_addr = normalize_bind_addr(&cfg.addr);
+        let listener =
+            TcpListener::bind(&bind_addr)
+                .await
+                .map_err(|source| Error::ListenSocks5 {
+                    addr: cfg.addr.clone(),
+                    source,
+                })?;
+        let bound_addr = listener.local_addr()?;
+
+        let (stop_tx, _) = watch::channel(false);
+        let srv = Arc::new(Socks5Server {
+            t: Arc::downgrade(self),
+            pacer: Arc::clone(&self.pacer),
+            sem: Arc::new(Semaphore::new(
+                cfg.max_concurrent.min(Semaphore::MAX_PERMITS),
+            )),
+            stop_tx,
+            stopped: AtomicBool::new(false),
+            cfg,
+            bound_addr,
+        });
+
+        {
+            let mut guard = self.socks.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some() {
+                return Err(Error::Socks5AlreadyRunning);
+            }
+            *guard = Some(Arc::clone(&srv));
+        }
+
+        let srv_loop = Arc::clone(&srv);
+        tokio::spawn(async move {
+            serve_socks5(srv_loop, listener).await;
+        });
+
+        Ok(bound_addr.to_string())
+    }
+
+    /// Returns the bound SOCKS5 listener address, or `""` when disabled.
+    pub fn socks5_addr(&self) -> String {
+        self.socks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.bound_addr.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Reports whether the running SOCKS5 listener accepts RFC 1928 UDP ASSOCIATE.
+    pub fn socks5_udp_enabled(&self) -> bool {
+        self.socks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.cfg.enable_udp)
+    }
+}
+
+async fn serve_socks5(srv: Arc<Socks5Server>, listener: TcpListener) {
+    let mut stop_rx = srv.subscribe_stop();
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = wait_stop(&mut stop_rx) => return,
+            res = listener.accept() => {
+                let (stream, remote) = match res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if srv.is_stopped() {
+                            return;
+                        }
+                        error!(err = %err, "[traffic/socks5] socks5 accept error");
+                        return;
+                    }
+                };
+                let srv_conn = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    handle_socks5_conn(srv_conn, stream, remote).await;
+                });
+            }
+        }
+    }
+}
+
+async fn handle_socks5_conn(srv: Arc<Socks5Server>, mut client: TcpStream, remote: SocketAddr) {
+    let hs_timeout = srv.cfg.handshake_timeout;
+    let auth_res = tokio::time::timeout(hs_timeout, negotiate_auth(&mut client, remote, srv.pacer.pace_user())).await;
+    let Ok(Some(paced)) = auth_res else {
+        return;
+    };
+
+    let req_res = tokio::time::timeout(
+        hs_timeout,
+        read_socks5_request(&mut client, srv.cfg.enable_udp),
+    )
+    .await;
+    let Ok((cmd, atyp, host, port, rep)) = req_res else {
+        return;
+    };
+    if rep != SOCKS5_REP_SUCCESS {
+        let _ = write_socks5_reply(&mut client, rep, None).await;
+        return;
+    }
+
+    if cmd == SOCKS5_CMD_UDP_ASSOCIATE {
+        handle_udp_associate(srv, client, remote, atyp, host, port).await;
+        return;
+    }
+
+    let Ok(_permit) = srv.sem.clone().try_acquire_owned() else {
+        let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
+        return;
+    };
+
+    let target_addr = join_host_port(&host, &port.to_string());
+    let upstream = match dial_socks5_target(&srv, &target_addr).await {
+        Ok(c) => c,
+        Err(rep) => {
+            let _ = write_socks5_reply(&mut client, rep, None).await;
+            return;
+        }
+    };
+
+    if write_socks5_reply(&mut client, SOCKS5_REP_SUCCESS, None)
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let started_at = SystemTime::now();
+    let max_bytes = srv.cfg.max_bytes_per_dir;
+    let idle = srv.cfg.idle_timeout;
+
+    let (mut cli_r, mut cli_w) = client.into_split();
+    let (mut up_r, mut up_w) = tokio::io::split(upstream);
+
+    let c2s_stop = srv.subscribe_stop();
+    let s2c_stop = srv.subscribe_stop();
+    let c2s_fut = async move {
+        let cap = relay_half(&mut up_w, &mut cli_r, max_bytes, idle, c2s_stop).await;
+        let _ = up_w.shutdown().await;
+        cap
+    };
+    let s2c_fut = async move {
+        let cap = relay_half(&mut cli_w, &mut up_r, max_bytes, idle, s2c_stop).await;
+        let _ = cli_w.shutdown().await;
+        cap
+    };
+
+    let (c2s_cap, s2c_cap) = tokio::join!(c2s_fut, s2c_fut);
+    let ended_at = SystemTime::now();
+
+    srv.record_capture(RawTcpCapture {
+        host,
+        port,
+        started_at: Some(started_at),
+        ended_at: Some(ended_at),
+        c2s_bytes: c2s_cap.total,
+        s2c_bytes: s2c_cap.total,
+        c2s_data: c2s_cap.buf,
+        s2c_data: s2c_cap.buf,
+        truncated: c2s_cap.truncated || s2c_cap.truncated,
+        paced,
+    });
+}
+
+async fn negotiate_auth(conn: &mut TcpStream, remote: SocketAddr, pace_user: &str) -> Option<bool> {
+    let mut hdr = [0u8; 2];
+    conn.read_exact(&mut hdr).await.ok()?;
+    if hdr[0] != SOCKS5_VERSION || hdr[1] == 0 {
+        return None;
+    }
+    let mut methods = vec![0u8; usize::from(hdr[1])];
+    conn.read_exact(&mut methods).await.ok()?;
+
+    let has_none = methods.contains(&SOCKS5_AUTH_NONE);
+    let has_user_pass = methods.contains(&SOCKS5_AUTH_USER_PASS);
+
+    // Loopback-only guard: non-loopback clients are refused regardless of method.
+    if !is_loopback_addr(remote) {
+        let _ = conn
+            .write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NO_ACCEPT])
+            .await;
+        return None;
+    }
+    if has_user_pass {
+        conn.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_USER_PASS])
+            .await
+            .ok()?;
+        return read_socks5_user_pass(conn, pace_user).await;
+    }
+    if has_none {
+        conn.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NONE])
+            .await
+            .ok()?;
+        return Some(false);
+    }
+    let _ = conn
+        .write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NO_ACCEPT])
+        .await;
+    None
+}
+
+async fn read_socks5_user_pass(conn: &mut TcpStream, pace_user: &str) -> Option<bool> {
+    let mut head = [0u8; 2];
+    conn.read_exact(&mut head).await.ok()?;
+    if head[0] != SOCKS5_USER_PASS_VER {
+        let _ = conn.write_all(&[SOCKS5_USER_PASS_VER, 0x01]).await;
+        return None;
+    }
+    let mut uname = vec![0u8; usize::from(head[1])];
+    conn.read_exact(&mut uname).await.ok()?;
+    let mut plen = [0u8; 1];
+    conn.read_exact(&mut plen).await.ok()?;
+    if plen[0] > 0 {
+        let mut pass = vec![0u8; usize::from(plen[0])];
+        conn.read_exact(&mut pass).await.ok()?;
+    }
+    conn.write_all(&[SOCKS5_USER_PASS_VER, 0x00]).await.ok()?;
+    Some(uname == pace_user.as_bytes())
+}
+
+async fn read_socks5_request(conn: &mut TcpStream, enable_udp: bool) -> (u8, u8, String, i32, u8) {
+    let mut hdr = [0u8; 4];
+    if conn.read_exact(&mut hdr).await.is_err() {
+        return (0, 0, String::new(), 0, SOCKS5_REP_GENERAL_FAILURE);
+    }
+    if hdr[0] != SOCKS5_VERSION || hdr[2] != 0x00 {
+        return (0, 0, String::new(), 0, SOCKS5_REP_GENERAL_FAILURE);
+    }
+    let cmd = hdr[1];
+    let atyp = hdr[3];
+
+    let host = match atyp {
+        SOCKS5_ATYP_IPV4 => {
+            let mut ip = [0u8; 4];
+            if conn.read_exact(&mut ip).await.is_err() {
+                return (cmd, atyp, String::new(), 0, SOCKS5_REP_GENERAL_FAILURE);
+            }
+            Ipv4Addr::from(ip).to_string()
+        }
+        SOCKS5_ATYP_DOMAIN => {
+            let mut l = [0u8; 1];
+            if conn.read_exact(&mut l).await.is_err() || l[0] == 0 {
+                return (cmd, atyp, String::new(), 0, SOCKS5_REP_GENERAL_FAILURE);
+            }
+            let mut dom = vec![0u8; usize::from(l[0])];
+            if conn.read_exact(&mut dom).await.is_err() {
+                return (cmd, atyp, String::new(), 0, SOCKS5_REP_GENERAL_FAILURE);
+            }
+            let s = String::from_utf8_lossy(&dom).trim().to_owned();
+            if s.is_empty() {
+                return (cmd, atyp, String::new(), 0, SOCKS5_REP_GENERAL_FAILURE);
+            }
+            s
+        }
+        SOCKS5_ATYP_IPV6 => {
+            let mut ip = [0u8; 16];
+            if conn.read_exact(&mut ip).await.is_err() {
+                return (cmd, atyp, String::new(), 0, SOCKS5_REP_GENERAL_FAILURE);
+            }
+            Ipv6Addr::from(ip).to_string()
+        }
+        _ => return (cmd, atyp, String::new(), 0, SOCKS5_REP_ATYP_NOT_SUPPORTED),
+    };
+
+    let mut pbuf = [0u8; 2];
+    if conn.read_exact(&mut pbuf).await.is_err() {
+        return (cmd, atyp, String::new(), 0, SOCKS5_REP_GENERAL_FAILURE);
+    }
+    let port = i32::from(u16::from_be_bytes(pbuf));
+
+    match cmd {
+        SOCKS5_CMD_CONNECT => {
+            if !(1..=65535).contains(&port) {
+                return (cmd, atyp, String::new(), 0, SOCKS5_REP_GENERAL_FAILURE);
+            }
+            (cmd, atyp, host, port, SOCKS5_REP_SUCCESS)
+        }
+        SOCKS5_CMD_UDP_ASSOCIATE => {
+            if !enable_udp {
+                return (cmd, atyp, String::new(), 0, SOCKS5_REP_CMD_NOT_SUPPORTED);
+            }
+            if atyp == SOCKS5_ATYP_IPV6 {
+                return (cmd, atyp, String::new(), 0, SOCKS5_REP_ATYP_NOT_SUPPORTED);
+            }
+            (cmd, atyp, host, port, SOCKS5_REP_SUCCESS)
+        }
+        _ => (cmd, atyp, String::new(), 0, SOCKS5_REP_CMD_NOT_SUPPORTED),
+    }
+}
+
+pub(crate) async fn write_socks5_reply(
+    conn: &mut TcpStream,
+    rep: u8,
+    bind_addr: Option<SocketAddr>,
+) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(22);
+    out.push(SOCKS5_VERSION);
+    out.push(rep);
+    out.push(0x00);
+    let port = match bind_addr {
+        Some(SocketAddr::V4(v4)) => {
+            out.push(SOCKS5_ATYP_IPV4);
+            out.extend_from_slice(&v4.ip().octets());
+            v4.port()
+        }
+        Some(SocketAddr::V6(v6)) => {
+            if let Some(ip4) = v6.ip().to_ipv4_mapped() {
+                out.push(SOCKS5_ATYP_IPV4);
+                out.extend_from_slice(&ip4.octets());
+            } else {
+                out.push(SOCKS5_ATYP_IPV6);
+                out.extend_from_slice(&v6.ip().octets());
+            }
+            v6.port()
+        }
+        None => {
+            out.push(SOCKS5_ATYP_IPV4);
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            0
+        }
+    };
+    out.extend_from_slice(&port.to_be_bytes());
+    conn.write_all(&out).await
+}
+
+async fn dial_socks5_target(srv: &Socks5Server, target_addr: &str) -> Result<BoxConn, u8> {
+    let mut stop_rx = srv.subscribe_stop();
+    if *stop_rx.borrow() {
+        return Err(SOCKS5_REP_GENERAL_FAILURE);
+    }
+    let cancel = CancellationToken::new();
+    let pace_key = addr_host_key(srv.pacer.as_ref(), "tcp", target_addr);
+    let dial_fn = srv.cfg.dial_context.clone().unwrap_or_else(direct_dialer);
+    let fut = governed_dial(
+        srv.pacer.as_ref(),
+        &cancel,
+        &pace_key,
+        srv.cfg.pace_timeout,
+        &dial_fn,
+        srv.cfg.dial_timeout,
+        target_addr.to_owned(),
+    );
+    let res = tokio::select! {
+        biased;
+        _ = wait_stop(&mut stop_rx) => {
+            cancel.cancel();
+            return Err(SOCKS5_REP_GENERAL_FAILURE);
+        }
+        r = fut => r,
+    };
+    match res {
+        Ok(conn) => Ok(conn),
+        Err(GovernedDialError::Paced) => Err(SOCKS5_REP_NOT_ALLOWED),
+        Err(GovernedDialError::Dial(err)) => Err(map_dial_error_to_socks5_reply(&err)),
+    }
+}
+
+/// Maps a dial failure to the SOCKS5 reply code: policy refusals are `0x02`, everything else is
+/// classified by its message.
+pub(crate) fn map_dial_error_to_socks5_reply(err: &DialError) -> u8 {
+    if matches!(err, DialError::Blocked(_)) {
+        return SOCKS5_REP_NOT_ALLOWED;
+    }
+    let low = err.to_string().to_lowercase();
+    if low.contains("deadline exceeded") || low.contains("timed out") {
+        return SOCKS5_REP_TTL_EXPIRED;
+    }
+    if low.contains("connection refused") {
+        return SOCKS5_REP_CONNECTION_REFUSED;
+    }
+    if low.contains("network is unreachable") {
+        return SOCKS5_REP_NETWORK_UNREACHABLE;
+    }
+    if low.contains("no route to host")
+        || low.contains("no such host")
+        || low.contains("host is unreachable")
+        || low.contains("lookup ")
+    {
+        return SOCKS5_REP_HOST_UNREACHABLE;
+    }
+    SOCKS5_REP_GENERAL_FAILURE
+}
+
+pub(crate) struct LimitedCapture {
+    pub max: i64,
+    pub total: i64,
+    pub buf: Vec<u8>,
+    pub truncated: bool,
+}
+
+impl LimitedCapture {
+    pub(crate) fn new(max: i64) -> Self {
+        Self {
+            max,
+            total: 0,
+            buf: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    pub(crate) fn record(&mut self, p: &[u8]) {
+        if p.is_empty() {
+            return;
+        }
+        self.total += p.len() as i64;
+        let rem = self.max - self.buf.len() as i64;
+        if rem <= 0 {
+            self.truncated = true;
+            return;
+        }
+        if p.len() as i64 > rem {
+            self.buf.extend_from_slice(&p[..rem as usize]);
+            self.truncated = true;
+            return;
+        }
+        self.buf.extend_from_slice(p);
+    }
+}
+
+pub(crate) async fn relay_half<W, R>(
+    dst: &mut W,
+    src: &mut R,
+    max_bytes: i64,
+    idle: Duration,
+    mut stop_rx: watch::Receiver<bool>,
+) -> LimitedCapture
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    let mut cap = LimitedCapture::new(max_bytes);
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        if *stop_rx.borrow() {
+            return cap;
+        }
+        let read_fut = async {
+            if !idle.is_zero() {
+                match tokio::time::timeout(idle, src.read(&mut buf)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+                }
+            } else {
+                src.read(&mut buf).await
+            }
+        };
+        let read_res = tokio::select! {
+            biased;
+            _ = wait_stop(&mut stop_rx) => return cap,
+            r = read_fut => r,
+        };
+        let n = match read_res {
+            Ok(0) => return cap,
+            Ok(n) => n,
+            Err(_) => return cap,
+        };
+        let chunk = &buf[..n];
+        cap.record(chunk);
+        let write_fut = async {
+            if !idle.is_zero() {
+                match tokio::time::timeout(idle, dst.write_all(chunk)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+                }
+            } else {
+                dst.write_all(chunk).await
+            }
+        };
+        let write_res = tokio::select! {
+            biased;
+            _ = wait_stop(&mut stop_rx) => return cap,
+            r = write_fut => r,
+        };
+        if write_res.is_err() {
+            return cap;
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn ip_to_v4(ip: IpAddr) -> Option<Ipv4Addr> {
+    match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    }
+}

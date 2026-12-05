@@ -1,0 +1,343 @@
+//! Builds the flow request and the outgoing upstream request, and sends it on the chosen transport.
+
+use std::sync::Arc;
+
+use http::uri::{Authority, PathAndQuery, Scheme};
+use http::{HeaderName, HeaderValue, Method, Request, Response, Uri, Version};
+use hyper::body::{Body as HyperBody, Incoming};
+use hyper_util::rt::TokioIo;
+use tokio_rustls::TlsConnector;
+
+use super::body::HttpBody;
+use super::response::is_upstream_close;
+use super::{H1Slot, ProxyCore, UpstreamTransport};
+use crate::connection::{ConnContext, ServerConn};
+use crate::detect::{map_hyper_error, proto_string, uri_addr, uri_host_port, uri_hostname};
+use crate::error::ProxyError;
+use crate::flow::{FlowRequest, Headers};
+use crate::upstream::{
+    BoxUpstreamIo, UpstreamRequestInfo, build_upstream_tls_config, dial_upstream,
+    server_name_for_upstream,
+};
+
+pub(super) fn build_flow_request(
+    req: &Request<Incoming>,
+    default_scheme: &str,
+    fallback_host: &str,
+) -> FlowRequest {
+    let method = req.method().as_str().to_owned();
+    let proto = proto_string(req.version()).to_owned();
+    let header = Headers::from_http_headers(req.headers());
+
+    let host_header = req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    // A target without authority takes req.Host (the Host header, else
+    // the CONNECT authority).
+    let uri = req.uri();
+    let url = if uri.scheme().is_some() && uri.authority().is_some() {
+        uri.clone()
+    } else {
+        absolute_uri(uri, default_scheme, [host_header, fallback_host])
+    };
+
+    let raw_host = if !host_header.is_empty() {
+        host_header
+    } else {
+        uri.authority().map_or(fallback_host, Authority::as_str)
+    };
+
+    FlowRequest::new(method, url, proto, header, raw_host.to_owned())
+}
+
+/// `uri` in absolute form: a missing scheme becomes `scheme`, a missing authority the first of
+/// `hosts` that is a valid authority. Path and query keep their bytes; without a valid host the
+/// target stays as received.
+fn absolute_uri(uri: &Uri, scheme: &str, hosts: [&str; 2]) -> Uri {
+    let mut parts = uri.clone().into_parts();
+    if parts.authority.is_none() {
+        let Some(authority) = hosts.iter().find_map(|h| h.parse::<Authority>().ok()) else {
+            return uri.clone();
+        };
+        parts.authority = Some(authority);
+    }
+    if parts.scheme.is_none() {
+        parts.scheme = Some(scheme.parse().unwrap_or(Scheme::HTTP));
+    }
+    if parts.path_and_query.is_none() {
+        parts.path_and_query = Some(PathAndQuery::from_static("/"));
+    }
+    Uri::from_parts(parts).unwrap_or_else(|_| uri.clone())
+}
+
+pub(super) fn build_outgoing_request(
+    req: &FlowRequest,
+    body: HttpBody,
+    use_h2: bool,
+) -> Result<Request<HttpBody>, ProxyError> {
+    let method = Method::from_bytes(req.method.as_bytes())
+        .map_err(|e| ProxyError::Other(format!("invalid method: {e}")))?;
+
+    let host_str = uri_host_port(&req.url);
+    let uri = if use_h2 {
+        if req.url.scheme().is_some() {
+            req.url.clone()
+        } else {
+            let mut parts = req.url.clone().into_parts();
+            parts.scheme = Some(Scheme::HTTPS);
+            if parts.path_and_query.is_none() {
+                parts.path_and_query = Some(PathAndQuery::from_static("/"));
+            }
+            Uri::from_parts(parts).map_err(|e| {
+                ProxyError::Other(format!("invalid target uri {:?}: {e}", req.url.to_string()))
+            })?
+        }
+    } else {
+        Uri::from(
+            req.url
+                .path_and_query()
+                .cloned()
+                .unwrap_or_else(|| PathAndQuery::from_static("/")),
+        )
+    };
+
+    let mut builder = Request::builder().method(method).uri(uri);
+    if use_h2 {
+        builder = builder.version(Version::HTTP_2);
+    } else {
+        builder = builder.version(Version::HTTP_11);
+    }
+
+    let mut out_req = builder
+        .body(body)
+        .map_err(|e| ProxyError::Other(format!("build upstream request: {e}")))?;
+
+    let exact_len = out_req.body().size_hint().exact();
+    let headers = out_req.headers_mut();
+    if !use_h2
+        && !host_str.is_empty()
+        && let Ok(hv) = HeaderValue::from_str(host_str)
+    {
+        headers.insert(http::header::HOST, hv);
+    }
+
+    let mut saw_user_agent = false;
+    // `Headers` is a BTreeMap, so iteration is in canonical sorted order.
+    for (k, vs) in req.header.iter() {
+        if k.eq_ignore_ascii_case("Host")
+            || k.eq_ignore_ascii_case("Content-Length")
+            || k.eq_ignore_ascii_case("Transfer-Encoding")
+        {
+            continue;
+        }
+        if use_h2
+            && (k.eq_ignore_ascii_case("Connection")
+                || k.eq_ignore_ascii_case("Keep-Alive")
+                || k.eq_ignore_ascii_case("Proxy-Connection")
+                || k.eq_ignore_ascii_case("Upgrade"))
+        {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("User-Agent") {
+            saw_user_agent = true;
+            // An explicit empty `User-Agent: ""` omits the header entirely.
+            if vs.len() == 1 && vs[0].is_empty() {
+                continue;
+            }
+        }
+        if let Ok(name) = HeaderName::from_bytes(k.as_bytes()) {
+            for v in vs {
+                if let Ok(val) = HeaderValue::from_bytes(v) {
+                    headers.append(name.clone(), val);
+                }
+            }
+        }
+    }
+
+    if !saw_user_agent {
+        let ua = if use_h2 {
+            "Go-http-client/2.0"
+        } else {
+            "Go-http-client/1.1"
+        };
+        headers.insert(http::header::USER_AGENT, HeaderValue::from_static(ua));
+    }
+
+    // For buffered bodies on POST/PUT/PATCH, ensure Content-Length is set (even if 0).
+    if let Some(exact) = exact_len
+        && (exact > 0 || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH"))
+        && let Ok(hv) = HeaderValue::from_str(&exact.to_string())
+    {
+        headers.insert(http::header::CONTENT_LENGTH, hv);
+    }
+
+    Ok(out_req)
+}
+
+pub(super) async fn send_on_transport(
+    core: &Arc<ProxyCore>,
+    conn_ctx: &Arc<ConnContext>,
+    transport: &UpstreamTransport,
+    flow_req: &FlowRequest,
+    outgoing_req: Request<HttpBody>,
+) -> Result<Response<Incoming>, ProxyError> {
+    let is_head = flow_req.method.eq_ignore_ascii_case("HEAD");
+    match transport {
+        UpstreamTransport::MitmH2(sender) => {
+            let mut s = sender.clone();
+            s.ready().await.map_err(|e| map_hyper_error(&e, is_head))?;
+            s.send_request(outgoing_req)
+                .await
+                .map_err(|e| map_hyper_error(&e, is_head))
+        }
+        UpstreamTransport::MitmH1(slot) => {
+            let mut guard = slot.lock().await;
+            let Some(sender) = guard.as_mut() else {
+                return Err(ProxyError::UpstreamDial(
+                    "upstream MITM connection closed".to_owned(),
+                ));
+            };
+            sender
+                .ready()
+                .await
+                .map_err(|e| map_hyper_error(&e, is_head))?;
+            sender
+                .send_request(outgoing_req)
+                .await
+                .map_err(|e| map_hyper_error(&e, is_head))
+        }
+        UpstreamTransport::PlainHttp(slot) => {
+            // ADR-034 + P1-2: resolve dynamic upstream proxy BEFORE checking the cached slot and
+            // key by `(scheme, host:port, upstream_proxy_url)` so changing upstream proxy or host
+            // forces an immediate re-dial instead of reusing a stale connection.
+            let target_addr = uri_addr(&flow_req.url);
+            let scheme = flow_req.url.scheme_str().unwrap_or("").to_ascii_lowercase();
+            let info = UpstreamRequestInfo {
+                method: flow_req.method.clone(),
+                host: uri_host_port(&flow_req.url).to_owned(),
+                url: flow_req.url.clone(),
+            };
+            let proxy_url = core.resolve_upstream_proxy(&info)?;
+            let key = (
+                scheme,
+                target_addr.clone(),
+                proxy_url.as_ref().map(ToString::to_string),
+            );
+
+            let mut guard = slot.lock().await;
+            let need_dial = match guard.as_mut() {
+                Some(existing) if existing.key == key && !existing.sender.is_closed() => {
+                    existing.sender.ready().await.is_err()
+                }
+                _ => true,
+            };
+
+            if need_dial {
+                *guard = None;
+                let conn =
+                    dial_upstream(proxy_url.as_ref(), &target_addr, core.ssl_insecure).await?;
+
+                let server_conn = Arc::new(ServerConn::new(
+                    target_addr.clone(),
+                    conn.local_addr_opt(),
+                    conn.peer_addr_opt(),
+                ));
+                conn_ctx.set_server_conn(server_conn);
+                for addon in core.addons_snapshot() {
+                    addon.server_connected(conn_ctx);
+                }
+
+                let (sender, h1_conn) = hyper::client::conn::http1::Builder::new()
+                    .title_case_headers(true)
+                    .handshake(TokioIo::new(conn))
+                    .await
+                    .map_err(|e| map_hyper_error(&e, is_head))?;
+
+                let ctx_close = Arc::clone(conn_ctx);
+                let core_close = Arc::clone(core);
+                tokio::spawn(async move {
+                    let _ = h1_conn.await;
+                    for addon in core_close.addons_snapshot() {
+                        addon.server_disconnected(&ctx_close);
+                    }
+                });
+
+                *guard = Some(H1Slot { key, sender });
+            }
+
+            let Some(slot_ref) = guard.as_mut() else {
+                return Err(ProxyError::UpstreamDial(
+                    "upstream HTTP connection unavailable".to_owned(),
+                ));
+            };
+            slot_ref
+                .sender
+                .ready()
+                .await
+                .map_err(|e| map_hyper_error(&e, is_head))?;
+            let resp = slot_ref
+                .sender
+                .send_request(outgoing_req)
+                .await
+                .map_err(|e| map_hyper_error(&e, is_head))?;
+            if is_upstream_close(&resp) {
+                *guard = None;
+            }
+            Ok(resp)
+        }
+    }
+}
+
+pub(super) async fn send_separate_upstream(
+    core: &Arc<ProxyCore>,
+    flow_req: &FlowRequest,
+    outgoing_req: Request<HttpBody>,
+) -> Result<Response<Incoming>, ProxyError> {
+    let is_head = flow_req.method.eq_ignore_ascii_case("HEAD");
+    let target_addr = uri_addr(&flow_req.url);
+    let info = UpstreamRequestInfo {
+        method: flow_req.method.clone(),
+        host: uri_host_port(&flow_req.url).to_owned(),
+        url: flow_req.url.clone(),
+    };
+    let proxy_url = core.resolve_upstream_proxy(&info)?;
+    let plain = dial_upstream(proxy_url.as_ref(), &target_addr, core.ssl_insecure).await?;
+
+    let is_https = flow_req
+        .url
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"));
+    let io: BoxUpstreamIo = if is_https {
+        let cfg = build_upstream_tls_config(core.ssl_insecure, vec![b"http/1.1".to_vec()])?;
+        let connector = TlsConnector::from(Arc::new(cfg));
+        let host = uri_hostname(&flow_req.url);
+        let server_name = server_name_for_upstream(host, host)?;
+        let tls = connector
+            .connect(server_name, plain)
+            .await
+            .map_err(|e| ProxyError::Tls(format!("separate upstream tls handshake: {e}")))?;
+        Box::new(tls)
+    } else {
+        plain
+    };
+
+    let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+        .title_case_headers(true)
+        .handshake(TokioIo::new(io))
+        .await
+        .map_err(|e| map_hyper_error(&e, is_head))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    sender
+        .ready()
+        .await
+        .map_err(|e| map_hyper_error(&e, is_head))?;
+    sender
+        .send_request(outgoing_req)
+        .await
+        .map_err(|e| map_hyper_error(&e, is_head))
+}

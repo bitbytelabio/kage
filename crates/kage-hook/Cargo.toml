@@ -1,0 +1,23 @@
+[package]
+name = "kage-hook"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Sandboxed Rhai tamper hooks for captured proxy traffic"
+
+[dependencies]
+base64 = { workspace = true }
+form_urlencoded = { workspace = true }
+kage-http = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+regex = { workspace = true }
+rhai = { workspace = true, features = ["std", "sync", "serde", "no_module", "no_time"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

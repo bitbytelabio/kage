@@ -1,0 +1,405 @@
+//! Portable task archive export of selected hosts and idempotent restore (v1 & v2 with
+//! rewrite provenance).
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use base64::Engine as _;
+use rusqlite::{ToSql, params};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::error::{Error, Result};
+use crate::proxy::raw_tcp::write_blob_atomic;
+use crate::store::evidence::safe_legacy_dir;
+use crate::store::sqlite_pool::{
+    DbError, TextBytes, TxGuard, row_bytes, row_opt_string, row_string,
+};
+use crate::store::{
+    Traffic, create_dir_0700, enforce_mode_0600, enforce_mode_0700, is_valid_blob_hash,
+    opt_nonempty, sha256_hex, write_file_0600,
+};
+
+const ARCHIVE_VERSION_V1: i32 = 1;
+const ARCHIVE_VERSION_V2: i32 = 2;
+
+/// Portable traffic subset embedded in one task archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveSnapshot {
+    pub version: i32,
+    #[serde(default)]
+    pub exchanges: Option<Vec<ArchiveExchange>>,
+    #[serde(default)]
+    pub blobs: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchiveExchange {
+    pub id: String,
+    pub ts: i64,
+    pub host: String,
+    pub method: String,
+    pub url_template: String,
+    pub url: String,
+    pub status: i32,
+    pub content_type: String,
+    pub req_len: i32,
+    pub resp_len: i32,
+    pub req_head: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "ser_b64",
+        deserialize_with = "de_b64"
+    )]
+    pub req_body: Vec<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub req_blob: String,
+    pub resp_head: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "ser_b64",
+        deserialize_with = "de_b64"
+    )]
+    pub resp_body: Vec<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resp_blob: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rewritten: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite_rule_ids: Vec<i64>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn ser_b64<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn de_b64<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    let opt: Option<String> = Option::deserialize(d)?;
+    let Some(raw) = opt else {
+        return Ok(Vec::new());
+    };
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .map_err(serde::de::Error::custom)
+}
+
+impl Traffic {
+    /// Writes an exact-host snapshot (`traffic.json` + `blobs/*.bin`) to `dir`.
+    pub fn export_hosts(&self, hosts: &[String], dir: &Path) -> Result<i64> {
+        if hosts.is_empty() {
+            return Ok(0);
+        }
+        create_dir_0700(&dir.join("blobs"))?;
+        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+
+        let unique = unique_archive_hosts(hosts);
+        if unique.is_empty() {
+            let snap = ArchiveSnapshot {
+                version: ARCHIVE_VERSION_V2,
+                exchanges: None,
+                blobs: None,
+            };
+            let raw = serde_json::to_vec(&snap).map_err(Error::EncodeArchive)?;
+            write_file_0600(&dir.join("traffic.json"), &raw)?;
+            return Ok(0);
+        }
+
+        let placeholders = vec!["?"; unique.len()].join(",");
+        let sql = format!(
+            "SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path\nFROM exchanges WHERE host IN ({placeholders}) ORDER BY ts,id"
+        );
+        let args: Vec<&dyn ToSql> = unique.iter().map(|h| h as &dyn ToSql).collect();
+
+        let base_rows = self.db.with_conn(|c| {
+            let mut stmt = c.prepare(&sql)?;
+            let mut rows = stmt.query(args.as_slice())?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((
+                    ArchiveExchange {
+                        id: row_string(r, 0)?,
+                        ts: r.get(1)?,
+                        host: row_string(r, 2)?,
+                        method: row_string(r, 3)?,
+                        url_template: row_string(r, 4)?,
+                        url: row_string(r, 5)?,
+                        status: r.get(6)?,
+                        content_type: row_string(r, 7)?,
+                        req_len: r.get(8)?,
+                        resp_len: r.get(9)?,
+                        ..ArchiveExchange::default()
+                    },
+                    row_string(r, 10)?,
+                ));
+            }
+            Ok(out)
+        })?;
+
+        let mut exchanges = Vec::with_capacity(base_rows.len());
+        let mut blobs_set = HashSet::new();
+
+        for (mut item, legacy_path) in base_rows {
+            let body_res = self.db.query_row(
+                "SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob\nFROM exchange_bodies WHERE id=?",
+                params![item.id],
+                |r| {
+                    Ok((
+                        row_string(r, 0)?,
+                        row_bytes(r, 1)?,
+                        row_opt_string(r, 2)?,
+                        row_string(r, 3)?,
+                        row_bytes(r, 4)?,
+                        row_opt_string(r, 5)?,
+                    ))
+                },
+            );
+            match body_res {
+                Ok((req_head, req_body, req_blob, resp_head, resp_body, resp_blob)) => {
+                    item.req_head = req_head;
+                    item.req_body = req_body;
+                    item.req_blob = req_blob.unwrap_or_default();
+                    item.resp_head = resp_head;
+                    item.resp_body = resp_body;
+                    item.resp_blob = resp_blob.unwrap_or_default();
+                }
+                Err(DbError::NoRows) if !legacy_path.trim().is_empty() => {
+                    let legacy_dir = safe_legacy_dir(&self.dir, &legacy_path)?;
+                    let req = read_file_ignore_missing(&legacy_dir.join("request.http"))?;
+                    let resp = read_file_ignore_missing(&legacy_dir.join("response.http"))?;
+                    item.req_head = String::from_utf8_lossy(&req).into_owned();
+                    item.resp_head = String::from_utf8_lossy(&resp).into_owned();
+                }
+                Err(err) => return Err(err.into()),
+            }
+            for h in [&item.req_blob, &item.resp_blob] {
+                if !h.is_empty() {
+                    blobs_set.insert(h.clone());
+                }
+            }
+            exchanges.push(item);
+        }
+
+        for ex in &mut exchanges {
+            let (rewritten, rule_ids) = self.rewrite_info(&ex.id)?;
+            if rewritten {
+                ex.rewritten = true;
+                ex.rewrite_rule_ids = rule_ids;
+            }
+        }
+
+        let mut blobs_list: Vec<String> = blobs_set.into_iter().collect();
+        blobs_list.sort();
+        for hash in &blobs_list {
+            let src = self.blob_path(hash)?;
+            let data = fs::read(src)?;
+            write_file_0600(&dir.join("blobs").join(format!("{hash}.bin")), &data)?;
+        }
+
+        let count = exchanges.len() as i64;
+        let snapshot = ArchiveSnapshot {
+            version: ARCHIVE_VERSION_V2,
+            exchanges: if exchanges.is_empty() {
+                None
+            } else {
+                Some(exchanges)
+            },
+            blobs: if blobs_list.is_empty() {
+                None
+            } else {
+                Some(blobs_list)
+            },
+        };
+        let raw = serde_json::to_vec(&snapshot).map_err(Error::EncodeArchive)?;
+        write_file_0600(&dir.join("traffic.json"), &raw)?;
+        Ok(count)
+    }
+
+    /// Imports missing exchange IDs from an archive directory (v1 and v2).
+    pub fn import_archive(&self, dir: &Path) -> Result<i64> {
+        let raw = match fs::read(dir.join("traffic.json")) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let snapshot: ArchiveSnapshot =
+            serde_json::from_slice(&raw).map_err(Error::DecodeArchive)?;
+        if snapshot.version != ARCHIVE_VERSION_V1 && snapshot.version != ARCHIVE_VERSION_V2 {
+            return Err(Error::UnsupportedArchiveVersion {
+                version: snapshot.version,
+            });
+        }
+
+        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        for hash in snapshot.blobs.unwrap_or_default() {
+            if !is_valid_blob_hash(&hash) {
+                return Err(Error::InvalidArchivedBlob { hash });
+            }
+            let data = fs::read(dir.join("blobs").join(format!("{hash}.bin")))?;
+            if sha256_hex(&data) != hash {
+                return Err(Error::BlobChecksumMismatch { hash });
+            }
+            let dest = self
+                .dir
+                .join("_blobs")
+                .join("sha256")
+                .join(&hash[..2])
+                .join(format!("{hash}.bin"));
+            if !dest.exists() {
+                if let Some(parent) = dest.parent() {
+                    create_dir_0700(parent)?;
+                    enforce_mode_0700(parent)?;
+                    write_blob_atomic(parent, &dest, &hash, &data)?;
+                }
+            } else {
+                let _ = enforce_mode_0600(&dest);
+            }
+        }
+
+        let mut tx = self.db.begin()?;
+        let mut imported = 0i64;
+        for item in snapshot.exchanges.unwrap_or_default() {
+            let n = tx.exec(
+                "INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)\nVALUES(?,?,?,?,?,?,?,?,?,?,'')",
+                params![
+                    item.id,
+                    item.ts,
+                    item.host,
+                    item.method,
+                    item.url_template,
+                    item.url,
+                    item.status,
+                    item.content_type,
+                    item.req_len,
+                    item.resp_len
+                ],
+            )?;
+            if n == 0 {
+                continue;
+            }
+            // P3-21: validate archive exchange blob hashes before storing into SQLite/blob_refs.
+            for hash in [&item.req_blob, &item.resp_blob] {
+                if !hash.is_empty() && !is_valid_blob_hash(hash) {
+                    return Err(Error::InvalidArchivedBlob { hash: hash.clone() });
+                }
+            }
+            let req_body_opt = if item.req_body.is_empty() {
+                None
+            } else {
+                Some(item.req_body.as_slice())
+            };
+            let resp_body_opt = if item.resp_body.is_empty() {
+                None
+            } else {
+                Some(item.resp_body.as_slice())
+            };
+            tx.exec(
+                "INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)\nVALUES(?,?,?,?,?,?,?)",
+                params![
+                    item.id,
+                    TextBytes(item.req_head.as_bytes()),
+                    req_body_opt,
+                    opt_nonempty(&item.req_blob),
+                    TextBytes(item.resp_head.as_bytes()),
+                    resp_body_opt,
+                    opt_nonempty(&item.resp_blob)
+                ],
+            )?;
+            for hash in [&item.req_blob, &item.resp_blob] {
+                if !hash.is_empty() {
+                    tx.exec(
+                        "INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)",
+                        params![hash, item.id],
+                    )?;
+                }
+            }
+            if snapshot.version >= ARCHIVE_VERSION_V2 && item.rewritten {
+                insert_archived_rewrite_provenance(&mut tx, &item.id, &item.rewrite_rule_ids)?;
+            }
+            if self.fts {
+                let rowid: i64 = tx.query_row(
+                    "SELECT rowid FROM exchanges WHERE id=?",
+                    params![item.id],
+                    |r| r.get(0),
+                )?;
+                let content = [
+                    item.url.as_str(),
+                    item.req_head.as_str(),
+                    &String::from_utf8_lossy(&item.req_body),
+                    item.resp_head.as_str(),
+                    &String::from_utf8_lossy(&item.resp_body),
+                ]
+                .join("\n");
+                tx.exec(
+                    "INSERT INTO ex_fts(rowid,content) VALUES(?,?)",
+                    params![rowid, TextBytes(content.as_bytes())],
+                )?;
+            }
+            imported += 1;
+        }
+        tx.commit()?;
+        Ok(imported)
+    }
+}
+
+fn insert_archived_rewrite_provenance(
+    tx: &mut TxGuard,
+    exchange_id: &str,
+    rule_ids: &[i64],
+) -> Result<(), DbError> {
+    let ids = normalize_archive_rule_ids(rule_ids);
+    if ids.is_empty() {
+        tx.exec(
+            "INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome,reason)\nVALUES(?,0,'archived',NULL,'applied','archived')",
+            params![exchange_id],
+        )?;
+        return Ok(());
+    }
+    for (seq, rid) in ids.into_iter().enumerate() {
+        tx.exec(
+            "INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome,reason)\nVALUES(?,?,'archived',?,'applied','archived')",
+            params![exchange_id, seq as i64, rid],
+        )?;
+    }
+    Ok(())
+}
+
+fn normalize_archive_rule_ids(ids: &[i64]) -> Vec<i64> {
+    let mut out: Vec<i64> = ids.iter().copied().filter(|&id| id > 0).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+pub(crate) fn unique_archive_hosts(hosts: &[String]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(hosts.len());
+    let mut out = Vec::with_capacity(hosts.len());
+    for h in hosts {
+        let norm = h.trim().to_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn read_file_ignore_missing(p: &Path) -> io::Result<Vec<u8>> {
+    match fs::read(p) {
+        Ok(b) => Ok(b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}

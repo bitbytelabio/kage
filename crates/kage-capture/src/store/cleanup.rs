@@ -1,0 +1,1024 @@
+//! Host deletion, reversible staging, crash recovery, incremental index reclamation,
+//! full compaction, and content-addressed blob GC.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use rusqlite::{ToSql, params};
+use serde::{Deserialize, Serialize};
+use tracing::{error, info};
+
+use crate::error::{BoxError, CleanupError, Error, Result};
+use crate::export::archive::unique_archive_hosts;
+use crate::store::sqlite_pool::{DbError, PooledConn, TxGuard, row_string};
+use crate::store::{
+    AUTO_VACUUM_INCREMENTAL, BLOB_REF_RE, RECLAIM_BUDGET, RECLAIM_CHUNK_PAGES, RECLAIM_MAX_STEPS,
+    RECLAIM_MERGE_PAGES, RECLAIM_MERGE_STEPS, Traffic, create_dir_0700,
+};
+
+const HOST_DELETE_STAGE_JOURNAL_NAME: &str = "journal.json";
+
+/// Staged moves, or the failure with the moves already done (to restore).
+type StagePathsResult = Result<
+    (Option<PathBuf>, Vec<StagedTrafficPath>),
+    (CleanupError, Option<PathBuf>, Vec<StagedTrafficPath>),
+>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct StagedTrafficPath {
+    pub source: PathBuf,
+    pub staged: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HostDeleteStageJournal {
+    version: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    archive_id: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    task_id: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hosts: Vec<String>,
+    #[serde(default)]
+    moves: Vec<HostDeleteStageMove>,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HostDeleteStageMove {
+    source: String,
+    staged: String,
+}
+
+/// Reversible exact-host deletion stage holding the Traffic write lock and open SQLite tx
+/// until [`Self::commit`] or [`Self::rollback`].
+pub struct HostDeleteStage<'a> {
+    traffic: &'a Traffic,
+    _wmu_guard: Option<crate::store::WriteLockGuard>,
+    tx: Option<TxGuard>,
+    stage_dir: Option<PathBuf>,
+    moves: Vec<StagedTrafficPath>,
+    deleted: i64,
+    done: bool,
+}
+
+impl<'a> HostDeleteStage<'a> {
+    /// Number of exchange rows selected by this stage.
+    pub fn deleted(&self) -> i64 {
+        self.deleted
+    }
+
+    /// Discards the staged deletion, leaving the traffic store untouched.
+    pub fn rollback(&mut self) -> Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        let mut errs: Vec<Error> = Vec::new();
+        if let Some(mut tx) = self.tx.take()
+            && let Err(source) = tx.rollback()
+        {
+            errs.push(CleanupError::RollbackIndex { source }.into());
+        }
+        if let Err(re) = restore_trees(self.stage_dir.as_deref(), &self.moves) {
+            errs.extend(re);
+        }
+        self.done = true;
+        self._wmu_guard = None;
+        Error::from_all(errs)
+    }
+
+    /// Makes the staged deletion permanent, reaps staged legacy trees, triggers reclaim, and runs blob GC.
+    pub fn commit(&mut self) -> Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        if let Some(mut tx) = self.tx.take()
+            && let Err(source) = tx.commit()
+        {
+            let restore_res = restore_trees(self.stage_dir.as_deref(), &self.moves);
+            self.done = true;
+            self._wmu_guard = None;
+            return Err(with_restore_errors(
+                CleanupError::CommitIndexDeletion { source },
+                restore_res,
+            ));
+        }
+        if let Some(sd) = self.stage_dir.take() {
+            self.traffic.reap_stage(sd);
+        }
+        self.traffic.reclaim();
+        let gc_res = self.traffic.gc_blobs();
+        self.done = true;
+        self._wmu_guard = None;
+        gc_res.map_err(|source| CleanupError::ReclaimBlob { source }.into())
+    }
+}
+
+impl Drop for HostDeleteStage<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.rollback();
+        }
+    }
+}
+
+impl Traffic {
+    /// Removes every recorded exchange whose host contains `host` (substring LIKE).
+    pub fn delete_host(&self, host: &str) -> Result<i64> {
+        let like = format!("%{host}%");
+        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let legacy = self.host_trees("host LIKE ?", &[&like as &dyn ToSql])?;
+        let mut tx = self.db.begin()?;
+        let n = self.delete_where(&mut tx, "host LIKE ?", &[&like as &dyn ToSql])?;
+        let (stage_dir, moves) = match self.stage_trees(&legacy) {
+            Ok(v) => v,
+            Err((err, sd, mv)) => {
+                return Err(with_restore_errors(err, restore_trees(sd.as_deref(), &mv)));
+            }
+        };
+        if let Err(source) = tx.commit() {
+            return Err(with_restore_errors(
+                CleanupError::CommitIndexDeletion { source },
+                restore_trees(stage_dir.as_deref(), &moves),
+            ));
+        }
+        if let Some(sd) = stage_dir {
+            self.reap_stage(sd);
+        }
+        if n > 0 {
+            self.reclaim();
+            self.gc_blobs()?;
+        }
+        Ok(n)
+    }
+
+    /// Removes every recorded exchange and compacts the SQLite index.
+    pub fn delete_all(&self) -> Result<(i64, i64)> {
+        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let before = self.index_bytes();
+        let trees = self.all_host_trees()?;
+        let mut tx = self.db.begin()?;
+        let deleted = self.delete_where(&mut tx, "1=1", &[])?;
+        let (stage_dir, moves) = match self.stage_trees(&trees) {
+            Ok(v) => v,
+            Err((err, sd, mv)) => {
+                return Err(with_restore_errors(err, restore_trees(sd.as_deref(), &mv)));
+            }
+        };
+        if let Err(source) = tx.commit() {
+            return Err(with_restore_errors(
+                CleanupError::CommitIndexDeletion { source },
+                restore_trees(stage_dir.as_deref(), &moves),
+            ));
+        }
+        if let Some(sd) = stage_dir {
+            self.reap_stage(sd);
+        }
+        self.gc_blobs()?;
+        if let Err(err) = self.compact_index() {
+            error!(err = %err, "[traffic] failed to compact index");
+            return Ok((deleted, 0));
+        }
+        Ok((deleted, before - self.index_bytes()))
+    }
+
+    /// Removes recorded exchanges for a set of exact hosts.
+    pub fn delete_hosts_exact(&self, hosts: &[String]) -> Result<i64> {
+        let mut stage = self.stage_delete_hosts_exact(hosts)?;
+        let deleted = stage.deleted();
+        stage.commit()?;
+        Ok(deleted)
+    }
+
+    /// Prepares a reversible exact-host deletion stage.
+    pub fn stage_delete_hosts_exact<'a>(&'a self, hosts: &[String]) -> Result<HostDeleteStage<'a>> {
+        self.stage_delete_hosts_exact_inner(hosts, 0, 0)
+    }
+
+    /// Prepares a reversible exact-host deletion stage linked to a task archive.
+    pub fn stage_delete_hosts_exact_for_archive<'a>(
+        &'a self,
+        hosts: &[String],
+        archive_id: i64,
+        task_id: i64,
+    ) -> Result<HostDeleteStage<'a>> {
+        if archive_id <= 0 || task_id <= 0 {
+            return Err(CleanupError::InvalidArchiveIds.into());
+        }
+        self.stage_delete_hosts_exact_inner(hosts, archive_id, task_id)
+    }
+
+    fn stage_delete_hosts_exact_inner<'a>(
+        &'a self,
+        hosts: &[String],
+        archive_id: i64,
+        task_id: i64,
+    ) -> Result<HostDeleteStage<'a>> {
+        let wmu_guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unique = Vec::with_capacity(hosts.len());
+        let mut seen = HashSet::with_capacity(hosts.len());
+        for h in hosts {
+            if seen.insert(h.clone()) {
+                unique.push(h.clone());
+            }
+        }
+        let mut legacy = Vec::with_capacity(unique.len());
+        for h in &unique {
+            if let Some(dir) = host_dir(&self.dir, h) {
+                legacy.push(dir);
+            }
+        }
+
+        let mut tx = self.db.begin()?;
+        let mut deleted = 0i64;
+        for h in &unique {
+            let n = self.delete_where(&mut tx, "host=?", &[h as &dyn ToSql])?;
+            deleted += n;
+        }
+
+        let (stage_dir, moves) =
+            match self.stage_trees_for_archive(&legacy, &unique, archive_id, task_id) {
+                Ok(v) => v,
+                Err((err, sd, mv)) => {
+                    let _ = tx.rollback();
+                    return Err(with_restore_errors(err, restore_trees(sd.as_deref(), &mv)));
+                }
+            };
+
+        Ok(HostDeleteStage {
+            traffic: self,
+            _wmu_guard: Some(wmu_guard),
+            tx: Some(tx),
+            stage_dir,
+            moves,
+            deleted,
+            done: false,
+        })
+    }
+
+    /// Resolves filesystem moves & archive journals left under `_delete_staging` after a crash.
+    ///
+    /// `archive_committed(archive_id, task_id)` reports whether the archive of a staged deletion
+    /// committed; its errors are reported as [`CleanupError::ArchiveStateResolver`].
+    pub fn recover_host_delete_stages<F>(&self, archive_committed: Option<F>) -> Result<()>
+    where
+        F: Fn(i64, i64) -> Result<bool, BoxError>,
+    {
+        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let parent = self.dir.join("_delete_staging");
+        let entries = match fs::read_dir(&parent) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut errs: Vec<Error> = Vec::new();
+        let mut needs_gc = false;
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    errs.push(e.into());
+                    continue;
+                }
+            };
+            let stage_dir = entry.path();
+            if !fs::symlink_metadata(&stage_dir).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let journal_path = stage_dir.join(HOST_DELETE_STAGE_JOURNAL_NAME);
+            let raw = match fs::read(&journal_path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    errs.push(e.into());
+                    continue;
+                }
+            };
+            let journal: HostDeleteStageJournal = match serde_json::from_slice(&raw) {
+                Ok(j) => j,
+                Err(source) => {
+                    errs.push(
+                        CleanupError::ReadStagingJournal {
+                            dir: stage_dir,
+                            source,
+                        }
+                        .into(),
+                    );
+                    continue;
+                }
+            };
+            if journal.version != 1 {
+                errs.push(
+                    CleanupError::UnsupportedJournalVersion {
+                        dir: stage_dir,
+                        version: journal.version,
+                    }
+                    .into(),
+                );
+                continue;
+            }
+
+            let mut moves = Vec::with_capacity(journal.moves.len());
+            let mut move_bad = false;
+            for mv in &journal.moves {
+                let src = PathBuf::from(&mv.source);
+                let stg = PathBuf::from(&mv.staged);
+                if !path_strictly_within(&self.dir, &src) || !path_strictly_within(&stage_dir, &stg)
+                {
+                    errs.push(
+                        CleanupError::JournalPathOutOfBounds {
+                            dir: stage_dir.clone(),
+                        }
+                        .into(),
+                    );
+                    move_bad = true;
+                    break;
+                }
+                match fs::symlink_metadata(&stg) {
+                    Ok(_) => moves.push(StagedTrafficPath {
+                        source: src,
+                        staged: stg,
+                    }),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        errs.push(e.into());
+                        move_bad = true;
+                        break;
+                    }
+                }
+            }
+            if move_bad {
+                continue;
+            }
+
+            let committed = if journal.archive_id > 0 {
+                let Some(cb) = &archive_committed else {
+                    errs.push(
+                        CleanupError::NoArchiveStateResolver {
+                            archive_id: journal.archive_id,
+                        }
+                        .into(),
+                    );
+                    continue;
+                };
+                match cb(journal.archive_id, journal.task_id) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errs.push(CleanupError::ArchiveStateResolver(e).into());
+                        continue;
+                    }
+                }
+            } else if !journal.hosts.is_empty() {
+                match self.hosts_have_no_exchanges(&journal.hosts) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errs.push(e.into());
+                        continue;
+                    }
+                }
+            } else {
+                false
+            };
+
+            if !committed {
+                if let Err(re) = restore_trees(Some(&stage_dir), &moves) {
+                    errs.extend(re);
+                }
+                continue;
+            }
+
+            if let Err(e) = self.delete_archived_hosts(&journal.hosts) {
+                errs.push(e);
+                continue;
+            }
+            if let Err(e) = fs::remove_dir_all(&stage_dir) {
+                errs.push(e.into());
+                continue;
+            }
+            needs_gc = true;
+        }
+
+        if needs_gc {
+            self.reclaim();
+            if let Err(e) = self.gc_blobs() {
+                errs.push(e.into());
+            }
+        }
+        Error::from_all(errs)
+    }
+
+    fn hosts_have_no_exchanges(&self, hosts: &[String]) -> Result<bool, DbError> {
+        for host in hosts {
+            let count: i32 = self.db.query_row(
+                "SELECT count(*) FROM exchanges WHERE host=?",
+                params![host],
+                |r| r.get(0),
+            )?;
+            if count > 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn delete_archived_hosts(&self, hosts: &[String]) -> Result<()> {
+        let mut tx = self.db.begin()?;
+        for host in hosts {
+            self.delete_where(&mut tx, "host=?", &[host as &dyn ToSql])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_where(
+        &self,
+        tx: &mut TxGuard,
+        where_clause: &str,
+        args: &[&dyn ToSql],
+    ) -> Result<i64, CleanupError> {
+        if self.fts {
+            tx.exec(
+                &format!(
+                    "DELETE FROM ex_fts WHERE rowid IN (SELECT rowid FROM exchanges WHERE {where_clause})"
+                ),
+                args,
+            )
+            .map_err(|source| CleanupError::DeleteFullText { source })?;
+        }
+        tx.exec(
+            &format!(
+                "DELETE FROM exchange_bodies WHERE id IN (SELECT id FROM exchanges WHERE {where_clause})"
+            ),
+            args,
+        )
+        .map_err(|source| CleanupError::DeleteBodies { source })?;
+        tx.exec(
+            &format!(
+                "DELETE FROM stream_messages WHERE exchange_id IN (SELECT id FROM exchanges WHERE {where_clause})"
+            ),
+            args,
+        )
+        .map_err(|source| CleanupError::DeleteStreamMessages { source })?;
+        tx.exec(
+            &format!(
+                "DELETE FROM exchange_rewrites WHERE exchange_id IN (SELECT id FROM exchanges WHERE {where_clause})"
+            ),
+            args,
+        )
+        .map_err(|source| CleanupError::DeleteRewriteTrace { source })?;
+        tx.exec(
+            &format!(
+                "DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE {where_clause})"
+            ),
+            args,
+        )
+        .map_err(|source| CleanupError::DeleteBlobRefs { source })?;
+        let n = tx
+            .exec(&format!("DELETE FROM exchanges WHERE {where_clause}"), args)
+            .map_err(|source| CleanupError::DeleteIndexRows { source })?;
+        Ok(n as i64)
+    }
+
+    fn host_trees(&self, where_clause: &str, args: &[&dyn ToSql]) -> Result<Vec<PathBuf>, DbError> {
+        let sql = format!("SELECT DISTINCT host FROM exchanges WHERE {where_clause}");
+        self.db.with_conn(|c| {
+            let mut stmt = c.prepare(&sql)?;
+            let mut rows = stmt.query(args)?;
+            let mut dirs = Vec::new();
+            while let Some(r) = rows.next()? {
+                let h = row_string(r, 0)?;
+                if let Some(d) = host_dir(&self.dir, &h) {
+                    dirs.push(d);
+                }
+            }
+            Ok(dirs)
+        })
+    }
+
+    fn all_host_trees(&self) -> io::Result<Vec<PathBuf>> {
+        let mut dirs = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+                && let Some(name) = entry.file_name().to_str()
+                && !name.starts_with('_')
+            {
+                dirs.push(path);
+            }
+        }
+        Ok(dirs)
+    }
+
+    fn stage_trees(&self, dirs: &[PathBuf]) -> StagePathsResult {
+        self.stage_trees_for_archive(dirs, &[], 0, 0)
+    }
+
+    fn stage_trees_for_archive(
+        &self,
+        dirs: &[PathBuf],
+        hosts: &[String],
+        archive_id: i64,
+        task_id: i64,
+    ) -> StagePathsResult {
+        let mut seen = HashSet::with_capacity(dirs.len());
+        let mut planned: Vec<StagedTrafficPath> = Vec::with_capacity(dirs.len());
+        for source in dirs {
+            if !seen.insert(source.clone()) {
+                continue;
+            }
+            match fs::symlink_metadata(source) {
+                Ok(_) => planned.push(StagedTrafficPath {
+                    source: source.clone(),
+                    staged: PathBuf::new(),
+                }),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err((
+                        CleanupError::InspectLegacyDir {
+                            path: source.clone(),
+                            source: e,
+                        },
+                        None,
+                        Vec::new(),
+                    ));
+                }
+            }
+        }
+
+        let unique_hosts = unique_archive_hosts(hosts);
+        if planned.is_empty() && unique_hosts.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+
+        let parent = self.dir.join("_delete_staging");
+        if let Err(source) = create_dir_0700(&parent) {
+            return Err((CleanupError::CreateStagingDir { source }, None, Vec::new()));
+        }
+        let stage_dir = parent.join(format!("hosts-{}", uuid::Uuid::new_v4()));
+        if let Err(source) = create_dir_0700(&stage_dir) {
+            return Err((CleanupError::CreateStagingDir { source }, None, Vec::new()));
+        }
+
+        let mut journal = HostDeleteStageJournal {
+            version: 1,
+            archive_id,
+            task_id,
+            hosts: unique_hosts,
+            moves: Vec::with_capacity(planned.len()),
+        };
+        for (i, item) in planned.iter_mut().enumerate() {
+            let base = item
+                .source
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            item.staged = stage_dir.join(format!("{i}-{base}"));
+            journal.moves.push(HostDeleteStageMove {
+                source: item.source.to_string_lossy().into_owned(),
+                staged: item.staged.to_string_lossy().into_owned(),
+            });
+        }
+        if let Err(e) = write_host_delete_stage_journal(
+            &stage_dir.join(HOST_DELETE_STAGE_JOURNAL_NAME),
+            &journal,
+        ) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err((CleanupError::WriteStagingJournal(e), None, Vec::new()));
+        }
+
+        let mut moves = Vec::with_capacity(planned.len());
+        for mv in planned {
+            if let Err(source) = fs::rename(&mv.source, &mv.staged) {
+                return Err((
+                    CleanupError::MoveOutLegacyDir {
+                        path: mv.source,
+                        source,
+                    },
+                    Some(stage_dir),
+                    moves,
+                ));
+            }
+            moves.push(mv);
+        }
+        Ok((Some(stage_dir), moves))
+    }
+
+    fn reap_stage(&self, stage_dir: PathBuf) {
+        self.spawn_reaping(move || {
+            if let Err(err) = fs::remove_dir_all(&stage_dir) {
+                error!(
+                    dir = %stage_dir.display(),
+                    err = %err,
+                    "[traffic] failed to clean up legacy traffic directory"
+                );
+            }
+        });
+    }
+
+    pub(crate) fn index_bytes(&self) -> i64 {
+        let base = self.dir.join("_index").join("index.sqlite");
+        let base_s = base.to_string_lossy().into_owned();
+        let mut total = 0i64;
+        for p in [
+            base,
+            PathBuf::from(format!("{base_s}-wal")),
+            PathBuf::from(format!("{base_s}-shm")),
+        ] {
+            if let Ok(st) = fs::metadata(p) {
+                total += st.len() as i64;
+            }
+        }
+        total
+    }
+
+    pub(crate) fn compact_index(&self) -> Result<()> {
+        let conn = self.db.conn()?;
+        if self.fts {
+            conn.exec_batch("INSERT INTO ex_fts(ex_fts) VALUES('optimize');")
+                .map_err(|source| CleanupError::MergeFullText { source })?;
+        }
+        conn.exec_batch("PRAGMA auto_vacuum=incremental;")?;
+        conn.exec_batch("VACUUM;")
+            .map_err(|source| CleanupError::CompactIndex { source })?;
+        let mode: i32 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        self.incremental_vacuum
+            .store(mode == AUTO_VACUUM_INCREMENTAL, Ordering::Release);
+        conn.exec_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|source| CleanupError::TruncateWal { source })?;
+        Ok(())
+    }
+
+    /// Background incremental FTS merge + `PRAGMA incremental_vacuum(8192)` + WAL truncate.
+    pub(crate) fn reclaim(&self) {
+        if self
+            .reclaiming
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct ReclaimGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for ReclaimGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let reclaiming = Arc::clone(&self.reclaiming);
+        let db = self.db.clone();
+        let wmu = Arc::clone(&self.wmu);
+        let fts = self.fts;
+        let inc_vac = self.incremental_vacuum.load(Ordering::Acquire);
+        let closed = Arc::clone(&self.closed);
+        let spawned = self.spawn_reaping(move || {
+            let _reclaim_guard = ReclaimGuard(reclaiming);
+            let conn = match db.conn() {
+                Ok(c) => c,
+                Err(err) => {
+                    error!(step = "get connection", err = %err, "[traffic] failed to reclaim index space");
+                    return;
+                }
+            };
+            let deadline = Instant::now() + RECLAIM_BUDGET;
+            let mut merges = RECLAIM_MERGE_STEPS;
+            for step in 0.. {
+                let progressed = {
+                    let _g = wmu.lock().unwrap_or_else(|e| e.into_inner());
+                    match reclaim_chunk(&conn, fts, inc_vac, &mut merges) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            error!(err = %err, "[traffic] failed to reclaim index space");
+                            return;
+                        }
+                    }
+                };
+                if !progressed {
+                    break;
+                }
+                if *closed.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                    return;
+                }
+                if step + 1 >= RECLAIM_MAX_STEPS {
+                    info!(
+                        reason = "step limit",
+                        max_steps = RECLAIM_MAX_STEPS,
+                        "[traffic] index space reclamation unfinished, will continue on the next deletion"
+                    );
+                    return;
+                }
+                if Instant::now() > deadline {
+                    info!(
+                        reason = "time budget",
+                        "[traffic] index space reclamation unfinished, will continue on the next deletion"
+                    );
+                    return;
+                }
+            }
+            let _g = wmu.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = conn.exec_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                error!(err = %err, "[traffic] failed to truncate WAL");
+            }
+        });
+        if !spawned {
+            self.reclaiming.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn gc_blobs(&self) -> Result<(), DbError> {
+        let mut refs: HashSet<String> = self.db.with_conn(|c| {
+            let mut stmt = c.prepare("SELECT DISTINCT hash FROM blob_refs")?;
+            let mut rows = stmt.query([])?;
+            let mut set = HashSet::new();
+            while let Some(r) = rows.next()? {
+                set.insert(row_string(r, 0)?);
+            }
+            Ok(set)
+        })?;
+        self.legacy_blob_refs(&mut refs)?;
+
+        let root = self.dir.join("_blobs").join("sha256");
+        if !root.exists() {
+            return Ok(());
+        }
+        let mut buckets = Vec::new();
+        gc_walk_blobs(&root, &root, &refs, &mut buckets);
+        buckets.sort_by_key(|b| std::cmp::Reverse(b.as_os_str().len()));
+        for b in buckets {
+            let _ = fs::remove_dir(b);
+        }
+        Ok(())
+    }
+
+    fn legacy_blob_refs(&self, refs: &mut HashSet<String>) -> Result<(), DbError> {
+        let n: i32 =
+            self.db
+                .query_row("SELECT COUNT(*) FROM exchanges WHERE path<>''", [], |r| {
+                    r.get(0)
+                })?;
+        if n == 0 {
+            return Ok(());
+        }
+        walk_legacy_refs(&self.dir, &self.dir, &BLOB_REF_RE, refs);
+        Ok(())
+    }
+}
+
+fn reclaim_chunk(conn: &PooledConn, fts: bool, inc_vac: bool, merges: &mut i32) -> Result<bool> {
+    let mut progressed = false;
+    if fts && *merges > 0 {
+        conn.exec(
+            "INSERT INTO ex_fts(ex_fts, rank) VALUES('merge', ?)",
+            params![-RECLAIM_MERGE_PAGES],
+        )
+        .map_err(|source| CleanupError::MergeFullText { source })?;
+        *merges -= 1;
+        progressed = true;
+    }
+    if !inc_vac {
+        return Ok(progressed);
+    }
+    let before: i32 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    if before == 0 {
+        return Ok(progressed);
+    }
+    // P1-4: use `exec` (exec_drain) instead of `exec_batch` so every result row of
+    // `PRAGMA incremental_vacuum(N)` is stepped and all N pages are reclaimed.
+    conn.exec(
+        &format!("PRAGMA incremental_vacuum({RECLAIM_CHUNK_PAGES})"),
+        [],
+    )
+    .map_err(|source| CleanupError::ReclaimFreePages { source })?;
+    let after: i32 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    Ok(progressed || after < before)
+}
+
+fn gc_walk_blobs(dir: &Path, root: &Path, refs: &HashSet<String>, buckets: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if p != root {
+                buckets.push(p.clone());
+            }
+            gc_walk_blobs(&p, root, refs, buckets);
+        } else if let Some(name) = entry.file_name().to_str() {
+            let h = name.strip_suffix(".bin").unwrap_or(name);
+            if !refs.contains(h) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+fn walk_legacy_refs(dir: &Path, root: &Path, re: &regex::bytes::Regex, refs: &mut HashSet<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if p.is_dir() {
+            if p != root && name_s.starts_with('_') {
+                continue;
+            }
+            walk_legacy_refs(&p, root, re, refs);
+        } else if (name_s == "request.http" || name_s == "response.http")
+            && let Ok(bytes) = fs::read(&p)
+        {
+            for caps in re.captures_iter(&bytes) {
+                refs.insert(String::from_utf8_lossy(&caps[1]).into_owned());
+            }
+        }
+    }
+}
+
+fn sanitize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '/' | '\\' | ':' | '?' | '*' | '"' | '<' | '>' | '|') {
+            out.push('_');
+        } else {
+            out.push(c);
+        }
+    }
+    if out.is_empty() || out == "_" {
+        return "root".to_owned();
+    }
+    if out.len() > 120 {
+        // Slice safely on UTF-8 boundary (all hostnames are ASCII in practice).
+        let mut end = 120;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
+fn store_dir(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "_index" | "_blobs" | "_ca" | "_delete_staging"
+    )
+}
+
+fn host_dir(root: &Path, host: &str) -> Option<PathBuf> {
+    let name = sanitize(host);
+    if name == "." || name == ".." || store_dir(&name) {
+        return None;
+    }
+    let dir = root.join(&name);
+    if !path_within(root, &dir) || dir == root {
+        return None;
+    }
+    Some(dir)
+}
+
+pub(crate) fn path_within(root: &Path, candidate: &Path) -> bool {
+    let Ok(root_abs) = absolutize(root) else {
+        return false;
+    };
+    let Ok(cand_abs) = absolutize(candidate) else {
+        return false;
+    };
+    cand_abs.starts_with(&root_abs)
+}
+
+pub(crate) fn path_strictly_within(root: &Path, candidate: &Path) -> bool {
+    let Ok(root_abs) = absolutize(root) else {
+        return false;
+    };
+    let Ok(cand_abs) = absolutize(candidate) else {
+        return false;
+    };
+    cand_abs.starts_with(&root_abs) && cand_abs != root_abs
+}
+
+fn absolutize(p: &Path) -> io::Result<PathBuf> {
+    let raw = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(p)
+    };
+    Ok(normalize_lexically(&raw))
+}
+
+/// `p` without `.` components and with each `..` folded into the component before it (a `..`
+/// right under the root stays at the root, a leading one of a relative path is kept); `.` when
+/// nothing is left. Symlinks are not resolved.
+pub(crate) fn normalize_lexically(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => out.push(".."),
+            },
+            c => out.push(c),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+fn write_host_delete_stage_journal(
+    path: &Path,
+    journal: &HostDeleteStageJournal,
+) -> io::Result<()> {
+    use std::io::Write;
+    let raw = serde_json::to_vec(journal).map_err(io::Error::other)?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    file.write_all(&raw)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Moves staged trees back, then removes `stage_dir` when every move succeeded.
+fn restore_trees(stage_dir: Option<&Path>, moves: &[StagedTrafficPath]) -> Result<(), Vec<Error>> {
+    let mut errs: Vec<Error> = Vec::new();
+    for mv in moves.iter().rev() {
+        match fs::symlink_metadata(&mv.source) {
+            Ok(_) => {
+                errs.push(
+                    CleanupError::RestoreDestinationExists {
+                        path: mv.source.clone(),
+                    }
+                    .into(),
+                );
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                errs.push(
+                    CleanupError::InspectRestoreDestination {
+                        path: mv.source.clone(),
+                        source,
+                    }
+                    .into(),
+                );
+                continue;
+            }
+        }
+        if let Err(source) = fs::rename(&mv.staged, &mv.source) {
+            errs.push(
+                CleanupError::Restore {
+                    path: mv.source.clone(),
+                    source,
+                }
+                .into(),
+            );
+        }
+    }
+    if errs.is_empty()
+        && let Some(sd) = stage_dir
+        && let Err(source) = fs::remove_dir_all(sd)
+    {
+        errs.push(CleanupError::RemoveStage { source }.into());
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// `err` followed by the failures of restoring the staged trees, if any.
+fn with_restore_errors(err: impl Into<Error>, restored: Result<(), Vec<Error>>) -> Error {
+    match restored {
+        Ok(()) => err.into(),
+        Err(restore_errs) => {
+            let mut errs = Vec::with_capacity(restore_errs.len() + 1);
+            errs.push(err.into());
+            errs.extend(restore_errs);
+            Error::Multiple(errs)
+        }
+    }
+}

@@ -1,0 +1,210 @@
+//! SQLite index schema, storage limits and index initialization.
+
+use std::time::Duration;
+
+use tracing::warn;
+
+use crate::store::fts_queue::FTS_PENDING_SCHEMA;
+use crate::store::sqlite_pool::{DbError, PooledConn, SqlitePool, row_string};
+
+pub(super) const INDEX_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS exchanges (
+  id           TEXT PRIMARY KEY,
+  ts           INTEGER,
+  host         TEXT,
+  method       TEXT,
+  url_template TEXT,
+  url          TEXT,
+  status       INTEGER,
+  content_type TEXT,
+  req_len      INTEGER,
+  resp_len     INTEGER,
+  path         TEXT
+);
+-- Replaces idx_ex_host(host): host lists skip the ts sort and Hosts() reads only the index.
+CREATE INDEX IF NOT EXISTS idx_ex_host_ts ON exchanges(host, ts);
+DROP INDEX IF EXISTS idx_ex_host;
+CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
+CREATE INDEX IF NOT EXISTS idx_ex_ts   ON exchanges(ts);
+CREATE INDEX IF NOT EXISTS idx_ex_status ON exchanges(status);
+CREATE INDEX IF NOT EXISTS idx_ex_resp   ON exchanges(resp_len);
+
+CREATE TABLE IF NOT EXISTS exchange_bodies (
+  id        TEXT PRIMARY KEY,
+  req_head  TEXT NOT NULL DEFAULT '',
+  req_body  BLOB,
+  req_blob  TEXT,
+  resp_head TEXT NOT NULL DEFAULT '',
+  resp_body BLOB,
+  resp_blob TEXT
+);
+
+CREATE TABLE IF NOT EXISTS blob_refs (
+  hash        TEXT NOT NULL,
+  exchange_id TEXT NOT NULL,
+  PRIMARY KEY (hash, exchange_id)
+);
+CREATE INDEX IF NOT EXISTS idx_blob_refs_ex ON blob_refs(exchange_id);
+
+-- WebSocket messages and SSE events of a stream exchange, in arrival order.
+CREATE TABLE IF NOT EXISTS stream_messages (
+  exchange_id  TEXT NOT NULL,
+  seq          INTEGER NOT NULL,
+  ts           INTEGER NOT NULL,            -- unix seconds, like exchanges.ts
+  direction    TEXT NOT NULL,               -- 'c2s' | 's2c' | 'meta'
+  kind         INTEGER NOT NULL,            -- WebSocket opcode (1 text, 2 binary), 0 for SSE and meta
+  event        TEXT NOT NULL DEFAULT '',
+  event_id     TEXT NOT NULL DEFAULT '',
+  retry        INTEGER NOT NULL DEFAULT 0,
+  size         INTEGER NOT NULL,            -- original payload size
+  payload      BLOB,                        -- inline payload, or a preview when spilled
+  payload_blob TEXT,                        -- sha256 of the spilled payload
+  truncated    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (exchange_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_stream_messages_ex ON stream_messages(exchange_id, seq);
+
+-- Rewrite-rule trace of an exchange, in order. The exchange row keeps what the
+-- client sent and what the target answered; these rows say what the rules
+-- changed on the way. An exchange is rewritten when it has an 'applied' row.
+CREATE TABLE IF NOT EXISTS exchange_rewrites (
+  exchange_id   TEXT NOT NULL,
+  seq           INTEGER NOT NULL,
+  phase         TEXT NOT NULL,              -- 'request' | 'response'
+  source_kind   TEXT NOT NULL DEFAULT 'rule', -- 'rule' | 'hook'
+  rule_id       INTEGER,                    -- NULL on a global or hook line
+  hook_id       INTEGER,                    -- NULL on a rule or global line
+  hook_version  INTEGER,                    -- NULL on a rule or global line
+  rule_snapshot TEXT,                       -- JSON, no sensitive action value
+  action        TEXT,
+  field         TEXT,                       -- 'method' | 'url' | 'header:<Name>' | 'body' | 'status'
+  outcome       TEXT NOT NULL,              -- 'applied' | 'skipped' | 'error'
+  reason        TEXT NOT NULL DEFAULT '',
+  before_hash   TEXT,
+  after_hash    TEXT,
+  after_inline  BLOB,
+  after_blob    TEXT,
+  PRIMARY KEY (exchange_id, seq)
+);
+
+-- Raw TCP streams relayed through the opt-in SOCKS5 CONNECT listener (P4.1a).
+CREATE TABLE IF NOT EXISTS raw_tcp_streams (
+  id          TEXT PRIMARY KEY,
+  protocol    TEXT NOT NULL DEFAULT 'tcp',
+  host        TEXT NOT NULL,
+  port        INTEGER NOT NULL,
+  started_at  INTEGER NOT NULL,             -- unix milliseconds
+  ended_at    INTEGER NOT NULL,             -- unix milliseconds
+  duration_ms INTEGER NOT NULL,
+  c2s_bytes   INTEGER NOT NULL DEFAULT 0,
+  s2c_bytes   INTEGER NOT NULL DEFAULT 0,
+  truncated   INTEGER NOT NULL DEFAULT 0,
+  c2s_preview BLOB,
+  c2s_blob    TEXT,
+  s2c_preview BLOB,
+  s2c_blob    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_raw_tcp_host    ON raw_tcp_streams(host);
+CREATE INDEX IF NOT EXISTS idx_raw_tcp_started ON raw_tcp_streams(started_at DESC, id DESC);
+
+-- Raw UDP datagrams relayed through opt-in SOCKS5 UDP ASSOCIATE (P4.1c).
+CREATE TABLE IF NOT EXISTS raw_udp_datagrams (
+  id             TEXT PRIMARY KEY,
+  association_id TEXT NOT NULL,
+  protocol       TEXT NOT NULL DEFAULT 'udp',
+  host           TEXT NOT NULL,
+  port           INTEGER NOT NULL,
+  direction      TEXT NOT NULL,              -- 'c2s' | 's2c'
+  ts             INTEGER NOT NULL,           -- unix milliseconds
+  size           INTEGER NOT NULL DEFAULT 0, -- datagram payload bytes
+  preview        BLOB,
+  blob           TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_raw_udp_assoc ON raw_udp_datagrams(association_id, ts);
+CREATE INDEX IF NOT EXISTS idx_raw_udp_host  ON raw_udp_datagrams(host);
+CREATE INDEX IF NOT EXISTS idx_raw_udp_ts    ON raw_udp_datagrams(ts DESC, id DESC);
+"#;
+
+pub(super) const FTS_SCHEMA: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS ex_fts USING fts5(\n  content, tokenize='trigram', content='', contentless_delete=1\n);";
+
+pub(super) const MAX_INLINE_BODY: usize = 256 * 1024;
+
+pub(crate) const MAX_STREAM_PAYLOAD: usize = 1024 * 1024;
+pub(crate) const MAX_STREAM_MESSAGES: usize = 10_000;
+pub(crate) const MAX_STREAM_BYTES: i64 = 32 * 1024 * 1024;
+pub(crate) const BLOB_PREVIEW: usize = 8 * 1024;
+pub(crate) const MAX_INDEX_BODY: usize = 4 * 1024 * 1024;
+
+pub(crate) const MIN_TRIGRAM: usize = 3;
+
+pub const MAX_BLOB_READ: i64 = 8 * 1024;
+pub(crate) const AUTO_VACUUM_INCREMENTAL: i32 = 2;
+pub(crate) const RECLAIM_CHUNK_PAGES: i32 = 8192;
+pub(crate) const RECLAIM_MERGE_PAGES: i32 = 256;
+pub(crate) const RECLAIM_MERGE_STEPS: i32 = 16;
+pub(crate) const RECLAIM_MAX_STEPS: usize = 512;
+pub(crate) const RECLAIM_BUDGET: Duration = Duration::from_secs(5 * 60);
+
+pub(super) fn init_index(db: &SqlitePool) -> Result<(bool, bool), DbError> {
+    let conn = db.conn()?;
+    for p in ["PRAGMA journal_mode=WAL;", "PRAGMA busy_timeout=5000;"] {
+        conn.exec_batch(p)?;
+    }
+    let tables: i32 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table'",
+        [],
+        |r| r.get(0),
+    )?;
+    if tables == 0 {
+        conn.exec_batch("PRAGMA auto_vacuum=incremental;")?;
+        conn.exec_batch("VACUUM;")?;
+    }
+    let mode: i32 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    let inc_vac = mode == AUTO_VACUUM_INCREMENTAL;
+    if !inc_vac {
+        warn!(
+            auto_vacuum = mode,
+            "[traffic] index database does not have incremental vacuum enabled: deleting traffic will not shrink index.sqlite; run one storage compaction to convert it"
+        );
+    }
+    conn.exec_batch(INDEX_SCHEMA)?;
+    ensure_exchange_rewrites_hook_columns(&conn)?;
+    if let Err(err) = conn.exec_batch(FTS_SCHEMA) {
+        warn!(err = %err, "[traffic] full-text index unavailable; body search will be disabled");
+        return Ok((false, inc_vac));
+    }
+    conn.exec_batch(FTS_PENDING_SCHEMA)?;
+    Ok((true, inc_vac))
+}
+
+fn ensure_exchange_rewrites_hook_columns(conn: &PooledConn) -> Result<(), DbError> {
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = conn
+            .conn_ref()
+            .prepare("PRAGMA table_info(exchange_rewrites)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            existing.insert(row_string(r, 1)?);
+        }
+    }
+    for (name, ddl) in [
+        (
+            "source_kind",
+            "ALTER TABLE exchange_rewrites ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'rule'",
+        ),
+        (
+            "hook_id",
+            "ALTER TABLE exchange_rewrites ADD COLUMN hook_id INTEGER",
+        ),
+        (
+            "hook_version",
+            "ALTER TABLE exchange_rewrites ADD COLUMN hook_version INTEGER",
+        ),
+    ] {
+        if !existing.contains(name) {
+            conn.exec_batch(ddl)?;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,730 @@
+//! Opt-in Rhai tampering hooks, compiled via `kage-hook`, with fail-open atomic
+//! commit and tainted HMAC masking.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use kage_http::canonical_key;
+use kage_mitm::uri_hostname;
+use kage_hook::{
+    Headers as VmHeaders, Program, Request as VmRequest, Response as VmResponse,
+};
+use kage_rewrite::{
+    ApplyResult, BODY_DEPENDENT_HEADERS, CompiledMatchers, ERR_CLASS_INVALID_URL, Header, Input,
+    LastError, MAX_BODY_SIZE, Matchers, OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED,
+    PHASE_REQUEST, PHASE_RESPONSE, REASON_BINARY, REASON_BODY_TOO_LARGE, REASON_CONTENT_ENCODING,
+    REASON_NO_BODY_ALLOWED, REASON_STREAM, Request, Response, SOURCE_KIND_HOOK, TraceLine,
+    body_allowed, compile_matchers, fingerprint, has_connection_header, header_get, header_target,
+    header_value, header_values, is_valid_token, parse_path_query, request_uri, sha256_hex,
+    with_path_and_query,
+};
+use serde::Serialize;
+
+use crate::error::HookError;
+use crate::proxy::replay::REPLAY_NONCE_HEADER;
+
+pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_millis(25);
+pub const DEFAULT_PHASE_HOOK_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Input definition compiled into a [`HookSet`].
+#[derive(Debug, Clone, Default)]
+pub struct HookDef {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub phase: String,
+    pub priority: i32,
+    pub matchers: Matchers,
+    pub source: String,
+    pub source_sha256: String,
+    pub version: i32,
+    pub note: String,
+}
+
+struct CompiledHook {
+    id: i64,
+    phase: String,
+    version: i32,
+    snapshot: String,
+    matchers: CompiledMatchers,
+    prog: Program,
+}
+
+#[derive(Default)]
+struct HookErrorTable {
+    errs: Mutex<BTreeMap<i64, LastError>>,
+}
+
+impl HookErrorTable {
+    fn record(&self, id: i64, class: &str) {
+        if id == 0 {
+            return;
+        }
+        let mut g = self.errs.lock().unwrap_or_else(|e| e.into_inner());
+        let count = g.get(&id).map_or(0, |e| e.count) + 1;
+        g.insert(
+            id,
+            LastError {
+                class: class.to_owned(),
+                at: Utc::now(),
+                count,
+            },
+        );
+    }
+
+    fn get(&self, id: i64) -> Option<LastError> {
+        let g = self.errs.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(&id).cloned()
+    }
+}
+
+/// Immutable compiled snapshot of enabled tampering hooks.
+pub struct HookSet {
+    req: Vec<CompiledHook>,
+    resp: Vec<CompiledHook>,
+    trace_key: Vec<u8>,
+    errors: HookErrorTable,
+    pub hook_timeout: Duration,
+    pub phase_timeout: Duration,
+}
+
+/// Validates metadata, matchers, and the Rhai source of one hook.
+pub fn validate_hook_def(def: &HookDef) -> Result<(), HookError> {
+    compile_hook_def(def).map(|_| ())
+}
+
+fn compile_hook_def(def: &HookDef) -> Result<CompiledHook, HookError> {
+    if def.name.trim().is_empty() {
+        return Err(HookError::EmptyName);
+    }
+    if def.phase != PHASE_REQUEST && def.phase != PHASE_RESPONSE {
+        return Err(HookError::InvalidPhase);
+    }
+    let cm = compile_matchers(&def.phase, &def.matchers).map_err(HookError::Matchers)?;
+    let prog = Program::compile(&def.phase, def.source.as_bytes())?;
+    let sha = if def.source_sha256.is_empty() {
+        sha256_hex(def.source.as_bytes())
+    } else {
+        def.source_sha256.clone()
+    };
+    let ver = if def.version <= 0 { 1 } else { def.version };
+
+    #[derive(Serialize)]
+    struct Snap<'a> {
+        id: i64,
+        kind: &'a str,
+        name: &'a str,
+        sha256: &'a str,
+        version: i32,
+    }
+    let snapshot = serde_json::to_vec(&Snap {
+        id: def.id,
+        kind: SOURCE_KIND_HOOK,
+        name: &def.name,
+        sha256: &sha,
+        version: ver,
+    })
+    .map(|b| String::from_utf8_lossy(&b).into_owned())
+    .unwrap_or_default();
+
+    Ok(CompiledHook {
+        id: def.id,
+        phase: def.phase.clone(),
+        version: ver,
+        snapshot,
+        matchers: cm,
+        prog,
+    })
+}
+
+/// Compiles enabled hooks in `(priority ASC, id ASC)` order. Invalid enabled hooks
+/// are omitted and reported in `load_errors`.
+pub fn compile_hooks(defs: &[HookDef], trace_key: &[u8]) -> (HookSet, BTreeMap<i64, HookError>) {
+    let mut sorted = defs.to_vec();
+    sorted.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+
+    let mut hs = HookSet {
+        req: Vec::new(),
+        resp: Vec::new(),
+        trace_key: trace_key.to_vec(),
+        errors: HookErrorTable::default(),
+        hook_timeout: DEFAULT_HOOK_TIMEOUT,
+        phase_timeout: DEFAULT_PHASE_HOOK_TIMEOUT,
+    };
+    let mut load_errors = BTreeMap::new();
+    for d in &sorted {
+        if !d.enabled {
+            continue;
+        }
+        match compile_hook_def(d) {
+            Ok(ch) => {
+                if ch.phase == PHASE_REQUEST {
+                    hs.req.push(ch);
+                } else {
+                    hs.resp.push(ch);
+                }
+            }
+            Err(err) => {
+                load_errors.insert(d.id, err);
+            }
+        }
+    }
+    (hs, load_errors)
+}
+
+/// Compiles and executes a single hook (regardless of `enabled`) on `input`.
+pub fn dry_run_hook(
+    def: &HookDef,
+    input: Input<'_>,
+    trace_key: &[u8],
+) -> Result<ApplyResult, HookError> {
+    let ch = compile_hook_def(def)?;
+    let phase = ch.phase.clone();
+    let mut hs = HookSet {
+        req: Vec::new(),
+        resp: Vec::new(),
+        trace_key: trace_key.to_vec(),
+        errors: HookErrorTable::default(),
+        hook_timeout: DEFAULT_HOOK_TIMEOUT,
+        phase_timeout: DEFAULT_PHASE_HOOK_TIMEOUT,
+    };
+    if phase == PHASE_REQUEST {
+        hs.req.push(ch);
+    } else {
+        hs.resp.push(ch);
+    }
+    Ok(hs.apply(&phase, input, None))
+}
+
+impl HookSet {
+    pub fn len(&self, phase: &str) -> usize {
+        if phase == PHASE_REQUEST {
+            self.req.len()
+        } else {
+            self.resp.len()
+        }
+    }
+
+    pub fn is_empty(&self, phase: &str) -> bool {
+        self.len(phase) == 0
+    }
+
+    pub fn last_error(&self, id: i64) -> Option<LastError> {
+        self.errors.get(id)
+    }
+
+    /// Runs all compiled hooks for `phase` in order, failing open per hook and
+    /// preserving tainted-field HMAC masking from earlier rewrite rules.
+    pub fn apply(
+        &self,
+        phase: &str,
+        input: Input<'_>,
+        tainted: Option<&BTreeSet<String>>,
+    ) -> ApplyResult {
+        let mut res = ApplyResult {
+            request: input.request.clone(),
+            response: input.response.clone(),
+            ..ApplyResult::default()
+        };
+        let hooks = if phase == PHASE_RESPONSE {
+            &self.resp
+        } else {
+            &self.req
+        };
+        if hooks.is_empty() {
+            return res;
+        }
+
+        let mut cur_req = input.request.clone();
+        let mut cur_resp = input.response.clone();
+        let upgrade = !header_values(&input.request.header, "Upgrade").is_empty();
+
+        let phase_budget = if self.phase_timeout.is_zero() {
+            DEFAULT_PHASE_HOOK_TIMEOUT
+        } else {
+            self.phase_timeout
+        };
+        let phase_deadline = Instant::now() + phase_budget;
+
+        let mut lines = Vec::new();
+        let mut changed = false;
+
+        for h in hooks {
+            if !h.matchers.match_head(&cur_req, &cur_resp) {
+                continue;
+            }
+            if upgrade {
+                lines.push(hook_trace_skip(h, phase, REASON_STREAM));
+                continue;
+            }
+            if let Some(reason) = hook_body_ineligible(phase, &input, &cur_req, &cur_resp) {
+                lines.push(hook_trace_skip(h, phase, reason));
+                continue;
+            }
+            if !h.matchers.match_body(&cur_req, &cur_resp) {
+                continue;
+            }
+
+            let now = Instant::now();
+            if now >= phase_deadline {
+                self.errors.record(h.id, "timeout");
+                lines.push(hook_trace_error(h, phase, "timeout"));
+                continue;
+            }
+            let remaining = phase_deadline - now;
+            let base_timeout = if self.hook_timeout.is_zero() {
+                DEFAULT_HOOK_TIMEOUT
+            } else {
+                self.hook_timeout
+            };
+            let timeout = remaining.min(base_timeout);
+
+            match self.run_one(h, phase, &cur_req, &cur_resp, tainted, timeout) {
+                Ok((next_req, next_resp, h_lines)) => {
+                    if !h_lines.is_empty() {
+                        cur_req = next_req;
+                        cur_resp = next_resp;
+                        changed = true;
+                        lines.extend(h_lines);
+                    }
+                }
+                Err(err_class) => {
+                    self.errors.record(h.id, err_class);
+                    lines.push(hook_trace_error(h, phase, err_class));
+                }
+            }
+        }
+
+        res.lines = lines;
+        if changed {
+            res.changed = true;
+            res.request = cur_req;
+            res.response = cur_resp;
+        }
+        res
+    }
+
+    fn run_one(
+        &self,
+        h: &CompiledHook,
+        phase: &str,
+        req: &Request,
+        resp: &Response,
+        tainted: Option<&BTreeSet<String>>,
+        timeout: Duration,
+    ) -> Result<(Request, Response, Vec<TraceLine>), &'static str> {
+        // The hook sees the path and query as received (escaped).
+        let path = match req.url.path() {
+            "" => "/",
+            p => p,
+        };
+        let mut vm_req = VmRequest {
+            scheme: req.url.scheme_str().unwrap_or("").to_owned(),
+            host: uri_hostname(&req.url).to_owned(),
+            port: req
+                .url
+                .port()
+                .map(|p| p.as_str().to_owned())
+                .unwrap_or_default(),
+            method: req.method.clone(),
+            path: path.to_owned(),
+            raw_query: req.url.query().unwrap_or("").to_owned(),
+            headers: clone_header_to_vm(&req.header),
+            body: req.body.clone(),
+        };
+        let deadline = Some(Instant::now() + timeout);
+
+        if phase == PHASE_REQUEST {
+            // MAP.md:72: on Err, skip write-back completely and return err_class.
+            if let Err(err) = h.prog.run_request(&mut vm_req, deadline) {
+                return Err(err.class());
+            }
+            return self.commit_request(h, req, resp, &vm_req, tainted);
+        }
+
+        let mut vm_resp = VmResponse {
+            status: resp.status,
+            headers: clone_header_to_vm(&resp.header),
+            body: resp.body.clone(),
+        };
+        // MAP.md:72: on Err, skip write-back completely and return err_class.
+        if let Err(err) = h.prog.run_response(&vm_req, &mut vm_resp, deadline) {
+            return Err(err.class());
+        }
+        self.commit_response(h, req, resp, &vm_resp, tainted)
+    }
+
+    fn commit_request(
+        &self,
+        h: &CompiledHook,
+        orig_req: &Request,
+        orig_resp: &Response,
+        vm_req: &VmRequest,
+        tainted: Option<&BTreeSet<String>>,
+    ) -> Result<(Request, Response, Vec<TraceLine>), &'static str> {
+        let mut next_req = orig_req.clone();
+        let mut lines: Vec<TraceLine> = Vec::new();
+        let is_tainted = |field: &str| tainted.is_some_and(|t| t.contains(field));
+
+        // 1. Method
+        let vm_method = vm_req.method.clone();
+        if vm_method != orig_req.method {
+            if !is_valid_token(&vm_method) || vm_method.eq_ignore_ascii_case("CONNECT") {
+                return Err("forbidden_method");
+            }
+            let before = orig_req.method.as_bytes().to_vec();
+            let after = vm_method.as_bytes().to_vec();
+            next_req.method = vm_method;
+            lines.push(self.make_applied_line(
+                h,
+                PHASE_REQUEST,
+                lines.is_empty(),
+                "method",
+                &before,
+                &after,
+                is_tainted("method"),
+            ));
+        }
+
+        // 2. Path & RawQuery (never Scheme/Host/Port)
+        let orig_uri = request_uri(&orig_req.url);
+        let mut want_uri = vm_req.path.clone();
+        if !vm_req.raw_query.is_empty() {
+            want_uri.push('?');
+            want_uri.push_str(&vm_req.raw_query);
+        }
+        if want_uri != orig_uri {
+            let pq = parse_path_query(&want_uri).ok_or(ERR_CLASS_INVALID_URL)?;
+            next_req.url =
+                with_path_and_query(&orig_req.url, pq).map_err(|_| ERR_CLASS_INVALID_URL)?;
+            let new_uri = request_uri(&next_req.url);
+            lines.push(self.make_applied_line(
+                h,
+                PHASE_REQUEST,
+                lines.is_empty(),
+                "url",
+                orig_uri.as_bytes(),
+                new_uri.as_bytes(),
+                is_tainted("url"),
+            ));
+        }
+
+        // 3. Headers (diffed & validated atomically)
+        let hdr_lines = self.diff_and_validate_headers(
+            h,
+            PHASE_REQUEST,
+            &orig_req.header,
+            &vm_req.headers,
+            &mut next_req.header,
+            tainted,
+            lines.is_empty(),
+        )?;
+        lines.extend(hdr_lines);
+
+        // 4. Body
+        if vm_req.body != orig_req.body {
+            if vm_req.body.len() > MAX_BODY_SIZE {
+                return Err("body_too_large");
+            }
+            next_req.body = vm_req.body.clone();
+            for hdr in BODY_DEPENDENT_HEADERS {
+                next_req.header.remove(&canonical_key(hdr));
+            }
+            lines.push(self.make_applied_line(
+                h,
+                PHASE_REQUEST,
+                lines.is_empty(),
+                "body",
+                &orig_req.body,
+                &next_req.body,
+                is_tainted("body"),
+            ));
+        }
+
+        Ok((next_req, orig_resp.clone(), lines))
+    }
+
+    fn commit_response(
+        &self,
+        h: &CompiledHook,
+        orig_req: &Request,
+        orig_resp: &Response,
+        vm_resp: &VmResponse,
+        tainted: Option<&BTreeSet<String>>,
+    ) -> Result<(Request, Response, Vec<TraceLine>), &'static str> {
+        let mut next_resp = orig_resp.clone();
+        let mut lines: Vec<TraceLine> = Vec::new();
+        let is_tainted = |field: &str| tainted.is_some_and(|t| t.contains(field));
+
+        // 1. Headers
+        let hdr_lines = self.diff_and_validate_headers(
+            h,
+            PHASE_RESPONSE,
+            &orig_resp.header,
+            &vm_resp.headers,
+            &mut next_resp.header,
+            tainted,
+            lines.is_empty(),
+        )?;
+        lines.extend(hdr_lines);
+
+        // 2. Body
+        if vm_resp.body != orig_resp.body {
+            if vm_resp.body.len() > MAX_BODY_SIZE {
+                return Err("body_too_large");
+            }
+            next_resp.body = vm_resp.body.clone();
+            for hdr in BODY_DEPENDENT_HEADERS {
+                next_resp.header.remove(&canonical_key(hdr));
+            }
+            lines.push(self.make_applied_line(
+                h,
+                PHASE_RESPONSE,
+                lines.is_empty(),
+                "body",
+                &orig_resp.body,
+                &next_resp.body,
+                is_tainted("body"),
+            ));
+        }
+
+        // 3. Status
+        if vm_resp.status != orig_resp.status {
+            if vm_resp.status < 200 || vm_resp.status > 599 || !body_allowed(vm_resp.status) {
+                return Err("invalid_status");
+            }
+            next_resp.status = vm_resp.status;
+            let before = orig_resp.status.to_string();
+            let after = vm_resp.status.to_string();
+            lines.push(self.make_applied_line(
+                h,
+                PHASE_RESPONSE,
+                lines.is_empty(),
+                "status",
+                before.as_bytes(),
+                after.as_bytes(),
+                is_tainted("status"),
+            ));
+        }
+
+        Ok((orig_req.clone(), next_resp, lines))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diff_and_validate_headers(
+        &self,
+        h: &CompiledHook,
+        phase: &str,
+        orig: &Header,
+        mutated: &VmHeaders,
+        dst: &mut Header,
+        tainted: Option<&BTreeSet<String>>,
+        first_line: bool,
+    ) -> Result<Vec<TraceLine>, &'static str> {
+        // Canonicalize mutated headers so case variants merge cleanly.
+        let mut canon_mut: Header = BTreeMap::new();
+        for (k, vs) in mutated {
+            let ck = canonical_key(k);
+            canon_mut
+                .entry(ck)
+                .or_default()
+                .extend(vs.iter().map(|v| v.as_bytes().to_vec()));
+        }
+
+        let mut all_keys = BTreeSet::new();
+        for k in orig.keys() {
+            all_keys.insert(canonical_key(k));
+        }
+        for k in canon_mut.keys() {
+            all_keys.insert(k.clone());
+        }
+
+        let mut lines = Vec::new();
+        for k in all_keys {
+            let old_vals = header_values(orig, &k);
+            let new_vals = header_values(&canon_mut, &k);
+            // Hooks see values as UTF-8 text; a value left as the hook got it keeps its bytes.
+            let unchanged = old_vals.len() == new_vals.len()
+                && old_vals
+                    .iter()
+                    .zip(new_vals)
+                    .all(|(o, n)| String::from_utf8_lossy(o).as_bytes() == n.as_slice());
+            if unchanged {
+                continue;
+            }
+            let Ok(ck) = header_target(&k) else {
+                return Err("forbidden_header");
+            };
+            if ck.eq_ignore_ascii_case(REPLAY_NONCE_HEADER) || has_connection_header(orig, &ck) {
+                return Err("forbidden_header");
+            }
+            for v in new_vals {
+                if header_value(v).is_err() {
+                    return Err("invalid_header");
+                }
+            }
+            if new_vals.is_empty() {
+                dst.remove(&ck);
+            } else {
+                dst.insert(ck.clone(), new_vals.to_vec());
+            }
+            let field = format!("header:{ck}");
+            let before = join_bytes(old_vals, b'\n');
+            let after = join_bytes(new_vals, b'\n');
+            let masked = tainted.is_some_and(|t| t.contains(&field));
+            lines.push(self.make_applied_line(
+                h,
+                phase,
+                first_line && lines.is_empty(),
+                &field,
+                &before,
+                &after,
+                masked,
+            ));
+        }
+        Ok(lines)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_applied_line(
+        &self,
+        h: &CompiledHook,
+        phase: &str,
+        include_snap: bool,
+        field: &str,
+        before: &[u8],
+        after: &[u8],
+        masked: bool,
+    ) -> TraceLine {
+        let mut l = TraceLine {
+            phase: phase.to_owned(),
+            source_kind: SOURCE_KIND_HOOK.to_owned(),
+            rule_id: 0,
+            hook_id: h.id,
+            hook_version: i64::from(h.version),
+            rule_snapshot: if include_snap {
+                h.snapshot.clone()
+            } else {
+                String::new()
+            },
+            action: "hook".to_owned(),
+            field: field.to_owned(),
+            outcome: OUTCOME_APPLIED.to_owned(),
+            reason: String::new(),
+            before_hash: String::new(),
+            after_hash: String::new(),
+            after: Vec::new(),
+        };
+        if masked {
+            l.before_hash = fingerprint(&self.trace_key, before);
+            l.after_hash = fingerprint(&self.trace_key, after);
+        } else {
+            l.before_hash = sha256_hex(before);
+            l.after_hash = sha256_hex(after);
+            l.after = after.to_vec();
+        }
+        l
+    }
+}
+
+fn hook_body_ineligible(
+    phase: &str,
+    input: &Input<'_>,
+    req: &Request,
+    resp: &Response,
+) -> Option<&'static str> {
+    let default_is_bin = |_ct: &[u8], b: &[u8]| b[..b.len().min(512)].contains(&0);
+    let check = |h: &Header, body: &[u8]| -> Option<&'static str> {
+        if body.len() > MAX_BODY_SIZE {
+            return Some(REASON_BODY_TOO_LARGE);
+        }
+        let ce = String::from_utf8_lossy(header_get(h, "Content-Encoding"));
+        let ce = ce.trim();
+        if !ce.is_empty() && !ce.eq_ignore_ascii_case("identity") {
+            return Some(REASON_CONTENT_ENCODING);
+        }
+        let ct = header_get(h, "Content-Type");
+        let is_bin = match input.is_binary {
+            Some(f) => f(ct, body),
+            None => default_is_bin(ct, body),
+        };
+        if is_bin {
+            return Some(REASON_BINARY);
+        }
+        None
+    };
+
+    if phase == PHASE_REQUEST {
+        return check(&req.header, &req.body);
+    }
+    if input.stream {
+        return Some(REASON_STREAM);
+    }
+    if req.method == "HEAD" || !body_allowed(resp.status) {
+        return Some(REASON_NO_BODY_ALLOWED);
+    }
+    check(&resp.header, &resp.body)
+}
+
+fn hook_trace_skip(h: &CompiledHook, phase: &str, reason: &str) -> TraceLine {
+    TraceLine {
+        phase: phase.to_owned(),
+        source_kind: SOURCE_KIND_HOOK.to_owned(),
+        rule_id: 0,
+        hook_id: h.id,
+        hook_version: i64::from(h.version),
+        rule_snapshot: h.snapshot.clone(),
+        action: "hook".to_owned(),
+        field: String::new(),
+        outcome: OUTCOME_SKIPPED.to_owned(),
+        reason: reason.to_owned(),
+        before_hash: String::new(),
+        after_hash: String::new(),
+        after: Vec::new(),
+    }
+}
+
+fn hook_trace_error(h: &CompiledHook, phase: &str, class: &str) -> TraceLine {
+    TraceLine {
+        phase: phase.to_owned(),
+        source_kind: SOURCE_KIND_HOOK.to_owned(),
+        rule_id: 0,
+        hook_id: h.id,
+        hook_version: i64::from(h.version),
+        rule_snapshot: h.snapshot.clone(),
+        action: "hook".to_owned(),
+        field: String::new(),
+        outcome: OUTCOME_ERROR.to_owned(),
+        reason: class.to_owned(),
+        before_hash: String::new(),
+        after_hash: String::new(),
+        after: Vec::new(),
+    }
+}
+
+fn clone_header_to_vm(h: &Header) -> VmHeaders {
+    let mut out = VmHeaders::new();
+    for (k, vs) in h {
+        let ck = canonical_key(k);
+        let values = vs.iter().map(|v| String::from_utf8_lossy(v).into_owned());
+        out.insert(ck, values.collect());
+    }
+    out
+}
+
+fn join_bytes(slices: &[Vec<u8>], sep: u8) -> Vec<u8> {
+    if slices.is_empty() {
+        return Vec::new();
+    }
+    let total: usize = slices.iter().map(Vec::len).sum::<usize>() + slices.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(total);
+    for (i, s) in slices.iter().enumerate() {
+        if i > 0 {
+            out.push(sep);
+        }
+        out.extend_from_slice(s);
+    }
+    out
+}

@@ -1,0 +1,238 @@
+use std::assert_matches;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use crate::{CompileError, Program, Request, Response, RunError};
+
+fn request() -> Request {
+    Request {
+        scheme: "https".to_owned(),
+        host: "example.test".to_owned(),
+        port: "443".to_owned(),
+        method: "GET".to_owned(),
+        path: "/api".to_owned(),
+        raw_query: "a=1".to_owned(),
+        headers: BTreeMap::from([("Content-Type".to_owned(), vec!["text/plain".to_owned()])]),
+        body: b"original".to_vec(),
+    }
+}
+
+fn response() -> Response {
+    Response {
+        status: 200,
+        headers: BTreeMap::from([("Server".to_owned(), vec!["origin".to_owned()])]),
+        body: b"{\"ok\":true}".to_vec(),
+    }
+}
+
+fn run_req(src: &str) -> (Result<(), RunError>, Request) {
+    let prog = Program::compile("request", src.as_bytes()).expect("compiles");
+    let mut req = request();
+    let out = prog.run_request(&mut req, None);
+    (out, req)
+}
+
+#[test]
+fn request_hook_sets_header_and_replaces_body() {
+    let (out, req) = run_req(
+        r#"
+        fn on_request(req) {
+            req.set_header("x-hook", "applied");
+            req.add_header("X-HOOK", "twice");
+            req.del_header("content-type");
+            req.method = "POST";
+            req.body_text = req.body_text + "+tail";
+        }
+        "#,
+    );
+    out.expect("runs");
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.body, b"original+tail");
+    assert_eq!(
+        req.headers,
+        BTreeMap::from([(
+            "X-Hook".to_owned(),
+            vec!["applied".to_owned(), "twice".to_owned()]
+        )])
+    );
+}
+
+#[test]
+fn response_hook_sets_status_and_reads_request() {
+    let prog = Program::compile(
+        "response",
+        br#"
+        fn on_response(req, resp) {
+            if req.get_header("Content-Type") == "text/plain" && resp.get_header("x-none") == () {
+                resp.status = 418;
+                resp.body = json_encode(#{ host: req.host, ok: json_decode(resp.body_text).ok });
+            }
+        }
+        "#,
+    )
+    .expect("compiles");
+    let mut resp = response();
+    prog.run_response(&request(), &mut resp, None)
+        .expect("runs");
+    assert_eq!(resp.status, 418);
+    assert_eq!(resp.body, br#"{"host":"example.test","ok":true}"#);
+}
+
+#[test]
+fn target_write_is_forbidden_even_when_caught() {
+    for src in [
+        "fn on_request(req) { req.host = \"evil.test\"; }",
+        "fn on_request(req) { try { req.port = \"1\"; } catch { } req.set_header(\"X\", \"1\"); }",
+    ] {
+        let (out, req) = run_req(src);
+        assert_matches!(out, Err(RunError::ForbiddenMutation(_)), "{src}");
+        assert_eq!(req, request(), "a failed run leaves the request unchanged");
+    }
+}
+
+#[test]
+fn request_is_read_only_in_response_phase() {
+    let prog = Program::compile(
+        "response",
+        b"fn on_response(req, resp) { resp.status = 201; req.set_header(\"X\", \"1\"); }",
+    )
+    .expect("compiles");
+    let mut resp = response();
+    let out = prog.run_response(&request(), &mut resp, None);
+    assert_matches!(out, Err(RunError::ForbiddenMutation(_)));
+    assert_eq!(resp, response());
+}
+
+#[test]
+fn thrown_error_fails_open() {
+    let (out, req) = run_req(r#"fn on_request(req) { req.method = "PUT"; throw "nope"; }"#);
+    let err = out.expect_err("throws");
+    assert_eq!(err.class(), "hook_error");
+    assert!(err.to_string().contains("nope"), "{err}");
+    assert_eq!(req, request());
+}
+
+#[test]
+fn limits_map_to_run_errors() {
+    let cases = [
+        ("fn on_request(req) { loop {} }", RunError::StepLimit),
+        (
+            "fn spin() { loop {} } fn on_request(req) { try { spin(); } catch { } }",
+            RunError::StepLimit,
+        ),
+        (
+            "fn down(n) { down(n + 1) } fn on_request(req) { down(0); }",
+            RunError::CallDepth,
+        ),
+        (
+            r#"fn on_request(req) { let s = "x"; loop { s += s; } }"#,
+            RunError::MemoryLimit,
+        ),
+    ];
+    for (src, want) in cases {
+        let (out, _) = run_req(src);
+        assert_eq!(out, Err(want), "{src}");
+    }
+}
+
+#[test]
+fn passed_deadline_times_out() {
+    let prog = Program::compile("request", b"fn on_request(req) { loop {} }").expect("compiles");
+    let deadline = Instant::now().checked_sub(Duration::from_millis(1));
+    let out = prog.run_request(&mut request(), deadline);
+    assert_eq!(out, Err(RunError::Timeout));
+}
+
+#[test]
+fn compile_errors() {
+    let cases: [(&str, &[u8], CompileError); 4] = [
+        (
+            "connect",
+            b"fn on_request(req) {}",
+            CompileError::InvalidPhase("connect".to_owned()),
+        ),
+        ("request", b"", CompileError::SourceLength),
+        (
+            "request",
+            b"fn on_response(req, resp) {}",
+            CompileError::MissingEntry {
+                phase: "request",
+                entry: "on_request",
+            },
+        ),
+        (
+            "response",
+            b"fn on_response(resp) {}",
+            CompileError::EntryArity {
+                entry: "on_response",
+                params: 2,
+            },
+        ),
+    ];
+    for (phase, src, want) in cases {
+        assert_eq!(Program::compile(phase, src).map(drop), Err(want));
+    }
+    let eval = Program::compile("request", b"fn on_request(req) { eval(\"1\") }");
+    assert_matches!(eval, Err(CompileError::Syntax { .. }));
+}
+
+#[test]
+fn syntax_error_reports_position() {
+    let err = Program::compile("request", b"fn on_request(req) {\n    let x = ;\n}")
+        .expect_err("syntax error");
+    let CompileError::Syntax { line, column, .. } = err else {
+        panic!("{err:?}");
+    };
+    assert_eq!((line, column), (2, 13));
+    assert!(err.to_string().ends_with("(line 2, column 13)"), "{err}");
+}
+
+#[test]
+fn stdlib_functions() {
+    let (out, req) = run_req(
+        r#"
+        fn on_request(req) {
+            let q = query_parse(req.raw_query + "&b=x+y&a=2");
+            req.raw_query = query_encode(#{ a: q.a, b: q.b, c: () });
+            req.path = regex_replace_all("/(\\w+)", req.path, "/v2/$1");
+            req.set_header("X-Find", regex_find("\\d+", "ab123c"));
+            req.set_header("X-Match", `${regex_is_match("^GET$", req.method)}`);
+            req.set_header("X-B64", base64_encode("hi?"));
+            req.set_header("X-B64url", base64url_encode(base64_decode("aGk/")));
+            req.set_header("X-Hex", hex_encode(hex_decode("ff00")));
+            req.set_header("X-Url", url_encode("a b&c") + "|" + url_decode("a+b%26c"));
+            req.set_header("X-Sha", sha256_hex(""));
+            req.set_header("X-Hmac", hmac_sha256_hex("key", "The quick brown fox jumps over the lazy dog"));
+            let bad = "";
+            try { url_decode("%zz"); } catch (e) { bad = "threw"; }
+            req.set_header("X-Bad", bad);
+        }
+        "#,
+    );
+    out.expect("runs");
+    let header = |name: &str| req.headers[name][0].clone();
+    assert_eq!(req.raw_query, "a=1&a=2&b=x+y");
+    assert_eq!(req.path, "/v2/api");
+    assert_eq!(header("X-Find"), "123");
+    assert_eq!(header("X-Match"), "true");
+    assert_eq!(header("X-B64"), "aGk/");
+    assert_eq!(header("X-B64url"), "aGk_");
+    assert_eq!(header("X-Hex"), "ff00");
+    assert_eq!(header("X-Url"), "a+b%26c|a b&c");
+    assert_eq!(
+        header("X-Sha"),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        header("X-Hmac"),
+        "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    );
+    assert_eq!(header("X-Bad"), "threw");
+}
+
+#[test]
+fn top_level_statements_never_run() {
+    let (out, req) = run_req("throw \"at load\"; fn on_request(req) { req.method = \"HEAD\"; }");
+    out.expect("runs");
+    assert_eq!(req.method, "HEAD");
+}

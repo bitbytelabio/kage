@@ -1,0 +1,77 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["crates/kage-rewrite/fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+repository = "https://github.com/bitbytelabio/kage"
+
+[workspace.dependencies]
+# internal
+kage-http = { path = "crates/kage-http" }
+kage-mitm = { path = "crates/kage-mitm" }
+kage-rewrite = { path = "crates/kage-rewrite" }
+kage-hook = { path = "crates/kage-hook" }
+kage-capture = { path = "crates/kage-capture" }
+
+# third-party
+aws-lc-rs = "1.19"
+base64 = "0.23"
+bytes = "1"
+chrono = "0.4"
+flate2 = "1.1"
+form_urlencoded = "1.2.3"
+futures-util = "0.3"
+getrandom = "0.4"
+hex = "0.4"
+http = "1.6"
+http-body-util = "0.1"
+hyper = "1.13"
+hyper-util = "0.1"
+infer = "0.19"
+nix = { version = "0.32", default-features = false }
+pem = "3"
+percent-encoding = "2.3.2"
+rcgen = { version = "0.14", default-features = false }
+regex = "1.13"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy", "stream", "socks", "gzip", "json", "form"] }
+rusqlite = "0.43"
+rustls = "0.23"
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+serde = "1"
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+sha2 = "0.11"
+thiserror = "2.0.21"
+time = "0.3"
+tokio = "1"
+tokio-rustls = "0.26.6"
+tokio-tungstenite = "0.30"
+tokio-util = "0.7.20"
+tracing = "0.1.44"
+url = "2"
+uuid = "1"
+brotli-decompressor = "6"
+hmac = "0.13"
+rhai = { version = "1.27", default-features = false }
+x509-parser = "0.18"
+clap = { version = "4", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

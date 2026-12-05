@@ -1,0 +1,53 @@
+[package]
+name = "kage-capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "kage capture proxy: MITM recording, SQLite/FTS5 index, blobs, HAR, archive, tamper hooks, streams, SOCKS5, transparent TCP"
+
+[dependencies]
+base64 = { workspace = true }
+brotli-decompressor = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+flate2 = { workspace = true }
+form_urlencoded = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["http1", "server", "tokio"] }
+kage-hook = { workspace = true }
+kage-http = { workspace = true }
+kage-mitm = { workspace = true }
+kage-rewrite = { workspace = true }
+pem = { workspace = true }
+percent-encoding = { workspace = true }
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true, features = ["bundled"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, features = ["formatting", "parsing"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "logging", "tls12"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "tokio-rustls"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["net", "socket"] }
+
+[lints]
+workspace = true

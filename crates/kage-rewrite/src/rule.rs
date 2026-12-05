@@ -1,0 +1,355 @@
+//! The rule model, its limits and wire constants, and the save-time validation that compiles a
+//! rule into its executable form.
+
+use kage_http::canonical_key;
+use regex::bytes::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::error::ActionError;
+use crate::matcher::{CompiledHeaderMatcher, StatusRange, body_allowed, compile_pattern};
+use crate::{Error, Header, Result, header_values, parse_path_query, trace};
+
+/// Run time: a larger body skips every rule that reads or rewrites it.
+pub const MAX_BODY_SIZE: usize = 1 << 20;
+/// Save time: a regex.
+pub const MAX_PATTERN_SIZE: usize = 1 << 10;
+/// Save time: a set value or a replacement template.
+pub const MAX_VALUE_SIZE: usize = 1 << 20;
+/// Run time: the result of a replace action.
+pub const MAX_EXPANSION: usize = 1 << 20;
+/// Rule snapshot: a longer action value is summarized by its length and hash.
+pub(crate) const SNAPSHOT_VALUE_MAX: usize = 4 << 10;
+
+/// The phase of a rule that rewrites the request. A rule in any phase other than this one and
+/// [`PHASE_RESPONSE`] is invalid.
+pub const PHASE_REQUEST: &str = "request";
+/// The phase of a rule that rewrites the response.
+pub const PHASE_RESPONSE: &str = "response";
+
+/// Request action.
+pub const ACTION_SET_METHOD: &str = "set_method";
+/// Request action.
+pub const ACTION_SET_PATH_QUERY: &str = "set_path_query";
+/// Request action; path and query only.
+pub const ACTION_REPLACE_URL: &str = "replace_url";
+/// Header action.
+pub const ACTION_DELETE_HEADER: &str = "delete_header";
+/// Header action.
+pub const ACTION_SET_HEADER: &str = "set_header";
+/// Header action.
+pub const ACTION_REPLACE_HEADER: &str = "replace_header";
+/// Body action.
+pub const ACTION_SET_BODY: &str = "set_body";
+/// Body action.
+pub const ACTION_REPLACE_BODY: &str = "replace_body";
+/// Response action.
+pub const ACTION_SET_STATUS: &str = "set_status";
+
+/// Headers that no longer describe a body once a rule rewrote it; a body action drops them.
+pub const BODY_DEPENDENT_HEADERS: [&str; 4] =
+    ["Content-Length", "Etag", "Content-Md5", "Content-Encoding"];
+
+/// Matches a header by name. An empty `value_regex` tests presence; otherwise one value of the
+/// header must match.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename = "HeaderMatcher")]
+pub struct HeaderMatcher {
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub value_regex: String,
+}
+
+/// The conditions a message must meet for a rule to run, combined with AND; an absent matcher
+/// is true. In the response phase the request matchers see the request as it was sent to the
+/// target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename = "Matchers")]
+pub struct Matchers {
+    /// Case-insensitive.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    /// Host name without port: exact, or `*.suffix`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    /// Matched against the request target (path and query).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url_regex: String,
+    /// Request headers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<HeaderMatcher>,
+    /// Request body.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub body_regex: String,
+    /// Response: `"404"` or `"4xx"`, any of.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub status: Vec<String>,
+    /// Response.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resp_headers: Vec<HeaderMatcher>,
+    /// Response.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub resp_body_regex: String,
+}
+
+/// One step of a rule. `value` is the new value (`set_*`) or the replacement template
+/// (`replace_*`, `Captures::expand` syntax: `$1`, `${name}`). `sensitive` keeps the value out of
+/// the API, the trace and the rule snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename = "Action")]
+pub struct Action {
+    /// One of the `ACTION_*` values.
+    #[serde(rename = "type")]
+    pub typ: String,
+    /// Header actions.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// `replace_*` actions.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub regex: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sensitive: bool,
+}
+
+/// One rewrite rule. Within a rule the actions run in a fixed order: method and URL,
+/// delete_header, set_header and replace_header, body, status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename = "Rule")]
+pub struct RewriteRule {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    /// [`PHASE_REQUEST`] or [`PHASE_RESPONSE`].
+    pub phase: String,
+    pub priority: i64,
+    pub matchers: Matchers,
+    /// Always serialized: `None` encodes as `null`, `Some(vec![])` as `[]`; both fail
+    /// [`validate`].
+    pub actions: Option<Vec<Action>>,
+    pub note: String,
+}
+
+/// The first reason a rule cannot be saved. The message never contains an action value.
+pub fn validate(r: &RewriteRule) -> Result<()> {
+    compile_rule(r).map(|_| ())
+}
+
+/// A validated action, ready to run.
+#[derive(Debug)]
+pub(crate) struct CompiledAction {
+    pub(crate) typ: String,
+    /// Canonical header name.
+    pub(crate) name: String,
+    pub(crate) re: Option<Regex>,
+    pub(crate) value: String,
+    pub(crate) status: i64,
+    pub(crate) sensitive: bool,
+}
+
+/// A validated rule: its compiled matchers and its actions in execution order.
+#[derive(Debug, Default)]
+pub(crate) struct CompiledRule {
+    pub(crate) id: i64,
+    pub(crate) phase: String,
+    /// Rule snapshot JSON.
+    pub(crate) snapshot: String,
+
+    /// Upper case; empty: no method matcher.
+    pub(crate) methods: Vec<String>,
+    /// Lower case; with `host_glob`, the suffix including its leading dot.
+    pub(crate) host: String,
+    pub(crate) host_glob: bool,
+    pub(crate) url_re: Option<Regex>,
+    pub(crate) headers: Vec<CompiledHeaderMatcher>,
+    pub(crate) body_re: Option<Regex>,
+    pub(crate) status: Vec<StatusRange>,
+    pub(crate) resp_headers: Vec<CompiledHeaderMatcher>,
+    pub(crate) resp_body_re: Option<Regex>,
+
+    /// In execution order.
+    pub(crate) actions: Vec<CompiledAction>,
+    /// The rule reads or rewrites the request body.
+    pub(crate) req_body: bool,
+    /// The rule reads or rewrites the response body.
+    pub(crate) resp_body: bool,
+}
+
+pub(crate) fn compile_rule(r: &RewriteRule) -> Result<CompiledRule> {
+    if r.name.trim().is_empty() {
+        return Err(Error::EmptyName);
+    }
+    if r.phase != PHASE_REQUEST && r.phase != PHASE_RESPONSE {
+        return Err(Error::InvalidPhase);
+    }
+    let mut c = CompiledRule {
+        id: r.id,
+        phase: r.phase.clone(),
+        ..CompiledRule::default()
+    };
+    c.compile_matchers(&r.matchers)?;
+    let actions = r.actions.as_deref().unwrap_or_default();
+    if actions.is_empty() {
+        return Err(Error::NoActions);
+    }
+    let mut body_action = false;
+    for (i, a) in actions.iter().enumerate() {
+        let ca = compile_action(&r.phase, a).map_err(|source| Error::Action {
+            index: i + 1,
+            typ: a.typ.clone(),
+            source,
+        })?;
+        body_action = body_action || action_class(&ca.typ) == Class::Body;
+        c.actions.push(ca);
+    }
+    c.actions.sort_by_key(|a| action_class(&a.typ)); // stable: equal classes keep their order
+    if r.phase == PHASE_REQUEST {
+        c.req_body = c.body_re.is_some() || body_action;
+    } else {
+        c.req_body = c.body_re.is_some();
+        c.resp_body = c.resp_body_re.is_some() || body_action;
+    }
+    c.snapshot = trace::rule_snapshot(r);
+    Ok(c)
+}
+
+/// Execution classes, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Class {
+    /// Method and URL.
+    Target,
+    DeleteHeader,
+    Header,
+    Body,
+    Status,
+}
+
+pub(crate) fn action_class(typ: &str) -> Class {
+    match typ {
+        ACTION_SET_METHOD | ACTION_SET_PATH_QUERY | ACTION_REPLACE_URL => Class::Target,
+        ACTION_DELETE_HEADER => Class::DeleteHeader,
+        ACTION_SET_HEADER | ACTION_REPLACE_HEADER => Class::Header,
+        ACTION_SET_BODY | ACTION_REPLACE_BODY => Class::Body,
+        _ => Class::Status,
+    }
+}
+
+fn compile_action(phase: &str, a: &Action) -> Result<CompiledAction, ActionError> {
+    let mut ca = CompiledAction {
+        typ: a.typ.clone(),
+        name: String::new(),
+        re: None,
+        value: a.value.clone(),
+        status: 0,
+        sensitive: a.sensitive,
+    };
+    if a.value.len() > MAX_VALUE_SIZE {
+        return Err(ActionError::ValueTooLong);
+    }
+    match a.typ.as_str() {
+        ACTION_SET_METHOD | ACTION_SET_PATH_QUERY | ACTION_REPLACE_URL
+            if phase != PHASE_REQUEST =>
+        {
+            return Err(ActionError::RequestPhaseOnly);
+        }
+        ACTION_SET_STATUS if phase != PHASE_RESPONSE => {
+            return Err(ActionError::ResponsePhaseOnly);
+        }
+        _ => {}
+    }
+    match a.typ.as_str() {
+        ACTION_SET_METHOD => {
+            if !is_valid_token(&a.value) || a.value.eq_ignore_ascii_case("CONNECT") {
+                return Err(ActionError::InvalidMethod);
+            }
+        }
+        ACTION_SET_PATH_QUERY => {
+            if parse_path_query(&a.value).is_none() {
+                return Err(ActionError::InvalidPathQuery);
+            }
+        }
+        ACTION_REPLACE_URL | ACTION_REPLACE_BODY => ca.re = Some(required_pattern(&a.regex)?),
+        ACTION_DELETE_HEADER => ca.name = header_target(&a.name)?,
+        ACTION_SET_HEADER => {
+            ca.name = header_target(&a.name)?;
+            header_value(a.value.as_bytes())?;
+        }
+        ACTION_REPLACE_HEADER => {
+            ca.name = header_target(&a.name)?;
+            ca.re = Some(required_pattern(&a.regex)?);
+            header_value(a.value.as_bytes())?;
+        }
+        ACTION_SET_BODY => {}
+        ACTION_SET_STATUS => match a.value.parse::<i64>() {
+            Ok(n) if (200..=599).contains(&n) && body_allowed(n) => ca.status = n,
+            _ => return Err(ActionError::InvalidStatus),
+        },
+        _ => return Err(ActionError::UnknownType),
+    }
+    Ok(ca)
+}
+
+fn required_pattern(expr: &str) -> Result<Regex, ActionError> {
+    compile_pattern("regex", expr)?.ok_or(ActionError::EmptyRegex)
+}
+
+/// Refuses the headers a rule must not write — the framing and destination ones the HTTP stack
+/// owns, and the hop-by-hop ones — and returns the canonical name.
+pub fn header_target(name: &str) -> Result<String, ActionError> {
+    if !is_valid_token(name) {
+        return Err(ActionError::InvalidHeaderName);
+    }
+    let c = canonical_key(name);
+    if matches!(
+        c.as_str(),
+        "Host"
+            | "Content-Length"
+            | "Transfer-Encoding"
+            | "Connection"
+            | "Keep-Alive"
+            | "Te"
+            | "Trailer"
+            | "Expect"
+            | "Upgrade"
+    ) || c.starts_with("Proxy-")
+    {
+        return Err(ActionError::HeaderNotRewritable { name: c });
+    }
+    Ok(c)
+}
+
+/// Rejects CR, LF and NUL bytes in a header value.
+pub fn header_value(v: &[u8]) -> Result<(), ActionError> {
+    if v.iter().any(|&c| matches!(c, b'\r' | b'\n' | 0)) {
+        return Err(ActionError::InvalidHeaderValue);
+    }
+    Ok(())
+}
+
+/// Whether `s` is an RFC 9110 token (a header name, a method).
+pub fn is_valid_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c))
+}
+
+/// Whether `canonical_name` is listed in the Connection header.
+pub fn has_connection_header(h: &Header, canonical_name: &str) -> bool {
+    header_values(h, "Connection").iter().any(|v| {
+        v.split(|&c| c == b',')
+            .map(trim_ows)
+            .filter(|part| !part.is_empty())
+            .any(|part| str::from_utf8(part).is_ok_and(|p| canonical_key(p) == canonical_name))
+    })
+}
+
+/// Strips optional whitespace (spaces and tabs) from both ends.
+fn trim_ows(mut s: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = s {
+        s = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = s {
+        s = rest;
+    }
+    s
+}

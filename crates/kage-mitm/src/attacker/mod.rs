@@ -1,0 +1,333 @@
+//! MITM request pipeline: shared proxy state, upstream transport slots and the `attack` loop.
+
+mod body;
+mod hooks;
+mod mitm;
+mod request;
+mod response;
+
+pub(crate) use body::{HttpBody, empty_body, full_body};
+pub(crate) use mitm::handle_https_mitm;
+pub(crate) use response::empty_response;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use futures_util::StreamExt;
+use http::{Request, Response, StatusCode, Version};
+use hyper::body::Incoming;
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::addon::{Addon, BodyStream};
+use crate::ca::SelfSignCa;
+use crate::connection::ConnContext;
+use crate::detect::{body_allowed_for_status, uri_host_port};
+use crate::error::{ProxyError, ProxyErrorKind};
+use crate::flow::{Flow, FlowDoneGuard, FlowResponse, Headers, SseData};
+use crate::sse::SseBodyStream;
+use crate::upstream::UpstreamRequestInfo;
+use body::{
+    BufferedOrStream, buffer_body_up_to_limit, incoming_to_stream, prepend_stream,
+    single_chunk_stream, stream_to_http_body,
+};
+use hooks::{
+    run_request_error, run_request_headers, run_request_hook, run_response_headers,
+    run_response_hook, run_sse_start,
+};
+use request::{
+    build_flow_request, build_outgoing_request, send_on_transport, send_separate_upstream,
+};
+use response::{
+    build_client_response, is_upstream_close, proxy_auth_required_response,
+    strip_connection_close_header,
+};
+
+/// Shared proxy state passed into MITM / attack handlers.
+pub(crate) struct ProxyCore {
+    pub ca: Arc<SelfSignCa>,
+    pub ssl_insecure: bool,
+    pub stream_large_bodies: usize,
+    pub addons: std::sync::RwLock<Vec<Arc<dyn Addon>>>,
+    pub should_intercept: std::sync::RwLock<Option<crate::entry::ShouldInterceptFn>>,
+    pub upstream_proxy: std::sync::RwLock<Option<crate::upstream::UpstreamProxyFn>>,
+    pub static_upstream: Option<url::Url>,
+}
+
+impl ProxyCore {
+    pub(crate) fn addons_snapshot(&self) -> Vec<Arc<dyn Addon>> {
+        self.addons
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn should_intercept(&self, req: &crate::entry::InterceptRequestInfo) -> bool {
+        let guard = self
+            .should_intercept
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(f) => f(req),
+            None => true,
+        }
+    }
+
+    pub(crate) fn resolve_upstream_proxy(
+        &self,
+        info: &UpstreamRequestInfo,
+    ) -> Result<Option<url::Url>, ProxyError> {
+        let cb = self
+            .upstream_proxy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = cb {
+            return f(info);
+        }
+        Ok(self.static_upstream.clone())
+    }
+}
+
+/// Per-client-connection upstream transport state.
+#[derive(Clone)]
+pub(crate) enum UpstreamTransport {
+    /// Plain HTTP keep-alive: lazily dials per `(scheme, host:port)` (ADR-034).
+    PlainHttp(Arc<AsyncMutex<Option<H1Slot>>>),
+    /// MITM TLS HTTP/1.1: single established TLS upstream connection.
+    MitmH1(Arc<AsyncMutex<Option<hyper::client::conn::http1::SendRequest<HttpBody>>>>),
+    /// MITM TLS HTTP/2: multiplexed over the established TLS upstream connection.
+    MitmH2(hyper::client::conn::http2::SendRequest<HttpBody>),
+}
+
+pub(crate) struct H1Slot {
+    key: (String, String, Option<String>),
+    sender: hyper::client::conn::http1::SendRequest<HttpBody>,
+}
+
+/// Core HTTP request/response MITM pipeline (`attacker.attack`).
+pub(crate) async fn attack(
+    core: Arc<ProxyCore>,
+    conn_ctx: Arc<ConnContext>,
+    transport: UpstreamTransport,
+    default_scheme: &str,
+    fallback_host: &str,
+    req: Request<Incoming>,
+) -> Response<HttpBody> {
+    let client_version = req.version();
+    let flow_req = build_flow_request(&req, default_scheme, fallback_host);
+    let flow = Flow::new(Arc::clone(&conn_ctx), flow_req);
+    let _done_guard = FlowDoneGuard(flow.done());
+    conn_ctx.flow_count.fetch_add(1, Ordering::Relaxed);
+
+    let orig_host = uri_host_port(&flow.request.url).to_owned();
+    let orig_scheme = flow.request.url.scheme().cloned();
+    let addons = core.addons_snapshot();
+
+    // 1. Requestheaders hook.
+    let (mut flow, short_circuit) = run_request_headers(&addons, flow).await;
+    if short_circuit {
+        let resp = flow
+            .response
+            .clone()
+            .unwrap_or_else(|| FlowResponse::new(200, Headers::new()));
+        return build_client_response(&flow.request.method, resp, None, client_version);
+    }
+
+    // 2. Buffer request body up to exact StreamLargeBodies (5 MiB) threshold.
+    let incoming_body = req.into_body();
+    let mut req_body_stream: Option<BodyStream> = None;
+    let mut buffered_req_body: Option<Vec<u8>> = None;
+
+    if !flow.stream {
+        match buffer_body_up_to_limit(incoming_body, core.stream_large_bodies).await {
+            Ok(BufferedOrStream::Buffered(buf)) => {
+                flow.request.body = buf;
+                let (next_flow, sc) = run_request_hook(&addons, flow).await;
+                flow = next_flow;
+                if sc {
+                    let resp = flow
+                        .response
+                        .clone()
+                        .unwrap_or_else(|| FlowResponse::new(200, Headers::new()));
+                    return build_client_response(&flow.request.method, resp, None, client_version);
+                }
+                buffered_req_body = Some(flow.request.body.clone());
+            }
+            Ok(BufferedOrStream::Streamed(stream)) => {
+                flow.stream = true;
+                req_body_stream = Some(stream);
+            }
+            Err(err) => {
+                run_request_error(&addons, &flow, &err).await;
+                return empty_response(StatusCode::BAD_GATEWAY);
+            }
+        }
+    } else {
+        req_body_stream = Some(incoming_to_stream(incoming_body));
+    }
+
+    // 3. StreamRequestModifier hook (called exactly once per flow).
+    let outgoing_body: HttpBody = if let Some(mut s) = req_body_stream {
+        for addon in &addons {
+            s = addon.stream_request_modifier(&flow, s);
+        }
+        stream_to_http_body(s)
+    } else if addons.is_empty() {
+        full_body(buffered_req_body.unwrap_or_default())
+    } else {
+        let mut s = single_chunk_stream(buffered_req_body.unwrap_or_default());
+        for addon in &addons {
+            s = addon.stream_request_modifier(&flow, s);
+        }
+        let mut collected = Vec::new();
+        let mut exceeded = false;
+        while let Some(item) = s.next().await {
+            match item {
+                Ok(chunk) => {
+                    collected.extend_from_slice(&chunk);
+                    if collected.len() >= core.stream_large_bodies {
+                        exceeded = true;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    run_request_error(&addons, &flow, &err).await;
+                    return empty_response(StatusCode::BAD_GATEWAY);
+                }
+            }
+        }
+        if exceeded {
+            stream_to_http_body(prepend_stream(collected, s))
+        } else {
+            full_body(collected)
+        }
+    };
+
+    // 4. Decide separate client vs connection client.
+    let use_separate = flow.use_separate_client
+        || uri_host_port(&flow.request.url) != orig_host
+        || flow.request.url.scheme() != orig_scheme.as_ref();
+
+    let is_head = flow.request.method.eq_ignore_ascii_case("HEAD");
+    let use_h2 = !use_separate && matches!(transport, UpstreamTransport::MitmH2(_));
+
+    let outgoing_req = match build_outgoing_request(&flow.request, outgoing_body, use_h2) {
+        Ok(r) => r,
+        Err(err) => {
+            run_request_error(&addons, &flow, &err).await;
+            return empty_response(StatusCode::BAD_GATEWAY);
+        }
+    };
+
+    // 5. Send upstream.
+    let upstream_res = if use_separate {
+        send_separate_upstream(&core, &flow.request, outgoing_req).await
+    } else {
+        send_on_transport(&core, &conn_ctx, &transport, &flow.request, outgoing_req).await
+    };
+
+    let proxy_res = match upstream_res {
+        Ok(r) => r,
+        Err(err) => {
+            run_request_error(&addons, &flow, &err).await;
+            if err.kind() == ProxyErrorKind::ProxyAuthRequired {
+                return proxy_auth_required_response();
+            }
+            return empty_response(StatusCode::BAD_GATEWAY);
+        }
+    };
+
+    // 6. Populate FlowResponse and run Responseheaders hook.
+    let upstream_close = is_upstream_close(&proxy_res);
+    let mut resp_headers = Headers::from_http_headers(proxy_res.headers());
+    // When an HTTP/1.1 upstream signals `Connection: close`, record `flow_resp.close = true`
+    // and strip the `"close"` token from `resp_headers` (removing the header if empty) so
+    // addons/recordings see the connection-independent headers, while
+    // `build_client_response` still emits `Connection: close` to the client via `resp.close`.
+    if upstream_close && proxy_res.version() != Version::HTTP_2 {
+        strip_connection_close_header(&mut resp_headers);
+    }
+    let status_code = proxy_res.status().as_u16();
+    let mut flow_resp = FlowResponse::new(status_code, resp_headers);
+    flow_resp.close = upstream_close;
+    flow.response = Some(flow_resp);
+
+    let (mut flow, short_circuit) = run_response_headers(&addons, flow).await;
+    if short_circuit {
+        let resp = flow
+            .response
+            .clone()
+            .unwrap_or_else(|| FlowResponse::new(status_code, Headers::new()));
+        return build_client_response(&flow.request.method, resp, None, client_version);
+    }
+
+    // 7. Detect SSE (`Content-Type` contains `text/event-stream`).
+    let is_sse = flow
+        .response
+        .as_ref()
+        .is_some_and(|r| r.header.get("Content-Type").contains("text/event-stream"));
+    if is_sse {
+        flow.stream = true;
+        flow.sse = Some(Arc::new(SseData::new()));
+        flow = run_sse_start(&addons, flow).await;
+    }
+
+    // 8. Buffer response body (unless stream) up to StreamLargeBodies (5 MiB).
+    let upstream_body = proxy_res.into_body();
+    let mut resp_stream: Option<BodyStream> = None;
+
+    if !flow.stream {
+        if is_head || !body_allowed_for_status(status_code) {
+            if let Some(resp) = flow.response.as_mut() {
+                resp.body = Some(Vec::new());
+            }
+            flow = run_response_hook(&addons, flow).await;
+        } else {
+            match buffer_body_up_to_limit(upstream_body, core.stream_large_bodies).await {
+                Ok(BufferedOrStream::Buffered(buf)) => {
+                    if let Some(resp) = flow.response.as_mut() {
+                        resp.body = Some(buf);
+                    }
+                    flow = run_response_hook(&addons, flow).await;
+                }
+                Ok(BufferedOrStream::Streamed(stream)) => {
+                    flow.stream = true;
+                    resp_stream = Some(stream);
+                }
+                Err(err) => {
+                    run_request_error(&addons, &flow, &err).await;
+                    return empty_response(StatusCode::BAD_GATEWAY);
+                }
+            }
+        }
+    } else {
+        resp_stream = Some(incoming_to_stream(upstream_body));
+    }
+
+    // 9. Wrap SSE stream and apply StreamResponseModifier.
+    let resp_meta = flow
+        .response
+        .clone()
+        .unwrap_or_else(|| FlowResponse::new(status_code, Headers::new()));
+    let method = flow.request.method.clone();
+    let flow = Arc::new(flow);
+
+    let final_stream = if let Some(mut s) = resp_stream {
+        if is_sse {
+            s = Box::pin(SseBodyStream::new(s, Arc::clone(&flow), addons.clone()));
+        }
+        for addon in &addons {
+            s = addon.stream_response_modifier(&flow, s);
+        }
+        Some(s)
+    } else {
+        // A buffered response still runs `stream_response_modifier`, with an empty stream:
+        // addons ignore it when `flow.stream` is false, and every response sees the hook.
+        for addon in &addons {
+            let _ = addon.stream_response_modifier(&flow, Box::pin(futures_util::stream::empty()));
+        }
+        None
+    };
+
+    build_client_response(&method, resp_meta, final_stream, client_version)
+}

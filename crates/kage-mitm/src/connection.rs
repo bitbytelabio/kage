@@ -1,0 +1,127 @@
+//! Client/server connection metadata and the per-connection context.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use uuid::Uuid;
+
+/// Client-side TCP connection metadata.
+#[derive(Debug)]
+pub struct ClientConn {
+    /// 16-byte UUIDv4 identifying the client connection (used by pace marks).
+    pub id: [u8; 16],
+    /// Client peer address.
+    pub remote_addr: Option<SocketAddr>,
+    /// Whether TLS MITM was established on this connection.
+    pub tls: AtomicBool,
+    /// ALPN protocol negotiated on this connection (`""`, `"h2"`, `"http/1.1"`).
+    pub negotiated_protocol: Mutex<String>,
+    /// Connect to upstream before issuing leaf cert (default `true`).
+    pub upstream_cert: AtomicBool,
+}
+
+impl ClientConn {
+    pub fn new(remote_addr: Option<SocketAddr>) -> Self {
+        Self {
+            id: Uuid::new_v4().into_bytes(),
+            remote_addr,
+            tls: AtomicBool::new(false),
+            negotiated_protocol: Mutex::new(String::new()),
+            upstream_cert: AtomicBool::new(true),
+        }
+    }
+
+    pub fn id_string(&self) -> String {
+        Uuid::from_bytes(self.id).to_string()
+    }
+
+    pub fn is_tls(&self) -> bool {
+        self.tls.load(Ordering::Relaxed)
+    }
+
+    pub fn set_tls(&self, v: bool) {
+        self.tls.store(v, Ordering::Relaxed);
+    }
+
+    pub fn negotiated_protocol(&self) -> String {
+        self.negotiated_protocol
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_negotiated_protocol(&self, proto: String) {
+        *self
+            .negotiated_protocol
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = proto;
+    }
+
+    pub fn upstream_cert(&self) -> bool {
+        self.upstream_cert.load(Ordering::Relaxed)
+    }
+
+    pub fn set_upstream_cert(&self, v: bool) {
+        self.upstream_cert.store(v, Ordering::Relaxed);
+    }
+}
+
+/// Upstream server connection metadata.
+#[derive(Debug)]
+pub struct ServerConn {
+    pub id: [u8; 16],
+    pub address: String,
+    pub local_addr: Option<SocketAddr>,
+    pub remote_addr: Option<SocketAddr>,
+}
+
+impl ServerConn {
+    pub fn new(
+        address: String,
+        local_addr: Option<SocketAddr>,
+        remote_addr: Option<SocketAddr>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4().into_bytes(),
+            address,
+            local_addr,
+            remote_addr,
+        }
+    }
+}
+
+/// Connection context shared by all flows on one client connection.
+#[derive(Debug)]
+pub struct ConnContext {
+    pub client_conn: Arc<ClientConn>,
+    pub server_conn: Mutex<Option<Arc<ServerConn>>>,
+    pub intercept: AtomicBool,
+    pub flow_count: AtomicU32,
+}
+
+impl ConnContext {
+    pub fn new(client_conn: Arc<ClientConn>) -> Self {
+        Self {
+            client_conn,
+            server_conn: Mutex::new(None),
+            intercept: AtomicBool::new(false),
+            flow_count: AtomicU32::new(0),
+        }
+    }
+
+    pub fn id(&self) -> [u8; 16] {
+        self.client_conn.id
+    }
+
+    pub fn set_server_conn(&self, conn: Arc<ServerConn>) {
+        *self.server_conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn);
+    }
+
+    pub fn server_conn(&self) -> Option<Arc<ServerConn>> {
+        self.server_conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}

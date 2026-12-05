@@ -1,0 +1,452 @@
+//! Hand-written zero-`unsafe` `rusqlite` connection pool: WAL, busy timeout, write
+//! serialization and byte-preserving TEXT binding.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::{Connection, Error as SqliteErr, ErrorCode, OpenFlags, Params, Row, ToSql};
+
+use crate::store::cleanup::normalize_lexically;
+
+const MIN_POOL_CONNS: usize = 4;
+const BUSY_TIMEOUT_MS: u64 = 5000;
+
+/// Error returned by the SQLite pool, with texts kept byte-identical for stored rows and
+/// clients.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DbError {
+    /// The query matched no row.
+    #[error("sql: no rows in result set")]
+    NoRows,
+    #[error("sql: database is closed")]
+    Closed,
+    #[error("sql: transaction has already been committed or rolled back")]
+    TxDone,
+    /// SQLite or `rusqlite` failed.
+    #[error("{}", sqlite_message(.0))]
+    Sqlite(#[source] SqliteErr),
+}
+
+impl From<SqliteErr> for DbError {
+    fn from(err: SqliteErr) -> Self {
+        match err {
+            SqliteErr::QueryReturnedNoRows => Self::NoRows,
+            other => Self::Sqlite(other),
+        }
+    }
+}
+
+/// `<errstr>[: <detail>] (<extended code>)[ (SQLITE_BUSY)]` for SQLite failures, the
+/// `rusqlite` text otherwise.
+fn sqlite_message(err: &SqliteErr) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |f| {
+        let SqliteErr::SqliteFailure(ffi_err, detail) = err else {
+            return fmt::Display::fmt(err, f);
+        };
+        let primary = ffi_err.extended_code & 0xff;
+        let base = sqlite_primary_errstr(ffi_err.code, primary);
+        f.write_str(base)?;
+        if let Some(msg) = detail
+            && !msg.is_empty()
+            && msg != base
+        {
+            write!(f, ": {msg}")?;
+        }
+        write!(f, " ({})", ffi_err.extended_code)?;
+        if primary == 5 {
+            f.write_str(" (SQLITE_BUSY)")?;
+        }
+        Ok(())
+    })
+}
+
+/// Pure-Rust table matching `sqlite3_errstr(code)` for primary result codes (zero `unsafe`).
+fn sqlite_primary_errstr(code: ErrorCode, primary: i32) -> &'static str {
+    match code {
+        ErrorCode::InternalMalfunction => "internal logic error",
+        ErrorCode::PermissionDenied => "access permission denied",
+        ErrorCode::OperationAborted => "query aborted",
+        ErrorCode::DatabaseBusy => "database is locked",
+        ErrorCode::DatabaseLocked => "database table is locked",
+        ErrorCode::OutOfMemory => "out of memory",
+        ErrorCode::ReadOnly => "attempt to write a readonly database",
+        ErrorCode::OperationInterrupted => "interrupted",
+        ErrorCode::SystemIoFailure => "disk I/O error",
+        ErrorCode::DatabaseCorrupt => "database disk image is malformed",
+        ErrorCode::NotFound => "unknown operation",
+        ErrorCode::DiskFull => "database or disk is full",
+        ErrorCode::CannotOpen => "unable to open database file",
+        ErrorCode::FileLockingProtocolFailed => "locking protocol",
+        ErrorCode::SchemaChanged => "database schema has changed",
+        ErrorCode::TooBig => "string or blob too big",
+        ErrorCode::ConstraintViolation => "constraint failed",
+        ErrorCode::TypeMismatch => "datatype mismatch",
+        ErrorCode::ApiMisuse => "bad parameter or other API misuse",
+        ErrorCode::NoLargeFileSupport => "large file support is disabled",
+        ErrorCode::AuthorizationForStatementDenied => "authorization denied",
+        ErrorCode::ParameterOutOfRange => "column index out of range",
+        ErrorCode::NotADatabase => "file is not a database",
+        _ => match primary {
+            1 => "SQL logic error",
+            2 => "internal logic error",
+            5 => "database is locked",
+            6 => "database table is locked",
+            19 => "constraint failed",
+            _ => "sqlite error",
+        },
+    }
+}
+
+/// Binds arbitrary bytes directly as SQLite `TEXT` without requiring UTF-8 validity.
+#[derive(Debug, Clone, Copy)]
+pub struct TextBytes<'a>(pub &'a [u8]);
+
+impl ToSql for TextBytes<'_> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.0)))
+    }
+}
+
+/// Lenient byte extraction from a SQLite column (`BLOB` or `TEXT`, empty on `NULL`).
+pub(crate) fn row_bytes(row: &Row<'_>, idx: usize) -> rusqlite::Result<Vec<u8>> {
+    match row.get_ref(idx)? {
+        ValueRef::Null => Ok(Vec::new()),
+        ValueRef::Blob(b) | ValueRef::Text(b) => Ok(b.to_vec()),
+        ValueRef::Integer(i) => Ok(i.to_string().into_bytes()),
+        ValueRef::Real(f) => Ok(f.to_string().into_bytes()),
+    }
+}
+
+/// Lenient optional byte extraction (`None` only on `NULL`, `Some(vec![])` on empty `BLOB`).
+pub(crate) fn row_opt_bytes(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Vec<u8>>> {
+    match row.get_ref(idx)? {
+        ValueRef::Null => Ok(None),
+        ValueRef::Blob(b) | ValueRef::Text(b) => Ok(Some(b.to_vec())),
+        ValueRef::Integer(i) => Ok(Some(i.to_string().into_bytes())),
+        ValueRef::Real(f) => Ok(Some(f.to_string().into_bytes())),
+    }
+}
+
+/// Lenient UTF-8 string extraction from a SQLite column (`""` on `NULL`, lossy on invalid bytes).
+pub(crate) fn row_string(row: &Row<'_>, idx: usize) -> rusqlite::Result<String> {
+    let b = row_bytes(row, idx)?;
+    Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Lenient optional string extraction (`None` on `NULL`).
+pub(crate) fn row_opt_string(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<String>> {
+    match row_opt_bytes(row, idx)? {
+        None => Ok(None),
+        Some(b) => Ok(Some(String::from_utf8_lossy(&b).into_owned())),
+    }
+}
+
+/// Executes a parameterized SQL statement and drains every resulting row
+/// (required for `PRAGMA incremental_vacuum`, etc., which
+/// has `column_count() == 0` yet yields `SQLITE_ROW` once per reclaimed page).
+pub(crate) fn exec_drain<P: Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<usize, DbError> {
+    let mut stmt = conn.prepare(sql)?;
+    let is_pragma = sql
+        .trim_start()
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"PRAGMA"));
+    if stmt.column_count() > 0 || is_pragma {
+        let mut rows = stmt.query(params)?;
+        while rows.next()?.is_some() {}
+        Ok(0)
+    } else {
+        Ok(stmt.execute(params)?)
+    }
+}
+
+/// Executes a multi-statement SQL script, stepping and draining every statement.
+pub(crate) fn exec_batch_drain(conn: &Connection, sql: &str) -> Result<(), DbError> {
+    conn.execute_batch(sql)?;
+    Ok(())
+}
+
+struct PoolInner {
+    dsn: String,
+    use_uri: bool,
+    apply_per_conn_pragmas: bool,
+    idle: Vec<Connection>,
+    closed: bool,
+}
+
+/// Thread-safe, grow-on-demand SQLite connection pool (`database/sql`-style).
+///
+/// Always keeps at least [`MIN_POOL_CONNS`] reusable connections and opens additional
+/// connections on demand so nested queries (`archive.rs`), pinned connections (`init_index`,
+/// `reclaim`), and open transactions (`HostDeleteStage`) never deadlock.
+#[derive(Clone)]
+pub struct SqlitePool {
+    inner: Arc<(Mutex<PoolInner>, Condvar)>,
+}
+
+impl fmt::Debug for SqlitePool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqlitePool").finish()
+    }
+}
+
+impl SqlitePool {
+    /// Opens a pooled SQLite database at `path`.
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        let cleaned = normalize_lexically(path).to_string_lossy().into_owned();
+        let has_qmark = cleaned.contains('?');
+        let (dsn, use_uri, apply_per_conn_pragmas) = if has_qmark {
+            // Bare path fallback when the directory name contains '?'.
+            (cleaned, false, false)
+        } else {
+            (format!("file:{cleaned}"), true, true)
+        };
+
+        let mut idle = Vec::with_capacity(MIN_POOL_CONNS);
+        // Open one connection eagerly to surface path/permission errors immediately.
+        let first = open_one(&dsn, use_uri, apply_per_conn_pragmas)?;
+        idle.push(first);
+
+        Ok(Self {
+            inner: Arc::new((
+                Mutex::new(PoolInner {
+                    dsn,
+                    use_uri,
+                    apply_per_conn_pragmas,
+                    idle,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        })
+    }
+
+    /// Acquires an exclusive connection from the pool (or opens a new one on demand).
+    pub fn conn(&self) -> Result<PooledConn, DbError> {
+        let (lock, _) = &*self.inner;
+        let (dsn, use_uri, apply_pragmas) = {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return Err(DbError::Closed);
+            }
+            if let Some(conn) = g.idle.pop() {
+                return Ok(PooledConn {
+                    pool: self.clone(),
+                    conn: Some(conn),
+                });
+            }
+            (g.dsn.clone(), g.use_uri, g.apply_per_conn_pragmas)
+        };
+        let conn = open_one(&dsn, use_uri, apply_pragmas)?;
+        Ok(PooledConn {
+            pool: self.clone(),
+            conn: Some(conn),
+        })
+    }
+
+    /// Begins an explicit SQLite transaction on a checked-out connection.
+    pub fn begin(&self) -> Result<TxGuard, DbError> {
+        let conn = self.conn()?;
+        conn.conn_ref().execute_batch("BEGIN")?;
+        Ok(TxGuard {
+            conn: Some(conn),
+            finished: false,
+        })
+    }
+
+    /// Runs a closure with a checked-out connection.
+    pub fn with_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let c = self.conn()?;
+        f(c.conn_ref())
+    }
+
+    /// Convenience: execute a statement draining any returned rows.
+    pub fn exec<P: Params>(&self, sql: &str, params: P) -> Result<usize, DbError> {
+        self.with_conn(|c| exec_drain(c, sql, params))
+    }
+
+    /// Convenience: query a single row.
+    pub fn query_row<T, P: Params>(
+        &self,
+        sql: &str,
+        params: P,
+        f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, DbError> {
+        self.with_conn(|c| c.query_row(sql, params, f).map_err(DbError::from))
+    }
+
+    /// Marks the pool closed and drops all idle connections.
+    pub fn close(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        g.idle.clear();
+        cvar.notify_all();
+    }
+
+    fn return_conn(&self, conn: Connection) {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed || g.idle.len() >= 16 {
+            drop(conn);
+        } else {
+            g.idle.push(conn);
+        }
+    }
+}
+
+fn open_one(dsn: &str, use_uri: bool, apply_pragmas: bool) -> Result<Connection, DbError> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if use_uri {
+        flags |= OpenFlags::SQLITE_OPEN_URI;
+    }
+    let conn = Connection::open_with_flags(dsn, flags)?;
+    if apply_pragmas {
+        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+    }
+    Ok(conn)
+}
+
+/// Checked-out connection that returns itself to [`SqlitePool`] on drop.
+pub struct PooledConn {
+    pool: SqlitePool,
+    conn: Option<Connection>,
+}
+
+impl PooledConn {
+    pub fn conn_ref(&self) -> &Connection {
+        // INFALLIBLE: `conn` is always `Some` until `Drop`.
+        self.conn.as_ref().expect("pooled connection taken")
+    }
+
+    pub fn exec<P: Params>(&self, sql: &str, params: P) -> Result<usize, DbError> {
+        exec_drain(self.conn_ref(), sql, params)
+    }
+
+    pub fn exec_batch(&self, sql: &str) -> Result<(), DbError> {
+        exec_batch_drain(self.conn_ref(), sql)
+    }
+
+    pub fn query_row<T, P: Params>(
+        &self,
+        sql: &str,
+        params: P,
+        f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, DbError> {
+        self.conn_ref()
+            .query_row(sql, params, f)
+            .map_err(DbError::from)
+    }
+    /// Drops the underlying connection without returning it to the pool (used when a
+    /// transaction rollback fails and the connection may still have dirty state).
+    pub fn discard(mut self) {
+        let _ = self.conn.take();
+    }
+}
+
+impl Drop for PooledConn {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.pool.return_conn(conn);
+        }
+    }
+}
+
+/// Explicit SQLite transaction guard (`ROLLBACK` on drop unless committed).
+pub struct TxGuard {
+    conn: Option<PooledConn>,
+    finished: bool,
+}
+
+impl TxGuard {
+    pub fn conn_ref(&self) -> &Connection {
+        // INFALLIBLE: `conn` is always `Some` until `Drop`.
+        self.conn.as_ref().expect("tx connection taken").conn_ref()
+    }
+
+    pub fn exec<P: Params>(&self, sql: &str, params: P) -> Result<usize, DbError> {
+        exec_drain(self.conn_ref(), sql, params)
+    }
+
+    pub fn query_row<T, P: Params>(
+        &self,
+        sql: &str,
+        params: P,
+        f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, DbError> {
+        self.conn_ref()
+            .query_row(sql, params, f)
+            .map_err(DbError::from)
+    }
+
+    pub fn last_insert_rowid(&self) -> i64 {
+        self.conn_ref().last_insert_rowid()
+    }
+
+    pub fn commit(&mut self) -> Result<(), DbError> {
+        if self.finished {
+            return Err(DbError::TxDone);
+        }
+        let res = self
+            .conn_ref()
+            .execute_batch("COMMIT")
+            .map_err(DbError::from);
+        if res.is_ok() {
+            self.finished = true;
+            return Ok(());
+        }
+        // P1-6: COMMIT failed — explicitly roll back before returning the connection to the pool;
+        // if ROLLBACK also fails, discard the dirty connection so it cannot poison the pool.
+        let rb_err = self.conn_ref().execute_batch("ROLLBACK").is_err();
+        self.finished = true;
+        if rb_err && let Some(c) = self.conn.take() {
+            c.discard();
+        }
+        res
+    }
+
+    pub fn rollback(&mut self) -> Result<(), DbError> {
+        if self.finished {
+            return Ok(());
+        }
+        let res = self
+            .conn_ref()
+            .execute_batch("ROLLBACK")
+            .map_err(DbError::from);
+        self.finished = true;
+        if res.is_err()
+            && let Some(c) = self.conn.take()
+        {
+            c.discard();
+        }
+        res
+    }
+}
+
+impl Drop for TxGuard {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Some(c) = self.conn.take()
+        {
+            let rb_err = c.conn_ref().execute_batch("ROLLBACK").is_err();
+            self.finished = true;
+            if rb_err {
+                c.discard();
+            }
+        }
+    }
+}

@@ -1,0 +1,106 @@
+//! Traffic capture and storage: the MITM proxy (`kage-mitm`, ADR-018, ADR-034), SOCKS5 and
+//! transparent listeners, the SQLite exchange index with its blob store, rewrite rules, tamper
+//! hooks (`kage-hook`, `kage-rewrite`), HAR import/export and replay. Dialing and pacing are
+//! injected by the embedder ([`DialFn`], [`Pacer`]).
+
+#![forbid(unsafe_code)]
+
+mod capture;
+mod encoding;
+mod error;
+mod export;
+mod natural_key;
+mod net;
+mod pace;
+mod proxy;
+mod rewrite;
+mod store;
+
+pub use capture::external::ExternalExchange;
+pub use capture::stream::{StreamMessage, StreamMessagePage, stream_tool_preview};
+pub use encoding::{decode_body, index_body};
+pub use error::{
+    BoxError, CleanupError, Error, HarError, HookError, InvalidReplay, ProxyUrlError,
+    RawCaptureError, RecordError, RecordStep, ReplayError, ReplayFailure, Result,
+    TransparentTcpError,
+};
+pub use export::archive::{ArchiveExchange, ArchiveSnapshot};
+pub use export::har::{
+    DEFAULT_HAR_MAX_EXPORT_BYTES, DEFAULT_HAR_MAX_EXPORT_ENTRIES,
+    DEFAULT_HAR_MAX_EXPORT_JSON_BYTES, DEFAULT_HAR_MAX_IMPORT_BYTES,
+    DEFAULT_HAR_MAX_IMPORT_ENTRIES, HAR_VERSION, Har, HarCache, HarContent, HarCookie, HarCreator,
+    HarEntry, HarExportMeta, HarExportOptions, HarHeader, HarImportError, HarImportOptions,
+    HarImportResult, HarLog, HarParam, HarPostData, HarRequest, HarResponse, HarTimings,
+};
+pub use proxy::pace::PACE_WAIT_MAX;
+pub use proxy::raw_tcp::{RawTcpCapture, RawTcpFilter, RawTcpStream};
+pub use proxy::raw_udp::{RawUdpCapture, RawUdpDatagram, RawUdpFilter};
+pub use proxy::replay::{
+    MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, REPLAY_NONCE_HEADER, ReplayHeader,
+    ReplayRequest, ReplayResult,
+};
+pub use natural_key::template_path;
+pub use net::{
+    AsyncConn, BoxConn, CancellationToken, DialError, DialFn, Udp4ResolverFn, direct_dialer,
+    system_udp4_resolver,
+};
+pub use pace::{NoopPacer, PaceGuard, Pacer};
+pub use proxy::socks5::{
+    DEFAULT_SOCKS5_ADDR, DEFAULT_SOCKS5_DIAL_TIMEOUT,
+    DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT, DEFAULT_SOCKS5_IDLE_TIMEOUT,
+    DEFAULT_SOCKS5_MAX_BYTES_PER_DIR, DEFAULT_SOCKS5_MAX_CONCURRENT, DEFAULT_SOCKS5_PACE_TIMEOUT,
+    DEFAULT_SOCKS5_PREVIEW_BYTES, DEFAULT_SOCKS5_UDP_IDLE_TIMEOUT, DEFAULT_SOCKS5_UDP_MAX_BYTES,
+    DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE, DEFAULT_SOCKS5_UDP_MAX_DATAGRAMS, OnRecordTcpFn,
+    OnRecordUdpFn, Socks5Config,
+};
+pub use proxy::socks5_udp::{Socks5UdpError, build_socks5_udp_packet, parse_socks5_udp_header};
+pub use proxy::transparent::{
+    DEFAULT_TRANSPARENT_TCP_ADDR, OrigDstFn, TransparentTcpConfig, is_self_redirect,
+    parse_original_dst_ipv4,
+};
+pub use rewrite::flow::{RewriteStats, SnapTable};
+pub use rewrite::hooks::{
+    DEFAULT_HOOK_TIMEOUT, DEFAULT_PHASE_HOOK_TIMEOUT, HookDef, HookSet, compile_hooks,
+    dry_run_hook, validate_hook_def,
+};
+pub use store::cleanup::HostDeleteStage;
+pub use store::evidence::{EvidenceExchange, ProbeResponse};
+pub use store::sqlite_pool::{DbError, PooledConn, SqlitePool, TextBytes, TxGuard};
+pub use store::{
+    ExchangeMeta, HostCount, PageQuery, REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL,
+    REWRITE_FILTER_REWRITTEN, Traffic, TrafficOptions, validate_proxy_url,
+};
+pub use store::{MAX_BLOB_READ, clip_bytes, is_binary_body, truncate_utf8};
+
+/// Parses a boolean flag the way the embedder's env readers do: `1`/`true`/`on`/`yes` and
+/// `0`/`false`/`off`/`no` (trimmed, case-insensitive). Anything else, including an empty
+/// string, is `None`.
+pub fn parse_bool_flag(s: &str) -> Option<bool> {
+    match s.trim().to_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod regex_tests {
+    use std::sync::LazyLock;
+
+    #[test]
+    fn parse_bool_flag_accepts_env_spellings() {
+        for t in ["1", "true", " ON ", "Yes"] {
+            assert_eq!(crate::parse_bool_flag(t), Some(true), "{t:?}");
+        }
+        for f in ["0", "false", "off", "NO"] {
+            assert_eq!(crate::parse_bool_flag(f), Some(false), "{f:?}");
+        }
+        assert_eq!(crate::parse_bool_flag(""), None);
+        assert_eq!(crate::parse_bool_flag("maybe"), None);
+    }
+
+    #[test]
+    fn literal_regexes_compile() {
+        LazyLock::force(&crate::store::BLOB_REF_RE);
+    }
+}

@@ -1,0 +1,46 @@
+[package]
+name = "kage-rewrite-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = "1.4"
+kage-http = { path = "../../kage-http" }
+kage-rewrite = { path = ".." }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "apply"
+path = "fuzz_targets/apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "validate"
+path = "fuzz_targets/validate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "matchers"
+path = "fuzz_targets/matchers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "helpers"
+path = "fuzz_targets/helpers.rs"
+test = false
+doc = false
+bench = false

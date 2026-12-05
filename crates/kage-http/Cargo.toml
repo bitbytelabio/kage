@@ -1,0 +1,13 @@
+[package]
+name = "kage-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "HTTP/1 header-name canonicalization shared by kage crates"
+
+[dependencies]
+
+[lints]
+workspace = true
