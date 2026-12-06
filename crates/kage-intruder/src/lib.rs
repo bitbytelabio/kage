@@ -11,8 +11,11 @@
 //!
 //! - `target.req` (the base request, Latin-1 text), `target.raw_req` (BLOB), `target.endpoint`,
 //!   `target.base_input`;
-//! - `wordlists.observed_words` and `wordlists.clipboard` (always empty), and
-//!   `wordlists.bruteforce.generate(seed, count)`, returning `#{ next, words }`;
+//! - `wordlists.<name>`, bundled wordlists iterated with `for w in wordlists.<name>`:
+//!   `common`, `quickhits`, `api`, `params`, `extensions`, `subdomains`, `passwords`,
+//!   `passwords_short`, `usernames`, `names`, `special_chars` (from SecLists) and
+//!   `crawl_seeds`; besides `wordlists.observed_words` and `wordlists.clipboard` (always
+//!   empty), and `wordlists.bruteforce.generate(seed, count)`, returning `#{ next, words }`;
 //! - `table.add(req)` adds a request to the results.
 //!
 //! `request_engine(#{ endpoint: ..., ... })` (or `request_engine(endpoint)`) creates an engine.
@@ -35,7 +38,9 @@
 //! A `Request` (`req`) has `id`, `status` (`code`), `length`, `word_count`, `line_count`,
 //! `response`, `response_text`, `response_bytes`, `request`, `request_bytes`, `label` (also
 //! settable), `words`, `time` (`ttfb`), `ttlb`, `arrival` (microseconds), `connection_id`,
-//! `interesting`, `error`, `gate` and `engine`.
+//! `interesting`, `error`, `gate`, `engine`, `template` (as passed to `queue`) and `order`
+//! (rank of its TTFB among its gate's answered requests, 0 = first; 0 when ungated, -1 without
+//! a response).
 //!
 //! `decorators()` returns a map filtering what reaches `handle_response`: `match_status`,
 //! `filter_status`, `match_size`, `filter_size`, `match_word_count`, `filter_word_count`,
@@ -47,12 +52,16 @@
 //! Helpers: `queue_forever(engine, template)`, `randstr()`, `randstr(len)`,
 //! `randstr(len, allow_digits)`, `mean(array)`, `stddev(array)`, `sleep(ms)` (callbacks keep
 //! running), `read_lines(path)` (lazy line iterator), `read_file(path)`, plus the `kage-hook`
-//! helpers (`regex_*`, `json_*`, `base64*`, `hex_*`, `url_*`, `query_*`, `sha256*`,
-//! `hmac_sha256*`).
+//! helpers (`regex_*` including `regex_find_all`, `json_*`, `base64*`, `hex_*`, `url_*`,
+//! `query_*`, `sha256*`, `hmac_sha256*`).
+//!
+//! [`EXAMPLES`] holds the bundled example scripts (`scripts/*.rhai`); [`example`] looks one up
+//! by name.
 
 #![forbid(unsafe_code)]
 
 mod bruteforce;
+mod bundled;
 mod bytes;
 #[cfg(feature = "capture")]
 mod capture;
@@ -70,6 +79,7 @@ mod scope;
 mod script;
 mod template;
 
+pub use bundled::{EXAMPLES, example};
 pub use error::Error;
 pub use http1::split_message;
 pub use log::LogSink;

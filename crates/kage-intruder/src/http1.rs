@@ -94,7 +94,8 @@ pub(crate) struct RawResponse {
 pub(crate) struct ResponseReader {
     inner: Box<dyn AsyncRead + Send + Unpin>,
     buf: Vec<u8>,
-    read_size: usize,
+    /// Read buffer of `read_size` bytes, reused for every read.
+    chunk: Box<[u8]>,
     /// Bytes at the end of `buf` read by [`ResponseReader::fill_more`] and not yet reported.
     unreported: usize,
 }
@@ -104,7 +105,7 @@ impl ResponseReader {
         ResponseReader {
             inner,
             buf: Vec::new(),
-            read_size: read_size.max(1),
+            chunk: vec![0u8; read_size.max(1)].into_boxed_slice(),
             unreported: 0,
         }
     }
@@ -117,9 +118,8 @@ impl ResponseReader {
     }
 
     async fn read_chunk(&mut self) -> io::Result<usize> {
-        let mut chunk = vec![0u8; self.read_size];
-        let n = self.inner.read(&mut chunk).await?;
-        self.buf.extend_from_slice(&chunk[..n]);
+        let n = self.inner.read(&mut self.chunk).await?;
+        self.buf.extend_from_slice(&self.chunk[..n]);
         Ok(n)
     }
 

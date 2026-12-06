@@ -452,6 +452,44 @@ async fn log_sink_captures_print() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn order_ranks_gate_answers() {
+    let srv = serve(Opts::default()).await;
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let l = Arc::clone(&lines);
+    let log: LogSink = Arc::new(move |s| l.lock().unwrap().push(s.to_owned()));
+    let script = r#"
+        fn queue_requests(target, wordlists) {
+            let e = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 3 });
+            e.queue(target.req, "1", #{ gate: "g" });
+            e.queue(target.req, "2", #{ gate: "g" });
+            e.open_gate("g");
+            e.queue(target.req, "3");
+        }
+        fn handle_response(req, interesting) {
+            if req.template != target.req { throw `template: ${req.template}`; }
+            table.add(req);
+        }
+        fn completed(requests) {
+            let orders = requests.filter(|r| r.gate == "g").map(|r| r.order);
+            orders.sort();
+            print(`gated ${orders}`);
+            for r in requests.filter(|r| r.gate == ()) { print(`ungated ${r.order}`); }
+        }
+    "#;
+    let base = RunConfig {
+        log: Some(log),
+        ..RunConfig::default()
+    };
+    let out = run_with(script, srv.endpoint("http"), base).await.unwrap();
+    let lines = lines.lock().unwrap();
+    assert_eq!(out.script_error, None);
+    assert_eq!(out.callback_errors, 0, "{lines:#?}");
+    assert_eq!(out.rows.len(), 3);
+    assert!(lines.iter().any(|s| s == "gated [0, 1]"), "{lines:#?}");
+    assert!(lines.iter().any(|s| s == "ungated 0"), "{lines:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn open_file_hook() {
     let open_file: OpenFile = Arc::new(|_| Err("denied".to_owned()));
     let script = r#"

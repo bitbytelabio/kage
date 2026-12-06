@@ -239,7 +239,7 @@ impl Callback {
 
 pub(crate) struct Job {
     pub(crate) record: Arc<Mutex<ReqRecord>>,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: Arc<[u8]>,
     pub(crate) callback: Callback,
     pub(crate) gate: Option<Arc<Gate>>,
     /// The job was counted as ready on its gate.
@@ -279,12 +279,12 @@ pub(crate) struct JobQueue {
 impl JobQueue {
     pub(crate) fn push(&self, job: Job) {
         lock(&self.inner).main.push_back(job);
-        self.notify.notify_waiters();
+        self.notify.notify_one();
     }
 
     pub(crate) fn push_retry(&self, job: Job) {
         lock(&self.inner).retry.push_back(job);
-        self.notify.notify_waiters();
+        self.notify.notify_one();
     }
 
     pub(crate) fn try_next(&self) -> Option<Job> {
@@ -483,8 +483,11 @@ impl EngineCore {
             rec.arrival_us = self.us_since_start(resp.header_end_at);
             let mut response = resp.head;
             response.extend_from_slice(&resp.body);
-            rec.response = Some(response);
+            rec.set_response(Some(response));
             rec.error = None;
+            if let Some(gate) = &job.gate {
+                gate.record_answer(rec.id, rec.ttfb_us);
+            }
         }
         self.complete(job);
     }
@@ -536,7 +539,7 @@ impl EngineCore {
         {
             let mut rec = lock(&job.record);
             rec.error = Some(err);
-            rec.response = None;
+            rec.set_response(None);
         }
         self.complete(job);
     }

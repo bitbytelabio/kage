@@ -46,6 +46,13 @@ pub(crate) fn register(engine: &mut Engine) {
                 re.find(text).map_or(Dynamic::UNIT, |m| m.as_str().into())
             })
         })
+        .register_fn("regex_find_all", |pattern: &str, text: &str| {
+            with_regex(pattern, |re| {
+                re.find_iter(text)
+                    .map(|m| Dynamic::from(m.as_str().to_owned()))
+                    .collect::<Array>()
+            })
+        })
         .register_fn(
             "regex_replace_all",
             |pattern: &str, text: &str, replacement: &str| {

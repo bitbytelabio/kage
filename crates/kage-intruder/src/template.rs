@@ -1,6 +1,8 @@
 //! Turning a request template and payloads into wire bytes.
 
-use crate::bytes::{find, wire_bytes};
+use std::borrow::Cow;
+
+use crate::bytes::{find, push_wire};
 
 /// Upstream `Utils.normalizeLineEndings`: a request without any `\r\n` gets every `\n`
 /// replaced by `\r\n`. Returns whether anything changed.
@@ -22,22 +24,31 @@ const RANDOM_MARKER: &str = "$randomplz";
 
 /// Replaces every case-insensitive `$randomplz` with one fresh 10-char `[a-z0-9]` value
 /// (the same value for every occurrence in `text`).
-pub(crate) fn substitute_random(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    if !lower.contains(RANDOM_MARKER) {
-        return text.to_owned();
-    }
+pub(crate) fn substitute_random(text: &str) -> Cow<'_, str> {
+    let Some(first) = find_marker(text, 0) else {
+        return Cow::Borrowed(text);
+    };
     let value = random_string(10, true);
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    // ASCII lowercasing keeps byte offsets, so positions in `lower` index `text`.
-    for (at, _) in lower.match_indices(RANDOM_MARKER) {
-        out.push_str(&text[last..at]);
+    let mut at = Some(first);
+    // The marker is ASCII, so every match starts and ends on a char boundary.
+    while let Some(i) = at {
+        out.push_str(&text[last..i]);
         out.push_str(&value);
-        last = at + RANDOM_MARKER.len();
+        last = i + RANDOM_MARKER.len();
+        at = find_marker(text, last);
     }
     out.push_str(&text[last..]);
-    out
+    Cow::Owned(out)
+}
+
+/// Byte offset of the first case-insensitive [`RANDOM_MARKER`] in `text` at or after `from`.
+fn find_marker(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let marker = RANDOM_MARKER.as_bytes();
+    (from..bytes.len().saturating_sub(marker.len() - 1))
+        .find(|&i| bytes[i] == b'$' && bytes[i..i + marker.len()].eq_ignore_ascii_case(marker))
 }
 
 /// `len` random chars from `[a-z]`, plus `[0-9]` when `digits` is set.
@@ -58,8 +69,7 @@ pub(crate) fn expand(
     words: &[String],
     fix_content_length: bool,
 ) -> Result<Vec<u8>, String> {
-    let parts: Vec<&str> = template.split("%s").collect();
-    let markers = parts.len() - 1;
+    let markers = template.matches("%s").count();
     if markers != words.len() {
         return Err(match (markers, words.len()) {
             (0, _) => "The request has payloads specified, but no %s injection markers".to_owned(),
@@ -67,15 +77,14 @@ pub(crate) fn expand(
             (m, n) => format!("the request has {m} %s markers but {n} payloads"),
         });
     }
-    let mut text =
-        String::with_capacity(template.len() + words.iter().map(String::len).sum::<usize>());
-    for (i, part) in parts.iter().enumerate() {
-        text.push_str(part);
+    let mut bytes =
+        Vec::with_capacity(template.len() + words.iter().map(String::len).sum::<usize>());
+    for (i, part) in template.split("%s").enumerate() {
+        push_wire(&mut bytes, part);
         if let Some(word) = words.get(i) {
-            text.push_str(word);
+            push_wire(&mut bytes, word);
         }
     }
-    let mut bytes = wire_bytes(&text);
     if fix_content_length {
         fix_length(&mut bytes);
     }

@@ -176,10 +176,8 @@ impl Conn {
 
     /// Writes one request; returns when it counts as sent.
     async fn write_job(&mut self, core: &EngineCore, job: &mut Job) -> Result<Instant, WriteFail> {
-        let bytes = std::mem::take(&mut job.bytes);
-        let res = self.write_parts(core, job, &bytes).await;
-        job.bytes = bytes;
-        res
+        let bytes = Arc::clone(&job.bytes);
+        self.write_parts(core, job, &bytes).await
     }
 
     async fn write_parts(

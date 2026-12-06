@@ -208,8 +208,11 @@ impl ConnShared {
             rec.arrival_us = core.us_since_start(header_at);
             let mut response = head;
             response.extend_from_slice(&body);
-            rec.response = Some(response);
+            rec.set_response(Some(response));
             rec.error = None;
+            if let Some(gate) = &s.job.gate {
+                gate.record_answer(rec.id, rec.ttfb_us);
+            }
         }
         lock(&self.state).completed += 1;
         self.core.complete(s.job);

@@ -87,11 +87,13 @@ pub(crate) struct Learner {
 }
 
 impl Learner {
-    /// Returns whether the response is interesting.
-    pub(crate) fn process(&mut self, learn: u32, fp: &Fingerprint) -> bool {
+    /// Returns whether the response is interesting; `fp` is only computed while learning or
+    /// once a baseline exists.
+    pub(crate) fn process(&mut self, learn: u32, fp: impl FnOnce() -> Fingerprint) -> bool {
         if learn == 0 && self.baselines.is_empty() {
             return true;
         }
+        let fp = &fp();
         if self.baselines.iter().flatten().any(|b| b.matches(fp)) {
             return false;
         }
@@ -126,14 +128,14 @@ mod tests {
     #[test]
     fn learns_variant_attributes() {
         let mut l = Learner::default();
-        assert!(!l.process(1, &fp(200, 10)));
-        assert!(!l.process(1, &fp(200, 20)));
+        assert!(!l.process(1, || fp(200, 10)));
+        assert!(!l.process(1, || fp(200, 20)));
         assert!(
-            !l.process(0, &fp(200, 99)),
+            !l.process(0, || fp(200, 99)),
             "word count varied while learning"
         );
         assert!(
-            l.process(0, &fp(500, 10)),
+            l.process(0, || fp(500, 10)),
             "status never varied while learning"
         );
     }
@@ -141,8 +143,8 @@ mod tests {
     #[test]
     fn without_learning_everything_is_interesting() {
         let mut l = Learner::default();
-        assert!(l.process(0, &fp(200, 10)));
-        assert!(l.process(0, &fp(200, 10)));
+        assert!(l.process(0, || fp(200, 10)));
+        assert!(l.process(0, || fp(200, 10)));
     }
 
     #[test]

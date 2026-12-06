@@ -10,13 +10,22 @@ pub(crate) fn latin1_decode(bytes: &[u8]) -> String {
 /// with [`latin1_decode`] round-trips and Unicode typed in a script goes out as UTF-8.
 pub(crate) fn wire_bytes(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
+    push_wire(&mut out, text);
+    out
+}
+
+/// Appends `text` to `out` encoded as [`wire_bytes`] does.
+pub(crate) fn push_wire(out: &mut Vec<u8>, text: &str) {
+    if text.is_ascii() {
+        out.extend_from_slice(text.as_bytes());
+        return;
+    }
     for c in text.chars() {
         match u8::try_from(u32::from(c)) {
             Ok(b) => out.push(b),
             Err(_) => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
         }
     }
-    out
 }
 
 /// Position of the first occurrence of `needle` in `haystack`.

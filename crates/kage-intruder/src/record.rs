@@ -1,9 +1,19 @@
 //! One queued request and what came back for it.
 
+use std::sync::{Arc, OnceLock};
+
 use serde::Serialize;
 
 use crate::bytes::latin1_decode;
 use crate::http1::{skip_interim, status_code};
+
+/// Response attributes computed once per response.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Stats {
+    status: i64,
+    word_count: i64,
+    line_count: i64,
+}
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ReqRecord {
@@ -12,8 +22,13 @@ pub(crate) struct ReqRecord {
     pub(crate) label: String,
     pub(crate) gate: Option<String>,
     pub(crate) learn: u32,
-    pub(crate) request: Vec<u8>,
+    /// The template as passed to `queue`, before `$randomplz` and payload substitution.
+    pub(crate) template: rhai::ImmutableString,
+    pub(crate) request: Arc<[u8]>,
+    /// Write through [`ReqRecord::set_response`] so the cached stats follow.
     pub(crate) response: Option<Vec<u8>>,
+    /// Filled lazily from `response`; visible only so `..ReqRecord::default()` works crate-wide.
+    pub(crate) stats: OnceLock<Stats>,
     pub(crate) error: Option<String>,
     pub(crate) connection_id: String,
     /// Microseconds since engine start.
@@ -32,29 +47,37 @@ impl ReqRecord {
         self.response.as_deref().unwrap_or_default()
     }
 
+    pub(crate) fn set_response(&mut self, response: Option<Vec<u8>>) {
+        self.response = response;
+        self.stats = OnceLock::new();
+    }
+
+    fn stats(&self) -> Stats {
+        *self.stats.get_or_init(|| match &self.response {
+            None => Stats::default(),
+            Some(r) => Stats {
+                status: status_code(&r[skip_interim(r)..]),
+                // Kotlin `split(Regex("[^a-zA-Z0-9]")).size` on the Latin-1 response.
+                word_count: r.iter().filter(|b| !b.is_ascii_alphanumeric()).count() as i64 + 1,
+                line_count: r.iter().filter(|&&b| b == b'\n').count() as i64 + 1,
+            },
+        })
+    }
+
     pub(crate) fn status(&self) -> i64 {
-        self.response
-            .as_deref()
-            .map_or(0, |r| status_code(&r[skip_interim(r)..]))
+        self.stats().status
     }
 
     pub(crate) fn length(&self) -> i64 {
         self.response().len() as i64
     }
 
-    /// Kotlin `split(Regex("[^a-zA-Z0-9]")).size` on the Latin-1 response.
     pub(crate) fn word_count(&self) -> i64 {
-        match &self.response {
-            None => 0,
-            Some(r) => r.iter().filter(|b| !b.is_ascii_alphanumeric()).count() as i64 + 1,
-        }
+        self.stats().word_count
     }
 
     pub(crate) fn line_count(&self) -> i64 {
-        match &self.response {
-            None => 0,
-            Some(r) => r.iter().filter(|&&b| b == b'\n').count() as i64 + 1,
-        }
+        self.stats().line_count
     }
 
     pub(crate) fn row(&self) -> TableRow {

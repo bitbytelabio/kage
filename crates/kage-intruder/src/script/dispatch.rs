@@ -55,7 +55,7 @@ fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
             let interesting = {
                 let mut rec = lock(&record);
                 let interesting = rec.error.is_some()
-                    || lock(&core.learner).process(rec.learn, &Fingerprint::of(&rec));
+                    || lock(&core.learner).process(rec.learn, || Fingerprint::of(&rec));
                 rec.interesting = interesting;
                 interesting
             };

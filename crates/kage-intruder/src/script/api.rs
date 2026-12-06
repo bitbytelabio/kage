@@ -1,5 +1,6 @@
 //! The Rhai API scripts see.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::Ordering;
@@ -13,6 +14,7 @@ use rhai::{
 use super::RunShared;
 use super::dispatch::{self, pump};
 use crate::bruteforce;
+use crate::bundled;
 use crate::bytes::{latin1_decode, wire_bytes};
 use crate::engine::single_packet;
 use crate::engine::{
@@ -65,6 +67,29 @@ pub(crate) struct TargetHandle {
 #[derive(Clone)]
 pub(crate) struct WordlistsHandle;
 
+/// A bundled wordlist (`wordlists.common`, ...): iterates its lines.
+#[derive(Clone)]
+pub(crate) struct Wordlist(&'static str);
+
+pub(crate) struct WordlistIter(std::str::Lines<'static>);
+
+impl IntoIterator for Wordlist {
+    type Item = String;
+    type IntoIter = WordlistIter;
+
+    fn into_iter(self) -> WordlistIter {
+        WordlistIter(self.0.lines())
+    }
+}
+
+impl Iterator for WordlistIter {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        self.0.next().map(str::to_owned)
+    }
+}
+
 /// `wordlists.bruteforce` in scripts.
 #[derive(Clone)]
 pub(crate) struct BruteforceHandle;
@@ -98,7 +123,9 @@ impl Iterator for LineIter {
                         line.pop();
                     }
                 }
-                Some(Ok(String::from_utf8_lossy(&line).into_owned()))
+                Some(Ok(String::from_utf8(line).unwrap_or_else(|e| {
+                    String::from_utf8_lossy(e.as_bytes()).into_owned()
+                })))
             }
             Err(e) => Some(Err(format!("read_lines: {e}").into())),
         }
@@ -254,7 +281,7 @@ fn queue(
     engine: &Engine,
     shared: &RunShared,
     core: &Arc<EngineCore>,
-    template: &str,
+    template: ImmutableString,
     payloads: Dynamic,
     opts: Option<&Map>,
 ) -> Fallible<()> {
@@ -294,10 +321,14 @@ fn queue(
     }
 
     let words: Vec<String> = payload_words(payloads)
-        .iter()
-        .map(|w| substitute_random(w))
+        .into_iter()
+        .map(|w| match substitute_random(&w) {
+            Cow::Borrowed(_) => w,
+            Cow::Owned(s) => s,
+        })
         .collect();
-    let bytes = expand(&substitute_random(template), &words, o.fix_content_length)?;
+    let bytes: Arc<[u8]> =
+        expand(&substitute_random(&template), &words, o.fix_content_length)?.into();
     if let Some(check) = &shared.check_request {
         check(&core.cfg.endpoint.host, &bytes).map_err(|e| format!("queue: {e}"))?;
     }
@@ -308,7 +339,8 @@ fn queue(
         label: o.label,
         gate: o.gate.clone(),
         learn: o.learn,
-        request: bytes.clone(),
+        template,
+        request: Arc::clone(&bytes),
         endpoint: core.cfg.endpoint.to_string(),
         ..ReqRecord::default()
     };
@@ -424,14 +456,17 @@ fn register_engine(engine: &mut Engine, shared: &Arc<RunShared>) {
     let s = Arc::clone(shared);
     engine.register_fn(
         "queue",
-        move |ctx: NativeCallContext, e: &mut EngineHandle, template: &str| {
+        move |ctx: NativeCallContext, e: &mut EngineHandle, template: ImmutableString| {
             queue(ctx.engine(), &s, &e.0, template, Dynamic::UNIT, None)
         },
     );
     let s = Arc::clone(shared);
     engine.register_fn(
         "queue",
-        move |ctx: NativeCallContext, e: &mut EngineHandle, template: &str, payloads: Dynamic| {
+        move |ctx: NativeCallContext,
+              e: &mut EngineHandle,
+              template: ImmutableString,
+              payloads: Dynamic| {
             queue(ctx.engine(), &s, &e.0, template, payloads, None)
         },
     );
@@ -440,7 +475,7 @@ fn register_engine(engine: &mut Engine, shared: &Arc<RunShared>) {
         "queue",
         move |ctx: NativeCallContext,
               e: &mut EngineHandle,
-              template: &str,
+              template: ImmutableString,
               payloads: Dynamic,
               opts: Map| { queue(ctx.engine(), &s, &e.0, template, payloads, Some(&opts)) },
     );
@@ -545,7 +580,22 @@ fn register_request(engine: &mut Engine) {
             r.with(|r| latin1_decode(&r.request))
         })
         .register_get("request_bytes", |r: &mut ReqHandle| -> Blob {
-            r.with(|r| r.request.clone())
+            r.with(|r| r.request.to_vec())
+        })
+        .register_get("template", |r: &mut ReqHandle| {
+            r.with(|r| r.template.clone())
+        })
+        .register_get("order", |r: &mut ReqHandle| {
+            // Copy what is needed and release the record before locking the gates.
+            let (gate, answered, id, ttfb_us) =
+                r.with(|r| (r.gate.clone(), r.response.is_some(), r.id, r.ttfb_us));
+            match gate {
+                None => 0,
+                Some(_) if !answered => -1,
+                Some(name) => lock(&r.engine.gates)
+                    .get(&name)
+                    .map_or(0, |gate| gate.rank(id, ttfb_us)),
+            }
         })
         .register_get("label", |r: &mut ReqHandle| r.with(|r| r.label.clone()))
         .register_set("label", |r: &mut ReqHandle, v: &str| {
@@ -594,6 +644,12 @@ fn register_values(engine: &mut Engine) {
         .register_get("observed_words", |_: &mut WordlistsHandle| Array::new())
         .register_get("clipboard", |_: &mut WordlistsHandle| Array::new())
         .register_get("bruteforce", |_: &mut WordlistsHandle| BruteforceHandle);
+    engine
+        .register_type_with_name::<Wordlist>("Wordlist")
+        .register_iterator::<Wordlist>();
+    for &(name, text) in bundled::WORDLISTS {
+        engine.register_get(name, move |_: &mut WordlistsHandle| Wordlist(text));
+    }
 
     engine
         .register_type_with_name::<BruteforceHandle>("Bruteforce")
@@ -637,13 +693,15 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
     let s = Arc::clone(shared);
     engine.register_fn(
         "queue_forever",
-        move |ctx: NativeCallContext, e: EngineHandle, template: &str| -> Fallible<()> {
+        move |ctx: NativeCallContext, e: EngineHandle, template: ImmutableString| -> Fallible<()> {
             let mut seed = 0;
             loop {
                 let (next, words) = bruteforce::generate(seed, 5000);
                 seed = next;
                 for word in words {
-                    if let Err(err) = queue(ctx.engine(), &s, &e.0, template, word.into(), None) {
+                    if let Err(err) =
+                        queue(ctx.engine(), &s, &e.0, template.clone(), word.into(), None)
+                    {
                         return if e.0.is_finished() { Ok(()) } else { Err(err) };
                     }
                 }

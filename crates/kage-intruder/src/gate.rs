@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::sync::watch;
 
-use crate::engine::Job;
+use crate::engine::{Job, lock};
 
 pub(crate) struct Gate {
     /// Requests that have not reached the gate yet; starts at 1 for the first request.
@@ -17,6 +17,8 @@ pub(crate) struct Gate {
     open: watch::Sender<bool>,
     /// Gated HTTP/2 jobs, sent as one single-packet batch when the gate opens.
     pub(crate) pending: Mutex<Vec<Job>>,
+    /// `(ttfb_us, id)` of every answered request, for `req.order`.
+    answered: Mutex<Vec<(i64, u64)>>,
 }
 
 impl Gate {
@@ -27,7 +29,19 @@ impl Gate {
             opening: AtomicBool::new(false),
             open: watch::Sender::new(false),
             pending: Mutex::new(Vec::new()),
+            answered: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn record_answer(&self, id: u64, ttfb_us: i64) {
+        lock(&self.answered).push((ttfb_us, id));
+    }
+
+    /// Upstream `order`: how many answered requests on this gate had a lower TTFB (ties broken
+    /// by id); 0 = answered first. Final once the whole gate has answered.
+    pub(crate) fn rank(&self, id: u64, ttfb_us: i64) -> i64 {
+        let key = (ttfb_us, id);
+        lock(&self.answered).iter().filter(|&&a| a < key).count() as i64
     }
 
     pub(crate) fn add_waiter(&self) {

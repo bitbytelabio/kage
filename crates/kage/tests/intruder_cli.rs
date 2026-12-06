@@ -143,6 +143,44 @@ async fn records_into_history() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn runs_bundled_example() {
+    let endpoint = h1_server().await;
+    let dir = temp_dir("example");
+    let (_, req) = inputs(&dir, "");
+    let out = kage(&[
+        "intruder".as_ref(),
+        "--example".as_ref(),
+        "numbers".as_ref(),
+        req.as_os_str(),
+        endpoint.as_ref(),
+    ])
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 11, "{stdout}");
+    assert!(
+        lines[1..]
+            .iter()
+            .all(|l| l.split(" | ").nth(2) == Some("200")),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_example_fails() {
+    let out = kage(&["intruder".as_ref(), "--example".as_ref(), "nope".as_ref()]).await;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("available: basic"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn syntax_error_fails() {
     let dir = temp_dir("syntax");
     let (script, _) = inputs(&dir, "fn queue_requests(target, wordlists) { let = ; }");

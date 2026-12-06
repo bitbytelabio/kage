@@ -1,6 +1,6 @@
 //! `kage intruder`: run a Turbo Intruder-style Rhai attack script.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use kage_capture::{Traffic, TrafficOptions};
@@ -8,16 +8,12 @@ use kage_intruder::{RunConfig, TableRow, TableSink};
 
 #[derive(clap::Args)]
 pub(crate) struct IntruderArgs {
-    /// Rhai script defining queue_requests(target, wordlists) and handle_response(req, interesting).
-    script: PathBuf,
-    /// Base request file (raw HTTP/1 request); needs ENDPOINT.
-    #[arg(requires = "endpoint")]
-    request: Option<PathBuf>,
-    /// Target endpoint, e.g. https://example.com:443.
-    endpoint: Option<String>,
-    /// Value of target.base_input.
-    #[arg(default_value = "")]
-    base_input: String,
+    /// Run the bundled example NAME instead of a script file; the arguments then start at REQUEST.
+    #[arg(long, value_name = "NAME")]
+    example: Option<String>,
+    /// SCRIPT (a Rhai file; omitted with --example), REQUEST (raw HTTP/1 request file; needs ENDPOINT), ENDPOINT (e.g. https://example.com:443), BASE_INPUT (target.base_input).
+    #[arg(value_name = "ARGS")]
+    args: Vec<String>,
     /// Print table rows as JSON lines instead of the text table.
     #[arg(long)]
     json: bool,
@@ -29,13 +25,30 @@ pub(crate) struct IntruderArgs {
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
 pub(crate) async fn run(data: &Path, args: IntruderArgs) -> CliResult {
-    let script = std::fs::read_to_string(&args.script)
-        .map_err(|e| format!("read script {}: {e}", args.script.display()))?;
-    let request = match &args.request {
-        Some(path) => {
-            std::fs::read(path).map_err(|e| format!("read request {}: {e}", path.display()))?
+    let mut positionals = args.args.into_iter();
+    let script = match &args.example {
+        Some(name) => kage_intruder::example(name)?.to_owned(),
+        None => {
+            let path = positionals
+                .next()
+                .ok_or("a SCRIPT file or --example NAME is required")?;
+            std::fs::read_to_string(&path).map_err(|e| format!("read script {path}: {e}"))?
         }
-        None => Vec::new(),
+    };
+    let rest: Vec<String> = positionals.collect();
+    if rest.len() > 3 {
+        return Err("too many arguments".into());
+    }
+    let mut rest = rest.into_iter();
+    let request_path = rest.next();
+    let endpoint = rest.next();
+    let base_input = rest.next().unwrap_or_default();
+    let request = match (&request_path, &endpoint) {
+        (Some(_), None) => return Err("REQUEST needs ENDPOINT".into()),
+        (Some(path), Some(_)) => {
+            std::fs::read(path).map_err(|e| format!("read request {path}: {e}"))?
+        }
+        (None, _) => Vec::new(),
     };
     let traffic = if args.record {
         Some(Traffic::open(data, TrafficOptions::new("127.0.0.1:0"))?)
@@ -53,8 +66,8 @@ pub(crate) async fn run(data: &Path, args: IntruderArgs) -> CliResult {
     let cfg = RunConfig {
         script,
         request,
-        endpoint: args.endpoint.unwrap_or_default(),
-        base_input: args.base_input,
+        endpoint: endpoint.unwrap_or_default(),
+        base_input,
         on_table_add,
         ..RunConfig::default()
     };

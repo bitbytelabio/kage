@@ -1,1 +1,3 @@
 Portions derived from Turbo Intruder (https://github.com/PortSwigger/turbo-intruder), Copyright 2018-2026 PortSwigger Ltd and contributors, licensed under AGPL-3.0 (releases up to 1.62 under Apache-2.0).
+
+wordlists/*.txt other than crawl_seeds.txt are from SecLists (https://github.com/danielmiessler/SecLists, commit 66fffe1c4a2cd5318d6dd33259762717e9e2a09a), Copyright (c) 2018 Daniel Miessler, MIT License; see wordlists/LICENSE-SecLists. wordlists/crawl_seeds.txt is from Turbo Intruder's micro-crawl.py.
