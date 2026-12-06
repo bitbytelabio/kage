@@ -1,14 +1,179 @@
-//! The bundled example scripts against a small HTTP/1.1 target.
+//! The bundled example scripts against small HTTP/1.1 targets.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kage_intruder::{LogSink, RunConfig, RunOutcome, TableRow, example, run};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
-/// Status, extra headers and body for one request-target.
-async fn answer(target: &str) -> (u16, &'static str, String) {
+/// Responses `serve` stored per cache key.
+type Cache = Arc<Mutex<HashMap<String, String>>>;
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Reads more bytes into `buf`; false once the peer closed.
+async fn fill(tcp: &mut TcpStream, buf: &mut Vec<u8>) -> bool {
+    let mut chunk = [0u8; 4096];
+    match tcp.read(&mut chunk).await {
+        Ok(0) | Err(_) => false,
+        Ok(n) => {
+            buf.extend_from_slice(&chunk[..n]);
+            true
+        }
+    }
+}
+
+/// `+` as space and `%HH` as the char of that code.
+fn pct_decode(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b
+            .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match (b[i], hex) {
+            (b'+', _) => out.push(' '),
+            (b'%', Some(v)) => {
+                out.push(char::from(v));
+                i += 2;
+            }
+            (c, _) => out.push(char::from(c)),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Backslash escapes: `\xHH` and `\uHHHH` as that char, `\c` as `c`.
+fn unescape(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let code = |at: usize, len: usize| -> Option<char> {
+        let digits: String = chars.get(at..at + len)?.iter().collect();
+        if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        char::from_u32(u32::from_str_radix(&digits, 16).ok()?)
+    };
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\\' || i + 1 == chars.len() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let next = chars[i + 1];
+        let (decoded, used) = match next {
+            'x' => code(i + 2, 2).map_or((next, 2), |c| (c, 4)),
+            'u' => code(i + 2, 4).map_or((next, 2), |c| (c, 6)),
+            _ => (next, 2),
+        };
+        out.push(decoded);
+        i += used;
+    }
+    out
+}
+
+/// A trailing backslash, or an apostrophe not doubled and not after a backslash.
+fn sql_broken(value: &str) -> bool {
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.next().is_none() => return true,
+            '\'' if chars.next() != Some('\'') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Status, extra headers and body for one request. Paths of the newer examples are
+/// longer than four letters, beyond what the bruteforce example reaches.
+async fn answer(
+    target: &str,
+    head: &str,
+    body: &str,
+    cache: &Cache,
+) -> (u16, &'static str, String) {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let param = |name: &str| {
+        query
+            .split('&')
+            .find_map(|p| p.split_once('=').filter(|(n, _)| *n == name))
+            .map_or("", |(_, v)| v)
+    };
+    match path {
+        "/bucket" if query.split('&').any(|p| p == "debug=1") => {
+            return (200, "", "debug on".to_owned());
+        }
+        "/headers" => {
+            let header = |name: &str| {
+                head.split("\r\n").skip(1).find_map(|line| {
+                    let (n, v) = line.split_once(':')?;
+                    n.trim()
+                        .eq_ignore_ascii_case(name)
+                        .then(|| v.trim().to_owned())
+                })
+            };
+            if let Some(host) = header("x-forwarded-host") {
+                return (200, "", format!("<a href=\"//{host}/\">home</a>"));
+            }
+            if header("x-original-url").is_none() {
+                return (200, "", "<a href=\"//t/\">home</a>".to_owned());
+            }
+        }
+        "/unescape" => {
+            return (
+                200,
+                "",
+                format!("<p>{}</p>", unescape(&pct_decode(param("q")))),
+            );
+        }
+        "/sqli" => {
+            return if sql_broken(&pct_decode(param("q"))) {
+                (500, "", "SQL syntax error\nnear line 1\n".to_owned())
+            } else {
+                (200, "", "ok\n".to_owned())
+            };
+        }
+        "/cache" => {
+            let keyed: Vec<&str> = query
+                .split('&')
+                .filter(|p| !p.starts_with("utm_content="))
+                .collect();
+            let key = format!("{path}?{}", keyed.join("&"));
+            let stored = format!("<p>{}</p>", param("utm_content"));
+            let page = cache
+                .lock()
+                .expect("cache lock")
+                .entry(key)
+                .or_insert(stored)
+                .clone();
+            return (200, "", page);
+        }
+        "/fat-get" => {
+            let value = if body.is_empty() {
+                param("q")
+            } else {
+                body.strip_prefix("q=").unwrap_or(body)
+            };
+            let stored = format!("<p>{value}</p>");
+            let page = cache
+                .lock()
+                .expect("cache lock")
+                .entry(target.to_owned())
+                .or_insert(stored)
+                .clone();
+            return (200, "", page);
+        }
+        _ => {}
+    }
     match target {
         "/login?u=admin&p=password" => return (200, "", "welcome".to_owned()),
         "/?debug=1" => return (200, "", "debug on".to_owned()),
@@ -18,7 +183,6 @@ async fn answer(target: &str) -> (u16, &'static str, String) {
         }
         _ => {}
     }
-    let path = target.split('?').next().unwrap_or_default();
     match path {
         "/admin" | "/admin/login" | "/ab" | "/secret-area" => (200, "", path.to_owned()),
         "/robots.txt" => (
@@ -34,33 +198,49 @@ async fn answer(target: &str) -> (u16, &'static str, String) {
 async fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
+    let cache = Cache::default();
     tokio::spawn(async move {
         loop {
             let Ok((mut tcp, _)) = listener.accept().await else {
                 return;
             };
+            let cache = Arc::clone(&cache);
             tokio::spawn(async move {
                 let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
                 loop {
-                    let n = match tcp.read(&mut chunk).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => n,
-                    };
-                    buf.extend_from_slice(&chunk[..n]);
-                    while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-                        buf.drain(..end + 4);
-                        let target = head.split(' ').nth(1).unwrap_or("/");
-                        let (status, headers, body) = answer(target).await;
-                        let reason = if status == 200 { "OK" } else { "Not Found" };
-                        let resp = format!(
-                            "HTTP/1.1 {status} {reason}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
-                            body.len()
-                        );
-                        if tcp.write_all(resp.as_bytes()).await.is_err() {
+                    let Some(end) = find(&buf, b"\r\n\r\n") else {
+                        if !fill(&mut tcp, &mut buf).await {
                             return;
                         }
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                    let len: usize = head
+                        .split("\r\n")
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    let start = end + 4;
+                    while buf.len() < start + len {
+                        if !fill(&mut tcp, &mut buf).await {
+                            return;
+                        }
+                    }
+                    let body = String::from_utf8_lossy(&buf[start..start + len]).into_owned();
+                    buf.drain(..start + len);
+                    let target = head.split(' ').nth(1).unwrap_or("/");
+                    let (status, headers, body) = answer(target, &head, &body, &cache).await;
+                    let reason = match status {
+                        200 => "OK",
+                        500 => "Internal Server Error",
+                        _ => "Not Found",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if tcp.write_all(resp.as_bytes()).await.is_err() {
+                        return;
                     }
                 }
             });
@@ -69,9 +249,244 @@ async fn serve() -> String {
     format!("http://{addr}")
 }
 
-/// Runs the bundled example `name`; returns the outcome and the log lines.
+/// How the desync target's front-end and back-end disagree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Desync {
+    /// The front-end frames by Content-Length, the back-end by Transfer-Encoding.
+    ClTe,
+    /// The front-end frames by Transfer-Encoding, the back-end by Content-Length.
+    TeCl,
+    /// The back-end ignores every body.
+    Cl0,
+    /// One server that answers a request whose body is late without waiting for it.
+    Pause,
+}
+
+/// What a chunked body parse found.
+enum Chunked {
+    /// The body is this many bytes long.
+    Done(usize),
+    Short,
+    Bad,
+}
+
+fn parse_chunked(data: &[u8]) -> Chunked {
+    let mut at = 0;
+    loop {
+        let Some(eol) = find(&data[at..], b"\r\n") else {
+            return Chunked::Short;
+        };
+        let line = &data[at..at + eol];
+        let size = std::str::from_utf8(line)
+            .ok()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|s| usize::from_str_radix(s, 16).ok());
+        let Some(size) = size else {
+            return Chunked::Bad;
+        };
+        at += eol + 2;
+        let end = at + size + if size == 0 { 0 } else { 2 };
+        if size == 0 {
+            return match data.get(at..at + 2) {
+                None => Chunked::Short,
+                Some(b"\r\n") => Chunked::Done(at + 2),
+                Some(_) => Chunked::Bad,
+            };
+        }
+        match data.get(end - 2..end) {
+            None => return Chunked::Short,
+            Some(b"\r\n") => at = end,
+            Some(_) => return Chunked::Bad,
+        }
+    }
+}
+
+/// Whether the head has the exact line `Transfer-Encoding: chunked`, and its Content-Length.
+fn framing(head: &[u8]) -> (bool, usize) {
+    let text = String::from_utf8_lossy(head);
+    let te = text
+        .split("\r\n")
+        .any(|l| l == "Transfer-Encoding: chunked");
+    let cl = text
+        .split("\r\n")
+        .find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())?
+        })
+        .unwrap_or(0);
+    (te, cl)
+}
+
+/// A 200 response chosen by the path of `request`'s request line.
+fn desync_reply(request: &[u8]) -> Vec<u8> {
+    let line = &request[..find(request, b"\r\n").unwrap_or(request.len())];
+    let target =
+        String::from_utf8_lossy(line.split(|&b| b == b' ').nth(1).unwrap_or_default()).into_owned();
+    let (headers, body) = match target.split('?').next().unwrap_or_default() {
+        "/robots.txt" => ("", "User-agent: *\nDisallow: /smuggled\n"),
+        "/favicon.ico" => ("Content-Type: image/x-icon\r\n", "icon"),
+        _ => ("", "home"),
+    };
+    format!(
+        "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+const BAD_REQUEST: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\n\r\nbad request";
+
+/// What the back-end made of its buffer.
+enum Backend {
+    Reply(Vec<u8>),
+    Bad,
+    Short,
+}
+
+/// Takes one request off the front of the back-end's buffer.
+fn backend_parse(data: &mut Vec<u8>, mode: Desync) -> Backend {
+    let Some(end) = find(data, b"\r\n\r\n") else {
+        data.clear();
+        return Backend::Short;
+    };
+    let head_len = end + 4;
+    let token = data
+        .split(|&b| b == b' ' || b == b'\r')
+        .next()
+        .unwrap_or_default();
+    if token.is_empty() || !token.iter().all(u8::is_ascii_uppercase) {
+        data.clear();
+        return Backend::Bad;
+    }
+    let (te, cl) = framing(&data[..head_len]);
+    let body = if mode == Desync::ClTe && te {
+        parse_chunked(&data[head_len..])
+    } else if mode == Desync::Cl0 {
+        Chunked::Done(0)
+    } else if data.len() >= head_len + cl {
+        Chunked::Done(cl)
+    } else {
+        Chunked::Short
+    };
+    match body {
+        Chunked::Done(n) => {
+            let request: Vec<u8> = data.drain(..head_len + n).collect();
+            Backend::Reply(desync_reply(&request))
+        }
+        Chunked::Short => {
+            data.clear();
+            Backend::Short
+        }
+        Chunked::Bad => {
+            data.clear();
+            Backend::Bad
+        }
+    }
+}
+
+/// A front-end and back-end pair that frame requests differently; returns its endpoint.
+async fn serve_desync(mode: Desync) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    // What the back-end has not parsed yet, shared by every client connection.
+    let leftover: Arc<Mutex<Vec<u8>>> = Arc::default();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(desync_connection(tcp, mode, Arc::clone(&leftover)));
+        }
+    });
+    format!("http://{addr}")
+}
+
+async fn desync_connection(mut tcp: TcpStream, mode: Desync, leftover: Arc<Mutex<Vec<u8>>>) {
+    let mut buf = Vec::new();
+    loop {
+        let head_len = loop {
+            if let Some(end) = find(&buf, b"\r\n\r\n") {
+                break end + 4;
+            }
+            if !fill(&mut tcp, &mut buf).await {
+                return;
+            }
+        };
+        let (te, cl) = framing(&buf[..head_len]);
+        if mode == Desync::Pause {
+            let _ = tokio::time::timeout(Duration::from_millis(300), async {
+                while buf.len() < head_len + cl && fill(&mut tcp, &mut buf).await {}
+            })
+            .await;
+            // A late body is left for the next request.
+            let take = if buf.len() >= head_len + cl {
+                head_len + cl
+            } else {
+                head_len
+            };
+            let request: Vec<u8> = buf.drain(..take).collect();
+            if tcp.write_all(&desync_reply(&request)).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        let body_len = if mode == Desync::TeCl && te {
+            loop {
+                match parse_chunked(&buf[head_len..]) {
+                    Chunked::Done(n) => break n,
+                    Chunked::Bad => {
+                        let _ = tcp.write_all(BAD_REQUEST).await;
+                        return;
+                    }
+                    Chunked::Short => {
+                        if !fill(&mut tcp, &mut buf).await {
+                            return;
+                        }
+                    }
+                }
+            }
+        } else {
+            while buf.len() < head_len + cl {
+                if !fill(&mut tcp, &mut buf).await {
+                    return;
+                }
+            }
+            cl
+        };
+        let outcome = {
+            let mut data = leftover.lock().expect("back-end lock");
+            data.extend(buf.drain(..head_len + body_len));
+            backend_parse(&mut data, mode)
+        };
+        let reply = match outcome {
+            Backend::Reply(reply) => reply,
+            Backend::Bad => BAD_REQUEST.to_vec(),
+            Backend::Short => {
+                // No answer: the connection stays open until the client gives up.
+                while fill(&mut tcp, &mut buf).await {}
+                return;
+            }
+        };
+        if tcp.write_all(&reply).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Runs the bundled example `name` against the test target; returns the outcome and the log lines.
 async fn run_example(name: &str, request: &str, base_input: &str) -> (RunOutcome, Vec<String>) {
-    let endpoint = serve().await;
+    run_example_at(serve().await, name, request, base_input).await
+}
+
+/// Runs the bundled example `name` against `endpoint`; returns the outcome and the log lines.
+async fn run_example_at(
+    endpoint: String,
+    name: &str,
+    request: &str,
+    base_input: &str,
+) -> (RunOutcome, Vec<String>) {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let l = Arc::clone(&lines);
     let log: LogSink = Arc::new(move |s| l.lock().expect("log lock").push(s.to_owned()));
@@ -188,4 +603,168 @@ async fn micro_crawl() {
     let labels: Vec<&str> = out.rows.iter().map(|r| r.label.as_str()).collect();
     assert!(labels.contains(&"/robots.txt"), "{labels:?}");
     assert!(labels.contains(&"/secret-area"), "{labels:?}");
+}
+
+fn labels(rows: &[TableRow]) -> Vec<&str> {
+    rows.iter().map(|r| r.label.as_str()).collect()
+}
+
+fn response(row: &TableRow) -> &str {
+    row.response.as_deref().unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn param_bucket() {
+    let req = "GET /bucket?%s HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (out, _) = run_example("param-bucket", req, "").await;
+    assert_eq!(labels(&out.rows), ["debug"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn header_discovery() {
+    let req = "GET /headers HTTP/1.1\r\nHost: t\r\n%s\r\n\r\n";
+    let (out, _) = run_example("header-discovery", req, "").await;
+    let found: BTreeSet<&str> = labels(&out.rows).into_iter().collect();
+    assert_eq!(
+        found,
+        BTreeSet::from(["x-forwarded-host reflection", "x-original-url"])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_unkeyed_param() {
+    let req = "GET /cache?utm_content=%s&cb=%s HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (out, _) = run_example("cache-unkeyed-param", req, "").await;
+    let rows = &out.rows;
+    assert_eq!(
+        labels(rows),
+        ["poison", "Web Cache Poisoning: Query param blacklist"]
+    );
+    assert!(response(&rows[1]).contains(&rows[0].words[0]), "{rows:?}");
+    assert_ne!(rows[1].words[0], rows[0].words[0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_fat_get() {
+    let req = "GET /fat-get?q=1&cb=%s HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\nq=1%s";
+    let (out, _) = run_example("cache-fat-get", req, "").await;
+    let rows = &out.rows;
+    assert_eq!(labels(rows), ["poison", "Web Cache Poisoning via Fat GET"]);
+    assert_eq!(rows[1].words[1], "");
+    assert!(response(&rows[1]).contains(&rows[0].words[1]), "{rows:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backslash_transform() {
+    let req = "GET /unescape?q=%s HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (out, _) = run_example("backslash-transform", req, "").await;
+    let mut found = labels(&out.rows);
+    found.sort_unstable();
+    assert_eq!(found, ["\\u0041 => A", "\\x41 => A"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backslash_diff() {
+    let req = "GET /sqli?q=x%s HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (out, _) = run_example("backslash-diff", req, "").await;
+    assert_eq!(out.rows.len(), 4, "{:?}", labels(&out.rows));
+    let titles: BTreeSet<&str> = out
+        .rows
+        .iter()
+        .map(|r| {
+            r.label
+                .split_once(": ")
+                .map_or(r.label.as_str(), |(t, _)| t)
+        })
+        .collect();
+    assert_eq!(
+        titles,
+        BTreeSet::from([
+            "Backslash break",
+            "Backslash escape",
+            "String - apostrophe (backslash) break",
+            "String - apostrophe (backslash) escape",
+        ])
+    );
+}
+
+const DETECT_REQ: &str = "POST / HTTP/1.1\r\nHost: t\r\n%s\r\n\r\n";
+const CHUNKED_REQ: &str = "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+const EMPTY_POST: &str = "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
+const TIMED_OUT: Option<&str> = Some("timed out reading the response");
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smuggle_detect_cl_te() {
+    let endpoint = serve_desync(Desync::ClTe).await;
+    let (out, _) = run_example_at(endpoint, "smuggle-detect", DETECT_REQ, "1").await;
+    let rows = &out.rows;
+    assert_eq!(labels(rows), ["CL.TE control", "CL.TE"]);
+    assert_eq!(rows[0].status, 400);
+    assert_eq!(rows[1].error.as_deref(), TIMED_OUT);
+    assert!(rows[1].words[0].contains("Transfer-Encoding: chunked"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smuggle_detect_te_cl() {
+    let endpoint = serve_desync(Desync::TeCl).await;
+    let (out, _) = run_example_at(endpoint, "smuggle-detect", DETECT_REQ, "1").await;
+    let rows = &out.rows;
+    assert_eq!(labels(rows), ["TE.CL control", "TE.CL"]);
+    assert_eq!(rows[0].status, 200);
+    assert_eq!(rows[1].error.as_deref(), TIMED_OUT);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smuggle_cl_te() {
+    let endpoint = serve_desync(Desync::ClTe).await;
+    let (out, _) = run_example_at(endpoint, "smuggle-cl-te", CHUNKED_REQ, "").await;
+    assert_eq!(out.rows.len(), 5, "{:?}", out.rows);
+    assert!(
+        out.rows
+            .iter()
+            .all(|r| r.label == "victim" && response(r).contains("Disallow: /smuggled")),
+        "{:?}",
+        out.rows
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smuggle_te_cl() {
+    let endpoint = serve_desync(Desync::TeCl).await;
+    let (out, _) = run_example_at(endpoint, "smuggle-te-cl", CHUNKED_REQ, "").await;
+    assert!(
+        out.rows.iter().all(|r| r.label == "victim"),
+        "{:?}",
+        out.rows
+    );
+    let smuggled = out
+        .rows
+        .iter()
+        .filter(|r| response(r).contains("Disallow: /smuggled"))
+        .count();
+    assert_eq!(smuggled, 5, "{:?}", out.rows);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smuggle_cl0() {
+    let endpoint = serve_desync(Desync::Cl0).await;
+    let (out, _) = run_example_at(endpoint, "smuggle-cl0", EMPTY_POST, "").await;
+    assert_eq!(out.rows.len(), 9, "{:?}", out.rows);
+    assert!(
+        out.rows
+            .iter()
+            .all(|r| r.label == "smuggled" && response(r).contains("Disallow")),
+        "{:?}",
+        out.rows
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smuggle_pause() {
+    let endpoint = serve_desync(Desync::Pause).await;
+    let (out, _) = run_example_at(endpoint, "smuggle-pause", EMPTY_POST, "").await;
+    assert_eq!(
+        labels(&out.rows),
+        ["Pause-based desync - expected-response"]
+    );
 }

@@ -250,6 +250,8 @@ pub(crate) struct Job {
     pub(crate) delay_ms: u64,
     pub(crate) attempts: u32,
     pub(crate) head_request: bool,
+    /// Translate to HTTP/2 the kettled way (`to_h2`).
+    pub(crate) kettled: bool,
 }
 
 pub(crate) enum Event {

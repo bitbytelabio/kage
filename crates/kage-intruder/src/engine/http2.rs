@@ -300,7 +300,7 @@ impl ConnShared {
 
     /// Sends one request on stream `id`; a request that can't be translated fails at once.
     async fn send_request(&self, id: u32, job: Job) -> io::Result<()> {
-        let req = match to_h2(&job.bytes, &self.core.cfg.endpoint) {
+        let req = match to_h2(&job.bytes, &self.core.cfg.endpoint, job.kettled) {
             Ok(r) => r,
             Err(e) => {
                 let mut job = job;
@@ -681,6 +681,254 @@ async fn run(core: Arc<EngineCore>) {
         } else {
             failures += 1;
             tokio::time::sleep(Duration::from_millis(200 << failures.min(7))).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::bytes::find;
+    use crate::h2::frame;
+    use crate::h2::hpack;
+    use crate::{RunConfig, TableRow, run};
+
+    /// What the HTTP/1 back-end behind the downgrading front-end keeps between requests.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Backend {
+        /// Unparsed bytes prefix the next request, from any connection.
+        Shared,
+        /// Nothing is kept; a request left over that starts with `HEAD ` is answered inside
+        /// the response body.
+        Tunnel,
+    }
+
+    type Fields = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// The HTTP/1.1 request an HTTP/2 front-end forwards, field bytes unchanged.
+    fn downgrade(fields: &Fields, body: &[u8]) -> Vec<u8> {
+        let pseudo = |name: &[u8]| {
+            fields
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or(&[][..], |(_, v)| v.as_slice())
+        };
+        let mut out = [
+            pseudo(b":method"),
+            b" ",
+            pseudo(b":path"),
+            b" HTTP/1.1\r\nhost: ",
+            pseudo(b":authority"),
+            b"\r\n",
+        ]
+        .concat();
+        for (name, value) in fields.iter().filter(|(n, _)| !n.starts_with(b":")) {
+            out.extend_from_slice(name);
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Parses one request off `leftover + request` and returns the response body.
+    fn backend_reply(request: &[u8], backend: Backend, leftover: &Mutex<Vec<u8>>) -> Vec<u8> {
+        let mut left = leftover.lock().unwrap();
+        let mut data = match backend {
+            Backend::Shared => std::mem::take(&mut *left),
+            Backend::Tunnel => Vec::new(),
+        };
+        data.extend_from_slice(request);
+        let head_len = find(&data, b"\r\n\r\n").map_or(data.len(), |i| i + 4);
+        let lines: Vec<&[u8]> = data[..head_len]
+            .split(|&b| b == b'\n')
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+            .collect();
+        let chunked = lines
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(b"transfer-encoding: chunked"));
+        let end = if chunked {
+            find(&data[head_len..], b"0\r\n\r\n").map_or(data.len(), |i| head_len + i + 5)
+        } else {
+            let length = lines
+                .iter()
+                .find_map(|l| {
+                    let colon = l.iter().position(|&b| b == b':')?;
+                    l[..colon]
+                        .eq_ignore_ascii_case(b"content-length")
+                        .then(|| {
+                            std::str::from_utf8(&l[colon + 1..])
+                                .ok()
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })?
+                })
+                .unwrap_or(0);
+            (head_len + length).min(data.len())
+        };
+        let path = lines[0].split(|&b| b == b' ').nth(1).unwrap_or_default();
+        let mut body = if path == b"/robots.txt" {
+            b"Disallow: /smuggled\n".to_vec()
+        } else {
+            b"home".to_vec()
+        };
+        let rest = &data[end..];
+        match backend {
+            Backend::Shared => *left = rest.to_vec(),
+            Backend::Tunnel => {
+                if rest.starts_with(b"HEAD ") {
+                    body.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n");
+                }
+            }
+        }
+        body
+    }
+
+    /// An h2c (prior knowledge) front-end that downgrades every stream to HTTP/1.1 for
+    /// `backend`; returns its endpoint.
+    async fn downgrading_server(backend: Backend) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let leftover = Arc::new(Mutex::new(Vec::new()));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let leftover = Arc::clone(&leftover);
+                tokio::spawn(async move {
+                    let mut preface = [0u8; 24];
+                    if tcp.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    let hello = frame::settings(&[(frame::SETTINGS_MAX_CONCURRENT_STREAMS, 100)]);
+                    if tcp.write_all(&hello).await.is_err() {
+                        return;
+                    }
+                    let mut decoder = loona_hpack::Decoder::new();
+                    let mut streams: HashMap<u32, (Fields, Vec<u8>)> = HashMap::new();
+                    let mut buf = Vec::new();
+                    let mut chunk = vec![0u8; 64 * 1024];
+                    loop {
+                        let n = match tcp.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        let mut out = Vec::new();
+                        while let Some(f) = frame::parse(&mut buf) {
+                            match f.kind {
+                                frame::SETTINGS if !f.has(frame::ACK) => {
+                                    out.extend(frame::settings_ack());
+                                }
+                                frame::PING if !f.has(frame::ACK) => {
+                                    let p: [u8; 8] =
+                                        f.payload.as_slice().try_into().expect("8-byte PING");
+                                    out.extend(frame::ping(p, true));
+                                }
+                                frame::HEADERS => {
+                                    let mut fields = Fields::new();
+                                    decoder
+                                        .decode_with_cb(&f.payload, |n, v| {
+                                            fields.push((n.into_owned(), v.into_owned()));
+                                        })
+                                        .expect("HPACK");
+                                    streams.insert(f.stream, (fields, Vec::new()));
+                                }
+                                frame::DATA => {
+                                    streams
+                                        .entry(f.stream)
+                                        .or_default()
+                                        .1
+                                        .extend_from_slice(&f.payload);
+                                }
+                                _ => {}
+                            }
+                            let ended = matches!(f.kind, frame::HEADERS | frame::DATA)
+                                && f.has(frame::END_STREAM);
+                            let Some((fields, body)) =
+                                ended.then(|| streams.remove(&f.stream)).flatten()
+                            else {
+                                continue;
+                            };
+                            let reply =
+                                backend_reply(&downgrade(&fields, &body), backend, &leftover);
+                            let block = hpack::encode(&[(b":status", b"200")]);
+                            out.extend(frame::headers(f.stream, &block, false, 16_384));
+                            out.extend(frame::data(f.stream, &reply, true));
+                        }
+                        if tcp.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    async fn run_example(name: &str, request: &str, backend: Backend) -> Vec<TableRow> {
+        let endpoint = downgrading_server(backend).await;
+        let cfg = RunConfig {
+            script: crate::example(name).unwrap().to_owned(),
+            request: request.as_bytes().to_vec(),
+            endpoint,
+            ..RunConfig::default()
+        };
+        let rt = tokio::runtime::Handle::current();
+        let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+            .await
+            .expect("script thread")
+            .expect("run");
+        assert_eq!(out.script_error, None);
+        assert_eq!(out.callback_errors, 0);
+        out.rows
+    }
+
+    fn response(row: &TableRow) -> &str {
+        row.response.as_deref().unwrap_or_default()
+    }
+
+    fn assert_smuggled(rows: &[TableRow]) {
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|r| r.label == "victim" && response(r).contains("Disallow: /smuggled")),
+            "{rows:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn smuggle_h2_cl_example() {
+        let req = "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
+        assert_smuggled(&run_example("smuggle-h2-cl", req, Backend::Shared).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn smuggle_h2_te_example() {
+        let req = "POST / HTTP/1.1\r\nhost: t\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert_smuggled(&run_example("smuggle-h2-te", req, Backend::Shared).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn smuggle_h2_tunnel_example() {
+        for req in [
+            "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\nFOO BAR AAH\r\n\r\n",
+            // The tunnel needs the transfer-encoding header ^~ injects to reach the back-end.
+            "POST / HTTP/1.1\r\nhost: t\r\nfoo: b^~transfer-encoding: chunked\r\n\r\n0\r\n\r\nFOO BAR AAH\r\n\r\n",
+        ] {
+            let rows = run_example("smuggle-h2-tunnel", req, Backend::Tunnel).await;
+            assert_eq!(rows.len(), 5, "{rows:?}");
+            assert!(
+                rows.iter().all(|r| response(r).contains("HTTP/1.1 200 OK")),
+                "{rows:?}"
+            );
         }
     }
 }

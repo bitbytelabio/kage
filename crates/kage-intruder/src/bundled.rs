@@ -19,22 +19,44 @@ pub(crate) const WORDLISTS: &[(&str, &str)] = &[
         "special_chars",
         include_str!("../wordlists/special_chars.txt"),
     ),
+    ("headers", include_str!("../wordlists/headers.txt")),
     ("crawl_seeds", include_str!("../wordlists/crawl_seeds.txt")),
 ];
 
 /// Bundled example scripts as `(name, source)`, sorted by name; `name` is the file stem in
 /// `scripts/`, and each source starts with a `// <description>` line.
 pub const EXAMPLES: &[(&str, &str)] = &[
+    (
+        "backslash-diff",
+        include_str!("../scripts/backslash-diff.rhai"),
+    ),
+    (
+        "backslash-transform",
+        include_str!("../scripts/backslash-transform.rhai"),
+    ),
     ("basic", include_str!("../scripts/basic.rhai")),
     ("bruteforce", include_str!("../scripts/bruteforce.rhai")),
+    (
+        "cache-fat-get",
+        include_str!("../scripts/cache-fat-get.rhai"),
+    ),
+    (
+        "cache-unkeyed-param",
+        include_str!("../scripts/cache-unkeyed-param.rhai"),
+    ),
     ("debug", include_str!("../scripts/debug.rhai")),
     ("decorators", include_str!("../scripts/decorators.rhai")),
+    (
+        "header-discovery",
+        include_str!("../scripts/header-discovery.rhai"),
+    ),
     ("micro-crawl", include_str!("../scripts/micro-crawl.rhai")),
     (
         "multiple-parameters",
         include_str!("../scripts/multiple-parameters.rhai"),
     ),
     ("numbers", include_str!("../scripts/numbers.rhai")),
+    ("param-bucket", include_str!("../scripts/param-bucket.rhai")),
     (
         "param-discovery",
         include_str!("../scripts/param-discovery.rhai"),
@@ -48,6 +70,35 @@ pub const EXAMPLES: &[(&str, &str)] = &[
         include_str!("../scripts/race-threaded.rhai"),
     ),
     ("recursive", include_str!("../scripts/recursive.rhai")),
+    (
+        "smuggle-cl-te",
+        include_str!("../scripts/smuggle-cl-te.rhai"),
+    ),
+    ("smuggle-cl0", include_str!("../scripts/smuggle-cl0.rhai")),
+    (
+        "smuggle-detect",
+        include_str!("../scripts/smuggle-detect.rhai"),
+    ),
+    (
+        "smuggle-h2-cl",
+        include_str!("../scripts/smuggle-h2-cl.rhai"),
+    ),
+    (
+        "smuggle-h2-te",
+        include_str!("../scripts/smuggle-h2-te.rhai"),
+    ),
+    (
+        "smuggle-h2-tunnel",
+        include_str!("../scripts/smuggle-h2-tunnel.rhai"),
+    ),
+    (
+        "smuggle-pause",
+        include_str!("../scripts/smuggle-pause.rhai"),
+    ),
+    (
+        "smuggle-te-cl",
+        include_str!("../scripts/smuggle-te-cl.rhai"),
+    ),
     ("timing", include_str!("../scripts/timing.rhai")),
     ("timing-state", include_str!("../scripts/timing-state.rhai")),
 ];
@@ -84,7 +135,7 @@ mod tests {
     fn unknown_example_lists_names() {
         let err = example("nope").unwrap_err();
         assert!(
-            err.starts_with("unknown example 'nope'; available: basic, "),
+            err.starts_with("unknown example 'nope'; available: backslash-diff, "),
             "{err}"
         );
     }

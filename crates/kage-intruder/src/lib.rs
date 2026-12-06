@@ -13,9 +13,11 @@
 //!   `target.base_input`;
 //! - `wordlists.<name>`, bundled wordlists iterated with `for w in wordlists.<name>`:
 //!   `common`, `quickhits`, `api`, `params`, `extensions`, `subdomains`, `passwords`,
-//!   `passwords_short`, `usernames`, `names`, `special_chars` (from SecLists) and
-//!   `crawl_seeds`; besides `wordlists.observed_words` and `wordlists.clipboard` (always
-//!   empty), and `wordlists.bruteforce.generate(seed, count)`, returning `#{ next, words }`;
+//!   `passwords_short`, `usernames`, `names`, `special_chars` (from SecLists), `headers`
+//!   (request header names from Param Miner; a few lines carry a value template after `~`,
+//!   as in `x-forwarded-host~%s.%h`) and `crawl_seeds`; besides `wordlists.observed_words`
+//!   and `wordlists.clipboard` (always empty), and `wordlists.bruteforce.generate(seed,
+//!   count)`, returning `#{ next, words }`;
 //! - `table.add(req)` adds a request to the results.
 //!
 //! `request_engine(#{ endpoint: ..., ... })` (or `request_engine(endpoint)`) creates an engine.
@@ -28,7 +30,12 @@
 //! - `queue(template)`, `queue(template, payloads)`, `queue(template, payloads, opts)`: each
 //!   `%s` in `template` takes one payload, and `$randomplz` a fresh random value. Options:
 //!   `learn`, `callback`, `gate`, `label`, `pause_before`, `pause_time`, `pause_marker`
-//!   (threaded), `delay` (gated HTTP/2) and `fix_content_length`;
+//!   (threaded), `delay` (gated HTTP/2), `fix_content_length` and `kettled` (HTTP/2, Turbo
+//!   Intruder's `kettled=True`: keeps connection-specific fields such as `transfer-encoding`,
+//!   lets `:method`/`:path`/`:scheme`/`:authority` lines replace the implied pseudo-headers,
+//!   and decodes `^~` (CR LF), `^r`, `^n`, `^0`, `^s` (space), `^xNN` and `^^` in field names
+//!   and values; unlike upstream, names are still lowercased and values trimmed before
+//!   decoding, and a bad escape makes `queue` throw);
 //! - `open_gate(name)`: a threaded gate sends every request's last byte together; an HTTP/2
 //!   gate sends its requests as one single-packet attack;
 //! - `start()`, `complete()`, `complete(timeout)`, `cancel()`, `apply_setting("ignore_length",

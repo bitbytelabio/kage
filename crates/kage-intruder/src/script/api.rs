@@ -21,6 +21,7 @@ use crate::engine::{
     Callback, EngineConfig, EngineCore, EngineKind, Job, STATE_NEW, STATE_QUEUED, lock,
 };
 use crate::gate::Gate;
+use crate::h2::translate::to_h2;
 use crate::record::{ReqRecord, TableRow};
 use crate::template::{expand, random_string, substitute_random};
 
@@ -200,6 +201,7 @@ struct QueueOpts {
     pause_markers: Vec<Vec<u8>>,
     delay_ms: u64,
     fix_content_length: bool,
+    kettled: bool,
 }
 
 impl QueueOpts {
@@ -214,6 +216,7 @@ impl QueueOpts {
             pause_markers: Vec::new(),
             delay_ms: 0,
             fix_content_length: true,
+            kettled: false,
         };
         let Some(map) = map else {
             return Ok(o);
@@ -260,6 +263,7 @@ impl QueueOpts {
                 "fix_content_length" => {
                     o.fix_content_length = value.as_bool().map_err(|_| wrong("a bool"))?
                 }
+                "kettled" => o.kettled = value.as_bool().map_err(|_| wrong("a bool"))?,
                 _ => return Err(format!("queue: unknown option '{key}'").into()),
             }
         }
@@ -305,6 +309,9 @@ fn queue(
             return Err("delay only applies to gated requests".into());
         }
     }
+    if o.kettled && kind == EngineKind::Threaded {
+        return Err("kettled needs the http2 engine".into());
+    }
     let existing_gate = o
         .gate
         .as_ref()
@@ -329,6 +336,10 @@ fn queue(
         .collect();
     let bytes: Arc<[u8]> =
         expand(&substitute_random(&template), &words, o.fix_content_length)?.into();
+    // A bad escape fails the queue call, not the row.
+    if o.kettled {
+        to_h2(&bytes, &core.cfg.endpoint, true).map_err(|e| format!("queue: {e}"))?;
+    }
     if let Some(check) = &shared.check_request {
         check(&core.cfg.endpoint.host, &bytes).map_err(|e| format!("queue: {e}"))?;
     }
@@ -401,6 +412,7 @@ fn queue(
         delay_ms: o.delay_ms,
         attempts: 0,
         head_request,
+        kettled: o.kettled,
     };
     core.outstanding.fetch_add(1, Ordering::SeqCst);
     match gate {

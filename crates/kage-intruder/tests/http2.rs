@@ -61,3 +61,32 @@ async fn thirty_requests_over_two_connections() {
         assert!(resp.ends_with(&format!("/{}", row.words[0])), "{resp}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kettled_escape_error_fails_queue() {
+    let endpoint = h2c_server().await;
+    let script = r#"
+        fn queue_requests(target, wordlists) {
+            let engine = request_engine(#{ endpoint: target.endpoint, engine: "http2" });
+            engine.queue(target.req, 1, #{ kettled: true });
+        }
+        fn handle_response(req, interesting) { table.add(req); }
+    "#;
+    let cfg = RunConfig {
+        script: script.to_owned(),
+        request: b"GET /%s HTTP/1.1\r\nHost: test\r\nFoo: a^q\r\n\r\n".to_vec(),
+        endpoint,
+        ..RunConfig::default()
+    };
+    let rt = tokio::runtime::Handle::current();
+    let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+        .await
+        .expect("script thread")
+        .expect("run");
+    let err = out.script_error.expect("script error");
+    assert!(
+        err.contains("queue: kettle escape ^q at offset 1: not a recognised escape"),
+        "{err}"
+    );
+    assert!(out.rows.is_empty());
+}

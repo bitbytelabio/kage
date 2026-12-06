@@ -59,7 +59,7 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
     let mut finals: BTreeMap<u64, Vec<(u32, Vec<u8>)>> = BTreeMap::new();
     let mut id: u32 = 1;
     for mut job in jobs {
-        let req = match to_h2(&job.bytes, &core.cfg.endpoint) {
+        let req = match to_h2(&job.bytes, &core.cfg.endpoint, job.kettled) {
             Ok(r) => r,
             Err(e) => {
                 job.attempts = u32::MAX;
