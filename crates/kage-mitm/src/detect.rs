@@ -10,7 +10,7 @@ use crate::error::ProxyError;
 pub const DEFAULT_STREAM_LARGE_BODIES: usize = 5 << 20;
 
 /// Exact body returned on direct non-proxy HTTP requests (48 UTF-8 bytes).
-pub const DIRECT_REQUEST_BODY: &str = "此为代理服务器，不能直接发起请求";
+pub const DIRECT_REQUEST_BODY: &str = "This is a proxy server; you cannot send requests directly.";
 
 /// Detects TLS record magic (`0x16 0x03 <=0x03`).
 pub fn is_tls(buf: &[u8]) -> bool {
