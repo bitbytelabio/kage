@@ -101,7 +101,11 @@ fn option(key: &str, value: &Dynamic, kind: &str) -> Result<Opt, String> {
 }
 
 impl EngineConfig {
-    pub(crate) fn from_map(opts: &Map) -> Result<EngineConfig, String> {
+    /// `max_concurrent_connections` caps `concurrent_connections` (`0` = no cap).
+    pub(crate) fn from_map(
+        opts: &Map,
+        max_concurrent_connections: usize,
+    ) -> Result<EngineConfig, String> {
         let int = |key: &str, default: i64, min: i64| -> Result<i64, String> {
             match opts.get(key) {
                 None => Ok(default),
@@ -194,10 +198,19 @@ impl EngineConfig {
         if read_callback.is_some() && kind != EngineKind::Threaded {
             return Err("read_callback needs the threaded engine".to_owned());
         }
+        // Rejected, never clamped: the threaded gate check in `queue` compares against it.
+        let cap = max_concurrent_connections;
+        let default_conns = if cap == 0 { 50 } else { cap.min(50) as i64 };
+        let concurrent_connections = int("concurrent_connections", default_conns, 1)? as usize;
+        if cap > 0 && concurrent_connections > cap {
+            return Err(format!(
+                "request_engine: option 'concurrent_connections' must be <= {cap}"
+            ));
+        }
         Ok(EngineConfig {
             endpoint,
             kind,
-            concurrent_connections: int("concurrent_connections", 50, 1)? as usize,
+            concurrent_connections,
             requests_per_connection,
             read_freq,
             max_queue_size: int("max_queue_size", 100, 0)? as usize,

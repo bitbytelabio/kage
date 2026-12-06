@@ -136,9 +136,11 @@ impl Iterator for LineIter {
 /// Builds the per-run engine; its closures capture the run's state.
 pub(super) fn build(shared: &Arc<RunShared>, target: TargetHandle) -> Engine {
     let mut engine = Engine::new();
-    // Attack scripts are trusted and loop over large wordlists: no operation or nesting limits.
-    engine.set_max_operations(0);
-    engine.set_max_expr_depths(0, 0);
+    // Attack scripts loop over large wordlists: no operation or nesting limit unless the
+    // embedder sets one (0 = unlimited).
+    let limits = shared.limits;
+    engine.set_max_operations(limits.max_operations);
+    engine.set_max_expr_depths(limits.max_expr_depth, limits.max_function_expr_depth);
     engine.disable_symbol("eval");
     let log = shared.log.clone();
     engine.on_print(move |s| log.out(s));
@@ -175,7 +177,7 @@ fn new_engine(shared: &RunShared, opts: &Map) -> Fallible<EngineHandle> {
     if shared.cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
-    let cfg = EngineConfig::from_map(opts)?;
+    let cfg = EngineConfig::from_map(opts, shared.limits.max_concurrent_connections)?;
     let core = EngineCore::new(
         cfg,
         shared.events_tx.clone(),
@@ -721,13 +723,12 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
         },
     );
 
+    let max_len = shared.limits.max_randstr_len;
     engine
         .register_fn("randstr", || random_string(12, true))
-        .register_fn("randstr", |len: i64| {
-            random_string(len.max(0) as usize, true)
-        })
-        .register_fn("randstr", |len: i64, digits: bool| {
-            random_string(len.max(0) as usize, digits)
+        .register_fn("randstr", move |len: i64| randstr(len, true, max_len))
+        .register_fn("randstr", move |len: i64, digits: bool| {
+            randstr(len, digits, max_len)
         });
 
     engine.register_fn("mean", |arr: Array| -> Fallible<f64> {
@@ -765,6 +766,15 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
             .map_err(|e| format!("read_file: {path}: {e}"))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     });
+}
+
+/// `randstr(len, digits)` refusing a `len` above `max_len` (`0` = no limit).
+fn randstr(len: i64, digits: bool, max_len: usize) -> Fallible<String> {
+    let len = len.max(0) as usize;
+    if max_len > 0 && len > max_len {
+        return Err(format!("randstr: len {len} exceeds the limit of {max_len}").into());
+    }
+    Ok(random_string(len, digits))
 }
 
 /// Opens `path` for a script, through the run's opener when it has one.

@@ -339,12 +339,7 @@ async fn upstream_tls(
                 }
                 Err(err) => {
                     debug!("mirrored upstream TLS failed, retrying with rustls: {err}");
-                    crate::upstream::dial_upstream(
-                        target.proxy_url.as_ref(),
-                        &target.addr,
-                        core.ssl_insecure,
-                    )
-                    .await?
+                    core.dial(target.proxy_url.as_ref(), &target.addr).await?
                 }
             }
         }
@@ -477,7 +472,7 @@ async fn serve_mitm_http(
             &base_req,
             &conn_ctx,
             proxy_url.as_ref(),
-            core.ssl_insecure,
+            &core,
             &addons,
         )
         .await

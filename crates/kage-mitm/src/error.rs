@@ -51,6 +51,10 @@ pub enum ProxyError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     UpstreamDial(String),
+    /// The proxy's `ScopeGate` refused the upstream target before any dial; `code` is the
+    /// embedder's control code, `message` its full text.
+    #[error("blocked by policy: {message}")]
+    Blocked { code: String, message: String },
     #[error(
         "{}",
         Prefixed::new(.0, "Proxy Authentication Required: ", .0.contains("Proxy Authentication Required"))
@@ -106,6 +110,7 @@ impl ProxyError {
             Self::Ca(_)
             | Self::Io(_)
             | Self::UpstreamDial(_)
+            | Self::Blocked { .. }
             | Self::Tls(_)
             | Self::WebSocket(_)
             | Self::Other(_) => ProxyErrorKind::Other,

@@ -1638,6 +1638,7 @@ dependencies = [
  "hyper-util",
  "infer",
  "kage-http",
+ "kage-scope",
  "loona-hpack",
  "pem 3.0.6",
  "percent-encoding",

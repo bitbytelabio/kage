@@ -18,6 +18,7 @@ brotli-decompressor = { workspace = true, optional = true }
 btls = { workspace = true, optional = true }
 bytes = { workspace = true }
 kage-http = { workspace = true }
+kage-scope = { workspace = true }
 flate2 = { workspace = true, optional = true }
 futures-util = { workspace = true }
 http = { workspace = true }

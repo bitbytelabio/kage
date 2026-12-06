@@ -60,8 +60,27 @@ pub struct RunConfig {
     pub resolve: Option<Resolve>,
     /// `None` queues every request.
     pub check_request: Option<CheckRequest>,
+    /// Caps on what the script may use; the default caps nothing.
+    pub limits: Limits,
     /// Cancelling it cancels every engine and stops the script.
     pub cancel: CancellationToken,
+}
+
+/// Caps on what a script may use; `0` in any field caps nothing (the default).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// Most `concurrent_connections` one `request_engine` may use; an omitted option then
+    /// defaults to `min(50, cap)`, a larger requested value fails `request_engine`.
+    pub max_concurrent_connections: usize,
+    /// Rhai operations per top-level evaluation (the script body, `decorators`,
+    /// `queue_requests`, `completed`, each callback call): `Engine::set_max_operations`.
+    pub max_operations: u64,
+    /// Rhai expression nesting at global level: first argument of `Engine::set_max_expr_depths`.
+    pub max_expr_depth: usize,
+    /// Rhai expression nesting inside functions: second argument of `Engine::set_max_expr_depths`.
+    pub max_function_expr_depth: usize,
+    /// Longest `randstr(len)` / `randstr(len, allow_digits)`; `randstr()` (12 chars) is unaffected.
+    pub max_randstr_len: usize,
 }
 
 #[derive(Debug)]
@@ -90,6 +109,7 @@ pub(crate) struct RunShared {
     open_file: Option<OpenFile>,
     resolve: Option<Resolve>,
     check_request: Option<CheckRequest>,
+    limits: Limits,
     cancel: CancellationToken,
 }
 
@@ -142,6 +162,7 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         open_file: config.open_file,
         resolve: config.resolve,
         check_request: config.check_request,
+        limits: config.limits,
         cancel: config.cancel,
     });
     let target = TargetHandle {

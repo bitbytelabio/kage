@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kage_intruder::{
-    CancellationToken, CheckRequest, Error, LogSink, OpenFile, Resolve, RunConfig, RunOutcome, run,
+    CancellationToken, CheckRequest, Error, Limits, LogSink, OpenFile, Resolve, RunConfig,
+    RunOutcome, run,
 };
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -545,4 +546,133 @@ async fn check_request_vets_each_queued_request() {
             ("127.0.0.1".to_owned(), "POST".to_owned())
         ]
     );
+}
+
+fn with_limits(limits: Limits) -> RunConfig {
+    RunConfig {
+        limits,
+        ..RunConfig::default()
+    }
+}
+
+const THREE_REQUESTS: &str = r#"
+    fn queue_requests(target, wordlists) {
+        let engine = request_engine(#{ endpoint: target.endpoint, max_retries_per_request: 1 });
+        for x in 0..3 { engine.queue(target.req, x); }
+    }
+    fn handle_response(req, interesting) { table.add(req); }
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_default_connections_to_cap() {
+    let srv = serve(Opts::default()).await;
+    let limits = Limits {
+        max_concurrent_connections: 2,
+        ..Limits::default()
+    };
+    let out = run_with(THREE_REQUESTS, srv.endpoint("http"), with_limits(limits))
+        .await
+        .unwrap();
+    assert_eq!(out.script_error, None);
+    assert_eq!(out.rows.len(), 3);
+    assert!(out.rows.iter().all(|r| r.status == 200), "{:?}", out.rows);
+    let accepted = srv.log.accepted.load(Ordering::SeqCst);
+    assert!(accepted <= 2, "accepted {accepted} connections");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_reject_connections_above_cap() {
+    let srv = serve(Opts::default()).await;
+    let script = THREE_REQUESTS.replace(
+        "max_retries_per_request: 1",
+        "max_retries_per_request: 1, concurrent_connections: 3",
+    );
+    let limits = Limits {
+        max_concurrent_connections: 2,
+        ..Limits::default()
+    };
+    let out = run_with(&script, srv.endpoint("http"), with_limits(limits))
+        .await
+        .unwrap();
+    let err = out.script_error.expect("request_engine refused");
+    assert!(
+        err.contains("request_engine: option 'concurrent_connections' must be <= 2"),
+        "{err}"
+    );
+    assert_eq!(srv.log.accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_cap_rhai_operations() {
+    let srv = serve(Opts::default()).await;
+    let script = r#"
+        fn queue_requests(target, wordlists) { let i = 0; loop { i += 1; } }
+        fn handle_response(req, interesting) {}
+    "#;
+    let limits = Limits {
+        max_operations: 10_000,
+        ..Limits::default()
+    };
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_with(script, srv.endpoint("http"), with_limits(limits)),
+    )
+    .await
+    .expect("operation limit stops the loop")
+    .unwrap();
+    let err = out.script_error.expect("operation limit exceeded");
+    assert!(err.contains("Too many operations"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_cap_expression_depth() {
+    let srv = serve(Opts::default()).await;
+    let nested = format!("{}1{}", "(".repeat(40), ")".repeat(40));
+    let script = format!(
+        "fn queue_requests(target, wordlists) {{ let x = {nested}; }}
+         fn handle_response(req, interesting) {{}}"
+    );
+    let limits = Limits {
+        max_expr_depth: 10,
+        max_function_expr_depth: 10,
+        ..Limits::default()
+    };
+    let err = run_with(&script, srv.endpoint("http"), with_limits(limits))
+        .await
+        .expect_err("nesting limit exceeded");
+    assert!(matches!(err, Error::Compile { .. }), "{err:?}");
+
+    let out = run_with(&script, srv.endpoint("http"), RunConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(out.script_error, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_cap_randstr_len() {
+    let srv = serve(Opts::default()).await;
+    let limits = Limits {
+        max_randstr_len: 8,
+        ..Limits::default()
+    };
+    let script = |body: &str| {
+        format!(
+            "fn queue_requests(target, wordlists) {{ {body} }}
+             fn handle_response(req, interesting) {{}}"
+        )
+    };
+    let out = run_with(&script("randstr(9);"), srv.endpoint("http"), with_limits(limits))
+        .await
+        .unwrap();
+    let err = out.script_error.expect("randstr refused");
+    assert!(err.contains("randstr: len 9 exceeds the limit of 8"), "{err}");
+
+    let out = run_with(
+        &script("randstr(8); randstr(8, false);"),
+        srv.endpoint("http"),
+        with_limits(limits),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.script_error, None);
 }

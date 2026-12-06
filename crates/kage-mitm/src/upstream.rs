@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use http::Uri;
+use kage_scope::GateError;
 use percent_encoding::percent_decode_str;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -257,6 +258,43 @@ pub async fn dial_upstream(
             "unsupported proxy scheme {other:?}"
         ))),
     }
+}
+
+/// [`dial_upstream`] after asking `gate` where `target_addr` may go: a refusal fails with
+/// [`ProxyError::Blocked`]; a direct dial connects only to the route's addresses (a pinned
+/// route's IPs in order, or the system resolver's answer). Through an upstream proxy the gate
+/// may still refuse, but the proxy resolves the name itself, so a pinned route is not applied.
+pub(crate) async fn dial_gated(
+    gate: &dyn kage_scope::ScopeGate,
+    proxy_url: Option<&url::Url>,
+    target_addr: &str,
+    ssl_insecure: bool,
+) -> Result<BoxUpstreamIo, ProxyError> {
+    let dial_err = |e: &dyn std::fmt::Display| {
+        ProxyError::UpstreamDial(format!("dial tcp {target_addr}: {e}"))
+    };
+    let route = gate
+        .route("tcp".to_owned(), target_addr.to_owned())
+        .await
+        .map_err(|err| match err {
+            GateError::Blocked { code, message } => ProxyError::Blocked { code, message },
+            GateError::Other(e) => dial_err(&e),
+        })?;
+    if proxy_url.is_some() {
+        return dial_upstream(proxy_url, target_addr, ssl_insecure).await;
+    }
+    let (host, port) = kage_scope::split_host_port(target_addr).map_err(|e| dial_err(&e))?;
+    let port: u16 = port.parse().map_err(|e| dial_err(&e))?;
+    let addrs = kage_scope::resolve_route(route, host, port)
+        .await
+        .map_err(|e| dial_err(&e))?;
+    if addrs.is_empty() {
+        return Err(dial_err(&"the route allows no address"));
+    }
+    let tcp = TcpStream::connect(&addrs[..])
+        .await
+        .map_err(|e| dial_err(&e))?;
+    Ok(Box::new(tcp))
 }
 
 /// Hand-written SOCKS5 client:

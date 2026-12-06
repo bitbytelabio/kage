@@ -20,6 +20,7 @@ use kage_mitm::{
     MAX_SSE_BUFFER, Proxy, ProxyError, ProxyOptions, SelfSignCa, SseParser,
     dial_http_connect_upstream, dial_socks5_upstream,
 };
+use kage_scope::{BoxFuture, GateError, Route, ScopeGate};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -592,6 +593,125 @@ async fn plain_http_keep_alive_across_two_hosts() {
     let _ = proxy_task.await;
     task_a.abort();
     task_b.abort();
+}
+
+/// Answers every `route` call with `decision` (`Err(code)` blocks with that code) and records
+/// each `(network, addr)` it was asked about.
+struct FixedGate {
+    decision: Result<Route, String>,
+    seen: Mutex<Vec<(String, String)>>,
+}
+
+impl ScopeGate for FixedGate {
+    fn route(&self, network: String, addr: String) -> BoxFuture<'static, Result<Route, GateError>> {
+        self.seen.lock().unwrap().push((network, addr));
+        let res = self.decision.clone().map_err(|code| GateError::Blocked {
+            code: code.clone(),
+            message: code,
+        });
+        Box::pin(async move { res })
+    }
+}
+
+fn fixed_gate(decision: Result<Route, String>) -> Arc<FixedGate> {
+    Arc::new(FixedGate {
+        decision,
+        seen: Mutex::new(Vec::new()),
+    })
+}
+
+/// Records `(code, text)` of every `Blocked` error and the text of any other connect error.
+#[derive(Default)]
+struct ConnectErrorAddon {
+    errors: Mutex<Vec<(Option<String>, String)>>,
+}
+
+impl Addon for ConnectErrorAddon {
+    fn http_connect_error(&self, _flow: &Flow, err: &ProxyError) {
+        let code = match err {
+            ProxyError::Blocked { code, .. } => Some(code.clone()),
+            _ => None,
+        };
+        self.errors.lock().unwrap().push((code, err.to_string()));
+    }
+}
+
+#[tokio::test]
+async fn scope_gate_pins_direct_dials_and_refuses_blocked() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepts);
+    let origin_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = origin.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let out = format!("origin:{}", req.uri().path());
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                Bytes::from(out),
+                            )))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    let port = origin_addr.port();
+
+    // A pinned route sends the unresolvable name to the pinned loopback address.
+    let pin_gate = fixed_gate(Ok(Route::Pinned(vec![std::net::Ipv4Addr::LOCALHOST.into()])));
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        scope_gate: Some(Arc::clone(&pin_gate) as Arc<dyn ScopeGate>),
+        ..ProxyOptions::default()
+    })
+    .unwrap();
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let req = format!(
+        "GET http://pinned.invalid:{port}/p HTTP/1.1\r\nHost: pinned.invalid:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let (status, _, body) = read_raw_http_response(&mut stream).await;
+    assert_eq!(status, 200);
+    assert_eq!(&body[..], b"origin:/p");
+    assert_eq!(
+        *pin_gate.seen.lock().unwrap(),
+        vec![("tcp".to_owned(), format!("pinned.invalid:{port}"))]
+    );
+    proxy.close();
+    let _ = proxy_task.await;
+
+    // A refusal fails the CONNECT before any dial.
+    let block_gate = fixed_gate(Err("TARGET_RULE_BLOCKED".to_owned()));
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        scope_gate: Some(block_gate as Arc<dyn ScopeGate>),
+        ..ProxyOptions::default()
+    })
+    .unwrap();
+    let addon = Arc::new(ConnectErrorAddon::default());
+    proxy.add_addon(Arc::clone(&addon) as Arc<dyn Addon>);
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let accepts_before = accepts.load(Ordering::SeqCst);
+    let (_stream, head) = connect_tunnel(proxy_addr, &origin_addr.to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 502"), "head: {head}");
+    let errors = addon.errors.lock().unwrap().clone();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0.as_deref(), Some("TARGET_RULE_BLOCKED"));
+    assert!(
+        errors[0].1.starts_with("blocked by policy: "),
+        "{}",
+        errors[0].1
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), accepts_before);
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
 }
 
 struct ProtoRecordAddon {

@@ -16,8 +16,7 @@ use crate::detect::{map_hyper_error, proto_string, uri_addr, uri_host_port, uri_
 use crate::error::ProxyError;
 use crate::flow::{FlowRequest, Headers};
 use crate::upstream::{
-    BoxUpstreamIo, UpstreamRequestInfo, build_upstream_tls_config, dial_upstream,
-    server_name_for_upstream,
+    BoxUpstreamIo, UpstreamRequestInfo, build_upstream_tls_config, server_name_for_upstream,
 };
 use kage_http::canonical_key;
 
@@ -282,8 +281,7 @@ pub(super) async fn send_on_transport(
 
             if need_dial {
                 *guard = None;
-                let conn =
-                    dial_upstream(proxy_url.as_ref(), &target_addr, core.ssl_insecure).await?;
+                let conn = core.dial(proxy_url.as_ref(), &target_addr).await?;
 
                 let server_conn = Arc::new(ServerConn::new(
                     target_addr.clone(),
@@ -354,7 +352,7 @@ pub(super) async fn send_separate_upstream(
         url: flow_req.url.clone(),
     };
     let proxy_url = core.resolve_upstream_proxy(&info)?;
-    let plain = dial_upstream(proxy_url.as_ref(), &target_addr, core.ssl_insecure).await?;
+    let plain = core.dial(proxy_url.as_ref(), &target_addr).await?;
 
     let is_https = flow_req
         .url
@@ -374,7 +372,7 @@ pub(super) async fn send_separate_upstream(
                         tracing::debug!(
                             "mirrored separate upstream TLS failed, using rustls: {err}"
                         );
-                        dial_upstream(proxy_url.as_ref(), &target_addr, core.ssl_insecure).await?
+                        core.dial(proxy_url.as_ref(), &target_addr).await?
                     }
                 }
             }

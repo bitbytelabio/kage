@@ -42,6 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use http::Uri;
 use kage_mitm::{Flow, Proxy, ProxyError, ProxyErrorKind, ProxyOptions, uri_hostname};
 use kage_rewrite as rewrite;
+use kage_scope::ScopeGate;
 use tracing::warn;
 
 use schema::init_index;
@@ -90,14 +91,18 @@ pub struct TrafficOptions {
     pub addr: String,
     /// Pacing policy of marked requests and listener dials.
     pub pacer: Arc<dyn Pacer>,
+    /// Gate of the MITM proxy's upstream dials (see `kage_mitm::ProxyOptions::scope_gate`);
+    /// `None` dials directly.
+    pub scope_gate: Option<Arc<dyn ScopeGate>>,
 }
 
 impl TrafficOptions {
-    /// Options listening on `addr` with no pacing ([`NoopPacer`]).
+    /// Options listening on `addr` with no pacing ([`NoopPacer`]) and no upstream gate.
     pub fn new(addr: impl Into<String>) -> Self {
         Self {
             addr: addr.into(),
             pacer: Arc::new(NoopPacer),
+            scope_gate: None,
         }
     }
 }
@@ -116,7 +121,11 @@ impl Traffic {
     /// Initializes the traffic directory tree, blob store, SQLite index, and MITM proxy.
     pub fn open(dir: impl AsRef<Path>, opts: TrafficOptions) -> Result<Arc<Self>> {
         let dir = dir.as_ref().to_path_buf();
-        let TrafficOptions { addr, pacer } = opts;
+        let TrafficOptions {
+            addr,
+            pacer,
+            scope_gate,
+        } = opts;
         for sub in [dir.clone(), dir.join("_index"), dir.join("_ca")] {
             fs::create_dir_all(&sub)?;
         }
@@ -133,6 +142,7 @@ impl Traffic {
             addr: addr.clone(),
             ssl_insecure: true,
             ca_root_path: Some(dir.join("_ca")),
+            scope_gate,
             ..ProxyOptions::default()
         })?;
 

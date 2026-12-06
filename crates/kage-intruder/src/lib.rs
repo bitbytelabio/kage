@@ -92,5 +92,7 @@ pub use http1::split_message;
 pub use log::LogSink;
 pub use record::TableRow;
 pub use scope::gated_resolve;
-pub use script::{CheckRequest, OpenFile, Resolve, RunConfig, RunOutcome, TableSink, run};
+pub use script::{
+    CheckRequest, Limits, OpenFile, Resolve, RunConfig, RunOutcome, TableSink, run,
+};
 pub use tokio_util::sync::CancellationToken;

@@ -1,6 +1,7 @@
 //! Proxy entry listener, CONNECT dispatch, and lifecycle.
 
 use std::convert::Infallible;
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use crate::detect::{
 };
 use crate::error::ProxyError;
 use crate::flow::{Flow, FlowDoneGuard, FlowRequest, FlowResponse, Headers};
-use crate::upstream::{PrefixedStream, UpstreamProxyFn, UpstreamRequestInfo, dial_upstream};
+use crate::upstream::{PrefixedStream, UpstreamProxyFn, UpstreamRequestInfo};
 use crate::websocket::handle_plain_ws;
 
 /// Request summary passed to the `should_intercept` rule.
@@ -45,7 +46,7 @@ pub struct InterceptRequestInfo {
 pub type ShouldInterceptFn = Arc<dyn Fn(&InterceptRequestInfo) -> bool + Send + Sync>;
 
 /// Configuration options for [`Proxy`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProxyOptions {
     /// Listen address (e.g. `"127.0.0.1:8788"` or `"127.0.0.1:0"`).
     pub addr: String,
@@ -57,6 +58,9 @@ pub struct ProxyOptions {
     pub ca_root_path: Option<PathBuf>,
     /// Optional static upstream proxy URL (ignored if `set_upstream_proxy` is set).
     pub upstream: Option<String>,
+    /// Asked where every upstream connection may go before dialing; `None` dials directly.
+    /// See `ProxyError::Blocked` for refusals; a pinned route applies to direct dials only.
+    pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
 }
 
 impl Default for ProxyOptions {
@@ -67,7 +71,21 @@ impl Default for ProxyOptions {
             ssl_insecure: true,
             ca_root_path: None,
             upstream: None,
+            scope_gate: None,
         }
+    }
+}
+
+impl fmt::Debug for ProxyOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyOptions")
+            .field("addr", &self.addr)
+            .field("stream_large_bodies", &self.stream_large_bodies)
+            .field("ssl_insecure", &self.ssl_insecure)
+            .field("ca_root_path", &self.ca_root_path)
+            .field("upstream", &self.upstream)
+            .field("scope_gate", &self.scope_gate.is_some())
+            .finish()
     }
 }
 
@@ -105,6 +123,7 @@ impl Proxy {
             should_intercept: std::sync::RwLock::new(None),
             upstream_proxy: std::sync::RwLock::new(None),
             static_upstream,
+            scope_gate: opts.scope_gate.clone(),
         });
         Ok(Arc::new(Self {
             opts,
@@ -366,7 +385,7 @@ async fn handle_connect(
         }
     };
 
-    let upstream = match dial_upstream(proxy_url.as_ref(), &target_addr, core.ssl_insecure).await {
+    let upstream = match core.dial(proxy_url.as_ref(), &target_addr).await {
         Ok(c) => c,
         Err(err) => {
             for addon in &addons {

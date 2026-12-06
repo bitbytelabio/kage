@@ -26,13 +26,13 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 
 use crate::addon::Addon;
+use crate::attacker::ProxyCore;
 use crate::connection::{ConnContext, ServerConn};
 use crate::detect::{parse_http1_request_head, split_host_port, uri_addr, uri_host_port};
 use crate::error::ProxyError;
 use crate::flow::{Flow, FlowDoneGuard, FlowRequest, Headers, WebSocketData};
 use crate::upstream::{
-    BoxUpstreamIo, UpstreamRequestInfo, build_upstream_tls_config, dial_upstream,
-    server_name_for_upstream,
+    BoxUpstreamIo, UpstreamRequestInfo, build_upstream_tls_config, server_name_for_upstream,
 };
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -170,7 +170,7 @@ pub(crate) async fn dial_upstream_wss(
     req: &FlowRequest,
     conn_ctx: &Arc<ConnContext>,
     upstream_proxy_url: Option<&url::Url>,
-    ssl_insecure: bool,
+    core: &ProxyCore,
     addons: &[Arc<dyn Addon>],
 ) -> Result<(WebSocketStream<BoxUpstreamIo>, String, Uri), ProxyError> {
     let host_str = if !req.raw.host.is_empty() {
@@ -185,7 +185,7 @@ pub(crate) async fn dial_upstream_wss(
         .map_err(|e| ProxyError::WebSocket(format!("parse wss url: {e}")))?;
     let target_addr = uri_addr(&parsed_url);
 
-    let plain_conn = dial_upstream(upstream_proxy_url, &target_addr, ssl_insecure).await?;
+    let plain_conn = core.dial(upstream_proxy_url, &target_addr).await?;
     let server_conn = Arc::new(ServerConn::new(
         host_str.clone(),
         plain_conn.local_addr_opt(),
@@ -203,7 +203,7 @@ pub(crate) async fn dial_upstream_wss(
         hostname,
         upstream_proxy_url,
         &target_addr,
-        ssl_insecure,
+        core,
     )
     .await?;
 
@@ -243,25 +243,31 @@ async fn wss_upstream_tls(
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
     upstream_proxy_url: Option<&url::Url>,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] target_addr: &str,
-    ssl_insecure: bool,
+    core: &ProxyCore,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     #[cfg(feature = "browser-fingerprint")]
     let plain_conn = match conn_ctx.client_hello() {
         Some(spec) => {
             let alpn = [b"http/1.1".to_vec()];
-            match crate::fingerprint::tls::connect(plain_conn, spec, hostname, &alpn, ssl_insecure)
-                .await
+            match crate::fingerprint::tls::connect(
+                plain_conn,
+                spec,
+                hostname,
+                &alpn,
+                core.ssl_insecure,
+            )
+            .await
             {
                 Ok(tls) => return Ok(Box::new(tls)),
                 Err(err) => {
                     tracing::debug!("mirrored wss upstream TLS failed, using rustls: {err}");
-                    dial_upstream(upstream_proxy_url, target_addr, ssl_insecure).await?
+                    core.dial(upstream_proxy_url, target_addr).await?
                 }
             }
         }
         None => plain_conn,
     };
-    let tls_cfg = build_upstream_tls_config(ssl_insecure, Vec::new())?;
+    let tls_cfg = build_upstream_tls_config(core.ssl_insecure, Vec::new())?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
     let server_name = server_name_for_upstream(hostname, hostname)?;
     let tls_conn = connector

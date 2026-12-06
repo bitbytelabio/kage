@@ -51,9 +51,25 @@ pub(crate) struct ProxyCore {
     pub should_intercept: std::sync::RwLock<Option<crate::entry::ShouldInterceptFn>>,
     pub upstream_proxy: std::sync::RwLock<Option<crate::upstream::UpstreamProxyFn>>,
     pub static_upstream: Option<url::Url>,
+    pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
 }
 
 impl ProxyCore {
+    /// Dials `target_addr` through `proxy_url` (or directly), gated by `scope_gate` when set.
+    pub(crate) async fn dial(
+        &self,
+        proxy_url: Option<&url::Url>,
+        target_addr: &str,
+    ) -> Result<crate::upstream::BoxUpstreamIo, ProxyError> {
+        match &self.scope_gate {
+            None => crate::upstream::dial_upstream(proxy_url, target_addr, self.ssl_insecure).await,
+            Some(gate) => {
+                crate::upstream::dial_gated(gate.as_ref(), proxy_url, target_addr, self.ssl_insecure)
+                    .await
+            }
+        }
+    }
+
     pub(crate) fn addons_snapshot(&self) -> Vec<Arc<dyn Addon>> {
         self.addons
             .read()
