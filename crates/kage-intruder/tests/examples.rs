@@ -614,6 +614,43 @@ fn response(row: &TableRow) -> &str {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn replay_once() {
+    let (out, _) = run_example("replay", ADMIN_REQ, "").await;
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.rows[0].status, 200);
+    assert_eq!(labels(&out.rows), ["replay"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_values() {
+    let req = "GET /t?x=%s HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (out, _) = run_example("replay", req, "a\n\n b \nc").await;
+    let mut found = labels(&out.rows);
+    found.sort_unstable();
+    assert_eq!(found, ["a", "b", "c"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_rejects_over_50() {
+    let base_input: Vec<String> = (0..51).map(|i| format!("v{i}")).collect();
+    let cfg = RunConfig {
+        script: example("replay").expect("bundled example").to_owned(),
+        request: b"GET /t?x=%s HTTP/1.1\r\nHost: t\r\n\r\n".to_vec(),
+        endpoint: serve().await,
+        base_input: base_input.join("\n"),
+        ..RunConfig::default()
+    };
+    let rt = tokio::runtime::Handle::current();
+    let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+        .await
+        .expect("script thread")
+        .expect("run");
+    let err = out.script_error.unwrap_or_default();
+    assert!(err.contains("more than 50"), "{err}");
+    assert!(out.rows.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn param_bucket() {
     let req = "GET /bucket?%s HTTP/1.1\r\nHost: t\r\n\r\n";
     let (out, _) = run_example("param-bucket", req, "").await;

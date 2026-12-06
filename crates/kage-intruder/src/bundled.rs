@@ -70,6 +70,7 @@ pub const EXAMPLES: &[(&str, &str)] = &[
         include_str!("../scripts/race-threaded.rhai"),
     ),
     ("recursive", include_str!("../scripts/recursive.rhai")),
+    ("replay", include_str!("../scripts/replay.rhai")),
     (
         "smuggle-cl-te",
         include_str!("../scripts/smuggle-cl-te.rhai"),
