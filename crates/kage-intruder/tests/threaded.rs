@@ -548,6 +548,61 @@ async fn check_request_vets_each_queued_request() {
     );
 }
 
+fn with_extra_wordlist(name: &str, text: &str) -> RunConfig {
+    RunConfig {
+        extra_wordlists: vec![(name.to_owned(), Arc::from(text))],
+        ..RunConfig::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extra_wordlist_iterates_lines() {
+    let srv = serve(Opts::default()).await;
+    let script = r#"
+        fn queue_requests(target, wordlists) {
+            let engine = request_engine(#{ endpoint: target.endpoint });
+            for w in wordlists.xtra { engine.queue(target.req, w); }
+        }
+        fn handle_response(req, interesting) { table.add(req); }
+    "#;
+    let base = with_extra_wordlist("xtra", "a\r\nb\nc");
+    let out = run_with(script, srv.endpoint("http"), base).await.unwrap();
+    assert_eq!(out.script_error, None);
+    let mut bodies: Vec<String> = out
+        .rows
+        .iter()
+        .map(|r| {
+            let resp = r.response.as_deref().unwrap();
+            resp.rsplit("\r\n").next().unwrap().to_owned()
+        })
+        .collect();
+    bodies.sort();
+    assert_eq!(bodies, ["/a", "/b", "/c"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extra_wordlist_reserved_name_fails() {
+    for name in ["common", "bruteforce"] {
+        let base = with_extra_wordlist(name, "x");
+        let err = run_with(THREE, "http://127.0.0.1:1".to_owned(), base)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Wordlist(m) if m.contains(name)),
+            "{err:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extra_wordlist_invalid_name_fails() {
+    let base = with_extra_wordlist("Bad-Name", "x");
+    let err = run_with(THREE, "http://127.0.0.1:1".to_owned(), base)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Wordlist(_)), "{err:?}");
+}
+
 fn with_limits(limits: Limits) -> RunConfig {
     RunConfig {
         limits,

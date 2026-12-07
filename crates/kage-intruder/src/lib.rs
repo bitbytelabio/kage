@@ -15,7 +15,8 @@
 //!   `common`, `quickhits`, `api`, `params`, `extensions`, `subdomains`, `passwords`,
 //!   `passwords_short`, `usernames`, `names`, `special_chars` (from SecLists), `headers`
 //!   (request header names from Param Miner; a few lines carry a value template after `~`,
-//!   as in `x-forwarded-host~%s.%h`) and `crawl_seeds`; besides `wordlists.observed_words`
+//!   as in `x-forwarded-host~%s.%h`) and `crawl_seeds`, plus any `RunConfig::extra_wordlists`;
+//!   besides `wordlists.observed_words`
 //!   and `wordlists.clipboard` (always empty), and `wordlists.bruteforce.generate(seed,
 //!   count)`, returning `#{ next, words }`;
 //! - `table.add(req)` adds a request to the results.

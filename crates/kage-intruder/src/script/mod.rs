@@ -64,6 +64,30 @@ pub struct RunConfig {
     pub limits: Limits,
     /// Cancelling it cancels every engine and stops the script.
     pub cancel: CancellationToken,
+    /// Wordlists added to the bundled ones as `wordlists.<name>`, iterated line by line like
+    /// them. A name must match `[a-z][a-z0-9_]*` and differ from every bundled wordlist and from
+    /// `observed_words`, `clipboard`, `bruteforce`; otherwise `run` fails with `Error::Wordlist`.
+    pub extra_wordlists: Vec<(String, Arc<str>)>,
+}
+
+/// Getters on `wordlists` other than the bundled lists.
+const FIXED_WORDLIST_GETTERS: [&str; 3] = ["observed_words", "clipboard", "bruteforce"];
+
+fn check_extra_wordlists(extra: &[(String, Arc<str>)]) -> Result<(), Error> {
+    for (name, _) in extra {
+        let mut chars = name.chars();
+        let valid = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !valid {
+            return Err(Error::Wordlist(format!("invalid name '{name}'")));
+        }
+        let reserved = FIXED_WORDLIST_GETTERS.contains(&name.as_str())
+            || crate::bundled::WORDLISTS.iter().any(|&(n, _)| n == name);
+        if reserved {
+            return Err(Error::Wordlist(format!("'{name}' is reserved")));
+        }
+    }
+    Ok(())
 }
 
 /// Caps on what a script may use; `0` in any field caps nothing (the default).
@@ -139,6 +163,7 @@ fn has_fn(ast: &AST, name: &str, params: usize) -> bool {
 /// Runs a script to the end on the calling thread; network tasks run on `rt`. Blocks, so call
 /// it through `spawn_blocking` from async code.
 pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
+    check_extra_wordlists(&config.extra_wordlists)?;
     let log = Log(config.log);
     let (request, changed) = normalize_line_endings(&config.request);
     if changed {
@@ -171,7 +196,7 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         endpoint: config.endpoint.into(),
         base_input: config.base_input.into(),
     };
-    let engine = api::build(&shared, target.clone());
+    let engine = api::build(&shared, target.clone(), &config.extra_wordlists);
 
     let ast = engine.compile(&config.script)?;
     if !has_fn(&ast, "queue_requests", 2) {

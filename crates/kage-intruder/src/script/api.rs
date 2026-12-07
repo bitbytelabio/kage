@@ -68,18 +68,34 @@ pub(crate) struct TargetHandle {
 #[derive(Clone)]
 pub(crate) struct WordlistsHandle;
 
-/// A bundled wordlist (`wordlists.common`, ...): iterates its lines.
+/// A wordlist (`wordlists.common`, ...): iterates its lines like `str::lines`.
 #[derive(Clone)]
-pub(crate) struct Wordlist(&'static str);
+pub(crate) enum Wordlist {
+    Bundled(&'static str),
+    /// From `RunConfig::extra_wordlists`.
+    Extra(Arc<str>),
+}
 
-pub(crate) struct WordlistIter(std::str::Lines<'static>);
+impl Wordlist {
+    fn text(&self) -> &str {
+        match self {
+            Wordlist::Bundled(text) => text,
+            Wordlist::Extra(text) => text,
+        }
+    }
+}
+
+pub(crate) struct WordlistIter {
+    text: Wordlist,
+    pos: usize,
+}
 
 impl IntoIterator for Wordlist {
     type Item = String;
     type IntoIter = WordlistIter;
 
     fn into_iter(self) -> WordlistIter {
-        WordlistIter(self.0.lines())
+        WordlistIter { text: self, pos: 0 }
     }
 }
 
@@ -87,7 +103,19 @@ impl Iterator for WordlistIter {
     type Item = String;
 
     fn next(&mut self) -> Option<String> {
-        self.0.next().map(str::to_owned)
+        let rest = self.text.text().get(self.pos..).filter(|r| !r.is_empty())?;
+        let line = match rest.find('\n') {
+            Some(end) => {
+                self.pos += end + 1;
+                let line = &rest[..end];
+                line.strip_suffix('\r').unwrap_or(line)
+            }
+            None => {
+                self.pos += rest.len();
+                rest
+            }
+        };
+        Some(line.to_owned())
     }
 }
 
@@ -134,7 +162,11 @@ impl Iterator for LineIter {
 }
 
 /// Builds the per-run engine; its closures capture the run's state.
-pub(super) fn build(shared: &Arc<RunShared>, target: TargetHandle) -> Engine {
+pub(super) fn build(
+    shared: &Arc<RunShared>,
+    target: TargetHandle,
+    extra: &[(String, Arc<str>)],
+) -> Engine {
     let mut engine = Engine::new();
     // Attack scripts loop over large wordlists: no operation or nesting limit unless the
     // embedder sets one (0 = unlimited).
@@ -168,7 +200,7 @@ pub(super) fn build(shared: &Arc<RunShared>, target: TargetHandle) -> Engine {
 
     register_engine(&mut engine, shared);
     register_request(&mut engine);
-    register_values(&mut engine);
+    register_values(&mut engine, extra);
     register_helpers(&mut engine, shared);
     engine
 }
@@ -637,7 +669,7 @@ fn register_request(engine: &mut Engine) {
         });
 }
 
-fn register_values(engine: &mut Engine) {
+fn register_values(engine: &mut Engine, extra: &[(String, Arc<str>)]) {
     engine.register_type_with_name::<TableHandle>("Table");
     engine.register_fn("add", |t: &mut TableHandle, req: ReqHandle| {
         if let Some(sink) = &t.0.sink {
@@ -662,7 +694,13 @@ fn register_values(engine: &mut Engine) {
         .register_type_with_name::<Wordlist>("Wordlist")
         .register_iterator::<Wordlist>();
     for &(name, text) in bundled::WORDLISTS {
-        engine.register_get(name, move |_: &mut WordlistsHandle| Wordlist(text));
+        engine.register_get(name, move |_: &mut WordlistsHandle| Wordlist::Bundled(text));
+    }
+    for (name, text) in extra {
+        let text = Arc::clone(text);
+        engine.register_get(name, move |_: &mut WordlistsHandle| {
+            Wordlist::Extra(Arc::clone(&text))
+        });
     }
 
     engine

@@ -17,6 +17,9 @@ pub enum Error {
     Script(String),
     #[error("{0}")]
     Endpoint(String),
+    /// A `RunConfig::extra_wordlists` name is invalid or taken.
+    #[error("wordlist: {0}")]
+    Wordlist(String),
 }
 
 impl From<ParseError> for Error {
