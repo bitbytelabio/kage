@@ -35,7 +35,7 @@ pub(crate) use write::{
     INSERT_EXCHANGE_SQL, RecordMeta, StoredBody, StoredFp, WriteLock, WriteLockGuard, sha256_hex,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
@@ -50,7 +50,7 @@ use http::Uri;
 use kage_engine::{Flow, Proxy, ProxyError, ProxyErrorKind, ProxyOptions, uri_hostname};
 use kage_rewrite as rewrite;
 use kage_scope::ScopeGate;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use schema::init_index;
 
@@ -69,6 +69,8 @@ use crate::store::writer::WriteQueue;
 const EVENT_CAPACITY: usize = 4096;
 
 pub(crate) const PASSTHROUGH_TTL: Duration = Duration::from_secs(60);
+/// Hosts remembered by `Store::pass_warned`; past this the set restarts, so a host may warn again.
+const PASS_WARNED_CAP: usize = 4096;
 
 /// Core Traffic subsystem: owns the MITM proxy (`kage-engine`), SQLite index, blob store,
 /// rewrite rules, tamper hooks, background FTS queue, snapshot sweeper, and optional
@@ -88,6 +90,8 @@ pub struct Traffic {
     pub(crate) reaping: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) sweeping: Mutex<Option<JoinHandle<()>>>,
     pub(crate) pass: Mutex<HashMap<String, Instant>>,
+    /// Hosts whose passthrough fallback was already logged at WARN; repeats log at DEBUG.
+    pub(crate) pass_warned: Mutex<HashSet<String>>,
     pub(crate) upstream: RwLock<Option<url::Url>>,
     pub(crate) rewrite_rules: ArcSwapOption<rewrite::Set>,
     pub(crate) tamper_hooks: ArcSwapOption<HookSet>,
@@ -202,6 +206,7 @@ impl Traffic {
             reaping: Mutex::new(Vec::new()),
             sweeping: Mutex::new(None),
             pass: Mutex::new(HashMap::new()),
+            pass_warned: Mutex::new(HashSet::new()),
             upstream: RwLock::new(None),
             rewrite_rules: ArcSwapOption::empty(),
             tamper_hooks: ArcSwapOption::empty(),
@@ -422,12 +427,29 @@ impl Traffic {
         let mut guard = self.pass.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.contains_key(&host) {
             guard.insert(host.clone(), until);
-            warn!(
-                host = %host,
-                ttl_secs = PASSTHROUGH_TTL.as_secs(),
-                err = %err,
-                "[traffic] MITM failed, falling back to passthrough"
-            );
+            // A host that keeps failing re-enters passthrough every TTL: warn only the first time.
+            let first = {
+                let mut warned = self.pass_warned.lock().unwrap_or_else(|e| e.into_inner());
+                if warned.len() >= PASS_WARNED_CAP {
+                    warned.clear();
+                }
+                warned.insert(host.clone())
+            };
+            if first {
+                warn!(
+                    host = %host,
+                    ttl_secs = PASSTHROUGH_TTL.as_secs(),
+                    err = %err,
+                    "[traffic] MITM failed, falling back to passthrough"
+                );
+            } else {
+                debug!(
+                    host = %host,
+                    ttl_secs = PASSTHROUGH_TTL.as_secs(),
+                    err = %err,
+                    "[traffic] MITM failed, falling back to passthrough"
+                );
+            }
         }
     }
 
