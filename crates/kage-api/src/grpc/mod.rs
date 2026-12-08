@@ -105,8 +105,8 @@ pub fn status_name(code: i32) -> &'static str {
     }
 }
 
-/// Code of a Connect error code string (`canceled`, `invalid_argument`, ...).
-fn connect_code(name: &str) -> Option<i32> {
+/// gRPC status code of a Connect error code string (`canceled`, `invalid_argument`, ...).
+pub fn connect_code(name: &str) -> Option<i32> {
     if name == "canceled" {
         return Some(1);
     }

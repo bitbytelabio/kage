@@ -76,11 +76,14 @@ enum Sender {
     H2(http2::SendRequest<Full<Bytes>>),
 }
 
-/// One open HTTP connection to a single origin.
+/// One HTTP connection to a single origin; a connection the peer closed (`Connection: close`,
+/// HTTP/2 GOAWAY) is reopened on the next request.
 pub struct Connection {
     sender: Sender,
     origin: String,
-    timeout: Duration,
+    cfg: ClientConfig,
+    url: String,
+    version: Version,
 }
 
 /// `scheme://host:port` of `u`, with the default port filled in.
@@ -166,16 +169,28 @@ impl Connection {
         Ok(Self {
             sender,
             origin: origin_of(&u),
-            timeout: cfg.timeout,
+            cfg: cfg.clone(),
+            url: url.to_owned(),
+            version,
         })
     }
 
-    /// The connection was closed by the peer or failed.
-    pub fn is_closed(&self) -> bool {
-        match &self.sender {
-            Sender::H1(s) => s.is_closed(),
-            Sender::H2(s) => s.is_closed(),
+    /// Waits until the connection takes a request, reopening it once when the peer closed it.
+    /// A request is only dispatched after this succeeds, so the retry never sends twice.
+    async fn ready(&mut self) -> Result<(), String> {
+        let ok = match &mut self.sender {
+            Sender::H1(s) => s.ready().await.is_ok(),
+            Sender::H2(s) => s.ready().await.is_ok(),
+        };
+        if ok {
+            return Ok(());
         }
+        self.sender = Self::open(&self.cfg, &self.url, self.version).await?.sender;
+        match &mut self.sender {
+            Sender::H1(s) => s.ready().await,
+            Sender::H2(s) => s.ready().await,
+        }
+        .map_err(|e| format!("connection: {e}"))
     }
 
     /// `scheme://host:port` this connection talks to.
@@ -190,7 +205,7 @@ impl Connection {
         req: HttpRequest,
         max_body: usize,
     ) -> Result<HttpResponse, String> {
-        let timeout = self.timeout;
+        let timeout = self.cfg.timeout;
         tokio::time::timeout(timeout, self.send_inner(req, max_body))
             .await
             .map_err(|_| "request timed out".to_owned())?
@@ -242,15 +257,10 @@ impl Connection {
         let request = builder
             .body(Full::new(Bytes::from(req.body)))
             .map_err(|e| format!("build request: {e}"))?;
+        self.ready().await?;
         let resp = match &mut self.sender {
-            Sender::H1(s) => {
-                s.ready().await.map_err(|e| format!("connection: {e}"))?;
-                s.send_request(request).await
-            }
-            Sender::H2(s) => {
-                s.ready().await.map_err(|e| format!("connection: {e}"))?;
-                s.send_request(request).await
-            }
+            Sender::H1(s) => s.send_request(request).await,
+            Sender::H2(s) => s.send_request(request).await,
         }
         .map_err(|e| format!("request failed: {e}"))?;
 
@@ -333,8 +343,8 @@ pub trait Transport: Send + Sync {
     fn send<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, String>>;
 }
 
-/// A [`Transport`] over one [`Connection`], opened on first use and reopened when the URL's
-/// origin changes or the peer closed it.
+/// A [`Transport`] over one [`Connection`], opened on first use and replaced when the URL's
+/// origin changes.
 pub struct ClientTransport {
     cfg: ClientConfig,
     version: Version,
@@ -358,14 +368,54 @@ impl Transport for ClientTransport {
         Box::pin(async move {
             let origin = origin_of(&parse_http_url(&req.url)?);
             let mut guard = self.conn.lock().await;
-            let stale = guard
-                .as_ref()
-                .is_none_or(|c| c.is_closed() || c.origin() != origin);
+            let stale = guard.as_ref().is_none_or(|c| c.origin() != origin);
             if stale {
                 *guard = Some(Connection::open(&self.cfg, &req.url, self.version).await?);
             }
             let conn = guard.as_mut().ok_or("connection unavailable")?;
             conn.send(req, self.max_body).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn reopens_a_connection_the_peer_closed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/x");
+        let mut conn = Connection::open(&ClientConfig::default(), &url, Version::Http1)
+            .await
+            .expect("open");
+        for i in 0..3 {
+            let req = HttpRequest {
+                method: "POST".into(),
+                url: url.clone(),
+                headers: Vec::new(),
+                body: b"a".to_vec(),
+            };
+            let resp = conn.send(req, 1024).await;
+            assert_eq!(resp.map(|r| r.body), Ok(b"ok".to_vec()), "request {i}");
+        }
     }
 }

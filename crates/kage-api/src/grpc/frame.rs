@@ -42,6 +42,22 @@ fn split(body: &[u8], partial: bool) -> Result<Vec<(u8, &[u8])>, String> {
     Ok(out)
 }
 
+/// Whether `raw` is exactly a sequence of data (`0x00`) and trailer (`0x80`) frames.
+pub fn is_framed(raw: &[u8]) -> bool {
+    let mut i = 0;
+    while i < raw.len() {
+        let Some(h) = raw.get(i..i + HEADER) else {
+            return false;
+        };
+        if h[0] != 0x00 && h[0] != 0x80 {
+            return false;
+        }
+        let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
+        i += HEADER + len;
+    }
+    i == raw.len() && !raw.is_empty()
+}
+
 /// Decoded data messages and gRPC-Web trailers (lowercase names) of a gRPC body.
 pub type Frames = (Vec<Vec<u8>>, Vec<(String, String)>);
 
@@ -171,6 +187,17 @@ mod tests {
             decode_frames_partial(&[0, 0, 0, 0, 1, 7, 0, 0]).unwrap().0,
             vec![vec![7]]
         );
+    }
+
+    #[test]
+    fn framed_detection() {
+        let mut body = encode_frames(&[vec![1, 2]]);
+        assert!(is_framed(&body));
+        body.extend_from_slice(&encode_trailer_frame(&[("grpc-status".into(), "0".into())]));
+        assert!(is_framed(&body));
+        assert!(!is_framed(&body[..body.len() - 1]), "short last frame");
+        assert!(!is_framed(&[0x0a, 0x03, b'a', b'b', b'c']), "bare message");
+        assert!(!is_framed(&[]));
     }
 
     #[test]

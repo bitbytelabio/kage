@@ -1,11 +1,11 @@
 //! gRPC server reflection client (`grpc.reflection.v1`, falling back to `v1alpha`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use prost::Message;
 use prost_reflect::DescriptorPool;
-use prost_types::FileDescriptorProto;
+use prost_types::{DescriptorProto, FileDescriptorProto};
 
 use super::{CallResult, Wire, call, status_name};
 use crate::http::Connection;
@@ -252,11 +252,12 @@ fn add_files(
 /// Builds a pool from `files` in dependency order; missing `google/protobuf/*` files come from
 /// the well-known types bundled with prost-reflect.
 pub fn build_pool(files: Vec<FileDescriptorProto>) -> Result<DescriptorPool, String> {
-    let by_name: BTreeMap<String, FileDescriptorProto> = files
+    let mut by_name: BTreeMap<String, FileDescriptorProto> = files
         .into_iter()
         .map(|f| (f.name().to_owned(), f))
         .collect();
     let global = DescriptorPool::global();
+    infer_dependencies(&mut by_name, &global);
     // Depth-first topological order.
     let mut ordered = Vec::with_capacity(by_name.len());
     let mut done = HashSet::new();
@@ -268,6 +269,107 @@ pub fn build_pool(files: Vec<FileDescriptorProto>) -> Result<DescriptorPool, Str
     pool.add_file_descriptor_protos(ordered)
         .map_err(|e| format!("invalid descriptors: {e}"))?;
     Ok(pool)
+}
+
+/// Adds to each file's `dependency` the files defining the types it references but does not
+/// import: protobuf-es strips imports from the descriptors it embeds in JS bundles. Types of
+/// `google.protobuf` not among `files` resolve to the well-known files bundled with prost-reflect.
+fn infer_dependencies(files: &mut BTreeMap<String, FileDescriptorProto>, global: &DescriptorPool) {
+    let mut defined: HashMap<String, String> = HashMap::new();
+    for (name, f) in files.iter() {
+        let scope = match f.package() {
+            "" => String::new(),
+            p => format!(".{p}"),
+        };
+        for m in &f.message_type {
+            index_message(&scope, m, name, &mut defined);
+        }
+        for e in &f.enum_type {
+            defined.insert(format!("{scope}.{}", e.name()), name.clone());
+        }
+    }
+    let names: Vec<String> = files.keys().cloned().collect();
+    for name in names {
+        let mut refs = Vec::new();
+        referenced_types(&files[&name], &mut refs);
+        let mut missing: Vec<String> = Vec::new();
+        for r in refs {
+            let owner = defined
+                .get(r)
+                .cloned()
+                .or_else(|| well_known_file(global, r));
+            if let Some(owner) = owner
+                && owner != name
+                && !files[&name].dependency.contains(&owner)
+                && !missing.contains(&owner)
+            {
+                missing.push(owner);
+            }
+        }
+        if let Some(f) = files.get_mut(&name) {
+            f.dependency.extend(missing);
+        }
+    }
+}
+
+fn index_message(
+    scope: &str,
+    m: &DescriptorProto,
+    file: &str,
+    defined: &mut HashMap<String, String>,
+) {
+    let full = format!("{scope}.{}", m.name());
+    for nested in &m.nested_type {
+        index_message(&full, nested, file, defined);
+    }
+    for e in &m.enum_type {
+        defined.insert(format!("{full}.{}", e.name()), file.to_owned());
+    }
+    defined.insert(full, file.to_owned());
+}
+
+/// Fully qualified (leading `.`) type names `f` refers to: field types, extendees and method
+/// input and output types.
+fn referenced_types<'a>(f: &'a FileDescriptorProto, out: &mut Vec<&'a str>) {
+    fn message<'a>(m: &'a DescriptorProto, out: &mut Vec<&'a str>) {
+        for field in m.field.iter().chain(&m.extension) {
+            out.extend([field.type_name(), field.extendee()]);
+        }
+        for nested in &m.nested_type {
+            message(nested, out);
+        }
+    }
+    for m in &f.message_type {
+        message(m, out);
+    }
+    for field in &f.extension {
+        out.extend([field.type_name(), field.extendee()]);
+    }
+    for svc in &f.service {
+        for m in &svc.method {
+            out.extend([m.input_type(), m.output_type()]);
+        }
+    }
+    out.retain(|t| t.starts_with('.'));
+}
+
+/// File of a `.google.protobuf.*` type in the bundled well-known types.
+fn well_known_file(global: &DescriptorPool, type_name: &str) -> Option<String> {
+    let name = type_name
+        .strip_prefix(".google.protobuf.")
+        .map(|_| &type_name[1..])?;
+    global
+        .get_message_by_name(name)
+        .map(|m| m.parent_file())
+        .or_else(|| global.get_enum_by_name(name).map(|e| e.parent_file()))
+        .map(|f| f.name().to_owned())
+}
+
+/// The name to ask reflection for: `pkg.Svc/Method` and `/pkg.Svc/Method` resolve through their
+/// service; services, `pkg.Svc.Method`, messages and enums pass through.
+pub fn reflection_symbol(symbol: &str) -> &str {
+    let s = symbol.trim().trim_start_matches(['/', '.']);
+    s.split('/').next().unwrap_or(s)
 }
 
 fn visit(

@@ -230,6 +230,18 @@ pub fn encode_json(pool: &DescriptorPool, msg_name: &str, json: &Value) -> Resul
     Ok(msg.encode_to_vec())
 }
 
+/// A message as JSON: ProtoJSON of `schema`'s message type, else the schema-less grammar of
+/// [`crate::protobuf`]; bytes that do not decode become `{"$error", "$hex"}` (first 256 bytes).
+pub fn message_json(schema: Option<(&DescriptorPool, &str)>, bytes: &[u8]) -> Value {
+    let decoded = match schema {
+        Some((pool, name)) => decode_json(pool, name, bytes),
+        None => crate::protobuf::decode(bytes),
+    };
+    decoded.unwrap_or_else(
+        |e| serde_json::json!({ "$error": e, "$hex": hex::encode(&bytes[..bytes.len().min(256)]) }),
+    )
+}
+
 /// Decodes `bytes` as message `msg_name` into ProtoJSON (camelCase names, defaults included).
 pub fn decode_json(pool: &DescriptorPool, msg_name: &str, bytes: &[u8]) -> Result<Value, String> {
     let desc = pool
@@ -241,4 +253,80 @@ pub fn decode_json(pool: &DescriptorPool, msg_name: &str, bytes: &[u8]) -> Resul
         &SerializeOptions::new().skip_default_fields(false),
     )
     .map_err(|e| format!("serialize {msg_name}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use prost_types::field_descriptor_proto::{Label, Type};
+    use prost_types::{DescriptorProto, FieldDescriptorProto};
+    use serde_json::json;
+
+    fn field(name: &str, number: i32, ty: Type, type_name: Option<&str>) -> FieldDescriptorProto {
+        FieldDescriptorProto {
+            name: Some(name.into()),
+            number: Some(number),
+            label: Some(Label::Optional as i32),
+            r#type: Some(ty as i32),
+            type_name: type_name.map(str::to_owned),
+            ..FieldDescriptorProto::default()
+        }
+    }
+
+    fn file(name: &str, message: DescriptorProto) -> FileDescriptorProto {
+        FileDescriptorProto {
+            name: Some(name.into()),
+            package: Some("acme".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![message],
+            ..FileDescriptorProto::default()
+        }
+    }
+
+    #[test]
+    fn base64_lines_without_imports_resolve_other_files_and_well_known_types() {
+        // protobuf-es embeds descriptors without their `dependency` lists.
+        let order = file(
+            "acme/order.proto",
+            DescriptorProto {
+                name: Some("Order".into()),
+                field: vec![
+                    field(
+                        "created_at",
+                        1,
+                        Type::Message,
+                        Some(".google.protobuf.Timestamp"),
+                    ),
+                    field("item", 2, Type::Message, Some(".acme.Item")),
+                ],
+                ..DescriptorProto::default()
+            },
+        );
+        let item = file(
+            "acme/item.proto",
+            DescriptorProto {
+                name: Some("Item".into()),
+                field: vec![field("sku", 1, Type::String, None)],
+                ..DescriptorProto::default()
+            },
+        );
+        let text = format!(
+            "\"{}\"\n\n{}\n",
+            STANDARD.encode(order.encode_to_vec()),
+            STANDARD.encode(item.encode_to_vec())
+        );
+        let pool = pool_from_file(text.as_bytes()).expect("pool");
+        let bytes = encode_json(
+            &pool,
+            "acme.Order",
+            &json!({"createdAt": "1970-01-01T00:00:01Z", "item": {"sku": "x"}}),
+        )
+        .expect("encode");
+        let back = decode_json(&pool, "acme.Order", &bytes).expect("decode");
+        assert_eq!(
+            back,
+            json!({"createdAt": "1970-01-01T00:00:01Z", "item": {"sku": "x"}})
+        );
+    }
 }

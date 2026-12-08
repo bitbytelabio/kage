@@ -14,7 +14,9 @@ Kage brings a recording MITM proxy, traffic history, HAR tools, out-of-band inte
 | **History & HAR** | Query recorded exchanges and import or export HAR 1.2 files. |
 | **OAST** | Generate a probe domain and poll an Interactsh server for out-of-band interactions. |
 | **Intruder** | Run Turbo Intruder-style request scripts written in Rhai, including HTTP/2 and gated requests. |
-| **Libraries** | Embed capture, HTTP, MITM, rewriting, hooks, scope, OAST and intruder components independently. |
+| **gRPC** | List, describe and call gRPC, gRPC-Web and Connect services through server reflection, a descriptor set or schema-less protobuf; decode captured gRPC bodies. |
+| **GraphQL** | Introspect (with bypass variants), fingerprint the engine, and recover the schema from field suggestions when introspection is off. |
+| **Libraries** | Embed capture, HTTP, MITM, rewriting, hooks, scope, OAST, intruder and API client components independently. |
 
 ## Get started
 
@@ -58,7 +60,25 @@ kage proxy --socks5 127.0.0.1:1080
 kage proxy --upstream http://127.0.0.1:8888
 ```
 
-For the examples above, add `./target/release/` before `kage` or put the binary on your `PATH`. Run `kage proxy --help`, `kage oast --help`, or `kage intruder --help` for the available options.
+## Test APIs
+
+```sh
+# gRPC: list services through reflection, print a method's proto, call it.
+kage grpc https://api.example.com list
+kage grpc https://api.example.com describe acme.v1.Orders/GetOrder
+kage grpc https://api.example.com call acme.v1.Orders/GetOrder --json '{"orderId": "2"}'
+# Without reflection: schema-less JSON keyed by field number, here over gRPC-Web.
+kage grpc https://api.example.com --wire grpc-web call acme.v1.Orders/GetOrder --raw --json '{"1": "2"}'
+
+# GraphQL: introspection, engine fingerprint, schema recovery from field suggestions.
+kage graphql https://api.example.com/graphql introspect
+kage graphql https://api.example.com/graphql fingerprint
+kage graphql https://api.example.com/graphql recover --wordlist words.txt
+```
+
+Both print JSON; an error prints `{"error": ...}` and exits with status 1. Recovery sends only documents that fail validation, so no resolver runs.
+
+For the examples above, add `./target/release/` before `kage` or put the binary on your `PATH`. Run `kage proxy --help`, `kage oast --help`, `kage intruder --help`, `kage grpc --help` or `kage graphql --help` for the available options.
 
 ## Browser fingerprint
 
@@ -79,5 +99,6 @@ Building the feature needs CMake, a C++17 compiler and libclang (BoringSSL and i
 | [`kage-scope`](crates/kage-scope) | Scope controls |
 | [`kage-oast`](crates/kage-oast) | Interactsh client |
 | [`kage-intruder`](crates/kage-intruder) | Scripted request engine |
+| [`kage-api`](crates/kage-api) | gRPC and GraphQL clients |
 
 `kage-intruder` is derived from PortSwigger Turbo Intruder; see its [`NOTICE`](crates/kage-intruder/NOTICE).

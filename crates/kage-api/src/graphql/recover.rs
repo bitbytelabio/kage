@@ -3,7 +3,7 @@
 //! Safety: every probe document selects the unknown field `IAmWrongField` at the probed level,
 //! so validation always fails and no resolver (mutations included) ever runs.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
@@ -141,7 +141,8 @@ static RX: LazyLock<Rx> = LazyLock::new(|| {
 /// Recovery settings.
 #[derive(Debug, Clone)]
 pub struct RecoverConfig {
-    /// Candidate field and argument names (valid GraphQL names).
+    /// Candidate field and argument names; anything but a bare GraphQL name is dropped, and
+    /// so are repeats.
     pub candidates: Vec<String>,
     pub max_requests: usize,
     /// Levels below the root types to explore.
@@ -403,13 +404,15 @@ pub async fn recover(
         starved: false,
     };
     let bucket = cfg.bucket.max(1);
-    // A candidate that is not a bare GraphQL name would break out of the selection and could
-    // drop the `IAmWrongField` sibling, so the safety rule is enforced here too.
+    // A candidate that is not a bare GraphQL name could break out of the selection and drop
+    // the `IAmWrongField` sibling, so only names are kept (trimmed, first occurrence).
+    let mut seen = HashSet::new();
     let candidates: Vec<String> = cfg
         .candidates
         .iter()
-        .filter(|n| valid_name(n))
-        .cloned()
+        .map(|n| n.trim())
+        .filter(|n| valid_name(n) && seen.insert(*n))
+        .map(str::to_owned)
         .collect();
     if candidates.is_empty() {
         return Err("no valid candidate names".into());
@@ -440,7 +443,10 @@ pub async fn recover(
         ));
     }
 
+    // Fields and types of every reachable type first; arguments of root fields, which cost
+    // one request per 32 candidates and field, only with the budget left.
     let mut visited: BTreeSet<String> = out.roots.values().cloned().collect();
+    let mut root_types: Vec<(Ctx, String)> = Vec::new();
     while let Some((ctx, depth)) = queue.pop_front() {
         if p.error.is_some() {
             break;
@@ -463,7 +469,7 @@ pub async fn recover(
         };
         probe_typerefs(&mut p, &ctx, &mut fields).await;
         if ctx.path.is_empty() {
-            probe_args(&mut p, &ctx, &candidates, &mut fields).await;
+            root_types.push((ctx.clone(), type_name.clone()));
         }
         if depth < cfg.max_depth {
             for (name, f) in &fields {
@@ -484,6 +490,14 @@ pub async fn recover(
             }
         }
         types.entry(type_name).or_default().extend(fields);
+    }
+    for (ctx, type_name) in &root_types {
+        if p.error.is_some() {
+            break;
+        }
+        if let Some(fields) = types.get_mut(type_name) {
+            probe_args(&mut p, ctx, &candidates, fields).await;
+        }
     }
 
     out.types = types
@@ -1048,6 +1062,33 @@ mod tests {
         assert!(
             !oracle.mutation_executed.load(Ordering::SeqCst),
             "a mutation passed validation"
+        );
+    }
+
+    #[tokio::test]
+    async fn fields_of_every_root_come_before_arguments() {
+        let oracle = Oracle {
+            docs: Mutex::new(Vec::new()),
+            mutation_executed: AtomicBool::new(false),
+        };
+        let words = ["id", "user", "users", "version", "deleteUser"];
+        // 3 root probes, Query fields + 1 type probe, Mutation fields + 1 type probe.
+        let cfg = RecoverConfig {
+            candidates: words.iter().map(|w| (*w).to_owned()).collect(),
+            max_requests: 7,
+            ..RecoverConfig::default()
+        };
+        let r = recover(&oracle, "http://x/graphql", &[], &cfg)
+            .await
+            .expect("recover");
+        let mutation: Vec<(&str, Option<&str>)> = r.types["Mutation"]
+            .iter()
+            .map(|f| (f.name.as_str(), f.typeref.as_deref()))
+            .collect();
+        assert_eq!(mutation, [("deleteUser", Some("Boolean"))]);
+        assert!(
+            !r.complete,
+            "arguments and User were left for lack of budget"
         );
     }
 

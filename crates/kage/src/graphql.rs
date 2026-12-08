@@ -72,7 +72,21 @@ enum GraphqlCmd {
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Prints the result as pretty JSON; an error prints `{"error": ...}` and exits 1.
 pub(crate) async fn run(args: GraphqlArgs) -> CliResult {
+    match exec(args).await {
+        Ok(out) => {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Err(e) => {
+            println!("{}", serde_json::to_string_pretty(&json!({ "error": e }))?);
+            Err(e.into())
+        }
+    }
+}
+
+async fn exec(args: GraphqlArgs) -> Result<Value, String> {
     let headers = parse_headers(&args.headers)?;
     let timeout = Duration::from_secs(args.timeout.clamp(1, 600));
     let cfg = ClientConfig {
@@ -90,26 +104,23 @@ pub(crate) async fn run(args: GraphqlArgs) -> CliResult {
                 Some(s) => (to_sdl(s), json!(summarize(s))),
                 None => (String::new(), Value::Null),
             };
-            print_json(&json!({
+            Ok(json!({
                 "ok": out.schema.is_some() || out.used.as_ref().is_some_and(|u| u.tier == "probe"),
                 "used": out.used,
                 "attempts": out.attempts,
                 "summary": summary,
                 "sdl": sdl,
-            }))?;
+            }))
         }
-        GraphqlCmd::Fingerprint => {
-            let out = fingerprint(&t, url, &headers).await?;
-            print_json(&json!(out))?;
-        }
+        GraphqlCmd::Fingerprint => Ok(json!(fingerprint(&t, url, &headers).await?)),
         GraphqlCmd::Query {
             query,
             variables,
             operation_name,
             transport,
         } => {
-            let t2 = GqlTransport::from_str(&transport)?;
-            let vars = match &variables {
+            let transport = GqlTransport::from_str(&transport)?;
+            let variables = match &variables {
                 Some(v) => Some(
                     serde_json::from_str(v).map_err(|e| format!("--variables is not JSON: {e}"))?,
                 ),
@@ -117,14 +128,14 @@ pub(crate) async fn run(args: GraphqlArgs) -> CliResult {
             };
             let op = Operation {
                 query: query.clone(),
-                variables: vars,
+                variables,
                 operation_name,
             };
-            let req = build_request(url, &headers, t2, &[op])?;
+            let req = build_request(url, &headers, transport, &[op])?;
             let started = Instant::now();
             let reply = send(&t, req).await?;
-            let duration_ms = started.elapsed().as_millis() as u64;
-            print_json(&json!({
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Ok(json!({
                 "status": reply.status,
                 "duration_ms": duration_ms,
                 "data_present": reply.data_present,
@@ -132,7 +143,7 @@ pub(crate) async fn run(args: GraphqlArgs) -> CliResult {
                 "errors": reply.errors.iter().take(20).collect::<Vec<_>>(),
                 "response": reply.json,
                 "response_truncated": reply.truncated,
-            }))?;
+            }))
         }
         GraphqlCmd::Recover {
             wordlist,
@@ -142,21 +153,21 @@ pub(crate) async fn run(args: GraphqlArgs) -> CliResult {
         } => {
             let mut candidates = words;
             if let Some(p) = &wordlist {
-                let text = std::fs::read_to_string(p)?;
-                candidates.extend(text.lines().map(|l| l.trim().to_owned()));
+                let text =
+                    std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+                candidates.extend(text.lines().map(str::to_owned));
             }
             if candidates.is_empty() {
                 return Err("--wordlist or --word is required".into());
             }
-            let names = sanitize(candidates);
             let cfg = RecoverConfig {
-                candidates: names,
+                candidates,
                 max_requests,
                 max_depth,
                 ..RecoverConfig::default()
             };
             let out = recover(&t, url, &headers, &cfg).await?;
-            print_json(&json!({
+            Ok(json!({
                 "roots": out.roots,
                 "requests_used": out.requests_used,
                 "complete": out.complete,
@@ -164,25 +175,9 @@ pub(crate) async fn run(args: GraphqlArgs) -> CliResult {
                 "types": out.types,
                 "sdl": out.to_sdl(),
                 "error": out.error,
-            }))?;
+            }))
         }
     }
-    Ok(())
-}
-
-/// Keeps valid GraphQL names, deduplicated in first-seen order.
-fn sanitize(names: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for n in names {
-        let n = n.trim();
-        let ok = !n.is_empty()
-            && (n.starts_with('_') || n.starts_with(|c: char| c.is_ascii_alphabetic()))
-            && n.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
-        if ok && !out.iter().any(|x| x == n) {
-            out.push(n.to_owned());
-        }
-    }
-    out
 }
 
 fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
@@ -194,9 +189,4 @@ fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
             Ok((k.trim().to_owned(), v.trim().to_owned()))
         })
         .collect()
-}
-
-fn print_json(v: &Value) -> CliResult {
-    println!("{}", serde_json::to_string_pretty(v)?);
-    Ok(())
 }

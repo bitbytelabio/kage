@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use kage_api::grpc::reflection::Reflector;
+use kage_api::grpc::reflection::{Reflector, reflection_symbol};
 use kage_api::grpc::{Wire, call, schema};
 use kage_api::http::{ClientConfig, Connection};
 use kage_api::protobuf;
@@ -82,6 +82,17 @@ async fn reflection_list_describe_and_calls() {
     );
     assert!(
         proto.contains("message grpc.reflection.v1.ServerReflectionRequest {"),
+        "{proto}"
+    );
+
+    // (b2) a `pkg.Svc/Method` symbol resolves through its service and renders that method
+    let method_pool = refl
+        .pool_for_symbols(&mut conn, &[reflection_symbol(METHOD).to_owned()])
+        .await
+        .expect("method pool");
+    let proto = schema::render(&method_pool, METHOD).expect("render method");
+    assert!(
+        proto.contains("rpc ServerReflectionInfo(stream "),
         "{proto}"
     );
 
