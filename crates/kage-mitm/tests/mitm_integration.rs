@@ -16,9 +16,9 @@ use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use kage_mitm::{
-    Addon, BodyStream, CaError, ClientConn, DEFAULT_STREAM_LARGE_BODIES, DIRECT_REQUEST_BODY, Flow,
-    MAX_SSE_BUFFER, Proxy, ProxyError, ProxyOptions, SelfSignCa, SseParser,
-    dial_http_connect_upstream, dial_socks5_upstream,
+    Addon, BodyStream, Breakpoint, BreakpointFuture, CaError, ClientConn,
+    DEFAULT_STREAM_LARGE_BODIES, DIRECT_REQUEST_BODY, Flow, MAX_SSE_BUFFER, Proxy, ProxyError,
+    ProxyOptions, SelfSignCa, SseParser, Verdict, dial_http_connect_upstream, dial_socks5_upstream,
 };
 use kage_scope::{BoxFuture, GateError, Route, ScopeGate};
 use rustls::pki_types::ServerName;
@@ -2021,4 +2021,124 @@ fn sse_parser_caps_buffer_against_unbounded_event() {
     let recovered = parser.feed(b"\ndata: recovered-after-cap\n\n");
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].data, "recovered-after-cap");
+}
+
+type BpFn = Box<dyn Fn(&mut Flow) -> Verdict + Send + Sync>;
+
+/// Breakpoint that applies synchronous closures after yielding once.
+struct FnBreakpoint {
+    req: BpFn,
+    resp: BpFn,
+}
+
+impl Breakpoint for FnBreakpoint {
+    fn request<'a>(&'a self, flow: &'a mut Flow) -> BreakpointFuture<'a> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            (self.req)(flow)
+        })
+    }
+
+    fn response<'a>(&'a self, flow: &'a mut Flow) -> BreakpointFuture<'a> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            (self.resp)(flow)
+        })
+    }
+}
+
+#[tokio::test]
+async fn breakpoint_edits_request_drops_and_rewrites_response() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = l.local_addr().unwrap();
+    let hits_srv = Arc::clone(&hits);
+    let origin_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = l.accept().await {
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: Request<Incoming>| {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let bp = req
+                                .headers()
+                                .get("x-bp")
+                                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                                .unwrap_or_default();
+                            async move {
+                                Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                    Bytes::from(format!("x-bp={bp}")),
+                                )))
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .unwrap();
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let get = |path: &str| {
+        format!("GET http://{origin}{path} HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n")
+    };
+
+    // (a) Request edit reaches upstream.
+    proxy.set_breakpoint(Some(Arc::new(FnBreakpoint {
+        req: Box::new(|f| {
+            f.request.header.set("X-Bp", "1");
+            Verdict::Forward
+        }),
+        resp: Box::new(|_| Verdict::Forward),
+    })));
+    let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+    s.write_all(get("/a").as_bytes()).await.unwrap();
+    let (status, _, body) = read_raw_http_response(&mut s).await;
+    assert_eq!(status, 200);
+    assert_eq!(&body[..], b"x-bp=1");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // (b) Dropped request: 502, upstream never sees it.
+    proxy.set_breakpoint(Some(Arc::new(FnBreakpoint {
+        req: Box::new(|_| Verdict::Drop),
+        resp: Box::new(|_| Verdict::Forward),
+    })));
+    let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+    s.write_all(get("/b").as_bytes()).await.unwrap();
+    let (status, _, body) = read_raw_http_response(&mut s).await;
+    assert_eq!(status, 502);
+    assert!(body.is_empty());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // (c) Response body edit reaches the client with a matching Content-Length.
+    proxy.set_breakpoint(Some(Arc::new(FnBreakpoint {
+        req: Box::new(|_| Verdict::Forward),
+        resp: Box::new(|f| {
+            if let Some(r) = f.response.as_mut() {
+                r.body = Some(b"edited".to_vec());
+            }
+            Verdict::Forward
+        }),
+    })));
+    let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+    s.write_all(get("/c").as_bytes()).await.unwrap();
+    let (status, head, body) = read_raw_http_response(&mut s).await;
+    assert_eq!(status, 200);
+    assert_eq!(&body[..], b"edited");
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: 6"),
+        "head: {head}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    proxy.set_breakpoint(None);
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
 }

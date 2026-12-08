@@ -23,6 +23,7 @@ use tracing::{error, warn};
 
 use crate::capture::stream::StreamState;
 use crate::error::{RecordError, RecordStep, Result};
+use crate::intercept::TagMap;
 use crate::pace::Pacer;
 use crate::proxy::pace::pace_flow;
 use crate::proxy::replay::{REPLAY_NONCE_HEADER, consume_replay_nonce};
@@ -608,6 +609,35 @@ pub(crate) fn write_trace(
     Ok(())
 }
 
+/// Standard base64 that also accepts non-zero trailing bits, as proxy clients may send.
+const LENIENT_STD_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
+
+/// Returns the source tag in `Proxy-Authorization` value `auth`: the password of `Basic`
+/// credentials when it is 1-64 characters of `[A-Za-z0-9._-]`.
+fn proxy_tag(auth: &str) -> Option<String> {
+    use base64::Engine as _;
+    let (scheme, enc) = auth.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
+    }
+    let enc: String = enc
+        .trim()
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n')
+        .collect();
+    let dec = LENIENT_STD_BASE64.decode(enc).ok()?;
+    let colon = dec.iter().position(|&b| b == b':')?;
+    let tag = std::str::from_utf8(&dec[colon + 1..]).ok()?;
+    let valid = (1..=64).contains(&tag.len())
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    valid.then(|| tag.to_owned())
+}
+
 /// Recording + pacing + rewrite + stream addon wired onto `kage-mitm::Proxy`.
 pub(crate) struct Sink {
     pub(crate) t: Weak<Traffic>,
@@ -615,13 +645,16 @@ pub(crate) struct Sink {
     pub(crate) paced: Mutex<HashSet<[u8; 16]>>,
     pub(crate) streams: Mutex<HashMap<FlowKey, Arc<Mutex<StreamState>>>>,
     pub(crate) bypass: Mutex<HashSet<FlowKey>>,
+    /// Source tag (`Proxy-Authorization` password) of each client connection.
+    pub(crate) tags: TagMap,
 }
 
 impl Sink {
-    pub(crate) fn new(t: Weak<Traffic>, pacer: Arc<dyn Pacer>) -> Self {
+    pub(crate) fn new(t: Weak<Traffic>, pacer: Arc<dyn Pacer>, tags: TagMap) -> Self {
         Self {
             t,
             pacer,
+            tags,
             paced: Mutex::new(HashSet::new()),
             streams: Mutex::new(HashMap::new()),
             bypass: Mutex::new(HashSet::new()),
@@ -863,6 +896,12 @@ impl Addon for Sink {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id);
         }
+        if let Some(tag) = proxy_tag(&auth) {
+            self.tags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, tag);
+        }
         flow.request.header.del("Proxy-Authorization");
 
         // P1-3: unconditionally strip X-Kage-Replay-Nonce in Requestheaders so >= 5 MiB
@@ -900,6 +939,10 @@ impl Addon for Sink {
 
     fn client_disconnected(&self, client: &ClientConn) {
         self.paced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&client.id);
+        self.tags
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&client.id);

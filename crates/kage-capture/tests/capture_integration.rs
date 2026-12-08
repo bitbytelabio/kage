@@ -19,10 +19,11 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use kage_capture::{
     ArchiveExchange, ArchiveSnapshot, BoxConn, CancellationToken, DbError, DialError, DialFn,
-    Error, ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InvalidReplay,
-    MAX_REPLAY_BODY, PaceGuard, Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter,
-    RawUdpFilter, ReplayError, ReplayHeader, ReplayRequest, Socks5Config, Socks5UdpError,
-    SqlitePool, Traffic, TrafficOptions, TransparentTcpConfig, TransparentTcpError, Udp4ResolverFn,
+    Error, ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InterceptConfig,
+    InterceptEdit, InterceptError, InterceptItem, InterceptPhase, InvalidReplay, MAX_REPLAY_BODY,
+    PaceGuard, Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter,
+    ReplayError, ReplayHeader, ReplayRequest, Socks5Config, Socks5UdpError, SqlitePool, Traffic,
+    TrafficOptions, TransparentTcpConfig, TransparentTcpError, Udp4ResolverFn,
     build_socks5_udp_packet, compile_hooks, decode_body, dry_run_hook, index_body,
     is_self_redirect, parse_original_dst_ipv4, parse_socks5_udp_header, validate_hook_def,
     validate_proxy_url,
@@ -1837,4 +1838,265 @@ fn record_raw_keeps_binary_bodies_and_returns_id() {
     })
     .expect("read evidence");
     assert_eq!(seen, 1);
+}
+
+// ---------------------------------------------------------------- Intercept
+
+/// Origin answering `path=<path> edit=<X-Edit header>`; `/gz` answers gzip-encoded.
+async fn spawn_echo_origin(tls: bool) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = ln.local_addr().expect("origin addr");
+    let acceptor = TlsAcceptor::from(make_localhost_tls());
+    let svc = service_fn(|req: Request<Incoming>| async move {
+        let path = req.uri().path().to_owned();
+        let edit = req
+            .headers()
+            .get("x-edit")
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .unwrap_or_default();
+        let resp = if path == "/gz" {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(b"plain-gz").expect("gzip");
+            build_resp(
+                "text/plain",
+                Some("gzip"),
+                Bytes::from(enc.finish().expect("gzip")),
+            )
+        } else {
+            build_resp(
+                "text/plain",
+                None,
+                Bytes::from(format!("path={path} edit={edit}")),
+            )
+        };
+        Ok::<_, std::convert::Infallible>(resp)
+    });
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let builder = hyper::server::conn::http1::Builder::new();
+                if tls {
+                    let Ok(s) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let _ = builder.serve_connection(TokioIo::new(s), svc).await;
+                } else {
+                    let _ = builder.serve_connection(TokioIo::new(tcp), svc).await;
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+async fn wait_held(tr: &Traffic, n: usize) -> Vec<InterceptItem> {
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let items = tr.intercept().items();
+            if items.len() == n {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("held items")
+}
+
+async fn wait_held_response(tr: &Traffic) -> Vec<InterceptItem> {
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let items = tr.intercept().items();
+            if items
+                .first()
+                .is_some_and(|i| i.phase == InterceptPhase::Response)
+            {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("held response")
+}
+
+fn tagged(tr: &Traffic, tag: &str) -> reqwest::Client {
+    let proxy = tr
+        .proxy_addr()
+        .replacen("http://", &format!("http://fujin-pace:{tag}@"), 1);
+    client_via(tr, &proxy)
+}
+
+fn intercept_cfg(sources: &[&str], responses: bool, timeout_secs: u64) -> InterceptConfig {
+    InterceptConfig {
+        sources: sources.iter().map(|s| (*s).to_owned()).collect(),
+        responses,
+        timeout_secs,
+    }
+}
+
+async fn body_of(h: tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>) -> (u16, String) {
+    let resp = timeout(TEST_TIMEOUT, h)
+        .await
+        .expect("request timeout")
+        .expect("join")
+        .expect("request ok");
+    let status = resp.status().as_u16();
+    (status, resp.text().await.expect("body"))
+}
+
+#[tokio::test]
+async fn intercept_holds_selected_sources_edits_and_releases() {
+    let tmp = TempDir::new("intercept");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = spawn_echo_origin(false).await;
+    let base = format!("http://{origin}");
+    let mine = tagged(&tr, "t1-i2");
+    let other = tagged(&tr, "t9-i9");
+    let ic = Arc::clone(tr.intercept());
+
+    // Held request of a selected source; a bad edit keeps it held, a good one is applied.
+    ic.set_config(intercept_cfg(&["t1-i2"], false, 0));
+    let req = tokio::spawn(mine.get(format!("{base}/orig")).send());
+    let items = wait_held(&tr, 1).await;
+    assert_eq!(items[0].tag, "t1-i2");
+    assert_eq!(items[0].phase, InterceptPhase::Request);
+    assert_eq!(items[0].method, "GET");
+    assert_eq!(items[0].url, format!("{base}/orig"));
+    assert!(items[0].deadline_at.is_none());
+    let bad = InterceptEdit {
+        url: Some("ftp://x/".to_owned()),
+        ..InterceptEdit::default()
+    };
+    assert!(matches!(
+        ic.forward(items[0].id, Some(bad)),
+        Err(InterceptError::BadUrl(_))
+    ));
+    assert_eq!(ic.items().len(), 1, "a bad edit leaves the item held");
+    let mut headers = items[0].headers.clone();
+    headers.push(("X-Edit".to_owned(), "yés".to_owned()));
+    let edit = InterceptEdit {
+        url: Some(format!("{base}/edited")),
+        headers: Some(headers),
+        ..InterceptEdit::default()
+    };
+    ic.forward(items[0].id, Some(edit)).expect("forward");
+    assert_eq!(
+        body_of(req).await,
+        (200, "path=/edited edit=yés".to_owned())
+    );
+    assert!(matches!(
+        ic.forward(items[0].id, None),
+        Err(InterceptError::NotFound)
+    ));
+
+    // Another source passes straight through.
+    let (status, body) = body_of(tokio::spawn(other.get(format!("{base}/free")).send())).await;
+    assert_eq!((status, body.as_str()), (200, "path=/free edit="));
+    let tags: Vec<String> = ic.sources().into_iter().map(|s| s.tag).collect();
+    assert!(tags.contains(&"t1-i2".to_owned()) && tags.contains(&"t9-i9".to_owned()));
+
+    // Dropped request: the client gets an empty 502.
+    let req = tokio::spawn(mine.get(format!("{base}/drop")).send());
+    let items = wait_held(&tr, 1).await;
+    ic.drop_item(items[0].id).expect("drop");
+    assert_eq!(body_of(req).await, (502, String::new()));
+
+    // Deselecting the source forwards its held items unchanged.
+    let req = tokio::spawn(mine.get(format!("{base}/desel")).send());
+    wait_held(&tr, 1).await;
+    ic.set_config(InterceptConfig::default());
+    assert_eq!(body_of(req).await, (200, "path=/desel edit=".to_owned()));
+    assert!(ic.items().is_empty());
+
+    // Timeout forwards unchanged.
+    ic.set_config(intercept_cfg(&["t1-i2"], false, 1));
+    let started = std::time::Instant::now();
+    let req = tokio::spawn(mine.get(format!("{base}/slow")).send());
+    let items = wait_held(&tr, 1).await;
+    assert!(items[0].deadline_at.is_some());
+    assert_eq!(body_of(req).await, (200, "path=/slow edit=".to_owned()));
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    assert!(ic.items().is_empty());
+
+    // Responses: decoded for editing, the edit reaches the client.
+    ic.set_config(intercept_cfg(&["t1-i2"], true, 0));
+    let req = tokio::spawn(mine.get(format!("{base}/gz")).send());
+    let items = wait_held(&tr, 1).await;
+    assert_eq!(items[0].phase, InterceptPhase::Request);
+    ic.forward(items[0].id, None).expect("forward request");
+    let items = wait_held_response(&tr).await;
+    assert_eq!(items[0].status, 200);
+    assert_eq!(items[0].body, "plain-gz");
+    assert!(!items[0].body_base64);
+    assert!(
+        !items[0]
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+    );
+    let edit = InterceptEdit {
+        status: Some(404),
+        body: Some("ZWRpdGVk".to_owned()),
+        body_base64: true,
+        ..InterceptEdit::default()
+    };
+    ic.forward(items[0].id, Some(edit))
+        .expect("forward response");
+    assert_eq!(body_of(req).await, (404, "edited".to_owned()));
+
+    // A response forwarded unchanged keeps its encoded bytes.
+    use std::io::Read as _;
+    let req = tokio::spawn(mine.get(format!("{base}/gz")).send());
+    let items = wait_held(&tr, 1).await;
+    ic.forward(items[0].id, None).expect("forward request");
+    let items = wait_held_response(&tr).await;
+    assert_eq!(items[0].body, "plain-gz");
+    ic.forward(items[0].id, None).expect("forward response");
+    let resp = timeout(TEST_TIMEOUT, req)
+        .await
+        .expect("request timeout")
+        .expect("join")
+        .expect("request ok");
+    assert_eq!(resp.headers()["content-encoding"], "gzip");
+    let raw = resp.bytes().await.expect("body");
+    let mut plain = String::new();
+    flate2::read::GzDecoder::new(&raw[..])
+        .read_to_string(&mut plain)
+        .expect("gunzip");
+    assert_eq!(plain, "plain-gz");
+
+    ic.set_config(InterceptConfig::default());
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn intercept_tag_survives_connect_and_untagged_is_other() {
+    let tmp = TempDir::new("intercept-connect");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = spawn_echo_origin(true).await;
+    let url = format!("https://localhost:{}/tls", origin.port());
+    let ic = Arc::clone(tr.intercept());
+
+    ic.set_config(intercept_cfg(&["t1-i2"], false, 0));
+    let req = tokio::spawn(tagged(&tr, "t1-i2").get(&url).send());
+    let items = wait_held(&tr, 1).await;
+    assert_eq!(items[0].tag, "t1-i2");
+    assert_eq!(items[0].url, url);
+    ic.forward(items[0].id, None).expect("forward");
+    assert_eq!(body_of(req).await, (200, "path=/tls edit=".to_owned()));
+
+    ic.set_config(intercept_cfg(&[""], false, 0));
+    let req = tokio::spawn(proxy_client(&tr).get(&url).send());
+    let items = wait_held(&tr, 1).await;
+    assert_eq!(items[0].tag, "");
+    ic.forward_all();
+    assert_eq!(body_of(req).await, (200, "path=/tls edit=".to_owned()));
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
 }

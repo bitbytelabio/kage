@@ -48,6 +48,7 @@ use tracing::warn;
 use schema::init_index;
 
 use crate::error::{Error, ProxyUrlError, Result};
+use crate::intercept::{Intercept, InterceptConfig, TagMap};
 use crate::pace::{NoopPacer, Pacer};
 use crate::proxy::socks5::Socks5Server;
 use crate::proxy::transparent::TransparentServer;
@@ -83,6 +84,7 @@ pub struct Traffic {
     pub(crate) socks: Mutex<Option<Arc<Socks5Server>>>,
     pub(crate) transparent: Mutex<Option<Arc<TransparentServer>>>,
     pub(crate) pacer: Arc<dyn Pacer>,
+    pub(crate) intercept: Arc<Intercept>,
 }
 
 /// Options of [`Traffic::open`].
@@ -160,6 +162,8 @@ impl Traffic {
 
         let closed = Arc::new((Mutex::new(false), Condvar::new()));
         let snaps = Arc::new(SnapTable::new());
+        let tags: TagMap = Arc::new(Mutex::new(HashMap::new()));
+        let intercept = Arc::new(Intercept::new(Arc::clone(&tags)));
 
         let traffic = Arc::new(Self {
             dir,
@@ -183,6 +187,7 @@ impl Traffic {
             socks: Mutex::new(None),
             transparent: Mutex::new(None),
             pacer: Arc::clone(&pacer),
+            intercept: Arc::clone(&intercept),
         });
 
         // Wire upstream selector, passthrough fail-open rule, and recording addon.
@@ -202,7 +207,8 @@ impl Traffic {
             !t.tunneling(&host_only(&info.host))
         }));
 
-        proxy.add_addon(Arc::new(Sink::new(Arc::downgrade(&traffic), pacer)));
+        proxy.add_addon(Arc::new(Sink::new(Arc::downgrade(&traffic), pacer, tags)));
+        proxy.set_breakpoint(Some(intercept));
 
         // Start snapshot sweeper background thread (stopped by `close`).
         let closed_sw = Arc::clone(&closed);
@@ -239,6 +245,11 @@ impl Traffic {
         } else {
             format!("http://{}", self.addr)
         }
+    }
+
+    /// Returns the intercept hub holding flows of selected traffic sources.
+    pub fn intercept(&self) -> &Arc<Intercept> {
+        &self.intercept
     }
 
     /// Returns the PEM CA certificate path clients must trust to verify HTTPS through MITM.
@@ -315,6 +326,8 @@ impl Traffic {
             *g = true;
             cvar.notify_all();
         }
+        // Release held flows and hold no new ones.
+        self.intercept.set_config(InterceptConfig::default());
         self.proxy.close();
         if let Some(srv) = self.socks.lock().unwrap_or_else(|e| e.into_inner()).take() {
             srv.close();

@@ -121,6 +121,7 @@ impl Proxy {
             stream_large_bodies: opts.stream_large_bodies,
             addons: std::sync::RwLock::new(Vec::new()),
             should_intercept: std::sync::RwLock::new(None),
+            breakpoint: std::sync::RwLock::new(None),
             upstream_proxy: std::sync::RwLock::new(None),
             static_upstream,
             scope_gate: opts.scope_gate.clone(),
@@ -140,6 +141,15 @@ impl Proxy {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .push(addon);
+    }
+
+    /// Sets (or clears with `None`) the breakpoint that may hold buffered flows.
+    pub fn set_breakpoint(&self, bp: Option<Arc<dyn crate::breakpoint::Breakpoint>>) {
+        *self
+            .core
+            .breakpoint
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = bp;
     }
 
     /// Sets the `CONNECT` interception predicate (default: intercept all).

@@ -19,6 +19,23 @@ use crate::store::{MAX_INDEX_BODY, is_binary_body};
 /// - Keeps partial decoded bytes produced before a truncation or corruption error (`Some(out)`
 ///   when `!out.is_empty()`).
 pub fn decode_body(header: &Headers, body: &[u8], limit: usize) -> Option<Vec<u8>> {
+    decode_with(header, body, limit, false)
+}
+
+/// Like [`decode_body`], but all or nothing: `None` on any decoder error and when the decoded
+/// body is longer than `limit`.
+pub(crate) fn decode_body_exact(header: &Headers, body: &[u8], limit: usize) -> Option<Vec<u8>> {
+    decode_with(header, body, limit, true)
+}
+
+fn decode_with(header: &Headers, body: &[u8], limit: usize, exact: bool) -> Option<Vec<u8>> {
+    let read = |r: &mut dyn Read| {
+        if exact {
+            read_whole_bounded(r, limit)
+        } else {
+            read_bounded_partial(r, limit)
+        }
+    };
     let raw_enc = header.get("Content-Encoding");
     let enc = raw_enc.trim().to_lowercase();
     if enc.is_empty() || enc == "identity" || body.is_empty() || enc.contains(',') {
@@ -32,29 +49,31 @@ pub fn decode_body(header: &Headers, body: &[u8], limit: usize) -> Option<Vec<u8
             if body.len() < 2 || body[0] != 0x1f || body[1] != 0x8b {
                 return None;
             }
-            let dec = MultiGzDecoder::new(body);
-            read_bounded_partial(dec, limit)
+            read(&mut MultiGzDecoder::new(body))
         }
         "deflate" => {
             // Try zlib first; if header validation fails on the first read (0 bytes produced),
             // fall back to raw deflate (RFC 1951).
-            let zdec = ZlibDecoder::new(body);
-            if let Some(out) = read_bounded_partial(zdec, limit) {
+            if let Some(out) = read(&mut ZlibDecoder::new(body)) {
                 return Some(out);
             }
-            let fdec = DeflateDecoder::new(body);
-            read_bounded_partial(fdec, limit)
+            read(&mut DeflateDecoder::new(body))
         }
-        "br" => {
-            let bdec = BrotliDecoder::new(body, 4096);
-            read_bounded_partial(bdec, limit)
-        }
+        "br" => read(&mut BrotliDecoder::new(body, 4096)),
         _ => None,
     }
 }
 
+/// Reads all of `reader`; `None` on an error or when it yields more than `limit` bytes.
+fn read_whole_bounded(reader: &mut dyn Read, limit: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    reader.take(cap).read_to_end(&mut out).ok()?;
+    (out.len() <= limit).then_some(out)
+}
+
 /// Reads up to `limit` bytes from `reader`, preserving whatever decoded before an error.
-fn read_bounded_partial<R: Read>(mut reader: R, limit: usize) -> Option<Vec<u8>> {
+fn read_bounded_partial(reader: &mut dyn Read, limit: usize) -> Option<Vec<u8>> {
     if limit == 0 {
         return Some(Vec::new());
     }

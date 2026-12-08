@@ -9,6 +9,7 @@ mod capture;
 mod encoding;
 mod error;
 mod export;
+mod intercept;
 mod natural_key;
 mod net;
 mod pace;
@@ -31,6 +32,10 @@ pub use export::har::{
     DEFAULT_HAR_MAX_IMPORT_ENTRIES, HAR_VERSION, Har, HarCache, HarContent, HarCookie, HarCreator,
     HarEntry, HarExportMeta, HarExportOptions, HarHeader, HarImportError, HarImportOptions,
     HarImportResult, HarLog, HarParam, HarPostData, HarRequest, HarResponse, HarTimings,
+};
+pub use intercept::{
+    Intercept, InterceptConfig, InterceptEdit, InterceptError, InterceptItem, InterceptPhase,
+    InterceptSource,
 };
 pub use natural_key::template_path;
 pub use net::{

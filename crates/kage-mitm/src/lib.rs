@@ -8,6 +8,7 @@
 
 mod addon;
 mod attacker;
+mod breakpoint;
 mod ca;
 mod connection;
 mod detect;
@@ -21,6 +22,7 @@ mod upstream;
 mod websocket;
 
 pub use addon::{Addon, BodyStream};
+pub use breakpoint::{Breakpoint, BreakpointFuture, Verdict};
 pub use ca::SelfSignCa;
 pub use connection::{ClientConn, ConnContext, ServerConn};
 pub use detect::{

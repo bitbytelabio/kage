@@ -19,6 +19,7 @@ use hyper::body::Incoming;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::addon::{Addon, BodyStream};
+use crate::breakpoint::{Breakpoint, Verdict};
 use crate::ca::SelfSignCa;
 use crate::connection::ConnContext;
 use crate::detect::{body_allowed_for_status, uri_host_port};
@@ -49,6 +50,7 @@ pub(crate) struct ProxyCore {
     pub stream_large_bodies: usize,
     pub addons: std::sync::RwLock<Vec<Arc<dyn Addon>>>,
     pub should_intercept: std::sync::RwLock<Option<crate::entry::ShouldInterceptFn>>,
+    pub breakpoint: std::sync::RwLock<Option<Arc<dyn Breakpoint>>>,
     pub upstream_proxy: std::sync::RwLock<Option<crate::upstream::UpstreamProxyFn>>,
     pub static_upstream: Option<url::Url>,
     pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
@@ -72,6 +74,13 @@ impl ProxyCore {
 
     pub(crate) fn addons_snapshot(&self) -> Vec<Arc<dyn Addon>> {
         self.addons
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn breakpoint_snapshot(&self) -> Option<Arc<dyn Breakpoint>> {
+        self.breakpoint
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -134,6 +143,14 @@ pub(crate) struct H1Slot {
     sender: hyper::client::conn::http1::SendRequest<HttpBody>,
 }
 
+/// Ends a flow the breakpoint dropped: addons see it fail (`request_error`, which releases
+/// their per-flow state) and the client gets an empty `502`.
+async fn dropped(addons: &[Arc<dyn Addon>], flow: &Flow) -> Response<HttpBody> {
+    let err = ProxyError::Other("dropped by breakpoint".to_owned());
+    run_request_error(addons, flow, &err).await;
+    empty_response(StatusCode::BAD_GATEWAY)
+}
+
 /// Core HTTP request/response MITM pipeline (`attacker.attack`).
 pub(crate) async fn attack(
     core: Arc<ProxyCore>,
@@ -156,6 +173,7 @@ pub(crate) async fn attack(
     let orig_host = uri_host_port(&flow.request.url).to_owned();
     let orig_scheme = flow.request.url.scheme().cloned();
     let addons = core.addons_snapshot();
+    let bp = core.breakpoint_snapshot();
 
     // 1. Requestheaders hook.
     let (mut flow, short_circuit) = run_request_headers(&addons, flow).await;
@@ -184,6 +202,11 @@ pub(crate) async fn attack(
                         .clone()
                         .unwrap_or_else(|| FlowResponse::new(200, Headers::new()));
                     return build_client_response(&flow.request.method, resp, None, client_version);
+                }
+                if let Some(bp) = &bp
+                    && bp.request(&mut flow).await == Verdict::Drop
+                {
+                    return dropped(&addons, &flow).await;
                 }
                 buffered_req_body = Some(flow.request.body.clone());
             }
@@ -320,12 +343,22 @@ pub(crate) async fn attack(
             if let Some(resp) = flow.response.as_mut() {
                 resp.body = Some(Vec::new());
             }
+            if let Some(bp) = &bp
+                && bp.response(&mut flow).await == Verdict::Drop
+            {
+                return dropped(&addons, &flow).await;
+            }
             flow = run_response_hook(&addons, flow).await;
         } else {
             match buffer_body_up_to_limit(upstream_body, core.stream_large_bodies).await {
                 Ok(BufferedOrStream::Buffered(buf)) => {
                     if let Some(resp) = flow.response.as_mut() {
                         resp.body = Some(buf);
+                    }
+                    if let Some(bp) = &bp
+                        && bp.response(&mut flow).await == Verdict::Drop
+                    {
+                        return dropped(&addons, &flow).await;
                     }
                     flow = run_response_hook(&addons, flow).await;
                 }
