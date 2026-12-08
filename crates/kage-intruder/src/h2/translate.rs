@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 
-use crate::bytes::{find, latin1_decode};
-use crate::endpoint::Endpoint;
+use kage_wire::bytes::{find, latin1_decode};
+use kage_wire::endpoint::Endpoint;
 
 pub(crate) struct H2Request {
     pub(crate) headers: Vec<(Vec<u8>, Vec<u8>)>,

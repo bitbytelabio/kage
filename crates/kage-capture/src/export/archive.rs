@@ -11,7 +11,7 @@ use rusqlite::{ToSql, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{Error, Result};
-use crate::proxy::raw_tcp::write_blob_atomic;
+use crate::proxy::raw_tcp::{blob_file, blob_stored, write_blob_atomic};
 use crate::store::evidence::safe_legacy_dir;
 use crate::store::sqlite_pool::{
     DbError, TextBytes, TxGuard, row_bytes, row_opt_string, row_string,
@@ -70,6 +70,17 @@ pub struct ArchiveExchange {
     pub rewritten: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rewrite_rule_ids: Vec<i64>,
+    /// `exchanges.origin`; archives written before it restore as `proxy`.
+    #[serde(default = "default_origin")]
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent_id: String,
+}
+
+fn default_origin() -> String {
+    crate::origin::PROXY.to_owned()
 }
 
 fn is_false(b: &bool) -> bool {
@@ -96,6 +107,7 @@ fn de_b64<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
 impl Traffic {
     /// Writes an exact-host snapshot (`traffic.json` + `blobs/*.bin`) to `dir`.
     pub fn export_hosts(&self, hosts: &[String], dir: &Path) -> Result<i64> {
+        self.flush();
         if hosts.is_empty() {
             return Ok(0);
         }
@@ -116,7 +128,7 @@ impl Traffic {
 
         let placeholders = vec!["?"; unique.len()].join(",");
         let sql = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path\nFROM exchanges WHERE host IN ({placeholders}) ORDER BY ts,id"
+            "SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id\nFROM exchanges WHERE host IN ({placeholders}) ORDER BY ts,id"
         );
         let args: Vec<&dyn ToSql> = unique.iter().map(|h| h as &dyn ToSql).collect();
 
@@ -137,6 +149,9 @@ impl Traffic {
                         content_type: row_string(r, 7)?,
                         req_len: r.get(8)?,
                         resp_len: r.get(9)?,
+                        origin: row_string(r, 11)?,
+                        tag: row_string(r, 12)?,
+                        parent_id: row_string(r, 13)?,
                         ..ArchiveExchange::default()
                     },
                     row_string(r, 10)?,
@@ -200,8 +215,8 @@ impl Traffic {
         let mut blobs_list: Vec<String> = blobs_set.into_iter().collect();
         blobs_list.sort();
         for hash in &blobs_list {
-            let src = self.blob_path(hash)?;
-            let data = fs::read(src)?;
+            // Archives keep plaintext `.bin` blobs.
+            let data = self.read_blob(hash)?;
             write_file_0600(&dir.join("blobs").join(format!("{hash}.bin")), &data)?;
         }
 
@@ -248,19 +263,13 @@ impl Traffic {
             if sha256_hex(&data) != hash {
                 return Err(Error::BlobChecksumMismatch { hash });
             }
-            let dest = self
-                .dir
-                .join("_blobs")
-                .join("sha256")
-                .join(&hash[..2])
-                .join(format!("{hash}.bin"));
-            if !dest.exists() {
-                if let Some(parent) = dest.parent() {
-                    create_dir_0700(parent)?;
-                    enforce_mode_0700(parent)?;
-                    write_blob_atomic(parent, &dest, &hash, &data)?;
-                }
-            } else {
+            let bucket = self.dir.join("_blobs").join("sha256").join(&hash[..2]);
+            let dest = blob_file(&bucket, &hash);
+            if !blob_stored(&bucket, &hash) {
+                create_dir_0700(&bucket)?;
+                enforce_mode_0700(&bucket)?;
+                write_blob_atomic(&bucket, &dest, &hash, &data)?;
+            } else if dest.exists() {
                 let _ = enforce_mode_0600(&dest);
             }
         }
@@ -269,7 +278,7 @@ impl Traffic {
         let mut imported = 0i64;
         for item in snapshot.exchanges.unwrap_or_default() {
             let n = tx.exec(
-                "INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)\nVALUES(?,?,?,?,?,?,?,?,?,?,'')",
+                "INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?)",
                 params![
                     item.id,
                     item.ts,
@@ -280,7 +289,14 @@ impl Traffic {
                     item.status,
                     item.content_type,
                     item.req_len,
-                    item.resp_len
+                    item.resp_len,
+                    if item.origin.is_empty() {
+                        crate::origin::PROXY
+                    } else {
+                        item.origin.as_str()
+                    },
+                    item.tag,
+                    item.parent_id
                 ],
             )?;
             if n == 0 {

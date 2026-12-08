@@ -1,42 +1,42 @@
 //! HTTP/2 frame headers (RFC 9113 section 4.1) and the frames the client writes.
 
-pub(crate) const DATA: u8 = 0;
-pub(crate) const HEADERS: u8 = 1;
+pub const DATA: u8 = 0;
+pub const HEADERS: u8 = 1;
 // PRIORITY (2) frames are ignored.
-pub(crate) const RST_STREAM: u8 = 3;
-pub(crate) const SETTINGS: u8 = 4;
-pub(crate) const PUSH_PROMISE: u8 = 5;
-pub(crate) const PING: u8 = 6;
-pub(crate) const GOAWAY: u8 = 7;
-pub(crate) const WINDOW_UPDATE: u8 = 8;
-pub(crate) const CONTINUATION: u8 = 9;
+pub const RST_STREAM: u8 = 3;
+pub const SETTINGS: u8 = 4;
+pub const PUSH_PROMISE: u8 = 5;
+pub const PING: u8 = 6;
+pub const GOAWAY: u8 = 7;
+pub const WINDOW_UPDATE: u8 = 8;
+pub const CONTINUATION: u8 = 9;
 
-pub(crate) const END_STREAM: u8 = 0x1;
-pub(crate) const ACK: u8 = 0x1;
-pub(crate) const END_HEADERS: u8 = 0x4;
-pub(crate) const PADDED: u8 = 0x8;
-pub(crate) const PRIORITY_FLAG: u8 = 0x20;
+pub const END_STREAM: u8 = 0x1;
+pub const ACK: u8 = 0x1;
+pub const END_HEADERS: u8 = 0x4;
+pub const PADDED: u8 = 0x8;
+pub const PRIORITY_FLAG: u8 = 0x20;
 
-pub(crate) const SETTINGS_ENABLE_PUSH: u16 = 2;
-pub(crate) const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 3;
-pub(crate) const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 4;
-pub(crate) const SETTINGS_MAX_FRAME_SIZE: u16 = 5;
+pub const SETTINGS_ENABLE_PUSH: u16 = 2;
+pub const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 3;
+pub const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 4;
+pub const SETTINGS_MAX_FRAME_SIZE: u16 = 5;
 
-pub(crate) const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// A parsed frame; DATA and HEADERS payloads have padding and priority fields removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Frame {
-    pub(crate) kind: u8,
-    pub(crate) flags: u8,
-    pub(crate) stream: u32,
-    pub(crate) payload: Vec<u8>,
+pub struct Frame {
+    pub kind: u8,
+    pub flags: u8,
+    pub stream: u32,
+    pub payload: Vec<u8>,
     /// Payload length on the wire, padding included; flow control counts this.
-    pub(crate) wire_len: usize,
+    pub wire_len: usize,
 }
 
 impl Frame {
-    pub(crate) fn has(&self, flag: u8) -> bool {
+    pub fn has(&self, flag: u8) -> bool {
         self.flags & flag != 0
     }
 }
@@ -57,7 +57,7 @@ fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Takes one whole frame off the front of `buf`, if there is one.
-pub(crate) fn parse(buf: &mut Vec<u8>) -> Option<Frame> {
+pub fn parse(buf: &mut Vec<u8>) -> Option<Frame> {
     if buf.len() < 9 {
         return None;
     }
@@ -95,12 +95,12 @@ pub(crate) fn parse(buf: &mut Vec<u8>) -> Option<Frame> {
 }
 
 /// Payload length of the frame at the front of `buf`, once its header has arrived.
-pub(crate) fn next_len(buf: &[u8]) -> Option<usize> {
+pub fn next_len(buf: &[u8]) -> Option<usize> {
     let h = buf.get(..3)?;
     Some(usize::from(h[0]) << 16 | usize::from(h[1]) << 8 | usize::from(h[2]))
 }
 
-pub(crate) fn settings(values: &[(u16, u32)]) -> Vec<u8> {
+pub fn settings(values: &[(u16, u32)]) -> Vec<u8> {
     let mut payload = Vec::with_capacity(values.len() * 6);
     for (id, v) in values {
         payload.extend_from_slice(&id.to_be_bytes());
@@ -109,23 +109,23 @@ pub(crate) fn settings(values: &[(u16, u32)]) -> Vec<u8> {
     frame(SETTINGS, 0, 0, &payload)
 }
 
-pub(crate) fn settings_ack() -> Vec<u8> {
+pub fn settings_ack() -> Vec<u8> {
     frame(SETTINGS, ACK, 0, &[])
 }
 
-pub(crate) fn ping(payload: [u8; 8], ack: bool) -> Vec<u8> {
+pub fn ping(payload: [u8; 8], ack: bool) -> Vec<u8> {
     frame(PING, if ack { ACK } else { 0 }, 0, &payload)
 }
 
-pub(crate) fn window_update(stream: u32, inc: u32) -> Vec<u8> {
+pub fn window_update(stream: u32, inc: u32) -> Vec<u8> {
     frame(WINDOW_UPDATE, 0, stream, &(inc & 0x7fff_ffff).to_be_bytes())
 }
 
-pub(crate) fn rst_stream(stream: u32, code: u32) -> Vec<u8> {
+pub fn rst_stream(stream: u32, code: u32) -> Vec<u8> {
     frame(RST_STREAM, 0, stream, &code.to_be_bytes())
 }
 
-pub(crate) fn data(stream: u32, payload: &[u8], end_stream: bool) -> Vec<u8> {
+pub fn data(stream: u32, payload: &[u8], end_stream: bool) -> Vec<u8> {
     frame(
         DATA,
         if end_stream { END_STREAM } else { 0 },
@@ -135,7 +135,7 @@ pub(crate) fn data(stream: u32, payload: &[u8], end_stream: bool) -> Vec<u8> {
 }
 
 /// HEADERS plus as many CONTINUATION frames as `max_frame` requires, END_HEADERS on the last.
-pub(crate) fn headers(stream: u32, block: &[u8], end_stream: bool, max_frame: usize) -> Vec<u8> {
+pub fn headers(stream: u32, block: &[u8], end_stream: bool, max_frame: usize) -> Vec<u8> {
     let max_frame = max_frame.max(1);
     let mut out = Vec::with_capacity(block.len() + 9 * (1 + block.len() / max_frame));
     let mut chunks = block.chunks(max_frame).peekable();

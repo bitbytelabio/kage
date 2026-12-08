@@ -1,11 +1,11 @@
 //! Operator HTTP replay through the local MITM proxy, with the single-use
 //! `X-Kage-Replay-Nonce` registry that lets a replay bypass the rewrite rules.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use http::Uri;
@@ -27,17 +27,28 @@ pub const REPLAY_NONCE_HEADER: &str = "X-Kage-Replay-Nonce";
 /// Connect timeout of the replay client (to the local proxy).
 const REPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-static REPLAY_NONCES: LazyLock<Mutex<HashSet<String>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static REPLAY_NONCES: LazyLock<Mutex<HashMap<String, NonceInfo>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) fn register_replay_nonce() -> Result<String, ReplayError> {
+/// What a replay nonce tells the recording addon about its request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NonceInfo {
+    /// Skip rewrite rules and tamper hooks.
+    pub bypass_rules: bool,
+    /// `exchanges.origin` of the recorded exchange.
+    pub origin: String,
+    /// `exchanges.parent_id` of the recorded exchange.
+    pub parent_id: String,
+}
+
+pub(crate) fn register_replay_nonce(info: NonceInfo) -> Result<String, ReplayError> {
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|source| ReplayError::Nonce { source })?;
     let nonce = hex::encode(raw);
     REPLAY_NONCES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(nonce.clone());
+        .insert(nonce.clone(), info);
     Ok(nonce)
 }
 
@@ -48,9 +59,9 @@ pub(crate) fn delete_replay_nonce(nonce: &str) {
         .remove(nonce);
 }
 
-pub(crate) fn consume_replay_nonce(nonce: &str) -> bool {
+pub(crate) fn consume_replay_nonce(nonce: &str) -> Option<NonceInfo> {
     if nonce.is_empty() {
-        return false;
+        return None;
     }
     REPLAY_NONCES
         .lock()
@@ -82,13 +93,95 @@ pub struct ReplayHeader {
     pub value: String,
 }
 
-#[derive(Debug, Clone, Default)]
+/// How a replay reaches the target.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayMode {
+    /// Through the local recording proxy (rewrite rules and tamper hooks may apply).
+    #[default]
+    Proxy,
+    /// `Fingerprint` when the parent exchange has a recorded client fingerprint (https only),
+    /// else `Raw`.
+    Auto,
+    /// Direct, byte-faithful: the request goes out exactly as built or given.
+    Raw,
+    /// Direct, with the parent exchange's client TLS / HTTP/2 fingerprint.
+    Fingerprint,
+}
+
+impl ReplayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReplayMode::Proxy => "proxy",
+            ReplayMode::Auto => "auto",
+            ReplayMode::Raw => "raw",
+            ReplayMode::Fingerprint => "fingerprint",
+        }
+    }
+}
+
+/// HTTP version of a replay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplayHttp {
+    #[default]
+    #[serde(rename = "1.1")]
+    Http1,
+    #[serde(rename = "2")]
+    Http2,
+}
+
+/// Approves a persona's login macro before it is sent: given the macro's host and method,
+/// returns the resolver it is dialed with, or why it may not run.
+pub type MacroGate = Arc<dyn Fn(&str, &str) -> Result<kage_wire::Resolve, String> + Send + Sync>;
+
+#[derive(Clone, Default)]
 pub struct ReplayRequest {
     pub method: String,
     pub url: String,
     pub headers: Vec<ReplayHeader>,
     pub body: Vec<u8>,
     pub apply_rules: bool,
+    /// Transport; `apply_rules` forces [`ReplayMode::Proxy`].
+    pub mode: ReplayMode,
+    /// HTTP version to offer in raw mode (ALPN, or HTTP/2 prior knowledge over http).
+    pub http_version: Option<ReplayHttp>,
+    /// A verbatim HTTP/1 message sent instead of `method`/`headers`/`body` (raw and fingerprint
+    /// modes); `url` still names the target it is sent to.
+    pub raw: Option<Vec<u8>>,
+    /// Scope gate of direct modes: the addresses the target may be reached at.
+    pub resolve: Option<kage_wire::Resolve>,
+    /// Persona (registry key) the request is sent as: its headers and cookies replace the
+    /// request's, its jar learns the response, and a refresh-trigger status refreshes it
+    /// once and resends (only with `macro_gate`).
+    pub persona: Option<String>,
+    /// Gate of the persona's login macro; without one a refresh-trigger status is returned
+    /// as is.
+    pub macro_gate: Option<MacroGate>,
+    /// The exchange this replay derives from (`exchanges.parent_id`); empty if none.
+    pub parent_id: String,
+    /// Source tag the replay is attributed to (sent as the proxy password); empty if none.
+    pub tag: String,
+    /// `exchanges.origin` of the recorded replay; empty records `repeater`.
+    pub origin: String,
+}
+
+impl std::fmt::Debug for ReplayRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplayRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &self.headers)
+            .field("body_len", &self.body.len())
+            .field("apply_rules", &self.apply_rules)
+            .field("mode", &self.mode)
+            .field("http_version", &self.http_version)
+            .field("raw_len", &self.raw.as_ref().map(Vec::len))
+            .field("parent_id", &self.parent_id)
+            .field("tag", &self.tag)
+            .field("origin", &self.origin)
+            .field("persona", &self.persona)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +195,21 @@ pub struct ReplayResult {
     /// Response body bytes as read (capped like `raw`); not serialized.
     #[serde(skip)]
     pub body: Vec<u8>,
+    /// Id of the recorded exchange in direct modes; empty in proxy mode (recorded
+    /// asynchronously by the proxy) or when recording failed.
+    #[serde(default)]
+    pub exchange_id: String,
+    /// The transport actually used (`mode` on the wire).
+    #[serde(default, rename = "mode")]
+    pub mode_used: ReplayMode,
+    #[serde(default)]
+    pub http_version: ReplayHttp,
+    /// JA4 of the mirrored client hello in fingerprint mode.
+    #[serde(default)]
+    pub ja4: String,
+    /// The response bytes as received (HTTP/1) or synthesized (HTTP/2); not serialized.
+    #[serde(skip)]
+    pub raw_bytes: Vec<u8>,
 }
 
 fn is_replay_dropped(canonical: &str) -> bool {
@@ -142,6 +250,206 @@ impl Traffic {
     /// host, and redirects are returned rather than followed. Past `deadline` the replay fails
     /// with a "context deadline exceeded" error.
     pub async fn replay(
+        &self,
+        req: ReplayRequest,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ReplayResult, ReplayError> {
+        let Some(key) = req.persona.clone() else {
+            return self.replay_once(req, deadline).await;
+        };
+        let persona_err = |reason: &str| ReplayError::Persona {
+            key: key.clone(),
+            reason: reason.to_owned(),
+        };
+        let (_, generation) = self
+            .sessions
+            .snapshot(&key)
+            .ok_or_else(|| persona_err("not found"))?;
+        let url =
+            url::Url::parse(req.url.trim()).map_err(|source| InvalidReplay::ParseUrl { source })?;
+        let base = req.clone();
+        let mut sent = req;
+        self.apply_persona(&key, &url, &mut sent)?;
+        let res = self.replay_once(sent, deadline).await?;
+        self.learn_persona(&key, &url, &res);
+        let status = u16::try_from(res.status).unwrap_or(0);
+        let Some(gate) = base.macro_gate.clone() else {
+            return Ok(res);
+        };
+        if !self.sessions.refresh_on(&key).contains(&status)
+            || self.sessions.refresh_macro(&key).is_none()
+        {
+            return Ok(res);
+        }
+        if let Err(err) = self
+            .refresh_persona(&key, Some(gate), Some(generation), deadline)
+            .await
+        {
+            // The answer received is still the answer: a denial stays a denial.
+            tracing::warn!(persona = %key, err = %err, "[traffic] persona refresh failed");
+            return Ok(res);
+        }
+        let mut retry = base;
+        self.apply_persona(&key, &url, &mut retry)?;
+        let res = self.replay_once(retry, deadline).await?;
+        self.learn_persona(&key, &url, &res);
+        Ok(res)
+    }
+
+    /// Sends `req` as persona `key`: raw requests get its header lines, others its headers.
+    fn apply_persona(
+        &self,
+        key: &str,
+        url: &url::Url,
+        req: &mut ReplayRequest,
+    ) -> Result<(), ReplayError> {
+        let missing = || ReplayError::Persona {
+            key: key.to_owned(),
+            reason: "not found".to_owned(),
+        };
+        if let Some(raw) = &req.raw {
+            req.raw = Some(
+                self.sessions
+                    .apply_raw_h1(key, url.scheme(), raw)
+                    .ok_or_else(missing)?,
+            );
+            return Ok(());
+        }
+        let mut headers: Vec<(String, String)> =
+            req.headers.drain(..).map(|h| (h.name, h.value)).collect();
+        if !self.sessions.apply_headers(key, url, &mut headers) {
+            return Err(missing());
+        }
+        req.headers = headers
+            .into_iter()
+            .map(|(name, value)| ReplayHeader { name, value })
+            .collect();
+        Ok(())
+    }
+
+    fn learn_persona(&self, key: &str, url: &url::Url, res: &ReplayResult) {
+        let cookies: Vec<&str> = res
+            .headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+            .map(|h| h.value.as_str())
+            .collect();
+        if !cookies.is_empty() {
+            self.sessions.learn_response(key, url, &cookies);
+        }
+    }
+
+    /// Refreshes persona `key` by replaying its login macro and extracting the new
+    /// credentials, unless another refresh happened since `seen_generation` (`None`: refresh
+    /// now). Returns the persona's generation afterwards.
+    pub async fn refresh_persona(
+        &self,
+        key: &str,
+        gate: Option<MacroGate>,
+        seen_generation: Option<u64>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<u64, ReplayError> {
+        let persona_err = |reason: String| ReplayError::Persona {
+            key: key.to_owned(),
+            reason,
+        };
+        let seen = match seen_generation {
+            Some(g) => g,
+            None => {
+                self.sessions
+                    .snapshot(key)
+                    .ok_or_else(|| persona_err("not found".to_owned()))?
+                    .1
+            }
+        };
+        let mac = self
+            .sessions
+            .refresh_macro(key)
+            .ok_or_else(|| persona_err("no refresh macro".to_owned()))?;
+        self.sessions
+            .refresh(key, seen, |state| async move {
+                let view = self
+                    .scan_view(&mac.exchange_id, MACRO_MAX_BODY)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("macro exchange {} not found", mac.exchange_id))?;
+                let resolve = match &gate {
+                    Some(gate) => {
+                        let host = url::Url::parse(&view.url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        Some(gate(&host, &view.method)?)
+                    }
+                    None => None,
+                };
+                let headers = view
+                    .req_head
+                    .lines()
+                    .skip(1)
+                    .filter_map(|l| l.split_once(':'))
+                    .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
+                    .filter(|(n, _)| {
+                        !n.eq_ignore_ascii_case("content-length")
+                            && !n.eq_ignore_ascii_case("transfer-encoding")
+                    })
+                    .map(|(name, value)| ReplayHeader { name, value })
+                    .collect();
+                let res = self
+                    .replay_once(
+                        ReplayRequest {
+                            method: view.method.clone(),
+                            url: view.url.clone(),
+                            headers,
+                            body: view.req_body,
+                            mode: ReplayMode::Auto,
+                            parent_id: mac.exchange_id.clone(),
+                            origin: crate::origin::MACRO.to_owned(),
+                            resolve,
+                            ..ReplayRequest::default()
+                        },
+                        deadline,
+                    )
+                    .await
+                    .map_err(|e| format!("macro replay: {e}"))?;
+                let url = url::Url::parse(&view.url).map_err(|e| format!("macro url: {e}"))?;
+                let resp_headers: Vec<(String, String)> = res
+                    .headers
+                    .iter()
+                    .map(|h| (h.name.clone(), h.value.clone()))
+                    .collect();
+                let mut next = state;
+                let n =
+                    kage_session::extract(&resp_headers, &res.body, &mac.extract, &url, &mut next)?;
+                if n == 0 {
+                    return Err("refresh macro extracted nothing".to_owned());
+                }
+                Ok(next)
+            })
+            .await
+            .map_err(|e| persona_err(e.to_string()))
+    }
+
+    async fn replay_once(
+        &self,
+        req: ReplayRequest,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ReplayResult, ReplayError> {
+        let (mode, fp) = self.resolve_mode(&req)?;
+        match mode {
+            ReplayMode::Proxy => {
+                if req.raw.is_some() {
+                    return Err(InvalidReplay::RawNeedsDirect {
+                        mode: mode.as_str(),
+                    }
+                    .into());
+                }
+                self.replay_proxy(req, deadline).await
+            }
+            _ => self.send_direct(req, mode, fp, deadline).await,
+        }
+    }
+
+    async fn replay_proxy(
         &self,
         req: ReplayRequest,
         deadline: Option<tokio::time::Instant>,
@@ -244,12 +552,21 @@ impl Traffic {
         // reqwest sends a parsed URL, so the path is normalized as the WHATWG URL rules say.
         let url =
             Url::parse(&target.to_string()).map_err(|source| InvalidReplay::ParseUrl { source })?;
-        let client = self.replay_client()?;
+        let client = self.replay_client(&req.tag)?;
         let http_method = Method::from_bytes(method.as_bytes()).map_err(|_| invalid_method())?;
 
         let mut _nonce_guard = NonceGuard(None);
-        if !req.apply_rules && self.replay_recorded(scheme, &target_host) {
-            let nonce = register_replay_nonce()?;
+        if self.replay_recorded(scheme, &target_host) {
+            let origin = if req.origin.is_empty() {
+                crate::origin::REPEATER.to_owned()
+            } else {
+                req.origin.clone()
+            };
+            let nonce = register_replay_nonce(NonceInfo {
+                bypass_rules: !req.apply_rules,
+                origin,
+                parent_id: req.parent_id.clone(),
+            })?;
             let value = HeaderValue::from_str(&nonce)
                 .map_err(|source| ReplayError::NonceHeader { source })?;
             // REPLAY_NONCE_HEADER, lowercased as `HeaderName` requires.
@@ -331,13 +648,22 @@ impl Traffic {
             truncated,
             recorded: self.replay_recorded(scheme, &target_host),
             body: data,
+            exchange_id: String::new(),
+            mode_used: ReplayMode::Proxy,
+            http_version: if resp.version() == reqwest::Version::HTTP_2 {
+                ReplayHttp::Http2
+            } else {
+                ReplayHttp::Http1
+            },
+            ja4: String::new(),
+            raw_bytes: Vec::new(),
         })
     }
 
     /// The replay client: every request through the local proxy (a `0.0.0.0` listen address
     /// is dialed on loopback), trusting the proxy CA besides the platform roots, without
     /// transparent decompression, returning redirects instead of following them.
-    fn replay_client(&self) -> Result<reqwest::Client, ReplayError> {
+    fn replay_client(&self, tag: &str) -> Result<reqwest::Client, ReplayError> {
         let mut proxy_url = Url::parse(&self.proxy_addr())
             .map_err(|source| ReplayError::ProxyAddress { source })?;
         if proxy_url.host_str() == Some("0.0.0.0") {
@@ -361,9 +687,13 @@ impl Traffic {
         if certs.is_empty() {
             return Err(ReplayError::NoProxyCaCert { path: ca_path });
         }
-        let proxy = Proxy::all(proxy_url).map_err(|e| ReplayError::ProxyConfig {
+        let mut proxy = Proxy::all(proxy_url).map_err(|e| ReplayError::ProxyConfig {
             source: e.without_url(),
         })?;
+        if !tag.is_empty() {
+            // The recording addon attributes the exchange to the proxy password.
+            proxy = proxy.basic_auth("kage-tag", tag);
+        }
         reqwest::Client::builder()
             .proxy(proxy)
             .tls_certs_merge(certs)
@@ -376,4 +706,518 @@ impl Traffic {
                 source: e.without_url(),
             })
     }
+}
+
+/// Largest recorded body a login macro replays.
+const MACRO_MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// Default bound of a direct replay without a deadline.
+const DIRECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest dial of a direct replay.
+const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(feature = "browser-fingerprint")]
+type StoredClientFp = kage_mitm::ClientFingerprint;
+/// Without the `browser-fingerprint` feature no fingerprint is ever loaded.
+#[cfg(not(feature = "browser-fingerprint"))]
+type StoredClientFp = std::convert::Infallible;
+
+/// The request line, header fields and body of a direct replay as they go on the wire.
+struct WireRequest {
+    method: String,
+    bytes: Vec<u8>,
+    head_end: usize,
+}
+
+impl Traffic {
+    /// The client fingerprint recorded with exchange `id`.
+    #[cfg(feature = "browser-fingerprint")]
+    pub(crate) fn exchange_fingerprint(
+        &self,
+        id: &str,
+    ) -> crate::error::Result<Option<StoredClientFp>> {
+        use crate::store::sqlite_pool::{DbError, row_bytes, row_string};
+        if id.is_empty() {
+            return Ok(None);
+        }
+        self.flush();
+        let row = self.db.query_row(
+            "SELECT f.raw_hello,f.ja4,f.h2_spec,f.akamai FROM exchanges e JOIN client_fingerprints f ON f.id=e.fp_id WHERE e.id=?",
+            rusqlite::params![id],
+            |r| {
+                Ok(kage_mitm::ClientFingerprint {
+                    raw_hello: row_bytes(r, 0)?,
+                    ja4: row_string(r, 1)?,
+                    h2_spec: Some(row_string(r, 2)?).filter(|s| !s.is_empty()),
+                    akamai: row_string(r, 3)?,
+                })
+            },
+        );
+        match row {
+            Ok(fp) => Ok(Some(fp)),
+            Err(DbError::NoRows) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    #[cfg(not(feature = "browser-fingerprint"))]
+    pub(crate) fn exchange_fingerprint(
+        &self,
+        _id: &str,
+    ) -> crate::error::Result<Option<StoredClientFp>> {
+        Ok(None)
+    }
+
+    /// The transport of `req` and, for fingerprint mode, the parent's fingerprint.
+    // Without the feature the fingerprint type is uninhabited.
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unreachable_code))]
+    fn resolve_mode(
+        &self,
+        req: &ReplayRequest,
+    ) -> Result<(ReplayMode, Option<StoredClientFp>), ReplayError> {
+        if req.apply_rules {
+            return Ok((ReplayMode::Proxy, None));
+        }
+        let https = req.url.trim().to_ascii_lowercase().starts_with("https://");
+        let load = || {
+            if !https {
+                return None;
+            }
+            self.exchange_fingerprint(&req.parent_id)
+                .unwrap_or_else(|err| {
+                    tracing::warn!(err = %err, "[traffic] loading the parent fingerprint failed");
+                    None
+                })
+        };
+        match req.mode {
+            ReplayMode::Proxy => Ok((ReplayMode::Proxy, None)),
+            ReplayMode::Raw => Ok((ReplayMode::Raw, None)),
+            ReplayMode::Auto => Ok(match load() {
+                Some(fp) => (ReplayMode::Fingerprint, Some(fp)),
+                None => (ReplayMode::Raw, None),
+            }),
+            ReplayMode::Fingerprint => match load() {
+                Some(fp) => Ok((ReplayMode::Fingerprint, Some(fp))),
+                None => Err(ReplayError::FingerprintUnavailable {
+                    exchange_id: req.parent_id.clone(),
+                }),
+            },
+        }
+    }
+
+    /// Sends `req` straight to the target (no proxy, no rules) and records the exchange.
+    async fn send_direct(
+        &self,
+        req: ReplayRequest,
+        mode: ReplayMode,
+        fp: Option<StoredClientFp>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ReplayResult, ReplayError> {
+        let target: Uri = req
+            .url
+            .trim()
+            .parse()
+            .map_err(|source| InvalidReplay::InvalidUri { source })?;
+        let scheme = target.scheme_str().unwrap_or("").to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return Err(InvalidReplay::NotHttp.into());
+        }
+        let authority = uri_host_port(&target).to_owned();
+        if authority.is_empty() || uri_hostname(&target).is_empty() {
+            return Err(InvalidReplay::NoHost.into());
+        }
+        if target.authority().is_some_and(|a| a.as_str().contains('@')) {
+            return Err(InvalidReplay::UserInfo.into());
+        }
+        let wire = build_wire_request(&req, &target, &authority)?;
+        let fail = |source: ReplayFailure| ReplayError::Failed {
+            method: wire.method.clone(),
+            target: target.to_string(),
+            source,
+        };
+        let wire_fail = |e: kage_wire::WireError| match e {
+            kage_wire::WireError::Timeout => fail(ReplayFailure::Timeout),
+            other => fail(ReplayFailure::Wire(other.to_string())),
+        };
+        let ep = kage_wire::Endpoint::parse(&format!("{scheme}://{authority}")).map_err(|e| {
+            InvalidReplay::RawRequest {
+                reason: e.to_string(),
+            }
+        })?;
+        let budget = deadline.map_or(DIRECT_TIMEOUT, |d| {
+            d.saturating_duration_since(tokio::time::Instant::now())
+        });
+        let start = Instant::now();
+        let upstream = self
+            .upstream
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let io = kage_wire::dial(
+            &ep,
+            req.resolve.as_ref(),
+            upstream.as_ref(),
+            budget.min(DIRECT_DIAL_TIMEOUT),
+        )
+        .await
+        .map_err(wire_fail)?;
+        let host = uri_hostname(&target).to_owned();
+        let want_h2 = req.http_version == Some(ReplayHttp::Http2);
+        let mut ja4 = String::new();
+        let (io, h2) = if scheme == "https" {
+            let (io, alpn) = match &fp {
+                Some(fp) => {
+                    ja4 = fp_ja4(fp);
+                    fp_tls(io, fp, &host)
+                        .await
+                        .map_err(|e| fail(ReplayFailure::Wire(e)))?
+                }
+                None => {
+                    let alpn: &[&[u8]] = if want_h2 { &[b"h2"] } else { &[b"http/1.1"] };
+                    kage_wire::tls_rustls(io, &host, alpn, false)
+                        .await
+                        .map_err(wire_fail)?
+                }
+            };
+            (io, alpn.as_deref() == Some(b"h2"))
+        } else {
+            // Plain http: HTTP/2 only with prior knowledge, when asked.
+            (io, want_h2 && fp.is_none())
+        };
+
+        let remaining = || {
+            budget
+                .saturating_sub(start.elapsed())
+                .max(Duration::from_millis(1))
+        };
+        let body = &wire.bytes[wire.head_end..];
+        let (status, resp_headers, resp_body, raw_bytes, truncated, http_version) = if h2 {
+            let (fields, _) = kage_wire::h1_to_h2_fields(&wire.bytes, &scheme, &authority)
+                .map_err(|e| InvalidReplay::RawRequest {
+                    reason: e.to_string(),
+                })?;
+            let (status, headers, data, truncated) = match &fp {
+                Some(fp) => fp_h2_send(io, fp, &fields, body, remaining())
+                    .await
+                    .map_err(|e| fail(ReplayFailure::Wire(e)))?,
+                None => {
+                    let r = kage_wire::send_h2(io, &fields, body, remaining(), MAX_REPLAY_RESPONSE)
+                        .await
+                        .map_err(wire_fail)?;
+                    (r.status, r.headers, r.body, r.truncated)
+                }
+            };
+            let mut raw = format!("HTTP/2 {status}\r\n");
+            for (n, v) in &headers {
+                let _ = write!(raw, "{n}: {v}\r\n");
+            }
+            raw.push_str("\r\n");
+            let mut raw = raw.into_bytes();
+            raw.extend_from_slice(&data);
+            (status, headers, data, raw, truncated, ReplayHttp::Http2)
+        } else {
+            let head_request = wire.method.eq_ignore_ascii_case("HEAD");
+            let r = kage_wire::send_h1(
+                io,
+                &wire.bytes,
+                head_request,
+                remaining(),
+                MAX_REPLAY_RESPONSE,
+            )
+            .await
+            .map_err(wire_fail)?;
+            (
+                r.status,
+                r.headers,
+                r.body,
+                r.raw,
+                r.truncated,
+                ReplayHttp::Http1,
+            )
+        };
+        let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+
+        let exchange_id =
+            self.record_direct(&req, &wire, &target, status, &resp_headers, &resp_body);
+        Ok(ReplayResult {
+            status: i32::from(status),
+            headers: resp_headers
+                .iter()
+                .map(|(n, v)| ReplayHeader {
+                    name: n.clone(),
+                    value: v.clone(),
+                })
+                .collect(),
+            raw: String::from_utf8_lossy(&raw_bytes).into_owned(),
+            duration_ms,
+            truncated,
+            recorded: !exchange_id.is_empty(),
+            body: resp_body,
+            exchange_id,
+            mode_used: mode,
+            http_version,
+            ja4,
+            raw_bytes,
+        })
+    }
+
+    /// Records a direct replay; returns its id, or `""` when recording failed (logged).
+    fn record_direct(
+        &self,
+        req: &ReplayRequest,
+        wire: &WireRequest,
+        target: &Uri,
+        status: u16,
+        resp_headers: &[(String, String)],
+        resp_body: &[u8],
+    ) -> String {
+        let head = &wire.bytes[..wire.head_end];
+        let request_headers = kage_wire::http1::split_message(&wire.bytes)
+            .map(|(_, fields, _)| {
+                fields
+                    .into_iter()
+                    .map(|(n, v)| {
+                        (
+                            String::from_utf8_lossy(n).into_owned(),
+                            String::from_utf8_lossy(v).into_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let head_text = String::from_utf8_lossy(head.strip_suffix(b"\r\n").unwrap_or(head))
+            .replace("\r\n", "\n");
+        let origin = if req.origin.is_empty() {
+            crate::origin::REPEATER.to_owned()
+        } else {
+            req.origin.clone()
+        };
+        let res = self.record_raw(crate::RawExchange {
+            method: wire.method.clone(),
+            url: target.to_string(),
+            status: i32::from(status),
+            request_headers,
+            request_body: wire.bytes[wire.head_end..].to_vec(),
+            // The body is stored decoded.
+            response_headers: resp_headers
+                .iter()
+                .filter(|(n, _)| {
+                    !n.eq_ignore_ascii_case("content-encoding")
+                        && !n.eq_ignore_ascii_case("transfer-encoding")
+                })
+                .cloned()
+                .collect(),
+            response_body: resp_body.to_vec(),
+            origin,
+            tag: req.tag.clone(),
+            parent_id: req.parent_id.clone(),
+            request_head_raw: Some(head_text),
+        });
+        res.unwrap_or_else(|err| {
+            tracing::warn!(err = %err, "[traffic] failed to record a direct replay");
+            String::new()
+        })
+    }
+}
+
+/// The bytes a direct replay sends: `req.raw` as given, or a request built from the method,
+/// URL, headers (in order, names as given) and body.
+fn build_wire_request(
+    req: &ReplayRequest,
+    target: &Uri,
+    authority: &str,
+) -> Result<WireRequest, ReplayError> {
+    let raw_err = |reason: &str| InvalidReplay::RawRequest {
+        reason: reason.to_owned(),
+    };
+    if let Some(raw) = &req.raw {
+        if raw.len() > MAX_REPLAY_BODY + 64 * 1024 {
+            return Err(ReplayError::BodyTooLarge { len: raw.len() });
+        }
+        let (start, _, head_end) = kage_wire::http1::split_message(raw)
+            .ok_or_else(|| raw_err("no blank line ends the request head"))?;
+        let method = start
+            .split(|&b| b == b' ')
+            .next()
+            .map(|m| String::from_utf8_lossy(m).into_owned())
+            .unwrap_or_default();
+        if method.is_empty() || method.eq_ignore_ascii_case("CONNECT") {
+            return Err(InvalidReplay::MissingMethod.into());
+        }
+        return Ok(WireRequest {
+            method,
+            bytes: raw.clone(),
+            head_end,
+        });
+    }
+    let method = req.method.trim();
+    if method.is_empty() || method.eq_ignore_ascii_case("CONNECT") {
+        return Err(InvalidReplay::MissingMethod.into());
+    }
+    if !valid_header_name(method) {
+        return Err(InvalidReplay::InvalidMethod {
+            method: method.to_owned(),
+        }
+        .into());
+    }
+    if req.body.len() > MAX_REPLAY_BODY {
+        return Err(ReplayError::BodyTooLarge {
+            len: req.body.len(),
+        });
+    }
+    if req.headers.len() > MAX_REPLAY_HEADERS {
+        return Err(InvalidReplay::TooManyHeaders {
+            count: req.headers.len(),
+        }
+        .into());
+    }
+    for h in &req.headers {
+        if !valid_header_name(&h.name) {
+            return Err(InvalidReplay::InvalidHeaderName {
+                name: h.name.clone(),
+            }
+            .into());
+        }
+        if h.value.contains(['\r', '\n', '\0']) {
+            return Err(InvalidReplay::HeaderLineBreak {
+                name: h.name.clone(),
+            }
+            .into());
+        }
+    }
+    let path = target.path_and_query().map_or("/", |p| p.as_str());
+    let mut head = format!("{method} {path} HTTP/1.1\r\n");
+    let is = |h: &ReplayHeader, name: &str| h.name.eq_ignore_ascii_case(name);
+    match req.headers.iter().find(|h| is(h, "host")) {
+        Some(h) => {
+            let _ = write!(head, "{}: {}\r\n", h.name, h.value);
+        }
+        None => {
+            let _ = write!(head, "Host: {authority}\r\n");
+        }
+    }
+    let mut host_written = false;
+    for h in &req.headers {
+        if is(h, "host") && !host_written {
+            host_written = true;
+            continue;
+        }
+        let _ = write!(head, "{}: {}\r\n", h.name, h.value);
+    }
+    let framed = req
+        .headers
+        .iter()
+        .any(|h| is(h, "content-length") || is(h, "transfer-encoding"));
+    if !req.body.is_empty() && !framed {
+        let _ = write!(head, "Content-Length: {}\r\n", req.body.len());
+    }
+    head.push_str("\r\n");
+    let head_end = head.len();
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(&req.body);
+    Ok(WireRequest {
+        method: method.to_owned(),
+        bytes,
+        head_end,
+    })
+}
+
+#[cfg(feature = "browser-fingerprint")]
+fn fp_ja4(fp: &StoredClientFp) -> String {
+    fp.ja4.clone()
+}
+
+#[cfg(not(feature = "browser-fingerprint"))]
+fn fp_ja4(fp: &StoredClientFp) -> String {
+    match *fp {}
+}
+
+#[cfg(feature = "browser-fingerprint")]
+async fn fp_tls(
+    io: kage_mitm::BoxUpstreamIo,
+    fp: &StoredClientFp,
+    host: &str,
+) -> Result<(kage_mitm::BoxUpstreamIo, Option<Vec<u8>>), String> {
+    kage_mitm::connect_fingerprinted_tls(io, fp, host, true)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "browser-fingerprint"))]
+async fn fp_tls(
+    _io: kage_mitm::BoxUpstreamIo,
+    fp: &StoredClientFp,
+    _host: &str,
+) -> Result<(kage_mitm::BoxUpstreamIo, Option<Vec<u8>>), String> {
+    match *fp {}
+}
+
+/// Status, headers, body and truncation of a fingerprinted HTTP/2 send.
+type H2Outcome = (u16, Vec<(String, String)>, Vec<u8>, bool);
+
+#[cfg(feature = "browser-fingerprint")]
+async fn fp_h2_send(
+    io: kage_mitm::BoxUpstreamIo,
+    fp: &StoredClientFp,
+    fields: &[(Vec<u8>, Vec<u8>)],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<H2Outcome, String> {
+    let field = |name: &[u8]| {
+        fields
+            .iter()
+            .find(|(n, _)| n.as_slice() == name)
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .unwrap_or_default()
+    };
+    let uri = format!(
+        "{}://{}{}",
+        field(b":scheme"),
+        field(b":authority"),
+        field(b":path")
+    );
+    let mut b = http::Request::builder()
+        .method(field(b":method").as_str())
+        .uri(uri);
+    for (n, v) in fields.iter().filter(|(n, _)| !n.starts_with(b":")) {
+        b = b.header(n.as_slice(), v.as_slice());
+    }
+    let req = b
+        .body(bytes::Bytes::copy_from_slice(body))
+        .map_err(|e| format!("request: {e}"))?;
+    let (parts, data, truncated) = tokio::time::timeout(
+        timeout,
+        kage_mitm::fingerprinted_h2_send(io, fp, req, MAX_REPLAY_RESPONSE),
+    )
+    .await
+    .map_err(|_| "context deadline exceeded".to_owned())?
+    .map_err(|e| e.to_string())?;
+    let headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .map(|(n, v)| {
+            (
+                n.as_str().to_owned(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let mut head = format!("HTTP/2 {}\r\n", parts.status.as_u16()).into_bytes();
+    for (n, v) in &headers {
+        head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
+    }
+    head.extend_from_slice(b"\r\n");
+    let data = kage_wire::http1::decode_body(&head, data);
+    Ok((parts.status.as_u16(), headers, data, truncated))
+}
+
+#[cfg(not(feature = "browser-fingerprint"))]
+async fn fp_h2_send(
+    _io: kage_mitm::BoxUpstreamIo,
+    fp: &StoredClientFp,
+    _fields: &[(Vec<u8>, Vec<u8>)],
+    _body: &[u8],
+    _timeout: Duration,
+) -> Result<H2Outcome, String> {
+    match *fp {}
 }

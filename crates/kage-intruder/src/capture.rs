@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use kage_capture::ExternalExchange;
 
-use crate::http1::split_message;
 use crate::record::TableRow;
+use kage_wire::http1::split_message;
 
 fn headers(fields: &[(&[u8], &[u8])]) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();

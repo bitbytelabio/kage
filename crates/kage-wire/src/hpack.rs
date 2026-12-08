@@ -17,7 +17,7 @@ fn integer(mut value: usize, out: &mut Vec<u8>) {
     out.push(value as u8);
 }
 
-pub(crate) fn encode<N: AsRef<[u8]>, V: AsRef<[u8]>>(headers: &[(N, V)]) -> Vec<u8> {
+pub fn encode<N: AsRef<[u8]>, V: AsRef<[u8]>>(headers: &[(N, V)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, value) in headers {
         let (name, value) = (name.as_ref(), value.as_ref());

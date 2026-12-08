@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use crate::bytes::{find, push_wire};
+use kage_wire::bytes::{find, push_wire};
 
 /// Upstream `Utils.normalizeLineEndings`: a request without any `\r\n` gets every `\n`
 /// replaced by `\r\n`. Returns whether anything changed.

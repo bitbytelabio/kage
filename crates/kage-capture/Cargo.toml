@@ -12,6 +12,7 @@ description = "kage capture proxy: MITM recording, SQLite/FTS5 index, blobs, HAR
 browser-fingerprint = ["kage-mitm/browser-fingerprint"]
 
 [dependencies]
+arc-swap = { workspace = true }
 base64 = { workspace = true }
 brotli-decompressor = { workspace = true }
 bytes = { workspace = true }
@@ -30,6 +31,8 @@ kage-http = { workspace = true }
 kage-mitm = { workspace = true }
 kage-rewrite = { workspace = true }
 kage-scope = { workspace = true }
+kage-session = { workspace = true }
+kage-wire = { workspace = true }
 pem = { workspace = true }
 percent-encoding = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
@@ -50,6 +53,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
+zstd = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["net", "socket"] }

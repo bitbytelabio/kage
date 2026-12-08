@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kage_intruder::{
-    CancellationToken, CheckRequest, Error, Limits, LogSink, OpenFile, Resolve, RunConfig,
-    RunOutcome, run,
+    CancellationToken, CheckRequest, Error, Limits, LogSink, OpenFile, Resolve, RewriteRequest,
+    RunConfig, RunOutcome, run,
 };
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -730,4 +730,43 @@ async fn limits_cap_randstr_len() {
     .await
     .unwrap();
     assert_eq!(out.script_error, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrite_request_applies_before_check() {
+    let srv = serve(Opts::default()).await;
+    let checked = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let seen = Arc::clone(&checked);
+    let check: CheckRequest = Arc::new(move |_, req| {
+        seen.lock().expect("check log").push(req.to_vec());
+        Ok(())
+    });
+    let rewrite: RewriteRequest = Arc::new(|scheme, req| {
+        assert_eq!(scheme, "http");
+        let at = req
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("no head")?;
+        let mut out = req[..at + 2].to_vec();
+        out.extend_from_slice(b"X-Persona: admin\r\n");
+        out.extend_from_slice(&req[at + 2..]);
+        Ok(out)
+    });
+    let base = RunConfig {
+        check_request: Some(check),
+        rewrite_request: Some(rewrite),
+        ..RunConfig::default()
+    };
+    let out = run_with(THREE, srv.endpoint("http"), base).await.unwrap();
+    assert_eq!(out.rows.len(), 3);
+    assert!(
+        out.rows
+            .iter()
+            .all(|r| r.request.contains("X-Persona: admin\r\n\r\n")),
+        "{:?}",
+        out.rows
+    );
+    let checked = checked.lock().expect("check log");
+    assert_eq!(checked.len(), 3);
+    assert!(checked.iter().all(|r| r.windows(9).any(|w| w == b"X-Persona")));
 }

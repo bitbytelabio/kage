@@ -4,8 +4,8 @@ use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 
-use crate::bytes::latin1_decode;
-use crate::http1::{skip_interim, status_code};
+use kage_wire::bytes::latin1_decode;
+use kage_wire::http1::{skip_interim, status_code};
 
 /// Response attributes computed once per response.
 #[derive(Debug, Default, Clone, Copy)]

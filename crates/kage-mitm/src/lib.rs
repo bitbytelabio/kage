@@ -30,8 +30,15 @@ pub use detect::{
     is_websocket_plain, proto_string, uri_addr, uri_host_port, uri_hostname, url_addr,
     url_hostname,
 };
-pub use entry::{InterceptRequestInfo, Proxy, ProxyOptions, ShouldInterceptFn};
+pub use entry::{
+    InterceptRequestInfo, Proxy, ProxyOptions, ShouldInterceptFn, TUNNEL_PEEK_TIMEOUT,
+    TunnelOutcome,
+};
 pub use error::{CaError, ProxyError, ProxyErrorKind};
+#[cfg(feature = "browser-fingerprint")]
+pub use fingerprint::public::{
+    ClientFingerprint, connect_fingerprinted_tls, fingerprinted_h2_send,
+};
 pub use flow::{
     Flow, FlowDone, FlowRequest, FlowResponse, Headers, RawRequestInfo, SseData, SseEvent,
     WebSocketData, WebSocketMessage,

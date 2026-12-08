@@ -293,6 +293,12 @@ pub enum ReplayError {
     ProxyCaCert { source: reqwest::Error },
     #[error("replay client: {}", chain(.source))]
     BuildClient { source: reqwest::Error },
+    /// Fingerprint mode needs the client fingerprint of the parent exchange.
+    #[error("no client TLS fingerprint recorded for exchange {exchange_id:?}")]
+    FingerprintUnavailable { exchange_id: String },
+    /// Persona refresh failed (no macro, the macro failed, or nothing was extracted).
+    #[error("persona {key}: {reason}")]
+    Persona { key: String, reason: String },
 }
 
 /// Why a replay request was rejected (rendered after `invalid replay request: `).
@@ -329,6 +335,10 @@ pub enum InvalidReplay {
     InvalidHeaderValue { name: String },
     #[error("invalid Host {host:?}")]
     InvalidHost { host: String },
+    #[error("raw request: {reason}")]
+    RawRequest { reason: String },
+    #[error("mode {mode} cannot send a raw request")]
+    RawNeedsDirect { mode: &'static str },
 }
 
 /// How sending a replay or reading its response failed.
@@ -343,6 +353,9 @@ pub enum ReplayFailure {
     ReadTimeout,
     #[error("reading response: {}", chain(.0))]
     Read(#[source] reqwest::Error),
+    /// A direct (raw or fingerprint) send failed.
+    #[error("{0}")]
+    Wire(String),
 }
 
 /// The error and its source chain on one line (build it from `without_url()` errors).

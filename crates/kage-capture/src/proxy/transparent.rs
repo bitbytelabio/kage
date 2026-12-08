@@ -9,7 +9,6 @@ use std::time::{Duration, SystemTime};
 use crate::net::{BoxConn, CancellationToken, DialFn, direct_dialer};
 use crate::pace::Pacer;
 use crate::proxy::pace::governed_dial;
-use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::{Semaphore, watch};
 use tracing::error;
@@ -19,9 +18,11 @@ use crate::proxy::raw_tcp::RawTcpCapture;
 use crate::proxy::socks5::{
     DEFAULT_SOCKS5_DIAL_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT, DEFAULT_SOCKS5_IDLE_TIMEOUT,
     DEFAULT_SOCKS5_MAX_BYTES_PER_DIR, DEFAULT_SOCKS5_MAX_CONCURRENT, DEFAULT_SOCKS5_PACE_TIMEOUT,
-    DEFAULT_SOCKS5_PREVIEW_BYTES, normalize_bind_addr, relay_half, wait_stop,
+    DEFAULT_SOCKS5_PREVIEW_BYTES, Relay, mitm_proxy, normalize_bind_addr, tunnel_or_relay,
+    wait_stop,
 };
 use crate::store::{Traffic, join_host_port, split_host_port_strict};
+use kage_mitm::Headers;
 
 pub const DEFAULT_TRANSPARENT_TCP_ADDR: &str = "127.0.0.1:1081";
 pub(crate) const AF_INET: u16 = 2;
@@ -36,7 +37,7 @@ const TRANSPARENT_TCP_SUPPORTED: bool = false;
 pub type OrigDstFn =
     Arc<dyn Fn(&TcpStream) -> Result<(Ipv4Addr, i32), TransparentTcpError> + Send + Sync>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TransparentTcpConfig {
     pub addr: String,
     pub max_concurrent: usize,
@@ -48,6 +49,27 @@ pub struct TransparentTcpConfig {
     pub pace_timeout: Duration,
     pub dial_context: Option<DialFn>,
     pub orig_dst: Option<OrigDstFn>,
+    /// Serves redirected connections through the MITM proxy: TLS and HTTP/1 are recorded as
+    /// exchanges, anything else as a raw stream. Default `true`.
+    pub mitm: bool,
+}
+
+impl Default for TransparentTcpConfig {
+    fn default() -> Self {
+        Self {
+            addr: String::new(),
+            max_concurrent: 0,
+            max_bytes_per_dir: 0,
+            preview_bytes: 0,
+            idle_timeout: Duration::ZERO,
+            handshake_timeout: Duration::ZERO,
+            dial_timeout: Duration::ZERO,
+            pace_timeout: Duration::ZERO,
+            dial_context: None,
+            orig_dst: None,
+            mitm: true,
+        }
+    }
 }
 
 impl TransparentTcpConfig {
@@ -323,26 +345,28 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     };
 
     let started_at = SystemTime::now();
-    let max_bytes = srv.cfg.max_bytes_per_dir;
-    let idle = srv.cfg.idle_timeout;
-
-    let (mut cli_r, mut cli_w) = client.into_split();
-    let (mut up_r, mut up_w) = tokio::io::split(upstream);
-
-    let c2s_stop = srv.subscribe_stop();
-    let s2c_stop = srv.subscribe_stop();
-    let c2s_fut = async move {
-        let cap = relay_half(&mut up_w, &mut cli_r, max_bytes, idle, c2s_stop).await;
-        let _ = up_w.shutdown().await;
-        cap
+    let Ok(remote) = client.peer_addr() else {
+        return;
     };
-    let s2c_fut = async move {
-        let cap = relay_half(&mut cli_w, &mut up_r, max_bytes, idle, s2c_stop).await;
-        let _ = cli_w.shutdown().await;
-        cap
+    let relay = Relay {
+        max_bytes: srv.cfg.max_bytes_per_dir,
+        idle: srv.cfg.idle_timeout,
+        stops: [srv.subscribe_stop(), srv.subscribe_stop()],
     };
-
-    let (c2s_cap, s2c_cap) = tokio::join!(c2s_fut, s2c_fut);
+    let proxy = mitm_proxy(&srv.t, srv.cfg.mitm);
+    let Some((c2s_cap, s2c_cap)) = tunnel_or_relay(
+        proxy,
+        client,
+        remote,
+        target_addr.clone(),
+        Headers::new(),
+        upstream,
+        relay,
+    )
+    .await
+    else {
+        return;
+    };
     let ended_at = SystemTime::now();
 
     if let Some(t) = srv.t.upgrade()

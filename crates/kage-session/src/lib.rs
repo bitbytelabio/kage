@@ -1,0 +1,793 @@
+//! Personas: named identities (headers plus a cookie jar) applied to replayed, intruder and
+//! authorization-matrix requests. A persona learns from the traffic bound to it and refreshes
+//! itself with a login macro, once per expiry however many requests notice it
+//! (singleflight).
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+/// Statuses that trigger a refresh when a persona sets none.
+pub const DEFAULT_REFRESH_ON: [u16; 3] = [401, 419, 440];
+
+/// One cookie of a persona's jar (RFC 6265 storage model, simplified).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionCookie {
+    pub name: String,
+    pub value: String,
+    /// Lowercase domain without a leading dot.
+    pub domain: String,
+    /// Sent to `domain` only, not its subdomains.
+    pub host_only: bool,
+    pub path: String,
+    pub secure: bool,
+    /// Unix seconds; `None` for a session cookie.
+    pub expires: Option<i64>,
+}
+
+/// What a persona sends: extra headers and cookies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonaState {
+    pub headers: Vec<(String, String)>,
+    pub cookies: Vec<SessionCookie>,
+}
+
+/// A login macro: a recorded exchange replayed to refresh the persona, and where its new
+/// credentials are read from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshMacro {
+    pub exchange_id: String,
+    pub extract: Vec<Extraction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extraction {
+    pub from: ExtractFrom,
+    pub to: ExtractTo,
+}
+
+/// Where a value is read from in the macro's response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExtractFrom {
+    /// A `Set-Cookie` of that name.
+    SetCookie { name: String },
+    /// A response header.
+    Header { name: String },
+    /// Capture group 1 of a regex over the body.
+    BodyRegex { pattern: String },
+    /// A JSON pointer (`/data/token`) into the body.
+    JsonPointer { pointer: String },
+}
+
+/// Where an extracted value goes in the persona.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExtractTo {
+    /// A host-only cookie for the macro's host.
+    Cookie { name: String },
+    /// A header; `{}` in `template` is replaced by the value.
+    Header {
+        name: String,
+        #[serde(default = "default_template")]
+        template: String,
+    },
+}
+
+fn default_template() -> String {
+    "{}".to_owned()
+}
+
+/// A persona as stored by the embedder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Persona {
+    pub key: String,
+    pub state: PersonaState,
+    pub refresh: Option<RefreshMacro>,
+    /// Statuses that trigger a refresh; empty means [`DEFAULT_REFRESH_ON`].
+    pub refresh_on_status: Vec<u16>,
+    /// Refreshes so far (kept across restarts by the embedder).
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SessionError {
+    #[error("persona {0:?} not found")]
+    NotFound(String),
+    #[error("persona {key:?} refresh failed: {reason}")]
+    Refresh { key: String, reason: String },
+}
+
+struct Slot {
+    state: RwLock<PersonaState>,
+    refresh: Option<RefreshMacro>,
+    refresh_on: Vec<u16>,
+    generation: AtomicU64,
+    gate: tokio::sync::Mutex<()>,
+    dirty: AtomicBool,
+}
+
+/// The personas of a process, keyed by the embedder (`t<task>/<name>`), plus which capture
+/// source tags they learn from.
+#[derive(Default)]
+pub struct Registry {
+    inner: RwLock<HashMap<String, Arc<Slot>>>,
+    tags: RwLock<HashMap<String, String>>,
+}
+
+impl std::fmt::Debug for Registry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registry")
+            .field("personas", &self.read().len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Arc<Slot>>> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn slot(&self, key: &str) -> Option<Arc<Slot>> {
+        self.read().get(key).cloned()
+    }
+
+    /// Adds or replaces a persona.
+    pub fn upsert(&self, p: Persona) {
+        let slot = Arc::new(Slot {
+            state: RwLock::new(p.state),
+            refresh: p.refresh,
+            refresh_on: p.refresh_on_status,
+            generation: AtomicU64::new(p.generation),
+            gate: tokio::sync::Mutex::new(()),
+            dirty: AtomicBool::new(false),
+        });
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p.key, slot);
+    }
+
+    pub fn remove(&self, key: &str) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        self.unbind_key(key);
+    }
+
+    /// Removes every persona whose key starts with `prefix`, and their tag bindings.
+    pub fn remove_prefix(&self, prefix: &str) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| !k.starts_with(prefix));
+        self.tags
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, k| !k.starts_with(prefix));
+    }
+
+    /// The persona's state and generation.
+    pub fn snapshot(&self, key: &str) -> Option<(PersonaState, u64)> {
+        let slot = self.slot(key)?;
+        let state = slot.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        Some((state, slot.generation.load(Ordering::Acquire)))
+    }
+
+    /// Makes the traffic of capture source `tag` teach persona `key` (one persona per tag).
+    pub fn bind_tag(&self, tag: &str, key: &str) {
+        self.tags
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tag.to_owned(), key.to_owned());
+    }
+
+    /// Stops every tag from teaching persona `key`.
+    pub fn unbind_key(&self, key: &str) {
+        self.tags
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, k| k != key);
+    }
+
+    /// The persona capture source `tag` teaches.
+    pub fn key_for_tag(&self, tag: &str) -> Option<String> {
+        self.tags
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tag)
+            .cloned()
+    }
+
+    /// Replaces `Cookie` and the persona's header names in `headers` with the persona's
+    /// headers and its cookies matching `url`. `false` when the persona does not exist.
+    pub fn apply_headers(&self, key: &str, url: &Url, headers: &mut Vec<(String, String)>) -> bool {
+        let Some(slot) = self.slot(key) else {
+            return false;
+        };
+        let state = slot.state.read().unwrap_or_else(|e| e.into_inner());
+        headers.retain(|(n, _)| {
+            !n.eq_ignore_ascii_case("cookie")
+                && !state
+                    .headers
+                    .iter()
+                    .any(|(pn, _)| pn.eq_ignore_ascii_case(n))
+        });
+        headers.extend(state.headers.iter().cloned());
+        if let Some(cookie) = cookie_header(&state.cookies, url) {
+            headers.push(("Cookie".to_owned(), cookie));
+        }
+        true
+    }
+
+    /// [`Self::apply_headers`] on a raw HTTP/1 request: the `Cookie` and persona header lines
+    /// are dropped and the persona's lines added before the blank line; every other byte
+    /// (order, case, line endings, duplicates) is kept. `None` when the persona does not exist
+    /// or `raw` has no head.
+    pub fn apply_raw_h1(&self, key: &str, scheme: &str, raw: &[u8]) -> Option<Vec<u8>> {
+        let slot = self.slot(key)?;
+        let state = slot.state.read().unwrap_or_else(|e| e.into_inner());
+        let (head_end, eol): (usize, &[u8]) = match find(raw, b"\r\n\r\n") {
+            Some(i) => (i + 2, b"\r\n"),
+            None => (find(raw, b"\n\n")? + 1, b"\n"),
+        };
+        let head = &raw[..head_end];
+        let mut lines: Vec<&[u8]> = Vec::new();
+        let mut rest = head;
+        while !rest.is_empty() {
+            let end = find(rest, b"\n").map_or(rest.len(), |i| i + 1);
+            lines.push(&rest[..end]);
+            rest = &rest[end..];
+        }
+        let request_line = lines.first().copied().unwrap_or_default();
+        let target = request_line
+            .split(|&b| b == b' ')
+            .nth(1)
+            .map(|t| String::from_utf8_lossy(t).into_owned())
+            .unwrap_or_default();
+        let host = lines.iter().skip(1).find_map(|l| {
+            let (n, v) = split_header(l)?;
+            n.eq_ignore_ascii_case("host").then(|| v.to_owned())
+        });
+        let url = if target.contains("://") {
+            Url::parse(&target).ok()
+        } else {
+            host.and_then(|h| Url::parse(&format!("{scheme}://{h}{target}")).ok())
+        };
+        let mut out = Vec::with_capacity(raw.len() + 256);
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0
+                && let Some((n, _)) = split_header(line)
+                && (n.eq_ignore_ascii_case("cookie")
+                    || state
+                        .headers
+                        .iter()
+                        .any(|(pn, _)| pn.eq_ignore_ascii_case(n)))
+            {
+                continue;
+            }
+            out.extend_from_slice(line);
+        }
+        for (n, v) in &state.headers {
+            out.extend_from_slice(format!("{n}: {v}").as_bytes());
+            out.extend_from_slice(eol);
+        }
+        if let Some(cookie) = url.as_ref().and_then(|u| cookie_header(&state.cookies, u)) {
+            out.extend_from_slice(format!("Cookie: {cookie}").as_bytes());
+            out.extend_from_slice(eol);
+        }
+        out.extend_from_slice(&raw[head_end..]);
+        Some(out)
+    }
+
+    /// Learns the `Authorization` header and the cookies a request sent to `url`.
+    pub fn learn_request(&self, key: &str, url: &Url, headers: &[(String, String)]) {
+        let Some(slot) = self.slot(key) else {
+            return;
+        };
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        let mut state = slot.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for (n, v) in headers {
+            if n.eq_ignore_ascii_case("authorization") {
+                changed |= set_header(&mut state.headers, "Authorization", v);
+            } else if n.eq_ignore_ascii_case("cookie") {
+                for pair in v.split(';') {
+                    let Some((name, value)) = pair.split_once('=') else {
+                        continue;
+                    };
+                    changed |= put_cookie(
+                        &mut state.cookies,
+                        SessionCookie {
+                            name: name.trim().to_owned(),
+                            value: value.trim().to_owned(),
+                            domain: host.clone(),
+                            host_only: true,
+                            path: "/".to_owned(),
+                            secure: false,
+                            expires: None,
+                        },
+                    );
+                }
+            }
+        }
+        if changed {
+            slot.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Learns the `Set-Cookie` values a response from `url` sent: new and changed cookies are
+    /// stored, expired ones (`Max-Age<=0`, past `Expires`) removed.
+    pub fn learn_response(&self, key: &str, url: &Url, set_cookie_values: &[&str]) {
+        let Some(slot) = self.slot(key) else {
+            return;
+        };
+        let mut state = slot.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for raw in set_cookie_values {
+            if let Some((c, delete)) = parse_set_cookie(raw, url) {
+                if delete {
+                    let before = state.cookies.len();
+                    state.cookies.retain(|k| {
+                        !(k.name == c.name && k.domain == c.domain && k.path == c.path)
+                    });
+                    changed |= state.cookies.len() != before;
+                } else {
+                    changed |= put_cookie(&mut state.cookies, c);
+                }
+            }
+        }
+        if changed {
+            slot.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Refreshes persona `key` with `run` unless another refresh already happened since the
+    /// caller saw `seen_generation`: concurrent callers share one run. Returns the generation
+    /// after it.
+    pub async fn refresh<F, Fut>(
+        &self,
+        key: &str,
+        seen_generation: u64,
+        run: F,
+    ) -> Result<u64, SessionError>
+    where
+        F: FnOnce(PersonaState) -> Fut,
+        Fut: Future<Output = Result<PersonaState, String>>,
+    {
+        let slot = self
+            .slot(key)
+            .ok_or_else(|| SessionError::NotFound(key.to_owned()))?;
+        let _gate = slot.gate.lock().await;
+        let current = slot.generation.load(Ordering::Acquire);
+        if current != seen_generation {
+            return Ok(current);
+        }
+        let state = slot.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let next = run(state).await.map_err(|reason| SessionError::Refresh {
+            key: key.to_owned(),
+            reason,
+        })?;
+        *slot.state.write().unwrap_or_else(|e| e.into_inner()) = next;
+        let generation = current + 1;
+        slot.generation.store(generation, Ordering::Release);
+        slot.dirty.store(true, Ordering::Release);
+        Ok(generation)
+    }
+
+    /// The personas changed since the last call, with their state and generation.
+    pub fn take_dirty(&self) -> Vec<(String, PersonaState, u64)> {
+        self.read()
+            .iter()
+            .filter(|(_, slot)| slot.dirty.swap(false, Ordering::AcqRel))
+            .map(|(key, slot)| {
+                (
+                    key.clone(),
+                    slot.state.read().unwrap_or_else(|e| e.into_inner()).clone(),
+                    slot.generation.load(Ordering::Acquire),
+                )
+            })
+            .collect()
+    }
+
+    pub fn refresh_macro(&self, key: &str) -> Option<RefreshMacro> {
+        self.slot(key)?.refresh.clone()
+    }
+
+    /// Statuses that trigger a refresh of persona `key`.
+    pub fn refresh_on(&self, key: &str) -> Vec<u16> {
+        match self.slot(key) {
+            Some(slot) if !slot.refresh_on.is_empty() => slot.refresh_on.clone(),
+            Some(_) => DEFAULT_REFRESH_ON.to_vec(),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Applies `ex` to `state` from a macro response (`headers`, `body`) of `url`; returns how
+/// many values were extracted.
+pub fn extract(
+    headers: &[(String, String)],
+    body: &[u8],
+    ex: &[Extraction],
+    url: &Url,
+    state: &mut PersonaState,
+) -> Result<usize, String> {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let mut n = 0;
+    for e in ex {
+        let value = match &e.from {
+            ExtractFrom::SetCookie { name } => headers
+                .iter()
+                .filter(|(h, _)| h.eq_ignore_ascii_case("set-cookie"))
+                .filter_map(|(_, v)| parse_set_cookie(v, url))
+                .find(|(c, delete)| !delete && c.name == *name)
+                .map(|(c, _)| c.value),
+            ExtractFrom::Header { name } => headers
+                .iter()
+                .find(|(h, _)| h.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone()),
+            ExtractFrom::BodyRegex { pattern } => {
+                let re = Regex::new(pattern).map_err(|e| format!("body_regex: {e}"))?;
+                re.captures(&String::from_utf8_lossy(body))
+                    .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+            }
+            ExtractFrom::JsonPointer { pointer } => {
+                serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| {
+                        v.pointer(pointer).map(|x| match x {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                    })
+            }
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        match &e.to {
+            ExtractTo::Cookie { name } => {
+                put_cookie(
+                    &mut state.cookies,
+                    SessionCookie {
+                        name: name.clone(),
+                        value,
+                        domain: host.clone(),
+                        host_only: true,
+                        path: "/".to_owned(),
+                        secure: false,
+                        expires: None,
+                    },
+                );
+            }
+            ExtractTo::Header { name, template } => {
+                set_header(&mut state.headers, name, &template.replace("{}", &value));
+            }
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// `name: value` of a head line (line ending trimmed).
+fn split_header(line: &[u8]) -> Option<(&str, &str)> {
+    let line = std::str::from_utf8(line).ok()?;
+    let (n, v) = line.split_once(':')?;
+    Some((n.trim(), v.trim()))
+}
+
+/// Sets header `name` (case-insensitive) to `value`; whether it changed.
+fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) -> bool {
+    match headers
+        .iter_mut()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+    {
+        Some((_, v)) if v == value => false,
+        Some((_, v)) => {
+            value.clone_into(v);
+            true
+        }
+        None => {
+            headers.push((name.to_owned(), value.to_owned()));
+            true
+        }
+    }
+}
+
+/// Stores `c`, replacing the cookie with the same name, domain and path; whether it changed.
+fn put_cookie(jar: &mut Vec<SessionCookie>, c: SessionCookie) -> bool {
+    match jar
+        .iter_mut()
+        .find(|k| k.name == c.name && k.domain == c.domain && k.path == c.path)
+    {
+        Some(k) if *k == c => false,
+        Some(k) => {
+            *k = c;
+            true
+        }
+        None => {
+            jar.push(c);
+            true
+        }
+    }
+}
+
+/// The cookie of a `Set-Cookie` value from `url`, and whether it deletes the stored one.
+fn parse_set_cookie(raw: &str, url: &Url) -> Option<(SessionCookie, bool)> {
+    let parsed = cookie::Cookie::parse(raw.trim().to_owned()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let (domain, host_only) = match parsed.domain() {
+        Some(d) if !d.trim_start_matches('.').is_empty() => {
+            (d.trim_start_matches('.').to_ascii_lowercase(), false)
+        }
+        _ => (host, true),
+    };
+    let path = match parsed.path() {
+        Some(p) if p.starts_with('/') => p.to_owned(),
+        _ => default_path(url.path()),
+    };
+    let now = now_unix();
+    let mut expires = parsed.expires_datetime().map(|t| t.unix_timestamp());
+    let mut delete = expires.is_some_and(|e| e <= now);
+    if let Some(age) = parsed.max_age() {
+        let secs = age.whole_seconds();
+        delete = secs <= 0;
+        expires = Some(now.saturating_add(secs));
+    }
+    Some((
+        SessionCookie {
+            name: parsed.name().to_owned(),
+            value: parsed.value().to_owned(),
+            domain,
+            host_only,
+            path,
+            secure: parsed.secure().unwrap_or(false),
+            expires,
+        },
+        delete,
+    ))
+}
+
+/// RFC 6265 default-path: the request path up to its last `/`.
+fn default_path(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) | None => "/".to_owned(),
+        Some(i) => path[..i].to_owned(),
+    }
+}
+
+fn domain_matches(c: &SessionCookie, host: &str) -> bool {
+    if c.host_only {
+        return host == c.domain;
+    }
+    host == c.domain || host.ends_with(&format!(".{}", c.domain))
+}
+
+fn path_matches(cookie_path: &str, request_path: &str) -> bool {
+    if cookie_path == request_path {
+        return true;
+    }
+    request_path.starts_with(cookie_path)
+        && (cookie_path.ends_with('/') || request_path[cookie_path.len()..].starts_with('/'))
+}
+
+/// The `Cookie` header value for `url`: matching, unexpired cookies, longest path first.
+fn cookie_header(jar: &[SessionCookie], url: &Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let https = url.scheme() == "https";
+    let now = now_unix();
+    let mut sent: Vec<&SessionCookie> = jar
+        .iter()
+        .filter(|c| {
+            domain_matches(c, &host)
+                && path_matches(&c.path, url.path())
+                && (!c.secure || https)
+                && c.expires.is_none_or(|e| e > now)
+        })
+        .collect();
+    if sent.is_empty() {
+        return None;
+    }
+    sent.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
+    Some(
+        sent.iter()
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    fn cookie(
+        name: &str,
+        domain: &str,
+        host_only: bool,
+        path: &str,
+        secure: bool,
+    ) -> SessionCookie {
+        SessionCookie {
+            name: name.to_owned(),
+            value: "v".to_owned(),
+            domain: domain.to_owned(),
+            host_only,
+            path: path.to_owned(),
+            secure,
+            expires: None,
+        }
+    }
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).expect("url")
+    }
+
+    #[test]
+    fn cookie_domain_path_secure_matching() {
+        let jar = vec![
+            cookie("host", "app.test", true, "/", false),
+            cookie("dom", "app.test", false, "/", false),
+            cookie("api", "app.test", true, "/api", false),
+            cookie("sec", "app.test", true, "/", true),
+            SessionCookie {
+                expires: Some(1),
+                ..cookie("old", "app.test", true, "/", false)
+            },
+        ];
+        assert_eq!(
+            cookie_header(&jar, &url("https://app.test/api/x")).as_deref(),
+            Some("api=v; host=v; dom=v; sec=v")
+        );
+        assert_eq!(
+            cookie_header(&jar, &url("http://sub.app.test/apix")).as_deref(),
+            Some("dom=v")
+        );
+        assert_eq!(cookie_header(&jar, &url("http://other.test/")), None);
+    }
+
+    #[test]
+    fn apply_raw_h1_keeps_duplicate_transfer_encoding() {
+        let reg = Registry::new();
+        reg.upsert(Persona {
+            key: "t1/admin".into(),
+            state: PersonaState {
+                headers: vec![("Authorization".into(), "Bearer A".into())],
+                cookies: vec![cookie("sid", "app.test", true, "/", false)],
+            },
+            ..Persona::default()
+        });
+        let raw = b"POST /x HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\nCookie: old=1\r\nauthorization: Basic Zm9v\r\nTransfer-Encoding : identity\r\n\r\n0\r\n\r\n";
+        let out = reg.apply_raw_h1("t1/admin", "http", raw).expect("persona");
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "POST /x HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding : identity\r\nAuthorization: Bearer A\r\nCookie: sid=v\r\n\r\n0\r\n\r\n"
+        );
+        assert!(reg.apply_raw_h1("missing", "http", raw).is_none());
+    }
+
+    #[test]
+    fn learning_and_extraction() {
+        let reg = Registry::new();
+        reg.upsert(Persona {
+            key: "k".into(),
+            ..Persona::default()
+        });
+        let u = url("https://app.test/login/form");
+        reg.learn_request(
+            "k",
+            &u,
+            &[
+                ("Authorization".into(), "Bearer X".into()),
+                ("Cookie".into(), "a=1; b=2".into()),
+            ],
+        );
+        reg.learn_response(
+            "k",
+            &u,
+            &["sid=s1; Path=/; Secure; HttpOnly", "a=; Max-Age=0; Path=/"],
+        );
+        let (state, generation) = reg.snapshot("k").expect("snapshot");
+        assert_eq!(generation, 0);
+        assert_eq!(state.headers, [("Authorization".into(), "Bearer X".into())]);
+        let names: Vec<&str> = state.cookies.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["b", "sid"]);
+        assert_eq!(reg.take_dirty().len(), 1);
+        assert!(reg.take_dirty().is_empty());
+
+        let mut st = PersonaState::default();
+        let n = extract(
+            &[("Set-Cookie".into(), "csrf=c9; Path=/".into())],
+            br#"{"data":{"t":"B"}}"#,
+            &[
+                Extraction {
+                    from: ExtractFrom::JsonPointer {
+                        pointer: "/data/t".into(),
+                    },
+                    to: ExtractTo::Header {
+                        name: "Authorization".into(),
+                        template: "Bearer {}".into(),
+                    },
+                },
+                Extraction {
+                    from: ExtractFrom::SetCookie {
+                        name: "csrf".into(),
+                    },
+                    to: ExtractTo::Cookie {
+                        name: "csrf".into(),
+                    },
+                },
+                Extraction {
+                    from: ExtractFrom::BodyRegex {
+                        pattern: "nomatch(.)".into(),
+                    },
+                    to: ExtractTo::Cookie { name: "x".into() },
+                },
+            ],
+            &u,
+            &mut st,
+        )
+        .expect("extract");
+        assert_eq!(n, 2);
+        assert_eq!(st.headers, [("Authorization".into(), "Bearer B".into())]);
+        assert_eq!(st.cookies[0].value, "c9");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn refresh_is_singleflight() {
+        let reg = Arc::new(Registry::new());
+        reg.upsert(Persona {
+            key: "k".into(),
+            ..Persona::default()
+        });
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..50 {
+            let reg = Arc::clone(&reg);
+            let runs = Arc::clone(&runs);
+            tasks.push(tokio::spawn(async move {
+                reg.refresh("k", 0, |mut st| async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    st.headers.push(("Authorization".into(), "Bearer N".into()));
+                    Ok(st)
+                })
+                .await
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.expect("join").expect("refresh"), 1);
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(reg.snapshot("k").expect("snapshot").1, 1);
+    }
+}

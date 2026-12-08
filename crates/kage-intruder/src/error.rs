@@ -15,8 +15,6 @@ pub enum Error {
     /// A top-level statement or `decorators()` failed.
     #[error("{0}")]
     Script(String),
-    #[error("{0}")]
-    Endpoint(String),
     /// A `RunConfig::extra_wordlists` name is invalid or taken.
     #[error("wordlist: {0}")]
     Wordlist(String),

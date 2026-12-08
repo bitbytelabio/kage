@@ -3,8 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use crate::http1::split_message;
 use crate::record::ReqRecord;
+use kage_wire::http1::split_message;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Fingerprint {

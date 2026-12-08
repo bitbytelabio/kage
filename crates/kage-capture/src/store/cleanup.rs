@@ -133,6 +133,7 @@ impl Drop for HostDeleteStage<'_> {
 impl Traffic {
     /// Removes every recorded exchange whose host contains `host` (substring LIKE).
     pub fn delete_host(&self, host: &str) -> Result<i64> {
+        self.flush();
         let like = format!("%{host}%");
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let legacy = self.host_trees("host LIKE ?", &[&like as &dyn ToSql])?;
@@ -162,6 +163,7 @@ impl Traffic {
 
     /// Removes every recorded exchange and compacts the SQLite index.
     pub fn delete_all(&self) -> Result<(i64, i64)> {
+        self.flush();
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let before = self.index_bytes();
         let trees = self.all_host_trees()?;
@@ -222,6 +224,7 @@ impl Traffic {
         archive_id: i64,
         task_id: i64,
     ) -> Result<HostDeleteStage<'a>> {
+        self.flush();
         let wmu_guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let mut unique = Vec::with_capacity(hosts.len());
         let mut seen = HashSet::with_capacity(hosts.len());
@@ -814,7 +817,10 @@ fn gc_walk_blobs(dir: &Path, root: &Path, refs: &HashSet<String>, buckets: &mut 
             }
             gc_walk_blobs(&p, root, refs, buckets);
         } else if let Some(name) = entry.file_name().to_str() {
-            let h = name.strip_suffix(".bin").unwrap_or(name);
+            let h = name
+                .strip_suffix(".zst")
+                .or_else(|| name.strip_suffix(".bin"))
+                .unwrap_or(name);
             if !refs.contains(h) {
                 let _ = fs::remove_file(&p);
             }

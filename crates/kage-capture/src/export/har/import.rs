@@ -195,7 +195,7 @@ impl Traffic {
 
         let n = tx
             .exec(
-                "INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)\nVALUES(?,?,?,?,?,?,?,?,?,?,'')",
+                "INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?)",
                 params![
                     ex.id,
                     ex.ts,
@@ -206,7 +206,8 @@ impl Traffic {
                     ex.status,
                     ex.resp_ct,
                     ex.req_body.len() as i64,
-                    ex.resp_body.len() as i64
+                    ex.resp_body.len() as i64,
+                    crate::origin::IMPORT
                 ],
             )
             .map_err(RecordError::at(RecordStep::WriteIndex))?;

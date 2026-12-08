@@ -25,6 +25,7 @@ impl Traffic {
         f: &PageQuery,
         mut opts: HarExportOptions,
     ) -> Result<(Har, HarExportMeta)> {
+        self.flush();
         if opts.max_entries == 0 {
             opts.max_entries = DEFAULT_HAR_MAX_EXPORT_ENTRIES;
         }
@@ -253,12 +254,10 @@ impl Traffic {
             Err(e) => Err(e.into()),
             Ok((req_head, mut req_body, req_blob, resp_head, mut resp_body, resp_blob)) => {
                 if let Some(h) = req_blob.filter(|s| !s.is_empty()) {
-                    let p = self.blob_path(&h)?;
-                    req_body = fs::read(p)?;
+                    req_body = self.read_blob(&h)?;
                 }
                 if let Some(h) = resp_blob.filter(|s| !s.is_empty()) {
-                    let p = self.blob_path(&h)?;
-                    resp_body = fs::read(p)?;
+                    resp_body = self.read_blob(&h)?;
                 }
                 Ok((req_head, req_body, resp_head, resp_body))
             }

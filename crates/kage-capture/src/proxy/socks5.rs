@@ -14,8 +14,11 @@ use tokio::sync::{Semaphore, watch};
 use tracing::error;
 
 use crate::error::{Error, Result};
+use base64::Engine as _;
+use kage_mitm::{Headers, TunnelOutcome};
+
 use crate::net::{
-    BoxConn, CancellationToken, DialError, DialFn, Udp4ResolverFn, direct_dialer,
+    BoxConn, CancellationToken, ConnIo, DialError, DialFn, Udp4ResolverFn, direct_dialer,
     system_udp4_resolver,
 };
 use crate::pace::Pacer;
@@ -60,7 +63,7 @@ pub(crate) const SOCKS5_REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
 pub type OnRecordTcpFn = Arc<dyn Fn(RawTcpCapture) + Send + Sync>;
 pub type OnRecordUdpFn = Arc<dyn Fn(RawUdpCapture) + Send + Sync>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Socks5Config {
     pub addr: String,
     pub max_concurrent: usize,
@@ -79,6 +82,34 @@ pub struct Socks5Config {
     pub udp_preview_bytes: usize,
     pub resolve_udp4: Option<Udp4ResolverFn>,
     pub on_record_udp: Option<OnRecordUdpFn>,
+    /// Serves CONNECT tunnels through the MITM proxy: TLS and HTTP/1 are recorded as exchanges,
+    /// anything else as a raw stream. Default `true`.
+    pub mitm: bool,
+}
+
+impl Default for Socks5Config {
+    fn default() -> Self {
+        Self {
+            addr: String::new(),
+            max_concurrent: 0,
+            max_bytes_per_dir: 0,
+            preview_bytes: 0,
+            idle_timeout: Duration::ZERO,
+            handshake_timeout: Duration::ZERO,
+            dial_timeout: Duration::ZERO,
+            pace_timeout: Duration::ZERO,
+            dial_context: None,
+            on_record: None,
+            enable_udp: false,
+            udp_max_datagrams: 0,
+            udp_max_bytes: 0,
+            udp_idle_timeout: Duration::ZERO,
+            udp_preview_bytes: 0,
+            resolve_udp4: None,
+            on_record_udp: None,
+            mitm: true,
+        }
+    }
 }
 
 impl Socks5Config {
@@ -289,7 +320,11 @@ async fn handle_socks5_conn(srv: Arc<Socks5Server>, mut client: TcpStream, remot
         negotiate_auth(&mut client, remote, srv.pacer.pace_user()),
     )
     .await;
-    let Ok(Some(paced)) = auth_res else {
+    let Ok(Some(SocksAuth {
+        paced,
+        proxy_authorization,
+    })) = auth_res
+    else {
         return;
     };
 
@@ -333,26 +368,29 @@ async fn handle_socks5_conn(srv: Arc<Socks5Server>, mut client: TcpStream, remot
     }
 
     let started_at = SystemTime::now();
-    let max_bytes = srv.cfg.max_bytes_per_dir;
-    let idle = srv.cfg.idle_timeout;
-
-    let (mut cli_r, mut cli_w) = client.into_split();
-    let (mut up_r, mut up_w) = tokio::io::split(upstream);
-
-    let c2s_stop = srv.subscribe_stop();
-    let s2c_stop = srv.subscribe_stop();
-    let c2s_fut = async move {
-        let cap = relay_half(&mut up_w, &mut cli_r, max_bytes, idle, c2s_stop).await;
-        let _ = up_w.shutdown().await;
-        cap
+    let mut connect_headers = Headers::new();
+    if let Some(auth) = proxy_authorization {
+        connect_headers.set("Proxy-Authorization", auth);
+    }
+    let relay = Relay {
+        max_bytes: srv.cfg.max_bytes_per_dir,
+        idle: srv.cfg.idle_timeout,
+        stops: [srv.subscribe_stop(), srv.subscribe_stop()],
     };
-    let s2c_fut = async move {
-        let cap = relay_half(&mut cli_w, &mut up_r, max_bytes, idle, s2c_stop).await;
-        let _ = cli_w.shutdown().await;
-        cap
+    let proxy = mitm_proxy(&srv.t, srv.cfg.mitm);
+    let Some((c2s_cap, s2c_cap)) = tunnel_or_relay(
+        proxy,
+        client,
+        remote,
+        target_addr,
+        connect_headers,
+        upstream,
+        relay,
+    )
+    .await
+    else {
+        return;
     };
-
-    let (c2s_cap, s2c_cap) = tokio::join!(c2s_fut, s2c_fut);
     let ended_at = SystemTime::now();
 
     srv.record_capture(RawTcpCapture {
@@ -369,7 +407,19 @@ async fn handle_socks5_conn(srv: Arc<Socks5Server>, mut client: TcpStream, remot
     });
 }
 
-async fn negotiate_auth(conn: &mut TcpStream, remote: SocketAddr, pace_user: &str) -> Option<bool> {
+/// What the SOCKS5 handshake authenticated.
+struct SocksAuth {
+    /// The username marks the connection for pacing.
+    paced: bool,
+    /// `Basic` credentials of a username/password login, as an HTTP proxy client sends them.
+    proxy_authorization: Option<String>,
+}
+
+async fn negotiate_auth(
+    conn: &mut TcpStream,
+    remote: SocketAddr,
+    pace_user: &str,
+) -> Option<SocksAuth> {
     let mut hdr = [0u8; 2];
     conn.read_exact(&mut hdr).await.ok()?;
     if hdr[0] != SOCKS5_VERSION || hdr[1] == 0 {
@@ -398,7 +448,10 @@ async fn negotiate_auth(conn: &mut TcpStream, remote: SocketAddr, pace_user: &st
         conn.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NONE])
             .await
             .ok()?;
-        return Some(false);
+        return Some(SocksAuth {
+            paced: false,
+            proxy_authorization: None,
+        });
     }
     let _ = conn
         .write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NO_ACCEPT])
@@ -406,7 +459,7 @@ async fn negotiate_auth(conn: &mut TcpStream, remote: SocketAddr, pace_user: &st
     None
 }
 
-async fn read_socks5_user_pass(conn: &mut TcpStream, pace_user: &str) -> Option<bool> {
+async fn read_socks5_user_pass(conn: &mut TcpStream, pace_user: &str) -> Option<SocksAuth> {
     let mut head = [0u8; 2];
     conn.read_exact(&mut head).await.ok()?;
     if head[0] != SOCKS5_USER_PASS_VER {
@@ -417,12 +470,19 @@ async fn read_socks5_user_pass(conn: &mut TcpStream, pace_user: &str) -> Option<
     conn.read_exact(&mut uname).await.ok()?;
     let mut plen = [0u8; 1];
     conn.read_exact(&mut plen).await.ok()?;
-    if plen[0] > 0 {
-        let mut pass = vec![0u8; usize::from(plen[0])];
-        conn.read_exact(&mut pass).await.ok()?;
-    }
+    let mut pass = vec![0u8; usize::from(plen[0])];
+    conn.read_exact(&mut pass).await.ok()?;
     conn.write_all(&[SOCKS5_USER_PASS_VER, 0x00]).await.ok()?;
-    Some(uname == pace_user.as_bytes())
+    let mut basic = uname.clone();
+    basic.push(b':');
+    basic.extend_from_slice(&pass);
+    Some(SocksAuth {
+        paced: uname == pace_user.as_bytes(),
+        proxy_authorization: Some(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(basic)
+        )),
+    })
 }
 
 async fn read_socks5_request(conn: &mut TcpStream, enable_udp: bool) -> (u8, u8, String, i32, u8) {
@@ -622,6 +682,77 @@ impl LimitedCapture {
         }
         self.buf.extend_from_slice(p);
     }
+}
+
+/// Byte limit, idle timeout and stop signals (client→server, server→client) of a relay.
+pub(crate) struct Relay {
+    pub(crate) max_bytes: i64,
+    pub(crate) idle: Duration,
+    pub(crate) stops: [watch::Receiver<bool>; 2],
+}
+
+/// The MITM proxy that serves tunnels, when `mitm` is on and the store is alive.
+pub(crate) fn mitm_proxy(t: &Weak<Traffic>, mitm: bool) -> Option<Arc<kage_mitm::Proxy>> {
+    if !mitm {
+        return None;
+    }
+    t.upgrade().map(|t| Arc::clone(&t.proxy))
+}
+
+/// Serves a tunnel to `authority` through `proxy` when given; relays what the proxy hands
+/// back (or everything, without one) and returns its client→server and server→client
+/// captures. `None` when the proxy served it as HTTP(S): the exchanges are recorded.
+pub(crate) async fn tunnel_or_relay(
+    proxy: Option<Arc<kage_mitm::Proxy>>,
+    client: TcpStream,
+    remote: SocketAddr,
+    authority: String,
+    connect_headers: Headers,
+    upstream: BoxConn,
+    relay: Relay,
+) -> Option<(LimitedCapture, LimitedCapture)> {
+    let Some(proxy) = proxy else {
+        return Some(relay_pair(client, upstream, relay).await);
+    };
+    let upstream: kage_mitm::BoxUpstreamIo = Box::new(ConnIo(upstream));
+    let mut stop = relay.stops[0].clone();
+    let served = tokio::select! {
+        out = proxy.serve_tunnel(client, Some(remote), authority, connect_headers, upstream) => out,
+        // Closing the listener ends the tunnels it serves.
+        () = wait_stop(&mut stop) => return None,
+    };
+    match served {
+        TunnelOutcome::Handled => None,
+        TunnelOutcome::Opaque { client, upstream } => {
+            Some(relay_pair(client, upstream, relay).await)
+        }
+    }
+}
+
+/// Relays both directions between `client` and `upstream` until both end.
+async fn relay_pair<C, U>(client: C, upstream: U, relay: Relay) -> (LimitedCapture, LimitedCapture)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let Relay {
+        max_bytes,
+        idle,
+        stops: [c2s_stop, s2c_stop],
+    } = relay;
+    let (mut cli_r, mut cli_w) = tokio::io::split(client);
+    let (mut up_r, mut up_w) = tokio::io::split(upstream);
+    let c2s_fut = async {
+        let cap = relay_half(&mut up_w, &mut cli_r, max_bytes, idle, c2s_stop).await;
+        let _ = up_w.shutdown().await;
+        cap
+    };
+    let s2c_fut = async {
+        let cap = relay_half(&mut cli_w, &mut up_r, max_bytes, idle, s2c_stop).await;
+        let _ = cli_w.shutdown().await;
+        cap
+    };
+    tokio::join!(c2s_fut, s2c_fut)
 }
 
 pub(crate) async fn relay_half<W, R>(

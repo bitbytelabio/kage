@@ -104,6 +104,12 @@ pub struct ConnContext {
     /// made for this connection.
     #[cfg(feature = "browser-fingerprint")]
     pub(crate) client_hello: OnceLock<crate::fingerprint::hello::HelloSpec>,
+    /// The client's raw ClientHello records and their JA4.
+    #[cfg(feature = "browser-fingerprint")]
+    pub(crate) client_hello_raw: OnceLock<(Vec<u8>, String)>,
+    /// The client's HTTP/2 preface as `H2Spec` JSON and its akamai string.
+    #[cfg(feature = "browser-fingerprint")]
+    pub(crate) client_h2: OnceLock<(String, String)>,
 }
 
 impl ConnContext {
@@ -115,6 +121,10 @@ impl ConnContext {
             flow_count: AtomicU32::new(0),
             #[cfg(feature = "browser-fingerprint")]
             client_hello: OnceLock::new(),
+            #[cfg(feature = "browser-fingerprint")]
+            client_hello_raw: OnceLock::new(),
+            #[cfg(feature = "browser-fingerprint")]
+            client_h2: OnceLock::new(),
         }
     }
 
@@ -129,6 +139,23 @@ impl ConnContext {
     #[cfg(feature = "browser-fingerprint")]
     pub(crate) fn client_hello(&self) -> Option<&crate::fingerprint::hello::HelloSpec> {
         self.client_hello.get()
+    }
+
+    /// The client's TLS (and, once seen, HTTP/2) fingerprint on a MITM connection; `None`
+    /// until its ClientHello was parsed.
+    #[cfg(feature = "browser-fingerprint")]
+    pub fn client_fingerprint(&self) -> Option<crate::ClientFingerprint> {
+        let (raw_hello, ja4) = self.client_hello_raw.get()?;
+        let (h2_spec, akamai) = match self.client_h2.get() {
+            Some((spec, akamai)) => (Some(spec.clone()), akamai.clone()),
+            None => (None, String::new()),
+        };
+        Some(crate::ClientFingerprint {
+            raw_hello: raw_hello.clone(),
+            ja4: ja4.clone(),
+            h2_spec,
+            akamai,
+        })
     }
 
     pub fn server_conn(&self) -> Option<Arc<ServerConn>> {

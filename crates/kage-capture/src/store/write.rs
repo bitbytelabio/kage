@@ -21,7 +21,40 @@ use crate::encoding::index_body;
 use crate::error::{RecordError, RecordStep, Result};
 use crate::rewrite::flow::{applied_rules, write_trace};
 use crate::store::fts_queue::FtsJob;
-use crate::store::sqlite_pool::TextBytes;
+use crate::store::sqlite_pool::{TextBytes, TxGuard};
+use crate::store::views::ExchangeEvent;
+use crate::store::writer::WriteJob;
+
+/// Provenance of a recorded exchange: where it came from, which source tag sent it, the
+/// exchange it was derived from and the client fingerprint of a proxied connection.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordMeta {
+    pub origin: String,
+    pub tag: String,
+    pub parent_id: String,
+    pub fp: Option<StoredFp>,
+}
+
+impl Default for RecordMeta {
+    fn default() -> Self {
+        Self {
+            origin: crate::origin::PROXY.to_owned(),
+            tag: String::new(),
+            parent_id: String::new(),
+            fp: None,
+        }
+    }
+}
+
+/// A client fingerprint row of `client_fingerprints`.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredFp {
+    pub id: String,
+    pub ja4: String,
+    pub akamai: String,
+    pub raw_hello: Vec<u8>,
+    pub h2_spec: String,
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StoredBody {
@@ -82,7 +115,7 @@ impl Traffic {
         format!("{now_unix}-{:04}", n.rem_euclid(10_000))
     }
 
-    pub(crate) fn record(&self, flow: &Flow) {
+    pub(crate) fn record(&self, flow: &Flow, meta: RecordMeta) {
         let Some(resp) = &flow.response else {
             return;
         };
@@ -90,27 +123,115 @@ impl Traffic {
             flow_request_view(&flow.request),
             flow_response_view(resp),
             &[],
+            meta,
         );
     }
 
-    pub(crate) fn record_views(&self, rq: RequestView, rs: ResponseView, lines: &[TraceLine]) {
-        if let Some(job) = self.write_views(&rq, &rs, lines)
-            && let Some(q) = &self.ftsq
-        {
-            q.add(job);
+    /// Queues a proxied exchange for the writer thread (write-behind); readers see it after
+    /// [`Traffic::flush`].
+    pub(crate) fn record_views(
+        &self,
+        rq: RequestView,
+        rs: ResponseView,
+        lines: &[TraceLine],
+        meta: RecordMeta,
+    ) {
+        // Decoded on the hook thread so the single writer does not decompress.
+        let req_index = index_body(&rq.header, &rq.body);
+        let resp_index = index_body(&rs.header, &rs.body);
+        let ts = unix_now();
+        let job = WriteJob {
+            id: self.new_exchange_id(ts),
+            ts,
+            rq,
+            rs,
+            lines: lines.to_vec(),
+            meta,
+            req_index,
+            resp_index,
+        };
+        if let Some(job) = self.writer.enqueue(job) {
+            self.write_batch(vec![job]);
         }
     }
 
-    pub(crate) fn write_views(
-        &self,
-        rq: &RequestView,
-        rs: &ResponseView,
-        lines: &[TraceLine],
-    ) -> Option<FtsJob> {
-        let req_decoded = index_body(&rq.header, &rq.body);
-        let resp_decoded = index_body(&rs.header, &rs.body);
+    /// Waits until every proxied exchange queued before the call is committed (or failed).
+    pub fn flush(&self) {
+        self.writer.flush();
+    }
 
-        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+    /// Commits `jobs` in one transaction under the write lock, one savepoint per job so a
+    /// failing exchange is logged and skipped; then queues full-text jobs and fires events.
+    pub(crate) fn write_batch(&self, jobs: Vec<WriteJob>) {
+        let guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tx = match self.db.begin() {
+            Ok(tx) => tx,
+            Err(source) => {
+                let err = RecordError {
+                    step: RecordStep::BeginTx,
+                    source,
+                };
+                for job in &jobs {
+                    log_record_failure(job, &err);
+                }
+                return;
+            }
+        };
+        let mut written = Vec::with_capacity(jobs.len());
+        for job in &jobs {
+            if let Err(source) = tx.exec("SAVEPOINT j", []) {
+                log_record_failure(
+                    job,
+                    &RecordError {
+                        step: RecordStep::BeginTx,
+                        source,
+                    },
+                );
+                continue;
+            }
+            match self.write_one(&mut tx, job) {
+                Ok(done) => {
+                    let _ = tx.exec("RELEASE j", []);
+                    written.push(done);
+                }
+                Err(err) => {
+                    log_record_failure(job, &err);
+                    if tx.exec("ROLLBACK TO j", []).is_err() || tx.exec("RELEASE j", []).is_err() {
+                        // The transaction is unusable: drop it (rolls back) and lose the batch.
+                        for (_, ev) in &written {
+                            error!(url = %ev.url, "[traffic] failed to record exchange: batch rolled back");
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if let Err(source) = tx.commit() {
+            let err = RecordError {
+                step: RecordStep::Commit,
+                source,
+            };
+            for job in &jobs {
+                log_record_failure(job, &err);
+            }
+            return;
+        }
+        drop(guard);
+        for (fts, ev) in written {
+            if let (Some(job), Some(q)) = (fts, &self.ftsq) {
+                q.add(job);
+            }
+            self.emit(ev);
+        }
+    }
+
+    /// Spills the bodies of one exchange and writes its rows inside the open transaction.
+    fn write_one(
+        &self,
+        tx: &mut TxGuard,
+        job: &WriteJob,
+    ) -> Result<(Option<FtsJob>, ExchangeEvent), RecordError> {
+        let (rq, rs, meta, id, now) = (&job.rq, &job.rs, &job.meta, &job.id, job.ts);
         let (host, tmpl, raw_url, uri) = match &rq.url {
             Some(u) => (
                 uri_hostname(u).to_owned(),
@@ -120,129 +241,117 @@ impl Traffic {
             ),
             None => (String::new(), String::new(), String::new(), String::new()),
         };
-        let now = unix_now();
-        let id = self.new_exchange_id(now);
         let ct = rs.header.get("Content-Type");
         let req_head = request_head(rq, &uri);
         let resp_head = format!("HTTP {}\n{}", rs.status, header_lines(&rs.header));
 
         let mut req_b = self.spill(&rq.body, &rq.header.get("Content-Type"));
         let mut resp_b = self.spill(&rs.body, &ct);
-        if let Some(idx) = req_decoded {
-            req_b.index = idx;
+        if let Some(idx) = &job.req_index {
+            req_b.index.clone_from(idx);
         }
-        if let Some(idx) = resp_decoded {
-            resp_b.index = idx;
+        if let Some(idx) = &job.resp_index {
+            resp_b.index.clone_from(idx);
         }
-        let trace = self.spill_trace(lines);
+        let trace = self.spill_trace(&job.lines);
 
-        let res = (|| -> Result<Option<FtsJob>, RecordError> {
-            let mut tx = self
-                .db
-                .begin()
-                .map_err(RecordError::at(RecordStep::BeginTx))?;
-            tx.exec(
-                "DELETE FROM exchange_rewrites WHERE exchange_id=?",
-                params![id],
-            )
-            .map_err(RecordError::at(RecordStep::ClearRewriteTrace))?;
-            tx.exec(
-                "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)\nVALUES(?,?,?,?,?,?,?,?,?,?,'')",
-                params![
-                    id,
-                    now,
-                    host,
-                    rq.method,
-                    tmpl,
-                    raw_url,
-                    rs.status,
-                    ct,
-                    rq.body.len() as i64,
-                    rs.body.len() as i64
-                ],
-            )
-            .map_err(RecordError::at(RecordStep::WriteIndex))?;
-            let rowid = tx.last_insert_rowid();
+        tx.exec(
+            "DELETE FROM exchange_rewrites WHERE exchange_id=?",
+            params![id],
+        )
+        .map_err(RecordError::at(RecordStep::ClearRewriteTrace))?;
+        write_fingerprint(tx, meta, now)?;
+        tx.exec(
+            INSERT_EXCHANGE_SQL,
+            params![
+                id,
+                now,
+                host,
+                rq.method,
+                tmpl,
+                raw_url,
+                rs.status,
+                ct,
+                rq.body.len() as i64,
+                rs.body.len() as i64,
+                meta.origin,
+                meta.tag,
+                meta.parent_id,
+                meta.fp.as_ref().map_or("", |f| f.id.as_str())
+            ],
+        )
+        .map_err(RecordError::at(RecordStep::WriteIndex))?;
+        let rowid = tx.last_insert_rowid();
 
-            tx.exec(
-                "INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)\nVALUES(?,?,?,?,?,?,?)",
-                params![
-                    id,
-                    TextBytes(req_head.as_bytes()),
-                    req_b.inline.as_deref(),
-                    opt_nonempty(&req_b.hash),
-                    TextBytes(resp_head.as_bytes()),
-                    resp_b.inline.as_deref(),
-                    opt_nonempty(&resp_b.hash)
-                ],
-            )
-            .map_err(RecordError::at(RecordStep::WriteBody))?;
+        tx.exec(
+            "INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)\nVALUES(?,?,?,?,?,?,?)",
+            params![
+                id,
+                TextBytes(req_head.as_bytes()),
+                req_b.inline.as_deref(),
+                opt_nonempty(&req_b.hash),
+                TextBytes(resp_head.as_bytes()),
+                resp_b.inline.as_deref(),
+                opt_nonempty(&resp_b.hash)
+            ],
+        )
+        .map_err(RecordError::at(RecordStep::WriteBody))?;
 
-            for h in [&req_b.hash, &resp_b.hash] {
-                if h.is_empty() {
-                    continue;
-                }
+        for h in [&req_b.hash, &resp_b.hash] {
+            if h.is_empty() {
+                continue;
+            }
+            tx.exec(
+                "INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)",
+                params![h, id],
+            )
+            .map_err(RecordError::at(RecordStep::RegisterBlobRef))?;
+        }
+
+        write_trace(tx, id, &job.lines, &trace)?;
+
+        let mut fts = None;
+        if self.fts {
+            let idx = [
+                raw_url.as_str(),
+                req_head.as_str(),
+                req_b.index.as_str(),
+                resp_head.as_str(),
+                resp_b.index.as_str(),
+            ]
+            .join("\n");
+            if self.ftsq.is_some() {
                 tx.exec(
-                    "INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)",
-                    params![h, id],
+                    "INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)",
+                    params![rowid, id, TextBytes(idx.as_bytes())],
                 )
-                .map_err(RecordError::at(RecordStep::RegisterBlobRef))?;
-            }
-
-            write_trace(&mut tx, &id, lines, &trace)?;
-
-            let mut job = None;
-            if self.fts {
-                let idx = [
-                    raw_url.as_str(),
-                    req_head.as_str(),
-                    req_b.index.as_str(),
-                    resp_head.as_str(),
-                    resp_b.index.as_str(),
-                ]
-                .join("\n");
-                if self.ftsq.is_some() {
-                    tx.exec(
-                        "INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)",
-                        params![rowid, id, TextBytes(idx.as_bytes())],
-                    )
-                    .map_err(RecordError::at(RecordStep::QueueFullText))?;
-                    job = Some(FtsJob {
-                        rowid,
-                        id: id.clone(),
-                    });
-                } else {
-                    tx.exec(
-                        "INSERT INTO ex_fts(rowid,content) VALUES(?,?)",
-                        params![rowid, TextBytes(idx.as_bytes())],
-                    )
-                    .map_err(RecordError::at(RecordStep::WriteFullText))?;
-                }
-            }
-
-            tx.commit().map_err(RecordError::at(RecordStep::Commit))?;
-            Ok(job)
-        })();
-
-        res.unwrap_or_else(|err| {
-            let (rewritten, rule_ids) = applied_rules(lines);
-            if rewritten {
-                error!(
-                    host = %host,
-                    step = %err.step.as_str(),
-                    rules = ?rule_ids,
-                    "[traffic] failed to record rewritten exchange"
-                );
+                .map_err(RecordError::at(RecordStep::QueueFullText))?;
+                fts = Some(FtsJob {
+                    rowid,
+                    id: id.clone(),
+                });
             } else {
-                error!(
-                    url = %raw_url,
-                    step = %err.step.as_str(),
-                    err = %err.source,
-                    "[traffic] failed to record exchange"
-                );
+                tx.exec(
+                    "INSERT INTO ex_fts(rowid,content) VALUES(?,?)",
+                    params![rowid, TextBytes(idx.as_bytes())],
+                )
+                .map_err(RecordError::at(RecordStep::WriteFullText))?;
             }
-            None
-        })
+        }
+        let ev = ExchangeEvent {
+            id: id.clone(),
+            ts: now,
+            tag: meta.tag.clone(),
+            origin: meta.origin.clone(),
+            parent_id: meta.parent_id.clone(),
+            host,
+            method: rq.method.clone(),
+            url: raw_url,
+            url_template: tmpl,
+            status: rs.status,
+            content_type: ct,
+        };
+        Ok((fts, ev))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -262,6 +371,7 @@ impl Traffic {
         req_b: &StoredBody,
         resp_head: &str,
         resp_b: &StoredBody,
+        meta: &RecordMeta,
     ) -> Result<(), RecordError> {
         let mut tx = self
             .db
@@ -274,8 +384,9 @@ impl Traffic {
         )
         .map_err(RecordError::at(RecordStep::ClearRewriteTrace))?;
 
+        write_fingerprint(&mut tx, meta, ts)?;
         tx.exec(
-            "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)\nVALUES(?,?,?,?,?,?,?,?,?,?,'')",
+            INSERT_EXCHANGE_SQL,
             params![
                 id,
                 ts,
@@ -286,7 +397,11 @@ impl Traffic {
                 status,
                 content_type,
                 req_len as i64,
-                resp_len as i64
+                resp_len as i64,
+                meta.origin,
+                meta.tag,
+                meta.parent_id,
+                meta.fp.as_ref().map_or("", |f| f.id.as_str())
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;
@@ -376,8 +491,8 @@ impl Traffic {
         }
         let _ = enforce_mode_0700(&blob_dir);
 
-        let blob_path = blob_dir.join(format!("{hash}.bin"));
-        if !blob_path.exists() {
+        let blob_path = crate::proxy::raw_tcp::blob_file(&blob_dir, &hash);
+        if !crate::proxy::raw_tcp::blob_stored(&blob_dir, &hash) {
             if let Err(err) =
                 crate::proxy::raw_tcp::write_blob_atomic(&blob_dir, &blob_path, &hash, body)
             {
@@ -388,7 +503,9 @@ impl Traffic {
                     index: index_text,
                 };
             }
-        } else if let Err(err) = enforce_mode_0600(&blob_path) {
+        } else if blob_path.exists()
+            && let Err(err) = enforce_mode_0600(&blob_path)
+        {
             error!(hash = %hash, err = %err, "[traffic] failed to restrict blob");
         }
 
@@ -406,6 +523,48 @@ impl Traffic {
 
     pub(crate) fn spill_trace(&self, lines: &[TraceLine]) -> Vec<StoredBody> {
         lines.iter().map(|l| self.spill(&l.after, "")).collect()
+    }
+}
+
+/// Inserts (or replaces) one `exchanges` row with its provenance columns.
+pub(crate) const INSERT_EXCHANGE_SQL: &str = "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,fp_id)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)";
+
+/// Stores the client fingerprint of `meta` once (rows are keyed by content hash).
+fn write_fingerprint(tx: &mut TxGuard, meta: &RecordMeta, ts: i64) -> Result<(), RecordError> {
+    let Some(fp) = &meta.fp else {
+        return Ok(());
+    };
+    tx.exec(
+        "INSERT OR IGNORE INTO client_fingerprints(id,ja4,akamai,raw_hello,h2_spec,first_ts) VALUES(?,?,?,?,?,?)",
+        params![fp.id, fp.ja4, fp.akamai, fp.raw_hello, fp.h2_spec, ts],
+    )
+    .map_err(RecordError::at(RecordStep::WriteIndex))?;
+    Ok(())
+}
+
+fn log_record_failure(job: &WriteJob, err: &RecordError) {
+    let (rewritten, rule_ids) = applied_rules(&job.lines);
+    let url = job
+        .rq
+        .url
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    if rewritten {
+        let host = job.rq.url.as_ref().map(uri_hostname).unwrap_or_default();
+        error!(
+            host = %host,
+            step = %err.step.as_str(),
+            rules = ?rule_ids,
+            "[traffic] failed to record rewritten exchange"
+        );
+    } else {
+        error!(
+            url = %url,
+            step = %err.step.as_str(),
+            err = %err.source,
+            "[traffic] failed to record exchange"
+        );
     }
 }
 

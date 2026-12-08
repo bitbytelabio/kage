@@ -105,6 +105,7 @@ pub(crate) async fn handle_https_mitm<C>(
         }
         if let Some(spec) = spec {
             spec.report_unknown();
+            let _ = conn_ctx.client_hello_raw.set((raw.clone(), spec.ja4()));
             let _ = conn_ctx.client_hello.set(spec);
         }
         let client_io = PrefixedStream::new(raw, client_io);
@@ -242,6 +243,11 @@ async fn mitm_tunnel<C>(
             if let Some(d) = &dump {
                 d.write("h2", &tapped);
             }
+            if let Some(s) = &spec {
+                let _ = conn_ctx
+                    .client_h2
+                    .set((serde_json::to_string(s).unwrap_or_default(), s.akamai()));
+            }
             let spec = spec.unwrap_or_else(H2Spec::chrome);
             let (sender, h2_conn) = match spec
                 .client_builder()
@@ -357,7 +363,7 @@ async fn upstream_tls(
 }
 
 /// Drives an upstream connection task and reports `server_disconnected` when it ends.
-fn spawn_upstream_conn<F>(core: &Arc<ProxyCore>, conn_ctx: &Arc<ConnContext>, conn: F)
+pub(crate) fn spawn_upstream_conn<F>(core: &Arc<ProxyCore>, conn_ctx: &Arc<ConnContext>, conn: F)
 where
     F: Future + Send + 'static,
 {

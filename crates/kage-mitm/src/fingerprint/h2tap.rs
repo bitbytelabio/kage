@@ -40,7 +40,7 @@ const MAX_WINDOW: u32 = (1 << 31) - 1;
 const MAX_FRAME_SIZE_RANGE: std::ops::RangeInclusive<u32> = 16_384..=16_777_215;
 
 /// Stream priority as sent on the wire (`weight` is the raw byte, i.e. weight - 1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WirePriority {
     pub dependency: u32,
     pub weight: u8,
@@ -48,7 +48,7 @@ pub(crate) struct WirePriority {
 }
 
 /// The fingerprint-relevant part of a client's HTTP/2 connection start.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct H2Spec {
     /// SETTINGS parameters in wire order.
     pub settings: Vec<(u16, u32)>,
@@ -161,7 +161,6 @@ impl H2Spec {
     }
 
     /// Akamai HTTP/2 fingerprint string of this spec.
-    #[cfg(test)]
     pub(crate) fn akamai(&self) -> String {
         let settings: Vec<String> = self
             .settings

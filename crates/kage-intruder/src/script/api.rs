@@ -15,7 +15,6 @@ use super::RunShared;
 use super::dispatch::{self, pump};
 use crate::bruteforce;
 use crate::bundled;
-use crate::bytes::{latin1_decode, wire_bytes};
 use crate::engine::single_packet;
 use crate::engine::{
     Callback, EngineConfig, EngineCore, EngineKind, Job, STATE_NEW, STATE_QUEUED, lock,
@@ -24,6 +23,7 @@ use crate::gate::Gate;
 use crate::h2::translate::to_h2;
 use crate::record::{ReqRecord, TableRow};
 use crate::template::{expand, random_string, substitute_random};
+use kage_wire::bytes::{latin1_decode, wire_bytes};
 
 type Fallible<T> = Result<T, Box<EvalAltResult>>;
 
@@ -368,8 +368,12 @@ fn queue(
             Cow::Owned(s) => s,
         })
         .collect();
-    let bytes: Arc<[u8]> =
-        expand(&substitute_random(&template), &words, o.fix_content_length)?.into();
+    let mut expanded = expand(&substitute_random(&template), &words, o.fix_content_length)?;
+    if let Some(rewrite) = &shared.rewrite_request {
+        expanded = rewrite(core.cfg.endpoint.scheme.as_str(), expanded)
+            .map_err(|e| format!("queue: {e}"))?;
+    }
+    let bytes: Arc<[u8]> = expanded.into();
     // A bad escape fails the queue call, not the row.
     if o.kettled {
         to_h2(&bytes, &core.cfg.endpoint, true).map_err(|e| format!("queue: {e}"))?;

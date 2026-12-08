@@ -22,9 +22,9 @@ use kage_capture::{
     Error, ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InterceptConfig,
     InterceptEdit, InterceptError, InterceptItem, InterceptPhase, InvalidReplay, MAX_REPLAY_BODY,
     PaceGuard, Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter,
-    ReplayError, ReplayHeader, ReplayRequest, Socks5Config, Socks5UdpError, SqlitePool, Traffic,
-    TrafficOptions, TransparentTcpConfig, TransparentTcpError, Udp4ResolverFn,
-    build_socks5_udp_packet, compile_hooks, decode_body, dry_run_hook, index_body,
+    ReplayError, ReplayHeader, ReplayMode, ReplayRequest, SiteMapQuery, Socks5Config,
+    Socks5UdpError, SqlitePool, Traffic, TrafficOptions, TransparentTcpConfig, TransparentTcpError,
+    Udp4ResolverFn, build_socks5_udp_packet, compile_hooks, decode_body, dry_run_hook, index_body,
     is_self_redirect, parse_original_dst_ipv4, parse_socks5_udp_header, validate_hook_def,
     validate_proxy_url,
 };
@@ -199,6 +199,34 @@ fn sqlite_opens_legacy_index_and_reads_all_tables() {
     assert_eq!(meta.method, "POST");
     assert_eq!(meta.url_template, "/api/v1/users/{id}");
     assert_eq!(meta.status, 200);
+    // Provenance columns are added to a legacy index and default to proxied traffic.
+    assert_eq!(meta.origin, "proxy");
+    assert_eq!(meta.tag, "");
+    assert_eq!(meta.parent_id, "");
+    let cols: Vec<String> = tr
+        .db()
+        .with_conn(|c| {
+            let mut stmt = c.prepare("SELECT name FROM pragma_table_info('exchanges')")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
+        .expect("table_info");
+    for col in ["origin", "tag", "parent_id", "fp_id"] {
+        assert!(cols.iter().any(|c| c == col), "missing column {col}");
+    }
+    let fp_tables: i64 = tr
+        .db()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='client_fingerprints'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("fingerprint table");
+    assert_eq!(fp_tables, 1);
     let (req_txt, resp_txt) = tr.get(&inline_row.id).expect("get inline");
     assert!(req_txt.contains("artex-go"));
     assert!(resp_txt.contains("go-sqlite-trigram-needle-xyz"));
@@ -682,6 +710,7 @@ async fn replay_validation_and_single_use_nonce() {
                 headers: Vec::new(),
                 body: Vec::new(),
                 apply_rules: false,
+                ..Default::default()
             },
             None,
         )
@@ -700,6 +729,7 @@ async fn replay_validation_and_single_use_nonce() {
                 headers: Vec::new(),
                 body: Vec::new(),
                 apply_rules: false,
+                ..Default::default()
             },
             None,
         )
@@ -718,6 +748,7 @@ async fn replay_validation_and_single_use_nonce() {
                 headers: Vec::new(),
                 body: vec![0u8; MAX_REPLAY_BODY + 1],
                 apply_rules: false,
+                ..Default::default()
             },
             None,
         )
@@ -789,6 +820,7 @@ async fn replay_validation_and_single_use_nonce() {
                 }],
                 body: Vec::new(),
                 apply_rules: false,
+                ..Default::default()
             },
             None,
         ),
@@ -1089,6 +1121,169 @@ async fn socks5_tcp_udp_and_transparent_tcp_relay() {
 
     echo_task.abort();
     udp_task.abort();
+    tr.close().expect("close");
+}
+
+/// Serves `ok:<path>` over HTTP/1, on TLS when `tls` is given, until aborted.
+async fn spawn_origin(tls: Option<TlsAcceptor>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = ln.local_addr().expect("origin addr");
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let body = Bytes::from(format!("ok:{}", req.uri().path()));
+                    Ok::<_, std::convert::Infallible>(build_resp("text/plain", None, body))
+                });
+                let h1 = hyper::server::conn::http1::Builder::new();
+                match tls {
+                    Some(acc) => {
+                        if let Ok(s) = acc.accept(tcp).await {
+                            let _ = h1.serve_connection(TokioIo::new(s), svc).await;
+                        }
+                    }
+                    None => {
+                        let _ = h1.serve_connection(TokioIo::new(tcp), svc).await;
+                    }
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn socks5_https_is_decrypted_and_recorded() {
+    let tmp = TempDir::new("socks5-mitm");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (tls_addr, tls_task) = spawn_origin(Some(TlsAcceptor::from(make_localhost_tls()))).await;
+    let (plain_addr, plain_task) = spawn_origin(None).await;
+
+    let s5_addr = tr
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start socks5");
+    // SOCKS5 credentials tag the connection like a proxy's Basic credentials do.
+    let cli = client_via(&tr, &format!("socks5h://kage:t9-i1@{s5_addr}"));
+    let https = format!("https://localhost:{}/secure", tls_addr.port());
+    let body = timeout(TEST_TIMEOUT, async {
+        cli.get(&https).send().await?.text().await
+    })
+    .await
+    .expect("https timeout")
+    .expect("https via socks5");
+    assert_eq!(body, "ok:/secure");
+    let plain = format!("http://127.0.0.1:{}/plain", plain_addr.port());
+    let body = timeout(TEST_TIMEOUT, async {
+        cli.get(&plain).send().await?.text().await
+    })
+    .await
+    .expect("http timeout")
+    .expect("http via socks5");
+    assert_eq!(body, "ok:/plain");
+    // Plain HTTP goes over the connection SOCKS5 dialed, whatever the Host header names.
+    let body = timeout(TEST_TIMEOUT, async {
+        cli.get(&plain)
+            .header("Host", "elsewhere.invalid")
+            .send()
+            .await?
+            .text()
+            .await
+    })
+    .await
+    .expect("pinned timeout")
+    .expect("http with foreign Host via socks5");
+    assert_eq!(body, "ok:/plain");
+    drop(cli);
+
+    // A server-first protocol is relayed once the client stays silent past the peek timeout.
+    let banner_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind banner");
+    let banner_addr = banner_ln.local_addr().expect("banner addr");
+    let banner_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = banner_ln.accept().await {
+            let _ = s.write_all(b"220 ready\r\n").await;
+            let mut buf = [0u8; 16];
+            let _ = s.read(&mut buf).await;
+        }
+    });
+    let mut s5 = TcpStream::connect(&s5_addr).await.expect("connect socks5");
+    s5.write_all(&[5, 1, 0]).await.expect("greet");
+    let mut g = [0u8; 2];
+    s5.read_exact(&mut g).await.expect("greet resp");
+    let mut connect = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    connect.extend_from_slice(&banner_addr.port().to_be_bytes());
+    s5.write_all(&connect).await.expect("connect req");
+    let mut rep = [0u8; 10];
+    s5.read_exact(&mut rep).await.expect("connect rep");
+    assert_eq!(rep[1], 0);
+    let mut banner = [0u8; 11];
+    timeout(TEST_TIMEOUT, s5.read_exact(&mut banner))
+        .await
+        .expect("banner timeout")
+        .expect("banner");
+    assert_eq!(&banner, b"220 ready\r\n");
+    drop(s5);
+    banner_task.abort();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tr.flush();
+
+    let (rows, total) = tr.page(&PageQuery::default(), 0, 10).expect("page");
+    assert_eq!(total, 3, "{rows:?}");
+    let mut urls: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .map(|r| (r.method.as_str(), r.url.as_str(), r.tag.as_str()))
+        .collect();
+    urls.sort_unstable();
+    assert_eq!(
+        urls,
+        [
+            ("GET", plain.as_str(), "t9-i1"),
+            ("GET", "http://elsewhere.invalid/plain", "t9-i1"),
+            ("GET", https.as_str(), "t9-i1"),
+        ]
+    );
+    let (raw_rows, raw_total) = tr
+        .list_raw_tcp_streams(&RawTcpFilter::default())
+        .expect("list raw tcp");
+    assert_eq!(raw_total, 1, "only the server-first stream stays raw");
+    assert_eq!(raw_rows[0].s2c_preview, b"220 ready\r\n");
+
+    // With MITM off the tunnel stays an opaque raw stream.
+    let tmp_raw = TempDir::new("socks5-raw");
+    let tr_raw = Traffic::open(tmp_raw.path(), TrafficOptions::new("")).expect("open raw");
+    let raw_addr = tr_raw
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            mitm: false,
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start raw socks5");
+    let cli = client_via(&tr_raw, &format!("socks5h://{raw_addr}"));
+    let body = timeout(TEST_TIMEOUT, async {
+        cli.get(&plain).send().await?.text().await
+    })
+    .await
+    .expect("raw timeout")
+    .expect("http via raw socks5");
+    assert_eq!(body, "ok:/plain");
+    drop(cli);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (raw_rows, raw_total) = tr_raw
+        .list_raw_tcp_streams(&RawTcpFilter::default())
+        .expect("list raw tcp");
+    assert_eq!(raw_total, 1);
+    assert!(raw_rows[0].c2s_preview.starts_with(b"GET /plain"));
+    assert_eq!(tr_raw.count().expect("count"), 0);
+    tr_raw.close().expect("close raw");
+
+    tls_task.abort();
+    plain_task.abort();
+    proxy_task.abort();
     tr.close().expect("close");
 }
 
@@ -1821,6 +2016,7 @@ fn record_raw_keeps_binary_bodies_and_returns_id() {
                 ("grpc-status".to_owned(), "0".to_owned()),
             ],
             response_body: vec![0x00, 0x80, 0xff],
+            ..RawExchange::default()
         })
         .expect("record_raw");
     let mut seen = 0;
@@ -2098,5 +2294,453 @@ async fn intercept_tag_survives_connect_and_untagged_is_other() {
 
     origin_task.abort();
     proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[test]
+fn record_raw_sets_origin_tag_parent() {
+    let tmp = TempDir::new("raw-meta");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let plain = tr
+        .record_raw(RawExchange {
+            method: "GET".into(),
+            url: "https://meta.test/a".into(),
+            ..RawExchange::default()
+        })
+        .expect("record plain");
+    let id = tr
+        .record_raw(RawExchange {
+            method: "GET".into(),
+            url: "https://meta.test/b".into(),
+            origin: "repeater".into(),
+            tag: "t1-i2".into(),
+            parent_id: "X".into(),
+            ..RawExchange::default()
+        })
+        .expect("record repeater");
+    assert_ne!(plain, id);
+    let (rows, total) = tr
+        .page(
+            &PageQuery {
+                origin: "repeater".into(),
+                ..PageQuery::default()
+            },
+            0,
+            10,
+        )
+        .expect("page");
+    assert_eq!(total, 1);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].origin, "repeater");
+    assert_eq!(rows[0].tag, "t1-i2");
+    assert_eq!(rows[0].parent_id, "X");
+    assert_eq!(tr.meta(&plain).expect("meta").origin, "api");
+    tr.close().expect("close");
+}
+
+#[test]
+fn subscribe_receives_event_after_commit() {
+    let tmp = TempDir::new("events");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let mut rx = tr.subscribe();
+    let id = tr
+        .record_raw(RawExchange {
+            method: "post".into(),
+            url: "https://events.test/users/7?q=1".into(),
+            status: 201,
+            tag: "t3-planner".into(),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    let ev = rx.try_recv().expect("event");
+    assert_eq!(ev.id, id);
+    assert_eq!(ev.method, "POST");
+    assert_eq!(ev.status, 201);
+    assert_eq!(ev.host, "events.test");
+    assert_eq!(ev.url_template, "/users/{id}");
+    assert_eq!(ev.tag, "t3-planner");
+    assert_eq!(ev.origin, "api");
+    tr.close().expect("close");
+}
+
+#[test]
+fn zstd_blob_roundtrip_and_legacy_bin() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new("zstd-blob");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let body: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+    let id = tr
+        .record_raw(RawExchange {
+            method: "GET".into(),
+            url: "https://zstd.test/big".into(),
+            response_headers: vec![("content-type".into(), "application/octet-stream".into())],
+            response_body: body.clone(),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    let hash = hex::encode(Sha256::digest(&body));
+    let bucket = tmp.path().join("_blobs/sha256").join(&hash[..2]);
+    assert!(
+        bucket.join(format!("{hash}.zst")).exists(),
+        "blob stored as .zst"
+    );
+    assert!(!bucket.join(format!("{hash}.bin")).exists());
+    assert!(tr.exchange_exists(&id).expect("exists"));
+
+    let (mut r, size) = tr.blob(&hash).expect("blob");
+    assert_eq!(size, body.len() as i64);
+    let mut all = Vec::new();
+    std::io::Read::read_to_end(&mut r, &mut all).expect("read blob");
+    assert_eq!(all, body);
+    let (part, total) = tr.blob_range(&hash, 1000, 10).expect("range");
+    assert_eq!(total, body.len() as i64);
+    assert_eq!(part, &body[1000..1010]);
+
+    // A blob written before compression (`.bin`) stays readable.
+    let legacy = b"legacy plaintext blob".to_vec();
+    let lhash = hex::encode(Sha256::digest(&legacy));
+    let lbucket = tmp.path().join("_blobs/sha256").join(&lhash[..2]);
+    fs::create_dir_all(&lbucket).expect("mkdir");
+    fs::write(lbucket.join(format!("{lhash}.bin")), &legacy).expect("write legacy");
+    let (part, total) = tr.blob_range(&lhash, 7, 9).expect("legacy range");
+    assert_eq!(total, legacy.len() as i64);
+    assert_eq!(part, b"plaintext");
+    tr.close().expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_behind_flush_visible() {
+    let tmp = TempDir::new("write-behind");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let origin_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin_ln.local_addr().expect("origin addr");
+    let origin_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = origin_ln.accept().await {
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tcp),
+                        service_fn(|_req: Request<Incoming>| async move {
+                            Ok::<_, std::convert::Infallible>(build_resp(
+                                "text/plain",
+                                None,
+                                Bytes::from_static(b"ok"),
+                            ))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let cli = proxy_client(&tr);
+    for chunk in 0..10 {
+        let reqs = (0..50).map(|i| {
+            let cli = cli.clone();
+            let url = format!("http://{origin_addr}/wb/{chunk}/{i}");
+            async move {
+                let resp = cli.get(url).send().await.expect("send");
+                resp.bytes().await.expect("body")
+            }
+        });
+        timeout(TEST_TIMEOUT, futures_util::future::join_all(reqs))
+            .await
+            .expect("batch timeout");
+    }
+    // Every response was returned before `count`, so every exchange was enqueued.
+    assert_eq!(tr.count().expect("count"), 500);
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn replay_raw_mode_records_lineage() {
+    let tmp = TempDir::new("replay-raw");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut s, _) = ln.accept().await.expect("accept");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut chunk).await.expect("read");
+            assert!(n > 0, "client closed before the head ended");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        s.write_all(b"HTTP/1.1 201 Created\r\nX-Seen: yes\r\nContent-Length: 4\r\n\r\ndone")
+            .await
+            .expect("write");
+        buf
+    });
+    let raw = format!(
+        "GET /raw HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding : identity\r\n\r\n",
+        addr.port()
+    );
+    let res = tr
+        .replay(
+            ReplayRequest {
+                url: format!("http://{addr}/raw"),
+                mode: ReplayMode::Raw,
+                raw: Some(raw.clone().into_bytes()),
+                parent_id: "parent-1".into(),
+                tag: "t9-i1".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("replay");
+    assert_eq!(server.await.expect("server"), raw.as_bytes());
+    assert_eq!(res.status, 201);
+    assert_eq!(res.mode_used, ReplayMode::Raw);
+    assert_eq!(res.body, b"done");
+    assert!(res.raw.starts_with("HTTP/1.1 201 Created\r\n"));
+    assert!(!res.exchange_id.is_empty());
+    let meta = tr.meta(&res.exchange_id).expect("meta");
+    assert_eq!(meta.origin, "repeater");
+    assert_eq!(meta.parent_id, "parent-1");
+    assert_eq!(meta.tag, "t9-i1");
+    let (req_txt, _) = tr.get(&res.exchange_id).expect("get");
+    assert!(
+        req_txt.contains("Transfer-Encoding : identity"),
+        "{req_txt}"
+    );
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn replay_fingerprint_unavailable_errors() {
+    let tmp = TempDir::new("replay-fp");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let err = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: "https://fp.test/".into(),
+                mode: ReplayMode::Fingerprint,
+                parent_id: "missing".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("no fingerprint");
+    assert!(
+        matches!(&err, ReplayError::FingerprintUnavailable { exchange_id } if exchange_id == "missing"),
+        "{err}"
+    );
+    tr.close().expect("close");
+}
+
+#[test]
+fn sitemap_builds_tree() {
+    let tmp = TempDir::new("sitemap");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    for (method, url) in [
+        ("GET", "https://h/users/1?x=1"),
+        ("GET", "https://h/users/2?y=2"),
+        ("POST", "https://h/users/2"),
+    ] {
+        tr.record_raw(RawExchange {
+            method: method.into(),
+            url: url.into(),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    }
+    tr.record_raw(RawExchange {
+        method: "GET".into(),
+        url: "https://h/users/3?fuzz=1".into(),
+        origin: "intruder".into(),
+        ..RawExchange::default()
+    })
+    .expect("record intruder");
+    let map = tr
+        .sitemap(&SiteMapQuery {
+            hosts: vec!["h".into()],
+            ..SiteMapQuery::default()
+        })
+        .expect("sitemap");
+    assert!(!map.truncated);
+    let keys: Vec<&str> = map.nodes.iter().map(|n| n.key.as_str()).collect();
+    assert_eq!(keys, ["h", "h/users/", "h/users/{id}"]);
+    let ep = &map.nodes[2];
+    assert_eq!(ep.kind, "endpoint");
+    assert_eq!(ep.parent, "h/users/");
+    assert_eq!(ep.path, "/users/{id}");
+    assert_eq!(ep.methods, ["GET", "POST"]);
+    assert_eq!(ep.params, ["x", "y"]);
+    assert_eq!(ep.count, 3, "intruder rows stay out of the map");
+    assert_eq!(map.nodes[0].count, 3);
+    assert_eq!(map.nodes[1].count, 3);
+    assert_eq!(map.nodes[1].parent, "h");
+    let none = tr
+        .sitemap(&SiteMapQuery {
+            match_none: true,
+            ..SiteMapQuery::default()
+        })
+        .expect("empty");
+    assert!(none.nodes.is_empty());
+    tr.close().expect("close");
+}
+
+#[test]
+fn scan_view_decodes_and_finds_probe_carriers() {
+    let tmp = TempDir::new("scan-view");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(b"AKIAABCDEFGHIJKLMNOP").expect("gzip");
+    let id = tr
+        .record_raw(RawExchange {
+            method: "POST".into(),
+            url: "https://scan.test/cb?u=abc123corr.oast.test".into(),
+            request_body: b"x=abc123corr".to_vec(),
+            response_headers: vec![
+                ("content-type".into(), "text/plain".into()),
+                ("content-encoding".into(), "gzip".into()),
+            ],
+            response_body: gz.finish().expect("gzip"),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    let view = tr
+        .scan_view(&id, 1 << 20)
+        .expect("scan view")
+        .expect("exists");
+    assert_eq!(view.resp_body, b"AKIAABCDEFGHIJKLMNOP");
+    assert_eq!(view.method, "POST");
+    assert_eq!(view.req_body, b"x=abc123corr");
+    assert!(tr.scan_view("missing", 10).expect("missing").is_none());
+    let hits = tr
+        .find_exchanges_containing("abc123corr", 20)
+        .expect("find");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, id);
+    assert!(
+        tr.find_exchanges_containing("not-there-zz", 20)
+            .expect("find")
+            .is_empty()
+    );
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn replay_persona_refresh_retries_once() {
+    use kage_session::{ExtractFrom, ExtractTo, Extraction, Persona, PersonaState, RefreshMacro};
+
+    let tmp = TempDir::new("persona");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tcp),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let resp = if req.uri().path() == "/login" {
+                                build_resp(
+                                    "application/json",
+                                    None,
+                                    Bytes::from_static(br#"{"t":"B"}"#),
+                                )
+                            } else if req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                == Some("Bearer B")
+                            {
+                                build_resp("text/plain", None, Bytes::from_static(b"secret data"))
+                            } else {
+                                let mut r =
+                                    build_resp("text/plain", None, Bytes::from_static(b"no"));
+                                *r.status_mut() = http::StatusCode::UNAUTHORIZED;
+                                r
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    let login = tr
+        .record_raw(RawExchange {
+            method: "POST".into(),
+            url: format!("http://{addr}/login"),
+            request_headers: vec![("Content-Type".into(), "application/json".into())],
+            request_body: br#"{"user":"a"}"#.to_vec(),
+            ..RawExchange::default()
+        })
+        .expect("record login");
+    tr.sessions().upsert(Persona {
+        key: "t1/admin".into(),
+        state: PersonaState {
+            headers: vec![("Authorization".into(), "Bearer A".into())],
+            cookies: Vec::new(),
+        },
+        refresh: Some(RefreshMacro {
+            exchange_id: login.clone(),
+            extract: vec![Extraction {
+                from: ExtractFrom::JsonPointer {
+                    pointer: "/t".into(),
+                },
+                to: ExtractTo::Header {
+                    name: "Authorization".into(),
+                    template: "Bearer {}".into(),
+                },
+            }],
+        }),
+        ..Persona::default()
+    });
+    let resolve: kage_capture::Resolve = Arc::new(|host: String, port: u16| {
+        Box::pin(async move {
+            tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map(Iterator::collect)
+                .map_err(|e| e.to_string())
+        })
+    });
+    let gate: kage_capture::MacroGate = Arc::new(move |_: &str, _: &str| Ok(Arc::clone(&resolve)));
+    let res = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: format!("http://{addr}/data"),
+                mode: ReplayMode::Raw,
+                persona: Some("t1/admin".into()),
+                macro_gate: Some(gate),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("replay");
+    assert_eq!(res.status, 200, "{}", res.raw);
+    assert_eq!(res.body, b"secret data");
+    let (state, generation) = tr.sessions().snapshot("t1/admin").expect("persona");
+    assert_eq!(generation, 1);
+    assert_eq!(
+        state.headers,
+        [("Authorization".to_owned(), "Bearer B".to_owned())]
+    );
+    // The macro replay is recorded with its lineage.
+    let (macros, _) = tr
+        .page(
+            &PageQuery {
+                origin: "macro".into(),
+                ..PageQuery::default()
+            },
+            0,
+            10,
+        )
+        .expect("page");
+    assert_eq!(macros.len(), 1);
+    assert_eq!(macros[0].parent_id, login);
+    server.abort();
     tr.close().expect("close");
 }

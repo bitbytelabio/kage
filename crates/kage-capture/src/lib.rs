@@ -37,6 +37,7 @@ pub use intercept::{
     Intercept, InterceptConfig, InterceptEdit, InterceptError, InterceptItem, InterceptPhase,
     InterceptSource,
 };
+pub use kage_wire::Resolve;
 pub use natural_key::template_path;
 pub use net::{
     AsyncConn, BoxConn, CancellationToken, DialError, DialFn, Udp4ResolverFn, direct_dialer,
@@ -47,8 +48,8 @@ pub use proxy::pace::PACE_WAIT_MAX;
 pub use proxy::raw_tcp::{RawTcpCapture, RawTcpFilter, RawTcpStream};
 pub use proxy::raw_udp::{RawUdpCapture, RawUdpDatagram, RawUdpFilter};
 pub use proxy::replay::{
-    MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, REPLAY_NONCE_HEADER, ReplayHeader,
-    ReplayRequest, ReplayResult,
+    MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroGate, REPLAY_NONCE_HEADER,
+    ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, ReplayResult,
 };
 pub use proxy::socks5::{
     DEFAULT_SOCKS5_ADDR, DEFAULT_SOCKS5_DIAL_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT,
@@ -68,13 +69,32 @@ pub use rewrite::hooks::{
     dry_run_hook, validate_hook_def,
 };
 pub use store::cleanup::HostDeleteStage;
-pub use store::evidence::{EvidenceExchange, ProbeResponse};
+pub use store::evidence::{EvidenceExchange, ProbeResponse, ScanView};
 pub use store::sqlite_pool::{DbError, PooledConn, SqlitePool, TextBytes, TxGuard};
 pub use store::{
-    ExchangeMeta, HostCount, PageQuery, REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL,
-    REWRITE_FILTER_REWRITTEN, Traffic, TrafficOptions, validate_proxy_url,
+    ExchangeEvent, ExchangeMeta, HostCount, PageQuery, REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL,
+    REWRITE_FILTER_REWRITTEN, SiteMap, SiteMapNode, SiteMapQuery, Traffic, TrafficOptions,
+    validate_proxy_url,
 };
 pub use store::{MAX_BLOB_READ, clip_bytes, is_binary_body, truncate_utf8};
+
+/// Values of `exchanges.origin`: where a recorded exchange came from.
+pub mod origin {
+    /// Proxied client traffic (the default).
+    pub const PROXY: &str = "proxy";
+    /// An operator or agent replay (Repeater).
+    pub const REPEATER: &str = "repeater";
+    /// An intruder attack request.
+    pub const INTRUDER: &str = "intruder";
+    /// An authorization-matrix probe.
+    pub const AUTHZ: &str = "authz";
+    /// A persona refresh (login) macro.
+    pub const MACRO: &str = "macro";
+    /// An imported HAR or archive entry.
+    pub const IMPORT: &str = "import";
+    /// An exchange recorded by an embedder API call.
+    pub const API: &str = "api";
+}
 
 /// Parses a boolean flag the way the embedder's env readers do: `1`/`true`/`on`/`yes` and
 /// `0`/`false`/`off`/`no` (trimmed, case-insensitive). Anything else, including an empty

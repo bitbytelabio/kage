@@ -6,10 +6,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::bytes::find;
-use crate::log::Log;
 
 /// Largest response (head plus body) an engine accepts.
-pub(crate) const MAX_RESPONSE: usize = 10 * 1024 * 1024;
+pub const MAX_RESPONSE: usize = 10 * 1024 * 1024;
 
 /// Splits a raw HTTP/1 message into its start line, its headers (name, trimmed value) and the
 /// offset of its body. A response's interim `1xx` heads (except `101`) are skipped. `None` when
@@ -34,7 +33,7 @@ pub fn split_message(msg: &[u8]) -> Option<(&[u8], Vec<(&[u8], &[u8])>, usize)> 
 
 /// Offset of the final head of a response: past every leading interim `HTTP/1.x 1xx` head
 /// except `101`, which [`read_response`] keeps in front of the final one.
-pub(crate) fn skip_interim(msg: &[u8]) -> usize {
+pub fn skip_interim(msg: &[u8]) -> usize {
     let mut at = 0;
     while msg[at..].starts_with(b"HTTP/1.") {
         let status = status_code(&msg[at..]);
@@ -50,7 +49,7 @@ pub(crate) fn skip_interim(msg: &[u8]) -> usize {
 }
 
 /// The first value of header `name` (case-insensitive) in `head`, which may lack its blank line.
-pub(crate) fn header<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {
+pub fn header<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {
     let head_end = find(head, b"\r\n\r\n").unwrap_or(head.len());
     head[..head_end]
         .split(|&b| b == b'\n')
@@ -66,7 +65,7 @@ pub(crate) fn header<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ReadError {
+pub enum ReadError {
     #[error("No response")]
     Eof,
     #[error("timed out reading the response")]
@@ -80,18 +79,18 @@ pub(crate) enum ReadError {
 }
 
 #[derive(Debug)]
-pub(crate) struct RawResponse {
+pub struct RawResponse {
     /// Status line and headers including the blank line, after any interim `1xx` heads.
-    pub(crate) head: Vec<u8>,
+    pub head: Vec<u8>,
     /// The body with transfer and content encodings removed.
-    pub(crate) body: Vec<u8>,
-    pub(crate) close_after: bool,
-    pub(crate) header_end_at: Instant,
-    pub(crate) body_end_at: Instant,
+    pub body: Vec<u8>,
+    pub close_after: bool,
+    pub header_end_at: Instant,
+    pub body_end_at: Instant,
 }
 
 /// The read half of a connection plus the bytes read past the last response.
-pub(crate) struct ResponseReader {
+pub struct ResponseReader {
     inner: Box<dyn AsyncRead + Send + Unpin>,
     buf: Vec<u8>,
     /// Read buffer of `read_size` bytes, reused for every read.
@@ -101,7 +100,7 @@ pub(crate) struct ResponseReader {
 }
 
 impl ResponseReader {
-    pub(crate) fn new(inner: Box<dyn AsyncRead + Send + Unpin>, read_size: usize) -> Self {
+    pub fn new(inner: Box<dyn AsyncRead + Send + Unpin>, read_size: usize) -> Self {
         ResponseReader {
             inner,
             buf: Vec::new(),
@@ -111,7 +110,7 @@ impl ResponseReader {
     }
 
     /// Reads one chunk into the buffer without reporting it; 0 on EOF. Cancel-safe.
-    pub(crate) async fn fill_more(&mut self) -> io::Result<usize> {
+    pub async fn fill_more(&mut self) -> io::Result<usize> {
         let n = self.read_chunk().await?;
         self.unreported += n;
         Ok(n)
@@ -198,13 +197,13 @@ impl ResponseReader {
 }
 
 /// Reads one response, leaving any bytes after it buffered for the next call.
-pub(crate) async fn read_response(
+pub async fn read_response(
     reader: &mut ResponseReader,
     head_request: bool,
     ignore_length: bool,
     timeout: Duration,
     on_chunk: &mut (dyn FnMut(&[u8]) + Send),
-    log: &Log,
+    log: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<RawResponse, ReadError> {
     if reader.unreported > 0 {
         let len = reader.buf.len();
@@ -265,7 +264,7 @@ pub(crate) async fn read_response(
         reader.ensure(cl, timeout, on_chunk).await?;
         reader.buf.drain(..cl).collect()
     } else {
-        log.line(
+        log(
             "Response has no content-length - doing a one-second socket read instead. This is slow!",
         );
         reader
@@ -333,7 +332,7 @@ async fn read_chunked(
 }
 
 /// Token 1 of the start line as a status code; 0 when it doesn't parse.
-pub(crate) fn status_code(msg: &[u8]) -> i64 {
+pub fn status_code(msg: &[u8]) -> i64 {
     let line_end = msg.iter().position(|&b| b == b'\n').unwrap_or(msg.len());
     std::str::from_utf8(&msg[..line_end])
         .ok()
@@ -352,7 +351,7 @@ fn wants_close(head: &[u8]) -> bool {
 }
 
 /// Removes a gzip, deflate or br `Content-Encoding` from `body`, keeping it as is on any error.
-pub(crate) fn decode_body(head: &[u8], body: Vec<u8>) -> Vec<u8> {
+pub fn decode_body(head: &[u8], body: Vec<u8>) -> Vec<u8> {
     let Some(enc) = header(head, "content-encoding") else {
         return body;
     };
@@ -402,7 +401,7 @@ mod tests {
     }
 
     async fn read(r: &mut ResponseReader, head: bool) -> Result<RawResponse, ReadError> {
-        read_response(r, head, false, T, &mut |_| {}, &Log::default()).await
+        read_response(r, head, false, T, &mut |_| {}, &|_| {}).await
     }
 
     #[tokio::test]
@@ -454,11 +453,7 @@ mod tests {
         assert!(resp.head.starts_with(b"HTTP/1.1 100 Continue\r\n\r\n"));
         let mut whole = resp.head.clone();
         whole.extend_from_slice(&resp.body);
-        let rec = crate::record::ReqRecord {
-            response: Some(whole.clone()),
-            ..Default::default()
-        };
-        assert_eq!(rec.status(), 200);
+        assert_eq!(status_code(&whole[skip_interim(&whole)..]), 200);
         let (start, headers, body_at) = split_message(&whole).expect("final head");
         assert_eq!(start, b"HTTP/1.1 200 OK");
         assert_eq!(headers, [(&b"Content-Length"[..], &b"1"[..])]);

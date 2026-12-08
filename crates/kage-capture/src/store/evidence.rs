@@ -31,6 +31,21 @@ pub struct EvidenceExchange<'a> {
     pub response: Box<dyn Read + 'a>,
 }
 
+/// One exchange as the passive scanner reads it: heads as stored, bodies whole (up to the
+/// caller's cap) with the response content-decoded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanView {
+    pub url: String,
+    pub method: String,
+    pub status: i32,
+    pub content_type: String,
+    pub url_template: String,
+    pub req_head: String,
+    pub req_body: Vec<u8>,
+    pub resp_head: String,
+    pub resp_body: Vec<u8>,
+}
+
 /// Result of [`Traffic::latest_probe_response`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeResponse {
@@ -40,8 +55,66 @@ pub struct ProbeResponse {
 }
 
 impl Traffic {
+    /// Reads exchange `id` for scanning, without the writer lock: a body whose blob was removed
+    /// meanwhile reads as empty. Bodies are cut at `max_body`; `None` when `id` is unknown.
+    pub fn scan_view(&self, id: &str, max_body: usize) -> Result<Option<ScanView>> {
+        self.flush();
+        let row = self.db.query_row(
+            "SELECT e.url,e.method,e.status,e.content_type,e.url_template,b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob\nFROM exchanges e JOIN exchange_bodies b ON b.id=e.id WHERE e.id=?",
+            params![id],
+            |r| {
+                Ok((
+                    ScanView {
+                        url: row_string(r, 0)?,
+                        method: row_string(r, 1)?,
+                        status: r.get::<_, Option<i32>>(2)?.unwrap_or(0),
+                        content_type: row_string(r, 3)?,
+                        url_template: row_string(r, 4)?,
+                        req_head: row_string(r, 5)?,
+                        req_body: row_bytes(r, 6)?,
+                        resp_head: row_string(r, 8)?,
+                        resp_body: row_bytes(r, 9)?,
+                    },
+                    row_opt_string(r, 7)?,
+                    row_opt_string(r, 10)?,
+                ))
+            },
+        );
+        let (mut view, req_blob, resp_blob) = match row {
+            Ok(v) => v,
+            Err(DbError::NoRows) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let read_blob = |hash: Option<String>, inline: &mut Vec<u8>| {
+            if let Some(h) = hash.filter(|h| !h.is_empty()) {
+                *inline = match self.open_blob(&h) {
+                    Ok((r, _)) => {
+                        let mut out = Vec::new();
+                        let _ = r.take(max_body as u64).read_to_end(&mut out);
+                        out
+                    }
+                    Err(_) => Vec::new(),
+                };
+            }
+            inline.truncate(max_body);
+        };
+        read_blob(req_blob, &mut view.req_body);
+        read_blob(resp_blob, &mut view.resp_body);
+        let (_, _, headers) = crate::export::har::parse_stored_response_head(&view.resp_head);
+        let ce = crate::export::har::find_header_value(&headers, "Content-Encoding");
+        if !ce.is_empty() {
+            let mut h = kage_mitm::Headers::new();
+            h.set("Content-Encoding", ce.into_bytes());
+            if let Some(decoded) = crate::encoding::decode_body(&h, &view.resp_body, max_body) {
+                view.resp_body = decoded;
+            }
+        }
+        Ok(Some(view))
+    }
+
     /// Reports whether `id` exists in `exchanges`.
     pub fn exchange_exists(&self, id: &str) -> Result<bool> {
+        self.flush();
         match self
             .db
             .query_row("SELECT 1 FROM exchanges WHERE id=?", params![id], |r| {
@@ -62,6 +135,7 @@ impl Traffic {
     where
         F: FnMut(EvidenceExchange<'_>) -> Result<(), BoxError>,
     {
+        self.flush();
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         for id in ids {
             self.read_one_evidence(id, &mut consume)
@@ -141,14 +215,14 @@ impl Traffic {
                 let (req_reader, req_hash): (Box<dyn Read>, String) =
                     if let Some(h) = req_blob.filter(|s| !s.is_empty()) {
                         let (f, _) = self.blob(&h)?;
-                        (Box::new(f), h)
+                        (f, h)
                     } else {
                         (Box::new(Cursor::new(req)), String::new())
                     };
                 let (resp_reader, resp_hash): (Box<dyn Read>, String) =
                     if let Some(h) = resp_blob.filter(|s| !s.is_empty()) {
                         let (f, _) = self.blob(&h)?;
-                        (Box::new(f), h)
+                        (f, h)
                     } else {
                         (Box::new(Cursor::new(resp)), String::new())
                     };
@@ -181,6 +255,7 @@ impl Traffic {
         path: &str,
         since_ts: i64,
     ) -> Result<Option<ProbeResponse>> {
+        self.flush();
         let host = host
             .trim()
             .strip_suffix('.')

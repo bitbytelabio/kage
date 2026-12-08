@@ -21,9 +21,16 @@ kage-oast = { path = "crates/kage-oast" }
 kage-intruder = { path = "crates/kage-intruder" }
 kage-scope = { path = "crates/kage-scope" }
 kage-api = { path = "crates/kage-api" }
+kage-wire = { path = "crates/kage-wire" }
+kage-diff = { path = "crates/kage-diff" }
+kage-scan = { path = "crates/kage-scan" }
+kage-session = { path = "crates/kage-session" }
 
 # third-party
 aes = "0.9"
+arc-swap = "1"
+cookie = "0.18"
+zstd = "0.14"
 cfb-mode = "0.9"
 ctr = "0.10"
 rsa = "0.10"

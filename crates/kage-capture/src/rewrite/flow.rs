@@ -26,12 +26,14 @@ use crate::error::{RecordError, RecordStep, Result};
 use crate::intercept::TagMap;
 use crate::pace::Pacer;
 use crate::proxy::pace::pace_flow;
-use crate::proxy::replay::{REPLAY_NONCE_HEADER, consume_replay_nonce};
+use crate::proxy::replay::{NonceInfo, REPLAY_NONCE_HEADER, consume_replay_nonce};
 use crate::rewrite::hooks::HookSet;
+#[cfg(feature = "browser-fingerprint")]
+use crate::store::sha256_hex;
 use crate::store::sqlite_pool::TxGuard;
 use crate::store::{
-    RequestView, ResponseView, StoredBody, Traffic, flow_request_view, flow_response_view,
-    is_binary_body, opt_nonempty,
+    RecordMeta, RequestView, ResponseView, StoredBody, StoredFp, Traffic, flow_request_view,
+    flow_response_view, is_binary_body, opt_nonempty,
 };
 
 pub(crate) const MAX_SNAP_ENTRIES: usize = 1024;
@@ -617,6 +619,30 @@ const LENIENT_STD_BASE64: base64::engine::GeneralPurpose = base64::engine::Gener
 
 /// Returns the source tag in `Proxy-Authorization` value `auth`: the password of `Basic`
 /// credentials when it is 1-64 characters of `[A-Za-z0-9._-]`.
+/// The client fingerprint of `flow`'s connection, keyed by the hash of its hello and HTTP/2
+/// preface.
+#[cfg(feature = "browser-fingerprint")]
+fn flow_fingerprint(flow: &Flow) -> Option<StoredFp> {
+    let fp = flow.conn_context.client_fingerprint()?;
+    let h2_spec = fp.h2_spec.unwrap_or_default();
+    let mut key = Vec::with_capacity(fp.raw_hello.len() + 1 + h2_spec.len());
+    key.extend_from_slice(&fp.raw_hello);
+    key.push(0);
+    key.extend_from_slice(h2_spec.as_bytes());
+    Some(StoredFp {
+        id: sha256_hex(&key),
+        ja4: fp.ja4,
+        akamai: fp.akamai,
+        raw_hello: fp.raw_hello,
+        h2_spec,
+    })
+}
+
+#[cfg(not(feature = "browser-fingerprint"))]
+fn flow_fingerprint(_flow: &Flow) -> Option<StoredFp> {
+    None
+}
+
 fn proxy_tag(auth: &str) -> Option<String> {
     use base64::Engine as _;
     let (scheme, enc) = auth.trim().split_once(' ')?;
@@ -645,6 +671,8 @@ pub(crate) struct Sink {
     pub(crate) paced: Mutex<HashSet<[u8; 16]>>,
     pub(crate) streams: Mutex<HashMap<FlowKey, Arc<Mutex<StreamState>>>>,
     pub(crate) bypass: Mutex<HashSet<FlowKey>>,
+    /// Replay nonce info of flows sent by `Traffic::replay`, taken when recorded.
+    pub(crate) replays: Mutex<HashMap<FlowKey, NonceInfo>>,
     /// Source tag (`Proxy-Authorization` password) of each client connection.
     pub(crate) tags: TagMap,
 }
@@ -658,7 +686,119 @@ impl Sink {
             paced: Mutex::new(HashSet::new()),
             streams: Mutex::new(HashMap::new()),
             bypass: Mutex::new(HashSet::new()),
+            replays: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Source tag of `flow`'s client connection; empty if it sent none.
+    pub(crate) fn conn_tag(&self, flow: &Flow) -> String {
+        self.tags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&flow.conn_context.client_conn.id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Provenance of `flow` as recorded: its tag, replay lineage and client fingerprint.
+    fn record_meta(&self, flow: &Flow) -> RecordMeta {
+        let replay = self
+            .replays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key_of(flow));
+        let (origin, parent_id) = match replay {
+            Some(info) => (info.origin, info.parent_id),
+            None => (crate::origin::PROXY.to_owned(), String::new()),
+        };
+        RecordMeta {
+            origin,
+            tag: self.conn_tag(flow),
+            parent_id,
+            fp: flow_fingerprint(flow),
+        }
+    }
+
+    /// The persona the traffic of `flow`'s source tag teaches, with the flow's URL.
+    fn learning_persona(&self, flow: &Flow) -> Option<(Arc<Traffic>, String, url::Url)> {
+        // Replays send persona credentials themselves: learning them would merge identities.
+        if self
+            .replays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key_of(flow))
+        {
+            return None;
+        }
+        let t = self.t.upgrade()?;
+        let key = t.sessions.key_for_tag(&self.conn_tag(flow))?;
+        let url = url::Url::parse(&flow.request.url.to_string()).ok()?;
+        Some((t, key, url))
+    }
+
+    /// Learns `Authorization` and cookies a request of a persona-bound source sent. Persona
+    /// headers are never injected into live traffic.
+    fn learn_persona_request(&self, flow: &Flow) {
+        let Some((t, key, url)) = self.learning_persona(flow) else {
+            return;
+        };
+        let headers: Vec<(String, String)> = flow
+            .request
+            .header
+            .iter()
+            .filter(|(n, _)| {
+                n.eq_ignore_ascii_case("authorization") || n.eq_ignore_ascii_case("cookie")
+            })
+            .flat_map(|(n, vs)| {
+                vs.iter()
+                    .map(move |v| (n.to_owned(), String::from_utf8_lossy(v).into_owned()))
+            })
+            .collect();
+        t.sessions.learn_request(&key, &url, &headers);
+    }
+
+    /// Learns the `Set-Cookie` values a response to a persona-bound source carried.
+    fn learn_persona_response(&self, flow: &Flow) {
+        let Some(resp) = &flow.response else {
+            return;
+        };
+        let Some((t, key, url)) = self.learning_persona(flow) else {
+            return;
+        };
+        let values: Vec<String> = resp
+            .header
+            .values("Set-Cookie")
+            .iter()
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .collect();
+        if !values.is_empty() {
+            let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+            t.sessions.learn_response(&key, &url, &refs);
+        }
+    }
+
+    fn note_replay(&self, fk: FlowKey, info: NonceInfo) {
+        if info.bypass_rules {
+            self.bypass
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(fk);
+        }
+        self.replays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fk, info);
+    }
+
+    fn forget_flow(&self, fk: &FlowKey) {
+        self.bypass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(fk);
+        self.replays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(fk);
     }
 
     fn apply_response(
@@ -790,6 +930,10 @@ impl Sink {
         kind: &str,
     ) -> (RequestView, ResponseView, Vec<TraceLine>, ApplyResult) {
         let fk = key_of(f);
+        self.replays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fk);
         if self
             .bypass
             .lock()
@@ -916,12 +1060,12 @@ impl Addon for Sink {
         if flow.request.method != "CONNECT"
             && !is_ws_upgrade
             && present
-            && consume_replay_nonce(&nonce)
+            && let Some(info) = consume_replay_nonce(&nonce)
         {
-            self.bypass
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key_of(flow));
+            self.note_replay(key_of(flow), info);
+        }
+        if flow.request.method != "CONNECT" {
+            self.learn_persona_request(flow);
         }
 
         if flow.request.method == "CONNECT" {
@@ -958,13 +1102,18 @@ impl Addon for Sink {
         // Strip defensively in case a caller invoked `request` directly without `request_headers`.
         let (nonce, present) = take_replay_nonce(&mut flow.request.header);
         let fk = key_of(flow);
+        if self
+            .bypass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&fk)
         {
-            let mut bypass = self.bypass.lock().unwrap_or_else(|e| e.into_inner());
-            if bypass.contains(&fk) {
-                return;
-            }
-            if present && consume_replay_nonce(&nonce) {
-                bypass.insert(fk);
+            return;
+        }
+        if present && let Some(info) = consume_replay_nonce(&nonce) {
+            let bypass = info.bypass_rules;
+            self.note_replay(fk, info);
+            if bypass {
                 return;
             }
         }
@@ -1050,6 +1199,7 @@ impl Addon for Sink {
         if flow.response.is_none() {
             return;
         }
+        self.learn_persona_response(flow);
         let fk = key_of(flow);
         if self
             .bypass
@@ -1057,7 +1207,7 @@ impl Addon for Sink {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&fk)
         {
-            t.record(flow);
+            t.record(flow, self.record_meta(flow));
             return;
         }
         let snap = t.snaps.take(fk);
@@ -1069,7 +1219,7 @@ impl Addon for Sink {
         let set_len = set.as_deref().map_or(0, |s| s.len(PHASE_RESPONSE));
         let hook_len = hooks.as_deref().map_or(0, |h| h.len(PHASE_RESPONSE));
         if snap.is_none() && set_len == 0 && hook_len == 0 {
-            t.record(flow);
+            t.record(flow, self.record_meta(flow));
             return;
         }
 
@@ -1095,7 +1245,7 @@ impl Addon for Sink {
             },
         );
         lines.extend(res.lines);
-        t.record_views(rq, rs, &lines);
+        t.record_views(rq, rs, &lines, self.record_meta(flow));
         if res.changed
             && let Some(resp) = flow.response.as_mut()
         {
@@ -1110,10 +1260,7 @@ impl Addon for Sink {
             return;
         };
         let fk = key_of(flow);
-        self.bypass
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&fk);
+        self.forget_flow(&fk);
         if let Some(snap) = t.snaps.take(fk)
             && snap.request_rewritten()
         {
@@ -1142,10 +1289,7 @@ impl Addon for Sink {
             return body;
         };
         let fk = key_of(flow);
-        self.bypass
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&fk);
+        self.forget_flow(&fk);
         if let Some(snap) = t.snaps.take(fk) {
             t.snaps.large_responses.fetch_add(1, Ordering::Relaxed);
             warn!(

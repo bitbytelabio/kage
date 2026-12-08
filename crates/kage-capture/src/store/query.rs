@@ -1,8 +1,7 @@
 //! Read path: blobs, searches, pages and single-exchange lookups.
 
 use std::fs::{self, File};
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::LazyLock;
 
 use kage_mitm::Headers;
@@ -11,7 +10,8 @@ use rusqlite::{ToSql, params};
 
 use super::schema::{MAX_INDEX_BODY, MIN_TRIGRAM};
 use super::views::{
-    ExchangeMeta, HostCount, PageQuery, assemble_raw, is_binary_body, scan_exchange_meta,
+    ExchangeMeta, HostCount, PageQuery, SiteMap, SiteMapNode, SiteMapQuery, assemble_raw,
+    is_binary_body, scan_exchange_meta,
 };
 use super::{Traffic, join_host_port, normalize_search_host};
 use crate::encoding::decode_body;
@@ -26,70 +26,69 @@ pub const REWRITE_FILTER_ORIGINAL: &str = "original";
 pub(super) const REWRITTEN_EXISTS_SQL: &str = "EXISTS(SELECT 1 FROM exchange_rewrites r WHERE r.exchange_id=exchanges.id AND r.outcome='applied')";
 
 impl Traffic {
-    pub(crate) fn blob_path(&self, hash: &str) -> Result<PathBuf> {
+    /// Opens a stored blob as a plaintext reader plus its plaintext size: a zstd `.zst`
+    /// blob, else an uncompressed `.bin` (current or legacy two-level layout).
+    pub(crate) fn open_blob(&self, hash: &str) -> Result<(Box<dyn Read + Send>, i64)> {
         let hash = hash.trim().to_lowercase();
         if !is_valid_blob_hash(&hash) {
             return Err(Error::InvalidBlobHash);
         }
-        let candidates = [
-            self.dir
-                .join("_blobs")
-                .join("sha256")
-                .join(&hash[..2])
-                .join(format!("{hash}.bin")),
-            self.dir
-                .join("_blobs")
-                .join("sha256")
-                .join(&hash[..2])
-                .join(&hash[2..4])
-                .join(format!("{hash}.bin")),
-        ];
-        for p in candidates {
+        let bucket = self.dir.join("_blobs").join("sha256").join(&hash[..2]);
+        let zst = bucket.join(format!("{hash}.zst"));
+        if let Ok(mut f) = File::open(&zst)
+            && f.metadata().is_ok_and(|m| !m.is_dir())
+        {
+            let size = zstd_content_size(&mut f)?;
+            f.seek(SeekFrom::Start(0))?;
+            let dec = zstd::stream::Decoder::new(f)?;
+            return Ok((Box::new(dec), size));
+        }
+        for p in [
+            bucket.join(format!("{hash}.bin")),
+            bucket.join(&hash[2..4]).join(format!("{hash}.bin")),
+        ] {
             if let Ok(st) = fs::metadata(&p)
                 && !st.is_dir()
             {
-                return Ok(p);
+                let f = File::open(&p)?;
+                return Ok((Box::new(f), st.len() as i64));
             }
         }
         Err(Error::BlobNotFound { hash })
     }
 
-    /// Opens a spilled body blob for streaming, returning `(File, total_size)`.
-    pub fn blob(&self, hash: &str) -> Result<(File, i64)> {
-        let p = self.blob_path(hash)?;
-        let f = File::open(&p)?;
-        let size = f.metadata()?.len() as i64;
-        Ok((f, size))
+    /// Reads a whole stored blob as plaintext.
+    pub(crate) fn read_blob(&self, hash: &str) -> Result<Vec<u8>> {
+        let (mut r, size) = self.open_blob(hash)?;
+        let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        r.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    /// Opens a spilled body blob for streaming, returning `(plaintext reader, total_size)`.
+    pub fn blob(&self, hash: &str) -> Result<(Box<dyn Read + Send>, i64)> {
+        self.open_blob(hash)
     }
 
     /// Reads at most `length` bytes of a blob from `offset`, returning `(data, total_size)`.
     pub fn blob_range(&self, hash: &str, offset: i64, length: i64) -> Result<(Vec<u8>, i64)> {
-        use std::io::{Read, Seek, SeekFrom};
-        let (mut f, size) = self.blob(hash)?;
+        let (mut r, size) = self.open_blob(hash)?;
         let (off, n, empty) = clamp_blob_range(offset, length, size);
         if empty {
             return Ok((Vec::new(), size));
         }
-        f.seek(SeekFrom::Start(off as u64))?;
-        let mut buf = vec![0u8; n as usize];
-        let mut read_total = 0usize;
-        while read_total < buf.len() {
-            match f.read(&mut buf[read_total..]) {
-                Ok(0) => break,
-                Ok(k) => read_total += k,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        buf.truncate(read_total);
+        io::copy(&mut r.by_ref().take(off as u64), &mut io::sink())?;
+        let mut buf = Vec::with_capacity(n as usize);
+        r.take(n as u64).read_to_end(&mut buf)?;
         Ok((buf, size))
     }
 
     /// Returns paged exchange metadata (never bodies).
     pub fn search(&self, host: &str, page: i32, size: i32) -> Result<Vec<ExchangeMeta>> {
+        self.flush();
         let size = if size <= 0 || size > 500 { 100 } else { size };
         let mut q = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,{REWRITTEN_EXISTS_SQL} FROM exchanges"
+            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,{REWRITTEN_EXISTS_SQL} FROM exchanges"
         );
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         if !host.is_empty() {
@@ -124,6 +123,7 @@ impl Traffic {
         if lines.is_empty() {
             return Ok(None);
         }
+        self.flush();
         for line in lines {
             let Some((cond, arg)) = self.fts_filter(line) else {
                 return Ok(None);
@@ -178,8 +178,7 @@ impl Traffic {
         if let Some(blob_hash) = resp_blob
             && !blob_hash.is_empty()
         {
-            let p = self.blob_path(&blob_hash).ok()?;
-            resp_body = fs::read(p).ok()?;
+            resp_body = self.read_blob(&blob_hash).ok()?;
         }
         let mut hdr = Headers::new();
         hdr.set("Content-Encoding", ce.into_bytes());
@@ -247,6 +246,10 @@ impl Traffic {
         if let Some(cond) = rewrite_filter_sql(&f.rewritten) {
             add(cond, Vec::new());
         }
+        let o = f.origin.trim();
+        if !o.is_empty() {
+            add("origin=?", vec![Box::new(o.to_owned())]);
+        }
         if f.resp_min >= 0 {
             add("resp_len>=?", vec![Box::new(f.resp_min)]);
         }
@@ -256,11 +259,13 @@ impl Traffic {
         let s = f.query.trim();
         if !s.is_empty() {
             let like = format!("%{s}%");
-            const META: &str = "host LIKE ? OR url LIKE ? OR url_template LIKE ? OR method LIKE ? OR content_type LIKE ? OR CAST(status AS TEXT) LIKE ?";
+            // An exchange id matches exactly.
+            const META: &str = "id = ? OR host LIKE ? OR url LIKE ? OR url_template LIKE ? OR method LIKE ? OR content_type LIKE ? OR CAST(status AS TEXT) LIKE ?";
             if let Some((cond, arg)) = self.fts_filter(s) {
                 add(
                     &format!("(({META}) OR {cond})"),
                     vec![
+                        Box::new(s.to_owned()),
                         Box::new(like.clone()),
                         Box::new(like.clone()),
                         Box::new(like.clone()),
@@ -274,6 +279,7 @@ impl Traffic {
                 add(
                     &format!("({META})"),
                     vec![
+                        Box::new(s.to_owned()),
                         Box::new(like.clone()),
                         Box::new(like.clone()),
                         Box::new(like.clone()),
@@ -295,6 +301,7 @@ impl Traffic {
 
     /// Returns one page of filtered exchange metadata plus total count.
     pub fn page(&self, f: &PageQuery, page: i32, size: i32) -> Result<(Vec<ExchangeMeta>, i32)> {
+        self.flush();
         let size = if size <= 0 || size > 500 { 100 } else { size };
         let page = page.max(0);
         let (where_clause, args) = self.page_where(f);
@@ -315,7 +322,7 @@ impl Traffic {
             "DESC"
         };
         let sel = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,{REWRITTEN_EXISTS_SQL} FROM exchanges{where_clause} ORDER BY {col} {dir}, id DESC LIMIT ? OFFSET ?"
+            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,{REWRITTEN_EXISTS_SQL} FROM exchanges{where_clause} ORDER BY {col} {dir}, id DESC LIMIT ? OFFSET ?"
         );
         let mut qargs = args;
         qargs.push(Box::new(i64::from(size)));
@@ -336,8 +343,9 @@ impl Traffic {
 
     /// Returns the metadata row of one exchange by ID.
     pub fn meta(&self, id: &str) -> Result<ExchangeMeta> {
+        self.flush();
         let sql = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,{REWRITTEN_EXISTS_SQL} FROM exchanges WHERE id=?"
+            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,{REWRITTEN_EXISTS_SQL} FROM exchanges WHERE id=?"
         );
         self.db
             .query_row(&sql, params![id], |r| scan_exchange_meta(r, true))
@@ -346,6 +354,7 @@ impl Traffic {
 
     /// Returns `(req_text, resp_text)` of one exchange by ID (DB or legacy disk fallback).
     pub fn get(&self, id: &str) -> Result<(String, String)> {
+        self.flush();
         let res = self.db.query_row(
             "SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len\nFROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?",
             params![id],
@@ -399,6 +408,7 @@ impl Traffic {
 
     /// Returns distinct recorded hosts with exchange counts, most recent activity first.
     pub fn hosts(&self) -> Result<Vec<HostCount>> {
+        self.flush();
         self.db
             .with_conn(|c| {
                 let mut stmt = c.prepare(
@@ -417,8 +427,105 @@ impl Traffic {
             .map_err(Error::from)
     }
 
+    /// Exchanges whose URL, request head or request body contain `needle` (an OAST correlation
+    /// id carried by a probe), oldest first.
+    pub fn find_exchanges_containing(
+        &self,
+        needle: &str,
+        limit: usize,
+    ) -> Result<Vec<ExchangeMeta>> {
+        self.flush();
+        let needle = needle.trim();
+        if needle.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let like = format!("%{needle}%");
+        let (cond, args): (String, Vec<Box<dyn ToSql>>) = match self.fts_filter(needle) {
+            Some((cond, arg)) => (cond.to_owned(), vec![Box::new(arg)]),
+            None => (
+                "(url LIKE ? OR id IN (SELECT id FROM exchange_bodies WHERE req_head LIKE ? OR CAST(req_body AS TEXT) LIKE ?))".to_owned(),
+                vec![Box::new(like.clone()), Box::new(like.clone()), Box::new(like)],
+            ),
+        };
+        let sql = format!(
+            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,{REWRITTEN_EXISTS_SQL} FROM exchanges WHERE {cond} ORDER BY ts ASC, id ASC LIMIT ?"
+        );
+        let mut args = args;
+        args.push(Box::new(limit));
+        let refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
+        self.db
+            .with_conn(|c| {
+                let mut stmt = c.prepare(&sql)?;
+                let mut rows = stmt.query(refs.as_slice())?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    out.push(scan_exchange_meta(r, true)?);
+                }
+                Ok(out)
+            })
+            .map_err(Error::from)
+    }
+
+    /// Builds the site map of recorded traffic: hosts, path directories and endpoints (URL
+    /// templates) with their methods, statuses, query parameter names and counts. Intruder and
+    /// authorization-matrix probes are left out.
+    pub fn sitemap(&self, q: &SiteMapQuery) -> Result<SiteMap> {
+        self.flush();
+        if q.match_none {
+            return Ok(SiteMap::default());
+        }
+        let mut sql = String::from(
+            "SELECT host,url_template,method,status,ts,url FROM exchanges WHERE origin NOT IN ('intruder','authz')",
+        );
+        let mut args: Vec<Box<dyn ToSql>> = Vec::new();
+        let h = q.host.trim();
+        if !h.is_empty() {
+            sql.push_str(" AND host LIKE ?");
+            args.push(Box::new(format!("%{h}%")));
+        }
+        if !q.hosts.is_empty() {
+            sql.push_str(&format!(
+                " AND host IN ({})",
+                vec!["?"; q.hosts.len()].join(",")
+            ));
+            args.extend(
+                q.hosts
+                    .iter()
+                    .map(|x| Box::new(x.clone()) as Box<dyn ToSql>),
+            );
+        }
+        sql.push_str(&format!(
+            " ORDER BY host, url_template LIMIT {SITEMAP_MAX_ROWS}"
+        ));
+        let refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
+        let mut map = SiteMapBuilder::default();
+        let rows = self.db.with_conn(|c| {
+            let mut stmt = c.prepare(&sql)?;
+            let mut rows = stmt.query(refs.as_slice())?;
+            let mut n = 0usize;
+            while let Some(r) = rows.next()? {
+                n += 1;
+                map.add(
+                    &row_string(r, 0)?,
+                    &row_string(r, 1)?,
+                    &row_string(r, 2)?,
+                    r.get::<_, Option<i32>>(3)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    &row_string(r, 5)?,
+                );
+            }
+            Ok(n)
+        })?;
+        Ok(SiteMap {
+            nodes: map.finish(),
+            truncated: rows >= SITEMAP_MAX_ROWS,
+        })
+    }
+
     /// Returns total recorded exchanges.
     pub fn count(&self) -> Result<i32> {
+        self.flush();
         self.db
             .query_row("SELECT COUNT(*) FROM exchanges", [], |r| r.get(0))
             .map_err(Error::from)
@@ -433,10 +540,11 @@ impl Traffic {
         page: i32,
         limit: i32,
     ) -> Result<Vec<ExchangeMeta>> {
+        self.flush();
         let limit = if limit <= 0 { 3 } else { limit.min(10) };
         let page = page.max(0);
         let mut q = String::from(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1",
+            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id FROM exchanges WHERE 1=1",
         );
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         if !host.is_empty() {
@@ -571,3 +679,143 @@ pub(crate) fn is_valid_blob_hash(hash: &str) -> bool {
 /// A `@blob sha256:<hex>` reference in a legacy capture file.
 pub(crate) static BLOB_REF_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"@blob sha256:([0-9a-f]{64})").expect("valid literal regex"));
+
+/// Plaintext size recorded in the zstd frame header of `f` (written with the content size).
+fn zstd_content_size(f: &mut File) -> Result<i64> {
+    let mut head = [0u8; 18];
+    let mut n = 0;
+    while n < head.len() {
+        match f.read(&mut head[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    match zstd::zstd_safe::get_frame_content_size(&head[..n]) {
+        Ok(Some(size)) => Ok(i64::try_from(size).unwrap_or(i64::MAX)),
+        _ => {
+            Err(io::Error::new(io::ErrorKind::InvalidData, "zstd blob without content size").into())
+        }
+    }
+}
+
+/// Exchange rows a site map reads at most.
+const SITEMAP_MAX_ROWS: usize = 100_000;
+/// Query parameter names kept per endpoint.
+const SITEMAP_MAX_PARAMS: usize = 50;
+
+/// Accumulates site map nodes, grouped by host and ordered by key.
+#[derive(Default)]
+struct SiteMapBuilder {
+    nodes: std::collections::BTreeMap<(String, String), SiteMapAcc>,
+}
+
+struct SiteMapAcc {
+    node: SiteMapNode,
+    methods: std::collections::BTreeSet<String>,
+    statuses: std::collections::BTreeSet<i32>,
+    params: std::collections::BTreeSet<String>,
+}
+
+impl SiteMapBuilder {
+    fn node(
+        &mut self,
+        host: &str,
+        key: String,
+        parent: String,
+        label: String,
+        kind: &'static str,
+        path: &str,
+    ) -> &mut SiteMapAcc {
+        self.nodes
+            .entry((host.to_owned(), key.clone()))
+            .or_insert_with(|| SiteMapAcc {
+                node: SiteMapNode {
+                    key,
+                    parent,
+                    label,
+                    kind,
+                    host: host.to_owned(),
+                    path: path.to_owned(),
+                    ..SiteMapNode::default()
+                },
+                methods: Default::default(),
+                statuses: Default::default(),
+                params: Default::default(),
+            })
+    }
+
+    fn bump(acc: &mut SiteMapAcc, ts: i64) {
+        acc.node.count += 1;
+        acc.node.last_ts = acc.node.last_ts.max(ts);
+    }
+
+    fn add(&mut self, host: &str, tmpl: &str, method: &str, status: i32, ts: i64, url: &str) {
+        let tmpl = if tmpl.is_empty() { "/" } else { tmpl };
+        let host_acc = self.node(
+            host,
+            host.to_owned(),
+            String::new(),
+            host.to_owned(),
+            "host",
+            "",
+        );
+        Self::bump(host_acc, ts);
+
+        let segments: Vec<&str> = tmpl.split('/').filter(|s| !s.is_empty()).collect();
+        let mut parent = host.to_owned();
+        let mut prefix = String::new();
+        for seg in segments.iter().take(segments.len().saturating_sub(1)) {
+            prefix.push('/');
+            prefix.push_str(seg);
+            let key = format!("{host}{prefix}/");
+            let dir = self.node(
+                host,
+                key.clone(),
+                parent,
+                format!("{seg}/"),
+                "dir",
+                &format!("{prefix}/"),
+            );
+            Self::bump(dir, ts);
+            parent = key;
+        }
+        // An endpoint ending in '/' would share its key with the directory of that path.
+        let key = if tmpl.len() > 1 && tmpl.ends_with('/') {
+            format!("{host}{tmpl}#")
+        } else {
+            format!("{host}{tmpl}")
+        };
+        let label = match segments.last() {
+            Some(last) if tmpl.ends_with('/') => format!("{last}/"),
+            Some(last) => (*last).to_owned(),
+            None => "/".to_owned(),
+        };
+        let ep = self.node(host, key, parent, label, "endpoint", tmpl);
+        Self::bump(ep, ts);
+        ep.methods.insert(method.to_uppercase());
+        ep.statuses.insert(status);
+        if ep.params.len() < SITEMAP_MAX_PARAMS
+            && let Ok(u) = url::Url::parse(url)
+        {
+            for (name, _) in u.query_pairs() {
+                if ep.params.len() >= SITEMAP_MAX_PARAMS {
+                    break;
+                }
+                ep.params.insert(name.into_owned());
+            }
+        }
+    }
+
+    fn finish(self) -> Vec<SiteMapNode> {
+        self.nodes
+            .into_values()
+            .map(|acc| {
+                let mut node = acc.node;
+                node.methods = acc.methods.into_iter().collect();
+                node.statuses = acc.statuses.into_iter().collect();
+                node.params = acc.params.into_iter().collect();
+                node
+            })
+            .collect()
+    }
+}

@@ -70,17 +70,14 @@
 
 mod bruteforce;
 mod bundled;
-mod bytes;
 #[cfg(feature = "capture")]
 mod capture;
-mod endpoint;
 mod engine;
 mod error;
 mod filters;
 mod fingerprint;
 mod gate;
 mod h2;
-mod http1;
 mod log;
 mod record;
 mod scope;
@@ -89,9 +86,11 @@ mod template;
 
 pub use bundled::{EXAMPLES, example, wordlist};
 pub use error::Error;
-pub use http1::split_message;
+pub use kage_wire::http1::split_message;
 pub use log::LogSink;
 pub use record::TableRow;
 pub use scope::gated_resolve;
-pub use script::{CheckRequest, Limits, OpenFile, Resolve, RunConfig, RunOutcome, TableSink, run};
+pub use script::{
+    CheckRequest, Limits, OpenFile, Resolve, RewriteRequest, RunConfig, RunOutcome, TableSink, run,
+};
 pub use tokio_util::sync::CancellationToken;

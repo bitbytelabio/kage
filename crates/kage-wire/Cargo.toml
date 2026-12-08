@@ -1,0 +1,22 @@
+[package]
+name = "kage-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+description = "Byte-faithful HTTP/1.1 and HTTP/2 wire client: dial, TLS, verbatim send, response reading"
+
+[dependencies]
+brotli-decompressor = { workspace = true }
+flate2 = { workspace = true }
+kage-mitm = { workspace = true }
+loona-hpack = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "logging", "tls12"] }
+url = { workspace = true }
+
+[lints]
+workspace = true

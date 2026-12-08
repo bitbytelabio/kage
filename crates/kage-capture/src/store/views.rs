@@ -44,6 +44,31 @@ pub struct ExchangeMeta {
     pub resp_len: i32,
     pub path: String,
     pub rewritten: bool,
+    /// Where the exchange came from (`kage_capture::origin`).
+    #[serde(default)]
+    pub origin: String,
+    /// Source tag of the client that sent it (`Proxy-Authorization` password); empty if none.
+    #[serde(default)]
+    pub tag: String,
+    /// The exchange this one was derived from (replay lineage); empty if none.
+    #[serde(default)]
+    pub parent_id: String,
+}
+
+/// Fired after an exchange row is committed (see `Traffic::subscribe`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExchangeEvent {
+    pub id: String,
+    pub ts: i64,
+    pub tag: String,
+    pub origin: String,
+    pub parent_id: String,
+    pub host: String,
+    pub method: String,
+    pub url: String,
+    pub url_template: String,
+    pub status: i32,
+    pub content_type: String,
 }
 
 /// Distinct recorded host plus its exchange count.
@@ -51,6 +76,50 @@ pub struct ExchangeMeta {
 pub struct HostCount {
     pub host: String,
     pub count: i32,
+}
+
+/// Host filter of [`Traffic::sitemap`](crate::Traffic::sitemap), as in `page`: `host` is a
+/// substring, `hosts` an exact list, and `match_none` matches nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SiteMapQuery {
+    pub hosts: Vec<String>,
+    pub host: String,
+    pub match_none: bool,
+}
+
+/// One node of the site map tree: a host, a directory (path prefix) or an endpoint
+/// (a URL template).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SiteMapNode {
+    /// `host`, `host/dir/…/` or `host/template`.
+    pub key: String,
+    /// Key of the parent node; empty for a host.
+    pub parent: String,
+    pub label: String,
+    /// `host`, `dir` or `endpoint`.
+    pub kind: &'static str,
+    pub host: String,
+    /// The URL template (endpoint) or path prefix (dir); empty for a host.
+    pub path: String,
+    /// Endpoint methods, sorted; empty on other nodes.
+    pub methods: Vec<String>,
+    /// Endpoint statuses, sorted; empty on other nodes.
+    pub statuses: Vec<i32>,
+    /// Query parameter names seen on the endpoint (at most 50, sorted).
+    pub params: Vec<String>,
+    /// Exchanges at or below the node.
+    pub count: i64,
+    pub last_ts: i64,
+}
+
+/// The site map of recorded traffic.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SiteMap {
+    /// Grouped by host; each host node first, then its directories and endpoints in key
+    /// order. An endpoint whose template ends in `/` has `#` appended to its key.
+    pub nodes: Vec<SiteMapNode>,
+    /// The row cap was reached; the map is partial.
+    pub truncated: bool,
 }
 
 /// Optional filters and sort order for `page` and `export_har`.
@@ -65,6 +134,8 @@ pub struct PageQuery {
     pub path: String,
     pub status: String,
     pub rewritten: String,
+    /// Exact `origin` filter; empty matches every origin.
+    pub origin: String,
     pub resp_min: i64,
     pub resp_max: i64,
     pub sort: String,
@@ -83,6 +154,7 @@ impl Default for PageQuery {
             path: String::new(),
             status: String::new(),
             rewritten: String::new(),
+            origin: String::new(),
             resp_min: -1,
             resp_max: -1,
             sort: String::new(),
@@ -135,7 +207,7 @@ pub(super) fn scan_exchange_meta(
     with_rewritten: bool,
 ) -> rusqlite::Result<ExchangeMeta> {
     let rewritten = if with_rewritten {
-        r.get::<_, i32>(10)? != 0
+        r.get::<_, i32>(13)? != 0
     } else {
         false
     };
@@ -151,6 +223,9 @@ pub(super) fn scan_exchange_meta(
         resp_len: r.get(8)?,
         path: row_string(r, 9)?,
         rewritten,
+        origin: row_string(r, 10)?,
+        tag: row_string(r, 11)?,
+        parent_id: row_string(r, 12)?,
     })
 }
 

@@ -169,6 +169,7 @@ pub(super) fn init_index(db: &SqlitePool) -> Result<(bool, bool), DbError> {
     }
     conn.exec_batch(INDEX_SCHEMA)?;
     ensure_exchange_rewrites_hook_columns(&conn)?;
+    ensure_exchanges_meta_columns(&conn)?;
     if let Err(err) = conn.exec_batch(FTS_SCHEMA) {
         warn!(err = %err, "[traffic] full-text index unavailable; body search will be disabled");
         return Ok((false, inc_vac));
@@ -206,5 +207,54 @@ fn ensure_exchange_rewrites_hook_columns(conn: &PooledConn) -> Result<(), DbErro
             conn.exec_batch(ddl)?;
         }
     }
+    Ok(())
+}
+
+/// Adds the provenance columns of `exchanges` (origin, source tag, lineage, client fingerprint)
+/// to an index created before them, plus their indexes and the fingerprint table.
+fn ensure_exchanges_meta_columns(conn: &PooledConn) -> Result<(), DbError> {
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.conn_ref().prepare("PRAGMA table_info(exchanges)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            existing.insert(row_string(r, 1)?);
+        }
+    }
+    for (name, ddl) in [
+        (
+            "origin",
+            "ALTER TABLE exchanges ADD COLUMN origin TEXT NOT NULL DEFAULT 'proxy'",
+        ),
+        (
+            "tag",
+            "ALTER TABLE exchanges ADD COLUMN tag TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "parent_id",
+            "ALTER TABLE exchanges ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "fp_id",
+            "ALTER TABLE exchanges ADD COLUMN fp_id TEXT NOT NULL DEFAULT ''",
+        ),
+    ] {
+        if !existing.contains(name) {
+            conn.exec_batch(ddl)?;
+        }
+    }
+    conn.exec_batch(
+        "CREATE INDEX IF NOT EXISTS idx_ex_parent ON exchanges(parent_id) WHERE parent_id<>'';\n\
+         CREATE INDEX IF NOT EXISTS idx_ex_origin ON exchanges(origin);\n\
+         -- Client TLS/HTTP-2 fingerprints of proxied exchanges, deduplicated by hash; never pruned.\n\
+         CREATE TABLE IF NOT EXISTS client_fingerprints (\n\
+           id        TEXT PRIMARY KEY,\n\
+           ja4       TEXT NOT NULL,\n\
+           akamai    TEXT NOT NULL DEFAULT '',\n\
+           raw_hello BLOB NOT NULL,\n\
+           h2_spec   TEXT NOT NULL DEFAULT '',\n\
+           first_ts  INTEGER NOT NULL\n\
+         );",
+    )?;
     Ok(())
 }

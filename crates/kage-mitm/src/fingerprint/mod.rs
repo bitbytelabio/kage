@@ -9,6 +9,7 @@
 pub(crate) mod h2client;
 pub(crate) mod h2tap;
 pub(crate) mod hello;
+pub(crate) mod public;
 pub(crate) mod tls;
 
 use std::path::PathBuf;

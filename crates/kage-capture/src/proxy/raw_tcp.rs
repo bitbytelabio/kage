@@ -101,8 +101,8 @@ impl Traffic {
             error!(err = %err, "[traffic/socks5] failed to create blob directory");
             return (Some(data[..cap].to_vec()), String::new());
         }
-        let blob_path = blob_dir.join(format!("{h}.bin"));
-        if !blob_path.exists()
+        let blob_path = blob_file(&blob_dir, &h);
+        if !blob_stored(&blob_dir, &h)
             && let Err(err) = write_blob_atomic(&blob_dir, &blob_path, &h, data)
         {
             error!(hash = %h, err = %err, "[traffic/socks5] failed to write blob");
@@ -275,6 +275,20 @@ fn scan_raw_tcp_stream(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTcpStream> 
     })
 }
 
+/// zstd level of stored blobs.
+const BLOB_ZSTD_LEVEL: i32 = 3;
+
+/// Path of a new blob: the zstd-compressed plaintext under its sha256.
+pub(crate) fn blob_file(blob_dir: &Path, hash: &str) -> std::path::PathBuf {
+    blob_dir.join(format!("{hash}.zst"))
+}
+
+/// Whether `blob_dir` already holds the blob `hash` (compressed or a legacy `.bin`).
+pub(crate) fn blob_stored(blob_dir: &Path, hash: &str) -> bool {
+    blob_file(blob_dir, hash).exists() || blob_dir.join(format!("{hash}.bin")).exists()
+}
+
+/// Writes `data` zstd-compressed to `blob_path` (mode 0600) through a temp file and rename.
 pub(crate) fn write_blob_atomic(
     blob_dir: &Path,
     blob_path: &Path,
@@ -284,7 +298,7 @@ pub(crate) fn write_blob_atomic(
     let tmp_path = blob_dir.join(format!("{hash}.{}.tmp", uuid::Uuid::new_v4()));
     let write_res: io::Result<()> = (|| {
         #[cfg(unix)]
-        let mut f = {
+        let f = {
             use std::os::unix::fs::OpenOptionsExt;
             fs::OpenOptions::new()
                 .create_new(true)
@@ -293,11 +307,15 @@ pub(crate) fn write_blob_atomic(
                 .open(&tmp_path)?
         };
         #[cfg(not(unix))]
-        let mut f = fs::OpenOptions::new()
+        let f = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&tmp_path)?;
-        f.write_all(data)?;
+        let mut enc = zstd::stream::Encoder::new(f, BLOB_ZSTD_LEVEL)?;
+        enc.include_contentsize(true)?;
+        enc.set_pledged_src_size(Some(data.len() as u64))?;
+        enc.write_all(data)?;
+        let mut f = enc.finish()?;
         f.flush()?;
         Ok(())
     })();

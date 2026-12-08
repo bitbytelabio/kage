@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use regex::Regex;
 use rhai::{Dynamic, Map};
 
-use crate::bytes::latin1_decode;
 use crate::record::ReqRecord;
+use kage_wire::bytes::latin1_decode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Attr {

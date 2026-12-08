@@ -1,5 +1,3 @@
-//! A minimal HTTP/2 client codec: frames, a stateless HPACK encoder, and HTTP/1 translation.
+//! HTTP/1 to HTTP/2 request translation (frames and HPACK live in `kage-wire`).
 
-pub(crate) mod frame;
-pub(crate) mod hpack;
 pub(crate) mod translate;

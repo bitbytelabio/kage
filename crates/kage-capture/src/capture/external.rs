@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use tracing::error;
 
 use crate::error::{Error, Result};
-use crate::store::{Traffic, header_lines_map, unix_now, valid_header_name};
+use crate::store::{
+    ExchangeEvent, RecordMeta, Traffic, header_lines_map, unix_now, valid_header_name,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,6 +42,16 @@ pub struct RawExchange {
     pub request_body: Vec<u8>,
     pub response_headers: Vec<(String, String)>,
     pub response_body: Vec<u8>,
+    /// `exchanges.origin` (`crate::origin`); empty records `api`.
+    pub origin: String,
+    /// Source tag the exchange is attributed to; empty if none.
+    pub tag: String,
+    /// The exchange this one was derived from; empty if none.
+    pub parent_id: String,
+    /// The request head exactly as sent (request line plus header lines). When set it is
+    /// stored verbatim instead of one rebuilt from `request_headers`, which then skip the
+    /// line-break check (a raw replay may send malformed headers on purpose).
+    pub request_head_raw: Option<String>,
 }
 
 impl Traffic {
@@ -53,6 +65,7 @@ impl Traffic {
             request_body: e.request_body.into_bytes(),
             response_headers: e.response_headers.into_iter().collect(),
             response_body: e.response_body.into_bytes(),
+            ..RawExchange::default()
         })
         .map(drop)
     }
@@ -71,18 +84,23 @@ impl Traffic {
         if !valid_header_name(&method) {
             return Err(Error::InvalidMethod { method: e.method });
         }
-        validate_external_headers(&e.request_headers)?;
+        if e.request_head_raw.is_none() {
+            validate_external_headers(&e.request_headers)?;
+        }
         validate_external_headers(&e.response_headers)?;
         let status = if e.status == 0 { 200 } else { e.status };
         let req_headers = to_header_map(&e.request_headers);
         let resp_headers = to_header_map(&e.response_headers);
 
         let host = uri_hostname(&u);
-        let req_head = format!(
-            "{method} {} HTTP/1.1\n{}",
-            rewrite::request_uri(&u),
-            header_lines_map(&req_headers)
-        );
+        let req_head = match &e.request_head_raw {
+            Some(raw) => raw.clone(),
+            None => format!(
+                "{method} {} HTTP/1.1\n{}",
+                rewrite::request_uri(&u),
+                header_lines_map(&req_headers)
+            ),
+        };
         let resp_head = format!("HTTP {status}\n{}", header_lines_map(&resp_headers));
         let first = |m: &BTreeMap<String, Vec<String>>| {
             m.get("content-type")
@@ -101,6 +119,16 @@ impl Traffic {
         let id = self.new_exchange_id(now);
         let raw_url = u.to_string();
         let tmpl = template_path(u.path());
+        let meta = RecordMeta {
+            origin: if e.origin.is_empty() {
+                crate::origin::API.to_owned()
+            } else {
+                e.origin
+            },
+            tag: e.tag,
+            parent_id: e.parent_id,
+            fp: None,
+        };
 
         if let Err(err) = self.insert_exchange(
             &id,
@@ -117,10 +145,25 @@ impl Traffic {
             &req_b,
             &resp_head,
             &resp_b,
+            &meta,
         ) {
             error!(url = %raw_url, err = %err, "[traffic] failed to ingest external exchange");
             return Err(err.into());
         }
+        drop(_guard);
+        self.emit(ExchangeEvent {
+            id: id.clone(),
+            ts: now,
+            tag: meta.tag,
+            origin: meta.origin,
+            parent_id: meta.parent_id,
+            host: host.to_owned(),
+            method,
+            url: raw_url,
+            url_template: tmpl,
+            status,
+            content_type: resp_ct,
+        });
         Ok(id)
     }
 }

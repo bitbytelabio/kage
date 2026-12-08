@@ -9,7 +9,7 @@ description = "kage MITM proxy engine (go-mitmproxy v1.9.2 semantics)"
 
 [features]
 # Upstream TLS/HTTP-2 mirrors the client's own ClientHello and HTTP/2 preface (BoringSSL + http2).
-browser-fingerprint = ["dep:btls", "dep:tokio-btls", "dep:http2", "dep:brotli-decompressor", "dep:flate2", "dep:loona-hpack"]
+browser-fingerprint = ["dep:btls", "dep:tokio-btls", "dep:http2", "dep:brotli-decompressor", "dep:flate2", "dep:loona-hpack", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 aws-lc-rs = { workspace = true }
@@ -34,6 +34,8 @@ rcgen = { workspace = true, features = ["aws_lc_rs", "pem", "x509-parser"] }
 rustls = { workspace = true, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

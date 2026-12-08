@@ -10,6 +10,7 @@ mod schema;
 pub(crate) mod sqlite_pool;
 mod views;
 mod write;
+mod writer;
 
 pub(crate) use perms::{
     create_dir_0700, enforce_mode_0600, enforce_mode_0700, tighten_blob_perms, write_file_0600,
@@ -22,12 +23,17 @@ pub(crate) use schema::{
     MAX_STREAM_PAYLOAD, MIN_TRIGRAM, RECLAIM_BUDGET, RECLAIM_CHUNK_PAGES, RECLAIM_MAX_STEPS,
     RECLAIM_MERGE_PAGES, RECLAIM_MERGE_STEPS,
 };
-pub use views::{ExchangeMeta, HostCount, PageQuery, clip_bytes, is_binary_body, truncate_utf8};
+pub use views::{
+    ExchangeEvent, ExchangeMeta, HostCount, PageQuery, SiteMap, SiteMapNode, SiteMapQuery,
+    clip_bytes, is_binary_body, truncate_utf8,
+};
 pub(crate) use views::{
     RequestView, ResponseView, binary_tag, flow_request_view, flow_response_view, header_lines,
     header_lines_map, opt_nonempty, request_head, valid_header_name,
 };
-pub(crate) use write::{StoredBody, WriteLock, WriteLockGuard, sha256_hex};
+pub(crate) use write::{
+    INSERT_EXCHANGE_SQL, RecordMeta, StoredBody, StoredFp, WriteLock, WriteLockGuard, sha256_hex,
+};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -39,6 +45,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwapOption;
 use http::Uri;
 use kage_mitm::{Flow, Proxy, ProxyError, ProxyErrorKind, ProxyOptions, uri_hostname};
 use kage_rewrite as rewrite;
@@ -56,6 +63,10 @@ use crate::rewrite::flow::{Sink, SnapTable};
 use crate::rewrite::hooks::HookSet;
 use crate::store::fts_queue::FtsQueue;
 use crate::store::sqlite_pool::SqlitePool;
+use crate::store::writer::WriteQueue;
+
+/// Buffered record events per receiver before it lags.
+const EVENT_CAPACITY: usize = 4096;
 
 pub(crate) const PASSTHROUGH_TTL: Duration = Duration::from_secs(60);
 
@@ -78,13 +89,16 @@ pub struct Traffic {
     pub(crate) sweeping: Mutex<Option<JoinHandle<()>>>,
     pub(crate) pass: Mutex<HashMap<String, Instant>>,
     pub(crate) upstream: RwLock<Option<url::Url>>,
-    pub(crate) rewrite_rules: RwLock<Option<Arc<rewrite::Set>>>,
-    pub(crate) tamper_hooks: RwLock<Option<Arc<HookSet>>>,
+    pub(crate) rewrite_rules: ArcSwapOption<rewrite::Set>,
+    pub(crate) tamper_hooks: ArcSwapOption<HookSet>,
     pub(crate) snaps: Arc<SnapTable>,
     pub(crate) socks: Mutex<Option<Arc<Socks5Server>>>,
     pub(crate) transparent: Mutex<Option<Arc<TransparentServer>>>,
     pub(crate) pacer: Arc<dyn Pacer>,
     pub(crate) intercept: Arc<Intercept>,
+    pub(crate) events: tokio::sync::broadcast::Sender<ExchangeEvent>,
+    pub(crate) writer: WriteQueue,
+    pub(crate) sessions: Arc<kage_session::Registry>,
 }
 
 /// Options of [`Traffic::open`].
@@ -165,12 +179,20 @@ impl Traffic {
         let tags: TagMap = Arc::new(Mutex::new(HashMap::new()));
         let intercept = Arc::new(Intercept::new(Arc::clone(&tags)));
 
+        let mut seed = [0u8; 2];
+        // A restart within the same second must not reuse `{unix}-{seq}` ids.
+        let seq0 = match getrandom::fill(&mut seed) {
+            Ok(()) => i64::from(u16::from_le_bytes(seed) % 10_000),
+            Err(_) => 0,
+        };
+        let (events, _) = tokio::sync::broadcast::channel(EVENT_CAPACITY);
+        let (writer, write_rx) = WriteQueue::new();
         let traffic = Arc::new(Self {
             dir,
             addr,
             db,
             wmu,
-            seq: AtomicI64::new(0),
+            seq: AtomicI64::new(seq0),
             proxy: Arc::clone(&proxy),
             fts,
             ftsq,
@@ -181,14 +203,18 @@ impl Traffic {
             sweeping: Mutex::new(None),
             pass: Mutex::new(HashMap::new()),
             upstream: RwLock::new(None),
-            rewrite_rules: RwLock::new(None),
-            tamper_hooks: RwLock::new(None),
+            rewrite_rules: ArcSwapOption::empty(),
+            tamper_hooks: ArcSwapOption::empty(),
             snaps: Arc::clone(&snaps),
             socks: Mutex::new(None),
             transparent: Mutex::new(None),
             pacer: Arc::clone(&pacer),
             intercept: Arc::clone(&intercept),
+            events,
+            writer,
+            sessions: Arc::new(kage_session::Registry::new()),
         });
+        traffic.writer.start(Arc::downgrade(&traffic), write_rx);
 
         // Wire upstream selector, passthrough fail-open rule, and recording addon.
         let t_up = Arc::downgrade(&traffic);
@@ -236,6 +262,22 @@ impl Traffic {
         *traffic.sweeping.lock().unwrap_or_else(|e| e.into_inner()) = sweep_handle;
 
         Ok(traffic)
+    }
+
+    /// The personas replays, intruder runs and the authorization matrix send as.
+    pub fn sessions(&self) -> &Arc<kage_session::Registry> {
+        &self.sessions
+    }
+
+    /// Subscribes to record events: one [`ExchangeEvent`] per committed exchange row. A slow
+    /// receiver lags (`RecvError::Lagged`) instead of blocking recording.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ExchangeEvent> {
+        self.events.subscribe()
+    }
+
+    pub(crate) fn emit(&self, ev: ExchangeEvent) {
+        // No receivers is fine.
+        let _ = self.events.send(ev);
     }
 
     /// Returns the HTTP proxy address clients should configure as `HTTP(S)_PROXY`.
@@ -290,31 +332,22 @@ impl Traffic {
 
     /// Atomically publishes a compiled rewrite rule snapshot (`None` clears rules).
     pub fn set_rewrite_rules(&self, set: Option<Arc<rewrite::Set>>) {
-        *self
-            .rewrite_rules
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = set;
+        self.rewrite_rules.store(set);
     }
 
     /// Returns the currently active rewrite rule snapshot.
     pub fn rewrite_rules(&self) -> Option<Arc<rewrite::Set>> {
-        self.rewrite_rules
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.rewrite_rules.load_full()
     }
 
     /// Atomically publishes a compiled tampering hook snapshot (`None` disables hooks).
     pub fn set_tamper_hooks(&self, hooks: Option<Arc<HookSet>>) {
-        *self.tamper_hooks.write().unwrap_or_else(|e| e.into_inner()) = hooks;
+        self.tamper_hooks.store(hooks);
     }
 
     /// Returns the currently active tampering hook snapshot.
     pub fn tamper_hooks(&self) -> Option<Arc<HookSet>> {
-        self.tamper_hooks
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.tamper_hooks.load_full()
     }
 
     /// Shuts down proxy, optional SOCKS5/transparent listeners, sweeper, background reaping,
@@ -353,6 +386,7 @@ impl Traffic {
         {
             let _ = h.join();
         }
+        self.writer.close();
         if let Some(q) = &self.ftsq {
             q.close();
         }

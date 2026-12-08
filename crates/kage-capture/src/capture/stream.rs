@@ -18,9 +18,9 @@ use crate::error::{Error, RecordError, RecordStep, Result};
 use crate::rewrite::flow::{Sink, applied_rules, write_trace};
 use crate::store::sqlite_pool::{DbError, TextBytes, row_bytes, row_opt_string, row_string};
 use crate::store::{
-    BLOB_PREVIEW, MAX_STREAM_BYTES, MAX_STREAM_MESSAGES, MAX_STREAM_PAYLOAD, RequestView,
-    ResponseView, Traffic, binary_tag, clip_bytes, header_lines, is_binary_body, opt_nonempty,
-    request_head, truncate_utf8, unix_now,
+    BLOB_PREVIEW, INSERT_EXCHANGE_SQL, MAX_STREAM_BYTES, MAX_STREAM_MESSAGES, MAX_STREAM_PAYLOAD,
+    RequestView, ResponseView, Traffic, binary_tag, clip_bytes, header_lines, is_binary_body,
+    opt_nonempty, request_head, truncate_utf8, unix_now,
 };
 
 pub(crate) const WS_TEXT: i32 = 1;
@@ -110,7 +110,7 @@ impl Sink {
             .insert(flow.id, Arc::clone(&st_arc));
 
         let (rq, rs, lines, _res) = self.rewrite_stream(&t, flow, kind);
-        match t.record_stream_start(&rq, &rs, kind, &lines) {
+        match t.record_stream_start(&rq, &rs, kind, &lines, &self.conn_tag(flow)) {
             Ok(id) => {
                 st.id = id;
                 if kind == "sse" {
@@ -154,7 +154,7 @@ impl Sink {
             return;
         }
         let (rq, rs, lines, res) = self.rewrite_stream(&t, flow, "sse");
-        let rec_res = t.record_stream_start(&rq, &rs, "sse", &lines);
+        let rec_res = t.record_stream_start(&rq, &rs, "sse", &lines, &self.conn_tag(flow));
         if res.changed
             && let Some(resp) = flow.response.as_mut()
         {
@@ -388,6 +388,7 @@ impl Traffic {
         rs: &ResponseView,
         kind: &str,
         lines: &[TraceLine],
+        tag: &str,
     ) -> Result<String, RecordError> {
         let now = unix_now();
         let id = self.new_exchange_id(now);
@@ -437,8 +438,23 @@ impl Traffic {
         )
         .map_err(RecordError::at(RecordStep::ClearRewriteTrace))?;
         tx.exec(
-            "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)\nVALUES(?,?,?,?,?,?,?,?,?,?,'')",
-            params![id, now, host, method, tmpl, display, status, ct, rq.body.len() as i64, 0i64],
+            INSERT_EXCHANGE_SQL,
+            params![
+                id,
+                now,
+                host,
+                method,
+                tmpl,
+                display,
+                status,
+                ct,
+                rq.body.len() as i64,
+                0i64,
+                crate::origin::PROXY,
+                tag,
+                "",
+                ""
+            ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;
         let rowid = tx.last_insert_rowid();

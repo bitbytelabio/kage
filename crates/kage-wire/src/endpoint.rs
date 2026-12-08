@@ -2,23 +2,24 @@
 
 use std::fmt;
 
-use crate::Error;
+use crate::WireError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Scheme {
+pub enum Scheme {
     Http,
     Https,
 }
 
 impl Scheme {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Scheme::Http => "http",
             Scheme::Https => "https",
         }
     }
 
-    fn default_port(self) -> u16 {
+    /// 80 for http, 443 for https.
+    pub fn default_port(self) -> u16 {
         match self {
             Scheme::Http => 80,
             Scheme::Https => 443,
@@ -28,16 +29,16 @@ impl Scheme {
 
 /// `scheme://host:port`; `host` holds an IPv6 address without brackets.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Endpoint {
-    pub(crate) scheme: Scheme,
-    pub(crate) host: String,
-    pub(crate) port: u16,
+pub struct Endpoint {
+    pub scheme: Scheme,
+    pub host: String,
+    pub port: u16,
 }
 
 impl Endpoint {
     /// Parses `http(s)://host[:port][/path]`; the path is ignored.
-    pub(crate) fn parse(input: &str) -> Result<Endpoint, Error> {
-        let bad = |why: &str| Error::Endpoint(format!("invalid endpoint {input:?}: {why}"));
+    pub fn parse(input: &str) -> Result<Endpoint, WireError> {
+        let bad = |why: &str| WireError::Endpoint(format!("invalid endpoint {input:?}: {why}"));
         let trimmed = input.trim();
         let (scheme, rest) = match trimmed.split_once("://") {
             Some((s, rest)) if s.eq_ignore_ascii_case("http") => (Scheme::Http, rest),
@@ -87,7 +88,7 @@ impl Endpoint {
     }
 
     /// `host[:port]`, omitting the scheme's default port.
-    pub(crate) fn authority(&self) -> String {
+    pub fn authority(&self) -> String {
         if self.port == self.scheme.default_port() {
             self.host_display()
         } else {

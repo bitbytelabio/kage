@@ -15,19 +15,18 @@ use std::time::{Duration, Instant};
 use rhai::{Dynamic, FnPtr, Map};
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, OnceCell};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
-use crate::endpoint::{Endpoint, Scheme};
 use crate::fingerprint::Learner;
 use crate::gate::Gate;
-use crate::http1::RawResponse;
 use crate::log::Log;
 use crate::record::ReqRecord;
 use crate::script::Resolve;
+use kage_wire::endpoint::{Endpoint, Scheme};
+use kage_wire::http1::RawResponse;
 
 pub(crate) const STATE_NEW: u8 = 0;
 pub(crate) const STATE_LIVE: u8 = 1;
@@ -476,7 +475,7 @@ impl EngineCore {
         if let Some(cb) = &self.cfg.read_callback {
             let _ = self.events.send(Event::Read {
                 callback: cb.clone(),
-                data: crate::bytes::latin1_decode(data),
+                data: kage_wire::bytes::latin1_decode(data),
             });
         }
     }
@@ -606,22 +605,17 @@ impl EngineCore {
     /// Opens a TCP connection to the endpoint, plus TLS for https. Returns the negotiated ALPN.
     pub(crate) async fn connect(&self) -> Result<(BoxIo, Option<Vec<u8>>), String> {
         let ep = &self.cfg.endpoint;
-        let tcp = match &self.resolve {
-            Some(resolve) => {
-                let addrs = self.allowed_addrs(resolve).await?;
-                tokio::time::timeout(self.cfg.timeout, TcpStream::connect(&addrs[..])).await
-            }
-            None => {
-                tokio::time::timeout(
-                    self.cfg.timeout,
-                    TcpStream::connect((ep.host.as_str(), ep.port)),
-                )
-                .await
-            }
-        }
-        .map_err(|_| "connect timed out".to_owned())?
-        .map_err(|e| e.to_string())?;
-        let _ = tcp.set_nodelay(true);
+        let addrs = match &self.resolve {
+            Some(resolve) => Some(self.allowed_addrs(resolve).await?),
+            None => None,
+        };
+        let tcp = kage_wire::connect_tcp(addrs.as_deref(), &ep.host, ep.port, self.cfg.timeout)
+            .await
+            .map_err(|e| match e {
+                kage_wire::WireError::Timeout => "connect timed out".to_owned(),
+                kage_wire::WireError::Dial(e) => e,
+                other => other.to_string(),
+            })?;
         let Some(tls) = &self.tls else {
             return Ok((Box::new(tcp), None));
         };

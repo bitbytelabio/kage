@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, WriteHalf};
 
 use super::{BoxIo, EngineCore, Job};
-use crate::bytes::find;
-use crate::http1::{ReadError, ResponseReader, read_response};
+use kage_wire::bytes::find;
+use kage_wire::http1::{ReadError, ResponseReader, read_response};
 
 enum WriteFail {
     Io(io::Error),
@@ -132,7 +132,7 @@ impl Conn {
                 ignore_length,
                 core.cfg.timeout,
                 &mut on_chunk,
-                &core.log,
+                &|m: &str| core.log.line(m),
             )
             .await;
             match res {

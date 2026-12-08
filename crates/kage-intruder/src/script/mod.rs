@@ -4,8 +4,6 @@ mod api;
 mod dispatch;
 
 use std::fs::File;
-use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,13 +13,13 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use crate::Error;
-use crate::bytes::latin1_decode;
 use crate::engine::{EngineCore, Event, lock};
 use crate::filters::Filters;
 use crate::log::{Log, LogSink};
 use crate::record::TableRow;
 use crate::template::normalize_line_endings;
 use api::{ReqHandle, TargetHandle, WordlistsHandle};
+use kage_wire::bytes::latin1_decode;
 
 /// Called with each row as soon as the script adds it to the table.
 pub type TableSink = Arc<dyn Fn(&TableRow) + Send + Sync>;
@@ -31,15 +29,16 @@ pub type OpenFile = Arc<dyn Fn(&str) -> Result<File, String> + Send + Sync>;
 
 /// Resolves an engine endpoint's host and port to the only addresses the engine may connect
 /// to. Called once per engine, before its first connection and outside the connect timeout.
-pub type Resolve = Arc<
-    dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, String>> + Send>>
-        + Send
-        + Sync,
->;
+pub use kage_wire::Resolve;
 
 /// Vets each request as it is queued, with the engine endpoint's host and the request bytes
 /// after payload substitution; an error fails that `queue` call.
 pub type CheckRequest = Arc<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync>;
+
+/// Rewrites each request as it is queued, after payload substitution and before it is vetted
+/// (`CheckRequest`), with the engine endpoint's scheme; an error fails that `queue` call.
+/// Used to send every request as a persona.
+pub type RewriteRequest = Arc<dyn Fn(&str, Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync>;
 
 #[derive(Default)]
 pub struct RunConfig {
@@ -60,6 +59,8 @@ pub struct RunConfig {
     pub resolve: Option<Resolve>,
     /// `None` queues every request.
     pub check_request: Option<CheckRequest>,
+    /// `None` sends requests as queued.
+    pub rewrite_request: Option<RewriteRequest>,
     /// Caps on what the script may use; the default caps nothing.
     pub limits: Limits,
     /// Cancelling it cancels every engine and stops the script.
@@ -133,6 +134,7 @@ pub(crate) struct RunShared {
     open_file: Option<OpenFile>,
     resolve: Option<Resolve>,
     check_request: Option<CheckRequest>,
+    rewrite_request: Option<RewriteRequest>,
     limits: Limits,
     cancel: CancellationToken,
 }
@@ -187,6 +189,7 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         open_file: config.open_file,
         resolve: config.resolve,
         check_request: config.check_request,
+        rewrite_request: config.rewrite_request,
         limits: config.limits,
         cancel: config.cancel,
     });

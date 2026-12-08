@@ -17,6 +17,7 @@ kage-capture = { workspace = true, optional = true }
 kage-hook = { workspace = true }
 kage-mitm = { workspace = true }
 kage-scope = { workspace = true }
+kage-wire = { workspace = true }
 rhai = { workspace = true, features = ["std", "sync", "serde", "no_module", "no_time"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs", "logging", "tls12"] }
@@ -24,8 +25,6 @@ rustls = { workspace = true, features = ["aws_lc_rs", "logging", "std", "tls12"]
 rustls-pki-types = { workspace = true }
 tokio-util = { workspace = true }
 loona-hpack = { workspace = true }
-flate2 = { workspace = true }
-brotli-decompressor = { workspace = true }
 getrandom = { workspace = true }
 regex = { workspace = true }
 thiserror = { workspace = true }

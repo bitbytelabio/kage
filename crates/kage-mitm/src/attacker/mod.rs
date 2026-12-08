@@ -7,7 +7,7 @@ mod request;
 mod response;
 
 pub(crate) use body::{HttpBody, RecvBody, empty_body, full_body};
-pub(crate) use mitm::{UpstreamTarget, handle_https_mitm};
+pub(crate) use mitm::{UpstreamTarget, handle_https_mitm, spawn_upstream_conn};
 pub(crate) use response::empty_response;
 
 use std::sync::Arc;
