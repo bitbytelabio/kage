@@ -185,7 +185,9 @@ pub(crate) async fn dial_upstream_wss(
         .map_err(|e| ProxyError::WebSocket(format!("parse wss url: {e}")))?;
     let target_addr = uri_addr(&parsed_url);
 
-    let plain_conn = core.dial(upstream_proxy_url, &target_addr).await?;
+    let plain_conn = core
+        .dial_for(conn_ctx, upstream_proxy_url, &target_addr)
+        .await?;
     let server_conn = Arc::new(ServerConn::new(
         host_str.clone(),
         plain_conn.local_addr_opt(),
@@ -261,7 +263,8 @@ async fn wss_upstream_tls(
                 Ok(tls) => return Ok(Box::new(tls)),
                 Err(err) => {
                     tracing::debug!("mirrored wss upstream TLS failed, using rustls: {err}");
-                    core.dial(upstream_proxy_url, target_addr).await?
+                    core.dial_for(conn_ctx, upstream_proxy_url, target_addr)
+                        .await?
                 }
             }
         }

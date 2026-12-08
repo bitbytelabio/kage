@@ -1287,6 +1287,248 @@ async fn socks5_https_is_decrypted_and_recorded() {
     tr.close().expect("close");
 }
 
+/// Opens a SOCKS5 CONNECT to `target` (no auth, IPv4); returns the stream and the reply code.
+async fn socks_connect(s5: &str, target: SocketAddr) -> (TcpStream, u8) {
+    let SocketAddr::V4(v4) = target else {
+        panic!("IPv4 target expected");
+    };
+    let mut s = TcpStream::connect(s5).await.expect("connect socks5");
+    s.write_all(&[5, 1, 0]).await.expect("greet");
+    let mut g = [0u8; 2];
+    s.read_exact(&mut g).await.expect("greet resp");
+    let mut connect = vec![5, 1, 0, 1];
+    connect.extend_from_slice(&v4.ip().octets());
+    connect.extend_from_slice(&v4.port().to_be_bytes());
+    s.write_all(&connect).await.expect("connect req");
+    let mut rep = [0u8; 10];
+    s.read_exact(&mut rep).await.expect("connect rep");
+    (s, rep[1])
+}
+
+#[tokio::test]
+async fn socks5_mitm_idle_tunnel_closes_and_frees_permit() {
+    let tmp = TempDir::new("socks5-mitm-idle");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (addr, origin_task) = spawn_origin(None).await;
+    let s5 = tr
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            max_concurrent: 1,
+            idle_timeout: Duration::from_millis(500),
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start socks5");
+
+    let (mut a, rep) = socks_connect(&s5, addr).await;
+    assert_eq!(rep, 0);
+    a.write_all(format!("GET /one HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await
+        .expect("write request");
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !buf.windows(7).any(|w| w == b"ok:/one") {
+        let n = timeout(TEST_TIMEOUT, a.read(&mut chunk))
+            .await
+            .expect("response timeout")
+            .expect("read response");
+        assert!(n > 0, "tunnel closed before the response");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    // The keep-alive tunnel holds the only permit.
+    let (_b, rep) = socks_connect(&s5, addr).await;
+    assert_eq!(rep, 0x01);
+    // Once idle, the tunnel ends.
+    let ended = timeout(TEST_TIMEOUT, a.read(&mut chunk))
+        .await
+        .expect("idle tunnel was not closed");
+    assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_c, rep) = socks_connect(&s5, addr).await;
+    assert_eq!(rep, 0, "the permit was not freed");
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn socks5_mitm_wss_redials_through_socks5_dialer() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request as WsReq, Response as WsResp};
+
+    let tmp = TempDir::new("socks5-mitm-wss");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+
+    let wss_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind wss");
+    let wss_addr = wss_ln.local_addr().expect("wss addr");
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_bg = Arc::clone(&seen);
+    let acceptor = TlsAcceptor::from(make_localhost_tls());
+    let wss_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = wss_ln.accept().await {
+            let acc = acceptor.clone();
+            let seen = Arc::clone(&seen_bg);
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let cb = |_: &WsReq, resp: WsResp| {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(resp)
+                };
+                if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tls, cb).await {
+                    use futures_util::StreamExt;
+                    let _ = ws.next().await;
+                    let _ = ws.close(None).await;
+                }
+            });
+        }
+    });
+
+    let dials = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let dials_bg = Arc::clone(&dials);
+    let direct = kage_capture::direct_dialer();
+    let dial_fn: DialFn = Arc::new(move |cancel, network, addr| {
+        dials_bg.lock().expect("dial log").push(addr.clone());
+        direct(cancel, network, addr)
+    });
+    let s5 = tr
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            dial_context: Some(dial_fn),
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start socks5");
+
+    let (tunnel, rep) = socks_connect(&s5, wss_addr).await;
+    assert_eq!(rep, 0);
+    let ca_pem = fs::read(tr.ca_cert_path()).expect("read ca");
+    let mut roots = rustls::RootCertStore::empty();
+    for block in pem::parse_many(&ca_pem).expect("parse ca pem") {
+        if block.tag() == "CERTIFICATE" {
+            roots
+                .add(rustls_pki_types::CertificateDer::from(
+                    block.into_contents(),
+                ))
+                .expect("add root");
+        }
+    }
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tls = timeout(
+        TEST_TIMEOUT,
+        tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)).connect(
+            rustls_pki_types::ServerName::try_from("localhost").expect("sni"),
+            tunnel,
+        ),
+    )
+    .await
+    .expect("wss tls timeout")
+    .expect("wss tls ok");
+
+    let port = wss_addr.port();
+    let mut ws_req = format!("wss://localhost:{port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    // The upgrade names another host; the re-dial still goes to the tunnel's target.
+    ws_req.headers_mut().insert(
+        http::header::HOST,
+        http::HeaderValue::from_str(&format!("elsewhere.invalid:{port}")).expect("host"),
+    );
+    let (mut ws, _) = timeout(TEST_TIMEOUT, tokio_tungstenite::client_async(ws_req, tls))
+        .await
+        .expect("wss handshake timeout")
+        .expect("wss handshake ok");
+    let _ = ws.close(None).await;
+
+    assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
+    let target = format!("127.0.0.1:{port}");
+    assert_eq!(
+        *dials.lock().expect("dial log"),
+        [target.clone(), target],
+        "both dials go through the SOCKS5 dialer to the tunnel's target"
+    );
+
+    wss_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[cfg(feature = "browser-fingerprint")]
+#[tokio::test]
+async fn client_fingerprints_dedupe_and_fingerprint_replay() {
+    let tmp = TempDir::new("fp-dedupe");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (addr, origin_task) = spawn_origin(Some(TlsAcceptor::from(make_localhost_tls()))).await;
+    let base = format!("https://localhost:{}", addr.port());
+    for path in ["/a", "/b"] {
+        // A fresh client per request: two TLS connections, two hellos.
+        let body = timeout(TEST_TIMEOUT, async {
+            proxy_client(&tr)
+                .get(format!("{base}{path}"))
+                .send()
+                .await?
+                .text()
+                .await
+        })
+        .await
+        .expect("request timeout")
+        .expect("request");
+        assert_eq!(body, format!("ok:{path}"));
+    }
+    tr.flush();
+
+    let conn = Connection::open(tmp.path().join("_index/index.sqlite")).expect("open sqlite");
+    let fps: i64 = conn
+        .query_row("SELECT COUNT(*) FROM client_fingerprints", [], |r| r.get(0))
+        .expect("count fingerprints");
+    assert_eq!(fps, 1, "one row per client configuration");
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT id,fp_id FROM exchanges ORDER BY url")
+        .expect("prepare")
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(rows.len(), 2);
+    assert!(!rows[0].1.is_empty());
+    assert_eq!(rows[0].1, rows[1].1);
+    drop(conn);
+
+    let res = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: format!("{base}/c"),
+                mode: ReplayMode::Fingerprint,
+                parent_id: rows[0].0.clone(),
+                headers: vec![ReplayHeader {
+                    name: "Connection".into(),
+                    value: "keep-alive".into(),
+                }],
+                ..Default::default()
+            },
+            Some(tokio::time::Instant::now() + TEST_TIMEOUT),
+        )
+        .await
+        .expect("fingerprint replay");
+    assert_eq!(res.status, 200);
+    assert_eq!(res.body, b"ok:/c");
+    assert_eq!(res.mode_used, ReplayMode::Fingerprint);
+    assert!(res.ja4.starts_with("t13"), "{}", res.ja4);
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
 // ---------------------------------------------------------------- 8. HAR 1.2 & Archive v1/v2
 
 #[test]

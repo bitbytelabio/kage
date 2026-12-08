@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
-use crate::net::{BoxConn, CancellationToken, DialFn, direct_dialer};
+use crate::net::{BoxConn, CancellationToken, ConnIo, DialFn, direct_dialer};
 use crate::pace::Pacer;
 use crate::proxy::pace::governed_dial;
 use tokio::net::{TcpListener, TcpStream, lookup_host};
@@ -18,7 +18,7 @@ use crate::proxy::raw_tcp::RawTcpCapture;
 use crate::proxy::socks5::{
     DEFAULT_SOCKS5_DIAL_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT, DEFAULT_SOCKS5_IDLE_TIMEOUT,
     DEFAULT_SOCKS5_MAX_BYTES_PER_DIR, DEFAULT_SOCKS5_MAX_CONCURRENT, DEFAULT_SOCKS5_PACE_TIMEOUT,
-    DEFAULT_SOCKS5_PREVIEW_BYTES, Relay, mitm_proxy, normalize_bind_addr, tunnel_or_relay,
+    DEFAULT_SOCKS5_PREVIEW_BYTES, Relay, Tunnel, mitm_proxy, normalize_bind_addr, tunnel_or_relay,
     wait_stop,
 };
 use crate::store::{Traffic, join_host_port, split_host_port_strict};
@@ -354,17 +354,33 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
         stops: [srv.subscribe_stop(), srv.subscribe_stop()],
     };
     let proxy = mitm_proxy(&srv.t, srv.cfg.mitm);
-    let Some((c2s_cap, s2c_cap)) = tunnel_or_relay(
-        proxy,
+    let redial: kage_mitm::TunnelDialFn = {
+        let srv = Arc::clone(&srv);
+        let target_addr = target_addr.clone();
+        Arc::new(move || {
+            let srv = Arc::clone(&srv);
+            let target = target_addr.clone();
+            Box::pin(async move {
+                dial_transparent_target(&srv, &target)
+                    .await
+                    .map(|c| Box::new(ConnIo(c)) as kage_mitm::BoxUpstreamIo)
+                    .ok_or_else(|| {
+                        kage_mitm::ProxyError::UpstreamDial(format!(
+                            "tunnel re-dial to {target} failed"
+                        ))
+                    })
+            })
+        })
+    };
+    let tunnel = Tunnel {
         client,
         remote,
-        target_addr.clone(),
-        Headers::new(),
+        authority: target_addr.clone(),
+        connect_headers: Headers::new(),
         upstream,
-        relay,
-    )
-    .await
-    else {
+        redial,
+    };
+    let Some((c2s_cap, s2c_cap)) = tunnel_or_relay(proxy, tunnel, relay).await else {
         return;
     };
     let ended_at = SystemTime::now();

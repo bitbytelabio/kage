@@ -53,6 +53,25 @@ pub(crate) fn register(engine: &mut Engine) {
                     .collect::<Array>()
             })
         })
+        // One array per match: index 0 is the whole match, index i group i (`()` when the
+        // group did not take part).
+        .register_fn("regex_captures_all", |pattern: &str, text: &str| {
+            with_regex(pattern, |re| {
+                re.captures_iter(text)
+                    .map(|caps| {
+                        Dynamic::from_array(
+                            caps.iter()
+                                .map(|g| {
+                                    g.map_or(Dynamic::UNIT, |m| {
+                                        Dynamic::from(m.as_str().to_owned())
+                                    })
+                                })
+                                .collect::<Array>(),
+                        )
+                    })
+                    .collect::<Array>()
+            })
+        })
         .register_fn(
             "regex_replace_all",
             |pattern: &str, text: &str, replacement: &str| {

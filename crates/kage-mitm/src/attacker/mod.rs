@@ -72,6 +72,21 @@ impl ProxyCore {
         }
     }
 
+    /// Dials for a flow of `conn_ctx`: a tunnel from `Proxy::serve_tunnel` re-dials its own
+    /// target through its front end (`target_addr` is ignored); other connections dial as
+    /// [`Self::dial`].
+    pub(crate) async fn dial_for(
+        &self,
+        conn_ctx: &crate::connection::ConnContext,
+        proxy_url: Option<&url::Url>,
+        target_addr: &str,
+    ) -> Result<crate::upstream::BoxUpstreamIo, ProxyError> {
+        match conn_ctx.tunnel_dial.get() {
+            Some(d) => (d.0)().await,
+            None => self.dial(proxy_url, target_addr).await,
+        }
+    }
+
     pub(crate) fn addons_snapshot(&self) -> Vec<Arc<dyn Addon>> {
         self.addons
             .read()

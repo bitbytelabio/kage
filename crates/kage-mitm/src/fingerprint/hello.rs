@@ -315,6 +315,51 @@ impl HelloSpec {
             exts.len().min(99)
         )
     }
+
+    /// Canonical text of the fields that describe the client configuration, without
+    /// per-connection randomness: GREASE values collapse to `0x0a0a`, extensions are sorted
+    /// (Chrome permutes them) and padding is left out. The SNI value is excluded; its presence
+    /// is in the extension list.
+    pub(crate) fn identity(&self) -> String {
+        fn g(list: &[u16]) -> String {
+            let norm: Vec<u16> = list
+                .iter()
+                .map(|&v| if is_grease(v) { 0x0a0a } else { v })
+                .collect();
+            hex_list(&norm)
+        }
+        fn protos(list: &[Vec<u8>]) -> String {
+            list.iter().map(|p| hex_bytes(p)).collect::<Vec<_>>().join(",")
+        }
+        let mut exts: Vec<u16> = self
+            .extensions
+            .iter()
+            .copied()
+            .filter(|&e| e != EXT_PADDING)
+            .map(|e| if is_grease(e) { 0x0a0a } else { e })
+            .collect();
+        exts.sort_unstable();
+        format!(
+            "v{:04x}|c{}|e{}|g{}|k{}|s{}|sv{}|a{}|al{}|cc{}|r{}|dc{}|p{}|ta{}",
+            self.legacy_version,
+            g(&self.cipher_suites),
+            hex_list(&exts),
+            g(&self.supported_groups),
+            g(&self.key_share_groups),
+            g(&self.signature_algorithms),
+            g(&self.supported_versions),
+            protos(&self.alpn),
+            protos(&self.alps),
+            hex_list(&self.cert_compression),
+            self.record_size_limit
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:04x}")),
+            hex_list(&self.delegated_credentials),
+            hex_bytes(&self.psk_modes),
+            self.trust_anchors
+                .as_deref()
+                .map_or_else(|| "-".to_owned(), hex_bytes),
+        )
+    }
 }
 
 /// Reads TLS records from `io` until the first handshake message is complete and returns every
@@ -421,6 +466,12 @@ fn sha256_12(input: &str) -> String {
     hex_bytes(&digest.as_ref()[..6])
 }
 
+/// Hex SHA-256 of `input`.
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, input);
+    hex_bytes(digest.as_ref())
+}
+
 /// Minimal big-endian TLS vector reader.
 struct Reader<'a>(&'a [u8]);
 
@@ -485,6 +536,33 @@ mod tests {
             let spec = HelloSpec::parse_records(raw).expect("parse");
             assert_eq!(spec.ja4(), want);
         }
+    }
+
+    #[test]
+    fn identity_ignores_grease_order_and_padding() {
+        let a = HelloSpec {
+            cipher_suites: vec![0x0a0a, 0x1301],
+            extensions: vec![0x1a1a, 0x0000, 0x0010, EXT_PADDING],
+            signature_algorithms: vec![0x2a2a, 0x0403],
+            ..HelloSpec::default()
+        };
+        let b = HelloSpec {
+            cipher_suites: vec![0x3a3a, 0x1301],
+            extensions: vec![0x0010, 0x4a4a, 0x0000],
+            signature_algorithms: vec![0x5a5a, 0x0403],
+            ..HelloSpec::default()
+        };
+        assert_eq!(a.identity(), b.identity());
+        let c = HelloSpec {
+            supported_groups: vec![0x001d],
+            ..a.clone()
+        };
+        assert_ne!(a.identity(), c.identity());
+        let d = HelloSpec {
+            psk_modes: vec![1],
+            ..a.clone()
+        };
+        assert_ne!(a.identity(), d.identity());
     }
 
     #[test]

@@ -32,7 +32,7 @@ pub use detect::{
 };
 pub use entry::{
     InterceptRequestInfo, Proxy, ProxyOptions, ShouldInterceptFn, TUNNEL_PEEK_TIMEOUT,
-    TunnelOutcome,
+    TunnelDialFn, TunnelDialFuture, TunnelOutcome,
 };
 pub use error::{CaError, ProxyError, ProxyErrorKind};
 #[cfg(feature = "browser-fingerprint")]

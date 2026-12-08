@@ -250,7 +250,7 @@ impl Traffic {
     /// host, and redirects are returned rather than followed. Past `deadline` the replay fails
     /// with a "context deadline exceeded" error.
     pub async fn replay(
-        &self,
+        self: &Arc<Self>,
         req: ReplayRequest,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ReplayResult, ReplayError> {
@@ -343,7 +343,7 @@ impl Traffic {
     /// credentials, unless another refresh happened since `seen_generation` (`None`: refresh
     /// now). Returns the persona's generation afterwards.
     pub async fn refresh_persona(
-        &self,
+        self: &Arc<Self>,
         key: &str,
         gate: Option<MacroGate>,
         seen_generation: Option<u64>,
@@ -368,8 +368,11 @@ impl Traffic {
             .ok_or_else(|| persona_err("no refresh macro".to_owned()))?;
         self.sessions
             .refresh(key, seen, |state| async move {
-                let view = self
-                    .scan_view(&mac.exchange_id, MACRO_MAX_BODY)
+                let t = Arc::clone(self);
+                let id = mac.exchange_id.clone();
+                let view = tokio::task::spawn_blocking(move || t.scan_view(&id, MACRO_MAX_BODY))
+                    .await
+                    .map_err(|e| format!("macro exchange read: {e}"))?
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("macro exchange {} not found", mac.exchange_id))?;
                 let resolve = match &gate {
@@ -430,11 +433,11 @@ impl Traffic {
     }
 
     async fn replay_once(
-        &self,
+        self: &Arc<Self>,
         req: ReplayRequest,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ReplayResult, ReplayError> {
-        let (mode, fp) = self.resolve_mode(&req)?;
+        let (mode, fp) = self.resolve_mode(&req).await?;
         match mode {
             ReplayMode::Proxy => {
                 if req.raw.is_some() {
@@ -742,14 +745,15 @@ impl Traffic {
         }
         self.flush();
         let row = self.db.query_row(
-            "SELECT f.raw_hello,f.ja4,f.h2_spec,f.akamai FROM exchanges e JOIN client_fingerprints f ON f.id=e.fp_id WHERE e.id=?",
+            "SELECT f.id,f.raw_hello,f.ja4,f.h2_spec,f.akamai FROM exchanges e JOIN client_fingerprints f ON f.id=e.fp_id WHERE e.id=?",
             rusqlite::params![id],
             |r| {
                 Ok(kage_mitm::ClientFingerprint {
-                    raw_hello: row_bytes(r, 0)?,
-                    ja4: row_string(r, 1)?,
-                    h2_spec: Some(row_string(r, 2)?).filter(|s| !s.is_empty()),
-                    akamai: row_string(r, 3)?,
+                    id: row_string(r, 0)?,
+                    raw_hello: row_bytes(r, 1)?,
+                    ja4: row_string(r, 2)?,
+                    h2_spec: Some(row_string(r, 3)?).filter(|s| !s.is_empty()),
+                    akamai: row_string(r, 4)?,
                 })
             },
         );
@@ -760,43 +764,59 @@ impl Traffic {
         }
     }
 
+    /// The client fingerprint recorded with exchange `id`, read on the blocking pool; `None`
+    /// when there is none or the read failed (logged).
+    #[cfg(feature = "browser-fingerprint")]
+    async fn load_fingerprint(self: &Arc<Self>, id: &str) -> Option<StoredClientFp> {
+        if id.is_empty() {
+            return None;
+        }
+        let t = Arc::clone(self);
+        let id = id.to_owned();
+        match tokio::task::spawn_blocking(move || t.exchange_fingerprint(&id)).await {
+            Ok(Ok(fp)) => fp,
+            Ok(Err(err)) => {
+                tracing::warn!(err = %err, "[traffic] loading the parent fingerprint failed");
+                None
+            }
+            Err(err) => {
+                tracing::warn!(err = %err, "[traffic] loading the parent fingerprint failed");
+                None
+            }
+        }
+    }
+
     #[cfg(not(feature = "browser-fingerprint"))]
-    pub(crate) fn exchange_fingerprint(
-        &self,
-        _id: &str,
-    ) -> crate::error::Result<Option<StoredClientFp>> {
-        Ok(None)
+    #[allow(clippy::unused_async)]
+    async fn load_fingerprint(self: &Arc<Self>, _id: &str) -> Option<StoredClientFp> {
+        None
     }
 
     /// The transport of `req` and, for fingerprint mode, the parent's fingerprint.
     // Without the feature the fingerprint type is uninhabited.
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unreachable_code))]
-    fn resolve_mode(
-        &self,
+    async fn resolve_mode(
+        self: &Arc<Self>,
         req: &ReplayRequest,
     ) -> Result<(ReplayMode, Option<StoredClientFp>), ReplayError> {
         if req.apply_rules {
             return Ok((ReplayMode::Proxy, None));
         }
         let https = req.url.trim().to_ascii_lowercase().starts_with("https://");
-        let load = || {
+        let load = || async {
             if !https {
                 return None;
             }
-            self.exchange_fingerprint(&req.parent_id)
-                .unwrap_or_else(|err| {
-                    tracing::warn!(err = %err, "[traffic] loading the parent fingerprint failed");
-                    None
-                })
+            self.load_fingerprint(&req.parent_id).await
         };
         match req.mode {
             ReplayMode::Proxy => Ok((ReplayMode::Proxy, None)),
             ReplayMode::Raw => Ok((ReplayMode::Raw, None)),
-            ReplayMode::Auto => Ok(match load() {
+            ReplayMode::Auto => Ok(match load().await {
                 Some(fp) => (ReplayMode::Fingerprint, Some(fp)),
                 None => (ReplayMode::Raw, None),
             }),
-            ReplayMode::Fingerprint => match load() {
+            ReplayMode::Fingerprint => match load().await {
                 Some(fp) => Ok((ReplayMode::Fingerprint, Some(fp))),
                 None => Err(ReplayError::FingerprintUnavailable {
                     exchange_id: req.parent_id.clone(),
@@ -807,7 +827,7 @@ impl Traffic {
 
     /// Sends `req` straight to the target (no proxy, no rules) and records the exchange.
     async fn send_direct(
-        &self,
+        self: &Arc<Self>,
         req: ReplayRequest,
         mode: ReplayMode,
         fp: Option<StoredClientFp>,
@@ -937,8 +957,9 @@ impl Traffic {
         };
         let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
 
-        let exchange_id =
-            self.record_direct(&req, &wire, &target, status, &resp_headers, &resp_body);
+        let exchange_id = self
+            .record_direct(&req, &wire, &target, status, &resp_headers, &resp_body)
+            .await;
         Ok(ReplayResult {
             status: i32::from(status),
             headers: resp_headers
@@ -961,9 +982,10 @@ impl Traffic {
         })
     }
 
-    /// Records a direct replay; returns its id, or `""` when recording failed (logged).
-    fn record_direct(
-        &self,
+    /// Records a direct replay on the blocking pool; returns its id, or `""` when recording
+    /// failed (logged).
+    async fn record_direct(
+        self: &Arc<Self>,
         req: &ReplayRequest,
         wire: &WireRequest,
         target: &Uri,
@@ -992,7 +1014,7 @@ impl Traffic {
         } else {
             req.origin.clone()
         };
-        let res = self.record_raw(crate::RawExchange {
+        let exchange = crate::RawExchange {
             method: wire.method.clone(),
             url: target.to_string(),
             status: i32::from(status),
@@ -1012,11 +1034,19 @@ impl Traffic {
             tag: req.tag.clone(),
             parent_id: req.parent_id.clone(),
             request_head_raw: Some(head_text),
-        });
-        res.unwrap_or_else(|err| {
-            tracing::warn!(err = %err, "[traffic] failed to record a direct replay");
-            String::new()
-        })
+        };
+        let t = Arc::clone(self);
+        match tokio::task::spawn_blocking(move || t.record_raw(exchange)).await {
+            Ok(Ok(id)) => id,
+            Ok(Err(err)) => {
+                tracing::warn!(err = %err, "[traffic] failed to record a direct replay");
+                String::new()
+            }
+            Err(err) => {
+                tracing::warn!(err = %err, "[traffic] failed to record a direct replay");
+                String::new()
+            }
+        }
     }
 }
 

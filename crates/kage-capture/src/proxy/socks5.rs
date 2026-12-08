@@ -18,7 +18,7 @@ use base64::Engine as _;
 use kage_mitm::{Headers, TunnelOutcome};
 
 use crate::net::{
-    BoxConn, CancellationToken, ConnIo, DialError, DialFn, Udp4ResolverFn, direct_dialer,
+    BoxConn, CancellationToken, ConnIo, DialError, DialFn, IdleIo, Udp4ResolverFn, direct_dialer,
     system_udp4_resolver,
 };
 use crate::pace::Pacer;
@@ -378,17 +378,33 @@ async fn handle_socks5_conn(srv: Arc<Socks5Server>, mut client: TcpStream, remot
         stops: [srv.subscribe_stop(), srv.subscribe_stop()],
     };
     let proxy = mitm_proxy(&srv.t, srv.cfg.mitm);
-    let Some((c2s_cap, s2c_cap)) = tunnel_or_relay(
-        proxy,
+    let redial: kage_mitm::TunnelDialFn = {
+        let srv = Arc::clone(&srv);
+        let target_addr = target_addr.clone();
+        Arc::new(move || {
+            let srv = Arc::clone(&srv);
+            let target = target_addr.clone();
+            Box::pin(async move {
+                dial_socks5_target(&srv, &target)
+                    .await
+                    .map(|c| Box::new(ConnIo(c)) as kage_mitm::BoxUpstreamIo)
+                    .map_err(|rep| {
+                        kage_mitm::ProxyError::UpstreamDial(format!(
+                            "tunnel re-dial to {target} failed (SOCKS5 reply {rep:#04x})"
+                        ))
+                    })
+            })
+        })
+    };
+    let tunnel = Tunnel {
         client,
         remote,
-        target_addr,
+        authority: target_addr,
         connect_headers,
         upstream,
-        relay,
-    )
-    .await
-    else {
+        redial,
+    };
+    let Some((c2s_cap, s2c_cap)) = tunnel_or_relay(proxy, tunnel, relay).await else {
         return;
     };
     let ended_at = SystemTime::now();
@@ -699,25 +715,43 @@ pub(crate) fn mitm_proxy(t: &Weak<Traffic>, mitm: bool) -> Option<Arc<kage_mitm:
     t.upgrade().map(|t| Arc::clone(&t.proxy))
 }
 
-/// Serves a tunnel to `authority` through `proxy` when given; relays what the proxy hands
-/// back (or everything, without one) and returns its client→server and server→client
-/// captures. `None` when the proxy served it as HTTP(S): the exchanges are recorded.
+/// A front end's client connection and the upstream it dialed for it.
+pub(crate) struct Tunnel {
+    pub(crate) client: TcpStream,
+    pub(crate) remote: SocketAddr,
+    /// `host:port` the client asked for (SOCKS5) or was headed to (transparent).
+    pub(crate) authority: String,
+    /// Headers the MITM proxy's addons see on the tunnel's CONNECT (SOCKS5 credentials).
+    pub(crate) connect_headers: Headers,
+    pub(crate) upstream: BoxConn,
+    /// Dials `authority` again the way `upstream` was dialed.
+    pub(crate) redial: kage_mitm::TunnelDialFn,
+}
+
+/// Serves `tunnel` through `proxy` when given; relays what the proxy hands back (or
+/// everything, without one) and returns its client→server and server→client captures. `None`
+/// when the proxy served it as HTTP(S): the exchanges are recorded. A served tunnel ends once
+/// no byte moved for the relay's idle timeout.
 pub(crate) async fn tunnel_or_relay(
     proxy: Option<Arc<kage_mitm::Proxy>>,
-    client: TcpStream,
-    remote: SocketAddr,
-    authority: String,
-    connect_headers: Headers,
-    upstream: BoxConn,
+    tunnel: Tunnel,
     relay: Relay,
 ) -> Option<(LimitedCapture, LimitedCapture)> {
     let Some(proxy) = proxy else {
-        return Some(relay_pair(client, upstream, relay).await);
+        return Some(relay_pair(tunnel.client, tunnel.upstream, relay).await);
     };
-    let upstream: kage_mitm::BoxUpstreamIo = Box::new(ConnIo(upstream));
+    let upstream: kage_mitm::BoxUpstreamIo = Box::new(ConnIo(tunnel.upstream));
+    let client = IdleIo::new(tunnel.client, relay.idle);
     let mut stop = relay.stops[0].clone();
     let served = tokio::select! {
-        out = proxy.serve_tunnel(client, Some(remote), authority, connect_headers, upstream) => out,
+        out = proxy.serve_tunnel(
+            client,
+            Some(tunnel.remote),
+            tunnel.authority,
+            tunnel.connect_headers,
+            upstream,
+            tunnel.redial,
+        ) => out,
         // Closing the listener ends the tunnels it serves.
         () = wait_stop(&mut stop) => return None,
     };

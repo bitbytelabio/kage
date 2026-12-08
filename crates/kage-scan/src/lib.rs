@@ -1,23 +1,63 @@
-//! Passive scanner: fixed rules run over one recorded exchange, without sending anything.
-//! Each [`Issue`] is an unverified lead: the caller deduplicates by `(rule_id, host, dedup_key)`.
+//! Passive scanner: sandboxed [Rhai](https://rhai.rs) scripts run over one recorded exchange,
+//! without sending anything. Each [`Issue`] is an unverified lead: the caller deduplicates by
+//! `(rule_id, host, dedup_key)`.
 //!
-//! Rules: leaked secrets (AWS, GCP, private keys, high-entropy assignments, JWTs), reflected or
-//! `null` CORS origins with credentials, session cookies without `Secure`/`HttpOnly`, HTML
-//! without a CSP, source maps, stack traces and GraphQL introspection.
+//! A script defines `fn scan(ex)`; only function definitions are kept from a source. `ex` is a
+//! map with `url`, `url_template`, `method`, `status` (integer), `scheme` and `host` (lowercase,
+//! `""` when the URL does not parse), `content_type`, `req_head`, `req_body`, `resp_head` and
+//! `resp_body`. Heads are the start line and one `Name: value` header per line; bodies are
+//! content-decoded and read as lossy UTF-8.
+//!
+//! `scan` returns `()` or an array of issue maps
+//! `#{ rule, severity, title, evidence, dedup_key }`: `rule` is dotted lowercase
+//! (`secret.aws_key`, at most 64 chars), `severity` one of `info`, `low`, `medium`, `high`,
+//! `title` a non-empty string; `evidence` and `dedup_key` are optional strings. Text fields are
+//! clipped to 200 chars. A malformed issue is dropped and reported as a [`ScriptError`], as is a
+//! script that throws or exceeds its limits; the other scripts still run.
+//!
+//! Besides Rhai's standard functions and the `kage-hook` helpers (`regex_*`, `json_*`,
+//! `base64*`, `hex_*`, `url_*`, `query_*`, `sha256*`, `hmac_sha256*`), scripts can call
+//! `shannon_entropy(s)`, `mask_secret(s)` (the first 6 chars and `…`), `header(head, name)`
+//! (the first value, or `()`), `header_values(head, name)` and `host_of(url)`.
+//!
+//! Every run is bounded: 100 000 operations, 32 call levels, 8 MiB per string, 10 000 array
+//! items, 1 000 map entries and 256 variables.
+//!
+//! Built-in scripts (`scripts/*.rhai`) cover leaked secrets (AWS, GCP, private keys,
+//! high-entropy assignments, JWTs), reflected or `null` CORS origins with credentials, session
+//! cookies without `Secure`/`HttpOnly`, HTML without a CSP, source maps, stack traces and GraphQL
+//! introspection. [`Scanner::with_dir`] adds operator scripts and lets them replace built-ins.
 
 #![forbid(unsafe_code)]
 
-use std::sync::LazyLock;
+pub mod wire;
 
-use regex::Regex;
-use serde::Serialize;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
-/// Longest evidence string.
+use rhai::{AST, Array, CallFnOptions, Dynamic, Engine, ImmutableString, Map, Scope};
+use serde::{Deserialize, Serialize};
+
+/// Longest evidence, title or dedup key.
 const MAX_EVIDENCE: usize = 200;
 /// Characters of a secret shown in evidence.
 const SECRET_SHOWN: usize = 6;
-/// Lowest Shannon entropy (bits per char) of a `secret.assignment` value.
-const MIN_ENTROPY: f64 = 3.5;
+/// Largest script source, in bytes.
+const MAX_SOURCE_BYTES: usize = 64 * 1024;
+/// Longest rule id and script id.
+const MAX_ID: usize = 64;
+
+/// Built-in scripts, by id.
+const BUILTIN: &[(&str, &str)] = &[
+    ("cookies", include_str!("../scripts/cookies.rhai")),
+    ("cors", include_str!("../scripts/cors.rhai")),
+    ("disclosure", include_str!("../scripts/disclosure.rhai")),
+    ("graphql", include_str!("../scripts/graphql.rhai")),
+    ("headers", include_str!("../scripts/headers.rhai")),
+    ("secrets", include_str!("../scripts/secrets.rhai")),
+];
 
 /// One recorded exchange; bodies are already content-decoded.
 #[derive(Debug, Clone, Copy)]
@@ -36,7 +76,7 @@ pub struct ScanInput<'a> {
     pub content_type: &'a str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Info,
@@ -54,12 +94,22 @@ impl Severity {
             Severity::High => "high",
         }
     }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "info" => Some(Severity::Info),
+            "low" => Some(Severity::Low),
+            "medium" => Some(Severity::Medium),
+            "high" => Some(Severity::High),
+            _ => None,
+        }
+    }
 }
 
 /// A rule hit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issue {
-    pub rule_id: &'static str,
+    pub rule_id: String,
     pub severity: Severity,
     pub title: String,
     /// What matched, at most 200 chars; secrets show only their first 6 chars.
@@ -68,64 +118,279 @@ pub struct Issue {
     pub dedup_key: String,
 }
 
-fn re(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("valid literal regex")
+/// A script that failed on one exchange (runtime error, operation limit, malformed issue).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptError {
+    pub script: String,
+    pub message: String,
 }
 
-static AWS_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"));
-static PRIVATE_KEY: LazyLock<Regex> =
-    LazyLock::new(|| re(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----"));
-static GCP_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"\bAIza[0-9A-Za-z_-]{35}\b"));
-static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r#"(?i)["']?(api[_-]?key|secret|client[_-]?secret|access[_-]?token|passw(?:or)?d)["']?\s*[:=]\s*["']([A-Za-z0-9/+_\-.]{16,})["']"#,
-    )
-});
-static JWT: LazyLock<Regex> =
-    LazyLock::new(|| re(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"));
-static SESSION_COOKIE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)sess|sid|auth|token|jwt"));
-static SOURCE_MAP: LazyLock<Regex> = LazyLock::new(|| re(r"//[#@] sourceMappingURL=\S+"));
-static STACK_TRACES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
-        r"Traceback \(most recent call last\)",
-        r"at [\w.$]+\(\w+\.java:\d+\)",
-        r"(?:Fatal error|Warning):.* on line \d+",
-        r"System\.[\w.]+Exception",
-        r"node_modules/.+:\d+:\d+",
-    ]
-    .into_iter()
-    .map(re)
-    .collect()
-});
-
-/// Runs every rule over `i`.
-#[must_use]
-pub fn passive_scan(i: &ScanInput<'_>) -> Vec<Issue> {
-    let body = String::from_utf8_lossy(i.resp_body);
-    let mut out = Vec::new();
-    secrets(i, &body, &mut out);
-    cors(i, &mut out);
-    cookies(i, &mut out);
-    headers(i, &mut out);
-    disclosure(i, &body, &mut out);
-    graphql(i, &body, &mut out);
-    out
+/// What every script found in one exchange, and which scripts failed on it.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ScanOutcome {
+    pub issues: Vec<Issue>,
+    pub errors: Vec<ScriptError>,
 }
 
-fn issue(
-    rule_id: &'static str,
-    severity: Severity,
-    title: impl Into<String>,
-    evidence: &str,
-    dedup_key: impl Into<String>,
-) -> Issue {
-    Issue {
-        rule_id,
-        severity,
-        title: title.into(),
-        evidence: clip(evidence, MAX_EVIDENCE),
-        dedup_key: dedup_key.into(),
+/// Compiled scan scripts, run in id order. Cheap to share; scans on any thread.
+pub struct Scanner {
+    scripts: Vec<(String, Arc<AST>)>,
+}
+
+static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+    let mut engine = Engine::new();
+    engine
+        .set_max_operations(100_000)
+        .set_max_call_levels(32)
+        .set_max_expr_depths(64, 32)
+        // Two lossy-UTF-8 1 MiB bodies plus the heads.
+        .set_max_string_size(8 << 20)
+        .set_max_array_size(10_000)
+        .set_max_map_size(1_000)
+        .set_max_variables(256)
+        .set_max_functions(64)
+        .set_strict_variables(true)
+        .disable_symbol("eval")
+        .on_print(|_| {})
+        .on_debug(|_, _, _| {});
+    kage_hook::register_stdlib(&mut engine);
+    engine
+        .register_fn("shannon_entropy", shannon_entropy)
+        .register_fn("mask_secret", masked)
+        .register_fn("header", |head: &str, name: &str| {
+            header(head, name).map_or(Dynamic::UNIT, |v| Dynamic::from(v.to_owned()))
+        })
+        .register_fn("header_values", |head: &str, name: &str| {
+            header_values(head, name)
+                .into_iter()
+                .map(|v| Dynamic::from(v.to_owned()))
+                .collect::<Array>()
+        })
+        .register_fn("host_of", |url: &str| {
+            scheme_host(url).map(|(_, host)| host).unwrap_or_default()
+        });
+    engine
+});
+
+impl Scanner {
+    /// The built-in scripts.
+    ///
+    /// # Panics
+    ///
+    /// When a built-in script does not compile (a build defect the unit tests catch).
+    #[must_use]
+    pub fn builtin() -> Scanner {
+        let scripts = BUILTIN
+            .iter()
+            .map(|(id, src)| {
+                let ast = compile(src).unwrap_or_else(|e| panic!("built-in scan script {id}: {e}"));
+                ((*id).to_owned(), Arc::new(ast))
+            })
+            .collect();
+        Scanner { scripts }
     }
+
+    /// The built-in scripts plus `dir/*.rhai` (not recursive), named by file stem; a script
+    /// named like a built-in replaces it. Files that fail to load are skipped and reported as
+    /// `"{path}: {reason}"` warnings; a missing `dir` is no warning.
+    #[must_use]
+    pub fn with_dir(dir: &Path) -> (Scanner, Vec<String>) {
+        let mut scripts: BTreeMap<String, Arc<AST>> = Scanner::builtin().scripts.into_iter().collect();
+        let mut warnings = Vec::new();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return (Scanner::from_map(scripts), warnings);
+            }
+            Err(e) => {
+                warnings.push(format!("{}: {e}", dir.display()));
+                return (Scanner::from_map(scripts), warnings);
+            }
+        };
+        let mut paths: Vec<_> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "rhai"))
+            .collect();
+        paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        for path in paths {
+            match load_script(&path) {
+                Ok((id, ast)) => {
+                    scripts.insert(id, Arc::new(ast));
+                }
+                Err(reason) => warnings.push(format!("{}: {reason}", path.display())),
+            }
+        }
+        (Scanner::from_map(scripts), warnings)
+    }
+
+    fn from_map(scripts: BTreeMap<String, Arc<AST>>) -> Scanner {
+        Scanner {
+            scripts: scripts.into_iter().collect(),
+        }
+    }
+
+    /// Script ids, in run order.
+    #[must_use]
+    pub fn ids(&self) -> Vec<&str> {
+        self.scripts.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    /// Runs every script over `i`; issues come in script order.
+    #[must_use]
+    pub fn scan(&self, i: &ScanInput<'_>) -> ScanOutcome {
+        let ex = exchange_map(i);
+        let mut outcome = ScanOutcome::default();
+        for (id, ast) in &self.scripts {
+            let out = ENGINE.call_fn_with_options::<Dynamic>(
+                CallFnOptions::new().eval_ast(false).rewind_scope(true),
+                &mut Scope::new(),
+                ast,
+                "scan",
+                (ex.clone(),),
+            );
+            let fail = |message: String| ScriptError {
+                script: id.clone(),
+                message,
+            };
+            let value = match out {
+                Ok(v) => v,
+                Err(e) => {
+                    outcome.errors.push(fail(e.to_string()));
+                    continue;
+                }
+            };
+            if value.is_unit() {
+                continue;
+            }
+            let type_name = value.type_name();
+            let Some(items) = value.try_cast::<Array>() else {
+                outcome
+                    .errors
+                    .push(fail(format!("scan returned {type_name}, not an array")));
+                continue;
+            };
+            for (index, item) in items.into_iter().enumerate() {
+                match issue_from(item) {
+                    Ok(issue) => outcome.issues.push(issue),
+                    Err(reason) => outcome.errors.push(fail(format!("issue {index}: {reason}"))),
+                }
+            }
+        }
+        outcome
+    }
+}
+
+/// Compiles `source`, keeping only its functions; it must define `scan` with one parameter.
+fn compile(source: &str) -> Result<AST, String> {
+    let ast = ENGINE
+        .compile(source)
+        .map_err(|e| e.to_string())?
+        .clone_functions_only();
+    if ast
+        .iter_functions()
+        .any(|f| f.name == "scan" && f.params.len() == 1)
+    {
+        Ok(ast)
+    } else {
+        Err("no fn scan(ex)".to_owned())
+    }
+}
+
+/// Reads and compiles the script at `path`; its id is the file stem.
+fn load_script(path: &Path) -> Result<(String, AST), String> {
+    let id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| valid_script_id(s))
+        .ok_or_else(|| format!("script names must be 1-{MAX_ID} chars of [a-z0-9_-]"))?
+        .to_owned();
+    let source = std::fs::read(path).map_err(|e| e.to_string())?;
+    if source.is_empty() || source.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "{} bytes; scripts must be 1-{MAX_SOURCE_BYTES} bytes",
+            source.len()
+        ));
+    }
+    let source = String::from_utf8(source).map_err(|_| "not UTF-8".to_owned())?;
+    Ok((id, compile(&source)?))
+}
+
+fn valid_script_id(s: &str) -> bool {
+    (1..=MAX_ID).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// `^[a-z0-9_]+(\.[a-z0-9_]+)*$`, at most 64 chars.
+fn valid_rule_id(s: &str) -> bool {
+    s.len() <= MAX_ID
+        && s.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+}
+
+/// The `ex` map a script gets.
+fn exchange_map(i: &ScanInput<'_>) -> Map {
+    let (scheme, host) = scheme_host(i.url).unwrap_or_default();
+    let text = |s: &str| Dynamic::from(ImmutableString::from(s));
+    let mut m = Map::new();
+    m.insert("url".into(), text(i.url));
+    m.insert("url_template".into(), text(i.url_template));
+    m.insert("method".into(), text(i.method));
+    m.insert("status".into(), Dynamic::from_int(i64::from(i.status)));
+    m.insert("scheme".into(), text(&scheme));
+    m.insert("host".into(), text(&host));
+    m.insert("content_type".into(), text(i.content_type));
+    m.insert("req_head".into(), text(i.req_head));
+    m.insert("req_body".into(), text(&String::from_utf8_lossy(i.req_body)));
+    m.insert("resp_head".into(), text(i.resp_head));
+    m.insert("resp_body".into(), text(&String::from_utf8_lossy(i.resp_body)));
+    m
+}
+
+/// Validates one issue map a script returned.
+fn issue_from(item: Dynamic) -> Result<Issue, String> {
+    let type_name = item.type_name();
+    let mut map = item
+        .try_cast::<Map>()
+        .ok_or_else(|| format!("{type_name} is not a map"))?;
+    let mut text = |key: &str, required: bool| -> Result<String, String> {
+        match map.remove(key) {
+            None => Ok(String::new()),
+            Some(v) if v.is_unit() && !required => Ok(String::new()),
+            Some(v) => v
+                .into_immutable_string()
+                .map(|s| s.to_string())
+                .map_err(|t| format!("{key} is {t}, not a string")),
+        }
+    };
+    let rule = text("rule", true)?;
+    if !valid_rule_id(&rule) {
+        return Err(format!(
+            "invalid rule {rule:?} (dotted [a-z0-9_] parts, at most {MAX_ID} chars)"
+        ));
+    }
+    let severity = text("severity", true)?;
+    let severity = Severity::parse(&severity).ok_or_else(|| {
+        format!("invalid severity {severity:?} (use info, low, medium or high)")
+    })?;
+    let title = text("title", true)?;
+    if title.is_empty() {
+        return Err("title is empty".to_owned());
+    }
+    let evidence = text("evidence", false)?;
+    let dedup_key = text("dedup_key", false)?;
+    Ok(Issue {
+        rule_id: rule,
+        severity,
+        title: clip(&title, MAX_EVIDENCE),
+        evidence: clip(&evidence, MAX_EVIDENCE),
+        dedup_key: clip(&dedup_key, MAX_EVIDENCE),
+    })
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -187,208 +452,14 @@ fn scheme_host(url: &str) -> Option<(String, String)> {
     Some((scheme.to_ascii_lowercase(), host.to_ascii_lowercase()))
 }
 
-fn secrets(i: &ScanInput<'_>, body: &str, out: &mut Vec<Issue>) {
-    let response = format!("{}\n{body}", i.resp_head);
-    for m in AWS_KEY.find_iter(&response) {
-        out.push(issue(
-            "secret.aws_key",
-            Severity::High,
-            "AWS access key id in a response",
-            &masked(m.as_str()),
-            m.as_str(),
-        ));
-    }
-    if let Some(m) = PRIVATE_KEY.find(&response) {
-        out.push(issue(
-            "secret.private_key",
-            Severity::High,
-            "Private key in a response",
-            m.as_str(),
-            i.url_template,
-        ));
-    }
-    for m in GCP_KEY.find_iter(&response) {
-        out.push(issue(
-            "secret.gcp_key",
-            Severity::Medium,
-            "Google API key in a response",
-            &masked(m.as_str()),
-            m.as_str(),
-        ));
-    }
-    for c in ASSIGNMENT.captures_iter(&response) {
-        let (Some(name), Some(value)) = (c.get(1), c.get(2)) else {
-            continue;
-        };
-        if shannon_entropy(value.as_str()) < MIN_ENTROPY {
-            continue;
-        }
-        out.push(issue(
-            "secret.assignment",
-            Severity::Medium,
-            format!("Hard-coded {} in a response", name.as_str()),
-            &format!("{}={}", name.as_str(), masked(value.as_str())),
-            value.as_str(),
-        ));
-    }
-    if let Some(m) = JWT.find(body) {
-        out.push(issue(
-            "secret.jwt",
-            Severity::Low,
-            "JWT in a response body",
-            &masked(m.as_str()),
-            i.url_template,
-        ));
-    }
-}
-
-fn cors(i: &ScanInput<'_>, out: &mut Vec<Issue>) {
-    let Some(acao) = header(i.resp_head, "Access-Control-Allow-Origin") else {
-        return;
-    };
-    let credentials = header(i.resp_head, "Access-Control-Allow-Credentials")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    if acao == "null" && credentials {
-        out.push(issue(
-            "cors.null_origin",
-            Severity::Medium,
-            "CORS allows the null origin with credentials",
-            "Access-Control-Allow-Origin: null; Access-Control-Allow-Credentials: true",
-            i.url_template,
-        ));
-        return;
-    }
-    let Some(origin) = header(i.req_head, "Origin") else {
-        return;
-    };
-    if origin != acao || origin == "null" {
-        return;
-    }
-    let foreign = match (scheme_host(origin), scheme_host(i.url)) {
-        (Some((_, o)), Some((_, u))) => o != u,
-        _ => false,
-    };
-    if !foreign {
-        return;
-    }
-    let (severity, title) = if credentials {
-        (
-            Severity::High,
-            "CORS reflects a foreign origin with credentials",
-        )
-    } else {
-        (Severity::Low, "CORS reflects a foreign origin")
-    };
-    out.push(issue(
-        "cors.reflected_origin",
-        severity,
-        title,
-        &format!("Origin: {origin} -> Access-Control-Allow-Origin: {acao}"),
-        i.url_template,
-    ));
-}
-
-fn cookies(i: &ScanInput<'_>, out: &mut Vec<Issue>) {
-    if !scheme_host(i.url).is_some_and(|(scheme, _)| scheme == "https") {
-        return;
-    }
-    for cookie in header_values(i.resp_head, "Set-Cookie") {
-        let mut parts = cookie.split(';');
-        let Some((name, _)) = parts.next().and_then(|p| p.split_once('=')) else {
-            continue;
-        };
-        let name = name.trim();
-        if !SESSION_COOKIE.is_match(name) {
-            continue;
-        }
-        let attrs: Vec<String> = parts.map(|a| a.trim().to_ascii_lowercase()).collect();
-        let has = |flag: &str| attrs.iter().any(|a| a == flag);
-        let missing: Vec<&str> = [("secure", "Secure"), ("httponly", "HttpOnly")]
-            .into_iter()
-            .filter(|(flag, _)| !has(flag))
-            .map(|(_, shown)| shown)
-            .collect();
-        if missing.is_empty() {
-            continue;
-        }
-        out.push(issue(
-            "cookie.weak_flags",
-            Severity::Low,
-            format!("Session cookie {name} without {}", missing.join(" and ")),
-            &format!("Set-Cookie: {name}=…; missing {}", missing.join(", ")),
-            name,
-        ));
-    }
-}
-
-fn headers(i: &ScanInput<'_>, out: &mut Vec<Issue>) {
-    if i.status == 200
-        && i.content_type.to_ascii_lowercase().contains("text/html")
-        && header(i.resp_head, "Content-Security-Policy").is_none()
-    {
-        out.push(issue(
-            "headers.no_csp",
-            Severity::Info,
-            "HTML served without a Content-Security-Policy",
-            i.url,
-            "",
-        ));
-    }
-}
-
-fn is_javascript(i: &ScanInput<'_>) -> bool {
-    let ct = i.content_type.to_ascii_lowercase();
-    let path = i.url.split(['?', '#']).next().unwrap_or_default();
-    ct.contains("javascript") || ct.contains("ecmascript") || path.ends_with(".js")
-}
-
-fn disclosure(i: &ScanInput<'_>, body: &str, out: &mut Vec<Issue>) {
-    if is_javascript(i) {
-        let found = SOURCE_MAP
-            .find(body)
-            .map(|m| m.as_str().to_owned())
-            .or_else(|| {
-                header(i.resp_head, "SourceMap")
-                    .or_else(|| header(i.resp_head, "X-SourceMap"))
-                    .map(|v| format!("SourceMap: {v}"))
-            });
-        if let Some(evidence) = found {
-            out.push(issue(
-                "disclosure.sourcemap",
-                Severity::Info,
-                "JavaScript source map exposed",
-                &evidence,
-                i.url_template,
-            ));
-        }
-    }
-    if let Some(m) = STACK_TRACES.iter().find_map(|r| r.find(body)) {
-        out.push(issue(
-            "disclosure.stack_trace",
-            Severity::Medium,
-            "Stack trace in a response",
-            m.as_str(),
-            i.url_template,
-        ));
-    }
-}
-
-fn graphql(i: &ScanInput<'_>, body: &str, out: &mut Vec<Issue>) {
-    let asked = i.req_body.windows(8).any(|w| w == b"__schema");
-    if asked && body.contains("\"__schema\"") {
-        out.push(issue(
-            "graphql.introspection",
-            Severity::Medium,
-            "GraphQL introspection is enabled",
-            &format!("{} {}", i.method, i.url),
-            i.url_template,
-        ));
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+
     use super::*;
+
+    static SCANNER: LazyLock<Scanner> = LazyLock::new(Scanner::builtin);
 
     fn input<'a>(resp_head: &'a str, resp_body: &'a [u8]) -> ScanInput<'a> {
         ScanInput {
@@ -404,7 +475,14 @@ mod tests {
         }
     }
 
-    fn rules(i: &ScanInput<'_>) -> Vec<&'static str> {
+    /// The built-in scripts' issues on `i`; no script may fail.
+    fn passive_scan(i: &ScanInput<'_>) -> Vec<Issue> {
+        let out = SCANNER.scan(i);
+        assert!(out.errors.is_empty(), "built-in scripts failed: {:?}", out.errors);
+        out.issues
+    }
+
+    fn rules(i: &ScanInput<'_>) -> Vec<String> {
         passive_scan(i).into_iter().map(|x| x.rule_id).collect()
     }
 
@@ -438,7 +516,12 @@ mod tests {
     #[test]
     fn assignment_needs_entropy() {
         let hit = br#"{"api_key": "x7Gq2LmP9vRt4KwZ8sNb"}"#;
-        assert_eq!(rules(&input(HEAD, hit)), ["secret.assignment"]);
+        let hits = passive_scan(&input(HEAD, hit));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, "secret.assignment");
+        assert_eq!(hits[0].title, "Hard-coded api_key in a response");
+        assert_eq!(hits[0].evidence, "api_key=x7Gq2L…");
+        assert_eq!(hits[0].dedup_key, "x7Gq2LmP9vRt4KwZ8sNb");
         let low = br#"{"api_key": "aaaaaaaaaaaaaaaaaaaa"}"#;
         assert!(rules(&input(HEAD, low)).is_empty());
     }
@@ -460,7 +543,7 @@ mod tests {
         let hits = passive_scan(&i);
         assert_eq!(hits.len(), 1);
         assert_eq!(
-            (hits[0].rule_id, hits[0].severity),
+            (hits[0].rule_id.as_str(), hits[0].severity),
             ("cors.reflected_origin", Severity::High)
         );
         // Same-host origin is not a finding.
@@ -484,6 +567,8 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rule_id, "cookie.weak_flags");
         assert_eq!(hits[0].dedup_key, "SESSIONID");
+        assert_eq!(hits[0].title, "Session cookie SESSIONID without Secure");
+        assert_eq!(hits[0].evidence, "Set-Cookie: SESSIONID=…; missing Secure");
         let ok = input("HTTP 200\nSet-Cookie: sid=abc; Secure; HttpOnly\n", b"");
         assert!(rules(&ok).is_empty());
         let mut http = input("HTTP 200\nSet-Cookie: sid=abc\n", b"");
@@ -510,6 +595,10 @@ mod tests {
         assert_eq!(rules(&i), ["disclosure.sourcemap"]);
         i.resp_body = b"console.log(1)";
         assert!(rules(&i).is_empty());
+        i.resp_head = "HTTP 200\nX-SourceMap: /app.js.map\n";
+        let hits = passive_scan(&i);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].evidence, "SourceMap: /app.js.map");
     }
 
     #[test]
@@ -528,5 +617,115 @@ mod tests {
         assert_eq!(rules(&i), ["graphql.introspection"]);
         i.req_body = br#"{"query":"{ me { id } }"}"#;
         assert!(rules(&i).is_empty());
+    }
+
+    #[test]
+    fn builtin_scripts_compile() {
+        assert_eq!(
+            Scanner::builtin().ids(),
+            ["cookies", "cors", "disclosure", "graphql", "headers", "secrets"]
+        );
+    }
+
+    /// A fresh directory holding `files`; removed on drop.
+    struct ScriptDir(PathBuf);
+
+    impl ScriptDir {
+        fn new(name: &str, files: &[(&str, &str)]) -> ScriptDir {
+            let dir = std::env::temp_dir().join(format!(
+                "kage-scan-test-{}-{name}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create script dir");
+            for (file, src) in files {
+                std::fs::write(dir.join(file), src).expect("write script");
+            }
+            ScriptDir(dir)
+        }
+    }
+
+    impl Drop for ScriptDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn dir_scripts_add_override_and_warn() {
+        let dir = ScriptDir::new(
+            "dir",
+            &[
+                ("headers.rhai", "fn scan(ex) { [] }"),
+                (
+                    "custom.rhai",
+                    r#"fn scan(ex) { if ex.url.contains("/admin") { [#{ rule: "custom.admin", severity: "low", title: "Admin path", evidence: ex.url, dedup_key: ex.url_template }] } else { [] } }"#,
+                ),
+                ("bad.rhai", "fn nope() {}"),
+                ("Bad Name.rhai", "fn scan(ex) { [] }"),
+            ],
+        );
+        let (scanner, warnings) = Scanner::with_dir(&dir.0);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let ids = scanner.ids();
+        assert!(ids.contains(&"custom") && ids.contains(&"headers"), "{ids:?}");
+        let mut i = input("HTTP 200\nContent-Type: text/html\n", b"<html></html>");
+        i.content_type = "text/html";
+        i.url = "https://app.test/admin";
+        let out = scanner.scan(&i);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let rules: Vec<&str> = out.issues.iter().map(|x| x.rule_id.as_str()).collect();
+        assert_eq!(rules, ["custom.admin"], "headers.no_csp is overridden");
+
+        let (_, warnings) = Scanner::with_dir(&dir.0.join("missing"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn script_failures_are_reported_not_fatal() {
+        let dir = ScriptDir::new(
+            "fail",
+            &[
+                ("loop.rhai", "fn scan(ex) { loop {} }"),
+                (
+                    "badrule.rhai",
+                    r#"fn scan(ex) { [#{ rule: "Bad Rule", severity: "low", title: "x" }] }"#,
+                ),
+            ],
+        );
+        let (scanner, warnings) = Scanner::with_dir(&dir.0);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let out = scanner.scan(&input(HEAD, br#"{"k":"AKIAABCDEFGHIJKLMNOP"}"#));
+        let failed: Vec<&str> = out.errors.iter().map(|e| e.script.as_str()).collect();
+        assert_eq!(failed, ["badrule", "loop"], "{:?}", out.errors);
+        assert!(out.errors[0].message.starts_with("issue 0: "), "{:?}", out.errors);
+        assert!(out.issues.iter().any(|x| x.rule_id == "secret.aws_key"));
+    }
+
+    #[test]
+    fn wire_round_trip() {
+        let mut buf = Vec::new();
+        wire::encode_request(1, &input(HEAD, br#"{"k":"AKIAABCDEFGHIJKLMNOP"}"#), &mut buf);
+        wire::encode_request(2, &input(HEAD, b""), &mut buf);
+        let mut out = Vec::new();
+        wire::serve(&Scanner::builtin(), Cursor::new(buf), &mut out).expect("serve");
+        let mut rest = out.as_slice();
+        let mut frames = Vec::new();
+        while !rest.is_empty() {
+            let len = u32::from_le_bytes(rest[..4].try_into().expect("len")) as usize;
+            frames.push(wire::decode_response(&rest[4..4 + len]).expect("decode"));
+            rest = &rest[4 + len..];
+        }
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].id, 1);
+        assert!(
+            frames[0]
+                .outcome
+                .issues
+                .iter()
+                .any(|x| x.rule_id == "secret.aws_key")
+        );
+        assert_eq!(frames[1].id, 2);
+        assert!(frames[1].outcome.issues.is_empty());
     }
 }

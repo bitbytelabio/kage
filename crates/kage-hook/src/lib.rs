@@ -20,10 +20,10 @@
 //! with [`RunError::ForbiddenMutation`] even when the script catches it.
 //!
 //! Besides Rhai's standard functions, scripts can call `regex_is_match`, `regex_find`,
-//! `regex_find_all`, `regex_replace_all`, `json_encode`, `json_decode`, `base64_encode`,
-//! `base64_decode`, `base64url_encode`, `base64url_decode`, `hex_encode`, `hex_decode`,
-//! `url_encode`, `url_decode`, `query_parse`, `query_encode`, `sha256`, `sha256_hex`,
-//! `hmac_sha256` and `hmac_sha256_hex`.
+//! `regex_find_all`, `regex_captures_all`, `regex_replace_all`, `json_encode`, `json_decode`,
+//! `base64_encode`, `base64_decode`, `base64url_encode`, `base64url_decode`, `hex_encode`,
+//! `hex_decode`, `url_encode`, `url_decode`, `query_parse`, `query_encode`, `sha256`,
+//! `sha256_hex`, `hmac_sha256` and `hmac_sha256_hex`.
 //!
 //! Every run is bounded: 100 000 operations, 32 call levels, 1 MiB per string or BLOB, 1 000 map
 //! entries, 256 variables, and the caller's deadline.
@@ -43,7 +43,8 @@ pub use error::{CompileError, RunError};
 pub use message::{Headers, Request, Response};
 pub use program::{MAX_SOURCE_BYTES, Phase, Program};
 
-/// Registers the helper functions hooks get besides Rhai's own (`regex_*`, `json_*`,
+/// Registers the helper functions hooks get besides Rhai's own (`regex_*` including
+/// `regex_captures_all`, `json_*`,
 /// `base64*`, `hex_*`, `url_*`, `query_*`, `sha256*`, `hmac_sha256*`) on another engine.
 pub fn register_stdlib(engine: &mut rhai::Engine) {
     stdlib::register(engine)

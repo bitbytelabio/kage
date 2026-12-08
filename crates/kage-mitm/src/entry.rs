@@ -4,6 +4,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -23,7 +24,7 @@ use crate::attacker::{
     full_body, handle_https_mitm, spawn_upstream_conn,
 };
 use crate::ca::SelfSignCa;
-use crate::connection::{ClientConn, ConnContext, ServerConn};
+use crate::connection::{ClientConn, ConnContext, ServerConn, TunnelDial};
 use crate::detect::{
     DEFAULT_STREAM_LARGE_BODIES, DIRECT_REQUEST_BODY, is_tls, is_websocket_plain, proto_string,
 };
@@ -227,6 +228,14 @@ impl Proxy {
     }
 }
 
+/// Future of a [`TunnelDialFn`].
+pub type TunnelDialFuture =
+    Pin<Box<dyn Future<Output = Result<BoxUpstreamIo, ProxyError>> + Send>>;
+
+/// Dials a tunnel's target again the way its front end dialed it (gate, pacing): used for the
+/// TLS fallback after a failed mirrored handshake and for `wss` upgrades inside the tunnel.
+pub type TunnelDialFn = Arc<dyn Fn() -> TunnelDialFuture + Send + Sync>;
+
 /// What [`Proxy::serve_tunnel`] did with a connection.
 pub enum TunnelOutcome<C> {
     /// Served as intercepted HTTP or HTTPS; its exchanges went through the addons.
@@ -245,9 +254,9 @@ impl Proxy {
     /// intercepted like a CONNECT tunnel, plain HTTP/1 requests are proxied over `upstream`
     /// (whatever their `Host`), anything else (plain WebSocket, server-first protocols that
     /// send nothing within [`TUNNEL_PEEK_TIMEOUT`]) is handed back for relaying. Addons see
-    /// the tunnel as a
-    /// CONNECT request with `connect_headers` (e.g. a `Proxy-Authorization` built from SOCKS5
-    /// credentials).
+    /// the tunnel as a CONNECT request with `connect_headers` (e.g. a `Proxy-Authorization`
+    /// built from SOCKS5 credentials). Re-dials (mirrored-TLS fallback, `wss` upgrades) go to
+    /// `authority` through `dial`, whatever the request's `Host` says.
     pub async fn serve_tunnel<C>(
         &self,
         client: C,
@@ -255,6 +264,7 @@ impl Proxy {
         authority: String,
         connect_headers: Headers,
         upstream: BoxUpstreamIo,
+        dial: TunnelDialFn,
     ) -> TunnelOutcome<C>
     where
         C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -262,6 +272,7 @@ impl Proxy {
         let core = Arc::clone(&self.core);
         let client_conn = Arc::new(ClientConn::new(remote));
         let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
+        let _ = conn_ctx.tunnel_dial.set(TunnelDial(dial));
         for addon in core.addons_snapshot() {
             addon.client_connected(&client_conn);
         }

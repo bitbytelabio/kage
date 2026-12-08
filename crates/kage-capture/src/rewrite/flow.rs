@@ -28,8 +28,6 @@ use crate::pace::Pacer;
 use crate::proxy::pace::pace_flow;
 use crate::proxy::replay::{NonceInfo, REPLAY_NONCE_HEADER, consume_replay_nonce};
 use crate::rewrite::hooks::HookSet;
-#[cfg(feature = "browser-fingerprint")]
-use crate::store::sha256_hex;
 use crate::store::sqlite_pool::TxGuard;
 use crate::store::{
     RecordMeta, RequestView, ResponseView, StoredBody, StoredFp, Traffic, flow_request_view,
@@ -617,24 +615,17 @@ const LENIENT_STD_BASE64: base64::engine::GeneralPurpose = base64::engine::Gener
     base64::engine::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
 );
 
-/// Returns the source tag in `Proxy-Authorization` value `auth`: the password of `Basic`
-/// credentials when it is 1-64 characters of `[A-Za-z0-9._-]`.
-/// The client fingerprint of `flow`'s connection, keyed by the hash of its hello and HTTP/2
-/// preface.
+/// The client fingerprint of `flow`'s connection, keyed by its client configuration
+/// (`ClientFingerprint::id`).
 #[cfg(feature = "browser-fingerprint")]
 fn flow_fingerprint(flow: &Flow) -> Option<StoredFp> {
     let fp = flow.conn_context.client_fingerprint()?;
-    let h2_spec = fp.h2_spec.unwrap_or_default();
-    let mut key = Vec::with_capacity(fp.raw_hello.len() + 1 + h2_spec.len());
-    key.extend_from_slice(&fp.raw_hello);
-    key.push(0);
-    key.extend_from_slice(h2_spec.as_bytes());
     Some(StoredFp {
-        id: sha256_hex(&key),
+        id: fp.id,
         ja4: fp.ja4,
         akamai: fp.akamai,
         raw_hello: fp.raw_hello,
-        h2_spec,
+        h2_spec: fp.h2_spec.unwrap_or_default(),
     })
 }
 
@@ -643,6 +634,8 @@ fn flow_fingerprint(_flow: &Flow) -> Option<StoredFp> {
     None
 }
 
+/// Returns the source tag in `Proxy-Authorization` value `auth`: the password of `Basic`
+/// credentials when it is 1-64 characters of `[A-Za-z0-9._-]`.
 fn proxy_tag(auth: &str) -> Option<String> {
     use base64::Engine as _;
     let (scheme, enc) = auth.trim().split_once(' ')?;

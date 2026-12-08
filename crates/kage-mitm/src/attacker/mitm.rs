@@ -105,7 +105,13 @@ pub(crate) async fn handle_https_mitm<C>(
         }
         if let Some(spec) = spec {
             spec.report_unknown();
-            let _ = conn_ctx.client_hello_raw.set((raw.clone(), spec.ja4()));
+            let _ = conn_ctx
+                .client_hello_raw
+                .set(crate::connection::HelloCapture {
+                    raw: raw.clone(),
+                    ja4: spec.ja4(),
+                    identity: spec.identity(),
+                });
             let _ = conn_ctx.client_hello.set(spec);
         }
         let client_io = PrefixedStream::new(raw, client_io);
@@ -345,7 +351,8 @@ async fn upstream_tls(
                 }
                 Err(err) => {
                     debug!("mirrored upstream TLS failed, retrying with rustls: {err}");
-                    core.dial(target.proxy_url.as_ref(), &target.addr).await?
+                    core.dial_for(conn_ctx, target.proxy_url.as_ref(), &target.addr)
+                        .await?
                 }
             }
         }

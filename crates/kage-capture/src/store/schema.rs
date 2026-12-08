@@ -246,7 +246,7 @@ fn ensure_exchanges_meta_columns(conn: &PooledConn) -> Result<(), DbError> {
     conn.exec_batch(
         "CREATE INDEX IF NOT EXISTS idx_ex_parent ON exchanges(parent_id) WHERE parent_id<>'';\n\
          CREATE INDEX IF NOT EXISTS idx_ex_origin ON exchanges(origin);\n\
-         -- Client TLS/HTTP-2 fingerprints of proxied exchanges, deduplicated by hash; never pruned.\n\
+         -- Client TLS/HTTP-2 fingerprints, one row per client configuration; rows no exchange references are pruned when the store opens.\n\
          CREATE TABLE IF NOT EXISTS client_fingerprints (\n\
            id        TEXT PRIMARY KEY,\n\
            ja4       TEXT NOT NULL,\n\
@@ -254,7 +254,8 @@ fn ensure_exchanges_meta_columns(conn: &PooledConn) -> Result<(), DbError> {
            raw_hello BLOB NOT NULL,\n\
            h2_spec   TEXT NOT NULL DEFAULT '',\n\
            first_ts  INTEGER NOT NULL\n\
-         );",
+         );\n\
+         DELETE FROM client_fingerprints WHERE id NOT IN (SELECT fp_id FROM exchanges WHERE fp_id<>'');",
     )?;
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Client/server connection metadata and the per-connection context.
 
+use std::fmt;
 use std::net::SocketAddr;
-#[cfg(feature = "browser-fingerprint")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -104,12 +104,34 @@ pub struct ConnContext {
     /// made for this connection.
     #[cfg(feature = "browser-fingerprint")]
     pub(crate) client_hello: OnceLock<crate::fingerprint::hello::HelloSpec>,
-    /// The client's raw ClientHello records and their JA4.
+    /// The client's raw ClientHello records, their JA4 and their identity.
     #[cfg(feature = "browser-fingerprint")]
-    pub(crate) client_hello_raw: OnceLock<(Vec<u8>, String)>,
+    pub(crate) client_hello_raw: OnceLock<HelloCapture>,
     /// The client's HTTP/2 preface as `H2Spec` JSON and its akamai string.
     #[cfg(feature = "browser-fingerprint")]
     pub(crate) client_h2: OnceLock<(String, String)>,
+    /// Set for connections served by `Proxy::serve_tunnel`: how to dial the tunnel's target
+    /// again through its front end.
+    pub(crate) tunnel_dial: OnceLock<TunnelDial>,
+}
+
+/// The client's ClientHello as captured on a MITM connection.
+#[cfg(feature = "browser-fingerprint")]
+#[derive(Debug)]
+pub(crate) struct HelloCapture {
+    pub(crate) raw: Vec<u8>,
+    pub(crate) ja4: String,
+    /// `HelloSpec::identity` of the hello.
+    pub(crate) identity: String,
+}
+
+/// A tunnel's re-dial through its front end (`Proxy::serve_tunnel`).
+pub(crate) struct TunnelDial(pub(crate) crate::TunnelDialFn);
+
+impl fmt::Debug for TunnelDial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TunnelDial")
+    }
 }
 
 impl ConnContext {
@@ -125,6 +147,7 @@ impl ConnContext {
             client_hello_raw: OnceLock::new(),
             #[cfg(feature = "browser-fingerprint")]
             client_h2: OnceLock::new(),
+            tunnel_dial: OnceLock::new(),
         }
     }
 
@@ -145,14 +168,19 @@ impl ConnContext {
     /// until its ClientHello was parsed.
     #[cfg(feature = "browser-fingerprint")]
     pub fn client_fingerprint(&self) -> Option<crate::ClientFingerprint> {
-        let (raw_hello, ja4) = self.client_hello_raw.get()?;
+        let hello = self.client_hello_raw.get()?;
         let (h2_spec, akamai) = match self.client_h2.get() {
             Some((spec, akamai)) => (Some(spec.clone()), akamai.clone()),
             None => (None, String::new()),
         };
+        let mut key = Vec::with_capacity(hello.identity.len() + 1 + h2_spec.as_ref().map_or(0, String::len));
+        key.extend_from_slice(hello.identity.as_bytes());
+        key.push(0);
+        key.extend_from_slice(h2_spec.as_deref().unwrap_or("").as_bytes());
         Some(crate::ClientFingerprint {
-            raw_hello: raw_hello.clone(),
-            ja4: ja4.clone(),
+            id: crate::fingerprint::hello::sha256_hex(&key),
+            raw_hello: hello.raw.clone(),
+            ja4: hello.ja4.clone(),
             h2_spec,
             akamai,
         })

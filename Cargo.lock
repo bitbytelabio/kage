@@ -1840,8 +1840,10 @@ dependencies = [
 name = "kage-scan"
 version = "0.1.0"
 dependencies = [
- "regex",
+ "kage-hook",
+ "rhai",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
