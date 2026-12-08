@@ -13,18 +13,25 @@ path = "src/main.rs"
 
 [features]
 # Upstream connections mirror the client's TLS/HTTP-2 fingerprint (see kage-engine).
-browser-fingerprint = ["kage-proxy/browser-fingerprint"]
+browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fingerprint", "dep:sha2", "dep:x509-parser", "dep:tokio-util", "dep:http", "dep:bytes"]
 
 [dependencies]
 base64 = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 hex = { workspace = true }
 kage-api = { workspace = true }
+kage-engine = { workspace = true }
+kage-wire = { workspace = true }
+sha2 = { workspace = true, optional = true }
+x509-parser = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
 kage-proxy = { workspace = true }
 kage-intruder = { workspace = true, features = ["proxy"] }
 kage-oast = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "net"] }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]

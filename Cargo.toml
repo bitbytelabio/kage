@@ -25,6 +25,7 @@ kage-wire = { path = "crates/kage-wire" }
 kage-diff = { path = "crates/kage-diff" }
 kage-scan = { path = "crates/kage-scan" }
 kage-session = { path = "crates/kage-session" }
+kage-quic = { path = "crates/kage-quic" }
 
 # third-party
 aes = "0.9"
@@ -45,6 +46,7 @@ getrandom = "0.4"
 hex = "0.4"
 hickory-resolver = "0.26"
 http = "1.6"
+http-body = "1"
 http-body-util = "0.1"
 hyper = "1.13"
 hyper-util = "0.1"
@@ -53,6 +55,13 @@ infer = "0.19"
 loona-hpack = "0.4.3"
 nix = { version = "0.32", default-features = false }
 pem = "3"
+# QUIC transport for HTTP/3 (kage-quic). Crypto is pluggable: rustls for raw sends, BoringSSL
+# (btls) for browser-fingerprinted upstreams.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
+# HTTP/3 interop oracle for kage-quic tests only.
+h3 = "=0.0.8"
+h3-quinn = "=0.0.10"
 percent-encoding = "2.3.2"
 rcgen = { version = "0.14", default-features = false }
 regex = "1.13"

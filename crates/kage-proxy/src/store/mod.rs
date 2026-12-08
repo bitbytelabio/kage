@@ -98,6 +98,9 @@ pub struct Traffic {
     pub(crate) snaps: Arc<SnapTable>,
     pub(crate) socks: Mutex<Option<Arc<Socks5Server>>>,
     pub(crate) transparent: Mutex<Option<Arc<TransparentServer>>>,
+    pub(crate) quic_reverse: Mutex<Option<Arc<crate::listener::quic_reverse::QuicReverseServer>>>,
+    pub(crate) transparent_udp:
+        Mutex<Option<Arc<crate::listener::transparent_udp::TransparentUdpServer>>>,
     pub(crate) pacer: Arc<dyn Pacer>,
     pub(crate) intercept: Arc<Intercept>,
     pub(crate) events: tokio::sync::broadcast::Sender<ExchangeEvent>,
@@ -114,6 +117,8 @@ pub struct TrafficOptions {
     /// Gate of the MITM proxy's upstream dials (see `kage_engine::ProxyOptions::scope_gate`);
     /// `None` dials directly.
     pub scope_gate: Option<Arc<dyn ScopeGate>>,
+    /// When HTTP/1 and HTTP/2 clients' requests go upstream over HTTP/3.
+    pub upstream_h3: kage_engine::UpstreamH3,
 }
 
 impl TrafficOptions {
@@ -123,6 +128,7 @@ impl TrafficOptions {
             addr: addr.into(),
             pacer: Arc::new(NoopPacer),
             scope_gate: None,
+            upstream_h3: kage_engine::UpstreamH3::Off,
         }
     }
 }
@@ -145,6 +151,7 @@ impl Traffic {
             addr,
             pacer,
             scope_gate,
+            upstream_h3,
         } = opts;
         for sub in [dir.clone(), dir.join("_index"), dir.join("_ca")] {
             fs::create_dir_all(&sub)?;
@@ -163,6 +170,7 @@ impl Traffic {
             ssl_insecure: true,
             ca_root_path: Some(dir.join("_ca")),
             scope_gate,
+            upstream_h3,
             ..ProxyOptions::default()
         })?;
 
@@ -213,6 +221,8 @@ impl Traffic {
             snaps: Arc::clone(&snaps),
             socks: Mutex::new(None),
             transparent: Mutex::new(None),
+            quic_reverse: Mutex::new(None),
+            transparent_udp: Mutex::new(None),
             pacer: Arc::clone(&pacer),
             intercept: Arc::clone(&intercept),
             events,
@@ -377,6 +387,22 @@ impl Traffic {
             .take()
         {
             tsrv.close();
+        }
+        if let Some(q) = self
+            .quic_reverse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            q.close();
+        }
+        if let Some(u) = self
+            .transparent_udp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            u.close();
         }
         let handles: Vec<JoinHandle<()>> =
             std::mem::take(&mut *self.reaping.lock().unwrap_or_else(|e| e.into_inner()));

@@ -31,6 +31,9 @@ pub(crate) struct GraphqlArgs {
     /// Request timeout in seconds.
     #[arg(long, global = true, default_value_t = 30)]
     timeout: u64,
+    /// Send over HTTP/3 (QUIC; https URLs only) instead of HTTP/1.1.
+    #[arg(long, global = true)]
+    http3: bool,
     /// Verify the server certificate (off by default).
     #[arg(long, global = true)]
     verify_certificates: bool,
@@ -94,8 +97,14 @@ async fn exec(args: GraphqlArgs) -> Result<Value, String> {
         timeout,
         verify_certificates: args.verify_certificates,
     };
-    // GraphQL is carried over HTTP/1.1 so the transport works against every endpoint.
-    let t = ClientTransport::new(cfg, Version::Http1, MAX_BODY);
+    // GraphQL is carried over HTTP/1.1 so the transport works against every endpoint, unless
+    // HTTP/3 is asked for.
+    let version = if args.http3 {
+        Version::Http3
+    } else {
+        Version::Http1
+    };
+    let t = ClientTransport::new(cfg, version, MAX_BODY);
     let url = &args.url;
     match args.cmd {
         GraphqlCmd::Introspect => {

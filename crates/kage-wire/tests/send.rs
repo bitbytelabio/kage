@@ -100,3 +100,41 @@ async fn send_h2_sends_uppercase_header_verbatim() {
         "server saw {got:?}"
     );
 }
+
+#[tokio::test]
+async fn send_h3_round_trip() {
+    let addr = kage_quic::testing::spawn_origin(|req| {
+        let ua = req
+            .headers
+            .get("X-Kage")
+            .map(|v| v.to_str().unwrap_or("").to_owned())
+            .unwrap_or_default();
+        http::Response::builder()
+            .status(200)
+            .header("x-echo", format!("{} {} {ua} {}", req.method, req.uri, req.body.len()))
+            .body(bytes::Bytes::from_static(b"ok"))
+            .expect("response")
+    });
+    let ep = Endpoint::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("endpoint");
+    let conn = kage_wire::dial_quic(&ep, None, None, false, T)
+        .await
+        .expect("dial quic");
+    let raw = b"POST /x?y=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Kage: 1\r\n\r\nbody";
+    let (fields, body) = kage_wire::h1_to_h2_fields(raw, "https", "127.0.0.1").expect("fields");
+    let resp = kage_wire::send_h3(conn, &fields, &body, T, 1 << 20)
+        .await
+        .expect("send h3");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"ok");
+    assert!(
+        resp.headers
+            .contains(&("x-echo".to_owned(), "POST https://127.0.0.1/x?y=1 1 4".to_owned())),
+        "{:?}",
+        resp.headers
+    );
+    let proxy = url::Url::parse("http://127.0.0.1:1").expect("url");
+    assert!(matches!(
+        kage_wire::dial_quic(&ep, None, Some(&proxy), false, T).await,
+        Err(kage_wire::WireError::Dial(_))
+    ));
+}

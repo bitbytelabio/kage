@@ -884,6 +884,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -965,12 +971,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "futures"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-io",
+ "futures-sink",
+ "futures-task",
+ "futures-util",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
 dependencies = [
  "futures-core",
+ "futures-sink",
 ]
 
 [[package]]
@@ -978,6 +1000,17 @@ name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
+
+[[package]]
+name = "futures-executor"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432"
+dependencies = [
+ "futures-core",
+ "futures-task",
+ "futures-util",
+]
 
 [[package]]
 name = "futures-io"
@@ -1014,6 +1047,7 @@ version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
+ "futures-channel",
  "futures-core",
  "futures-io",
  "futures-macro",
@@ -1077,6 +1111,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "h3"
+version = "0.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662bec4a9d016056b3be"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "http",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
+name = "h3-quinn"
+version = "0.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b2e732c8d91a74731663ac8479ab505042fbf547b9a207213ab7fbcbfc4f8b4"
+dependencies = [
+ "bytes",
+ "futures",
+ "h3",
+ "quinn",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1105,6 +1167,9 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "hickory-net"
@@ -1608,15 +1673,22 @@ name = "kage"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "clap",
  "hex",
+ "http",
  "kage-api",
+ "kage-engine",
  "kage-intruder",
  "kage-oast",
  "kage-proxy",
+ "kage-wire",
  "serde_json",
+ "sha2",
  "tokio",
+ "tokio-util",
  "tracing-subscriber",
+ "x509-parser",
 ]
 
 [[package]]
@@ -1629,10 +1701,12 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",
  "kage-engine",
+ "kage-quic",
  "percent-encoding",
  "prost",
  "prost-reflect",
@@ -1668,6 +1742,7 @@ dependencies = [
  "bytes",
  "flate2",
  "futures-util",
+ "hex",
  "http",
  "http-body-util",
  "http2",
@@ -1675,10 +1750,13 @@ dependencies = [
  "hyper-util",
  "infer",
  "kage-http",
+ "kage-quic",
  "kage-scope",
  "loona-hpack",
  "pem 3.0.6",
  "percent-encoding",
+ "quinn",
+ "quinn-proto",
  "rcgen",
  "rustls",
  "rustls-native-certs",
@@ -1691,10 +1769,12 @@ dependencies = [
  "tokio-btls",
  "tokio-rustls",
  "tokio-tungstenite",
+ "tokio-util",
  "tracing",
  "url",
  "uuid",
  "x509-parser",
+ "zstd",
 ]
 
 [[package]]
@@ -1723,13 +1803,16 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "form_urlencoded",
+ "futures-util",
  "getrandom 0.4.3",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "kage-engine",
  "kage-hook",
  "kage-proxy",
+ "kage-quic",
  "kage-scope",
  "kage-wire",
  "loona-hpack",
@@ -1793,6 +1876,7 @@ dependencies = [
  "kage-engine",
  "kage-hook",
  "kage-http",
+ "kage-quic",
  "kage-rewrite",
  "kage-scope",
  "kage-session",
@@ -1819,6 +1903,31 @@ dependencies = [
  "url",
  "uuid",
  "zstd",
+]
+
+[[package]]
+name = "kage-quic"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "getrandom 0.4.3",
+ "h3",
+ "h3-quinn",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "loona-hpack",
+ "quinn",
+ "quinn-proto",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1879,8 +1988,11 @@ name = "kage-wire"
 version = "0.1.0"
 dependencies = [
  "brotli-decompressor",
+ "bytes",
  "flate2",
+ "http",
  "kage-engine",
+ "kage-quic",
  "loona-hpack",
  "thiserror 2.0.21",
  "tokio",
@@ -2376,6 +2488,7 @@ checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
 dependencies = [
  "bytes",
  "cfg_aliases",
+ "futures-io",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",

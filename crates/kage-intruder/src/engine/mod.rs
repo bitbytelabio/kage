@@ -1,7 +1,9 @@
 //! State shared by an engine's script handle and its network workers.
 
 pub(crate) mod http2;
+pub(crate) mod http3;
 pub(crate) mod single_packet;
+pub(crate) mod single_packet_h3;
 pub(crate) mod threaded;
 
 use std::collections::{HashMap, VecDeque};
@@ -50,6 +52,16 @@ pub(crate) fn signed_us(from: Instant, to: Instant) -> i64 {
 pub(crate) enum EngineKind {
     Threaded,
     Http2,
+    /// HTTP/3 over QUIC (https endpoints only).
+    Http3,
+}
+
+impl EngineKind {
+    /// Multiplexed engines: requests are translated to HTTP/2-style fields and gates fire as a
+    /// single-packet batch.
+    pub(crate) fn multiplexed(self) -> bool {
+        matches!(self, Self::Http2 | Self::Http3)
+    }
 }
 
 #[derive(Clone)]
@@ -169,9 +181,10 @@ impl EngineConfig {
                 Opt::Str(s) => match s.to_ascii_lowercase().as_str() {
                     "threaded" | "burp" => EngineKind::Threaded,
                     "http2" | "burp2" | "spike" => EngineKind::Http2,
+                    "http3" => EngineKind::Http3,
                     _ => {
                         return Err(format!(
-                            "engine '{s}' is not supported; use threaded or http2"
+                            "engine '{s}' is not supported; use threaded, http2 or http3"
                         ));
                     }
                 },
@@ -370,12 +383,15 @@ impl EngineCore {
         log: Log,
         resolve: Option<Resolve>,
     ) -> Result<EngineCore, String> {
-        let tls = match cfg.endpoint.scheme {
-            Scheme::Http => None,
-            Scheme::Https => {
-                let alpn = match cfg.kind {
+        let tls = match (cfg.endpoint.scheme, cfg.kind) {
+            (Scheme::Http, EngineKind::Http3) => {
+                return Err("request_engine: http3 needs an https endpoint".to_owned());
+            }
+            (Scheme::Http, _) | (Scheme::Https, EngineKind::Http3) => None,
+            (Scheme::Https, kind) => {
+                let alpn = match kind {
                     EngineKind::Threaded => b"http/1.1".to_vec(),
-                    EngineKind::Http2 => b"h2".to_vec(),
+                    EngineKind::Http2 | EngineKind::Http3 => b"h2".to_vec(),
                 };
                 let mut tls =
                     kage_engine::build_upstream_tls_config(!cfg.verify_certificates, vec![alpn])
@@ -451,6 +467,7 @@ impl EngineCore {
             match self.cfg.kind {
                 EngineKind::Threaded => self.rt.spawn(threaded::worker(core)),
                 EngineKind::Http2 => self.rt.spawn(http2::worker(core)),
+                EngineKind::Http3 => self.rt.spawn(http3::worker(core)),
             };
         }
     }
@@ -500,9 +517,10 @@ impl EngineCore {
         self.complete(job);
     }
 
-    /// A retried gated HTTP/2 job would go out on an ordinary stream, without its gate.
+    /// A retried gated HTTP/2 or HTTP/3 job would go out on an ordinary stream, without its
+    /// gate.
     fn retry_breaks_gate(&self, job: &Job) -> bool {
-        self.cfg.kind == EngineKind::Http2 && job.gate.is_some()
+        self.cfg.kind.multiplexed() && job.gate.is_some()
     }
 
     /// Puts back a job that the server never processed, without counting an attempt.
@@ -594,6 +612,31 @@ impl EngineCore {
             return Err(format!("no address allowed for {}", ep.host));
         }
         Ok(addrs)
+    }
+
+    /// Opens a QUIC connection to the endpoint offering ALPN `h3` (HTTP/3 engine).
+    pub(crate) async fn connect_quic(&self) -> Result<kage_quic::quinn::Connection, String> {
+        let ep = &self.cfg.endpoint;
+        let addrs = match &self.resolve {
+            Some(resolve) => self.allowed_addrs(resolve).await?,
+            None => tokio::net::lookup_host((ep.host.as_str(), ep.port))
+                .await
+                .map_err(|e| format!("resolve {}: {e}", ep.host))?
+                .collect(),
+        };
+        let crypto = kage_quic::quic::rustls_client_crypto(
+            !self.cfg.verify_certificates,
+            vec![b"h3".to_vec()],
+        );
+        let host = ep.host.trim_matches(|c| c == '[' || c == ']');
+        kage_quic::quic::dial(kage_quic::quic::DialOptions::new(
+            addrs,
+            host,
+            crypto,
+            self.cfg.timeout,
+        ))
+        .await
+        .map_err(|e| e.to_string())
     }
 
     /// Opens a TCP connection to the endpoint, plus TLS for https. Returns the negotiated ALPN.

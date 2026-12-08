@@ -181,6 +181,7 @@ pub fn proto_string(version: http::Version) -> &'static str {
         http::Version::HTTP_10 => "HTTP/1.0",
         http::Version::HTTP_11 => "HTTP/1.1",
         http::Version::HTTP_2 => "HTTP/2.0",
+        http::Version::HTTP_3 => "HTTP/3",
         _ => "HTTP/1.1",
     }
 }
@@ -257,6 +258,62 @@ fn is_utf8_prefix(data: &[u8]) -> bool {
 /// Returns whether an HTTP status code permits a response body (RFC 9110).
 pub(crate) fn body_allowed_for_status(status: u16) -> bool {
     !((100..=199).contains(&status) || status == 204 || status == 304)
+}
+
+/// SNI and ALPN of a TLS ClientHello handshake message (type byte and 3-byte length first);
+/// `(None, [])` when it does not parse.
+pub(crate) fn sni_alpn(msg: &[u8]) -> (Option<String>, Vec<Vec<u8>>) {
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = (b.get(..n)?, b.get(n..)?);
+        *b = rest;
+        Some(head)
+    }
+    fn u8_len<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let n = usize::from(*take(b, 1)?.first()?);
+        take(b, n)
+    }
+    fn u16_len<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let l = take(b, 2)?;
+        take(b, usize::from(u16::from_be_bytes([l[0], l[1]])))
+    }
+    let parsed = (|| {
+        let mut b = msg;
+        if *take(&mut b, 1)?.first()? != 0x01 {
+            return None;
+        }
+        take(&mut b, 3 + 2 + 32)?;
+        u8_len(&mut b)?;
+        u16_len(&mut b)?;
+        u8_len(&mut b)?;
+        let mut exts = u16_len(&mut b)?;
+        let mut sni = None;
+        let mut alpn = Vec::new();
+        while !exts.is_empty() {
+            let ty = take(&mut exts, 2)?;
+            let mut data = u16_len(&mut exts)?;
+            match u16::from_be_bytes([ty[0], ty[1]]) {
+                0x0000 => {
+                    let mut list = u16_len(&mut data)?;
+                    while !list.is_empty() {
+                        let kind = *take(&mut list, 1)?.first()?;
+                        let name = u16_len(&mut list)?;
+                        if kind == 0 {
+                            sni = Some(String::from_utf8_lossy(name).into_owned());
+                        }
+                    }
+                }
+                0x0010 => {
+                    let mut list = u16_len(&mut data)?;
+                    while !list.is_empty() {
+                        alpn.push(u8_len(&mut list)?.to_vec());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some((sni, alpn))
+    })();
+    parsed.unwrap_or((None, Vec::new()))
 }
 
 #[cfg(test)]

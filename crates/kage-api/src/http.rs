@@ -1,4 +1,4 @@
-//! A minimal HTTP/1.1 and HTTP/2 client that keeps binary bodies and HTTP/2 trailers.
+//! A minimal HTTP/1.1, HTTP/2 and HTTP/3 client that keeps binary bodies and trailers.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -28,6 +28,8 @@ pub type Resolve = Arc<
 pub enum Version {
     Http1,
     Http2,
+    /// HTTP/3 over QUIC (https only).
+    Http3,
 }
 
 /// Connection settings.
@@ -74,6 +76,7 @@ pub struct HttpResponse {
 enum Sender {
     H1(http1::SendRequest<Full<Bytes>>),
     H2(http2::SendRequest<Full<Bytes>>),
+    H3(kage_quic::h3::SendRequest),
 }
 
 /// One HTTP connection to a single origin; a connection the peer closed (`Connection: close`,
@@ -113,9 +116,12 @@ fn parse_http_url(url: &str) -> Result<Url, String> {
 impl Connection {
     /// Connects to the origin of `url`: TCP (through `cfg.resolve`), TLS for `https` (ALPN
     /// `h2` or `http/1.1`), then the HTTP handshake. Plain `http` with [`Version::Http2`] is
-    /// h2c with prior knowledge.
+    /// h2c with prior knowledge. [`Version::Http3`] dials QUIC (ALPN `h3`) and needs `https`.
     pub async fn open(cfg: &ClientConfig, url: &str, version: Version) -> Result<Self, String> {
         let u = parse_http_url(url)?;
+        if version == Version::Http3 && u.scheme() != "https" {
+            return Err("HTTP/3 needs https".to_owned());
+        }
         let host = u.host_str().unwrap_or_default();
         let bare = host.trim_matches(|c| c == '[' || c == ']').to_owned();
         let port = u.port_or_known_default().unwrap_or(80);
@@ -132,6 +138,9 @@ impl Connection {
         let tls = u.scheme() == "https";
         let verify = cfg.verify_certificates;
         let connect = async {
+            if version == Version::Http3 {
+                return h3_connect(addrs.clone(), &bare, verify, cfg.timeout).await;
+            }
             let tcp = TcpStream::connect(&addrs[..])
                 .await
                 .map_err(|e| format!("connect {bare}:{port}: {e}"))?;
@@ -141,7 +150,7 @@ impl Connection {
             }
             let alpn: Vec<Vec<u8>> = match version {
                 Version::Http2 => vec![b"h2".to_vec()],
-                Version::Http1 => vec![b"http/1.1".to_vec()],
+                Version::Http1 | Version::Http3 => vec![b"http/1.1".to_vec()],
             };
             let tls_cfg = kage_engine::build_upstream_tls_config(!verify, alpn)
                 .map_err(|e| format!("TLS config: {e}"))?;
@@ -181,6 +190,7 @@ impl Connection {
         let ok = match &mut self.sender {
             Sender::H1(s) => s.ready().await.is_ok(),
             Sender::H2(s) => s.ready().await.is_ok(),
+            Sender::H3(s) => !s.is_closed(),
         };
         if ok {
             return Ok(());
@@ -189,6 +199,7 @@ impl Connection {
         match &mut self.sender {
             Sender::H1(s) => s.ready().await,
             Sender::H2(s) => s.ready().await,
+            Sender::H3(_) => Ok(()),
         }
         .map_err(|e| format!("connection: {e}"))
     }
@@ -225,7 +236,8 @@ impl Connection {
         }
         let method = http::Method::from_bytes(req.method.as_bytes())
             .map_err(|_| format!("invalid method {}", req.method))?;
-        let h2 = matches!(self.sender, Sender::H2(_));
+        // Multiplexed versions carry the authority in `:authority` (absolute URI, no Host).
+        let h2 = matches!(self.sender, Sender::H2(_) | Sender::H3(_));
         let uri = if h2 {
             u.as_str().to_owned()
         } else {
@@ -258,45 +270,82 @@ impl Connection {
             .body(Full::new(Bytes::from(req.body)))
             .map_err(|e| format!("build request: {e}"))?;
         self.ready().await?;
-        let resp = match &mut self.sender {
-            Sender::H1(s) => s.send_request(request).await,
-            Sender::H2(s) => s.send_request(request).await,
+        let failed = |e: &dyn std::fmt::Display| format!("request failed: {e}");
+        match &mut self.sender {
+            Sender::H1(s) => {
+                let resp = s.send_request(request).await.map_err(|e| failed(&e))?;
+                read_response(resp, max_body).await
+            }
+            Sender::H2(s) => {
+                let resp = s.send_request(request).await.map_err(|e| failed(&e))?;
+                read_response(resp, max_body).await
+            }
+            Sender::H3(s) => {
+                let resp = s.send(request).await.map_err(|e| failed(&e))?;
+                read_response(resp, max_body).await
+            }
         }
-        .map_err(|e| format!("request failed: {e}"))?;
+    }
+}
 
-        let status = resp.status().as_u16();
-        let headers = header_pairs(resp.headers());
-        let mut body = resp.into_body();
-        let mut out = Vec::new();
-        let mut trailers = Vec::new();
-        let mut truncated = false;
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|e| format!("read response body: {e}"))?;
-            match frame.into_data() {
-                Ok(data) => {
-                    let room = max_body.saturating_sub(out.len());
-                    if data.len() > room {
-                        out.extend_from_slice(&data[..room]);
-                        truncated = true;
-                        break;
-                    }
-                    out.extend_from_slice(&data);
+/// Reads a whole response; the body is capped at `max_body`.
+async fn read_response<B>(resp: http::Response<B>, max_body: usize) -> Result<HttpResponse, String>
+where
+    B: http_body::Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    let status = resp.status().as_u16();
+    let headers = header_pairs(resp.headers());
+    let mut body = resp.into_body();
+    let mut out = Vec::new();
+    let mut trailers = Vec::new();
+    let mut truncated = false;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| format!("read response body: {e}"))?;
+        match frame.into_data() {
+            Ok(data) => {
+                let room = max_body.saturating_sub(out.len());
+                if data.len() > room {
+                    out.extend_from_slice(&data[..room]);
+                    truncated = true;
+                    break;
                 }
-                Err(frame) => {
-                    if let Ok(t) = frame.into_trailers() {
-                        trailers.extend(header_pairs(&t));
-                    }
+                out.extend_from_slice(&data);
+            }
+            Err(frame) => {
+                if let Ok(t) = frame.into_trailers() {
+                    trailers.extend(header_pairs(&t));
                 }
             }
         }
-        Ok(HttpResponse {
-            status,
-            headers,
-            body: out,
-            trailers,
-            truncated,
-        })
     }
+    Ok(HttpResponse {
+        status,
+        headers,
+        body: out,
+        trailers,
+        truncated,
+    })
+}
+
+/// Dials QUIC to `addrs` and runs the HTTP/3 handshake (no browser shaping).
+async fn h3_connect(
+    addrs: Vec<SocketAddr>,
+    host: &str,
+    verify: bool,
+    timeout: Duration,
+) -> Result<Sender, String> {
+    let crypto = kage_quic::quic::rustls_client_crypto(!verify, vec![b"h3".to_vec()]);
+    let conn = kage_quic::quic::dial(kage_quic::quic::DialOptions::new(
+        addrs, host, crypto, timeout,
+    ))
+    .await
+    .map_err(|e| format!("connect {host}: {e}"))?;
+    let (sender, driver) = kage_quic::h3::handshake(conn, &kage_quic::h3::ClientSpec::raw())
+        .await
+        .map_err(|e| format!("HTTP/3 handshake: {e}"))?;
+    tokio::spawn(driver);
+    Ok(Sender::H3(sender))
 }
 
 fn header_pairs(h: &http::HeaderMap) -> Vec<(String, String)> {
@@ -335,6 +384,7 @@ where
             });
             Ok(Sender::H1(sender))
         }
+        Version::Http3 => Err("HTTP/3 does not run over TCP".to_owned()),
     }
 }
 
@@ -382,6 +432,46 @@ impl Transport for ClientTransport {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn http3_round_trip_keeps_trailers() {
+        let addr = kage_quic::testing::spawn_origin(|req| {
+            let mut t = http::HeaderMap::new();
+            t.insert("grpc-status", http::HeaderValue::from_static("0"));
+            let mut resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(Bytes::from(format!("{} {} {}", req.method, req.uri, req.body.len())))
+                .expect("response");
+            resp.extensions_mut().insert(kage_quic::testing::Trailers(t));
+            resp
+        });
+        let url = format!("https://127.0.0.1:{}/svc/M", addr.port());
+        let mut conn = Connection::open(&ClientConfig::default(), &url, Version::Http3)
+            .await
+            .expect("open");
+        for _ in 0..2 {
+            let resp = conn
+                .send(
+                    HttpRequest {
+                        method: "POST".into(),
+                        url: url.clone(),
+                        headers: vec![("te".into(), "trailers".into())],
+                        body: b"abc".to_vec(),
+                    },
+                    1 << 20,
+                )
+                .await
+                .expect("send");
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, format!("POST {url} 3").as_bytes());
+            assert_eq!(resp.trailers, [("grpc-status".to_owned(), "0".to_owned())]);
+        }
+        let err = Connection::open(&ClientConfig::default(), "http://127.0.0.1:1/", Version::Http3)
+            .await
+            .err();
+        assert_eq!(err.as_deref(), Some("HTTP/3 needs https"));
+    }
 
     #[tokio::test]
     async fn reopens_a_connection_the_peer_closed() {

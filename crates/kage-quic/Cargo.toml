@@ -1,0 +1,40 @@
+[package]
+name = "kage-quic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "QUIC primitives (RFC 9001 packet protection, client Initial parsing, transport parameters), HTTP/3 and QPACK for kage"
+
+[features]
+# Loopback HTTP/3 origin and self-signed QUIC server config for other crates' tests.
+testing = ["dep:rcgen"]
+
+[dependencies]
+aws-lc-rs = { workspace = true }
+bytes = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true, features = ["serde"] }
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+loona-hpack = { workspace = true }
+quinn = { workspace = true }
+quinn-proto = { workspace = true }
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"], optional = true }
+rustls = { workspace = true, features = ["aws_lc_rs", "logging", "std"] }
+rustls-native-certs = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

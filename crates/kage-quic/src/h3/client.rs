@@ -1,0 +1,530 @@
+//! HTTP/3 client over a quinn connection, shaped by a [`ClientSpec`].
+
+use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use quinn::{Connection, SendStream};
+
+use super::body::{self, RecvBody};
+use super::error::H3Error;
+use super::frame::{self, StreamReader};
+use super::spec::{self, ClientSpec, ExtraFrame, SettingEntry, UniKind};
+use crate::qpack::{self, Decoder};
+use crate::varint;
+
+struct ClientShared {
+    conn: Connection,
+    pseudo_order: Vec<String>,
+    huffman: bool,
+    decoder: Arc<Decoder>,
+    goaway: AtomicBool,
+    priority_update: Option<String>,
+    control: tokio::sync::Mutex<Option<SendStream>>,
+    // Critical streams stay open for the connection's lifetime: dropping them would finish them.
+    _streams: Mutex<Vec<SendStream>>,
+}
+
+impl Drop for ClientShared {
+    fn drop(&mut self) {
+        self.conn.close(frame::code(frame::H3_NO_ERROR), b"");
+    }
+}
+
+/// Sends requests on one HTTP/3 connection. Cheap to clone; the connection closes when the
+/// last clone and every response body are dropped.
+#[derive(Clone)]
+pub struct SendRequest {
+    inner: Arc<ClientShared>,
+}
+
+/// Drives the connection's control and QPACK streams; spawn it next to [`SendRequest`].
+pub struct ClientDriver {
+    fut: Pin<Box<dyn Future<Output = Result<(), H3Error>> + Send>>,
+}
+
+impl Future for ClientDriver {
+    type Output = Result<(), H3Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.fut.as_mut().poll(cx)
+    }
+}
+
+fn settings_frame(settings: &[SettingEntry]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for s in settings {
+        match s {
+            SettingEntry::Known { id, value } => {
+                varint::put(&mut payload, *id);
+                varint::put(&mut payload, *value);
+            }
+            SettingEntry::Grease { value } => {
+                varint::put(&mut payload, spec::random_grease_id());
+                varint::put(&mut payload, *value);
+            }
+        }
+    }
+    frame::frame(frame::SETTINGS, &payload)
+}
+
+fn random_bytes(n: usize) -> Vec<u8> {
+    let mut b = vec![0u8; n];
+    getrandom::fill(&mut b).expect("OS random source");
+    b
+}
+
+/// Opens the client's unidirectional streams in `spec.uni_order` and returns the request
+/// handle plus the driver future.
+pub async fn handshake(
+    conn: Connection,
+    spec: &ClientSpec,
+) -> Result<(SendRequest, ClientDriver), H3Error> {
+    let decoder = Arc::new(Decoder::new(
+        spec.setting(spec::SETTINGS_QPACK_MAX_TABLE_CAPACITY).unwrap_or(0),
+        spec.setting(spec::SETTINGS_QPACK_BLOCKED_STREAMS).unwrap_or(0),
+        spec.setting(spec::SETTINGS_MAX_FIELD_SECTION_SIZE),
+    ));
+    let mut order = spec.uni_order.clone();
+    for required in [UniKind::Control, UniKind::QpackEncoder, UniKind::QpackDecoder] {
+        if !order.contains(&required) {
+            order.push(required);
+        }
+    }
+    let mut streams = Vec::new();
+    let mut control = None;
+    let mut decoder_stream = None;
+    for kind in order {
+        let mut s = conn.open_uni().await?;
+        match kind {
+            UniKind::Control => {
+                let mut buf = Vec::new();
+                varint::put(&mut buf, frame::STREAM_CONTROL);
+                buf.extend_from_slice(&settings_frame(&spec.settings));
+                for extra in &spec.control_extra {
+                    match extra {
+                        ExtraFrame::Grease { len } => buf.extend_from_slice(&frame::frame(
+                            spec::random_grease_id(),
+                            &random_bytes(*len),
+                        )),
+                        ExtraFrame::Raw { ty, payload } => {
+                            buf.extend_from_slice(&frame::frame(*ty, payload));
+                        }
+                    }
+                }
+                s.write_all(&buf).await?;
+                control = Some(s);
+            }
+            UniKind::QpackEncoder => {
+                s.write_all(&[frame::STREAM_QPACK_ENCODER as u8]).await?;
+                streams.push(s);
+            }
+            UniKind::QpackDecoder => {
+                s.write_all(&[frame::STREAM_QPACK_DECODER as u8]).await?;
+                decoder_stream = Some(s);
+            }
+            UniKind::Grease => {
+                let mut buf = Vec::new();
+                varint::put(&mut buf, spec::random_grease_id());
+                buf.extend_from_slice(&random_bytes(8));
+                s.write_all(&buf).await?;
+                s.finish()?;
+            }
+        }
+    }
+    let decoder_stream = decoder_stream.expect("the decoder stream is always opened above");
+    let inner = Arc::new(ClientShared {
+        conn: conn.clone(),
+        pseudo_order: spec.pseudo_order.clone(),
+        huffman: spec.huffman,
+        decoder: decoder.clone(),
+        goaway: AtomicBool::new(false),
+        priority_update: spec.priority_update.clone(),
+        control: tokio::sync::Mutex::new(control),
+        _streams: Mutex::new(streams),
+    });
+    let shared = Arc::downgrade(&inner);
+    let fut = Box::pin(drive(conn, decoder, decoder_stream, shared));
+    Ok((SendRequest { inner }, ClientDriver { fut }))
+}
+
+async fn drive(
+    conn: Connection,
+    decoder: Arc<Decoder>,
+    decoder_stream: SendStream,
+    shared: std::sync::Weak<ClientShared>,
+) -> Result<(), H3Error> {
+    let accept = async {
+        loop {
+            let recv = conn.accept_uni().await?;
+            tokio::spawn(peer_uni(conn.clone(), recv, decoder.clone(), shared.clone()));
+        }
+    };
+    let res: Result<(), H3Error> = tokio::select! {
+        r = super::decoder_writer(&decoder, decoder_stream) => r,
+        r = accept => r,
+    };
+    decoder.close();
+    match res {
+        Err(H3Error::Connection(
+            quinn::ConnectionError::LocallyClosed | quinn::ConnectionError::ApplicationClosed(_),
+        )) => Ok(()),
+        other => other,
+    }
+}
+
+fn close(conn: &Connection, e: &H3Error) {
+    if let H3Error::Protocol { code, reason } = e {
+        conn.close(frame::code(*code), reason.as_bytes());
+    }
+}
+
+async fn peer_uni(
+    conn: Connection,
+    recv: quinn::RecvStream,
+    decoder: Arc<Decoder>,
+    shared: std::sync::Weak<ClientShared>,
+) {
+    let mut reader = StreamReader::new(recv);
+    let res = async {
+        let Some(ty) = reader.varint().await? else {
+            return Ok(());
+        };
+        match ty {
+            frame::STREAM_CONTROL => {
+                control_stream(&mut reader, &shared).await?;
+                Err(H3Error::protocol(
+                    frame::H3_CLOSED_CRITICAL_STREAM,
+                    "control stream closed",
+                ))
+            }
+            frame::STREAM_QPACK_ENCODER => {
+                while let Some(chunk) = reader.raw(64 * 1024).await? {
+                    decoder.feed_encoder(&chunk)?;
+                }
+                Err(H3Error::protocol(
+                    frame::H3_CLOSED_CRITICAL_STREAM,
+                    "qpack encoder stream closed",
+                ))
+            }
+            frame::STREAM_QPACK_DECODER => {
+                while reader.raw(64 * 1024).await?.is_some() {}
+                Ok(())
+            }
+            frame::STREAM_PUSH => Err(H3Error::protocol(
+                frame::H3_ID_ERROR,
+                "push stream without MAX_PUSH_ID",
+            )),
+            _ => {
+                let _ = reader
+                    .recv
+                    .stop(frame::code(frame::H3_STREAM_CREATION_ERROR));
+                Ok(())
+            }
+        }
+    }
+    .await;
+    if let Err(e) = res {
+        close(&conn, &e);
+    }
+}
+
+async fn control_stream(
+    reader: &mut StreamReader,
+    shared: &std::sync::Weak<ClientShared>,
+) -> Result<(), H3Error> {
+    let mut first = true;
+    while let Some((ty, len)) = reader.frame_header().await? {
+        if first {
+            if ty != frame::SETTINGS {
+                return Err(H3Error::protocol(
+                    frame::H3_MISSING_SETTINGS,
+                    "first control frame is not SETTINGS",
+                ));
+            }
+            let payload = reader.bytes(len).await?;
+            spec::parse_settings(&payload)
+                .ok_or_else(|| H3Error::protocol(frame::H3_SETTINGS_ERROR, "bad SETTINGS"))?;
+            first = false;
+            continue;
+        }
+        match ty {
+            frame::SETTINGS => {
+                return Err(H3Error::protocol(
+                    frame::H3_FRAME_UNEXPECTED,
+                    "second SETTINGS frame",
+                ));
+            }
+            frame::DATA | frame::HEADERS | frame::PUSH_PROMISE => {
+                return Err(H3Error::protocol(
+                    frame::H3_FRAME_UNEXPECTED,
+                    "request frame on the control stream",
+                ));
+            }
+            frame::GOAWAY => {
+                reader.skip(len).await?;
+                if let Some(s) = shared.upgrade() {
+                    s.goaway.store(true, Ordering::Release);
+                }
+            }
+            _ => reader.skip(len).await?,
+        }
+    }
+    Ok(())
+}
+
+/// A response read whole by [`ResponseReader::read`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawResponse {
+    pub status: u16,
+    /// Regular fields in received order, then trailers.
+    pub headers: Vec<(String, String)>,
+    /// The body as received (content encoding untouched).
+    pub body: Vec<u8>,
+    /// `body` was cut at the read limit.
+    pub truncated: bool,
+    /// When the final response head was decoded.
+    pub head_at: std::time::Instant,
+    /// When the stream ended (or the body hit the limit).
+    pub end_at: std::time::Instant,
+}
+
+/// A request stream whose bytes the caller writes itself (Repeater raw, Intruder).
+pub struct RawStream {
+    pub send: SendStream,
+    pub recv: ResponseReader,
+}
+
+/// Reads the response of a [`RawStream`].
+pub struct ResponseReader {
+    reader: StreamReader,
+    decoder: Arc<Decoder>,
+    stream_id: u64,
+    _keep: Arc<ClientShared>,
+}
+
+impl ResponseReader {
+    /// The QUIC stream id.
+    pub fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    /// Reads the final response; the body is cut at `max_response` bytes.
+    pub async fn read(mut self, max_response: usize) -> Result<RawResponse, H3Error> {
+        let (status, fields) =
+            read_head(&mut self.reader, &self.decoder, self.stream_id).await?;
+        let head_at = std::time::Instant::now();
+        let mut out = RawResponse {
+            status: status.as_u16(),
+            headers: fields.iter().map(|(n, v)| lossy(n, v)).collect(),
+            body: Vec::new(),
+            truncated: false,
+            head_at,
+            end_at: head_at,
+        };
+        while let Some((ty, len)) = self.reader.frame_header().await? {
+            match ty {
+                frame::DATA => {
+                    let mut left = len;
+                    while left > 0 {
+                        let c = self.reader.chunk(left).await?;
+                        left -= c.len() as u64;
+                        let room = max_response.saturating_sub(out.body.len());
+                        if c.len() > room {
+                            out.body.extend_from_slice(&c[..room]);
+                            out.truncated = true;
+                            let _ = self
+                                .reader
+                                .recv
+                                .stop(frame::code(frame::H3_REQUEST_CANCELLED));
+                            out.end_at = std::time::Instant::now();
+                            return Ok(out);
+                        }
+                        out.body.extend_from_slice(&c);
+                    }
+                }
+                frame::HEADERS => {
+                    let block = self.reader.bytes(len).await?;
+                    let s = self.decoder.decode(self.stream_id, &block).await?;
+                    out.headers.extend(s.fields.iter().map(|(n, v)| lossy(n, v)));
+                    break;
+                }
+                _ => self.reader.skip(len).await?,
+            }
+        }
+        out.end_at = std::time::Instant::now();
+        Ok(out)
+    }
+}
+
+fn lossy(n: &[u8], v: &[u8]) -> (String, String) {
+    (
+        String::from_utf8_lossy(n).into_owned(),
+        String::from_utf8_lossy(v).into_owned(),
+    )
+}
+
+/// Reads frames up to the final (non-1xx) HEADERS: `(status, regular fields)`.
+async fn read_head(
+    reader: &mut StreamReader,
+    decoder: &Decoder,
+    stream_id: u64,
+) -> Result<(StatusCode, Vec<(Vec<u8>, Vec<u8>)>), H3Error> {
+    loop {
+        let Some((ty, len)) = reader.frame_header().await? else {
+            return Err(H3Error::protocol(
+                frame::H3_REQUEST_INCOMPLETE,
+                "stream ended before the response headers",
+            ));
+        };
+        match ty {
+            frame::HEADERS => {
+                let block = reader.bytes(len).await?;
+                let section = decoder.decode(stream_id, &block).await?;
+                let mut status = None;
+                let mut fields = Vec::with_capacity(section.fields.len());
+                for (n, v) in section.fields {
+                    if n == b":status" {
+                        status = StatusCode::from_bytes(&v).ok();
+                    } else if n.first() == Some(&b':') {
+                        return Err(H3Error::protocol(
+                            frame::H3_MESSAGE_ERROR,
+                            "unexpected pseudo-header in a response",
+                        ));
+                    } else {
+                        fields.push((n, v));
+                    }
+                }
+                let status = status.ok_or_else(|| {
+                    H3Error::protocol(frame::H3_MESSAGE_ERROR, "response without :status")
+                })?;
+                if status.is_informational() {
+                    continue;
+                }
+                return Ok((status, fields));
+            }
+            frame::DATA => {
+                return Err(H3Error::protocol(
+                    frame::H3_FRAME_UNEXPECTED,
+                    "DATA before response headers",
+                ));
+            }
+            _ => reader.skip(len).await?,
+        }
+    }
+}
+
+impl SendRequest {
+    /// The connection is closed or the server sent GOAWAY.
+    pub fn is_closed(&self) -> bool {
+        self.inner.conn.close_reason().is_some() || self.inner.goaway.load(Ordering::Acquire)
+    }
+
+    /// The underlying QUIC connection.
+    pub fn connection(&self) -> &Connection {
+        &self.inner.conn
+    }
+
+    fn request_fields(&self, parts: &http::request::Parts) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let uri = &parts.uri;
+        let host = parts.headers.get(http::header::HOST).map(|h| h.as_bytes().to_vec());
+        let authority = uri
+            .authority()
+            .map(|a| a.as_str().as_bytes().to_vec())
+            .or(host)
+            .unwrap_or_default();
+        let connect = parts.method == http::Method::CONNECT;
+        let mut order: Vec<&str> = self.inner.pseudo_order.iter().map(String::as_str).collect();
+        for p in [":method", ":scheme", ":authority", ":path"] {
+            if !order.contains(&p) {
+                order.push(p);
+            }
+        }
+        let mut fields = Vec::with_capacity(order.len() + parts.headers.len());
+        for p in order {
+            let v = match p {
+                ":method" => parts.method.as_str().as_bytes().to_vec(),
+                ":scheme" if !connect => uri.scheme_str().unwrap_or("https").as_bytes().to_vec(),
+                ":authority" => authority.clone(),
+                ":path" if !connect => uri
+                    .path_and_query()
+                    .map_or("/", |p| p.as_str())
+                    .as_bytes()
+                    .to_vec(),
+                _ => continue,
+            };
+            fields.push((p.as_bytes().to_vec(), v));
+        }
+        for (n, v) in &parts.headers {
+            if n == http::header::HOST || body::is_connection_specific(n.as_str(), v.as_bytes()) {
+                continue;
+            }
+            fields.push((n.as_str().as_bytes().to_vec(), v.as_bytes().to_vec()));
+        }
+        fields
+    }
+
+    /// Sends a request and returns the response head with a streaming body.
+    pub async fn send<B>(&self, req: Request<B>) -> Result<Response<RecvBody>, H3Error>
+    where
+        B: http_body::Body<Data = Bytes>,
+        B::Error: std::fmt::Display,
+    {
+        let (parts, req_body) = req.into_parts();
+        let fields = self.request_fields(&parts);
+        let (mut send, recv) = self.inner.conn.open_bi().await?;
+        let stream_id = u64::from(recv.id());
+        if let Some(priority) = &self.inner.priority_update
+            && let Some(control) = self.inner.control.lock().await.as_mut()
+        {
+            let mut payload = Vec::with_capacity(8 + priority.len());
+            varint::put(&mut payload, stream_id);
+            payload.extend_from_slice(priority.as_bytes());
+            control
+                .write_all(&frame::frame(frame::PRIORITY_UPDATE_REQUEST, &payload))
+                .await?;
+        }
+        let block = qpack::encode_fields(&fields, self.inner.huffman);
+        send.write_all(&frame::frame(frame::HEADERS, &block)).await?;
+        body::send_body(&mut send, req_body, self.inner.huffman).await?;
+        send.finish()?;
+        let mut reader = StreamReader::new(recv);
+        let (status, head) = read_head(&mut reader, &self.inner.decoder, stream_id).await?;
+        let mut builder = Response::builder().status(status).version(http::Version::HTTP_3);
+        let headers = builder.headers_mut().expect("builder has no error yet");
+        for (n, v) in head {
+            let (Ok(n), Ok(v)) = (
+                http::HeaderName::from_bytes(&n),
+                http::HeaderValue::from_bytes(&v),
+            ) else {
+                return Err(H3Error::protocol(frame::H3_MESSAGE_ERROR, "invalid response field"));
+            };
+            headers.append(n, v);
+        }
+        let keep: Arc<dyn Any + Send + Sync> = self.inner.clone();
+        let body = RecvBody::spawn(reader, self.inner.decoder.clone(), stream_id, Some(keep));
+        builder
+            .body(body)
+            .map_err(|e| H3Error::protocol(frame::H3_MESSAGE_ERROR, e.to_string()))
+    }
+
+    /// Opens a request stream for raw writes.
+    pub async fn open_raw(&self) -> Result<RawStream, H3Error> {
+        let (send, recv) = self.inner.conn.open_bi().await?;
+        let stream_id = u64::from(recv.id());
+        Ok(RawStream {
+            send,
+            recv: ResponseReader {
+                reader: StreamReader::new(recv),
+                decoder: self.inner.decoder.clone(),
+                stream_id,
+                _keep: self.inner.clone(),
+            },
+        })
+    }
+}

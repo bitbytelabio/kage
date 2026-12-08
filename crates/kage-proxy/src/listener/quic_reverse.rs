@@ -1,0 +1,219 @@
+//! Reverse QUIC listener: clients talk HTTP/3 to kage as if it were `target`; every flow goes
+//! through the MITM proxy's [`kage_engine::Proxy::serve_quic`] (QUIC that is not interceptable
+//! HTTP/3 is relayed to the target unchanged).
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use kage_engine::{Headers, QuicClientIo, QuicOutcome};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::socks5::normalize_bind_addr;
+use crate::error::{Error, Result};
+use crate::store::Traffic;
+
+/// A client session without datagrams for this long is dropped.
+pub const DEFAULT_QUIC_REVERSE_IDLE: Duration = Duration::from_secs(60);
+
+/// Settings of [`Traffic::start_quic_reverse`].
+#[derive(Debug, Clone)]
+pub struct QuicReverseConfig {
+    /// UDP listen address, e.g. `127.0.0.1:4433`.
+    pub listen: String,
+    /// The origin clients reach through the listener (`https://host[:port]`).
+    pub target: String,
+}
+
+pub(crate) struct QuicReverseServer {
+    stop: CancellationToken,
+}
+
+impl QuicReverseServer {
+    pub(crate) fn close(&self) {
+        self.stop.cancel();
+    }
+}
+
+struct Session {
+    tx: mpsc::UnboundedSender<Bytes>,
+    last: Instant,
+}
+
+type Sessions = Arc<Mutex<HashMap<SocketAddr, Session>>>;
+
+fn lock(s: &Sessions) -> std::sync::MutexGuard<'_, HashMap<SocketAddr, Session>> {
+    s.lock().expect("QUIC reverse lock holders never panic")
+}
+
+/// `host:port` of an `https://` target URL.
+fn target_authority(target: &str) -> Option<String> {
+    let u = url::Url::parse(target.trim()).ok()?;
+    if u.scheme() != "https" {
+        return None;
+    }
+    let host = u.host_str()?;
+    let port = u.port_or_known_default()?;
+    Some(if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    })
+}
+
+impl Traffic {
+    /// Starts the reverse QUIC listener; returns its bound address.
+    pub async fn start_quic_reverse(self: &Arc<Self>, cfg: QuicReverseConfig) -> Result<String> {
+        let listen_err = |source| Error::ListenQuicReverse {
+            addr: cfg.listen.clone(),
+            source,
+        };
+        let authority = target_authority(&cfg.target).ok_or_else(|| {
+            listen_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("target {:?} is not an https URL", cfg.target),
+            ))
+        })?;
+        let sock = UdpSocket::bind(normalize_bind_addr(&cfg.listen))
+            .await
+            .map_err(listen_err)?;
+        let local = sock.local_addr()?;
+        let stop = CancellationToken::new();
+        {
+            let mut guard = self.quic_reverse.lock().expect("QUIC reverse lock holders never panic");
+            if guard.is_some() {
+                return Err(Error::QuicReverseAlreadyRunning);
+            }
+            *guard = Some(Arc::new(QuicReverseServer { stop: stop.clone() }));
+        }
+        let proxy = Arc::clone(&self.proxy);
+        tokio::spawn(serve(proxy, Arc::new(sock), local, authority, stop));
+        Ok(local.to_string())
+    }
+}
+
+async fn serve(
+    proxy: Arc<kage_engine::Proxy>,
+    sock: Arc<UdpSocket>,
+    local: SocketAddr,
+    authority: String,
+    stop: CancellationToken,
+) {
+    let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(Bytes, SocketAddr)>();
+    let writer = Arc::clone(&sock);
+    tokio::spawn(async move {
+        while let Some((b, to)) = out_rx.recv().await {
+            let _ = writer.send_to(&b, to).await;
+        }
+    });
+    let mut buf = vec![0u8; 65_535];
+    let mut sweep = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        let (n, src) = tokio::select! {
+            () = stop.cancelled() => return,
+            _ = sweep.tick() => {
+                let now = Instant::now();
+                lock(&sessions).retain(|_, s| now.duration_since(s.last) < DEFAULT_QUIC_REVERSE_IDLE);
+                continue;
+            }
+            r = sock.recv_from(&mut buf) => match r {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            },
+        };
+        let d = Bytes::copy_from_slice(&buf[..n]);
+        let mut map = lock(&sessions);
+        if let Some(s) = map.get_mut(&src)
+            && s.tx.send(d.clone()).is_ok()
+        {
+            s.last = Instant::now();
+            continue;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(d);
+        map.insert(
+            src,
+            Session {
+                tx,
+                last: Instant::now(),
+            },
+        );
+        drop(map);
+        let out = out_tx.clone();
+        let reply: Arc<dyn Fn(Bytes) + Send + Sync> = Arc::new(move |b| {
+            let _ = out.send((b, src));
+        });
+        let proxy = Arc::clone(&proxy);
+        let authority = authority.clone();
+        let sessions = Arc::clone(&sessions);
+        tokio::spawn(async move {
+            let resolve = proxy.udp_resolver(authority.clone());
+            let outcome = proxy
+                .serve_quic(
+                    src,
+                    local,
+                    authority,
+                    Headers::new(),
+                    Arc::clone(&resolve),
+                    QuicClientIo {
+                        rx,
+                        tx: Arc::clone(&reply),
+                    },
+                )
+                .await;
+            if let QuicOutcome::Opaque { buffered, rx } = outcome
+                && let Ok(addrs) = resolve().await
+            {
+                relay_opaque(&addrs, buffered, rx, reply, DEFAULT_QUIC_REVERSE_IDLE).await;
+            }
+            lock(&sessions).remove(&src);
+        });
+    }
+}
+
+/// Relays a flow kage does not intercept: `buffered` then `rx` to the first of `addrs`, and
+/// replies back through `reply`, until neither side sent anything for `idle`.
+pub(crate) async fn relay_opaque(
+    addrs: &[SocketAddr],
+    buffered: Vec<Bytes>,
+    mut rx: mpsc::UnboundedReceiver<Bytes>,
+    reply: Arc<dyn Fn(Bytes) + Send + Sync>,
+    idle: Duration,
+) {
+    let Some(target) = addrs.first().copied() else {
+        return;
+    };
+    let bind: SocketAddr = if target.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let Ok(up) = UdpSocket::bind(bind).await else {
+        return;
+    };
+    if up.connect(target).await.is_err() {
+        return;
+    }
+    for d in buffered {
+        let _ = up.send(&d).await;
+    }
+    let mut buf = vec![0u8; 65_535];
+    loop {
+        tokio::select! {
+            d = rx.recv() => match d {
+                Some(d) => { let _ = up.send(&d).await; }
+                None => return,
+            },
+            r = up.recv(&mut buf) => match r {
+                Ok(n) => reply(Bytes::copy_from_slice(&buf[..n])),
+                Err(_) => return,
+            },
+            () = tokio::time::sleep(idle) => return,
+        }
+    }
+}

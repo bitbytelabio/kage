@@ -4,7 +4,6 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-#[cfg(feature = "browser-fingerprint")]
 use std::time::Duration;
 
 use http::{HeaderValue, Request, Response, StatusCode, Version};
@@ -166,23 +165,36 @@ async fn mitm_tunnel<C>(
         .map(|it| it.map(|p| p.to_vec()).collect())
         .unwrap_or_default();
 
-    // Upstream TLS handshake mirroring client SNI and ALPN (TLS 1.2/1.3 per ADR-034).
+    // Upstream HTTP/3 when the policy asks for it and the origin answers over QUIC; the
+    // client keeps its own protocol.
     let (target_host, _) = split_host_port(&connect_authority);
-    let (server_tls, negotiated_alpn) = match upstream_tls(
-        &core,
-        &conn_ctx,
-        &sni,
-        target_host,
-        client_alpn,
-        upstream_tcp,
-        &target,
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(err) => {
-            debug!("upstream TLS handshake failed: {err}");
-            return;
+    let h3_transport = upstream_h3(&core, &conn_ctx, &connect_authority, &sni, &target).await;
+    let (server_tls, negotiated_alpn) = if h3_transport.is_some() {
+        drop(upstream_tcp);
+        let proto: &[u8] = if client_alpn.iter().any(|p| p == b"h2") {
+            b"h2"
+        } else {
+            b"http/1.1"
+        };
+        (None, Some(proto.to_vec()))
+    } else {
+        // Upstream TLS handshake mirroring client SNI and ALPN (TLS 1.2/1.3 per ADR-034).
+        match upstream_tls(
+            &core,
+            &conn_ctx,
+            &sni,
+            target_host,
+            client_alpn,
+            upstream_tcp,
+            &target,
+        )
+        .await
+        {
+            Ok((tls, alpn)) => (Some(tls), alpn),
+            Err(err) => {
+                debug!("upstream TLS handshake failed: {err}");
+                return;
+            }
         }
     };
 
@@ -194,9 +206,10 @@ async fn mitm_tunnel<C>(
         .client_conn
         .set_negotiated_protocol(negotiated_str.clone());
 
-    let addons = core.addons_snapshot();
-    for addon in &addons {
-        addon.tls_established_server(&conn_ctx);
+    if h3_transport.is_none() {
+        for addon in &core.addons_snapshot() {
+            addon.tls_established_server(&conn_ctx);
+        }
     }
 
     // Issue leaf cert for ClientHello SNI (empty SNI -> empty DNS SAN, ADR-034).
@@ -237,6 +250,14 @@ async fn mitm_tunnel<C>(
             debug!("client TLS handshake failed: {err}");
             return;
         }
+    };
+
+    if let Some(transport) = h3_transport {
+        serve_client(core, conn_ctx, connect_authority, client_tls, transport, &dump).await;
+        return;
+    }
+    let Some(server_tls) = server_tls else {
+        return;
     };
 
     if negotiated_str == "h2" {
@@ -315,6 +336,110 @@ async fn mitm_tunnel<C>(
         {
             debug!("client h1 MITM serve ended: {err}");
         }
+    }
+}
+
+/// The HTTP/3 upstream for a TCP client per the upstream-h3 policy, or `None` (policy off, an
+/// upstream proxy, no fresh `Alt-Svc` entry, recent QUIC failure, or the QUIC dial failed).
+async fn upstream_h3(
+    core: &Arc<ProxyCore>,
+    conn_ctx: &Arc<ConnContext>,
+    authority: &str,
+    sni: &str,
+    target: &UpstreamTarget,
+) -> Option<UpstreamTransport> {
+    let policy = core.upstream_h3();
+    if policy == crate::UpstreamH3::Off || target.proxy_url.is_some() {
+        return None;
+    }
+    let (host, port) = split_host_port(authority);
+    let port: u16 = port.and_then(|p| p.parse().ok()).unwrap_or(443);
+    let key = crate::altsvc::key(host, port);
+    if core.alt_svc.in_backoff(&key) {
+        return None;
+    }
+    let h3_port = match policy {
+        crate::UpstreamH3::Force => port,
+        crate::UpstreamH3::AltSvc => core.alt_svc.h3_port(&key)?,
+        crate::UpstreamH3::Off => return None,
+    };
+    let h3_authority = crate::altsvc::key(host, h3_port);
+    let resolve = core.udp_resolver(h3_authority);
+    let server_name = if sni.is_empty() { host } else { sni };
+    let dialer = crate::quic::UpstreamQuic::new(core, conn_ctx, server_name, &resolve);
+    let conn = match tokio::time::timeout(QUIC_UPGRADE_TIMEOUT, dialer.connect()).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => {
+            debug!("upstream http/3 to {authority} failed, using TCP: {err}");
+            core.alt_svc.mark_failed(&key);
+            return None;
+        }
+        Err(_) => {
+            debug!("upstream http/3 to {authority} timed out, using TCP");
+            core.alt_svc.mark_failed(&key);
+            return None;
+        }
+    };
+    let spec = crate::quic::upstream_spec(conn_ctx, None);
+    match crate::quic::h3_upstream(core, conn_ctx, authority, conn, spec, dialer).await {
+        Ok(t) => Some(t),
+        Err(err) => {
+            debug!("upstream http/3 to {authority} failed, using TCP: {err}");
+            core.alt_svc.mark_failed(&key);
+            None
+        }
+    }
+}
+
+/// How long an upstream HTTP/3 attempt may take before the TCP path is used.
+const QUIC_UPGRADE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Serves the client's TLS connection (HTTP/2 or HTTP/1.1 by its ALPN) over `transport`.
+async fn serve_client<I>(
+    core: Arc<ProxyCore>,
+    conn_ctx: Arc<ConnContext>,
+    connect_authority: String,
+    client_tls: tokio_rustls::server::TlsStream<I>,
+    transport: UpstreamTransport,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] dump: &DumpSlot,
+) where
+    I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let h2 = client_tls.get_ref().1.alpn_protocol() == Some(b"h2");
+    if h2 {
+        #[cfg(feature = "browser-fingerprint")]
+        if crate::fingerprint::enabled() {
+            use crate::fingerprint::h2tap::tap_client_h2;
+
+            let mut client_tls = client_tls;
+            let (spec, tapped) = tap_client_h2(&mut client_tls).await;
+            if let Some(d) = dump {
+                d.write("h2", &tapped);
+            }
+            if let Some(s) = &spec {
+                let _ = conn_ctx
+                    .client_h2
+                    .set((serde_json::to_string(s).unwrap_or_default(), s.akamai()));
+            }
+            let client_io = PrefixedStream::new(tapped, client_tls);
+            serve_client_h2(core, conn_ctx, connect_authority, client_io, transport).await;
+            return;
+        }
+        serve_client_h2(core, conn_ctx, connect_authority, client_tls, transport).await;
+        return;
+    }
+    let service = mitm_service(core, conn_ctx, connect_authority, transport);
+    let mut h1_builder = hyper::server::conn::http1::Builder::new();
+    h1_builder
+        .title_case_headers(true)
+        .preserve_header_case(true)
+        .keep_alive(true);
+    if let Err(err) = h1_builder
+        .serve_connection(TokioIo::new(client_tls), service)
+        .with_upgrades()
+        .await
+    {
+        debug!("client h1 MITM serve ended: {err}");
     }
 }
 
@@ -539,7 +664,7 @@ async fn serve_mitm_http(
         transport,
         default_scheme,
         &connect_authority,
-        req,
+        req.map(super::RecvBody::Hyper),
     )
     .await
 }

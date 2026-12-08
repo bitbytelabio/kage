@@ -15,7 +15,7 @@ use super::RunShared;
 use super::dispatch::{self, pump};
 use crate::bruteforce;
 use crate::bundled;
-use crate::engine::single_packet;
+use crate::engine::{single_packet, single_packet_h3};
 use crate::engine::{
     Callback, EngineConfig, EngineCore, EngineKind, Job, STATE_NEW, STATE_QUEUED, lock,
 };
@@ -354,19 +354,19 @@ fn queue(
     }
     let o = QueueOpts::from_map(opts, what)?;
     let kind = core.cfg.kind;
-    if kind == EngineKind::Http2 && (o.pause_before != 0 || !o.pause_markers.is_empty()) {
+    if kind.multiplexed() && (o.pause_before != 0 || !o.pause_markers.is_empty()) {
         return Err("pause_before/pause_marker need the threaded engine".into());
     }
     if o.delay_ms > 0 {
         if kind == EngineKind::Threaded {
-            return Err("delay needs the http2 engine".into());
+            return Err("delay needs the http2 or http3 engine".into());
         }
         if o.gate.is_none() {
             return Err("delay only applies to gated requests".into());
         }
     }
     if o.kettled && kind == EngineKind::Threaded {
-        return Err("kettled needs the http2 engine".into());
+        return Err("kettled needs the http2 or http3 engine".into());
     }
     let existing_gate = o
         .gate
@@ -423,7 +423,7 @@ fn queue(
         (None, None) => Callback::Default(core.cfg.callback.clone()),
     };
 
-    let gated_h2 = kind == EngineKind::Http2 && o.gate.is_some();
+    let gated_h2 = kind.multiplexed() && o.gate.is_some();
     let max = core.cfg.max_queue_size;
     if max > 0
         && !is_sync
@@ -550,6 +550,14 @@ fn open_gate(
             if !batch.is_empty() {
                 core.rt
                     .spawn(single_packet::run_batch(Arc::clone(core), batch));
+            }
+        }
+        EngineKind::Http3 => {
+            let batch = std::mem::take(&mut *lock(&gate.pending));
+            gate.open();
+            if !batch.is_empty() {
+                core.rt
+                    .spawn(single_packet_h3::run_batch(Arc::clone(core), batch));
             }
         }
     }

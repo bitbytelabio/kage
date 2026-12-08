@@ -1,0 +1,387 @@
+//! Opt-in Linux TPROXY transparent UDP listener (IPv4 only, zero `unsafe`).
+//!
+//! Datagrams redirected by an iptables `TPROXY` rule arrive with their original destination in
+//! an `IP_ORIGDSTADDR` control message. Each `(client, original destination)` pair is a flow:
+//! QUIC flows go through the MITM proxy as HTTP/3 (with `mitm`), everything else is relayed.
+//! Replies leave from a socket bound to the original destination (`IP_TRANSPARENT`), so the
+//! client sees them from the address it talked to.
+
+use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{Result, TransparentUdpError};
+use crate::net::Udp4ResolverFn;
+use crate::store::Traffic;
+
+pub const DEFAULT_TRANSPARENT_UDP_ADDR: &str = "127.0.0.1:1082";
+const DEFAULT_MAX_FLOWS: usize = 1024;
+const DEFAULT_IDLE: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+pub struct TransparentUdpConfig {
+    pub addr: String,
+    /// Concurrent flows; datagrams opening more are dropped. `0` = 1024.
+    pub max_flows: usize,
+    /// A flow without datagrams for this long ends. Zero = 60 s.
+    pub idle_timeout: Duration,
+    /// Serves QUIC flows through the MITM proxy as HTTP/3. Default `true`.
+    pub mitm: bool,
+    /// Resolves (and gates) a flow's original destination; `None` uses the proxy's UDP
+    /// resolver (its scope gate, else the address itself).
+    pub dial_context_udp: Option<Udp4ResolverFn>,
+}
+
+impl Default for TransparentUdpConfig {
+    fn default() -> Self {
+        Self {
+            addr: String::new(),
+            max_flows: 0,
+            idle_timeout: Duration::ZERO,
+            mitm: true,
+            dial_context_udp: None,
+        }
+    }
+}
+
+impl TransparentUdpConfig {
+    pub fn with_defaults(mut self) -> Self {
+        if self.addr.trim().is_empty() {
+            self.addr = DEFAULT_TRANSPARENT_UDP_ADDR.to_owned();
+        }
+        if self.max_flows == 0 {
+            self.max_flows = DEFAULT_MAX_FLOWS;
+        }
+        if self.idle_timeout.is_zero() {
+            self.idle_timeout = DEFAULT_IDLE;
+        }
+        self
+    }
+}
+
+pub(crate) struct TransparentUdpServer {
+    stop: CancellationToken,
+}
+
+impl TransparentUdpServer {
+    pub(crate) fn close(&self) {
+        self.stop.cancel();
+    }
+}
+
+impl Traffic {
+    /// Starts the transparent UDP listener; returns its bound address.
+    pub async fn start_transparent_udp(
+        self: &Arc<Self>,
+        cfg: TransparentUdpConfig,
+    ) -> Result<String> {
+        let cfg = cfg.with_defaults();
+        let bind = resolve_bind(&cfg.addr).await?;
+        let stop = CancellationToken::new();
+        let bound = imp::start(self, cfg, bind, stop.clone()).await?;
+        {
+            let mut guard = self
+                .transparent_udp
+                .lock()
+                .expect("transparent UDP lock holders never panic");
+            if guard.is_some() {
+                stop.cancel();
+                return Err(TransparentUdpError::AlreadyRunning.into());
+            }
+            *guard = Some(Arc::new(TransparentUdpServer { stop }));
+        }
+        Ok(bound.to_string())
+    }
+}
+
+async fn resolve_bind(addr: &str) -> Result<SocketAddrV4> {
+    let norm = crate::listener::socks5::normalize_bind_addr(addr);
+    let bind_err = |source| TransparentUdpError::Bind {
+        addr: addr.to_owned(),
+        source,
+    };
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(&norm)
+        .await
+        .map_err(bind_err)?
+        .collect();
+    resolved
+        .into_iter()
+        .find_map(|a| match a {
+            SocketAddr::V4(v4) => Some(v4),
+            SocketAddr::V6(_) => None,
+        })
+        .ok_or_else(|| {
+            bind_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "no IPv4 address (transparent UDP is IPv4 only)",
+            ))
+            .into()
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use super::*;
+
+    pub(super) async fn start(
+        _t: &Arc<Traffic>,
+        _cfg: TransparentUdpConfig,
+        _bind: SocketAddrV4,
+        _stop: CancellationToken,
+    ) -> Result<SocketAddrV4> {
+        Err(TransparentUdpError::NotLinux.into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::collections::HashMap;
+    use std::io::{self, IoSliceMut};
+    use std::net::Ipv4Addr;
+    use std::os::fd::AsRawFd;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    use bytes::Bytes;
+    use kage_engine::{Headers, QuicClientIo, QuicOutcome, QuicResolveFn};
+    use nix::sys::socket::{
+        AddressFamily, ControlMessageOwned, MsgFlags, SockFlag, SockType, SockaddrIn, bind,
+        connect, recvmsg, setsockopt, socket, sockopt,
+    };
+    use tokio::io::Interest;
+    use tokio::net::UdpSocket;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::listener::quic_reverse::relay_opaque;
+    use crate::net::DialError;
+
+    /// A UDP socket with `IP_TRANSPARENT` bound to `local`, optionally connected to `peer`.
+    fn transparent_socket(
+        local: SocketAddrV4,
+        orig_dst: bool,
+        peer: Option<SocketAddrV4>,
+    ) -> io::Result<UdpSocket> {
+        let fd = socket(
+            AddressFamily::Inet,
+            SockType::Datagram,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+            None,
+        )?;
+        setsockopt(&fd, sockopt::IpTransparent, &true)?;
+        setsockopt(&fd, sockopt::ReuseAddr, &true)?;
+        if orig_dst {
+            setsockopt(&fd, sockopt::Ipv4OrigDstAddr, &true)?;
+        }
+        bind(fd.as_raw_fd(), &SockaddrIn::from(local))?;
+        if let Some(peer) = peer {
+            connect(fd.as_raw_fd(), &SockaddrIn::from(peer))?;
+        }
+        UdpSocket::from_std(std::net::UdpSocket::from(fd))
+    }
+
+    /// One datagram with its source and original destination.
+    async fn recv_orig(
+        sock: &UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddrV4, Option<SocketAddrV4>)> {
+        sock.async_io(Interest::READABLE, || {
+            let mut iov = [IoSliceMut::new(buf)];
+            let mut cmsg = nix::cmsg_space!(nix::libc::sockaddr_in);
+            let msg = recvmsg::<SockaddrIn>(
+                sock.as_raw_fd(),
+                &mut iov,
+                Some(&mut cmsg),
+                MsgFlags::empty(),
+            )?;
+            let src = msg
+                .address
+                .map(SocketAddrV4::from)
+                .ok_or_else(|| io::Error::other("datagram without a source"))?;
+            let mut dst = None;
+            for c in msg.cmsgs()? {
+                if let ControlMessageOwned::Ipv4OrigDstAddr(a) = c {
+                    dst = Some(SocketAddrV4::new(
+                        Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
+                        u16::from_be(a.sin_port),
+                    ));
+                }
+            }
+            Ok((msg.bytes, src, dst))
+        })
+        .await
+    }
+
+    struct Flow {
+        tx: mpsc::UnboundedSender<Bytes>,
+        last: Instant,
+    }
+
+    type Flows = Arc<Mutex<HashMap<(SocketAddrV4, SocketAddrV4), Flow>>>;
+
+    fn lock(f: &Flows) -> std::sync::MutexGuard<'_, HashMap<(SocketAddrV4, SocketAddrV4), Flow>> {
+        f.lock().expect("transparent UDP lock holders never panic")
+    }
+
+    pub(super) async fn start(
+        t: &Arc<Traffic>,
+        cfg: TransparentUdpConfig,
+        bind_addr: SocketAddrV4,
+        stop: CancellationToken,
+    ) -> Result<SocketAddrV4> {
+        let sock = transparent_socket(bind_addr, true, None).map_err(|source| {
+            TransparentUdpError::Bind {
+                addr: cfg.addr.clone(),
+                source,
+            }
+        })?;
+        let SocketAddr::V4(bound) = sock.local_addr()? else {
+            return Err(TransparentUdpError::NotLinux.into());
+        };
+        let proxy = cfg
+            .mitm
+            .then(|| Arc::clone(&t.proxy));
+        let fallback = Arc::clone(&t.proxy);
+        tokio::spawn(serve(sock, cfg, proxy, fallback, stop));
+        Ok(bound)
+    }
+
+    async fn serve(
+        sock: UdpSocket,
+        cfg: TransparentUdpConfig,
+        proxy: Option<Arc<kage_engine::Proxy>>,
+        resolver_proxy: Arc<kage_engine::Proxy>,
+        stop: CancellationToken,
+    ) {
+        let flows: Flows = Arc::new(Mutex::new(HashMap::new()));
+        let mut buf = vec![0u8; 65_535];
+        let mut sweep = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            let (n, client, dst) = tokio::select! {
+                () = stop.cancelled() => return,
+                _ = sweep.tick() => {
+                    let idle = cfg.idle_timeout;
+                    lock(&flows).retain(|_, f| f.last.elapsed() < idle);
+                    continue;
+                }
+                r = recv_orig(&sock, &mut buf) => match r {
+                    Ok((n, client, Some(dst))) => (n, client, dst),
+                    _ => continue,
+                },
+            };
+            let d = Bytes::copy_from_slice(&buf[..n]);
+            let key = (client, dst);
+            let mut map = lock(&flows);
+            if let Some(f) = map.get_mut(&key)
+                && f.tx.send(d.clone()).is_ok()
+            {
+                f.last = Instant::now();
+                continue;
+            }
+            if map.len() >= cfg.max_flows {
+                continue;
+            }
+            let quic = d.len() >= 1200 && d[0] & 0x80 != 0;
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = tx.send(d);
+            map.insert(
+                key,
+                Flow {
+                    tx,
+                    last: Instant::now(),
+                },
+            );
+            drop(map);
+            let reply_sock = match transparent_socket(dst, false, Some(client)) {
+                Ok(s) => Arc::new(s),
+                Err(err) => {
+                    tracing::debug!("transparent UDP reply socket for {dst}: {err}");
+                    lock(&flows).remove(&key);
+                    continue;
+                }
+            };
+            // TPROXY's socket lookup prefers this connected socket for the flow's later
+            // datagrams, so they arrive here rather than on the listener.
+            let reader = {
+                let sock = Arc::clone(&reply_sock);
+                let flows = Arc::clone(&flows);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65_535];
+                    while let Ok(n) = sock.recv(&mut buf).await {
+                        let mut map = lock(&flows);
+                        let Some(f) = map.get_mut(&key) else { return };
+                        if f.tx.send(Bytes::copy_from_slice(&buf[..n])).is_err() {
+                            return;
+                        }
+                        f.last = Instant::now();
+                    }
+                })
+            };
+            let reply: Arc<dyn Fn(Bytes) + Send + Sync> = Arc::new(move |b| {
+                let _ = reply_sock.try_send(&b);
+            });
+            let resolve = resolver(&cfg, &resolver_proxy, dst);
+            let proxy = if quic { proxy.clone() } else { None };
+            let flows = Arc::clone(&flows);
+            let idle = cfg.idle_timeout;
+            tokio::spawn(async move {
+                let outcome = match proxy {
+                    Some(proxy) => {
+                        proxy
+                            .serve_quic(
+                                SocketAddr::V4(client),
+                                SocketAddr::V4(dst),
+                                dst.to_string(),
+                                Headers::new(),
+                                Arc::clone(&resolve),
+                                QuicClientIo {
+                                    rx,
+                                    tx: Arc::clone(&reply),
+                                },
+                            )
+                            .await
+                    }
+                    None => QuicOutcome::Opaque {
+                        buffered: Vec::new(),
+                        rx,
+                    },
+                };
+                if let QuicOutcome::Opaque { buffered, rx } = outcome
+                    && let Ok(addrs) = resolve().await
+                {
+                    relay_opaque(&addrs, buffered, rx, reply, idle).await;
+                }
+                reader.abort();
+                lock(&flows).remove(&key);
+            });
+        }
+    }
+
+    /// Where a flow to `dst` may go: the configured resolver, else the proxy's UDP resolver.
+    fn resolver(
+        cfg: &TransparentUdpConfig,
+        proxy: &kage_engine::Proxy,
+        dst: SocketAddrV4,
+    ) -> QuicResolveFn {
+        let Some(f) = cfg.dial_context_udp.clone() else {
+            return proxy.udp_resolver(dst.to_string());
+        };
+        Arc::new(move || {
+            let f = Arc::clone(&f);
+            Box::pin(async move {
+                match f(crate::net::CancellationToken::new(), dst.to_string()).await {
+                    Ok(addr) => Ok(vec![SocketAddr::V4(addr)]),
+                    Err(DialError::Blocked(message)) => Err(kage_engine::ProxyError::Blocked {
+                        code: String::new(),
+                        message,
+                    }),
+                    Err(err) => Err(kage_engine::ProxyError::UpstreamDial(format!(
+                        "dial udp {dst}: {err}"
+                    ))),
+                }
+            })
+        })
+    }
+}

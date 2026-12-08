@@ -18,6 +18,9 @@ kage-hook = { workspace = true }
 kage-engine = { workspace = true }
 kage-scope = { workspace = true }
 kage-wire = { workspace = true }
+kage-quic = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
 rhai = { workspace = true, features = ["std", "sync", "serde", "no_module", "no_time"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs", "logging", "tls12"] }
@@ -37,8 +40,9 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "ne
 hyper = { workspace = true, features = ["server", "http2"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util = { workspace = true }
-bytes = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+kage-quic = { workspace = true, features = ["testing"] }
+http = { workspace = true }
 
 [lints]
 workspace = true

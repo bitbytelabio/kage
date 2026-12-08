@@ -118,8 +118,14 @@ pub enum Error {
     ListenSocks5 { addr: String, source: io::Error },
     #[error("socks5 listener already running")]
     Socks5AlreadyRunning,
+    #[error("quic reverse listen {addr}: {source}")]
+    ListenQuicReverse { addr: String, source: io::Error },
+    #[error("quic reverse listener already running")]
+    QuicReverseAlreadyRunning,
     #[error(transparent)]
     TransparentTcp(#[from] TransparentTcpError),
+    #[error(transparent)]
+    TransparentUdp(#[from] TransparentUdpError),
 
     #[error(transparent)]
     Cleanup(#[from] CleanupError),
@@ -317,6 +323,12 @@ pub enum InvalidReplay {
     NotHttp,
     #[error("url has no host")]
     NoHost,
+    #[error("HTTP/3 needs an https url")]
+    Http3NeedsHttps,
+    #[error("unknown browser profile {id:?}")]
+    UnknownProfile { id: String },
+    #[error("browser profiles need the browser-fingerprint feature")]
+    ProfileNeedsFingerprint,
     #[error("url must not carry user info; send an Authorization header instead")]
     UserInfo,
     #[error("{count} headers, over the limit of {MAX_REPLAY_HEADERS}")]
@@ -372,6 +384,18 @@ fn chain(e: &reqwest::Error) -> impl fmt::Display + '_ {
         }
         f.write_str(&msg)
     })
+}
+
+/// Transparent UDP inbound failure.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TransparentUdpError {
+    #[error("transparent UDP inbound (TPROXY) is only supported on Linux")]
+    NotLinux,
+    #[error("listen transparent UDP on {addr}: {source}")]
+    Bind { addr: String, source: io::Error },
+    #[error("transparent UDP listener already running")]
+    AlreadyRunning,
 }
 
 /// Transparent TCP inbound failure.

@@ -15,12 +15,13 @@ use crate::error::ProxyError;
 
 pub(crate) type HttpBody = UnsyncBoxBody<Bytes, ProxyError>;
 
-/// A received body: from hyper (client requests, hyper upstream responses) or from the
-/// fingerprint-faithful `http2` upstream client.
+/// A received body: from hyper (client requests, hyper upstream responses), from the
+/// fingerprint-faithful `http2` upstream client, or from HTTP/3 (either side).
 pub(crate) enum RecvBody {
     Hyper(Incoming),
     #[cfg(feature = "browser-fingerprint")]
     H2(http2::RecvStream),
+    H3(kage_quic::h3::RecvBody),
 }
 
 impl HyperBody for RecvBody {
@@ -37,6 +38,9 @@ impl HyperBody for RecvBody {
                 .map_err(|e| map_hyper_error(&e, false)),
             #[cfg(feature = "browser-fingerprint")]
             Self::H2(stream) => crate::fingerprint::h2client::poll_frame(stream, cx),
+            Self::H3(body) => Pin::new(body)
+                .poll_frame(cx)
+                .map_err(|e| ProxyError::Other(e.to_string())),
         }
     }
 
@@ -45,6 +49,7 @@ impl HyperBody for RecvBody {
             Self::Hyper(body) => body.is_end_stream(),
             #[cfg(feature = "browser-fingerprint")]
             Self::H2(stream) => stream.is_end_stream(),
+            Self::H3(body) => body.is_end_stream(),
         }
     }
 
@@ -53,6 +58,7 @@ impl HyperBody for RecvBody {
             Self::Hyper(body) => body.size_hint(),
             #[cfg(feature = "browser-fingerprint")]
             Self::H2(_) => SizeHint::default(),
+            Self::H3(_) => SizeHint::default(),
         }
     }
 }

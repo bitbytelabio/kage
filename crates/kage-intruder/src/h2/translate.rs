@@ -182,7 +182,17 @@ fn kettle_decode(text: &[u8]) -> Result<Cow<'_, [u8]>, String> {
 
 /// `HTTP/2 <status>` plus the regular fields in arrival order and a blank line.
 pub(crate) fn render_head(status: &[u8], headers: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    let mut out = b"HTTP/2 ".to_vec();
+    render_head_as(b"HTTP/2", status, headers)
+}
+
+/// [`render_head`] with another protocol token (`HTTP/3`).
+pub(crate) fn render_head_as(
+    proto: &[u8],
+    status: &[u8],
+    headers: &[(Vec<u8>, Vec<u8>)],
+) -> Vec<u8> {
+    let mut out = proto.to_vec();
+    out.push(b' ');
     out.extend_from_slice(status);
     out.extend_from_slice(b"\r\n");
     for (name, value) in headers.iter().filter(|(n, _)| !n.starts_with(b":")) {

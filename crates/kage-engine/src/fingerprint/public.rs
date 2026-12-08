@@ -14,18 +14,73 @@ pub struct ClientFingerprint {
     pub h2_spec: Option<String>,
     /// Akamai HTTP/2 fingerprint string; empty without HTTP/2.
     pub akamai: String,
+    /// The client's QUIC fingerprint, when it connected over QUIC.
+    pub quic: Option<QuicFingerprint>,
+}
+
+/// A client's QUIC ClientHello and transport / HTTP/3 connection start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicFingerprint {
+    /// The ClientHello handshake message (from CRYPTO frames).
+    pub raw_hello: Vec<u8>,
+    /// FoxIO JA4 (`q` prefix) of the hello.
+    pub ja4: String,
+    /// JSON `{"spec": QuicSpec, "h3": ClientSpec | null}`.
+    pub spec: String,
+}
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use super::h2tap::H2Spec;
+use super::hello::HelloSpec;
+
+/// The QUIC hello of `fp`, if it was captured over QUIC.
+fn quic_hello(fp: &ClientFingerprint) -> Option<HelloSpec> {
+    HelloSpec::parse(&fp.quic.as_ref()?.raw_hello)
+}
+
+/// The fingerprint [`fingerprinted_h3_send`] presents for `fp`: `fp` itself when it has a QUIC
+/// part, else the browser profile whose QUIC side matches its TCP hello; `None` when it falls
+/// back to a plain rustls client.
+pub fn h3_fingerprint(fp: &ClientFingerprint) -> Option<ClientFingerprint> {
+    if quic_hello(fp).is_some() {
+        return Some(fp.clone());
+    }
+    let tcp = HelloSpec::parse_records(&fp.raw_hello)?;
+    let p = super::profiles::quic_profile_for_tcp(&tcp)?;
+    super::profiles::profile_fingerprint(&p.profile.id)
+}
+
+/// The TCP hello and HTTP/2 start `fp` presents over TCP: its own, or for a QUIC-only client
+/// those of the matching browser profile.
+fn tcp_side(fp: &ClientFingerprint) -> Result<(HelloSpec, Option<H2Spec>), crate::ProxyError> {
+    if fp.raw_hello.is_empty() {
+        let quic = quic_hello(fp)
+            .ok_or_else(|| crate::ProxyError::Tls("stored client hello does not parse".to_owned()))?;
+        return super::profiles::tcp_for_quic(&quic).ok_or_else(|| {
+            crate::ProxyError::Tls("no TCP fingerprint for this QUIC client".to_owned())
+        });
+    }
+    let spec = HelloSpec::parse_records(&fp.raw_hello)
+        .ok_or_else(|| crate::ProxyError::Tls("stored client hello does not parse".to_owned()))?;
+    let h2 = fp
+        .h2_spec
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<H2Spec>(s).ok());
+    Ok((spec, h2))
 }
 
 /// Runs a TLS handshake that mirrors `fp`'s ClientHello (BoringSSL), offering the client's own
-/// ALPN list; returns the stream and the negotiated ALPN protocol.
+/// ALPN list; returns the stream and the negotiated ALPN protocol. A QUIC-only `fp` uses the
+/// TCP hello of its browser profile.
 pub async fn connect_fingerprinted_tls(
     io: crate::BoxUpstreamIo,
     fp: &ClientFingerprint,
     host: &str,
     ssl_insecure: bool,
 ) -> Result<(crate::BoxUpstreamIo, Option<Vec<u8>>), crate::ProxyError> {
-    let spec = super::hello::HelloSpec::parse_records(&fp.raw_hello)
-        .ok_or_else(|| crate::ProxyError::Tls("stored client hello does not parse".to_owned()))?;
+    let (spec, _) = tcp_side(fp)?;
     let tls = super::tls::connect(io, &spec, host, &spec.alpn, ssl_insecure).await?;
     let alpn = tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
     Ok((Box::new(tls), alpn))
@@ -44,8 +99,6 @@ pub async fn fingerprinted_h2_send(
     use http::header;
     use http_body_util::BodyExt as _;
 
-    use super::h2tap::H2Spec;
-
     let headers = req.headers_mut();
     for name in [
         header::CONNECTION,
@@ -63,11 +116,14 @@ pub async fn fingerprinted_h2_send(
         headers.remove(header::TE);
     }
 
-    let spec = fp
-        .h2_spec
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<H2Spec>(s).ok())
-        .unwrap_or_else(H2Spec::chrome);
+    let spec = if fp.raw_hello.is_empty() && fp.quic.is_some() {
+        tcp_side(fp)?.1
+    } else {
+        fp.h2_spec
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<H2Spec>(s).ok())
+    }
+    .unwrap_or_else(H2Spec::chrome);
     let (sender, conn) = spec
         .client_builder()
         .handshake::<_, bytes::Bytes>(io)
@@ -100,6 +156,104 @@ pub async fn fingerprinted_h2_send(
     result
 }
 
+/// Sends `req` over HTTP/3 to the first reachable of `addrs` with `fp`'s QUIC fingerprint: its
+/// own QUIC capture, else the QUIC side of the profile matching its TCP hello, else a plain
+/// (rustls) client. Reads at most `max_response` body bytes. Returns the response head, the
+/// body, whether it was cut, and the QUIC JA4 presented (empty for the plain client).
+pub async fn fingerprinted_h3_send(
+    fp: &ClientFingerprint,
+    addrs: Vec<SocketAddr>,
+    host: &str,
+    req: http::Request<bytes::Bytes>,
+    max_response: usize,
+    ssl_insecure: bool,
+    timeout: Duration,
+) -> Result<(http::response::Parts, Vec<u8>, bool, String), crate::ProxyError> {
+    use http_body_util::BodyExt as _;
+    use kage_quic::h3::ClientSpec;
+    use kage_quic::quic;
+
+    let mirror = match (fp.quic.as_ref(), quic_hello(fp)) {
+        (Some(q), Some(hello)) => {
+            let parsed: Option<(super::quicspec::QuicSpec, Option<ClientSpec>)> =
+                serde_json::from_str::<serde_json::Value>(&q.spec)
+                    .ok()
+                    .and_then(|v| {
+                        let spec = serde_json::from_value(v.get("spec")?.clone()).ok()?;
+                        let h3 = v
+                            .get("h3")
+                            .and_then(|h| serde_json::from_value(h.clone()).ok());
+                        Some((spec, h3))
+                    });
+            parsed.map(|(spec, h3)| {
+                let h3 = h3.unwrap_or_else(|| super::profiles::h3_for_quic(&hello));
+                (hello, spec, h3)
+            })
+        }
+        _ => HelloSpec::parse_records(&fp.raw_hello).and_then(|tcp| {
+            let (hello, spec) = super::profiles::quic_for_tcp(&tcp)?;
+            let h3 = super::profiles::h3_for_quic(&hello);
+            Some((hello, spec, h3))
+        }),
+    };
+    let host_name = host.trim_matches(|c| c == '[' || c == ']');
+    let (opts, h3_spec, ja4) = match mirror {
+        Some((hello, spec, h3)) => {
+            let ja4 = hello.ja4_quic();
+            let m = super::quic::QuicMirror::new(hello, spec, ssl_insecure);
+            let mut opts = quic::DialOptions::new(addrs, host_name, m.crypto, timeout);
+            opts.transport = m.transport;
+            opts.endpoint = m.endpoint;
+            opts.dcid_len = m.dcid_len;
+            (opts, h3, ja4)
+        }
+        None => (
+            quic::DialOptions::new(
+                addrs,
+                host_name,
+                quic::rustls_client_crypto(ssl_insecure, vec![b"h3".to_vec()]),
+                timeout,
+            ),
+            ClientSpec::raw(),
+            String::new(),
+        ),
+    };
+    let exchange = async {
+        let conn = quic::dial(opts)
+            .await
+            .map_err(|e| crate::ProxyError::UpstreamDial(format!("quic: {e}")))?;
+        let (sender, driver) = kage_quic::h3::handshake(conn, &h3_spec)
+            .await
+            .map_err(|e| crate::ProxyError::UpstreamDial(format!("http/3: {e}")))?;
+        tokio::spawn(driver);
+        let resp = sender
+            .send(req.map(http_body_util::Full::new))
+            .await
+            .map_err(|e| crate::ProxyError::UpstreamDial(format!("http/3: {e}")))?;
+        let (parts, mut body) = resp.into_parts();
+        let mut data = Vec::new();
+        let mut truncated = false;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| crate::ProxyError::Other(e.to_string()))?;
+            let Ok(chunk) = frame.into_data() else {
+                continue;
+            };
+            let room = max_response.saturating_sub(data.len());
+            if chunk.len() > room {
+                data.extend_from_slice(&chunk[..room]);
+                truncated = true;
+                break;
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Ok::<_, crate::ProxyError>((parts, data, truncated))
+    };
+    let (parts, data, truncated) = tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| crate::ProxyError::Other("context deadline exceeded".to_owned()))??;
+    Ok((parts, data, truncated, ja4))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -107,7 +261,22 @@ mod tests {
     use bytes::Bytes;
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{ClientFingerprint, fingerprinted_h2_send};
+    use super::{ClientFingerprint, fingerprinted_h2_send, h3_fingerprint};
+
+    #[test]
+    fn h3_fingerprint_names_what_quic_presents() {
+        let chrome = crate::profile_fingerprint("chrome-158-windows").expect("embedded profile");
+        assert_eq!(h3_fingerprint(&chrome).map(|f| f.id), Some(chrome.id.clone()));
+        // A TCP-only capture presents the QUIC side of the browser profile it matches.
+        let tcp_only = ClientFingerprint {
+            id: "captured".into(),
+            quic: None,
+            ..chrome
+        };
+        let sent = h3_fingerprint(&tcp_only).expect("a chrome profile matches");
+        assert!(sent.id.starts_with("profile:chrome-158-"), "{}", sent.id);
+        assert!(sent.quic.is_some_and(|q| q.ja4.starts_with("q13")));
+    }
 
     #[tokio::test]
     async fn fingerprinted_h2_send_drops_connection_specific_headers() {
@@ -139,6 +308,7 @@ mod tests {
             ja4: String::new(),
             h2_spec: None,
             akamai: String::new(),
+            quic: None,
         };
         let req = http::Request::builder()
             .method("GET")

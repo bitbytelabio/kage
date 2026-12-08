@@ -27,7 +27,7 @@ use crate::detect::{
 use crate::error::ProxyError;
 use crate::flow::{Flow, FlowDoneGuard, FlowRequest, FlowResponse, Headers};
 use crate::forward::{
-    HttpBody, ProxyCore, UpstreamTarget, UpstreamTransport, empty_body, empty_response,
+    HttpBody, ProxyCore, RecvBody, UpstreamTarget, UpstreamTransport, empty_body, empty_response,
     forward_flow, full_body, handle_https_mitm, spawn_upstream_conn,
 };
 use crate::upstream::{BoxUpstreamIo, PrefixedStream, UpstreamProxyFn, UpstreamRequestInfo};
@@ -62,6 +62,8 @@ pub struct ProxyOptions {
     /// Asked where every upstream connection may go before dialing; `None` dials directly.
     /// See `ProxyError::Blocked` for refusals; a pinned route applies to direct dials only.
     pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
+    /// When requests of HTTP/1 and HTTP/2 clients go upstream over HTTP/3.
+    pub upstream_h3: crate::UpstreamH3,
 }
 
 impl Default for ProxyOptions {
@@ -73,6 +75,7 @@ impl Default for ProxyOptions {
             ca_root_path: None,
             upstream: None,
             scope_gate: None,
+            upstream_h3: crate::UpstreamH3::Off,
         }
     }
 }
@@ -86,6 +89,7 @@ impl fmt::Debug for ProxyOptions {
             .field("ca_root_path", &self.ca_root_path)
             .field("upstream", &self.upstream)
             .field("scope_gate", &self.scope_gate.is_some())
+            .field("upstream_h3", &self.upstream_h3)
             .finish()
     }
 }
@@ -93,7 +97,7 @@ impl fmt::Debug for ProxyOptions {
 /// kage's MITM proxy server (`kage-engine`).
 pub struct Proxy {
     opts: ProxyOptions,
-    core: Arc<ProxyCore>,
+    pub(crate) core: Arc<ProxyCore>,
     shutdown: Arc<Notify>,
     bound_addr: std::sync::RwLock<Option<SocketAddr>>,
 }
@@ -126,6 +130,8 @@ impl Proxy {
             upstream_proxy: std::sync::RwLock::new(None),
             static_upstream,
             scope_gate: opts.scope_gate.clone(),
+            upstream_h3: std::sync::RwLock::new(opts.upstream_h3),
+            alt_svc: crate::altsvc::AltSvcCache::default(),
         });
         Ok(Arc::new(Self {
             opts,
@@ -169,6 +175,15 @@ impl Proxy {
             .upstream_proxy
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(func);
+    }
+
+    /// Sets when HTTP/1 and HTTP/2 clients' requests go upstream over HTTP/3.
+    pub fn set_upstream_h3(&self, policy: crate::UpstreamH3) {
+        *self
+            .core
+            .upstream_h3
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
     }
 
     /// Returns the CA used for MITM leaf signing.
@@ -294,29 +309,7 @@ impl Proxy {
                 upstream,
             };
         }
-        let addons = core.addons_snapshot();
-        if !addons.is_empty() {
-            let mut flow = Flow::new(
-                Arc::clone(&conn_ctx),
-                FlowRequest::new(
-                    "CONNECT".to_owned(),
-                    connect_url,
-                    "HTTP/1.1".to_owned(),
-                    connect_headers,
-                    authority.clone(),
-                ),
-            );
-            let flow = tokio::task::spawn_blocking(move || {
-                for addon in &addons {
-                    addon.request_headers(&mut flow);
-                }
-                flow
-            })
-            .await;
-            if let Ok(flow) = flow {
-                flow.finish();
-            }
-        }
+        run_connect_hooks(&core, &conn_ctx, &authority, connect_url, connect_headers).await;
 
         let mut initial = Vec::with_capacity(4096);
         let mut tmp = [0u8; 4096];
@@ -402,7 +395,7 @@ impl Proxy {
             let authority = authority.clone();
             async move {
                 Ok::<Response<HttpBody>, Infallible>(
-                    forward_flow(core, ctx, transport, "http", &authority, req).await,
+                    forward_flow(core, ctx, transport, "http", &authority, req.map(RecvBody::Hyper)).await,
                 )
             }
         });
@@ -418,6 +411,40 @@ impl Proxy {
             debug!("tunneled HTTP connection ended: {err}");
         }
         TunnelOutcome::Handled
+    }
+}
+
+/// Shows a front end's tunnel to addons as a CONNECT request with `connect_headers`.
+pub(crate) async fn run_connect_hooks(
+    core: &Arc<ProxyCore>,
+    conn_ctx: &Arc<ConnContext>,
+    authority: &str,
+    connect_url: Uri,
+    connect_headers: Headers,
+) {
+    let addons = core.addons_snapshot();
+    if addons.is_empty() {
+        return;
+    }
+    let mut flow = Flow::new(
+        Arc::clone(conn_ctx),
+        FlowRequest::new(
+            "CONNECT".to_owned(),
+            connect_url,
+            "HTTP/1.1".to_owned(),
+            connect_headers,
+            authority.to_owned(),
+        ),
+    );
+    let flow = tokio::task::spawn_blocking(move || {
+        for addon in &addons {
+            addon.request_headers(&mut flow);
+        }
+        flow
+    })
+    .await;
+    if let Ok(flow) = flow {
+        flow.finish();
     }
 }
 
@@ -440,9 +467,9 @@ fn is_http1_request_line(b: &[u8]) -> bool {
     line.ends_with(b" HTTP/1.1") || line.ends_with(b" HTTP/1.0")
 }
 
-struct ClientDisconnectGuard {
-    core: Arc<ProxyCore>,
-    client: Arc<ClientConn>,
+pub(crate) struct ClientDisconnectGuard {
+    pub(crate) core: Arc<ProxyCore>,
+    pub(crate) client: Arc<ClientConn>,
 }
 
 impl Drop for ClientDisconnectGuard {
@@ -517,12 +544,12 @@ async fn serve_entry_http(
             .expect("direct request 400 response");
     }
 
-    forward_flow(core, conn_ctx, transport, "http", "", req).await
+    forward_flow(core, conn_ctx, transport, "http", "", req.map(RecvBody::Hyper)).await
 }
 
 /// `host:port` as an authority-form target; the default target `/` when it is no valid
 /// authority (the dial then fails on the address itself).
-fn authority_uri(host_port: &str) -> Uri {
+pub(crate) fn authority_uri(host_port: &str) -> Uri {
     host_port
         .parse::<Authority>()
         .map_or_else(|_| Uri::default(), Uri::from)

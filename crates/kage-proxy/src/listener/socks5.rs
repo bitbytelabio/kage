@@ -340,7 +340,11 @@ async fn handle_socks5_conn(srv: Arc<Socks5Server>, mut client: TcpStream, remot
     }
 
     if cmd == SOCKS5_CMD_UDP_ASSOCIATE {
-        handle_udp_associate(srv, client, remote, atyp, host, port).await;
+        let mut connect_headers = Headers::new();
+        if let Some(auth) = proxy_authorization {
+            connect_headers.set("Proxy-Authorization", auth);
+        }
+        handle_udp_associate(srv, client, remote, atyp, host, port, connect_headers).await;
         return;
     }
 

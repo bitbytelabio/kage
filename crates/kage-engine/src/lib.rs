@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod addon;
+mod altsvc;
 mod breakpoint;
 mod ca;
 mod connection;
@@ -17,11 +18,13 @@ mod error;
 mod fingerprint;
 mod flow;
 mod forward;
+mod quic;
 mod sse;
 mod upstream;
 mod websocket;
 
 pub use addon::{Addon, BodyStream};
+pub use altsvc::UpstreamH3;
 pub use breakpoint::{Breakpoint, BreakpointFuture, Verdict};
 pub use ca::SelfSignCa;
 pub use connection::{ClientConn, ConnContext, ServerConn};
@@ -36,13 +39,19 @@ pub use entry::{
 };
 pub use error::{CaError, ProxyError, ProxyErrorKind};
 #[cfg(feature = "browser-fingerprint")]
+pub use fingerprint::oracle::serve_fingerprint_oracle;
+#[cfg(feature = "browser-fingerprint")]
+pub use fingerprint::profiles::{BrowserProfileInfo, browser_profiles, profile_fingerprint};
+#[cfg(feature = "browser-fingerprint")]
 pub use fingerprint::public::{
-    ClientFingerprint, connect_fingerprinted_tls, fingerprinted_h2_send,
+    ClientFingerprint, QuicFingerprint, connect_fingerprinted_tls, fingerprinted_h2_send,
+    fingerprinted_h3_send, h3_fingerprint,
 };
 pub use flow::{
     Flow, FlowDone, FlowRequest, FlowResponse, Headers, RawRequestInfo, SseData, SseEvent,
     WebSocketData, WebSocketMessage,
 };
+pub use quic::{QUIC_HELLO_TIMEOUT, QuicClientIo, QuicOutcome, QuicResolveFn};
 pub use sse::{MAX_SSE_BUFFER, SseParser, parse_sse_event};
 pub use upstream::{
     BoxUpstreamIo, PrefixedStream, UpstreamIo, UpstreamProxyFn, UpstreamRequestInfo,

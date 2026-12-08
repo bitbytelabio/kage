@@ -2141,3 +2141,204 @@ async fn breakpoint_edits_request_drops_and_rewrites_response() {
     let _ = proxy_task.await;
     origin_task.abort();
 }
+
+/// Records `(url, proto)` of every completed flow.
+struct UrlProtoAddon {
+    seen: Mutex<Vec<(String, String)>>,
+}
+
+impl Addon for UrlProtoAddon {
+    fn response(&self, flow: &mut Flow) {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((flow.request.url.to_string(), flow.request.proto.clone()));
+    }
+}
+
+/// Wires a virtual QUIC client to `Proxy::serve_quic`; returns the client endpoint and the
+/// serve task.
+fn quic_pair(
+    proxy: &Arc<Proxy>,
+    authority: &str,
+) -> (
+    quinn::Endpoint,
+    SocketAddr,
+    tokio::task::JoinHandle<kage_engine::QuicOutcome>,
+) {
+    let client: SocketAddr = "10.0.0.1:50000".parse().unwrap();
+    let proxy_local: SocketAddr = "10.0.0.2:443".parse().unwrap();
+    let (c2p_tx, c2p_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+    let (ep, to_client) = kage_quic::testing::virtual_client(
+        client,
+        Arc::new(move |_, b| {
+            let _ = c2p_tx.send(b);
+        }),
+    );
+    let io = kage_engine::QuicClientIo {
+        rx: c2p_rx,
+        tx: Arc::new(move |b| {
+            let _ = to_client.send((proxy_local, b));
+        }),
+    };
+    let resolve = proxy.udp_resolver(authority.to_owned());
+    let p = Arc::clone(proxy);
+    let authority = authority.to_owned();
+    let task = tokio::spawn(async move {
+        p.serve_quic(
+            client,
+            proxy_local,
+            authority,
+            kage_engine::Headers::new(),
+            resolve,
+            io,
+        )
+        .await
+    });
+    (ep, proxy_local, task)
+}
+
+#[tokio::test]
+async fn quic_mitm_forwards_http3_and_relays_other_alpn() {
+    let origin = kage_quic::testing::spawn_origin(|req| {
+        Response::builder()
+            .status(200)
+            .body(Bytes::from(format!("origin saw {}", req.uri.path())))
+            .unwrap()
+    });
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".into(),
+        ..ProxyOptions::default()
+    })
+    .unwrap();
+    let addon = Arc::new(UrlProtoAddon {
+        seen: Mutex::new(Vec::new()),
+    });
+    proxy.add_addon(addon.clone());
+    let authority = format!("localhost:{}", origin.port());
+
+    let (ep, proxy_local, task) = quic_pair(&proxy, &authority);
+    let conn = kage_quic::testing::connect(&ep, proxy_local, "localhost", &[b"h3"])
+        .await
+        .expect("client handshake through the proxy");
+    let (status, body) =
+        kage_quic::testing::h3_get(conn.clone(), &format!("https://{authority}/x")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "origin saw /x");
+    let seen = addon.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [(format!("https://{authority}/x"), "HTTP/3".to_owned())]
+    );
+    conn.close(0u32.into(), b"done");
+    let outcome = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("serve_quic ends with the client")
+        .unwrap();
+    assert!(matches!(outcome, kage_engine::QuicOutcome::Handled));
+
+    // A client that does not offer h3 is handed back for relaying, its datagrams included.
+    let (ep, proxy_local, task) = quic_pair(&proxy, &authority);
+    let _connecting = kage_quic::testing::connect(&ep, proxy_local, "localhost", &[b"hq-interop"]);
+    let outcome = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("serve_quic decides on the first flight")
+        .unwrap();
+    match outcome {
+        kage_engine::QuicOutcome::Opaque { buffered, .. } => assert!(!buffered.is_empty()),
+        kage_engine::QuicOutcome::Handled => panic!("non-h3 QUIC must be relayed"),
+    }
+}
+
+/// One HTTPS GET through the proxy's CONNECT tunnel (HTTP/1.1 inside); returns the body.
+async fn tunneled_get(proxy_addr: SocketAddr, target: &str, ca_pem: &[u8], path: &str) -> String {
+    let (tunnel, head) = connect_tunnel(proxy_addr, target).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let mut cfg = (*tls_client_config_for_ca_pem(ca_pem)).clone();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tls = TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tunnel)
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let resp = sender
+        .send_request(
+            Request::get(path)
+                .header("host", target)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn upstream_h3_policy_upgrades_tcp_clients() {
+    // An origin on one port number: HTTP/3 on UDP, HTTPS/1.1 on TCP advertising it.
+    let h3 = kage_quic::testing::spawn_origin(|req| {
+        Response::builder()
+            .status(200)
+            .body(Bytes::from(format!("h3 {}", req.uri.path())))
+            .unwrap()
+    });
+    let port = h3.port();
+    let (origin_tls, _) = make_self_signed_origin_tls("localhost", &[b"http/1.1"]);
+    let tcp = TcpListener::bind(("127.0.0.1", port)).await.expect("same port on TCP");
+    let acceptor = TlsAcceptor::from(origin_tls);
+    tokio::spawn(async move {
+        while let Ok((s, _)) = tcp.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(s).await else { return };
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .header("alt-svc", format!("h3=\":{port}\"; ma=600"))
+                            .body(Full::new(Bytes::from(format!("tcp {}", req.uri().path()))))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+    let target = format!("127.0.0.1:{port}");
+
+    // alt-svc: TCP until the origin advertises h3, then HTTP/3.
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".into(),
+        upstream_h3: kage_engine::UpstreamH3::AltSvc,
+        ..ProxyOptions::default()
+    })
+    .unwrap();
+    let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
+    let ca = proxy.ca().root_cert_pem().into_bytes();
+    assert_eq!(tunneled_get(proxy_addr, &target, &ca, "/a").await, "tcp /a");
+    assert_eq!(tunneled_get(proxy_addr, &target, &ca, "/b").await, "h3 /b");
+    task.abort();
+
+    // force: HTTP/3 from the first request; off: always TCP.
+    for (policy, want) in [
+        (kage_engine::UpstreamH3::Force, "h3 /c"),
+        (kage_engine::UpstreamH3::Off, "tcp /c"),
+    ] {
+        let proxy = Proxy::new(ProxyOptions {
+            addr: "127.0.0.1:0".into(),
+            upstream_h3: policy,
+            ..ProxyOptions::default()
+        })
+        .unwrap();
+        let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
+        let ca = proxy.ca().root_cert_pem().into_bytes();
+        assert_eq!(tunneled_get(proxy_addr, &target, &ca, "/c").await, want);
+        task.abort();
+    }
+}

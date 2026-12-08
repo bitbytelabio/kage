@@ -17,7 +17,7 @@ use reqwest::{Certificate, Method, Proxy, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{InvalidReplay, ReplayError, ReplayFailure};
-use crate::store::{Traffic, host_only, valid_header_name};
+use crate::store::{StoredFp, Traffic, host_only, valid_header_name};
 
 pub const MAX_REPLAY_BODY: usize = 8 * 1024 * 1024;
 pub const MAX_REPLAY_RESPONSE: usize = 2 * 1024 * 1024;
@@ -128,6 +128,9 @@ pub enum ReplayHttp {
     Http1,
     #[serde(rename = "2")]
     Http2,
+    /// HTTP/3 over QUIC (direct modes, https only).
+    #[serde(rename = "3")]
+    Http3,
 }
 
 /// Approves a persona's login macro before it is sent: given the macro's host and method,
@@ -143,7 +146,8 @@ pub struct ReplayRequest {
     pub apply_rules: bool,
     /// Transport; `apply_rules` forces [`ReplayMode::Proxy`].
     pub mode: ReplayMode,
-    /// HTTP version to offer in raw mode (ALPN, or HTTP/2 prior knowledge over http).
+    /// HTTP version to offer in direct modes (ALPN, HTTP/2 prior knowledge over http, or
+    /// HTTP/3 over QUIC for https).
     pub http_version: Option<ReplayHttp>,
     /// A verbatim HTTP/1 message sent instead of `method`/`headers`/`body` (raw and fingerprint
     /// modes); `url` still names the target it is sent to.
@@ -157,6 +161,9 @@ pub struct ReplayRequest {
     /// Gate of the persona's login macro; without one a refresh-trigger status is returned
     /// as is.
     pub macro_gate: Option<MacroGate>,
+    /// Browser profile id (`kage_engine::browser_profiles`): fingerprint and auto modes send
+    /// with its fingerprint instead of the parent exchange's.
+    pub profile: Option<String>,
     /// The exchange this replay derives from (`exchanges.parent_id`); empty if none.
     pub parent_id: String,
     /// Source tag the replay is attributed to (sent as the proxy password); empty if none.
@@ -180,6 +187,7 @@ impl std::fmt::Debug for ReplayRequest {
             .field("tag", &self.tag)
             .field("origin", &self.origin)
             .field("persona", &self.persona)
+            .field("profile", &self.profile)
             .finish_non_exhaustive()
     }
 }
@@ -725,6 +733,78 @@ type StoredClientFp = kage_engine::ClientFingerprint;
 #[cfg(not(feature = "browser-fingerprint"))]
 type StoredClientFp = std::convert::Infallible;
 
+/// The client fingerprint of a recorded exchange, for display.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FingerprintSummary {
+    pub ja4: String,
+    pub akamai: String,
+    pub quic_ja4: String,
+    /// HTTP/3 SETTINGS as `id=value` pairs joined by commas, GREASE ids shown as `GREASE`.
+    pub h3_settings: String,
+}
+
+/// The SETTINGS of the `h3` client spec in a stored QUIC spec JSON.
+fn h3_settings_text(quic_spec: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(quic_spec) else {
+        return String::new();
+    };
+    let Some(settings) = v.pointer("/h3/settings").and_then(|s| s.as_array()) else {
+        return String::new();
+    };
+    settings
+        .iter()
+        .filter_map(|e| {
+            if let Some(k) = e.get("known") {
+                Some(format!("{}={}", k.get("id")?, k.get("value")?))
+            } else {
+                // The value is random per connection.
+                e.get("grease").map(|_| "GREASE".to_owned())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The response side of a direct replay.
+struct DirectOutcome {
+    status: u16,
+    headers: Vec<(String, String)>,
+    /// Body with transfer and content encodings removed.
+    body: Vec<u8>,
+    /// Response bytes as received (HTTP/1) or synthesized (HTTP/2, HTTP/3).
+    raw: Vec<u8>,
+    truncated: bool,
+    http: ReplayHttp,
+}
+
+impl DirectOutcome {
+    /// A multiplexed response, with `raw` synthesized as `HTTP/<v> <status>` + fields + body.
+    fn multiplexed(
+        http: ReplayHttp,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        truncated: bool,
+    ) -> Self {
+        let v = if http == ReplayHttp::Http3 { "3" } else { "2" };
+        let mut raw = format!("HTTP/{v} {status}\r\n");
+        for (n, val) in &headers {
+            let _ = write!(raw, "{n}: {val}\r\n");
+        }
+        raw.push_str("\r\n");
+        let mut raw = raw.into_bytes();
+        raw.extend_from_slice(&body);
+        Self {
+            status,
+            headers,
+            body,
+            raw,
+            truncated,
+            http,
+        }
+    }
+}
+
 /// The request line, header fields and body of a direct replay as they go on the wire.
 struct WireRequest {
     method: String,
@@ -745,20 +825,59 @@ impl Traffic {
         }
         self.flush();
         let row = self.db.query_row(
-            "SELECT f.id,f.raw_hello,f.ja4,f.h2_spec,f.akamai FROM exchanges e JOIN client_fingerprints f ON f.id=e.fp_id WHERE e.id=?",
+            "SELECT f.id,f.raw_hello,f.ja4,f.h2_spec,f.akamai,f.quic_hello,f.quic_ja4,f.quic_spec FROM exchanges e JOIN client_fingerprints f ON f.id=e.fp_id WHERE e.id=?",
             rusqlite::params![id],
             |r| {
+                let quic_hello = row_bytes(r, 5)?;
                 Ok(kage_engine::ClientFingerprint {
                     id: row_string(r, 0)?,
                     raw_hello: row_bytes(r, 1)?,
                     ja4: row_string(r, 2)?,
                     h2_spec: Some(row_string(r, 3)?).filter(|s| !s.is_empty()),
                     akamai: row_string(r, 4)?,
+                    quic: if quic_hello.is_empty() {
+                        None
+                    } else {
+                        Some(kage_engine::QuicFingerprint {
+                            raw_hello: quic_hello,
+                            ja4: row_string(r, 6)?,
+                            spec: row_string(r, 7)?,
+                        })
+                    },
                 })
             },
         );
         match row {
             Ok(fp) => Ok(Some(fp)),
+            Err(DbError::NoRows) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// The TLS / HTTP-2 / QUIC / HTTP-3 fingerprint summary recorded with exchange `id`.
+    pub fn exchange_fingerprint_summary(
+        &self,
+        id: &str,
+    ) -> crate::error::Result<Option<FingerprintSummary>> {
+        use crate::store::sqlite_pool::{DbError, row_string};
+        if id.is_empty() {
+            return Ok(None);
+        }
+        self.flush();
+        let row = self.db.query_row(
+            "SELECT f.ja4,f.akamai,f.quic_ja4,f.quic_spec FROM exchanges e JOIN client_fingerprints f ON f.id=e.fp_id WHERE e.id=?",
+            rusqlite::params![id],
+            |r| {
+                Ok(FingerprintSummary {
+                    ja4: row_string(r, 0)?,
+                    akamai: row_string(r, 1)?,
+                    quic_ja4: row_string(r, 2)?,
+                    h3_settings: h3_settings_text(&row_string(r, 3)?),
+                })
+            },
+        );
+        match row {
+            Ok(s) => Ok(Some(s)),
             Err(DbError::NoRows) => Ok(None),
             Err(err) => Err(err.into()),
         }
@@ -803,25 +922,26 @@ impl Traffic {
             return Ok((ReplayMode::Proxy, None));
         }
         let https = req.url.trim().to_ascii_lowercase().starts_with("https://");
-        let load = || async {
-            if !https {
-                return None;
+        let profile = match (&req.profile, req.mode) {
+            (Some(id), ReplayMode::Fingerprint | ReplayMode::Auto) if https => {
+                Some(profile_fp(id)?)
             }
-            self.load_fingerprint(&req.parent_id).await
+            _ => None,
         };
-        match req.mode {
-            ReplayMode::Proxy => Ok((ReplayMode::Proxy, None)),
-            ReplayMode::Raw => Ok((ReplayMode::Raw, None)),
-            ReplayMode::Auto => Ok(match load().await {
-                Some(fp) => (ReplayMode::Fingerprint, Some(fp)),
-                None => (ReplayMode::Raw, None),
+        if matches!(req.mode, ReplayMode::Proxy | ReplayMode::Raw) {
+            return Ok((req.mode, None));
+        }
+        let fp = match profile {
+            Some(fp) => Some(fp),
+            None if https => self.load_fingerprint(&req.parent_id).await,
+            None => None,
+        };
+        match (fp, req.mode) {
+            (Some(fp), _) => Ok((ReplayMode::Fingerprint, Some(fp))),
+            (None, ReplayMode::Auto) => Ok((ReplayMode::Raw, None)),
+            (None, _) => Err(ReplayError::FingerprintUnavailable {
+                exchange_id: req.parent_id.clone(),
             }),
-            ReplayMode::Fingerprint => match load().await {
-                Some(fp) => Ok((ReplayMode::Fingerprint, Some(fp))),
-                None => Err(ReplayError::FingerprintUnavailable {
-                    exchange_id: req.parent_id.clone(),
-                }),
-            },
         }
     }
 
@@ -873,6 +993,77 @@ impl Traffic {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let remaining = || {
+            budget
+                .saturating_sub(start.elapsed())
+                .max(Duration::from_millis(1))
+        };
+        let body = &wire.bytes[wire.head_end..];
+        let sent_fp = stored_fp(fp.as_ref(), req.http_version == Some(ReplayHttp::Http3));
+        if req.http_version == Some(ReplayHttp::Http3) {
+            if scheme != "https" {
+                return Err(InvalidReplay::Http3NeedsHttps.into());
+            }
+            let (fields, _) = kage_wire::h1_to_h2_fields(&wire.bytes, &scheme, &authority)
+                .map_err(|e| InvalidReplay::RawRequest {
+                    reason: e.to_string(),
+                })?;
+            let (outcome, ja4) = match &fp {
+                Some(fp) => {
+                    if upstream.is_some() {
+                        return Err(wire_fail(kage_wire::WireError::Dial(
+                            "HTTP/3 cannot go through an upstream proxy".into(),
+                        )));
+                    }
+                    let addrs = kage_wire::resolve_addrs(&ep, req.resolve.as_ref())
+                        .await
+                        .map_err(wire_fail)?;
+                    let host = uri_hostname(&target).to_owned();
+                    let ((status, headers, data, truncated), ja4) =
+                        fp_h3_send(addrs, &host, fp, &fields, body, remaining())
+                            .await
+                            .map_err(|e| fail(ReplayFailure::Wire(e)))?;
+                    (
+                        DirectOutcome::multiplexed(
+                            ReplayHttp::Http3,
+                            status,
+                            headers,
+                            data,
+                            truncated,
+                        ),
+                        ja4,
+                    )
+                }
+                None => {
+                    let conn = kage_wire::dial_quic(
+                        &ep,
+                        req.resolve.as_ref(),
+                        upstream.as_ref(),
+                        false,
+                        budget.min(DIRECT_DIAL_TIMEOUT),
+                    )
+                    .await
+                    .map_err(wire_fail)?;
+                    let r =
+                        kage_wire::send_h3(conn, &fields, body, remaining(), MAX_REPLAY_RESPONSE)
+                            .await
+                            .map_err(wire_fail)?;
+                    (
+                        DirectOutcome::multiplexed(
+                            ReplayHttp::Http3,
+                            r.status,
+                            r.headers,
+                            r.body,
+                            r.truncated,
+                        ),
+                        String::new(),
+                    )
+                }
+            };
+            return Ok(self
+                .direct_result(&req, &wire, &target, mode, start, outcome, ja4, sent_fp)
+                .await);
+        }
         let io = kage_wire::dial(
             &ep,
             req.resolve.as_ref(),
@@ -905,13 +1096,7 @@ impl Traffic {
             (io, want_h2 && fp.is_none())
         };
 
-        let remaining = || {
-            budget
-                .saturating_sub(start.elapsed())
-                .max(Duration::from_millis(1))
-        };
-        let body = &wire.bytes[wire.head_end..];
-        let (status, resp_headers, resp_body, raw_bytes, truncated, http_version) = if h2 {
+        let outcome = if h2 {
             let (fields, _) = kage_wire::h1_to_h2_fields(&wire.bytes, &scheme, &authority)
                 .map_err(|e| InvalidReplay::RawRequest {
                     reason: e.to_string(),
@@ -927,14 +1112,7 @@ impl Traffic {
                     (r.status, r.headers, r.body, r.truncated)
                 }
             };
-            let mut raw = format!("HTTP/2 {status}\r\n");
-            for (n, v) in &headers {
-                let _ = write!(raw, "{n}: {v}\r\n");
-            }
-            raw.push_str("\r\n");
-            let mut raw = raw.into_bytes();
-            raw.extend_from_slice(&data);
-            (status, headers, data, raw, truncated, ReplayHttp::Http2)
+            DirectOutcome::multiplexed(ReplayHttp::Http2, status, headers, data, truncated)
         } else {
             let head_request = wire.method.eq_ignore_ascii_case("HEAD");
             let r = kage_wire::send_h1(
@@ -946,40 +1124,58 @@ impl Traffic {
             )
             .await
             .map_err(wire_fail)?;
-            (
-                r.status,
-                r.headers,
-                r.body,
-                r.raw,
-                r.truncated,
-                ReplayHttp::Http1,
-            )
+            DirectOutcome {
+                status: r.status,
+                headers: r.headers,
+                body: r.body,
+                raw: r.raw,
+                truncated: r.truncated,
+                http: ReplayHttp::Http1,
+            }
         };
-        let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+        Ok(self
+            .direct_result(&req, &wire, &target, mode, start, outcome, ja4, sent_fp)
+            .await)
+    }
 
+    /// Records a direct exchange and builds its result.
+    #[allow(clippy::too_many_arguments)]
+    async fn direct_result(
+        self: &Arc<Self>,
+        req: &ReplayRequest,
+        wire: &WireRequest,
+        target: &Uri,
+        mode: ReplayMode,
+        start: Instant,
+        outcome: DirectOutcome,
+        ja4: String,
+        sent_fp: Option<StoredFp>,
+    ) -> ReplayResult {
+        let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         let exchange_id = self
-            .record_direct(&req, &wire, &target, status, &resp_headers, &resp_body)
+            .record_direct(req, wire, target, &outcome, sent_fp)
             .await;
-        Ok(ReplayResult {
-            status: i32::from(status),
-            headers: resp_headers
+        ReplayResult {
+            status: i32::from(outcome.status),
+            headers: outcome
+                .headers
                 .iter()
                 .map(|(n, v)| ReplayHeader {
                     name: n.clone(),
                     value: v.clone(),
                 })
                 .collect(),
-            raw: String::from_utf8_lossy(&raw_bytes).into_owned(),
+            raw: String::from_utf8_lossy(&outcome.raw).into_owned(),
             duration_ms,
-            truncated,
+            truncated: outcome.truncated,
             recorded: !exchange_id.is_empty(),
-            body: resp_body,
+            body: outcome.body,
             exchange_id,
             mode_used: mode,
-            http_version,
+            http_version: outcome.http,
             ja4,
-            raw_bytes,
-        })
+            raw_bytes: outcome.raw,
+        }
     }
 
     /// Records a direct replay on the blocking pool; returns its id, or `""` when recording
@@ -989,10 +1185,10 @@ impl Traffic {
         req: &ReplayRequest,
         wire: &WireRequest,
         target: &Uri,
-        status: u16,
-        resp_headers: &[(String, String)],
-        resp_body: &[u8],
+        outcome: &DirectOutcome,
+        sent_fp: Option<StoredFp>,
     ) -> String {
+        let (status, resp_headers, resp_body) = (outcome.status, &outcome.headers, &outcome.body);
         let head = &wire.bytes[..wire.head_end];
         let request_headers = kage_wire::http1::split_message(&wire.bytes)
             .map(|(_, fields, _)| {
@@ -1007,8 +1203,15 @@ impl Traffic {
                     .collect()
             })
             .unwrap_or_default();
-        let head_text = String::from_utf8_lossy(head.strip_suffix(b"\r\n").unwrap_or(head))
+        let mut head_text = String::from_utf8_lossy(head.strip_suffix(b"\r\n").unwrap_or(head))
             .replace("\r\n", "\n");
+        if outcome.http == ReplayHttp::Http3 {
+            // History shows the protocol actually spoken: the request line ends in HTTP/3.
+            let line_end = head_text.find('\n').unwrap_or(head_text.len());
+            if let Some(sp) = head_text[..line_end].rfind(' ') {
+                head_text.replace_range(sp + 1..line_end, "HTTP/3");
+            }
+        }
         let origin = if req.origin.is_empty() {
             crate::origin::REPEATER.to_owned()
         } else {
@@ -1029,14 +1232,14 @@ impl Traffic {
                 })
                 .cloned()
                 .collect(),
-            response_body: resp_body.to_vec(),
+            response_body: resp_body.clone(),
             origin,
             tag: req.tag.clone(),
             parent_id: req.parent_id.clone(),
             request_head_raw: Some(head_text),
         };
         let t = Arc::clone(self);
-        match tokio::task::spawn_blocking(move || t.record_raw(exchange)).await {
+        match tokio::task::spawn_blocking(move || t.record_raw_with_fp(exchange, sent_fp)).await {
             Ok(Ok(id)) => id,
             Ok(Err(err)) => {
                 tracing::warn!(err = %err, "[traffic] failed to record a direct replay");
@@ -1152,6 +1355,130 @@ fn build_wire_request(
     })
 }
 
+/// The fingerprint of browser profile `id`.
+#[cfg(feature = "browser-fingerprint")]
+fn profile_fp(id: &str) -> Result<StoredClientFp, ReplayError> {
+    kage_engine::profile_fingerprint(id)
+        .ok_or_else(|| InvalidReplay::UnknownProfile { id: id.to_owned() }.into())
+}
+
+#[cfg(not(feature = "browser-fingerprint"))]
+fn profile_fp(_id: &str) -> Result<StoredClientFp, ReplayError> {
+    Err(InvalidReplay::ProfileNeedsFingerprint.into())
+}
+
+/// Sends a translated request over HTTP/3 with `fp`'s QUIC fingerprint; also returns the QUIC
+/// JA4 presented.
+#[cfg(feature = "browser-fingerprint")]
+async fn fp_h3_send(
+    addrs: Vec<std::net::SocketAddr>,
+    host: &str,
+    fp: &StoredClientFp,
+    fields: &[(Vec<u8>, Vec<u8>)],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(H2Outcome, String), String> {
+    let req = fields_request(fields, body)?;
+    let (parts, data, truncated, ja4) = kage_engine::fingerprinted_h3_send(
+        fp,
+        addrs,
+        host,
+        req,
+        MAX_REPLAY_RESPONSE,
+        true,
+        timeout,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok((decode_parts(&parts, data, truncated, "HTTP/3"), ja4))
+}
+
+#[cfg(not(feature = "browser-fingerprint"))]
+async fn fp_h3_send(
+    _addrs: Vec<std::net::SocketAddr>,
+    _host: &str,
+    fp: &StoredClientFp,
+    _fields: &[(Vec<u8>, Vec<u8>)],
+    _body: &[u8],
+    _timeout: Duration,
+) -> Result<(H2Outcome, String), String> {
+    match *fp {}
+}
+
+/// An `http::Request` from HTTP/2-style fields (pseudo-headers first) and a body.
+#[cfg(feature = "browser-fingerprint")]
+fn fields_request(
+    fields: &[(Vec<u8>, Vec<u8>)],
+    body: &[u8],
+) -> Result<http::Request<bytes::Bytes>, String> {
+    let field = |name: &[u8]| {
+        fields
+            .iter()
+            .find(|(n, _)| n.as_slice() == name)
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .unwrap_or_default()
+    };
+    let uri = format!(
+        "{}://{}{}",
+        field(b":scheme"),
+        field(b":authority"),
+        field(b":path")
+    );
+    let mut b = http::Request::builder()
+        .method(field(b":method").as_str())
+        .uri(uri);
+    for (n, v) in fields.iter().filter(|(n, _)| !n.starts_with(b":")) {
+        b = b.header(n.as_slice(), v.as_slice());
+    }
+    b.body(bytes::Bytes::copy_from_slice(body))
+        .map_err(|e| format!("request: {e}"))
+}
+
+/// Status, fields and decoded body of a fingerprinted multiplexed response.
+#[cfg(feature = "browser-fingerprint")]
+fn decode_parts(
+    parts: &http::response::Parts,
+    data: Vec<u8>,
+    truncated: bool,
+    proto: &str,
+) -> H2Outcome {
+    let headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .map(|(n, v)| {
+            (
+                n.as_str().to_owned(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let mut head = format!("{proto} {}\r\n", parts.status.as_u16()).into_bytes();
+    for (n, v) in &headers {
+        head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
+    }
+    head.extend_from_slice(b"\r\n");
+    let data = kage_wire::http1::decode_body(&head, data);
+    (parts.status.as_u16(), headers, data, truncated)
+}
+
+/// The stored form of the fingerprint a direct replay is sent with (over HTTP/3 the one
+/// QUIC actually presents), linked to its record.
+#[cfg(feature = "browser-fingerprint")]
+fn stored_fp(fp: Option<&StoredClientFp>, h3: bool) -> Option<StoredFp> {
+    let fp = fp?;
+    let sent = if h3 {
+        kage_engine::h3_fingerprint(fp)?
+    } else {
+        fp.clone()
+    };
+    Some(StoredFp::from(sent))
+}
+
+#[cfg(not(feature = "browser-fingerprint"))]
+fn stored_fp(fp: Option<&StoredClientFp>, _h3: bool) -> Option<StoredFp> {
+    fp.map(|fp| match *fp {})
+}
+
 #[cfg(feature = "browser-fingerprint")]
 fn fp_ja4(fp: &StoredClientFp) -> String {
     fp.ja4.clone()
@@ -1193,28 +1520,7 @@ async fn fp_h2_send(
     body: &[u8],
     timeout: Duration,
 ) -> Result<H2Outcome, String> {
-    let field = |name: &[u8]| {
-        fields
-            .iter()
-            .find(|(n, _)| n.as_slice() == name)
-            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
-            .unwrap_or_default()
-    };
-    let uri = format!(
-        "{}://{}{}",
-        field(b":scheme"),
-        field(b":authority"),
-        field(b":path")
-    );
-    let mut b = http::Request::builder()
-        .method(field(b":method").as_str())
-        .uri(uri);
-    for (n, v) in fields.iter().filter(|(n, _)| !n.starts_with(b":")) {
-        b = b.header(n.as_slice(), v.as_slice());
-    }
-    let req = b
-        .body(bytes::Bytes::copy_from_slice(body))
-        .map_err(|e| format!("request: {e}"))?;
+    let req = fields_request(fields, body)?;
     let (parts, data, truncated) = tokio::time::timeout(
         timeout,
         kage_engine::fingerprinted_h2_send(io, fp, req, MAX_REPLAY_RESPONSE),
@@ -1222,23 +1528,7 @@ async fn fp_h2_send(
     .await
     .map_err(|_| "context deadline exceeded".to_owned())?
     .map_err(|e| e.to_string())?;
-    let headers: Vec<(String, String)> = parts
-        .headers
-        .iter()
-        .map(|(n, v)| {
-            (
-                n.as_str().to_owned(),
-                String::from_utf8_lossy(v.as_bytes()).into_owned(),
-            )
-        })
-        .collect();
-    let mut head = format!("HTTP/2 {}\r\n", parts.status.as_u16()).into_bytes();
-    for (n, v) in &headers {
-        head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
-    }
-    head.extend_from_slice(b"\r\n");
-    let data = kage_wire::http1::decode_body(&head, data);
-    Ok((parts.status.as_u16(), headers, data, truncated))
+    Ok(decode_parts(&parts, data, truncated, "HTTP/2"))
 }
 
 #[cfg(not(feature = "browser-fingerprint"))]

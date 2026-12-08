@@ -56,7 +56,10 @@ uuid = { workspace = true, features = ["v4"] }
 zstd = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["net", "socket"] }
+nix = { workspace = true, features = ["net", "socket", "uio"] }
+
+[dev-dependencies]
+kage-quic = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

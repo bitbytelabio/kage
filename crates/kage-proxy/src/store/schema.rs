@@ -257,5 +257,39 @@ fn ensure_exchanges_meta_columns(conn: &PooledConn) -> Result<(), DbError> {
          );\n\
          DELETE FROM client_fingerprints WHERE id NOT IN (SELECT fp_id FROM exchanges WHERE fp_id<>'');",
     )?;
+    ensure_fingerprint_quic_columns(conn)
+}
+
+/// Adds the QUIC columns (hello, JA4, spec JSON) to a `client_fingerprints` table created
+/// before HTTP/3 support.
+fn ensure_fingerprint_quic_columns(conn: &PooledConn) -> Result<(), DbError> {
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = conn
+            .conn_ref()
+            .prepare("PRAGMA table_info(client_fingerprints)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            existing.insert(row_string(r, 1)?);
+        }
+    }
+    for (name, ddl) in [
+        (
+            "quic_hello",
+            "ALTER TABLE client_fingerprints ADD COLUMN quic_hello BLOB NOT NULL DEFAULT x''",
+        ),
+        (
+            "quic_ja4",
+            "ALTER TABLE client_fingerprints ADD COLUMN quic_ja4 TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "quic_spec",
+            "ALTER TABLE client_fingerprints ADD COLUMN quic_spec TEXT NOT NULL DEFAULT ''",
+        ),
+    ] {
+        if !existing.contains(name) {
+            conn.exec_batch(ddl)?;
+        }
+    }
     Ok(())
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use http::uri::{Authority, PathAndQuery, Scheme};
 use http::{HeaderName, HeaderValue, Method, Request, Response, Uri, Version};
-use hyper::body::{Body as HyperBody, Incoming};
+use hyper::body::Body as HyperBody;
 use hyper_util::rt::TokioIo;
 use tokio_rustls::TlsConnector;
 
@@ -20,8 +20,8 @@ use crate::upstream::{
 };
 use kage_http::canonical_key;
 
-pub(super) fn build_flow_request(
-    req: &Request<Incoming>,
+pub(super) fn build_flow_request<B>(
+    req: &Request<B>,
     default_scheme: &str,
     fallback_host: &str,
 ) -> FlowRequest {
@@ -87,11 +87,14 @@ fn absolute_uri(uri: &Uri, scheme: &str, hosts: [&str; 2]) -> Uri {
     Uri::from_parts(parts).unwrap_or_else(|_| uri.clone())
 }
 
+/// `version` is the upstream version: HTTP/2 and HTTP/3 get an absolute URI and no
+/// connection-specific headers; anything else is built as HTTP/1.1.
 pub(super) fn build_outgoing_request(
     req: &FlowRequest,
     body: HttpBody,
-    use_h2: bool,
+    version: Version,
 ) -> Result<Request<HttpBody>, ProxyError> {
+    let use_h2 = matches!(version, Version::HTTP_2 | Version::HTTP_3);
     let method = Method::from_bytes(req.method.as_bytes())
         .map_err(|e| ProxyError::Other(format!("invalid method: {e}")))?;
 
@@ -119,11 +122,7 @@ pub(super) fn build_outgoing_request(
     };
 
     let mut builder = Request::builder().method(method).uri(uri);
-    if use_h2 {
-        builder = builder.version(Version::HTTP_2);
-    } else {
-        builder = builder.version(Version::HTTP_11);
-    }
+    builder = builder.version(if use_h2 { version } else { Version::HTTP_11 });
 
     let mut out_req = builder
         .body(body)
@@ -204,7 +203,8 @@ pub(super) fn build_outgoing_request(
         headers.insert(http::header::CONTENT_LENGTH, cl);
     }
     if use_h2 {
-        // HTTP/2 forbids connection-specific headers (RFC 9113 §8.2.2).
+        // HTTP/2 and HTTP/3 forbid connection-specific headers (RFC 9113 §8.2.2, RFC 9114
+        // §4.2).
         let te_trailers = headers
             .get_all(http::header::TE)
             .iter()
@@ -226,6 +226,14 @@ pub(super) async fn send_on_transport(
 ) -> Result<Response<RecvBody>, ProxyError> {
     let is_head = flow_req.method.eq_ignore_ascii_case("HEAD");
     let resp = match transport {
+        UpstreamTransport::H3(up) => {
+            let sender = up.sender().await?;
+            return sender
+                .send(outgoing_req)
+                .await
+                .map(|r| r.map(RecvBody::H3))
+                .map_err(|e| ProxyError::UpstreamDial(format!("http/3 upstream: {e}")));
+        }
         #[cfg(feature = "browser-fingerprint")]
         UpstreamTransport::MitmH2Mirror(sender) => {
             return crate::fingerprint::h2client::send_request(sender, outgoing_req).await;

@@ -618,14 +618,7 @@ const LENIENT_STD_BASE64: base64::engine::GeneralPurpose = base64::engine::Gener
 /// (`ClientFingerprint::id`).
 #[cfg(feature = "browser-fingerprint")]
 fn flow_fingerprint(flow: &Flow) -> Option<StoredFp> {
-    let fp = flow.conn_context.client_fingerprint()?;
-    Some(StoredFp {
-        id: fp.id,
-        ja4: fp.ja4,
-        akamai: fp.akamai,
-        raw_hello: fp.raw_hello,
-        h2_spec: fp.h2_spec.unwrap_or_default(),
-    })
+    flow.conn_context.client_fingerprint().map(StoredFp::from)
 }
 
 #[cfg(not(feature = "browser-fingerprint"))]

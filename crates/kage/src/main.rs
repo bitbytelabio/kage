@@ -1,5 +1,7 @@
 //! `kage`: run the capture proxy standalone and read what it recorded.
 
+#[cfg(feature = "browser-fingerprint")]
+mod fp;
 mod graphql;
 mod grpc;
 mod intruder;
@@ -57,6 +59,9 @@ enum Cmd {
     Grpc(grpc::GrpcArgs),
     /// Introspect, fingerprint and query GraphQL endpoints.
     Graphql(graphql::GraphqlArgs),
+    /// Capture browser fingerprint profiles and send as a browser.
+    #[cfg(feature = "browser-fingerprint")]
+    Fp(fp::FpArgs),
 }
 
 #[derive(clap::Args)]
@@ -70,13 +75,25 @@ struct ProxyArgs {
     /// Also listen for SOCKS5 CONNECT on this address.
     #[arg(long)]
     socks5: Option<String>,
-    /// Enable SOCKS5 UDP ASSOCIATE (needs --socks5).
+    /// Enable SOCKS5 UDP ASSOCIATE (needs --socks5) (QUIC to any port is intercepted as HTTP/3).
     #[arg(long, requires = "socks5")]
     socks5_udp: bool,
     /// Also listen for transparently redirected TCP (`SO_ORIGINAL_DST`) on this address.
     #[cfg(target_os = "linux")]
     #[arg(long)]
     transparent: Option<String>,
+    /// Also listen for TPROXY-redirected UDP on this address; QUIC is intercepted as HTTP/3.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "ADDR")]
+    transparent_udp: Option<String>,
+    /// Send HTTP/1 and HTTP/2 clients' requests upstream over HTTP/3: `alt-svc` once the
+    /// origin advertised it, `force` for every https origin (TCP when QUIC fails).
+    #[arg(long, value_enum, default_value_t = UpstreamH3Arg::Off)]
+    upstream_h3: UpstreamH3Arg,
+    /// Reverse QUIC listener: `LISTEN=URL` serves HTTP/3 on the UDP address LISTEN as the
+    /// https origin URL, recording every exchange.
+    #[arg(long, value_name = "LISTEN=URL")]
+    quic_reverse: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -121,7 +138,7 @@ fn main() -> ExitCode {
     }
 }
 
-type CliResult = Result<(), Box<dyn std::error::Error>>;
+pub(crate) type CliResult = Result<(), Box<dyn std::error::Error>>;
 
 async fn run(cli: Cli) -> CliResult {
     match cli.cmd {
@@ -161,11 +178,26 @@ async fn run(cli: Cli) -> CliResult {
         Cmd::Intruder(args) => intruder::run(&cli.data, args).await,
         Cmd::Grpc(args) => grpc::run(args).await,
         Cmd::Graphql(args) => graphql::run(args).await,
+        #[cfg(feature = "browser-fingerprint")]
+        Cmd::Fp(args) => fp::run(&cli.data, args).await,
     }
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum UpstreamH3Arg {
+    Off,
+    AltSvc,
+    Force,
+}
+
 async fn proxy(data: &Path, args: ProxyArgs) -> CliResult {
-    let tr = Traffic::open(data, TrafficOptions::new(args.listen))?;
+    let mut opts = TrafficOptions::new(args.listen);
+    opts.upstream_h3 = match args.upstream_h3 {
+        UpstreamH3Arg::Off => kage_engine::UpstreamH3::Off,
+        UpstreamH3Arg::AltSvc => kage_engine::UpstreamH3::AltSvc,
+        UpstreamH3Arg::Force => kage_engine::UpstreamH3::Force,
+    };
+    let tr = Traffic::open(data, opts)?;
     if let Some(up) = &args.upstream {
         tr.set_upstream_proxy(up)?;
     }
@@ -189,6 +221,28 @@ async fn proxy(data: &Path, args: ProxyArgs) -> CliResult {
             })
             .await?;
         eprintln!("transparent TCP listening on {bound}");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(addr) = args.transparent_udp {
+        let bound = tr
+            .start_transparent_udp(kage_proxy::TransparentUdpConfig {
+                addr,
+                ..kage_proxy::TransparentUdpConfig::default()
+            })
+            .await?;
+        eprintln!("transparent UDP listening on {bound}");
+    }
+    if let Some(spec) = args.quic_reverse {
+        let (listen, url) = spec
+            .split_once('=')
+            .ok_or("--quic-reverse takes LISTEN=URL")?;
+        let bound = tr
+            .start_quic_reverse(kage_proxy::QuicReverseConfig {
+                listen: listen.to_owned(),
+                target: url.to_owned(),
+            })
+            .await?;
+        eprintln!("QUIC reverse listening on {bound} → {url}");
     }
     eprintln!("listening on {}", tr.proxy_addr());
     let serve = Arc::clone(&tr);

@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 pub use endpoint::{Endpoint, Scheme};
 pub use send::{
-    H1Response, H2Response, connect_tcp, dial, h1_to_h2_fields, send_h1, send_h2, tls_rustls,
+    H1Response, H2Response, connect_tcp, dial, dial_quic, h1_to_h2_fields, resolve_addrs, send_h1,
+    send_h2, send_h3, tls_rustls,
 };
 
 /// Resolves a host and port to the only addresses a connection may use (a scope gate); the

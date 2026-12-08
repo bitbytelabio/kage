@@ -24,7 +24,7 @@ pub use encoding::{decode_body, index_body};
 pub use error::{
     BoxError, CleanupError, Error, HarError, HookError, InvalidReplay, ProxyUrlError,
     RawCaptureError, RecordError, RecordStep, ReplayError, ReplayFailure, Result,
-    TransparentTcpError,
+    TransparentTcpError, TransparentUdpError,
 };
 pub use export::archive::{ArchiveExchange, ArchiveSnapshot};
 pub use export::har::{
@@ -38,7 +38,9 @@ pub use intercept::{
     Intercept, InterceptConfig, InterceptEdit, InterceptError, InterceptItem, InterceptPhase,
     InterceptSource,
 };
+pub use kage_engine::UpstreamH3;
 pub use kage_wire::Resolve;
+pub use listener::quic_reverse::{DEFAULT_QUIC_REVERSE_IDLE, QuicReverseConfig};
 pub use listener::raw_tcp::{RawTcpCapture, RawTcpFilter, RawTcpStream};
 pub use listener::raw_udp::{RawUdpCapture, RawUdpDatagram, RawUdpFilter};
 pub use listener::socks5::{
@@ -49,6 +51,7 @@ pub use listener::socks5::{
     DEFAULT_SOCKS5_UDP_MAX_DATAGRAMS, OnRecordTcpFn, OnRecordUdpFn, Socks5Config,
 };
 pub use listener::socks5_udp::{Socks5UdpError, build_socks5_udp_packet, parse_socks5_udp_header};
+pub use listener::transparent_udp::{DEFAULT_TRANSPARENT_UDP_ADDR, TransparentUdpConfig};
 pub use listener::transparent::{
     DEFAULT_TRANSPARENT_TCP_ADDR, OrigDstFn, TransparentTcpConfig, is_self_redirect,
     parse_original_dst_ipv4,
@@ -60,7 +63,8 @@ pub use net::{
 };
 pub use pace::{NoopPacer, PACE_WAIT_MAX, PaceGuard, Pacer};
 pub use repeater::{
-    MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroGate, REPLAY_NONCE_HEADER,
+    FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroGate,
+    REPLAY_NONCE_HEADER,
     ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, ReplayResult,
 };
 pub use rewrite::flow::{RewriteStats, SnapTable};

@@ -29,6 +29,8 @@ pub(crate) const EXT_PRE_SHARED_KEY: u16 = 0x0029;
 pub(crate) const EXT_EARLY_DATA: u16 = 0x002a;
 pub(crate) const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 pub(crate) const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 0x002d;
+pub(crate) const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
+pub(crate) const EXT_QUIC_TRANSPORT_PARAMETERS_LEGACY: u16 = 0xffa5;
 pub(crate) const EXT_POST_HANDSHAKE_AUTH: u16 = 0x0031;
 pub(crate) const EXT_KEY_SHARE: u16 = 0x0033;
 pub(crate) const EXT_ALPS_OLD: u16 = 0x4469;
@@ -56,6 +58,8 @@ const KNOWN_EXTENSIONS: &[u16] = &[
     EXT_EARLY_DATA,
     EXT_SUPPORTED_VERSIONS,
     EXT_PSK_KEY_EXCHANGE_MODES,
+    EXT_QUIC_TRANSPORT_PARAMETERS,
+    EXT_QUIC_TRANSPORT_PARAMETERS_LEGACY,
     EXT_POST_HANDSHAKE_AUTH,
     EXT_KEY_SHARE,
     EXT_ALPS_OLD,
@@ -92,6 +96,8 @@ pub(crate) struct HelloSpec {
     pub psk_modes: Vec<u8>,
     /// `trust_anchors` payload without its outer 16-bit length.
     pub trust_anchors: Option<Vec<u8>>,
+    /// Raw QUIC transport parameters extension payload (QUIC hellos only).
+    pub quic_transport_params: Option<Vec<u8>>,
 }
 
 impl HelloSpec {
@@ -174,6 +180,9 @@ impl HelloSpec {
                 self.psk_modes = r.take(len)?.to_vec();
             }
             EXT_TRUST_ANCHORS => self.trust_anchors = Some(r.vec16()?.to_vec()),
+            EXT_QUIC_TRANSPORT_PARAMETERS | EXT_QUIC_TRANSPORT_PARAMETERS_LEGACY => {
+                self.quic_transport_params = Some(data.to_vec());
+            }
             _ => {}
         }
         Some(())
@@ -239,6 +248,16 @@ impl HelloSpec {
 
     /// FoxIO JA4 (TCP) of this hello.
     pub(crate) fn ja4(&self) -> String {
+        self.ja4_with('t')
+    }
+
+    /// FoxIO JA4 (QUIC, `q` prefix) of this hello.
+    pub(crate) fn ja4_quic(&self) -> String {
+        self.ja4_with('q')
+    }
+
+    /// FoxIO JA4 with the transport prefix `transport` (`t` TCP, `q` QUIC, `d` DTLS).
+    pub(crate) fn ja4_with(&self, transport: char) -> String {
         let version = match self.max_version() {
             0x0304 => "13",
             0x0303 => "12",
@@ -310,7 +329,7 @@ impl HelloSpec {
             sha256_12(&c_input)
         };
         format!(
-            "t{version}{sni}{:02}{:02}{alpn}_{ja4_b}_{ja4_c}",
+            "{transport}{version}{sni}{:02}{:02}{alpn}_{ja4_b}_{ja4_c}",
             ciphers.len().min(99),
             exts.len().min(99)
         )

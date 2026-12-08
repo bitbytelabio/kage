@@ -39,6 +39,9 @@ pub(crate) struct GrpcArgs {
     /// Request timeout in seconds.
     #[arg(long, global = true, default_value_t = 30)]
     timeout: u64,
+    /// Send over HTTP/3 (QUIC; https endpoints only) instead of the wire's default version.
+    #[arg(long, global = true)]
+    http3: bool,
     /// Verify the server certificate (off: pentest targets use self-signed ones).
     #[arg(long, global = true)]
     verify_certificates: bool,
@@ -149,7 +152,12 @@ async fn exec(args: GrpcArgs) -> Result<Value, String> {
             timeout,
             verify_certificates: args.verify_certificates,
         };
-        let conn = Connection::open(&cfg, &endpoint, wire.http_version()).await?;
+        let version = if args.http3 {
+            kage_api::http::Version::Http3
+        } else {
+            wire.http_version()
+        };
+        let conn = Connection::open(&cfg, &endpoint, version).await?;
         Some(Target {
             endpoint,
             wire,

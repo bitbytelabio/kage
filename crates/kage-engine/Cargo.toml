@@ -9,7 +9,7 @@ description = "kage proxy engine: MITM HTTP/HTTPS/WebSocket interception and cer
 
 [features]
 # Upstream TLS/HTTP-2 mirrors the client's own ClientHello and HTTP/2 preface (BoringSSL + http2).
-browser-fingerprint = ["dep:btls", "dep:tokio-btls", "dep:http2", "dep:brotli-decompressor", "dep:flate2", "dep:loona-hpack", "dep:serde", "dep:serde_json"]
+browser-fingerprint = ["dep:btls", "dep:tokio-btls", "dep:http2", "dep:brotli-decompressor", "dep:flate2", "dep:loona-hpack", "dep:serde", "dep:serde_json", "dep:hex", "dep:tokio-util", "dep:zstd"]
 
 [dependencies]
 aws-lc-rs = { workspace = true }
@@ -19,8 +19,13 @@ btls = { workspace = true, optional = true }
 bytes = { workspace = true }
 kage-http = { workspace = true }
 kage-scope = { workspace = true }
+kage-quic = { workspace = true }
+quinn = { workspace = true }
+quinn-proto = { workspace = true }
 flate2 = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
 futures-util = { workspace = true }
+hex = { workspace = true, features = ["serde"], optional = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 http2 = { workspace = true, optional = true, features = ["unstable"] }
@@ -42,6 +47,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-mu
 tokio-btls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs", "logging", "tls12"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "tokio-rustls"] }
+tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
@@ -52,3 +58,4 @@ workspace = true
 
 [dev-dependencies]
 serde_json = { workspace = true }
+kage-quic = { workspace = true, features = ["testing"] }

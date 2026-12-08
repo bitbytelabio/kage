@@ -110,6 +110,15 @@ pub struct ConnContext {
     /// The client's HTTP/2 preface as `H2Spec` JSON and its akamai string.
     #[cfg(feature = "browser-fingerprint")]
     pub(crate) client_h2: OnceLock<(String, String)>,
+    /// The client's QUIC first flight on a QUIC MITM connection.
+    #[cfg(feature = "browser-fingerprint")]
+    pub(crate) client_quic: OnceLock<QuicCapture>,
+    /// The client's HTTP/3 connection start as `ClientSpec` JSON.
+    #[cfg(feature = "browser-fingerprint")]
+    pub(crate) client_h3: OnceLock<String>,
+    /// Dump target of a QUIC client (`KAGE_FP_DUMP_DIR`).
+    #[cfg(feature = "browser-fingerprint")]
+    pub(crate) quic_dump: OnceLock<crate::fingerprint::Dump>,
     /// Set for connections served by `Proxy::serve_tunnel`: how to dial the tunnel's target
     /// again through its front end.
     pub(crate) tunnel_dial: OnceLock<TunnelDial>,
@@ -123,6 +132,18 @@ pub(crate) struct HelloCapture {
     pub(crate) ja4: String,
     /// `HelloSpec::identity` of the hello.
     pub(crate) identity: String,
+}
+
+/// The client's QUIC hello and transport-level fingerprint.
+#[cfg(feature = "browser-fingerprint")]
+#[derive(Debug)]
+pub(crate) struct QuicCapture {
+    /// The ClientHello handshake message from the client's CRYPTO frames.
+    pub(crate) raw_hello: Vec<u8>,
+    pub(crate) ja4: String,
+    pub(crate) identity: String,
+    pub(crate) hello: crate::fingerprint::hello::HelloSpec,
+    pub(crate) spec: crate::fingerprint::quicspec::QuicSpec,
 }
 
 /// A tunnel's re-dial through its front end (`Proxy::serve_tunnel`).
@@ -147,6 +168,12 @@ impl ConnContext {
             client_hello_raw: OnceLock::new(),
             #[cfg(feature = "browser-fingerprint")]
             client_h2: OnceLock::new(),
+            #[cfg(feature = "browser-fingerprint")]
+            client_quic: OnceLock::new(),
+            #[cfg(feature = "browser-fingerprint")]
+            client_h3: OnceLock::new(),
+            #[cfg(feature = "browser-fingerprint")]
+            quic_dump: OnceLock::new(),
             tunnel_dial: OnceLock::new(),
         }
     }
@@ -164,25 +191,46 @@ impl ConnContext {
         self.client_hello.get()
     }
 
-    /// The client's TLS (and, once seen, HTTP/2) fingerprint on a MITM connection; `None`
-    /// until its ClientHello was parsed.
+    /// The client's TLS (and, once seen, HTTP/2) and QUIC (and HTTP/3) fingerprint on a MITM
+    /// connection; `None` until a ClientHello was parsed. A QUIC-only client has an empty
+    /// `raw_hello` and `ja4`.
     #[cfg(feature = "browser-fingerprint")]
     pub fn client_fingerprint(&self) -> Option<crate::ClientFingerprint> {
-        let hello = self.client_hello_raw.get()?;
+        let hello = self.client_hello_raw.get();
+        let quic = self.client_quic.get();
+        if hello.is_none() && quic.is_none() {
+            return None;
+        }
         let (h2_spec, akamai) = match self.client_h2.get() {
             Some((spec, akamai)) => (Some(spec.clone()), akamai.clone()),
             None => (None, String::new()),
         };
-        let mut key = Vec::with_capacity(hello.identity.len() + 1 + h2_spec.as_ref().map_or(0, String::len));
-        key.extend_from_slice(hello.identity.as_bytes());
+        let quic_fp = quic.map(|q| {
+            let h3: Option<serde_json::Value> = self
+                .client_h3
+                .get()
+                .and_then(|s| serde_json::from_str(s).ok());
+            crate::QuicFingerprint {
+                raw_hello: q.raw_hello.clone(),
+                ja4: q.ja4.clone(),
+                spec: serde_json::json!({ "spec": q.spec, "h3": h3 }).to_string(),
+            }
+        });
+        let mut key = Vec::new();
+        key.extend_from_slice(hello.map_or("", |h| h.identity.as_str()).as_bytes());
         key.push(0);
         key.extend_from_slice(h2_spec.as_deref().unwrap_or("").as_bytes());
+        key.push(0);
+        key.extend_from_slice(quic.map_or("", |q| q.identity.as_str()).as_bytes());
+        key.push(0);
+        key.extend_from_slice(quic_fp.as_ref().map_or("", |q| q.spec.as_str()).as_bytes());
         Some(crate::ClientFingerprint {
             id: crate::fingerprint::hello::sha256_hex(&key),
-            raw_hello: hello.raw.clone(),
-            ja4: hello.ja4.clone(),
+            raw_hello: hello.map(|h| h.raw.clone()).unwrap_or_default(),
+            ja4: hello.map(|h| h.ja4.clone()).unwrap_or_default(),
             h2_spec,
             akamai,
+            quic: quic_fp,
         })
     }
 

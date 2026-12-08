@@ -71,7 +71,8 @@ pub(super) fn build_client_response(
     let status =
         StatusCode::from_u16(resp.status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 
-    if resp.close && client_version != Version::HTTP_2 {
+    let multiplexed = matches!(client_version, Version::HTTP_2 | Version::HTTP_3);
+    if resp.close && !multiplexed {
         resp.header.set("Connection", b"close".to_vec());
     }
 
@@ -111,7 +112,7 @@ pub(super) fn build_client_response(
 
     let out_headers = out.headers_mut();
     for (k, vs) in resp.header.iter() {
-        if client_version == Version::HTTP_2
+        if multiplexed
             && (k.eq_ignore_ascii_case("Connection")
                 || k.eq_ignore_ascii_case("Keep-Alive")
                 || k.eq_ignore_ascii_case("Transfer-Encoding")

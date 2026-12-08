@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use http::{Request, Response, StatusCode, Version};
-use hyper::body::Incoming;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::addon::{Addon, BodyStream};
@@ -55,6 +55,8 @@ pub(crate) struct ProxyCore {
     pub upstream_proxy: std::sync::RwLock<Option<crate::upstream::UpstreamProxyFn>>,
     pub static_upstream: Option<url::Url>,
     pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
+    pub upstream_h3: std::sync::RwLock<crate::UpstreamH3>,
+    pub alt_svc: crate::altsvc::AltSvcCache,
 }
 
 impl ProxyCore {
@@ -86,6 +88,10 @@ impl ProxyCore {
             Some(d) => (d.0)().await,
             None => self.dial(proxy_url, target_addr).await,
         }
+    }
+
+    pub(crate) fn upstream_h3(&self) -> crate::UpstreamH3 {
+        *self.upstream_h3.read().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn addons_snapshot(&self) -> Vec<Arc<dyn Addon>> {
@@ -141,16 +147,52 @@ pub(crate) enum UpstreamTransport {
     /// MITM TLS HTTP/2 through the `http2` client that mirrors the client's HTTP/2 preface.
     #[cfg(feature = "browser-fingerprint")]
     MitmH2Mirror(http2::client::SendRequest<bytes::Bytes>),
+    /// HTTP/3 over QUIC, redialed once when the connection closed.
+    H3(Arc<H3Upstream>),
 }
 
 impl UpstreamTransport {
-    fn is_h2(&self) -> bool {
+    /// The upstream version requests on this transport are built for.
+    fn version(&self) -> Version {
         match self {
-            Self::MitmH2(_) => true,
+            Self::MitmH2(_) => Version::HTTP_2,
             #[cfg(feature = "browser-fingerprint")]
-            Self::MitmH2Mirror(_) => true,
-            Self::PlainHttp(_) | Self::MitmH1(_) => false,
+            Self::MitmH2Mirror(_) => Version::HTTP_2,
+            Self::H3(_) => Version::HTTP_3,
+            Self::PlainHttp(_) | Self::MitmH1(_) => Version::HTTP_11,
         }
+    }
+}
+
+/// Dials a fresh HTTP/3 upstream connection.
+pub(crate) type H3DialFn =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<kage_quic::h3::SendRequest, ProxyError>> + Send + Sync>;
+
+/// An HTTP/3 upstream: the live sender plus how to dial another one.
+pub(crate) struct H3Upstream {
+    pub(crate) sender: AsyncMutex<Option<kage_quic::h3::SendRequest>>,
+    pub(crate) dial: H3DialFn,
+}
+
+impl H3Upstream {
+    pub(crate) fn new(sender: kage_quic::h3::SendRequest, dial: H3DialFn) -> Self {
+        Self {
+            sender: AsyncMutex::new(Some(sender)),
+            dial,
+        }
+    }
+
+    /// The live sender, redialed once when the connection closed.
+    pub(crate) async fn sender(&self) -> Result<kage_quic::h3::SendRequest, ProxyError> {
+        let mut guard = self.sender.lock().await;
+        if let Some(s) = guard.as_ref()
+            && !s.is_closed()
+        {
+            return Ok(s.clone());
+        }
+        let fresh = (self.dial)().await?;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
     }
 }
 
@@ -174,7 +216,7 @@ pub(crate) async fn forward_flow(
     transport: UpstreamTransport,
     default_scheme: &str,
     fallback_host: &str,
-    req: Request<Incoming>,
+    req: Request<RecvBody>,
 ) -> Response<HttpBody> {
     let client_version = req.version();
     let flow_req = build_flow_request(&req, default_scheme, fallback_host);
@@ -202,7 +244,6 @@ pub(crate) async fn forward_flow(
     }
 
     // 2. Buffer request body up to exact StreamLargeBodies (5 MiB) threshold.
-    let incoming_body = RecvBody::Hyper(incoming_body);
     let mut req_body_stream: Option<BodyStream> = None;
     let mut buffered_req_body: Option<Vec<u8>> = None;
 
@@ -282,9 +323,14 @@ pub(crate) async fn forward_flow(
         || flow.request.url.scheme() != orig_scheme.as_ref();
 
     let is_head = flow.request.method.eq_ignore_ascii_case("HEAD");
-    let use_h2 = !use_separate && transport.is_h2();
+    let version = if use_separate {
+        Version::HTTP_11
+    } else {
+        transport.version()
+    };
+    let use_h2 = version != Version::HTTP_11;
 
-    let outgoing_req = match build_outgoing_request(&flow.request, outgoing_body, use_h2) {
+    let outgoing_req = match build_outgoing_request(&flow.request, outgoing_body, version) {
         Ok(mut r) => {
             if !use_h2 {
                 r.extensions_mut().extend(client_extensions);
@@ -316,13 +362,26 @@ pub(crate) async fn forward_flow(
     };
 
     // 6. Populate FlowResponse and run Responseheaders hook.
+    if core.upstream_h3() != crate::UpstreamH3::Off
+        && flow.request.url.scheme_str() == Some("https")
+    {
+        let authority = crate::altsvc::key(
+            crate::detect::uri_hostname(&flow.request.url),
+            flow.request.url.port_u16().unwrap_or(443),
+        );
+        for v in proxy_res.headers().get_all(http::header::ALT_SVC) {
+            if let Ok(v) = v.to_str() {
+                core.alt_svc.learn(&authority, v);
+            }
+        }
+    }
     let upstream_close = is_upstream_close(&proxy_res);
     let mut resp_headers = Headers::from_http_headers(proxy_res.headers());
     // When an HTTP/1.1 upstream signals `Connection: close`, record `flow_resp.close = true`
     // and strip the `"close"` token from `resp_headers` (removing the header if empty) so
     // addons/recordings see the connection-independent headers, while
     // `build_client_response` still emits `Connection: close` to the client via `resp.close`.
-    if upstream_close && proxy_res.version() != Version::HTTP_2 {
+    if upstream_close && !matches!(proxy_res.version(), Version::HTTP_2 | Version::HTTP_3) {
         strip_connection_close_header(&mut resp_headers);
     }
     let status_code = proxy_res.status().as_u16();

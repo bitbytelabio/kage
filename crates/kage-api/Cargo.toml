@@ -9,6 +9,8 @@ description = "API clients for pentesting: gRPC (reflection, protobuf, gRPC-Web,
 
 [dependencies]
 kage-engine = { workspace = true }
+kage-quic = { workspace = true }
+http-body = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "rt", "macros", "sync"] }
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio"] }
@@ -34,6 +36,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "tim
 tonic = { workspace = true }
 tonic-reflection = { workspace = true }
 tonic-web = { workspace = true }
+kage-quic = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

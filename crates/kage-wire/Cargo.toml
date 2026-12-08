@@ -6,12 +6,13 @@ rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 license = "AGPL-3.0-only"
-description = "Byte-faithful HTTP/1.1 and HTTP/2 wire client: dial, TLS, verbatim send, response reading"
+description = "Byte-faithful HTTP/1.1, HTTP/2 and HTTP/3 wire client: dial, TLS, verbatim send, response reading"
 
 [dependencies]
 brotli-decompressor = { workspace = true }
 flate2 = { workspace = true }
 kage-engine = { workspace = true }
+kage-quic = { workspace = true }
 loona-hpack = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
@@ -20,3 +21,8 @@ url = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+bytes = { workspace = true }
+http = { workspace = true }
+kage-quic = { workspace = true, features = ["testing"] }

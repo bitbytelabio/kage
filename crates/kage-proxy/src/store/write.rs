@@ -54,6 +54,31 @@ pub(crate) struct StoredFp {
     pub akamai: String,
     pub raw_hello: Vec<u8>,
     pub h2_spec: String,
+    /// QUIC ClientHello handshake message; empty for TCP clients.
+    pub quic_hello: Vec<u8>,
+    pub quic_ja4: String,
+    /// JSON `{"spec": QuicSpec, "h3": ClientSpec | null}`; empty for TCP clients.
+    pub quic_spec: String,
+}
+
+#[cfg(feature = "browser-fingerprint")]
+impl From<kage_engine::ClientFingerprint> for StoredFp {
+    fn from(fp: kage_engine::ClientFingerprint) -> Self {
+        let (quic_hello, quic_ja4, quic_spec) = match fp.quic {
+            Some(q) => (q.raw_hello, q.ja4, q.spec),
+            None => Default::default(),
+        };
+        Self {
+            id: fp.id,
+            ja4: fp.ja4,
+            akamai: fp.akamai,
+            raw_hello: fp.raw_hello,
+            h2_spec: fp.h2_spec.unwrap_or_default(),
+            quic_hello,
+            quic_ja4,
+            quic_spec,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -535,8 +560,18 @@ fn write_fingerprint(tx: &mut TxGuard, meta: &RecordMeta, ts: i64) -> Result<(),
         return Ok(());
     };
     tx.exec(
-        "INSERT OR IGNORE INTO client_fingerprints(id,ja4,akamai,raw_hello,h2_spec,first_ts) VALUES(?,?,?,?,?,?)",
-        params![fp.id, fp.ja4, fp.akamai, fp.raw_hello, fp.h2_spec, ts],
+        "INSERT OR IGNORE INTO client_fingerprints(id,ja4,akamai,raw_hello,h2_spec,quic_hello,quic_ja4,quic_spec,first_ts) VALUES(?,?,?,?,?,?,?,?,?)",
+        params![
+            fp.id,
+            fp.ja4,
+            fp.akamai,
+            fp.raw_hello,
+            fp.h2_spec,
+            fp.quic_hello,
+            fp.quic_ja4,
+            fp.quic_spec,
+            ts
+        ],
     )
     .map_err(RecordError::at(RecordStep::WriteIndex))?;
     Ok(())

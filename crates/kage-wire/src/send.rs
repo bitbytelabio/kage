@@ -1,5 +1,5 @@
 //! One-shot exchanges: dial (scope-gated, optionally through an upstream proxy), TLS, and a
-//! verbatim HTTP/1.1 or single-stream HTTP/2 request.
+//! verbatim HTTP/1.1, single-stream HTTP/2 or HTTP/3 request.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -40,7 +40,7 @@ pub struct H1Response {
     pub truncated: bool,
 }
 
-/// An HTTP/2 response of a single stream.
+/// A multiplexed (HTTP/2 or HTTP/3) response of a single stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct H2Response {
     pub status: u16,
@@ -80,18 +80,7 @@ pub async fn dial(
     timeout: Duration,
 ) -> Result<BoxUpstreamIo, WireError> {
     let allowed = match resolve {
-        Some(resolve) => {
-            let addrs = resolve(ep.host.clone(), ep.port)
-                .await
-                .map_err(WireError::Resolve)?;
-            if addrs.is_empty() {
-                return Err(WireError::Resolve(format!(
-                    "no address allowed for {}",
-                    ep.host
-                )));
-            }
-            Some(addrs)
-        }
+        Some(resolve) => Some(gated_addrs(ep, resolve).await?),
         None => None,
     };
     if let Some(proxy) = upstream_proxy {
@@ -110,6 +99,134 @@ pub async fn dial(
     }
     let tcp = connect_tcp(allowed.as_deref(), &ep.host, ep.port, timeout).await?;
     Ok(Box::new(tcp))
+}
+
+async fn gated_addrs(ep: &Endpoint, resolve: &Resolve) -> Result<Vec<SocketAddr>, WireError> {
+    let addrs = resolve(ep.host.clone(), ep.port)
+        .await
+        .map_err(WireError::Resolve)?;
+    if addrs.is_empty() {
+        return Err(WireError::Resolve(format!(
+            "no address allowed for {}",
+            ep.host
+        )));
+    }
+    Ok(addrs)
+}
+
+/// The addresses a connection to `ep` may use: what `resolve` allows, else the system
+/// resolver's answer.
+pub async fn resolve_addrs(
+    ep: &Endpoint,
+    resolve: Option<&Resolve>,
+) -> Result<Vec<SocketAddr>, WireError> {
+    if let Some(resolve) = resolve {
+        return gated_addrs(ep, resolve).await;
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((ep.host.as_str(), ep.port))
+        .await
+        .map_err(|e| WireError::Resolve(format!("{}: {e}", ep.host)))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(WireError::Resolve(format!("no address for {}", ep.host)));
+    }
+    Ok(addrs)
+}
+
+/// Opens a QUIC connection to `ep` offering ALPN `h3`. HTTP/3 cannot be tunnelled through an
+/// upstream proxy, so `upstream_proxy` is refused. `verify` checks the server certificate.
+pub async fn dial_quic(
+    ep: &Endpoint,
+    resolve: Option<&Resolve>,
+    upstream_proxy: Option<&url::Url>,
+    verify: bool,
+    timeout: Duration,
+) -> Result<kage_quic::quinn::Connection, WireError> {
+    if upstream_proxy.is_some() {
+        return Err(WireError::Dial(
+            "HTTP/3 cannot go through an upstream proxy".into(),
+        ));
+    }
+    let addrs = resolve_addrs(ep, resolve).await?;
+    let host = ep.host.trim_matches(|c| c == '[' || c == ']');
+    let opts = kage_quic::quic::DialOptions::new(
+        addrs,
+        host,
+        kage_quic::quic::rustls_client_crypto(!verify, vec![b"h3".to_vec()]),
+        timeout,
+    );
+    kage_quic::quic::dial(opts).await.map_err(|e| match e {
+        kage_quic::quic::DialError::Timeout => WireError::Timeout,
+        kage_quic::quic::DialError::Connection(c) => WireError::Tls(c.to_string()),
+        other => WireError::Dial(other.to_string()),
+    })
+}
+
+/// Sends one request on a QUIC connection as HTTP/3: `fields` go into one QPACK field section
+/// exactly as given (literal names and values, no Huffman, no lowercasing), then `body` as one
+/// DATA frame. `timeout` bounds the whole exchange.
+pub async fn send_h3(
+    conn: kage_quic::quinn::Connection,
+    fields: &[(Vec<u8>, Vec<u8>)],
+    body: &[u8],
+    timeout: Duration,
+    max_response: usize,
+) -> Result<H2Response, WireError> {
+    tokio::time::timeout(timeout, h3_exchange(conn, fields, body, max_response))
+        .await
+        .map_err(|_| WireError::Timeout)?
+}
+
+async fn h3_exchange(
+    conn: kage_quic::quinn::Connection,
+    fields: &[(Vec<u8>, Vec<u8>)],
+    body: &[u8],
+    max_response: usize,
+) -> Result<H2Response, WireError> {
+    use kage_quic::h3;
+    let h3_err = |e: h3::H3Error| WireError::Protocol(format!("HTTP/3: {e}"));
+    let (sender, driver) = h3::handshake(conn, &h3::ClientSpec::raw())
+        .await
+        .map_err(h3_err)?;
+    tokio::spawn(driver);
+    let mut stream = sender.open_raw().await.map_err(h3_err)?;
+    let mut out = h3::frame::frame(h3::frame::HEADERS, &kage_quic::qpack::encode_literal(fields));
+    if !body.is_empty() {
+        out.extend_from_slice(&h3::frame::header(h3::frame::DATA, body.len()));
+        out.extend_from_slice(body);
+    }
+    stream
+        .send
+        .write_all(&out)
+        .await
+        .map_err(|e| WireError::Io(e.to_string()))?;
+    stream
+        .send
+        .finish()
+        .map_err(|e| WireError::Io(e.to_string()))?;
+    // Read past the cap so content decoding sees the whole body when it fits after decoding.
+    let raw = stream
+        .recv
+        .read(max_response.saturating_mul(4).max(max_response))
+        .await
+        .map_err(h3_err)?;
+    let mut head = format!("HTTP/3 {}\r\n", raw.status).into_bytes();
+    for (n, v) in &raw.headers {
+        head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
+    }
+    head.extend_from_slice(b"\r\n");
+    let mut decoded = decode_body(&head, raw.body);
+    let mut truncated = raw.truncated;
+    if decoded.len() > max_response {
+        decoded.truncate(max_response);
+        truncated = true;
+    }
+    Ok(H2Response {
+        status: raw.status,
+        headers: raw.headers,
+        body: decoded,
+        truncated,
+    })
 }
 
 /// Runs a rustls handshake for `host` offering `alpn`; returns the stream and the negotiated

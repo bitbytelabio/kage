@@ -23,7 +23,7 @@ use kage_proxy::{
     Error, ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InterceptConfig,
     InterceptEdit, InterceptError, InterceptItem, InterceptPhase, InvalidReplay, MAX_REPLAY_BODY,
     PaceGuard, Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter,
-    ReplayError, ReplayHeader, ReplayMode, ReplayRequest, SiteMapQuery, Socks5Config,
+    ReplayError, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, SiteMapQuery, Socks5Config,
     Socks5UdpError, SqlitePool, Traffic, TrafficOptions, TransparentTcpConfig, TransparentTcpError,
     Udp4ResolverFn, build_socks5_udp_packet, compile_hooks, decode_body, dry_run_hook, index_body,
     is_self_redirect, parse_original_dst_ipv4, parse_socks5_udp_header, validate_hook_def,
@@ -150,6 +150,42 @@ fn build_resp(ct: &str, enc: Option<&str>, body: Bytes) -> Response<Full<Bytes>>
 }
 
 // ---------------------------------------------------------------- 1. SQLite Cross-Compat
+
+#[test]
+fn fingerprint_store_gains_quic_columns() {
+    let tmp = TempDir::new("fp-quic-columns");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    tr.close().expect("close");
+    drop(tr);
+    // A store from before HTTP/3: the fingerprint table without the QUIC columns.
+    let db = Connection::open(tmp.path().join("_index/index.sqlite")).expect("sqlite");
+    db.execute_batch(
+        "DROP TABLE client_fingerprints;
+         CREATE TABLE client_fingerprints (
+           id TEXT PRIMARY KEY, ja4 TEXT NOT NULL, akamai TEXT NOT NULL DEFAULT '',
+           raw_hello BLOB NOT NULL, h2_spec TEXT NOT NULL DEFAULT '', first_ts INTEGER NOT NULL);",
+    )
+    .expect("legacy table");
+    drop(db);
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("reopen");
+    let cols: Vec<String> = tr
+        .db()
+        .with_conn(|c| {
+            let mut stmt = c.prepare("SELECT name FROM pragma_table_info('client_fingerprints')")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
+        .expect("table_info");
+    for col in ["quic_hello", "quic_ja4", "quic_spec"] {
+        assert!(cols.iter().any(|c| c == col), "missing column {col}: {cols:?}");
+    }
+    assert_eq!(tr.exchange_fingerprint_summary("nope").expect("summary"), None);
+    tr.close().expect("close");
+}
 
 #[test]
 fn sqlite_opens_legacy_index_and_reads_all_tables() {
@@ -1523,6 +1559,12 @@ async fn client_fingerprints_dedupe_and_fingerprint_replay() {
     assert_eq!(res.body, b"ok:/c");
     assert_eq!(res.mode_used, ReplayMode::Fingerprint);
     assert!(res.ja4.starts_with("t13"), "{}", res.ja4);
+    // The recorded replay shows the fingerprint it was sent with.
+    let replayed = tr
+        .exchange_fingerprint_summary(&res.exchange_id)
+        .expect("fingerprint summary")
+        .expect("replay linked to its fingerprint");
+    assert_eq!(replayed.ja4, res.ja4);
 
     origin_task.abort();
     proxy_task.abort();
@@ -2750,6 +2792,287 @@ async fn replay_raw_mode_records_lineage() {
         req_txt.contains("Transfer-Encoding : identity"),
         "{req_txt}"
     );
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn repeater_http3_raw_records_http3_head() {
+    let tmp = TempDir::new("replay-h3");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let origin = kage_quic::testing::spawn_origin(|req| {
+        Response::builder()
+            .status(200)
+            .header("x-path", req.uri.path())
+            .body(Bytes::from_static(b"h3 ok"))
+            .expect("response")
+    });
+    let res = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: format!("https://127.0.0.1:{}/x", origin.port()),
+                mode: ReplayMode::Raw,
+                http_version: Some(ReplayHttp::Http3),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("replay");
+    assert_eq!(res.status, 200);
+    assert_eq!(res.http_version, ReplayHttp::Http3);
+    assert!(res.raw.starts_with("HTTP/3 200\r\n"), "{}", res.raw);
+    assert_eq!(res.body, b"h3 ok");
+    let (req_txt, _) = tr.get(&res.exchange_id).expect("get");
+    assert_eq!(req_txt.lines().next(), Some("GET /x HTTP/3"), "{req_txt}");
+
+    let err = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: format!("http://127.0.0.1:{}/x", origin.port()),
+                mode: ReplayMode::Raw,
+                http_version: Some(ReplayHttp::Http3),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("plain http");
+    assert!(err.to_string().contains("HTTP/3 needs an https url"), "{err}");
+
+    let err = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: format!("https://127.0.0.1:{}/x", origin.port()),
+                mode: ReplayMode::Fingerprint,
+                http_version: Some(ReplayHttp::Http3),
+                profile: Some("no-such-browser".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("unknown profile");
+    let want = if cfg!(feature = "browser-fingerprint") {
+        "unknown browser profile \"no-such-browser\""
+    } else {
+        "browser profiles need the browser-fingerprint feature"
+    };
+    assert!(err.to_string().contains(want), "{err}");
+    tr.close().expect("close");
+}
+
+/// Waits until `tr` has `n` exchanges (the recorder runs after the response).
+async fn wait_exchanges(tr: &Traffic, n: i32) -> Vec<kage_proxy::ExchangeMeta> {
+    for _ in 0..100 {
+        tr.flush();
+        let (rows, total) = tr.page(&PageQuery::default(), 0, 50).expect("page");
+        if total >= n {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("fewer than {n} exchanges recorded");
+}
+
+#[tokio::test]
+async fn quic_reverse_records_http3_exchange() {
+    let tmp = TempDir::new("quic-reverse");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("127.0.0.1:0")).expect("open");
+    let origin = kage_quic::testing::spawn_origin(|req| {
+        Response::builder()
+            .status(200)
+            .body(Bytes::from(format!("origin {}", req.uri.path())))
+            .expect("response")
+    });
+    let bound = tr
+        .start_quic_reverse(kage_proxy::QuicReverseConfig {
+            listen: "127.0.0.1:0".into(),
+            target: format!("https://127.0.0.1:{}", origin.port()),
+        })
+        .await
+        .expect("start");
+    let bound: SocketAddr = bound.parse().expect("bound addr");
+    let ep = kage_quic::quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("ep");
+    let conn = kage_quic::testing::connect(&ep, bound, "127.0.0.1", &[b"h3"])
+        .await
+        .expect("handshake with the reverse listener");
+    let (status, body) = kage_quic::testing::h3_get(
+        conn.clone(),
+        &format!("https://127.0.0.1:{}/x", origin.port()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "origin /x");
+    let rows = wait_exchanges(&tr, 1).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let (req_txt, _) = tr.get(&rows[0].id).expect("get");
+    assert!(
+        req_txt.lines().next().is_some_and(|l| l.ends_with(" HTTP/3")),
+        "{req_txt}"
+    );
+    conn.close(0u32.into(), b"");
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn socks5_udp_quic_is_intercepted_as_http3() {
+    let tmp = TempDir::new("socks5-udp-quic");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("127.0.0.1:0")).expect("open");
+    let origin = kage_quic::testing::spawn_origin(|req| {
+        Response::builder()
+            .status(200)
+            .body(Bytes::from(format!("socks {}", req.uri.path())))
+            .expect("response")
+    });
+    let SocketAddr::V4(origin_v4) = origin else {
+        panic!("origin is IPv4")
+    };
+    let s5_addr = tr
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            enable_udp: true,
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start socks5");
+    let mut ctrl = TcpStream::connect(&s5_addr).await.expect("connect socks5");
+    ctrl.write_all(&[5, 1, 0]).await.expect("greet");
+    let mut g = [0u8; 2];
+    ctrl.read_exact(&mut g).await.expect("greet resp");
+    ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .expect("udp assoc");
+    let mut rep = [0u8; 10];
+    ctrl.read_exact(&mut rep).await.expect("assoc rep");
+    assert_eq!(rep[1], 0);
+    let relay_sa = SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::LOCALHOST,
+        u16::from_be_bytes([rep[8], rep[9]]),
+    ));
+
+    // A QUIC client whose datagrams travel inside SOCKS5 UDP headers.
+    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind client udp"));
+    let local = udp.local_addr().expect("client addr");
+    let out = Arc::clone(&udp);
+    let (ep, inbound) = kage_quic::testing::virtual_client(
+        local,
+        Arc::new(move |_, b| {
+            let pkt = build_socks5_udp_packet(*origin_v4.ip(), origin_v4.port(), &b).expect("pkt");
+            let _ = out.try_send_to(&pkt, relay_sa);
+        }),
+    );
+    let recv = Arc::clone(&udp);
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_535];
+        while let Ok((n, _)) = recv.recv_from(&mut buf).await {
+            if let Ok((_, _, _, payload)) = parse_socks5_udp_header(&buf[..n]) {
+                let _ = inbound.send((origin, Bytes::copy_from_slice(payload)));
+            }
+        }
+    });
+    let conn = timeout(
+        TEST_TIMEOUT,
+        kage_quic::testing::connect(&ep, origin, "127.0.0.1", &[b"h3"]),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake through SOCKS5 UDP");
+    let (status, body) = kage_quic::testing::h3_get(
+        conn.clone(),
+        &format!("https://127.0.0.1:{}/s", origin.port()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "socks /s");
+    let rows = wait_exchanges(&tr, 1).await;
+    assert_eq!(rows[0].url, format!("https://127.0.0.1:{}/s", origin.port()));
+    let (_, udp_total) = tr
+        .list_raw_udp_datagrams(&RawUdpFilter::default())
+        .expect("list udp");
+    assert_eq!(udp_total, 0, "an intercepted flow records exchanges, not datagrams");
+    conn.close(0u32.into(), b"");
+    reader.abort();
+    drop(ctrl);
+    tr.close().expect("close");
+}
+
+/// Needs root (CAP_NET_ADMIN) and this TPROXY setup, applied before the run:
+///
+/// ```text
+/// ip rule add fwmark 0x1 lookup 100
+/// ip route add local 0.0.0.0/0 dev lo table 100
+/// iptables -t mangle -A PREROUTING -i lo -p udp -m mark --mark 0x1 \
+///     -j TPROXY --on-ip 127.0.0.1 --on-port 1082 --tproxy-mark 0x1/0x1
+/// ```
+///
+/// The test client marks its socket (`SO_MARK` 1), so only its datagrams are diverted.
+#[cfg(target_os = "linux")]
+#[ignore = "needs root and the TPROXY rules in the doc comment"]
+#[tokio::test]
+async fn transparent_udp_intercepts_quic() {
+    use std::os::fd::AsRawFd as _;
+
+    use nix::sys::socket::{
+        AddressFamily, SockFlag, SockType, SockaddrIn, bind, setsockopt, socket, sockopt,
+    };
+
+    let tmp = TempDir::new("transparent-udp");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("127.0.0.1:0")).expect("open");
+    let origin = kage_quic::testing::spawn_origin(|req| {
+        Response::builder()
+            .status(200)
+            .body(Bytes::from(format!("tproxy {}", req.uri.path())))
+            .expect("response")
+    });
+    let SocketAddr::V4(origin_v4) = origin else {
+        panic!("origin is IPv4")
+    };
+    // The client targets an address nobody serves; the gate sends the flow to the origin.
+    let target = SocketAddrV4::new(Ipv4Addr::new(10, 99, 99, 1), 443);
+    let resolver: Udp4ResolverFn =
+        Arc::new(move |_cancel: CancellationToken, _addr: String| Box::pin(async move { Ok(origin_v4) }));
+    tr.start_transparent_udp(kage_proxy::TransparentUdpConfig {
+        addr: "127.0.0.1:1082".into(),
+        dial_context_udp: Some(resolver),
+        ..kage_proxy::TransparentUdpConfig::default()
+    })
+    .await
+    .expect("start transparent udp");
+
+    let fd = socket(AddressFamily::Inet, SockType::Datagram, SockFlag::SOCK_CLOEXEC, None)
+        .expect("socket");
+    setsockopt(&fd, sockopt::Mark, &1).expect("SO_MARK");
+    bind(
+        fd.as_raw_fd(),
+        &SockaddrIn::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+    )
+    .expect("bind");
+    let std_sock = std::net::UdpSocket::from(fd);
+    std_sock.set_nonblocking(true).expect("nonblocking");
+    let ep = kage_quic::quinn::Endpoint::new(
+        kage_quic::quinn::EndpointConfig::default(),
+        None,
+        std_sock,
+        Arc::new(kage_quic::quinn::TokioRuntime),
+    )
+    .expect("endpoint");
+    let conn = timeout(
+        TEST_TIMEOUT,
+        kage_quic::testing::connect(&ep, SocketAddr::V4(target), "localhost", &[b"h3"]),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake through TPROXY");
+    let (status, body) =
+        kage_quic::testing::h3_get(conn.clone(), "https://localhost/t").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "tproxy /t");
+    let rows = wait_exchanges(&tr, 1).await;
+    assert_eq!(rows[0].url, "https://localhost/t");
+    conn.close(0u32.into(), b"");
     tr.close().expect("close");
 }
 

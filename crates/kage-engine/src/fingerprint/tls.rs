@@ -50,7 +50,8 @@ const SUPPORTED_SIGALGS: &[u16] = &[
 /// Extension types BoringSSL emits and accepts in `SSL_CTX_set_extension_order`.
 const ORDERABLE_EXTENSIONS: &[u16] = &[
     0x0000, 0x0005, 0x000a, 0x000b, 0x000d, 0x0010, 0x0012, 0x0015, 0x0017, 0x001b, 0x001c, 0x0022,
-    0x0023, 0x0029, 0x002a, 0x002b, 0x002d, 0x0033, 0x4469, 0x44cd, 0xca34, 0xfe0d, 0xff01,
+    0x0023, 0x0029, 0x002a, 0x002b, 0x002d, 0x0033, 0x0039, 0x4469, 0x44cd, 0xca34, 0xfe0d,
+    0xff01,
 ];
 
 /// Cached connectors (one per distinct context-level profile).
@@ -123,6 +124,8 @@ pub(crate) struct CtxProfile {
     trust_anchors: Option<Vec<u8>>,
     resumption: bool,
     verify: bool,
+    /// A QUIC context: TLS 1.3 only, handshake driven through [`super::quic::QuicCallbacks`].
+    quic: bool,
 }
 
 impl CtxProfile {
@@ -215,12 +218,27 @@ impl CtxProfile {
             trust_anchors: spec.trust_anchors.clone(),
             resumption: max_version >= 0x0304 && spec.psk_modes.contains(&1),
             verify: !ssl_insecure,
+            quic: false,
         }
+    }
+
+    /// The profile of a QUIC hello: TLS 1.3 only, no session resumption.
+    pub(crate) fn from_quic_spec(spec: &HelloSpec, ssl_insecure: bool) -> Self {
+        let mut p = Self::from_spec(spec, ssl_insecure);
+        p.quic = true;
+        p.min_version = 0x0304;
+        p.max_version = 0x0304;
+        p.tls12_ciphers = String::new();
+        p.resumption = false;
+        p
     }
 
     fn build(&self) -> Result<CachedConnector, btls::error::ErrorStack> {
         let sessions: Arc<Mutex<Vec<(String, ClientSession)>>> = Arc::default();
         let mut b = SslConnector::bare_builder(SslMethod::tls())?;
+        if self.quic {
+            b.set_quic_method(super::quic::QuicCallbacks)?;
+        }
         if self.verify {
             b.set_cert_store_ref(native_cert_store());
             b.set_verify(SslVerifyMode::PEER);
@@ -231,6 +249,7 @@ impl CtxProfile {
             match alg {
                 1 => b.add_certificate_compression_algorithm(ZlibDecompressor)?,
                 2 => b.add_certificate_compression_algorithm(BrotliDecompressor)?,
+                3 => b.add_certificate_compression_algorithm(ZstdDecompressor)?,
                 _ => {}
             }
         }
@@ -323,9 +342,9 @@ fn tls12_cipher_names(suites: &[u16]) -> Vec<&'static str> {
         .collect()
 }
 
-struct CachedConnector {
+pub(crate) struct CachedConnector {
     profile: CtxProfile,
-    connector: SslConnector,
+    pub(crate) connector: SslConnector,
     /// Single-use TLS 1.3 sessions by SNI, oldest first.
     sessions: Arc<Mutex<Vec<(String, ClientSession)>>>,
 }
@@ -342,7 +361,7 @@ impl CachedConnector {
 }
 
 /// Returns the connector for `profile`, building and caching it on a miss (LRU).
-fn connector_for(profile: CtxProfile) -> Result<Arc<CachedConnector>, ProxyError> {
+pub(crate) fn connector_for(profile: CtxProfile) -> Result<Arc<CachedConnector>, ProxyError> {
     static CACHE: LazyLock<Mutex<Vec<Arc<CachedConnector>>>> = LazyLock::new(Mutex::default);
     {
         let mut cache = CACHE.lock().expect("connector cache ops do not panic");
@@ -376,8 +395,27 @@ pub(crate) async fn connect(
     alpn: &[Vec<u8>],
     ssl_insecure: bool,
 ) -> Result<SslStream<BoxUpstreamIo>, ProxyError> {
-    let tls_err = |e: &dyn std::fmt::Display| ProxyError::Tls(format!("upstream tls: {e}"));
     let entry = connector_for(CtxProfile::from_spec(spec, ssl_insecure))?;
+    let ssl = configure_ssl(&entry, spec, host, alpn, ssl_insecure)?;
+    let mut stream =
+        SslStream::new(ssl, io).map_err(|e| ProxyError::Tls(format!("upstream tls: {e}")))?;
+    Pin::new(&mut stream)
+        .connect()
+        .await
+        .map_err(|e| ProxyError::Tls(format!("upstream tls handshake: {e}")))?;
+    Ok(stream)
+}
+
+/// The per-connection settings of a mirrored hello (SNI, ALPN, ALPS, ECH GREASE, key shares,
+/// resumption) on a fresh `Ssl` from `entry`.
+pub(crate) fn configure_ssl(
+    entry: &CachedConnector,
+    spec: &HelloSpec,
+    host: &str,
+    alpn: &[Vec<u8>],
+    ssl_insecure: bool,
+) -> Result<btls::ssl::Ssl, ProxyError> {
+    let tls_err = |e: &dyn std::fmt::Display| ProxyError::Tls(format!("upstream tls: {e}"));
     let host = host.trim_start_matches('[').trim_end_matches(']');
 
     let mut cfg = entry.connector.configure().map_err(|e| tls_err(&e))?;
@@ -424,13 +462,7 @@ pub(crate) async fn connect(
         cfg.set_client_session(session);
     }
 
-    let ssl = cfg.into_ssl(host).map_err(|e| tls_err(&e))?;
-    let mut stream = SslStream::new(ssl, io).map_err(|e| tls_err(&e))?;
-    Pin::new(&mut stream)
-        .connect()
-        .await
-        .map_err(|e| ProxyError::Tls(format!("upstream tls handshake: {e}")))?;
-    Ok(stream)
+    cfg.into_ssl(host).map_err(|e| tls_err(&e))
 }
 
 /// Native root store for verifying upstream certificates (only when not `ssl_insecure`).
@@ -486,6 +518,19 @@ impl CertificateCompressor for ZlibDecompressor {
         let mut decoder = flate2::write::ZlibDecoder::new(output);
         decoder.write_all(input)?;
         decoder.finish().map(|_| ())
+    }
+}
+
+/// RFC 8879 zstd certificate decompression (Firefox offers it last).
+struct ZstdDecompressor;
+
+impl CertificateCompressor for ZstdDecompressor {
+    const ALGORITHM: CertificateCompressionAlgorithm = CertificateCompressionAlgorithm::ZSTD;
+    const CAN_COMPRESS: bool = false;
+    const CAN_DECOMPRESS: bool = true;
+
+    fn decompress<W: Write>(&self, input: &[u8], output: &mut W) -> io::Result<()> {
+        zstd::stream::copy_decode(input, output)
     }
 }
 
