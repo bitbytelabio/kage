@@ -239,14 +239,8 @@ pub(crate) enum Callback {
     Default(FnPtr),
     /// A per-queue `callback`; decorators never apply.
     Custom(FnPtr),
-}
-
-impl Callback {
-    pub(crate) fn fn_ptr(&self) -> &FnPtr {
-        match self {
-            Callback::Default(f) | Callback::Custom(f) => f,
-        }
-    }
+    /// An `engine.send` waiting on the script thread; no script callback.
+    Sync(Arc<AtomicBool>),
 }
 
 pub(crate) struct Job {

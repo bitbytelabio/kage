@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kage_intruder::{
-    CancellationToken, CheckRequest, Error, Limits, LogSink, OpenFile, Resolve, RewriteRequest,
-    RunConfig, RunOutcome, run,
+    CancellationToken, CheckRequest, Error, Limits, LogSink, OpenFile, Resolve, RunConfig,
+    RunOutcome, RunPersona, run,
 };
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -24,6 +24,8 @@ struct Opts {
     /// Answer 404 for odd numeric paths.
     odd_404: bool,
     tls: bool,
+    /// Answer with `Set-Cookie: s=<path>`.
+    set_cookie: bool,
 }
 
 #[derive(Default)]
@@ -133,8 +135,13 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, opts: Opts, log: Arc<
             } else {
                 "200 OK"
             };
+            let cookie = if opts.set_cookie {
+                format!("Set-Cookie: s={path}\r\n")
+            } else {
+                String::new()
+            };
             let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{path}",
+                "HTTP/1.1 {status}\r\n{cookie}Content-Length: {}\r\n\r\n{path}",
                 path.len()
             );
             if s.write_all(resp.as_bytes()).await.is_err() {
@@ -732,32 +739,71 @@ async fn limits_cap_randstr_len() {
     assert_eq!(out.script_error, None);
 }
 
+/// Appends `X-Persona: admin`, records what scripts learn and counts refreshes.
+#[derive(Default)]
+struct TestPersona {
+    learned: Mutex<Vec<String>>,
+    refreshes: AtomicUsize,
+}
+
+impl RunPersona for TestPersona {
+    fn apply(&self, scheme: &str, req: Vec<u8>) -> Result<Vec<u8>, String> {
+        assert_eq!(scheme, "http");
+        let at = find(&req, b"\r\n\r\n").ok_or("no head")?;
+        let mut out = req[..at + 2].to_vec();
+        out.extend_from_slice(b"X-Persona: admin\r\n");
+        out.extend_from_slice(&req[at + 2..]);
+        Ok(out)
+    }
+
+    fn learn(&self, scheme: &str, request: &[u8], set_cookies: &[&str]) {
+        assert_eq!(scheme, "http");
+        assert!(find(request, b"X-Persona: admin").is_some());
+        self.learned
+            .lock()
+            .expect("learned")
+            .extend(set_cookies.iter().map(|s| (*s).to_owned()));
+    }
+
+    fn refresh(&self) -> Result<(), String> {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn rewrite_request_applies_before_check() {
-    let srv = serve(Opts::default()).await;
+async fn persona_applies_before_check_and_scripts_learn_and_refresh() {
+    let srv = serve(Opts {
+        set_cookie: true,
+        ..Opts::default()
+    })
+    .await;
     let checked = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let seen = Arc::clone(&checked);
     let check: CheckRequest = Arc::new(move |_, req| {
         seen.lock().expect("check log").push(req.to_vec());
         Ok(())
     });
-    let rewrite: RewriteRequest = Arc::new(|scheme, req| {
-        assert_eq!(scheme, "http");
-        let at = req
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or("no head")?;
-        let mut out = req[..at + 2].to_vec();
-        out.extend_from_slice(b"X-Persona: admin\r\n");
-        out.extend_from_slice(&req[at + 2..]);
-        Ok(out)
-    });
+    let persona = Arc::new(TestPersona::default());
     let base = RunConfig {
         check_request: Some(check),
-        rewrite_request: Some(rewrite),
+        persona: Some(Arc::clone(&persona) as Arc<dyn RunPersona>),
         ..RunConfig::default()
     };
-    let out = run_with(THREE, srv.endpoint("http"), base).await.unwrap();
+    let script = r#"
+        fn queue_requests(target, wordlists) {
+            let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 1 });
+            for x in ["a", "b", "c"] { engine.queue(target.req, x); }
+        }
+        fn handle_response(req, interesting) {
+            if persona_learn(req) != 1 { throw "persona_learn count"; }
+            table.add(req);
+        }
+        fn completed(rows) { persona_refresh(); }
+    "#;
+    let out = run_with(script, srv.endpoint("http"), base).await.unwrap();
+    assert_eq!(out.script_error, None);
+    assert_eq!(out.callback_errors, 0);
     assert_eq!(out.rows.len(), 3);
     assert!(
         out.rows
@@ -766,7 +812,76 @@ async fn rewrite_request_applies_before_check() {
         "{:?}",
         out.rows
     );
-    let checked = checked.lock().expect("check log");
+    let checked = checked.lock().expect("check log").clone();
     assert_eq!(checked.len(), 3);
-    assert!(checked.iter().all(|r| r.windows(9).any(|w| w == b"X-Persona")));
+    assert!(checked.iter().all(|r| find(r, b"X-Persona").is_some()));
+    let mut learned = persona.learned.lock().expect("learned").clone();
+    learned.sort();
+    assert_eq!(learned, ["s=/a", "s=/b", "s=/c"]);
+    assert_eq!(persona.refreshes.load(Ordering::SeqCst), 1);
+
+    let script = r#"
+        fn queue_requests(target, wordlists) { persona_refresh(); }
+        fn handle_response(req, interesting) {}
+    "#;
+    let out = run_script(script, srv.endpoint("http")).await.unwrap();
+    let err = out.script_error.expect("no persona");
+    assert!(err.contains("persona_refresh: no persona"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn send_returns_answered_request() {
+    let srv = serve(Opts::default()).await;
+    let script = r#"
+        fn queue_requests(t, w) {
+            let e = request_engine(#{ endpoint: t.endpoint, concurrent_connections: 2 });
+            let r = e.send(t.req, "7");
+            if r.status != 200 { throw "status " + r.status; }
+            table.add(r);
+            e.queue(t.req, "8");
+        }
+        fn handle_response(req, i) {
+            if req.words[0] == "8" {
+                let r = req.engine.send(req.template, "9", #{ label: "inner" });
+                table.add(r);
+            }
+            table.add(req);
+        }
+    "#;
+    let out = run_script(script, srv.endpoint("http")).await.unwrap();
+    assert_eq!(out.script_error, None);
+    assert_eq!(out.callback_errors, 0);
+    let bodies: Vec<&str> = out
+        .rows
+        .iter()
+        .map(|r| {
+            let resp = r.response.as_deref().unwrap_or_default();
+            resp.rsplit("\r\n\r\n").next().unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(bodies, ["/7", "/9", "/8"]);
+    assert_eq!(out.rows[1].label, "inner");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn send_refuses_gate_options_and_unopened_gates() {
+    let srv = serve(Opts::default()).await;
+    let run_body = |body: &'static str| {
+        let endpoint = srv.endpoint("http");
+        async move {
+            let script = format!(
+                "fn queue_requests(t, w) {{ let e = request_engine(#{{ endpoint: t.endpoint }}); {body} }}
+                 fn handle_response(req, i) {{}}"
+            );
+            run_script(&script, endpoint)
+                .await
+                .unwrap()
+                .script_error
+                .expect("script error")
+        }
+    };
+    let err = run_body(r#"e.send(t.req, "1", #{ gate: "g" });"#).await;
+    assert!(err.contains("send: option 'gate' is not allowed"), "{err}");
+    let err = run_body(r#"e.queue(t.req, "1", #{ gate: "g" }); e.send(t.req, "2");"#).await;
+    assert!(err.contains("send: engine has an unopened gate"), "{err}");
 }

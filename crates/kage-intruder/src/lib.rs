@@ -37,6 +37,11 @@
 //!   and decodes `^~` (CR LF), `^r`, `^n`, `^0`, `^s` (space), `^xNN` and `^^` in field names
 //!   and values; unlike upstream, names are still lowercased and values trimmed before
 //!   decoding, and a bad escape makes `queue` throw);
+//! - `send(template)`, `send(template, payloads)`, `send(template, payloads, opts)`: queues
+//!   one request ahead of the backlog and returns its `Request` once answered (a failed one
+//!   has `status` 0 and `error` set), running other callbacks meanwhile; the request never
+//!   reaches a callback. Options as `queue` without `gate`, `callback`, `delay`,
+//!   `pause_before`, `pause_time`, `pause_marker`; throws on an engine with an unopened gate;
 //! - `open_gate(name)`: a threaded gate sends every request's last byte together; an HTTP/2
 //!   gate sends its requests as one single-packet attack;
 //! - `start()`, `complete()`, `complete(timeout)`, `cancel()`, `apply_setting("ignore_length",
@@ -62,6 +67,18 @@
 //! running), `read_lines(path)` (lazy line iterator), `read_file(path)`, plus the `kage-hook`
 //! helpers (`regex_*` including `regex_find_all`, `json_*`, `base64*`, `hex_*`, `url_*`,
 //! `query_*`, `sha256*`, `hmac_sha256*`).
+//!
+//! Raw HTTP/1 helpers (Latin-1 text in, new text out): `http_header(msg, name)` (first value
+//! or `()`), `http_headers(msg, name)`, `http_body(msg)`, `http_response_cookies(resp)` (map of
+//! `Set-Cookie` name to value), `http_set_header(req, name, value)`,
+//! `http_remove_header(req, name)`, `http_set_cookie(req, name, value)`,
+//! `http_set_param(req, name, value)` (form body or query; URL-encodes the value),
+//! `http_set_request_line(req, method, target)` and `http_set_body(req, body)`.
+//!
+//! With a [`RunPersona`], `persona_learn(req)` stores the `Set-Cookie` values of `req`'s
+//! response in the persona and returns how many it saw, and `persona_refresh()` refreshes the
+//! persona; neither runs on its own, and both throw without a persona. Requests queued before
+//! a refresh keep the old session.
 //!
 //! [`EXAMPLES`] holds the bundled example scripts (`scripts/*.rhai`); [`example`] looks one up
 //! by name.
@@ -91,6 +108,6 @@ pub use log::LogSink;
 pub use record::TableRow;
 pub use scope::gated_resolve;
 pub use script::{
-    CheckRequest, Limits, OpenFile, Resolve, RewriteRequest, RunConfig, RunOutcome, TableSink, run,
+    CheckRequest, Limits, OpenFile, Resolve, RunConfig, RunOutcome, RunPersona, TableSink, run,
 };
 pub use tokio_util::sync::CancellationToken;

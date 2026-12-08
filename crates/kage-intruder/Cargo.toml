@@ -27,6 +27,7 @@ tokio-util = { workspace = true }
 loona-hpack = { workspace = true }
 getrandom = { workspace = true }
 regex = { workspace = true }
+form_urlencoded = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

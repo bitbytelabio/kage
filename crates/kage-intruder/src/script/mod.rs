@@ -2,6 +2,7 @@
 
 mod api;
 mod dispatch;
+mod http;
 
 use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,10 +36,16 @@ pub use kage_wire::Resolve;
 /// after payload substitution; an error fails that `queue` call.
 pub type CheckRequest = Arc<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync>;
 
-/// Rewrites each request as it is queued, after payload substitution and before it is vetted
-/// (`CheckRequest`), with the engine endpoint's scheme; an error fails that `queue` call.
-/// Used to send every request as a persona.
-pub type RewriteRequest = Arc<dyn Fn(&str, Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync>;
+/// The identity a run sends as (a FUJIN task persona).
+pub trait RunPersona: Send + Sync {
+    /// Rewrites each request as it is queued or sent, after payload substitution and before
+    /// `CheckRequest`, with the engine endpoint's scheme; an error fails that call.
+    fn apply(&self, scheme: &str, request: Vec<u8>) -> Result<Vec<u8>, String>;
+    /// `persona_learn(req)`: the `Set-Cookie` values of the response to `request`.
+    fn learn(&self, scheme: &str, request: &[u8], set_cookies: &[&str]);
+    /// `persona_refresh()`: blocks the script thread until the persona refreshed.
+    fn refresh(&self) -> Result<(), String>;
+}
 
 #[derive(Default)]
 pub struct RunConfig {
@@ -59,8 +66,8 @@ pub struct RunConfig {
     pub resolve: Option<Resolve>,
     /// `None` queues every request.
     pub check_request: Option<CheckRequest>,
-    /// `None` sends requests as queued.
-    pub rewrite_request: Option<RewriteRequest>,
+    /// `None` sends requests as queued; `persona_learn` / `persona_refresh` throw.
+    pub persona: Option<Arc<dyn RunPersona>>,
     /// Caps on what the script may use; the default caps nothing.
     pub limits: Limits,
     /// Cancelling it cancels every engine and stops the script.
@@ -134,7 +141,7 @@ pub(crate) struct RunShared {
     open_file: Option<OpenFile>,
     resolve: Option<Resolve>,
     check_request: Option<CheckRequest>,
-    rewrite_request: Option<RewriteRequest>,
+    persona: Option<Arc<dyn RunPersona>>,
     limits: Limits,
     cancel: CancellationToken,
 }
@@ -189,7 +196,7 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         open_file: config.open_file,
         resolve: config.resolve,
         check_request: config.check_request,
-        rewrite_request: config.rewrite_request,
+        persona: config.persona,
         limits: config.limits,
         cancel: config.cancel,
     });

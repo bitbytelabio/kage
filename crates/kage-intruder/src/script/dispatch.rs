@@ -66,17 +66,19 @@ fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
                     .is_some_and(|filters| !filters.admit(&lock(&record))),
                 _ => false,
             };
-            if !filtered {
-                let req = ReqHandle {
-                    rec: record,
-                    engine: Arc::clone(&core),
-                };
-                if let Err(e) =
-                    callback
-                        .fn_ptr()
-                        .call::<Dynamic>(engine, shared.ast(), (req, interesting))
-                {
-                    shared.callback_failed(&e);
+            match callback {
+                Callback::Sync(done) => done.store(true, Ordering::SeqCst),
+                Callback::Default(f) | Callback::Custom(f) => {
+                    if !filtered {
+                        let req = ReqHandle {
+                            rec: record,
+                            engine: Arc::clone(&core),
+                        };
+                        if let Err(e) = f.call::<Dynamic>(engine, shared.ast(), (req, interesting))
+                        {
+                            shared.callback_failed(&e);
+                        }
+                    }
                 }
             }
             let _ = core

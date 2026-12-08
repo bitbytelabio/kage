@@ -52,6 +52,7 @@ pub const EXAMPLES: &[(&str, &str)] = &[
         "cache-unkeyed-param",
         include_str!("../scripts/cache-unkeyed-param.rhai"),
     ),
+    ("csrf-chain", include_str!("../scripts/csrf-chain.rhai")),
     ("debug", include_str!("../scripts/debug.rhai")),
     ("decorators", include_str!("../scripts/decorators.rhai")),
     (

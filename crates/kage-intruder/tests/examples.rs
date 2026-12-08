@@ -95,12 +95,7 @@ fn sql_broken(value: &str) -> bool {
 
 /// Status, extra headers and body for one request. Paths of the newer examples are
 /// longer than four letters, beyond what the bruteforce example reaches.
-async fn answer(
-    target: &str,
-    head: &str,
-    body: &str,
-    cache: &Cache,
-) -> (u16, &'static str, String) {
+async fn answer(target: &str, head: &str, body: &str, cache: &Cache) -> (u16, String, String) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let param = |name: &str| {
         query
@@ -109,8 +104,49 @@ async fn answer(
             .map_or("", |(_, v)| v)
     };
     match path {
+        "/csrf-form" => {
+            let mut cache = cache.lock().expect("cache lock");
+            let n = cache
+                .get("csrf-n")
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0)
+                + 1;
+            cache.insert("csrf-n".to_owned(), n.to_string());
+            cache.insert(format!("csrf:t{n}"), format!("s{n}"));
+            return (
+                200,
+                format!("Set-Cookie: session=s{n}; Path=/\r\n"),
+                format!(
+                    "<form><input name=\"csrf_token\" value=\"decoy\"><input type=\"hidden\" name=\"csrf\" value=\"t{n}\"></form>"
+                ),
+            );
+        }
+        "/csrf-post" => {
+            let form = |name: &str| {
+                body.split('&')
+                    .find_map(|p| p.split_once('=').filter(|(n, _)| *n == name))
+                    .map_or("", |(_, v)| v)
+            };
+            let session = head.split("\r\n").skip(1).find_map(|line| {
+                let (n, v) = line.split_once(':')?;
+                n.trim().eq_ignore_ascii_case("cookie").then(|| {
+                    v.split(';')
+                        .find_map(|c| c.trim().strip_prefix("session="))
+                        .map(str::to_owned)
+                })?
+            });
+            let stored = cache
+                .lock()
+                .expect("cache lock")
+                .remove(&format!("csrf:{}", form("csrf")));
+            return if stored.is_some() && stored == session {
+                (200, String::new(), format!("ok {}", form("password")))
+            } else {
+                (400, String::new(), "Invalid CSRF token".to_owned())
+            };
+        }
         "/bucket" if query.split('&').any(|p| p == "debug=1") => {
-            return (200, "", "debug on".to_owned());
+            return (200, String::new(), "debug on".to_owned());
         }
         "/headers" => {
             let header = |name: &str| {
@@ -122,24 +158,32 @@ async fn answer(
                 })
             };
             if let Some(host) = header("x-forwarded-host") {
-                return (200, "", format!("<a href=\"//{host}/\">home</a>"));
+                return (
+                    200,
+                    String::new(),
+                    format!("<a href=\"//{host}/\">home</a>"),
+                );
             }
             if header("x-original-url").is_none() {
-                return (200, "", "<a href=\"//t/\">home</a>".to_owned());
+                return (200, String::new(), "<a href=\"//t/\">home</a>".to_owned());
             }
         }
         "/unescape" => {
             return (
                 200,
-                "",
+                String::new(),
                 format!("<p>{}</p>", unescape(&pct_decode(param("q")))),
             );
         }
         "/sqli" => {
             return if sql_broken(&pct_decode(param("q"))) {
-                (500, "", "SQL syntax error\nnear line 1\n".to_owned())
+                (
+                    500,
+                    String::new(),
+                    "SQL syntax error\nnear line 1\n".to_owned(),
+                )
             } else {
-                (200, "", "ok\n".to_owned())
+                (200, String::new(), "ok\n".to_owned())
             };
         }
         "/cache" => {
@@ -155,7 +199,7 @@ async fn answer(
                 .entry(key)
                 .or_insert(stored)
                 .clone();
-            return (200, "", page);
+            return (200, String::new(), page);
         }
         "/fat-get" => {
             let value = if body.is_empty() {
@@ -170,27 +214,27 @@ async fn answer(
                 .entry(target.to_owned())
                 .or_insert(stored)
                 .clone();
-            return (200, "", page);
+            return (200, String::new(), page);
         }
         _ => {}
     }
     match target {
-        "/login?u=admin&p=password" => return (200, "", "welcome".to_owned()),
-        "/?debug=1" => return (200, "", "debug on".to_owned()),
+        "/login?u=admin&p=password" => return (200, String::new(), "welcome".to_owned()),
+        "/?debug=1" => return (200, String::new(), "debug on".to_owned()),
         "/user?name=admin" => {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            return (200, "", "ok".to_owned());
+            return (200, String::new(), "ok".to_owned());
         }
         _ => {}
     }
     match path {
-        "/admin" | "/admin/login" | "/ab" | "/secret-area" => (200, "", path.to_owned()),
+        "/admin" | "/admin/login" | "/ab" | "/secret-area" => (200, String::new(), path.to_owned()),
         "/robots.txt" => (
             200,
-            "Content-Type: text/plain\r\n",
+            "Content-Type: text/plain\r\n".to_owned(),
             "Disallow: /secret-area\n".to_owned(),
         ),
-        _ => (404, "", "not found".to_owned()),
+        _ => (404, String::new(), "not found".to_owned()),
     }
 }
 
@@ -232,6 +276,7 @@ async fn serve() -> String {
                     let (status, headers, body) = answer(target, &head, &body, &cache).await;
                     let reason = match status {
                         200 => "OK",
+                        400 => "Bad Request",
                         500 => "Internal Server Error",
                         _ => "Not Found",
                     };
@@ -679,6 +724,22 @@ async fn cache_unkeyed_param() {
     );
     assert!(response(&rows[1]).contains(&rows[0].words[0]), "{rows:?}");
     assert_ne!(rows[1].words[0], rows[0].words[0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn csrf_chain() {
+    let req = "POST /csrf-post HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\ncsrf=x&password=%s";
+    let (out, _) = run_example("csrf-chain", req, "/csrf-form\ncsrf\na\nb\nc").await;
+    let rows = &out.rows;
+    let found: BTreeSet<&str> = labels(rows).into_iter().collect();
+    assert_eq!(found, BTreeSet::from(["a", "b", "c"]), "{rows:?}");
+    for row in rows {
+        assert_eq!(row.status, 200, "{row:?}");
+        assert!(
+            response(row).ends_with(&format!("ok {}", row.label)),
+            "{row:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

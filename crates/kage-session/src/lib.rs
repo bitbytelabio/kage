@@ -249,33 +249,8 @@ impl Registry {
     pub fn apply_raw_h1(&self, key: &str, scheme: &str, raw: &[u8]) -> Option<Vec<u8>> {
         let slot = self.slot(key)?;
         let state = slot.state.read().unwrap_or_else(|e| e.into_inner());
-        let (head_end, eol): (usize, &[u8]) = match find(raw, b"\r\n\r\n") {
-            Some(i) => (i + 2, b"\r\n"),
-            None => (find(raw, b"\n\n")? + 1, b"\n"),
-        };
-        let head = &raw[..head_end];
-        let mut lines: Vec<&[u8]> = Vec::new();
-        let mut rest = head;
-        while !rest.is_empty() {
-            let end = find(rest, b"\n").map_or(rest.len(), |i| i + 1);
-            lines.push(&rest[..end]);
-            rest = &rest[end..];
-        }
-        let request_line = lines.first().copied().unwrap_or_default();
-        let target = request_line
-            .split(|&b| b == b' ')
-            .nth(1)
-            .map(|t| String::from_utf8_lossy(t).into_owned())
-            .unwrap_or_default();
-        let host = lines.iter().skip(1).find_map(|l| {
-            let (n, v) = split_header(l)?;
-            n.eq_ignore_ascii_case("host").then(|| v.to_owned())
-        });
-        let url = if target.contains("://") {
-            Url::parse(&target).ok()
-        } else {
-            host.and_then(|h| Url::parse(&format!("{scheme}://{h}{target}")).ok())
-        };
+        let (head_end, eol, lines) = head_lines(raw)?;
+        let url = raw_h1_url(scheme, &lines);
         let mut out = Vec::with_capacity(raw.len() + 256);
         for (i, line) in lines.iter().enumerate() {
             if i > 0
@@ -300,6 +275,21 @@ impl Registry {
         }
         out.extend_from_slice(&raw[head_end..]);
         Some(out)
+    }
+
+    /// [`Self::learn_response`] for a response to the raw HTTP/1 request `raw`, its URL derived
+    /// as in [`Self::apply_raw_h1`]. Does nothing when the URL cannot be derived or the persona
+    /// does not exist.
+    pub fn learn_raw_h1(&self, key: &str, scheme: &str, raw: &[u8], set_cookie_values: &[&str]) {
+        if set_cookie_values.is_empty() {
+            return;
+        }
+        let Some((_, _, lines)) = head_lines(raw) else {
+            return;
+        };
+        if let Some(url) = raw_h1_url(scheme, &lines) {
+            self.learn_response(key, &url, set_cookie_values);
+        }
     }
 
     /// Learns the `Authorization` header and the cookies a request sent to `url`.
@@ -494,6 +484,58 @@ pub fn extract(
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The head end (after the last head line's EOL), the EOL and the head lines (EOL kept) of a
+/// raw HTTP/1 message.
+type RawHead<'a> = (usize, &'static [u8], Vec<&'a [u8]>);
+
+/// [`RawHead`] of `raw`; `None` without a blank line.
+fn head_lines(raw: &[u8]) -> Option<RawHead<'_>> {
+    let (head_end, eol): (usize, &'static [u8]) = match find(raw, b"\r\n\r\n") {
+        Some(i) => (i + 2, b"\r\n"),
+        None => (find(raw, b"\n\n")? + 1, b"\n"),
+    };
+    let mut lines: Vec<&[u8]> = Vec::new();
+    let mut rest = &raw[..head_end];
+    while !rest.is_empty() {
+        let end = find(rest, b"\n").map_or(rest.len(), |i| i + 1);
+        lines.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    Some((head_end, eol, lines))
+}
+
+/// The URL of a raw HTTP/1 request: an absolute request target as is, else
+/// `{scheme}://{host}{target}`, `host` from `Host`, else from a `:authority:` line (an
+/// HTTP/2 request written as text, as kage-intruder's kettled requests are).
+fn raw_h1_url(scheme: &str, lines: &[&[u8]]) -> Option<Url> {
+    let request_line = lines.first().copied().unwrap_or_default();
+    let target = request_line
+        .split(|&b| b == b' ')
+        .nth(1)
+        .map(|t| String::from_utf8_lossy(t).into_owned())
+        .unwrap_or_default();
+    if target.contains("://") {
+        return Url::parse(&target).ok();
+    }
+    const AUTHORITY: &str = ":authority:";
+    let host = lines
+        .iter()
+        .skip(1)
+        .find_map(|l| {
+            let (n, v) = split_header(l)?;
+            n.eq_ignore_ascii_case("host").then(|| v.to_owned())
+        })
+        .or_else(|| {
+            lines.iter().skip(1).find_map(|l| {
+                let line = std::str::from_utf8(l).ok()?;
+                line.get(..AUTHORITY.len())
+                    .filter(|p| p.eq_ignore_ascii_case(AUTHORITY))?;
+                Some(line[AUTHORITY.len()..].trim().to_owned())
+            })
+        })?;
+    Url::parse(&format!("{scheme}://{host}{target}")).ok()
 }
 
 /// `name: value` of a head line (line ending trimmed).
@@ -693,6 +735,77 @@ mod tests {
             "POST /x HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding : identity\r\nAuthorization: Bearer A\r\nCookie: sid=v\r\n\r\n0\r\n\r\n"
         );
         assert!(reg.apply_raw_h1("missing", "http", raw).is_none());
+    }
+
+    #[test]
+    fn learn_raw_h1_stores_set_cookie() {
+        let reg = Registry::new();
+        reg.upsert(Persona {
+            key: "t1/a".into(),
+            state: PersonaState {
+                cookies: vec![SessionCookie {
+                    value: "old".into(),
+                    ..cookie("sid", "t", true, "/", false)
+                }],
+                ..PersonaState::default()
+            },
+            ..Persona::default()
+        });
+        let sid = |reg: &Registry| {
+            let (state, _) = reg.snapshot("t1/a").expect("snapshot");
+            state
+                .cookies
+                .iter()
+                .find(|c| c.name == "sid")
+                .map(|c| c.value.clone())
+        };
+        reg.learn_raw_h1(
+            "t1/a",
+            "http",
+            b"GET /x HTTP/1.1\r\nHost: t\r\n\r\n",
+            &["sid=new; Path=/"],
+        );
+        assert_eq!(sid(&reg).as_deref(), Some("new"));
+        reg.learn_raw_h1(
+            "t1/a",
+            "http",
+            b"GET /x HTTP/1.1\r\n\r\n",
+            &["sid=other; Path=/"],
+        );
+        assert_eq!(sid(&reg).as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn raw_h1_without_host_uses_authority_line() {
+        let reg = Registry::new();
+        reg.upsert(Persona {
+            key: "k".into(),
+            state: PersonaState {
+                cookies: vec![cookie("sid", "app.test", true, "/", false)],
+                ..PersonaState::default()
+            },
+            ..Persona::default()
+        });
+        let raw = b"GET /x HTTP/1.1\r\n:authority: app.test\r\n\r\n";
+        let out = reg.apply_raw_h1("k", "https", raw).expect("persona");
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "GET /x HTTP/1.1\r\n:authority: app.test\r\nCookie: sid=v\r\n\r\n"
+        );
+        reg.learn_raw_h1("k", "https", raw, &["n=1; Path=/"]);
+        let (state, _) = reg.snapshot("k").expect("snapshot");
+        assert!(
+            state
+                .cookies
+                .iter()
+                .any(|c| c.name == "n" && c.domain == "app.test"),
+            "{:?}",
+            state.cookies
+        );
+        // `Host` still wins over `:authority`.
+        let both = b"GET /x HTTP/1.1\r\nHost: other.test\r\n:authority: app.test\r\n\r\n";
+        let out = reg.apply_raw_h1("k", "https", both).expect("persona");
+        assert!(!String::from_utf8(out).expect("utf8").contains("Cookie:"));
     }
 
     #[test]

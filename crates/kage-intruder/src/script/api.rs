@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -239,7 +239,7 @@ struct QueueOpts {
 }
 
 impl QueueOpts {
-    fn from_map(map: Option<&Map>) -> Fallible<QueueOpts> {
+    fn from_map(map: Option<&Map>, what: &str) -> Fallible<QueueOpts> {
         let mut o = QueueOpts {
             learn: 0,
             callback: None,
@@ -257,7 +257,7 @@ impl QueueOpts {
         };
         for (key, value) in map {
             let wrong = |kind: &str| -> Box<EvalAltResult> {
-                format!("queue: option '{key}' must be {kind}").into()
+                format!("{what}: option '{key}' must be {kind}").into()
             };
             let int = |min: i64| {
                 value
@@ -298,7 +298,7 @@ impl QueueOpts {
                     o.fix_content_length = value.as_bool().map_err(|_| wrong("a bool"))?
                 }
                 "kettled" => o.kettled = value.as_bool().map_err(|_| wrong("a bool"))?,
-                _ => return Err(format!("queue: unknown option '{key}'").into()),
+                _ => return Err(format!("{what}: unknown option '{key}'").into()),
             }
         }
         Ok(o)
@@ -322,7 +322,8 @@ fn queue(
     template: ImmutableString,
     payloads: Dynamic,
     opts: Option<&Map>,
-) -> Fallible<()> {
+    sync: Option<Arc<AtomicBool>>,
+) -> Fallible<Arc<Mutex<ReqRecord>>> {
     // Native loops such as `queue_forever` never reach the progress hook.
     if shared.cancel.is_cancelled() {
         return Err(CANCELLED.into());
@@ -330,7 +331,28 @@ fn queue(
     if core.state() > STATE_QUEUED {
         return Err(FINISHED.into());
     }
-    let o = QueueOpts::from_map(opts)?;
+    let what = if sync.is_some() { "send" } else { "queue" };
+    if sync.is_some() {
+        const NOT_FOR_SEND: [&str; 6] = [
+            "gate",
+            "callback",
+            "delay",
+            "pause_before",
+            "pause_time",
+            "pause_marker",
+        ];
+        if let Some(key) = opts
+            .into_iter()
+            .flat_map(Map::keys)
+            .find(|k| NOT_FOR_SEND.contains(&k.as_str()))
+        {
+            return Err(format!("send: option '{key}' is not allowed").into());
+        }
+        if lock(&core.gates).values().any(|g| !g.is_open()) {
+            return Err("send: engine has an unopened gate".into());
+        }
+    }
+    let o = QueueOpts::from_map(opts, what)?;
     let kind = core.cfg.kind;
     if kind == EngineKind::Http2 && (o.pause_before != 0 || !o.pause_markers.is_empty()) {
         return Err("pause_before/pause_marker need the threaded engine".into());
@@ -369,17 +391,18 @@ fn queue(
         })
         .collect();
     let mut expanded = expand(&substitute_random(&template), &words, o.fix_content_length)?;
-    if let Some(rewrite) = &shared.rewrite_request {
-        expanded = rewrite(core.cfg.endpoint.scheme.as_str(), expanded)
-            .map_err(|e| format!("queue: {e}"))?;
+    if let Some(persona) = &shared.persona {
+        expanded = persona
+            .apply(core.cfg.endpoint.scheme.as_str(), expanded)
+            .map_err(|e| format!("{what}: {e}"))?;
     }
     let bytes: Arc<[u8]> = expanded.into();
     // A bad escape fails the queue call, not the row.
     if o.kettled {
-        to_h2(&bytes, &core.cfg.endpoint, true).map_err(|e| format!("queue: {e}"))?;
+        to_h2(&bytes, &core.cfg.endpoint, true).map_err(|e| format!("{what}: {e}"))?;
     }
     if let Some(check) = &shared.check_request {
-        check(&core.cfg.endpoint.host, &bytes).map_err(|e| format!("queue: {e}"))?;
+        check(&core.cfg.endpoint.host, &bytes).map_err(|e| format!("{what}: {e}"))?;
     }
     let head_request = bytes.starts_with(b"HEAD ");
     let record = ReqRecord {
@@ -393,14 +416,17 @@ fn queue(
         endpoint: core.cfg.endpoint.to_string(),
         ..ReqRecord::default()
     };
-    let callback = match o.callback {
-        Some(f) => Callback::Custom(f),
-        None => Callback::Default(core.cfg.callback.clone()),
+    let is_sync = sync.is_some();
+    let callback = match (sync, o.callback) {
+        (Some(done), _) => Callback::Sync(done),
+        (None, Some(f)) => Callback::Custom(f),
+        (None, None) => Callback::Default(core.cfg.callback.clone()),
     };
 
     let gated_h2 = kind == EngineKind::Http2 && o.gate.is_some();
     let max = core.cfg.max_queue_size;
     if max > 0
+        && !is_sync
         && !gated_h2
         && !core.unbounded.load(Ordering::Relaxed)
         && core.queue.main_len() >= max
@@ -438,8 +464,9 @@ fn queue(
             Some(gate)
         }
     };
+    let record = Arc::new(Mutex::new(record));
     let job = Job {
-        record: Arc::new(Mutex::new(record)),
+        record: Arc::clone(&record),
         bytes,
         callback,
         gate: gate.clone(),
@@ -455,10 +482,47 @@ fn queue(
     core.outstanding.fetch_add(1, Ordering::SeqCst);
     match gate {
         Some(gate) if gated_h2 => lock(&gate.pending).push(job),
+        _ if is_sync => core.queue.push_retry(job),
         _ => core.queue.push(job),
     }
     core.touch();
-    Ok(())
+    Ok(record)
+}
+
+/// `engine.send(...)`: queues one request ahead of the backlog and pumps events (other
+/// callbacks run) until it is answered. A failed request comes back with `error` set.
+fn send(
+    engine: &Engine,
+    shared: &RunShared,
+    core: &Arc<EngineCore>,
+    template: ImmutableString,
+    payloads: Dynamic,
+    opts: Option<&Map>,
+) -> Fallible<ReqHandle> {
+    let done = Arc::new(AtomicBool::new(false));
+    let rec = queue(
+        engine,
+        shared,
+        core,
+        template,
+        payloads,
+        opts,
+        Some(Arc::clone(&done)),
+    )?;
+    core.start();
+    while !done.load(Ordering::SeqCst) {
+        if shared.cancel.is_cancelled() {
+            return Err(CANCELLED.into());
+        }
+        if core.is_finished() {
+            return Err("send: the engine finished before the response".into());
+        }
+        pump(engine, shared, Duration::from_millis(10));
+    }
+    Ok(ReqHandle {
+        rec,
+        engine: Arc::clone(core),
+    })
 }
 
 fn open_gate(
@@ -507,7 +571,7 @@ fn register_engine(engine: &mut Engine, shared: &Arc<RunShared>) {
     engine.register_fn(
         "queue",
         move |ctx: NativeCallContext, e: &mut EngineHandle, template: ImmutableString| {
-            queue(ctx.engine(), &s, &e.0, template, Dynamic::UNIT, None)
+            queue(ctx.engine(), &s, &e.0, template, Dynamic::UNIT, None, None).map(drop)
         },
     );
     let s = Arc::clone(shared);
@@ -517,7 +581,7 @@ fn register_engine(engine: &mut Engine, shared: &Arc<RunShared>) {
               e: &mut EngineHandle,
               template: ImmutableString,
               payloads: Dynamic| {
-            queue(ctx.engine(), &s, &e.0, template, payloads, None)
+            queue(ctx.engine(), &s, &e.0, template, payloads, None, None).map(drop)
         },
     );
     let s = Arc::clone(shared);
@@ -527,7 +591,42 @@ fn register_engine(engine: &mut Engine, shared: &Arc<RunShared>) {
               e: &mut EngineHandle,
               template: ImmutableString,
               payloads: Dynamic,
-              opts: Map| { queue(ctx.engine(), &s, &e.0, template, payloads, Some(&opts)) },
+              opts: Map| {
+            queue(
+                ctx.engine(),
+                &s,
+                &e.0,
+                template,
+                payloads,
+                Some(&opts),
+                None,
+            )
+            .map(drop)
+        },
+    );
+    let s = Arc::clone(shared);
+    engine.register_fn(
+        "send",
+        move |ctx: NativeCallContext, e: &mut EngineHandle, template: ImmutableString| {
+            send(ctx.engine(), &s, &e.0, template, Dynamic::UNIT, None)
+        },
+    );
+    let s = Arc::clone(shared);
+    engine.register_fn(
+        "send",
+        move |ctx: NativeCallContext,
+              e: &mut EngineHandle,
+              template: ImmutableString,
+              payloads: Dynamic| { send(ctx.engine(), &s, &e.0, template, payloads, None) },
+    );
+    let s = Arc::clone(shared);
+    engine.register_fn(
+        "send",
+        move |ctx: NativeCallContext,
+              e: &mut EngineHandle,
+              template: ImmutableString,
+              payloads: Dynamic,
+              opts: Map| { send(ctx.engine(), &s, &e.0, template, payloads, Some(&opts)) },
     );
     let s = Arc::clone(shared);
     engine.register_fn(
@@ -755,9 +854,15 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
                 let (next, words) = bruteforce::generate(seed, 5000);
                 seed = next;
                 for word in words {
-                    if let Err(err) =
-                        queue(ctx.engine(), &s, &e.0, template.clone(), word.into(), None)
-                    {
+                    if let Err(err) = queue(
+                        ctx.engine(),
+                        &s,
+                        &e.0,
+                        template.clone(),
+                        word.into(),
+                        None,
+                        None,
+                    ) {
                         return if e.0.is_finished() { Ok(()) } else { Err(err) };
                     }
                 }
@@ -807,6 +912,39 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
             .and_then(|mut f| f.read_to_end(&mut bytes).map_err(|e| e.to_string()))
             .map_err(|e| format!("read_file: {path}: {e}"))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
+    });
+
+    super::http::register(engine);
+
+    let s = Arc::clone(shared);
+    engine.register_fn("persona_learn", move |req: ReqHandle| -> Fallible<i64> {
+        let persona = s.persona.as_ref().ok_or("persona_learn: no persona")?;
+        let rec = lock(&req.rec);
+        let Some(response) = rec.response.as_deref() else {
+            return Ok(0);
+        };
+        let values: Vec<&str> = kage_wire::http1::split_message(response)
+            .map(|(_, headers, _)| {
+                headers
+                    .into_iter()
+                    .filter(|(n, _)| n.eq_ignore_ascii_case(b"set-cookie"))
+                    .filter_map(|(_, v)| std::str::from_utf8(v).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        persona.learn(
+            req.engine.cfg.endpoint.scheme.as_str(),
+            &rec.request,
+            &values,
+        );
+        Ok(values.len() as i64)
+    });
+    let s = Arc::clone(shared);
+    engine.register_fn("persona_refresh", move || -> Fallible<()> {
+        let persona = s.persona.as_ref().ok_or("persona_refresh: no persona")?;
+        persona
+            .refresh()
+            .map_err(|e| format!("persona_refresh: {e}").into())
     });
 }
 
