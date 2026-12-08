@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use kage_capture::{Traffic, TrafficOptions};
+use kage_proxy::{Traffic, TrafficOptions};
 use kage_intruder::{RunConfig, TableRow, TableSink};
 
 #[derive(clap::Args)]

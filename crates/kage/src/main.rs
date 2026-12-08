@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use kage_capture::{
+use kage_proxy::{
     HarExportOptions, HarImportOptions, PageQuery, Socks5Config, Traffic, TrafficOptions,
 };
 
@@ -183,9 +183,9 @@ async fn proxy(data: &Path, args: ProxyArgs) -> CliResult {
     #[cfg(target_os = "linux")]
     if let Some(addr) = args.transparent {
         let bound = tr
-            .start_transparent_tcp(kage_capture::TransparentTcpConfig {
+            .start_transparent_tcp(kage_proxy::TransparentTcpConfig {
                 addr,
-                ..kage_capture::TransparentTcpConfig::default()
+                ..kage_proxy::TransparentTcpConfig::default()
             })
             .await?;
         eprintln!("transparent TCP listening on {bound}");

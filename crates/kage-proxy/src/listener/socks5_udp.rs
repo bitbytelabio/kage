@@ -1,0 +1,531 @@
+//! RFC 1928 §7 UDP ASSOCIATE (IPv4 first, P4.1c),
+//! per-datagram injected resolver + pacer slot, and `raw_udp_datagrams` recording.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
+
+use crate::net::{CancellationToken, system_udp4_resolver};
+use crate::pace::addr_host_key;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::watch;
+use tracing::error;
+
+use crate::listener::raw_udp::RawUdpCapture;
+use crate::listener::socks5::{
+    DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE, SOCKS5_ATYP_DOMAIN, SOCKS5_ATYP_IPV4,
+    SOCKS5_REP_GENERAL_FAILURE, SOCKS5_REP_SUCCESS, Socks5Server, wait_stop, write_socks5_reply,
+};
+use crate::store::{join_host_port, unix_now_millis};
+
+static FALLBACK_UDP_ASSOC_SEQ: AtomicI64 = AtomicI64::new(0);
+
+/// A malformed RFC 1928 §7 UDP request header.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Socks5UdpError {
+    #[error("short SOCKS5 UDP packet")]
+    ShortPacket,
+    #[error("non-zero SOCKS5 UDP RSV field")]
+    BadReserved,
+    #[error("SOCKS5 UDP fragmentation (FRAG != 0) is not supported")]
+    Fragmented,
+    #[error("unsupported SOCKS5 UDP address type (IPv4/domain only)")]
+    UnsupportedAtyp,
+    #[error("invalid SOCKS5 UDP destination address or port")]
+    BadDestination,
+}
+
+/// Parses an RFC 1928 §7 UDP request header (`RSV | FRAG | ATYP | DST.ADDR | DST.PORT | DATA`).
+pub fn parse_socks5_udp_header(pkt: &[u8]) -> Result<(u8, String, i32, &[u8]), Socks5UdpError> {
+    if pkt.len() < 4 {
+        return Err(Socks5UdpError::ShortPacket);
+    }
+    if pkt[0] != 0x00 || pkt[1] != 0x00 {
+        return Err(Socks5UdpError::BadReserved);
+    }
+    if pkt[2] != 0x00 {
+        return Err(Socks5UdpError::Fragmented);
+    }
+    let atyp = pkt[3];
+    let mut off = 4usize;
+    let host = match atyp {
+        SOCKS5_ATYP_IPV4 => {
+            if pkt.len() < off + 6 {
+                return Err(Socks5UdpError::ShortPacket);
+            }
+            let ip = Ipv4Addr::new(pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]);
+            if ip.is_unspecified() {
+                return Err(Socks5UdpError::BadDestination);
+            }
+            off += 4;
+            ip.to_string()
+        }
+        SOCKS5_ATYP_DOMAIN => {
+            if pkt.len() < off + 1 {
+                return Err(Socks5UdpError::ShortPacket);
+            }
+            let dom_len = usize::from(pkt[off]);
+            off += 1;
+            if dom_len == 0 || pkt.len() < off + dom_len + 2 {
+                return Err(Socks5UdpError::ShortPacket);
+            }
+            let s = String::from_utf8_lossy(&pkt[off..off + dom_len])
+                .trim()
+                .to_owned();
+            if s.is_empty() {
+                return Err(Socks5UdpError::BadDestination);
+            }
+            off += dom_len;
+            s
+        }
+        _ => return Err(Socks5UdpError::UnsupportedAtyp),
+    };
+
+    let port = i32::from(u16::from_be_bytes([pkt[off], pkt[off + 1]]));
+    off += 2;
+    if !(1..=65535).contains(&port) {
+        return Err(Socks5UdpError::BadDestination);
+    }
+    Ok((atyp, host, port, &pkt[off..]))
+}
+
+/// Wraps an IPv4 upstream reply datagram in an RFC 1928 §7 UDP header.
+pub fn build_socks5_udp_packet(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>, Socks5UdpError> {
+    if src_port == 0 {
+        return Err(Socks5UdpError::BadDestination);
+    }
+    let mut out = Vec::with_capacity(10 + payload.len());
+    out.extend_from_slice(&[0x00, 0x00, 0x00, SOCKS5_ATYP_IPV4]);
+    out.extend_from_slice(&src_ip.octets());
+    out.extend_from_slice(&src_port.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn new_udp_assoc_id(srv: &Socks5Server) -> String {
+    let n = if let Some(t) = srv.t.upgrade() {
+        t.seq.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        FALLBACK_UDP_ASSOC_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+    };
+    format!("udpa-{}-{:04}", unix_now_millis(), n.rem_euclid(10_000))
+}
+
+struct AssocState {
+    client_udp_addr: Option<SocketAddrV4>,
+    allowed_peers: HashMap<SocketAddrV4, String>,
+    datagram_count: usize,
+    byte_count: i64,
+    last_activity: Instant,
+}
+
+impl AssocState {
+    fn consume_budget(&mut self, payload_len: usize, max_dgrams: usize, max_bytes: i64) -> bool {
+        if self.datagram_count + 1 > max_dgrams || self.byte_count + payload_len as i64 > max_bytes
+        {
+            return false;
+        }
+        self.datagram_count += 1;
+        self.byte_count += payload_len as i64;
+        self.last_activity = Instant::now();
+        true
+    }
+}
+
+pub(crate) async fn handle_udp_associate(
+    srv: Arc<Socks5Server>,
+    mut client: TcpStream,
+    remote: SocketAddr,
+    req_atyp: u8,
+    req_host: String,
+    req_port: i32,
+) {
+    let Ok(_permit) = srv.sem.clone().try_acquire_owned() else {
+        let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
+        return;
+    };
+
+    let bind_ip = client
+        .local_addr()
+        .ok()
+        .and_then(|a| match a.ip() {
+            IpAddr::V4(v4) if !v4.is_unspecified() => Some(v4),
+            _ => None,
+        })
+        .unwrap_or(Ipv4Addr::LOCALHOST);
+
+    let Ok(relay_sock) = UdpSocket::bind(SocketAddrV4::new(bind_ip, 0)).await else {
+        let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
+        return;
+    };
+    let Ok(upstream_sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await
+    else {
+        let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
+        return;
+    };
+    let Ok(relay_addr) = relay_sock.local_addr() else {
+        let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
+        return;
+    };
+
+    if write_socks5_reply(&mut client, SOCKS5_REP_SUCCESS, Some(relay_addr))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let mut expected_client_ip: Option<Ipv4Addr> = None;
+    let mut expected_client_port: u16 = 0;
+    if req_atyp == SOCKS5_ATYP_IPV4 {
+        if let Ok(ip) = req_host.parse::<Ipv4Addr>()
+            && !ip.is_unspecified()
+        {
+            expected_client_ip = Some(ip);
+        }
+        if (1..=65535).contains(&req_port) {
+            expected_client_port = req_port as u16;
+        }
+    }
+    if expected_client_ip.is_none() {
+        expected_client_ip = match remote.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+        };
+    }
+
+    let assoc_id = new_udp_assoc_id(&srv);
+    let relay = Arc::new(relay_sock);
+    let upstream = Arc::new(upstream_sock);
+    // P0-1: level-triggered watch channel + cancellation token so close/idle/budget
+    // notifications can NEVER be missed while a task awaits DNS, egress, send_to, or recording.
+    let (close_tx, close_rx) = watch::channel(false);
+    let assoc_ctx = CancellationToken::new();
+    let assoc_cancel = assoc_ctx.clone();
+    let state = Arc::new(Mutex::new(AssocState {
+        client_udp_addr: None,
+        allowed_peers: HashMap::new(),
+        datagram_count: 0,
+        byte_count: 0,
+        last_activity: Instant::now(),
+    }));
+
+    let trigger_close = |tx: &watch::Sender<bool>, cancel: &CancellationToken| {
+        let _ = tx.send(true);
+        cancel.cancel();
+    };
+
+    // Task 1: Watch TCP control connection (EOF closes the association) & server stop.
+    let tx_ctrl = close_tx.clone();
+    let mut rx_ctrl = close_rx.clone();
+    let cancel_ctrl = assoc_cancel.clone();
+    let mut stop_ctrl = srv.subscribe_stop();
+    let ctrl_fut = async move {
+        let mut discard = [0u8; 64];
+        loop {
+            if *rx_ctrl.borrow() || *stop_ctrl.borrow() {
+                trigger_close(&tx_ctrl, &cancel_ctrl);
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_stop(&mut stop_ctrl) => {
+                    trigger_close(&tx_ctrl, &cancel_ctrl);
+                    return;
+                }
+                _ = wait_stop(&mut rx_ctrl) => return,
+                r = client.read(&mut discard) => {
+                    match r {
+                        Ok(0) | Err(_) => {
+                            trigger_close(&tx_ctrl, &cancel_ctrl);
+                            return;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+    };
+
+    // Task 2: Idle watchdog.
+    let tx_idle = close_tx.clone();
+    let mut rx_idle = close_rx.clone();
+    let cancel_idle = assoc_cancel.clone();
+    let st_idle = Arc::clone(&state);
+    let idle_timeout = srv.cfg.udp_idle_timeout;
+    let idle_fut = async move {
+        if idle_timeout.is_zero() {
+            wait_stop(&mut rx_idle).await;
+            return;
+        }
+        loop {
+            if *rx_idle.borrow() {
+                return;
+            }
+            let sleep_for = {
+                let g = st_idle.lock().unwrap_or_else(|e| e.into_inner());
+                let elapsed = g.last_activity.elapsed();
+                if elapsed >= idle_timeout {
+                    trigger_close(&tx_idle, &cancel_idle);
+                    return;
+                }
+                idle_timeout - elapsed
+            };
+            tokio::select! {
+                biased;
+                _ = wait_stop(&mut rx_idle) => return,
+                _ = tokio::time::sleep(sleep_for) => {}
+            }
+        }
+    };
+
+    // Task 3: c2s relay
+    let srv_c2s = Arc::clone(&srv);
+    let relay_c2s = Arc::clone(&relay);
+    let up_c2s = Arc::clone(&upstream);
+    let st_c2s = Arc::clone(&state);
+    let tx_c2s = close_tx.clone();
+    let mut rx_c2s = close_rx.clone();
+    let cancel_c2s = assoc_cancel.clone();
+    let ctx_c2s = assoc_ctx.clone();
+    let aid_c2s = assoc_id.clone();
+    let c2s_fut = async move {
+        let mut buf = vec![0u8; DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE];
+        loop {
+            if *rx_c2s.borrow() {
+                return;
+            }
+            let (n, from) = tokio::select! {
+                biased;
+                _ = wait_stop(&mut rx_c2s) => return,
+                r = relay_c2s.recv_from(&mut buf) => match r {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
+            };
+            if !accept_client_udp_source(from, expected_client_ip, expected_client_port, &st_c2s) {
+                continue;
+            }
+            let Ok((_, dst_host, dst_port, payload)) = parse_socks5_udp_header(&buf[..n]) else {
+                continue;
+            };
+            let payload_copy = payload.to_vec();
+            let target_addr = join_host_port(&dst_host, &dst_port.to_string());
+            let dst_v4 = tokio::select! {
+                biased;
+                _ = wait_stop(&mut rx_c2s) => return,
+                r = resolve_and_pace_udp4(&srv_c2s, &ctx_c2s, &target_addr) => match r {
+                    Some(v) => v,
+                    None => continue,
+                }
+            };
+            if *rx_c2s.borrow() {
+                return;
+            }
+            let within_budget = {
+                let mut g = st_c2s.lock().unwrap_or_else(|e| e.into_inner());
+                let ok = g.consume_budget(
+                    payload_copy.len(),
+                    srv_c2s.cfg.udp_max_datagrams,
+                    srv_c2s.cfg.udp_max_bytes,
+                );
+                if ok {
+                    g.allowed_peers.insert(dst_v4, dst_host.clone());
+                }
+                ok
+            };
+            if !within_budget {
+                trigger_close(&tx_c2s, &cancel_c2s);
+                return;
+            }
+            let send_res = tokio::select! {
+                biased;
+                _ = wait_stop(&mut rx_c2s) => return,
+                r = up_c2s.send_to(&payload_copy, SocketAddr::V4(dst_v4)) => r,
+            };
+            if send_res.is_err() {
+                continue;
+            }
+            record_udp_capture(
+                &srv_c2s,
+                RawUdpCapture {
+                    association_id: aid_c2s.clone(),
+                    host: dst_host,
+                    port: dst_port,
+                    direction: "c2s".to_owned(),
+                    timestamp: Some(SystemTime::now()),
+                    payload: payload_copy,
+                },
+            );
+        }
+    };
+
+    // Task 4: s2c relay
+    let srv_s2c = Arc::clone(&srv);
+    let relay_s2c = Arc::clone(&relay);
+    let up_s2c = Arc::clone(&upstream);
+    let st_s2c = Arc::clone(&state);
+    let tx_s2c = close_tx;
+    let mut rx_s2c = close_rx;
+    let cancel_s2c = assoc_cancel;
+    let aid_s2c = assoc_id;
+    let s2c_fut = async move {
+        let mut buf = vec![0u8; DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE];
+        loop {
+            if *rx_s2c.borrow() {
+                return;
+            }
+            let (n, from) = tokio::select! {
+                biased;
+                _ = wait_stop(&mut rx_s2c) => return,
+                r = up_s2c.recv_from(&mut buf) => match r {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
+            };
+            let SocketAddr::V4(from_v4) = from else {
+                continue;
+            };
+            let (orig_host, cli_addr) = {
+                let g = st_s2c.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(h) = g.allowed_peers.get(&from_v4).cloned() else {
+                    continue;
+                };
+                let Some(c) = g.client_udp_addr else {
+                    continue;
+                };
+                (h, c)
+            };
+            let payload_copy = buf[..n].to_vec();
+            let within_budget = {
+                let mut g = st_s2c.lock().unwrap_or_else(|e| e.into_inner());
+                g.consume_budget(
+                    payload_copy.len(),
+                    srv_s2c.cfg.udp_max_datagrams,
+                    srv_s2c.cfg.udp_max_bytes,
+                )
+            };
+            if !within_budget {
+                trigger_close(&tx_s2c, &cancel_s2c);
+                return;
+            }
+            let Ok(wrapped) = build_socks5_udp_packet(*from_v4.ip(), from_v4.port(), &payload_copy)
+            else {
+                continue;
+            };
+            let send_res = tokio::select! {
+                biased;
+                _ = wait_stop(&mut rx_s2c) => return,
+                r = relay_s2c.send_to(&wrapped, SocketAddr::V4(cli_addr)) => r,
+            };
+            if send_res.is_err() {
+                continue;
+            }
+            record_udp_capture(
+                &srv_s2c,
+                RawUdpCapture {
+                    association_id: aid_s2c.clone(),
+                    host: orig_host,
+                    port: i32::from(from_v4.port()),
+                    direction: "s2c".to_owned(),
+                    timestamp: Some(SystemTime::now()),
+                    payload: payload_copy,
+                },
+            );
+        }
+    };
+
+    tokio::join!(ctrl_fut, idle_fut, c2s_fut, s2c_fut);
+}
+
+fn accept_client_udp_source(
+    from: SocketAddr,
+    expected_ip: Option<Ipv4Addr>,
+    expected_port: u16,
+    state: &Mutex<AssocState>,
+) -> bool {
+    let from_v4 = match from {
+        SocketAddr::V4(v4) => v4,
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(ip4) => SocketAddrV4::new(ip4, v6.port()),
+            None => return false,
+        },
+    };
+    if let Some(exp_ip) = expected_ip
+        && *from_v4.ip() != exp_ip
+    {
+        return false;
+    }
+    if expected_port > 0 && from_v4.port() != expected_port {
+        return false;
+    }
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    match g.client_udp_addr {
+        None => {
+            g.client_udp_addr = Some(from_v4);
+            true
+        }
+        Some(pinned) => pinned == from_v4,
+    }
+}
+
+/// Resolves `target_addr` to a dialable IPv4 address and takes a pacer slot;
+/// `None` drops the datagram.
+async fn resolve_and_pace_udp4(
+    srv: &Socks5Server,
+    assoc_ctx: &CancellationToken,
+    target_addr: &str,
+) -> Option<SocketAddrV4> {
+    let resolver = srv
+        .cfg
+        .resolve_udp4
+        .clone()
+        .unwrap_or_else(system_udp4_resolver);
+    let dst_v4 = tokio::time::timeout(
+        srv.cfg.dial_timeout,
+        resolver(assoc_ctx.child_token(), target_addr.to_owned()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if dst_v4.port() == 0 {
+        return None;
+    }
+
+    let pacer = srv.pacer.as_ref();
+    if !pacer.is_off() {
+        let pace_key = addr_host_key(pacer, "udp", target_addr);
+        let _guard =
+            tokio::time::timeout(srv.cfg.pace_timeout, pacer.acquire(assoc_ctx, &pace_key))
+                .await
+                .ok()?
+                .ok()?;
+    }
+    Some(dst_v4)
+}
+
+fn record_udp_capture(srv: &Socks5Server, rec: RawUdpCapture) {
+    if let Some(cb) = &srv.cfg.on_record_udp {
+        cb(rec);
+        return;
+    }
+    if let Some(t) = srv.t.upgrade()
+        && let Err(err) = t.record_raw_udp_datagram(rec.clone(), srv.cfg.udp_preview_bytes)
+    {
+        error!(
+            assoc = %rec.association_id,
+            dst_host = %rec.host,
+            dst_port = rec.port,
+            err = %err,
+            "[traffic/socks5-udp] failed to record UDP datagram"
+        );
+    }
+}

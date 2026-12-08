@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kage_mitm::BoxUpstreamIo;
+use kage_engine::BoxUpstreamIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -102,7 +102,7 @@ pub async fn dial(
         };
         return tokio::time::timeout(
             timeout,
-            kage_mitm::dial_upstream(Some(proxy), &target, true),
+            kage_engine::dial_upstream(Some(proxy), &target, true),
         )
         .await
         .map_err(|_| WireError::Timeout)?
@@ -121,10 +121,10 @@ pub async fn tls_rustls(
     verify: bool,
 ) -> Result<(BoxUpstreamIo, Option<Vec<u8>>), WireError> {
     let cfg =
-        kage_mitm::build_upstream_tls_config(!verify, alpn.iter().map(|p| p.to_vec()).collect())
+        kage_engine::build_upstream_tls_config(!verify, alpn.iter().map(|p| p.to_vec()).collect())
             .map_err(|e| WireError::Tls(e.to_string()))?;
     let name =
-        kage_mitm::server_name_for_upstream("", host).map_err(|e| WireError::Tls(e.to_string()))?;
+        kage_engine::server_name_for_upstream("", host).map_err(|e| WireError::Tls(e.to_string()))?;
     let stream = TlsConnector::from(Arc::new(cfg))
         .connect(name, io)
         .await

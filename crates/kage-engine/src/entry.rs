@@ -1,0 +1,759 @@
+//! Proxy entry listener, CONNECT dispatch, and lifecycle.
+
+use std::convert::Infallible;
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use http::uri::Authority;
+use http::{Method, Request, Response, StatusCode, Uri};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, copy_bidirectional};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tracing::debug;
+
+use crate::addon::Addon;
+use crate::ca::SelfSignCa;
+use crate::connection::{ClientConn, ConnContext, ServerConn, TunnelDial};
+use crate::detect::{
+    DEFAULT_STREAM_LARGE_BODIES, DIRECT_REQUEST_BODY, is_tls, is_websocket_plain, proto_string,
+};
+use crate::error::ProxyError;
+use crate::flow::{Flow, FlowDoneGuard, FlowRequest, FlowResponse, Headers};
+use crate::forward::{
+    HttpBody, ProxyCore, UpstreamTarget, UpstreamTransport, empty_body, empty_response,
+    forward_flow, full_body, handle_https_mitm, spawn_upstream_conn,
+};
+use crate::upstream::{BoxUpstreamIo, PrefixedStream, UpstreamProxyFn, UpstreamRequestInfo};
+use crate::websocket::handle_plain_ws;
+
+/// Request summary passed to the `should_intercept` rule.
+#[derive(Debug, Clone)]
+pub struct InterceptRequestInfo {
+    pub method: String,
+    pub host: String,
+    /// The `CONNECT` target in authority form.
+    pub url: Uri,
+}
+
+/// Callback deciding whether a `CONNECT` tunnel should be MITM-intercepted (`true`) or
+/// blindly tunneled (`false`).
+pub type ShouldInterceptFn = Arc<dyn Fn(&InterceptRequestInfo) -> bool + Send + Sync>;
+
+/// Configuration options for [`Proxy`].
+#[derive(Clone)]
+pub struct ProxyOptions {
+    /// Listen address (e.g. `"127.0.0.1:8788"` or `"127.0.0.1:0"`).
+    pub addr: String,
+    /// Body size threshold (`>=` switches flow to stream mode). Defaults to `5 << 20` (5 MiB).
+    pub stream_large_bodies: usize,
+    /// Skip upstream TLS certificate verification (`true` in kage).
+    pub ssl_insecure: bool,
+    /// Directory for `_ca/mitmproxy-ca.pem` etc. `None` creates an in-memory CA.
+    pub ca_root_path: Option<PathBuf>,
+    /// Optional static upstream proxy URL (ignored if `set_upstream_proxy` is set).
+    pub upstream: Option<String>,
+    /// Asked where every upstream connection may go before dialing; `None` dials directly.
+    /// See `ProxyError::Blocked` for refusals; a pinned route applies to direct dials only.
+    pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
+}
+
+impl Default for ProxyOptions {
+    fn default() -> Self {
+        Self {
+            addr: "127.0.0.1:8788".to_owned(),
+            stream_large_bodies: DEFAULT_STREAM_LARGE_BODIES,
+            ssl_insecure: true,
+            ca_root_path: None,
+            upstream: None,
+            scope_gate: None,
+        }
+    }
+}
+
+impl fmt::Debug for ProxyOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyOptions")
+            .field("addr", &self.addr)
+            .field("stream_large_bodies", &self.stream_large_bodies)
+            .field("ssl_insecure", &self.ssl_insecure)
+            .field("ca_root_path", &self.ca_root_path)
+            .field("upstream", &self.upstream)
+            .field("scope_gate", &self.scope_gate.is_some())
+            .finish()
+    }
+}
+
+/// kage's MITM proxy server (`kage-engine`).
+pub struct Proxy {
+    opts: ProxyOptions,
+    core: Arc<ProxyCore>,
+    shutdown: Arc<Notify>,
+    bound_addr: std::sync::RwLock<Option<SocketAddr>>,
+}
+
+impl Proxy {
+    /// Creates a new proxy, initializing or loading the self-signed CA.
+    pub fn new(mut opts: ProxyOptions) -> Result<Arc<Self>, ProxyError> {
+        if opts.stream_large_bodies == 0 {
+            opts.stream_large_bodies = DEFAULT_STREAM_LARGE_BODIES;
+        }
+        let ca = match &opts.ca_root_path {
+            Some(dir) => Arc::new(SelfSignCa::open(dir)?),
+            None => Arc::new(SelfSignCa::new_memory()?),
+        };
+        let static_upstream = match &opts.upstream {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(url::Url::parse(raw.trim()).map_err(|e| {
+                    ProxyError::UpstreamDial(format!("parse upstream {raw:?}: {e}"))
+                })?)
+            }
+            _ => None,
+        };
+        let core = Arc::new(ProxyCore {
+            ca,
+            ssl_insecure: opts.ssl_insecure,
+            stream_large_bodies: opts.stream_large_bodies,
+            addons: std::sync::RwLock::new(Vec::new()),
+            should_intercept: std::sync::RwLock::new(None),
+            breakpoint: std::sync::RwLock::new(None),
+            upstream_proxy: std::sync::RwLock::new(None),
+            static_upstream,
+            scope_gate: opts.scope_gate.clone(),
+        });
+        Ok(Arc::new(Self {
+            opts,
+            core,
+            shutdown: Arc::new(Notify::new()),
+            bound_addr: std::sync::RwLock::new(None),
+        }))
+    }
+
+    /// Registers an addon hook implementation.
+    pub fn add_addon(&self, addon: Arc<dyn Addon>) {
+        self.core
+            .addons
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(addon);
+    }
+
+    /// Sets (or clears with `None`) the breakpoint that may hold buffered flows.
+    pub fn set_breakpoint(&self, bp: Option<Arc<dyn crate::breakpoint::Breakpoint>>) {
+        *self
+            .core
+            .breakpoint
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = bp;
+    }
+
+    /// Sets the `CONNECT` interception predicate (default: intercept all).
+    pub fn set_should_intercept_rule(&self, rule: ShouldInterceptFn) {
+        *self
+            .core
+            .should_intercept
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(rule);
+    }
+
+    /// Sets the dynamic upstream proxy selector (`None` = direct dial, never reads env).
+    pub fn set_upstream_proxy(&self, func: UpstreamProxyFn) {
+        *self
+            .core
+            .upstream_proxy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(func);
+    }
+
+    /// Returns the CA used for MITM leaf signing.
+    pub fn ca(&self) -> &Arc<SelfSignCa> {
+        &self.core.ca
+    }
+
+    /// Returns the bound listener address once started.
+    pub fn bound_addr(&self) -> Option<SocketAddr> {
+        *self.bound_addr.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Signals the accept loop to stop (used in tests and clean shutdown).
+    pub fn close(&self) {
+        self.shutdown.notify_waiters();
+    }
+
+    /// Binds `opts.addr` and runs the proxy accept loop until [`Self::close`] is called.
+    pub async fn start(self: &Arc<Self>) -> Result<(), ProxyError> {
+        let addr = if self.opts.addr.is_empty() {
+            "127.0.0.1:80".to_owned()
+        } else if self.opts.addr.starts_with(':') {
+            format!("0.0.0.0{}", self.opts.addr)
+        } else {
+            self.opts.addr.clone()
+        };
+        let listener = TcpListener::bind(&addr).await?;
+        self.serve_listener(listener).await
+    }
+
+    /// Runs the accept loop on a pre-bound [`TcpListener`].
+    pub async fn serve_listener(self: &Arc<Self>, listener: TcpListener) -> Result<(), ProxyError> {
+        if let Ok(local) = listener.local_addr() {
+            *self.bound_addr.write().unwrap_or_else(|e| e.into_inner()) = Some(local);
+        }
+
+        loop {
+            tokio::select! {
+                _ = self.shutdown.notified() => {
+                    return Ok(());
+                }
+                res = listener.accept() => {
+                    let (stream, remote) = match res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            debug!("proxy accept error: {err}");
+                            continue;
+                        }
+                    };
+                    let core = Arc::clone(&self.core);
+                    tokio::spawn(async move {
+                        handle_client_connection(core, stream, remote).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Future of a [`TunnelDialFn`].
+pub type TunnelDialFuture =
+    Pin<Box<dyn Future<Output = Result<BoxUpstreamIo, ProxyError>> + Send>>;
+
+/// Dials a tunnel's target again the way its front end dialed it (gate, pacing): used for the
+/// TLS fallback after a failed mirrored handshake and for `wss` upgrades inside the tunnel.
+pub type TunnelDialFn = Arc<dyn Fn() -> TunnelDialFuture + Send + Sync>;
+
+/// What [`Proxy::serve_tunnel`] did with a connection.
+pub enum TunnelOutcome<C> {
+    /// Served as intercepted HTTP or HTTPS; its exchanges went through the addons.
+    Handled,
+    /// Not intercepted, or not HTTP: the caller relays these streams. `client` replays the
+    /// bytes already read from it.
+    Opaque {
+        client: PrefixedStream<C>,
+        upstream: BoxUpstreamIo,
+    },
+}
+
+impl Proxy {
+    /// Serves a client connection that already reached `authority` through another front end
+    /// (a SOCKS5 CONNECT, a transparent redirect), with `upstream` dialed to it: TLS is
+    /// intercepted like a CONNECT tunnel, plain HTTP/1 requests are proxied over `upstream`
+    /// (whatever their `Host`), anything else (plain WebSocket, server-first protocols that
+    /// send nothing within [`TUNNEL_PEEK_TIMEOUT`]) is handed back for relaying. Addons see
+    /// the tunnel as a CONNECT request with `connect_headers` (e.g. a `Proxy-Authorization`
+    /// built from SOCKS5 credentials). Re-dials (mirrored-TLS fallback, `wss` upgrades) go to
+    /// `authority` through `dial`, whatever the request's `Host` says.
+    pub async fn serve_tunnel<C>(
+        &self,
+        client: C,
+        remote: Option<SocketAddr>,
+        authority: String,
+        connect_headers: Headers,
+        upstream: BoxUpstreamIo,
+        dial: TunnelDialFn,
+    ) -> TunnelOutcome<C>
+    where
+        C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let core = Arc::clone(&self.core);
+        let client_conn = Arc::new(ClientConn::new(remote));
+        let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
+        let _ = conn_ctx.tunnel_dial.set(TunnelDial(dial));
+        for addon in core.addons_snapshot() {
+            addon.client_connected(&client_conn);
+        }
+        let _disconnect_guard = ClientDisconnectGuard {
+            core: Arc::clone(&core),
+            client: client_conn,
+        };
+        let connect_url = authority_uri(&authority);
+        let intercept = core.should_intercept(&InterceptRequestInfo {
+            method: "CONNECT".to_owned(),
+            host: authority.clone(),
+            url: connect_url.clone(),
+        });
+        conn_ctx.intercept.store(intercept, Ordering::Relaxed);
+        let mut client = client;
+        if !intercept {
+            return TunnelOutcome::Opaque {
+                client: PrefixedStream::new(Vec::new(), client),
+                upstream,
+            };
+        }
+        let addons = core.addons_snapshot();
+        if !addons.is_empty() {
+            let mut flow = Flow::new(
+                Arc::clone(&conn_ctx),
+                FlowRequest::new(
+                    "CONNECT".to_owned(),
+                    connect_url,
+                    "HTTP/1.1".to_owned(),
+                    connect_headers,
+                    authority.clone(),
+                ),
+            );
+            let flow = tokio::task::spawn_blocking(move || {
+                for addon in &addons {
+                    addon.request_headers(&mut flow);
+                }
+                flow
+            })
+            .await;
+            if let Ok(flow) = flow {
+                flow.finish();
+            }
+        }
+
+        let mut initial = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let peek_until = tokio::time::Instant::now() + TUNNEL_PEEK_TIMEOUT;
+        while initial.len() < 3 {
+            match tokio::time::timeout_at(peek_until, client.read(&mut tmp)).await {
+                Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+                _ => {
+                    return TunnelOutcome::Opaque {
+                        client: PrefixedStream::new(initial, client),
+                        upstream,
+                    };
+                }
+            }
+        }
+        let server_conn = Arc::new(ServerConn::new(
+            authority.clone(),
+            upstream.local_addr_opt(),
+            upstream.peer_addr_opt(),
+        ));
+
+        if is_tls(&initial) {
+            conn_ctx.set_server_conn(server_conn);
+            for addon in core.addons_snapshot() {
+                addon.server_connected(&conn_ctx);
+            }
+            conn_ctx.client_conn.set_tls(true);
+            let target = UpstreamTarget {
+                proxy_url: None,
+                addr: authority.clone(),
+            };
+            let prefixed = PrefixedStream::new(initial, client);
+            handle_https_mitm(core, conn_ctx, authority, prefixed, upstream, target).await;
+            return TunnelOutcome::Handled;
+        }
+
+        if !looks_like_http1(&initial) {
+            return TunnelOutcome::Opaque {
+                client: PrefixedStream::new(initial, client),
+                upstream,
+            };
+        }
+        // A request head split across reads: wait briefly for its end before judging it.
+        while initial.len() < 16 * 1024 && crate::detect::find_header_end(&initial).is_none() {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), client.read(&mut tmp))
+                .await
+            {
+                Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+                _ => break,
+            }
+        }
+        if is_websocket_plain(&initial) || !is_http1_request_line(&initial) {
+            return TunnelOutcome::Opaque {
+                client: PrefixedStream::new(initial, client),
+                upstream,
+            };
+        }
+
+        // Plain HTTP over the connection the front end dialed (and gated): a `Host` naming
+        // another server cannot redirect it.
+        let (sender, h1_conn) = match hyper::client::conn::http1::Builder::new()
+            .title_case_headers(true)
+            .preserve_header_case(true)
+            .handshake(TokioIo::new(upstream))
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                debug!("tunneled upstream h1 handshake failed: {err}");
+                return TunnelOutcome::Handled;
+            }
+        };
+        conn_ctx.set_server_conn(server_conn);
+        for addon in core.addons_snapshot() {
+            addon.server_connected(&conn_ctx);
+        }
+        spawn_upstream_conn(&core, &conn_ctx, h1_conn);
+        let transport = UpstreamTransport::MitmH1(Arc::new(AsyncMutex::new(Some(sender))));
+        let service = service_fn(move |req: Request<Incoming>| {
+            let core = Arc::clone(&core);
+            let ctx = Arc::clone(&conn_ctx);
+            let transport = transport.clone();
+            let authority = authority.clone();
+            async move {
+                Ok::<Response<HttpBody>, Infallible>(
+                    forward_flow(core, ctx, transport, "http", &authority, req).await,
+                )
+            }
+        });
+        let mut builder = hyper::server::conn::http1::Builder::new();
+        builder
+            .title_case_headers(true)
+            .preserve_header_case(true)
+            .keep_alive(true);
+        if let Err(err) = builder
+            .serve_connection(TokioIo::new(PrefixedStream::new(initial, client)), service)
+            .await
+        {
+            debug!("tunneled HTTP connection ended: {err}");
+        }
+        TunnelOutcome::Handled
+    }
+}
+
+/// How long a tunnel waits for the client's first bytes before relaying it as is (a protocol
+/// where the server speaks first).
+pub const TUNNEL_PEEK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// An HTTP/1 request line start: 3 to 7 uppercase letters and a space.
+fn looks_like_http1(b: &[u8]) -> bool {
+    let method_len = b.iter().take_while(|c| c.is_ascii_uppercase()).count();
+    (3..=7).contains(&method_len) && b.get(method_len) == Some(&b' ')
+}
+
+/// A complete HTTP/1.0 or HTTP/1.1 request line (RTSP, SIP and line protocols are not).
+fn is_http1_request_line(b: &[u8]) -> bool {
+    let Some(end) = b.windows(2).position(|w| w == b"\r\n") else {
+        return false;
+    };
+    let line = &b[..end];
+    line.ends_with(b" HTTP/1.1") || line.ends_with(b" HTTP/1.0")
+}
+
+struct ClientDisconnectGuard {
+    core: Arc<ProxyCore>,
+    client: Arc<ClientConn>,
+}
+
+impl Drop for ClientDisconnectGuard {
+    fn drop(&mut self) {
+        for addon in self.core.addons_snapshot() {
+            addon.client_disconnected(&self.client);
+        }
+    }
+}
+
+async fn handle_client_connection(core: Arc<ProxyCore>, stream: TcpStream, remote: SocketAddr) {
+    let client_conn = Arc::new(ClientConn::new(Some(remote)));
+    let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
+
+    for addon in core.addons_snapshot() {
+        addon.client_connected(&client_conn);
+    }
+    let disconnect_guard = Arc::new(ClientDisconnectGuard {
+        core: Arc::clone(&core),
+        client: client_conn,
+    });
+
+    let transport = UpstreamTransport::PlainHttp(Arc::new(AsyncMutex::new(None)));
+    let core_srv = Arc::clone(&core);
+    let ctx_srv = Arc::clone(&conn_ctx);
+    let guard_srv = Arc::clone(&disconnect_guard);
+
+    let service = service_fn(move |req: Request<Incoming>| {
+        let core = Arc::clone(&core_srv);
+        let ctx = Arc::clone(&ctx_srv);
+        let transport = transport.clone();
+        let guard = Arc::clone(&guard_srv);
+        async move {
+            Ok::<Response<HttpBody>, Infallible>(
+                serve_entry_http(core, ctx, transport, guard, req).await,
+            )
+        }
+    });
+
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .title_case_headers(true)
+        .preserve_header_case(true)
+        .keep_alive(true);
+    if let Err(err) = builder
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await
+    {
+        debug!("client connection ended: {err}");
+    }
+}
+
+async fn serve_entry_http(
+    core: Arc<ProxyCore>,
+    conn_ctx: Arc<ConnContext>,
+    transport: UpstreamTransport,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
+    req: Request<Incoming>,
+) -> Response<HttpBody> {
+    if req.method() == Method::CONNECT {
+        return handle_connect(core, conn_ctx, disconnect_guard, req).await;
+    }
+
+    // Direct non-proxy request (relative URI without scheme/authority) -> 400 with exact Chinese body.
+    if req.uri().scheme().is_none() || req.uri().authority().is_none() {
+        return Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(full_body(DIRECT_REQUEST_BODY))
+            // INFALLIBLE: static status and header.
+            .expect("direct request 400 response");
+    }
+
+    forward_flow(core, conn_ctx, transport, "http", "", req).await
+}
+
+/// `host:port` as an authority-form target; the default target `/` when it is no valid
+/// authority (the dial then fails on the address itself).
+fn authority_uri(host_port: &str) -> Uri {
+    host_port
+        .parse::<Authority>()
+        .map_or_else(|_| Uri::default(), Uri::from)
+}
+
+async fn handle_connect(
+    core: Arc<ProxyCore>,
+    conn_ctx: Arc<ConnContext>,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
+    mut req: Request<Incoming>,
+) -> Response<HttpBody> {
+    let authority = req
+        .uri()
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .or_else(|| {
+            req.headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+
+    let connect_url = if req.uri().authority().is_some() {
+        req.uri().clone()
+    } else {
+        authority_uri(&authority)
+    };
+
+    let should_intercept = core.should_intercept(&InterceptRequestInfo {
+        method: "CONNECT".to_owned(),
+        host: authority.clone(),
+        url: connect_url.clone(),
+    });
+    conn_ctx
+        .intercept
+        .store(should_intercept, Ordering::Relaxed);
+
+    let flow_req = FlowRequest::new(
+        "CONNECT".to_owned(),
+        connect_url.clone(),
+        proto_string(req.version()).to_owned(),
+        Headers::from_http_headers(req.headers()),
+        authority.clone(),
+    );
+    let mut flow = Flow::new(Arc::clone(&conn_ctx), flow_req);
+
+    // Fire Requestheaders (the capture layer strips Proxy-Authorization and marks pace here).
+    let addons = core.addons_snapshot();
+    if !addons.is_empty() {
+        let addons_bg = addons.clone();
+        flow = match tokio::task::spawn_blocking(move || {
+            for addon in &addons_bg {
+                addon.request_headers(&mut flow);
+            }
+            flow
+        })
+        .await
+        {
+            Ok(f) => f,
+            Err(_) => return empty_response(StatusCode::BAD_GATEWAY),
+        };
+    }
+
+    // Dial-first CONNECT for both passthrough and MITM.
+    let target_addr = match crate::detect::split_host_port(&authority) {
+        (_, Some(_)) => authority.clone(),
+        (host, None) => crate::detect::join_host_port(host, "443"),
+    };
+    let up_info = UpstreamRequestInfo {
+        method: "CONNECT".to_owned(),
+        host: authority.clone(),
+        url: authority_uri(&target_addr),
+    };
+    let proxy_url = match core.resolve_upstream_proxy(&up_info) {
+        Ok(p) => p,
+        Err(err) => {
+            for addon in &addons {
+                addon.http_connect_error(&flow, &err);
+            }
+            flow.finish();
+            return empty_response(StatusCode::BAD_GATEWAY);
+        }
+    };
+
+    let upstream = match core.dial(proxy_url.as_ref(), &target_addr).await {
+        Ok(c) => c,
+        Err(err) => {
+            for addon in &addons {
+                addon.http_connect_error(&flow, &err);
+            }
+            flow.finish();
+            return empty_response(StatusCode::BAD_GATEWAY);
+        }
+    };
+
+    if should_intercept {
+        let server_conn = Arc::new(ServerConn::new(
+            authority.clone(),
+            upstream.local_addr_opt(),
+            upstream.peer_addr_opt(),
+        ));
+        conn_ctx.set_server_conn(server_conn);
+        for addon in &addons {
+            addon.server_connected(&conn_ctx);
+        }
+    }
+
+    flow.response = Some(FlowResponse::new(200, Headers::new()));
+    if !addons.is_empty() {
+        let addons_bg = addons.clone();
+        flow = match tokio::task::spawn_blocking(move || {
+            for addon in &addons_bg {
+                addon.response_headers(&mut flow);
+            }
+            flow
+        })
+        .await
+        {
+            Ok(f) => f,
+            Err(_) => return empty_response(StatusCode::BAD_GATEWAY),
+        };
+    }
+
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        // Hold the disconnect guard for the full lifetime of the upgraded tunnel so
+        // `Addon::client_disconnected` does not fire prematurely on CONNECT upgrade.
+        let _disconnect_guard = disconnect_guard;
+        let upgraded = match on_upgrade.await {
+            Ok(u) => u,
+            Err(err) => {
+                debug!("CONNECT upgrade failed: {err}");
+                flow.finish();
+                return;
+            }
+        };
+        let mut client_io = TokioIo::new(upgraded);
+
+        if !should_intercept {
+            let _done = FlowDoneGuard(flow.done());
+            let mut up = upstream;
+            let _ = copy_bidirectional(&mut client_io, &mut up).await;
+            return;
+        }
+
+        // Peek first bytes from client after 200 Connection Established:
+        // TLS magic -> MITM TLS; plain WS upgrade -> handle_plain_ws; else blind tunnel.
+        let mut initial = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        while initial.len() < 3 {
+            match client_io.read(&mut tmp).await {
+                Ok(0) => {
+                    flow.finish();
+                    return;
+                }
+                Ok(n) => initial.extend_from_slice(&tmp[..n]),
+                Err(err) => {
+                    debug!("CONNECT peek error: {err}");
+                    flow.finish();
+                    return;
+                }
+            }
+        }
+
+        if is_tls(&initial) {
+            conn_ctx.client_conn.set_tls(true);
+            flow.finish();
+            let prefixed = PrefixedStream::new(initial, client_io);
+            let target = UpstreamTarget {
+                proxy_url,
+                addr: target_addr,
+            };
+            handle_https_mitm(core, conn_ctx, authority, prefixed, upstream, target).await;
+            return;
+        }
+
+        // If client started an HTTP upgrade request split across TCP frames, allow a brief read
+        // to complete the headers before deciding plain WS vs blind tunnel.
+        if initial.starts_with(b"GET ") && crate::detect::find_header_end(&initial).is_none() {
+            while initial.len() < 4096 && crate::detect::find_header_end(&initial).is_none() {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(25),
+                    client_io.read(&mut tmp),
+                )
+                .await
+                {
+                    Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+                    _ => break,
+                }
+            }
+        }
+
+        if is_websocket_plain(&initial) {
+            let addons_ws = core.addons_snapshot();
+            if let Err(err) = handle_plain_ws(upstream, client_io, initial, flow, addons_ws).await {
+                debug!("plain WebSocket handle error: {err}");
+            }
+            return;
+        }
+
+        // Blind TCP tunnel (unrecorded non-TLS, non-WS traffic inside CONNECT).
+        let _done = FlowDoneGuard(flow.done());
+        let mut prefixed = PrefixedStream::new(initial, client_io);
+        let mut up = upstream;
+        let _ = copy_bidirectional(&mut prefixed, &mut up).await;
+    });
+
+    // HTTP/1.1 200 OK (hyper automatically omits Content-Length on 2xx to CONNECT).
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(empty_body())
+        // INFALLIBLE: static 200 empty response.
+        .expect("CONNECT 200 response")
+}
+
+#[cfg(test)]
+mod tunnel_tests {
+    use super::*;
+
+    #[test]
+    fn http1_detection_rejects_other_line_protocols() {
+        assert!(looks_like_http1(b"GET / HTTP/1.1\r\n"));
+        assert!(is_http1_request_line(
+            b"GET /a?b HTTP/1.1\r\nHost: x\r\n\r\n"
+        ));
+        assert!(is_http1_request_line(b"POST / HTTP/1.0\r\n"));
+        assert!(!is_http1_request_line(b"OPTIONS rtsp://cam/ RTSP/1.0\r\n"));
+        assert!(!is_http1_request_line(b"INVITE sip:a@b SIP/2.0\r\n"));
+        assert!(!is_http1_request_line(b"SET k v\r\n"));
+        assert!(!is_http1_request_line(b"GET / HTTP/1.1"));
+        assert!(!looks_like_http1(b"\x16\x03\x01"));
+    }
+}

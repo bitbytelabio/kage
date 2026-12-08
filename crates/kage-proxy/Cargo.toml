@@ -1,0 +1,62 @@
+[package]
+name = "kage-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "kage proxy: MITM recording, SQLite/FTS5 history, blobs, HAR, archive, intercept, rewrite and tamper hooks, Repeater, SOCKS5 and transparent TCP listeners"
+
+[features]
+# Upstream connections mirror the client's TLS/HTTP-2 fingerprint (see kage-engine).
+browser-fingerprint = ["kage-engine/browser-fingerprint"]
+
+[dependencies]
+arc-swap = { workspace = true }
+base64 = { workspace = true }
+brotli-decompressor = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+flate2 = { workspace = true }
+form_urlencoded = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["http1", "server", "tokio"] }
+kage-hook = { workspace = true }
+kage-http = { workspace = true }
+kage-engine = { workspace = true }
+kage-rewrite = { workspace = true }
+kage-scope = { workspace = true }
+kage-session = { workspace = true }
+kage-wire = { workspace = true }
+pem = { workspace = true }
+percent-encoding = { workspace = true }
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true, features = ["bundled"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, features = ["formatting", "parsing"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "logging", "tls12"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "tokio-rustls"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+zstd = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["net", "socket"] }
+
+[lints]
+workspace = true

@@ -143,9 +143,9 @@ impl Connection {
                 Version::Http2 => vec![b"h2".to_vec()],
                 Version::Http1 => vec![b"http/1.1".to_vec()],
             };
-            let tls_cfg = kage_mitm::build_upstream_tls_config(!verify, alpn)
+            let tls_cfg = kage_engine::build_upstream_tls_config(!verify, alpn)
                 .map_err(|e| format!("TLS config: {e}"))?;
-            let name = kage_mitm::server_name_for_upstream("", &bare)
+            let name = kage_engine::server_name_for_upstream("", &bare)
                 .map_err(|e| format!("TLS server name {bare}: {e}"))?;
             let stream = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg))
                 .connect(name, tcp)

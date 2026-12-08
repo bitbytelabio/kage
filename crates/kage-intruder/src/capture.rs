@@ -1,8 +1,8 @@
-//! Turning table rows into exchanges for the `kage-capture` traffic store.
+//! Turning table rows into exchanges for the `kage-proxy` traffic store.
 
 use std::collections::BTreeMap;
 
-use kage_capture::ExternalExchange;
+use kage_proxy::ExternalExchange;
 
 use crate::record::TableRow;
 use kage_wire::http1::split_message;

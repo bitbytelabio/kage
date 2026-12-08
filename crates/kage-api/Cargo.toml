@@ -8,7 +8,7 @@ repository.workspace = true
 description = "API clients for pentesting: gRPC (reflection, protobuf, gRPC-Web, Connect) and GraphQL (introspection, fingerprint, schema recovery)"
 
 [dependencies]
-kage-mitm = { workspace = true }
+kage-engine = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "rt", "macros", "sync"] }
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["tokio"] }

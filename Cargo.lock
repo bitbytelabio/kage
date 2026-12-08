@@ -1611,9 +1611,9 @@ dependencies = [
  "clap",
  "hex",
  "kage-api",
- "kage-capture",
  "kage-intruder",
  "kage-oast",
+ "kage-proxy",
  "serde_json",
  "tokio",
  "tracing-subscriber",
@@ -1632,7 +1632,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "kage-mitm",
+ "kage-engine",
  "percent-encoding",
  "prost",
  "prost-reflect",
@@ -1649,55 +1649,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kage-capture"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "base64 0.23.1",
- "brotli-decompressor",
- "bytes",
- "chrono",
- "flate2",
- "form_urlencoded",
- "futures-util",
- "getrandom 0.4.3",
- "hex",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "kage-hook",
- "kage-http",
- "kage-mitm",
- "kage-rewrite",
- "kage-scope",
- "kage-session",
- "kage-wire",
- "nix",
- "pem 3.0.6",
- "percent-encoding",
- "rcgen",
- "regex",
- "reqwest",
- "rusqlite",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "tokio-util",
- "tracing",
- "url",
- "uuid",
- "zstd",
-]
-
-[[package]]
 name = "kage-diff"
 version = "0.1.0"
 dependencies = [
@@ -1707,55 +1658,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kage-hook"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "form_urlencoded",
- "hex",
- "hmac",
- "kage-http",
- "regex",
- "rhai",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "kage-http"
-version = "0.1.0"
-
-[[package]]
-name = "kage-intruder"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "getrandom 0.4.3",
- "http-body-util",
- "hyper",
- "hyper-util",
- "kage-capture",
- "kage-hook",
- "kage-mitm",
- "kage-scope",
- "kage-wire",
- "loona-hpack",
- "rcgen",
- "regex",
- "rhai",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-util",
-]
-
-[[package]]
-name = "kage-mitm"
+name = "kage-engine"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
@@ -1795,6 +1698,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "kage-hook"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "form_urlencoded",
+ "hex",
+ "hmac",
+ "kage-http",
+ "regex",
+ "rhai",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kage-http"
+version = "0.1.0"
+
+[[package]]
+name = "kage-intruder"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kage-engine",
+ "kage-hook",
+ "kage-proxy",
+ "kage-scope",
+ "kage-wire",
+ "loona-hpack",
+ "rcgen",
+ "regex",
+ "rhai",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+]
+
+[[package]]
 name = "kage-oast"
 version = "0.1.0"
 dependencies = [
@@ -1818,6 +1769,55 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "kage-proxy"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "base64 0.23.1",
+ "brotli-decompressor",
+ "bytes",
+ "chrono",
+ "flate2",
+ "form_urlencoded",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kage-engine",
+ "kage-hook",
+ "kage-http",
+ "kage-rewrite",
+ "kage-scope",
+ "kage-session",
+ "kage-wire",
+ "nix",
+ "pem 3.0.6",
+ "percent-encoding",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -1879,7 +1879,7 @@ version = "0.1.0"
 dependencies = [
  "brotli-decompressor",
  "flate2",
- "kage-mitm",
+ "kage-engine",
  "loona-hpack",
  "thiserror 2.0.21",
  "tokio",

@@ -384,7 +384,7 @@ impl EngineCore {
                     EngineKind::Http2 => b"h2".to_vec(),
                 };
                 let mut tls =
-                    kage_mitm::build_upstream_tls_config(!cfg.verify_certificates, vec![alpn])
+                    kage_engine::build_upstream_tls_config(!cfg.verify_certificates, vec![alpn])
                         .map_err(|e| format!("request_engine: TLS setup: {e}"))?;
                 if !cfg.resume_ssl {
                     tls.resumption = rustls::client::Resumption::disabled();
@@ -619,7 +619,8 @@ impl EngineCore {
         let Some(tls) = &self.tls else {
             return Ok((Box::new(tcp), None));
         };
-        let name = kage_mitm::server_name_for_upstream("", &ep.host).map_err(|e| e.to_string())?;
+        let name =
+            kage_engine::server_name_for_upstream("", &ep.host).map_err(|e| e.to_string())?;
         let stream = tokio::time::timeout(
             self.cfg.timeout,
             TlsConnector::from(Arc::clone(tls)).connect(name, tcp),

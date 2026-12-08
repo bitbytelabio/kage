@@ -11,7 +11,7 @@ description = "Byte-faithful HTTP/1.1 and HTTP/2 wire client: dial, TLS, verbati
 [dependencies]
 brotli-decompressor = { workspace = true }
 flate2 = { workspace = true }
-kage-mitm = { workspace = true }
+kage-engine = { workspace = true }
 loona-hpack = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

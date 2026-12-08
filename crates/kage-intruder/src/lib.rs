@@ -70,7 +70,7 @@
 
 mod bruteforce;
 mod bundled;
-#[cfg(feature = "capture")]
+#[cfg(feature = "proxy")]
 mod capture;
 mod engine;
 mod error;

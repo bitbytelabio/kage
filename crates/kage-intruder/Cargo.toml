@@ -9,13 +9,13 @@ license = "AGPL-3.0-only"
 description = "Turbo Intruder port: Rhai-scripted HTTP/1.1 and HTTP/2 request engines with gates and the single-packet attack"
 
 [features]
-# `TableRow::to_external`, for recording rows in the kage-capture traffic store.
-capture = ["dep:kage-capture"]
+# `TableRow::to_external`, for recording rows in the kage-proxy traffic store.
+proxy = ["dep:kage-proxy"]
 
 [dependencies]
-kage-capture = { workspace = true, optional = true }
+kage-proxy = { workspace = true, optional = true }
 kage-hook = { workspace = true }
-kage-mitm = { workspace = true }
+kage-engine = { workspace = true }
 kage-scope = { workspace = true }
 kage-wire = { workspace = true }
 rhai = { workspace = true, features = ["std", "sync", "serde", "no_module", "no_time"] }

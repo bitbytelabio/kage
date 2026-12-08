@@ -1,4 +1,4 @@
-//! Byte-faithful HTTP wire client shared by the Repeater (`kage-capture` raw replay) and the
+//! Byte-faithful HTTP wire client shared by the Repeater (`kage-proxy` raw replay) and the
 //! intruder engines: HTTP/1 message splitting and response reading, an HTTP/2 frame codec with
 //! a stateless HPACK encoder, endpoints, and a one-shot dial / TLS / send API ([`send`]).
 //!

@@ -91,9 +91,9 @@ Building the feature needs CMake, a C++17 compiler and libclang (BoringSSL and i
 | Crate | Responsibility |
 | --- | --- |
 | [`kage`](crates/kage) | Standalone CLI |
-| [`kage-capture`](crates/kage-capture) | Capture, storage, replay and HAR |
+| [`kage-proxy`](crates/kage-proxy) | Proxy listeners, HTTP history store, intercept, rewrite, Repeater and HAR |
 | [`kage-http`](crates/kage-http) | HTTP primitives |
-| [`kage-mitm`](crates/kage-mitm) | MITM proxy and certificate handling |
+| [`kage-engine`](crates/kage-engine) | MITM proxy engine and certificate handling |
 | [`kage-rewrite`](crates/kage-rewrite) | Request and response rewrite rules |
 | [`kage-hook`](crates/kage-hook) | Scriptable traffic hooks |
 | [`kage-scope`](crates/kage-scope) | Scope controls |

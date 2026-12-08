@@ -13,10 +13,10 @@ repository = "https://github.com/bitbytelabio/kage"
 [workspace.dependencies]
 # internal
 kage-http = { path = "crates/kage-http" }
-kage-mitm = { path = "crates/kage-mitm" }
+kage-engine = { path = "crates/kage-engine" }
 kage-rewrite = { path = "crates/kage-rewrite" }
 kage-hook = { path = "crates/kage-hook" }
-kage-capture = { path = "crates/kage-capture" }
+kage-proxy = { path = "crates/kage-proxy" }
 kage-oast = { path = "crates/kage-oast" }
 kage-intruder = { path = "crates/kage-intruder" }
 kage-scope = { path = "crates/kage-scope" }
@@ -80,7 +80,7 @@ prost-reflect = { version = "0.16", features = ["serde"] }
 tonic = "0.14"
 tonic-reflection = "0.14"
 tonic-web = "0.14"
-# BoringSSL client for the browser-fingerprint upstream (kage-mitm feature). Git pin: crates.io
+# BoringSSL client for the browser-fingerprint upstream (kage-engine feature). Git pin: crates.io
 # btls 0.5.6 lacks the Chrome 152+ knobs (trust_anchors, sigalg GREASE, ML-DSA sigalgs).
 btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }
 tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }

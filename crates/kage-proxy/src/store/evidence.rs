@@ -1,0 +1,391 @@
+//! Evidence reads: `exchange_exists`, `read_evidence`, `latest_probe_response`.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Cursor, Read};
+use std::path::{Component, Path};
+
+use http::Uri;
+use percent_encoding::percent_decode_str;
+use rusqlite::params;
+use sha2::{Digest, Sha256};
+
+use crate::error::{BoxError, Error, Result};
+use crate::store::sqlite_pool::{DbError, row_bytes, row_opt_string, row_string};
+use crate::store::{Traffic, sha256_hex};
+
+/// Complete captured exchange handed to the callback inside [`Traffic::read_evidence`].
+pub struct EvidenceExchange<'a> {
+    pub id: String,
+    pub url: String,
+    pub method: String,
+    pub content_type: String,
+    pub ts: i64,
+    pub status: i32,
+    pub req_head: String,
+    pub resp_head: String,
+    pub req_len: i64,
+    pub resp_len: i64,
+    pub req_hash: String,
+    pub resp_hash: String,
+    pub request: Box<dyn Read + 'a>,
+    pub response: Box<dyn Read + 'a>,
+}
+
+/// One exchange as the passive scanner reads it: heads as stored, bodies whole (up to the
+/// caller's cap) with the response content-decoded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanView {
+    pub url: String,
+    pub method: String,
+    pub status: i32,
+    pub content_type: String,
+    pub url_template: String,
+    pub req_head: String,
+    pub req_body: Vec<u8>,
+    pub resp_head: String,
+    pub resp_body: Vec<u8>,
+}
+
+/// Result of [`Traffic::latest_probe_response`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeResponse {
+    pub status: i32,
+    pub length: i64,
+    pub body_hash: String,
+}
+
+impl Traffic {
+    /// Reads exchange `id` for scanning, without the writer lock: a body whose blob was removed
+    /// meanwhile reads as empty. Bodies are cut at `max_body`; `None` when `id` is unknown.
+    pub fn scan_view(&self, id: &str, max_body: usize) -> Result<Option<ScanView>> {
+        self.flush();
+        let row = self.db.query_row(
+            "SELECT e.url,e.method,e.status,e.content_type,e.url_template,b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob\nFROM exchanges e JOIN exchange_bodies b ON b.id=e.id WHERE e.id=?",
+            params![id],
+            |r| {
+                Ok((
+                    ScanView {
+                        url: row_string(r, 0)?,
+                        method: row_string(r, 1)?,
+                        status: r.get::<_, Option<i32>>(2)?.unwrap_or(0),
+                        content_type: row_string(r, 3)?,
+                        url_template: row_string(r, 4)?,
+                        req_head: row_string(r, 5)?,
+                        req_body: row_bytes(r, 6)?,
+                        resp_head: row_string(r, 8)?,
+                        resp_body: row_bytes(r, 9)?,
+                    },
+                    row_opt_string(r, 7)?,
+                    row_opt_string(r, 10)?,
+                ))
+            },
+        );
+        let (mut view, req_blob, resp_blob) = match row {
+            Ok(v) => v,
+            Err(DbError::NoRows) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let read_blob = |hash: Option<String>, inline: &mut Vec<u8>| {
+            if let Some(h) = hash.filter(|h| !h.is_empty()) {
+                *inline = match self.open_blob(&h) {
+                    Ok((r, _)) => {
+                        let mut out = Vec::new();
+                        let _ = r.take(max_body as u64).read_to_end(&mut out);
+                        out
+                    }
+                    Err(_) => Vec::new(),
+                };
+            }
+            inline.truncate(max_body);
+        };
+        read_blob(req_blob, &mut view.req_body);
+        read_blob(resp_blob, &mut view.resp_body);
+        let (_, _, headers) = crate::export::har::parse_stored_response_head(&view.resp_head);
+        let ce = crate::export::har::find_header_value(&headers, "Content-Encoding");
+        if !ce.is_empty() {
+            let mut h = kage_engine::Headers::new();
+            h.set("Content-Encoding", ce.into_bytes());
+            if let Some(decoded) = crate::encoding::decode_body(&h, &view.resp_body, max_body) {
+                view.resp_body = decoded;
+            }
+        }
+        Ok(Some(view))
+    }
+
+    /// Reports whether `id` exists in `exchanges`.
+    pub fn exchange_exists(&self, id: &str) -> Result<bool> {
+        self.flush();
+        match self
+            .db
+            .query_row("SELECT 1 FROM exchanges WHERE id=?", params![id], |r| {
+                r.get::<_, i32>(0)
+            }) {
+            Ok(_) => Ok(true),
+            Err(DbError::NoRows) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Reads complete captured bodies for each ID under the writer lock so host deletion
+    /// cannot race blob lookup.
+    ///
+    /// A failure of `consume` is reported as [`Error::EvidenceConsumer`] inside the
+    /// [`Error::ReadEvidence`] of its exchange.
+    pub fn read_evidence<F>(&self, ids: &[String], mut consume: F) -> Result<()>
+    where
+        F: FnMut(EvidenceExchange<'_>) -> Result<(), BoxError>,
+    {
+        self.flush();
+        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            self.read_one_evidence(id, &mut consume)
+                .map_err(|err| Error::ReadEvidence {
+                    id: id.clone(),
+                    source: Box::new(err),
+                })?;
+        }
+        Ok(())
+    }
+
+    fn read_one_evidence<F>(&self, id: &str, consume: &mut F) -> Result<()>
+    where
+        F: FnMut(EvidenceExchange<'_>) -> Result<(), BoxError>,
+    {
+        let (ts, url, method, status, content_type, req_len, resp_len, legacy) = self.db.query_row(
+            "SELECT ts,url,method,status,content_type,req_len,resp_len,path FROM exchanges WHERE id=?",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    row_string(r, 1)?,
+                    row_string(r, 2)?,
+                    r.get::<_, i32>(3)?,
+                    row_string(r, 4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    row_string(r, 7)?,
+                ))
+            },
+        )?;
+
+        let body_res = self.db.query_row(
+            "SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?",
+            params![id],
+            |r| {
+                Ok((
+                    row_string(r, 0)?,
+                    row_bytes(r, 1)?,
+                    row_opt_string(r, 2)?,
+                    row_string(r, 3)?,
+                    row_bytes(r, 4)?,
+                    row_opt_string(r, 5)?,
+                ))
+            },
+        );
+
+        match body_res {
+            Err(DbError::NoRows) if !legacy.is_empty() => {
+                if !is_local_path(Path::new(&legacy)) {
+                    return Err(Error::InvalidLegacyTrafficPath);
+                }
+                let r_file = File::open(self.dir.join(&legacy).join("request.http"))?;
+                let p_file = File::open(self.dir.join(&legacy).join("response.http"))?;
+                let (req_head, req_reader) = split_legacy_evidence(r_file)?;
+                let (resp_head, resp_reader) = split_legacy_evidence(p_file)?;
+                consume(EvidenceExchange {
+                    id: id.to_owned(),
+                    url,
+                    method,
+                    content_type,
+                    ts,
+                    status,
+                    req_head,
+                    resp_head,
+                    req_len,
+                    resp_len,
+                    req_hash: String::new(),
+                    resp_hash: String::new(),
+                    request: Box::new(req_reader),
+                    response: Box::new(resp_reader),
+                })
+                .map_err(Error::EvidenceConsumer)
+            }
+            Err(err) => Err(err.into()),
+            Ok((req_head, req, req_blob, resp_head, resp, resp_blob)) => {
+                let (req_reader, req_hash): (Box<dyn Read>, String) =
+                    if let Some(h) = req_blob.filter(|s| !s.is_empty()) {
+                        let (f, _) = self.blob(&h)?;
+                        (f, h)
+                    } else {
+                        (Box::new(Cursor::new(req)), String::new())
+                    };
+                let (resp_reader, resp_hash): (Box<dyn Read>, String) =
+                    if let Some(h) = resp_blob.filter(|s| !s.is_empty()) {
+                        let (f, _) = self.blob(&h)?;
+                        (f, h)
+                    } else {
+                        (Box::new(Cursor::new(resp)), String::new())
+                    };
+                consume(EvidenceExchange {
+                    id: id.to_owned(),
+                    url,
+                    method,
+                    content_type,
+                    ts,
+                    status,
+                    req_head,
+                    resp_head,
+                    req_len,
+                    resp_len,
+                    req_hash,
+                    resp_hash,
+                    request: req_reader,
+                    response: resp_reader,
+                })
+                .map_err(Error::EvidenceConsumer)
+            }
+        }
+    }
+
+    /// Returns the newest captured exchange for `(host, path)` since `since_ts`
+    /// with status, response length, and SHA-256 hash of the response body.
+    pub fn latest_probe_response(
+        &self,
+        host: &str,
+        path: &str,
+        since_ts: i64,
+    ) -> Result<Option<ProbeResponse>> {
+        self.flush();
+        let host = host
+            .trim()
+            .strip_suffix('.')
+            .unwrap_or(host.trim())
+            .to_lowercase();
+        let path = path.trim();
+        if host.is_empty() || path.is_empty() {
+            return Ok(None);
+        }
+        let candidates = self.db.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, url, status, resp_len FROM exchanges WHERE lower(host)=? AND ts>=? ORDER BY ts DESC LIMIT 25",
+            )?;
+            let mut rows = stmt.query(params![host, since_ts])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((
+                    row_string(r, 0)?,
+                    row_string(r, 1)?,
+                    r.get::<_, i32>(2)?,
+                    r.get::<_, i64>(3)?,
+                ));
+            }
+            Ok(out)
+        })?;
+
+        // Paths compare percent-decoded: the recorded target keeps the bytes the client sent,
+        // the caller's path may be encoded differently.
+        let want: Vec<u8> = percent_decode_str(path).collect();
+        let mut matched: Option<(String, i32, i64)> = None;
+        for (id, raw_url, st, ln) in candidates {
+            let Ok(u) = raw_url.parse::<Uri>() else {
+                continue;
+            };
+            if percent_decode_str(u.path()).eq(want.iter().copied()) {
+                matched = Some((id, st, ln));
+                break;
+            }
+        }
+        let Some((match_id, status, length)) = matched else {
+            return Ok(None);
+        };
+
+        let body_row = self.db.query_row(
+            "SELECT resp_body, resp_blob FROM exchange_bodies WHERE id=?",
+            params![match_id],
+            |r| Ok((row_bytes(r, 0)?, row_opt_string(r, 1)?)),
+        );
+        let Ok((resp, resp_blob)) = body_row else {
+            return Ok(Some(ProbeResponse {
+                status,
+                length,
+                body_hash: String::new(),
+            }));
+        };
+        if let Some(h) = resp_blob.filter(|s| !s.is_empty())
+            && let Ok((mut f, _)) = self.blob(&h)
+        {
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = f.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            return Ok(Some(ProbeResponse {
+                status,
+                length,
+                body_hash: hex::encode(hasher.finalize()),
+            }));
+        }
+        Ok(Some(ProbeResponse {
+            status,
+            length,
+            body_hash: sha256_hex(&resp),
+        }))
+    }
+}
+
+pub(crate) fn is_local_path(p: &Path) -> bool {
+    if p.as_os_str().is_empty() || p.is_absolute() {
+        return false;
+    }
+    let mut depth: i32 = 0;
+    for c in p.components() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+/// Validates a legacy `exchanges.path` value and resolves it strictly within `root` (P2-9).
+pub(crate) fn safe_legacy_dir(root: &Path, rel: &str) -> Result<std::path::PathBuf> {
+    let trimmed = rel.trim();
+    let rel_path = Path::new(trimmed);
+    let joined = root.join(rel_path);
+    if !is_local_path(rel_path) || !crate::store::cleanup::path_strictly_within(root, &joined) {
+        return Err(Error::InvalidLegacyPath {
+            rel: rel.to_owned(),
+        });
+    }
+    Ok(joined)
+}
+
+fn split_legacy_evidence<R: Read>(r: R) -> Result<(String, BufReader<R>)> {
+    let mut b = BufReader::new(r);
+    let mut head = String::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = b.read_until(b'\n', &mut line)?;
+        if line == b"\n" || line == b"\r\n" {
+            return Ok((head, b));
+        }
+        head.push_str(&String::from_utf8_lossy(&line));
+        if head.len() > (1 << 20) {
+            return Err(Error::LegacyHeaderTooLarge);
+        }
+        if n == 0 {
+            return Ok((head, b));
+        }
+    }
+}

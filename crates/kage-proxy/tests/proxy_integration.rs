@@ -1,0 +1,2988 @@
+//! Integration, security, and legacy SQLite index tests for `kage-proxy`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use flate2::Compression;
+use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+use futures_util::future::BoxFuture;
+use http::{Request, Response};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use kage_engine::Headers;
+use kage_proxy::{
+    ArchiveExchange, ArchiveSnapshot, BoxConn, CancellationToken, DbError, DialError, DialFn,
+    Error, ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InterceptConfig,
+    InterceptEdit, InterceptError, InterceptItem, InterceptPhase, InvalidReplay, MAX_REPLAY_BODY,
+    PaceGuard, Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter,
+    ReplayError, ReplayHeader, ReplayMode, ReplayRequest, SiteMapQuery, Socks5Config,
+    Socks5UdpError, SqlitePool, Traffic, TrafficOptions, TransparentTcpConfig, TransparentTcpError,
+    Udp4ResolverFn, build_socks5_udp_packet, compile_hooks, decode_body, dry_run_hook, index_body,
+    is_self_redirect, parse_original_dst_ipv4, parse_socks5_udp_header, validate_hook_def,
+    validate_proxy_url,
+};
+use kage_rewrite::{
+    ACTION_SET_HEADER, Action, Header as RwHeader, Input as RwInput, Matchers, Options,
+    PHASE_REQUEST, Request as RwRequest, Response as RwResponse, RewriteRule, Set,
+};
+use rusqlite::{Connection, ErrorCode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+// Valid RFC 7932 uncompressed brotli stream decoding to "compressed-brotli-needle-000".
+const BROTLI_SAMPLE: &[u8] = &[
+    176, 1, 16, b'c', b'o', b'm', b'p', b'r', b'e', b's', b's', b'e', b'd', b'-', b'b', b'r', b'o',
+    b't', b'l', b'i', b'-', b'n', b'e', b'e', b'd', b'l', b'e', b'-', b'0', b'0', b'0', 3,
+];
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "kage-proxy-test-{prefix}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&p).expect("create temp test dir");
+        Self(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("mkdir dst");
+    for entry in fs::read_dir(src).expect("read_dir src") {
+        let entry = entry.expect("dir entry");
+        let ty = entry.file_type().expect("file type");
+        let dst_p = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_p);
+        } else {
+            fs::copy(entry.path(), &dst_p).expect("copy fixture file");
+        }
+    }
+}
+
+async fn open_live_traffic(dir: &Path) -> (Arc<Traffic>, tokio::task::JoinHandle<()>) {
+    open_live_traffic_with(dir, None).await
+}
+
+async fn open_live_traffic_with(
+    dir: &Path,
+    pacer: Option<Arc<dyn Pacer>>,
+) -> (Arc<Traffic>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let addr = listener.local_addr().expect("proxy local addr");
+    let mut opts = TrafficOptions::new(addr.to_string());
+    if let Some(pacer) = pacer {
+        opts.pacer = pacer;
+    }
+    let tr = Traffic::open(dir, opts).expect("open traffic");
+    let tr_bg = Arc::clone(&tr);
+    let task = tokio::spawn(async move {
+        let _ = tr_bg.serve_listener(listener).await;
+    });
+    (tr, task)
+}
+
+/// A client sending every request through `proxy` and trusting the recording proxy's CA.
+fn client_via(tr: &Traffic, proxy: &str) -> reqwest::Client {
+    let ca_pem = fs::read(tr.ca_cert_path()).expect("read ca pem");
+    reqwest::Client::builder()
+        .timeout(TEST_TIMEOUT)
+        .proxy(reqwest::Proxy::all(proxy).expect("proxy url"))
+        .tls_certs_merge([reqwest::Certificate::from_pem(&ca_pem).expect("parse ca pem")])
+        .no_gzip()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build client")
+}
+
+fn proxy_client(tr: &Traffic) -> reqwest::Client {
+    client_via(tr, &tr.proxy_addr())
+}
+
+fn make_localhost_tls() -> Arc<rustls::ServerConfig> {
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("generate localhost cert");
+    let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
+        rustls_pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()),
+    );
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key_der)
+        .expect("server cert");
+    Arc::new(cfg)
+}
+
+fn build_resp(ct: &str, enc: Option<&str>, body: Bytes) -> Response<Full<Bytes>> {
+    let mut b = Response::builder().status(200).header("Content-Type", ct);
+    if let Some(e) = enc {
+        b = b.header("Content-Encoding", e);
+    }
+    b.body(Full::new(body)).expect("build test response")
+}
+
+// ---------------------------------------------------------------- 1. SQLite Cross-Compat
+
+#[test]
+fn sqlite_opens_legacy_index_and_reads_all_tables() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/artex_index");
+    assert!(
+        fixture.join("_index/index.sqlite").exists(),
+        "legacy index fixture missing"
+    );
+
+    let tmp = TempDir::new("sqlite-compat");
+    copy_dir_recursive(&fixture, tmp.path());
+
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open legacy index");
+
+    // Exchanges count, page, search, hosts
+    assert_eq!(tr.count().expect("count"), 2);
+    let hosts = tr.hosts().expect("hosts");
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].host, "artex-compat.example");
+    assert_eq!(hosts[0].count, 2);
+
+    let (rows, total) = tr
+        .page(
+            &PageQuery {
+                resp_min: -1,
+                resp_max: -1,
+                ..PageQuery::default()
+            },
+            0,
+            10,
+        )
+        .expect("page");
+    assert_eq!(total, 2);
+    assert_eq!(rows.len(), 2);
+
+    let inline_row = rows
+        .iter()
+        .find(|r| r.url.contains("/api/v1/users/42"))
+        .expect("inline legacy exchange");
+    let big_row = rows
+        .iter()
+        .find(|r| r.url.contains("/static/big.txt"))
+        .expect("spilled legacy exchange");
+
+    // Read inline exchange + metadata
+    let meta = tr.meta(&inline_row.id).expect("meta");
+    assert_eq!(meta.method, "POST");
+    assert_eq!(meta.url_template, "/api/v1/users/{id}");
+    assert_eq!(meta.status, 200);
+    // Provenance columns are added to a legacy index and default to proxied traffic.
+    assert_eq!(meta.origin, "proxy");
+    assert_eq!(meta.tag, "");
+    assert_eq!(meta.parent_id, "");
+    let cols: Vec<String> = tr
+        .db()
+        .with_conn(|c| {
+            let mut stmt = c.prepare("SELECT name FROM pragma_table_info('exchanges')")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
+        .expect("table_info");
+    for col in ["origin", "tag", "parent_id", "fp_id"] {
+        assert!(cols.iter().any(|c| c == col), "missing column {col}");
+    }
+    let fp_tables: i64 = tr
+        .db()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='client_fingerprints'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("fingerprint table");
+    assert_eq!(fp_tables, 1);
+    let (req_txt, resp_txt) = tr.get(&inline_row.id).expect("get inline");
+    assert!(req_txt.contains("artex-go"));
+    assert!(resp_txt.contains("go-sqlite-trigram-needle-xyz"));
+    assert!(resp_txt.contains("跨境测试数据"));
+
+    // Read legacy spilled 256 KiB+ blob
+    let (_, big_resp) = tr.get(&big_row.id).expect("get spilled");
+    let marker = "@blob sha256:";
+    let idx = big_resp.find(marker).expect("spilled blob ref");
+    let hash = &big_resp[idx + marker.len()..idx + marker.len() + 64];
+    let (prefix, full_len) = tr.blob_range(hash, 0, 24).expect("blob_range");
+    assert_eq!(prefix, b"ARTEX-GO-SPILLED-HEADER:");
+    assert!(full_len > 256 * 1024);
+
+    // FTS5 trigram search over the legacy ex_fts (ASCII + CJK)
+    let hit_ascii = tr
+        .response_containing(&["trigram-needle-xyz".to_owned()], 0, i64::MAX)
+        .expect("fts ascii");
+    assert!(hit_ascii.is_some(), "expected ASCII trigram match");
+    let hit_cjk = tr
+        .response_containing(&["跨境测试".to_owned()], 0, i64::MAX)
+        .expect("fts cjk");
+    assert!(hit_cjk.is_some(), "expected CJK trigram match");
+
+    // Stream messages in the legacy schema
+    let (s_cnt, _) = tr.stream_info(&inline_row.id).expect("stream_info");
+    assert_eq!(s_cnt, 1);
+    let (sm_items, sm_total) = tr
+        .stream_messages(&inline_row.id, 0, 10)
+        .expect("stream_messages");
+    assert_eq!(sm_total, 1);
+    assert_eq!(sm_items[0].event, "update");
+    assert_eq!(sm_items[0].event_id, "ev-1");
+    assert_eq!(sm_items[0].payload, "stream-data");
+
+    // Rewrite trace (source_kind='hook', hook_version=2) in the legacy schema
+    let (rw_flag, rw_rules) = tr.rewrite_info(&inline_row.id).expect("rewrite_info");
+    assert!(rw_flag);
+    assert!(rw_rules.is_empty()); // rule_id is NULL for hook trace row
+
+    // Raw TCP streams in the legacy index
+    let (tcps, tcp_total) = tr
+        .list_raw_tcp_streams(&RawTcpFilter::default())
+        .expect("list_raw_tcp_streams");
+    assert_eq!(tcp_total, 1);
+    assert_eq!(tcps[0].host, "tcp-compat.example");
+    assert_eq!(tcps[0].port, 9001);
+    assert_eq!(tcps[0].c2s_preview, b"hello-go-tcp-req");
+    assert_eq!(tcps[0].s2c_preview, b"hello-go-tcp-resp");
+    let got_tcp = tr
+        .get_raw_tcp_stream(&tcps[0].id)
+        .expect("get_raw_tcp_stream")
+        .expect("tcp row");
+    assert_eq!(got_tcp.id, tcps[0].id);
+
+    // Raw UDP datagrams in the legacy index
+    let (udps, udp_total) = tr
+        .list_raw_udp_datagrams(&RawUdpFilter::default())
+        .expect("list_raw_udp_datagrams");
+    assert_eq!(udp_total, 1);
+    assert_eq!(udps[0].host, "udp-compat.example");
+    assert_eq!(udps[0].port, 5353);
+    assert_eq!(udps[0].association_id, "assoc-go-1");
+    assert_eq!(udps[0].preview, b"hello-go-udp-dgram");
+
+    // Write a new exchange from Rust into the legacy DB, close, and verify integrity_check
+    tr.record_external(ExternalExchange {
+        method: "GET".to_owned(),
+        url: "https://rust-added.example/ping".to_owned(),
+        status: 201,
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        response_headers: BTreeMap::from([("content-type".to_owned(), "text/plain".to_owned())]),
+        response_body: "rust-roundtrip-needle-777".to_owned(),
+    })
+    .expect("record_external into legacy DB");
+    assert_eq!(tr.count().expect("count after insert"), 3);
+    tr.close().expect("close");
+
+    let conn = Connection::open(tmp.path().join("_index/index.sqlite")).expect("open sqlite");
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .expect("integrity_check");
+    assert_eq!(integrity, "ok");
+    let (sk, hid, hver): (String, i64, i64) = conn
+        .query_row(
+            "SELECT source_kind, hook_id, hook_version FROM exchange_rewrites WHERE exchange_id = ?1",
+            [&inline_row.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("read legacy exchange_rewrites hook row");
+    assert_eq!(sk, "hook");
+    assert_eq!(hid, 99);
+    assert_eq!(hver, 2);
+}
+
+// ---------------------------------------------------------------- 2. Compression & Decoding
+
+#[test]
+fn encoding_gzip_multistream_deflate_zlib_raw_brotli_and_limits() {
+    // Multi-member gzip stream
+    let mut gz = Vec::new();
+    {
+        let mut e1 = GzEncoder::new(&mut gz, Compression::default());
+        e1.write_all(b"part-one-").expect("gz1");
+        e1.finish().expect("gz1 finish");
+        let mut e2 = GzEncoder::new(&mut gz, Compression::default());
+        e2.write_all(b"part-two").expect("gz2");
+        e2.finish().expect("gz2 finish");
+    }
+    let mut h = Headers::new();
+    h.set("Content-Encoding", "gzip");
+    assert_eq!(
+        decode_body(&h, &gz, 1024).as_deref(),
+        Some(b"part-one-part-two".as_slice())
+    );
+
+    // x-gzip alias
+    h.set("Content-Encoding", "X-GZIP");
+    assert_eq!(
+        decode_body(&h, &gz, 1024).as_deref(),
+        Some(b"part-one-part-two".as_slice())
+    );
+
+    // Truncated/corrupt gzip preserves partial decoded bytes
+    let mut big_gz = Vec::new();
+    {
+        let mut e = GzEncoder::new(&mut big_gz, Compression::default());
+        e.write_all(&b"prefix-data-".repeat(2000)).expect("big gz");
+        e.finish().expect("big gz finish");
+    }
+    big_gz.truncate(big_gz.len() / 2);
+    h.set("Content-Encoding", "gzip");
+    let partial = decode_body(&h, &big_gz, 1024 * 1024).expect("partial gzip decoded");
+    assert!(partial.starts_with(b"prefix-data-"));
+
+    // Invalid gzip magic -> None
+    assert!(decode_body(&h, b"not-a-gzip-stream", 1024).is_none());
+
+    // Deflate: zlib wrapper
+    let mut zbuf = Vec::new();
+    {
+        let mut e = ZlibEncoder::new(&mut zbuf, Compression::default());
+        e.write_all(b"zlib-payload").expect("zlib");
+        e.finish().expect("zlib finish");
+    }
+    h.set("Content-Encoding", "deflate");
+    assert_eq!(
+        decode_body(&h, &zbuf, 1024).as_deref(),
+        Some(b"zlib-payload".as_slice())
+    );
+
+    // Deflate: raw RFC 1951 fallback
+    let mut rbuf = Vec::new();
+    {
+        let mut e = DeflateEncoder::new(&mut rbuf, Compression::default());
+        e.write_all(b"raw-flate-payload").expect("raw");
+        e.finish().expect("raw finish");
+    }
+    assert_eq!(
+        decode_body(&h, &rbuf, 1024).as_deref(),
+        Some(b"raw-flate-payload".as_slice())
+    );
+
+    // Brotli
+    h.set("Content-Encoding", "br");
+    assert_eq!(
+        decode_body(&h, BROTLI_SAMPLE, 1024).as_deref(),
+        Some(b"compressed-brotli-needle-000".as_slice())
+    );
+
+    // Bounded limit cap
+    assert_eq!(
+        decode_body(&h, BROTLI_SAMPLE, 10).as_deref(),
+        Some(b"compressed".as_slice())
+    );
+
+    // Stacked encoding rejected
+    h.set("Content-Encoding", "gzip, br");
+    assert!(decode_body(&h, &gz, 1024).is_none());
+
+    // Identity ignored
+    h.set("Content-Encoding", "identity");
+    assert!(decode_body(&h, b"plain", 1024).is_none());
+
+    // index_body skips binary Content-Type and NUL bytes
+    h.set("Content-Encoding", "gzip");
+    h.set("Content-Type", "image/png");
+    assert!(index_body(&h, &gz).is_none());
+
+    let mut nul_gz = Vec::new();
+    {
+        let mut e = GzEncoder::new(&mut nul_gz, Compression::default());
+        e.write_all(b"abc\0def").expect("nul gz");
+        e.finish().expect("nul gz finish");
+    }
+    h.set("Content-Type", "text/plain");
+    // Decoded body with NUL byte returns Some("") (overrides spill's index text to empty).
+    assert_eq!(index_body(&h, &nul_gz).as_deref(), Some(""));
+    assert_eq!(index_body(&h, &gz).as_deref(), Some("part-one-part-two"));
+}
+
+// ---------------------------------------------------------------- 3. Store, FTS Resume, Perms, Stage, Recovery & Compact
+
+#[test]
+fn store_fts_resume_perms_staging_recovery_and_compact() {
+    let tmp = TempDir::new("store-lifecycle");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open traffic");
+
+    // Verify CA key permission 0600 on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ca_key = tmp.path().join("_ca/mitmproxy-ca.pem");
+        let mode = fs::metadata(&ca_key)
+            .expect("ca key meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "CA key must be 0600");
+    }
+
+    // Spill > 256 KiB blob and verify 0700/0600 perms
+    let big = "S".repeat(260 * 1024);
+    tr.record_external(ExternalExchange {
+        method: "GET".to_owned(),
+        url: "https://host-a.test/blob".to_owned(),
+        status: 200,
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        response_headers: BTreeMap::from([("content-type".to_owned(), "text/plain".to_owned())]),
+        response_body: big,
+    })
+    .expect("record big");
+
+    tr.record_external(ExternalExchange {
+        method: "GET".to_owned(),
+        url: "https://host-b.test/keep".to_owned(),
+        status: 200,
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        response_headers: BTreeMap::from([("content-type".to_owned(), "text/plain".to_owned())]),
+        response_body: "keep-me-needle".to_owned(),
+    })
+    .expect("record keep");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let blobs_dir = tmp.path().join("_blobs");
+        let dir_mode = fs::metadata(&blobs_dir)
+            .expect("blobs dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "_blobs dir must be 0700");
+        let mut found_blob = false;
+        for shard in fs::read_dir(blobs_dir.join("sha256")).expect("read sha256") {
+            let shard = shard.expect("shard");
+            for f in fs::read_dir(shard.path()).expect("read shard") {
+                let f = f.expect("blob file");
+                let fmode = fs::metadata(f.path())
+                    .expect("blob meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(fmode, 0o600, "spilled blob file must be 0600");
+                found_blob = true;
+            }
+        }
+        assert!(found_blob, "expected spilled blob file");
+    }
+
+    // Read evidence rejects path traversal in legacy fallback without touching filesystem
+    for bad in ["../etc/passwd", "/etc/passwd", "sub/dir"] {
+        let mut yielded = 0usize;
+        let res = tr.read_evidence(&[bad.to_owned()], |_| {
+            yielded += 1;
+            Ok(())
+        });
+        assert!(res.is_err(), "traversal id {bad} must error");
+        assert_eq!(yielded, 0, "traversal id {bad} must not yield evidence");
+    }
+
+    // Staged host delete holds an uncommitted WAL tx: stage.deleted()==1, readers still see 2 until commit
+    let mut stage = tr
+        .stage_delete_hosts_exact(&["host-a.test".to_owned()])
+        .expect("stage delete");
+    assert_eq!(stage.deleted(), 1);
+    assert_eq!(tr.count().expect("count while staged"), 2);
+    stage.rollback().expect("rollback stage");
+    assert_eq!(tr.count().expect("count after rollback"), 2);
+
+    let mut stage2 = tr
+        .stage_delete_hosts_exact(&["host-a.test".to_owned()])
+        .expect("stage delete 2");
+    assert_eq!(stage2.deleted(), 1);
+    stage2.commit().expect("commit stage 2");
+    assert_eq!(tr.count().expect("count after commit"), 1);
+
+    // Close, simulate an unindexed ex_fts_pending row, reopen, and verify FTS worker resumes
+    tr.close().expect("close before fts resume");
+    {
+        let conn = Connection::open(tmp.path().join("_index/index.sqlite")).expect("open sqlite");
+        conn.execute(
+            "INSERT INTO exchanges(id, ts, host, method, url_template, url, status, content_type, req_len, resp_len) \
+             VALUES ('pending-ex-1', 1735689600, 'resume.test', 'GET', '/r', 'https://resume.test/r', 200, 'text/plain', 0, 26)",
+            [],
+        )
+        .expect("insert pending exchange");
+        let rowid: i64 = conn
+            .query_row(
+                "SELECT rowid FROM exchanges WHERE id='pending-ex-1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("rowid");
+        conn.execute(
+            "INSERT INTO exchange_bodies(id, req_head, req_body, req_blob, resp_head, resp_body, resp_blob) \
+             VALUES ('pending-ex-1', 'GET /r HTTP/1.1\n', X'', '', 'HTTP 200\n', ?, '')",
+            [b"resumed-fts-pending-needle".as_slice()],
+        )
+        .expect("insert pending body");
+        conn.execute(
+            "INSERT INTO ex_fts_pending(rowid, id, content) VALUES (?1, 'pending-ex-1', ?2)",
+            rusqlite::params![rowid, "resumed-fts-pending-needle"],
+        )
+        .expect("insert pending fts");
+    }
+
+    let tr2 =
+        Traffic::open(tmp.path(), TrafficOptions::new("")).expect("reopen traffic for FTS resume");
+    let hit = tr2
+        .response_containing(&["resumed-fts-pending-needle".to_owned()], 0, i64::MAX)
+        .expect("response_containing after resume");
+    assert!(
+        hit.is_some(),
+        "FTS worker should resume and index ex_fts_pending"
+    );
+
+    // Delete all (compacts index) + verify PRAGMA auto_vacuum == 2 and freelist_count == 0
+    tr2.delete_all().expect("delete_all");
+    assert_eq!(tr2.count().expect("count after delete_all"), 0);
+    tr2.close().expect("close tr2");
+
+    let conn = Connection::open(tmp.path().join("_index/index.sqlite")).expect("open sqlite");
+    let auto_vac: i32 = conn
+        .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        .expect("auto_vacuum");
+    let freelist: i32 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .expect("freelist_count");
+    assert_eq!(auto_vac, 2);
+    assert_eq!(freelist, 0);
+}
+
+// ---------------------------------------------------------------- 4. Tamper Hooks (Fail-Open + Taint Masking)
+
+#[test]
+fn tamper_hooks_fail_open_and_taint_masking() {
+    let good_def = HookDef {
+        id: 10,
+        name: "add-tag".to_owned(),
+        enabled: true,
+        phase: PHASE_REQUEST.to_owned(),
+        priority: 1,
+        matchers: Matchers::default(),
+        source: r#"fn on_request(req) {
+            req.set_header("X-Hook", "applied-val");
+            req.set_header("Authorization", "Bearer top-secret-token");
+        }"#
+        .to_owned(),
+        source_sha256: String::new(),
+        version: 1,
+        note: String::new(),
+    };
+    validate_hook_def(&good_def).expect("valid hook def");
+
+    // Step-limit exceeding hook mutates header first then loops forever -> MAP.md:72 skips write-back
+    let bad_def = HookDef {
+        id: 11,
+        name: "loop-fail".to_owned(),
+        enabled: true,
+        phase: PHASE_REQUEST.to_owned(),
+        priority: 2,
+        matchers: Matchers::default(),
+        source: r#"fn on_request(req) {
+            req.set_header("X-Leaked", "should-never-commit");
+            let i = 0;
+            while i < 1000000 {
+                i += 1;
+            }
+        }"#
+        .to_owned(),
+        source_sha256: String::new(),
+        version: 1,
+        note: String::new(),
+    };
+
+    let (hs, load_errs) = compile_hooks(&[good_def.clone(), bad_def], b"trace-hmac-key");
+    assert!(load_errs.is_empty());
+
+    let tainted = BTreeSet::from(["header:Authorization".to_owned()]);
+    let input = RwInput {
+        request: RwRequest {
+            method: "GET".to_owned(),
+            url: "https://hook.test/api".parse().expect("url"),
+            header: RwHeader::new(),
+            body: Vec::new(),
+        },
+        response: RwResponse::default(),
+        stream: false,
+        is_binary: None,
+    };
+
+    let res = hs.apply(PHASE_REQUEST, input, Some(&tainted));
+    assert!(res.changed);
+    assert_eq!(
+        res.request
+            .header
+            .get("X-Hook")
+            .and_then(|v| v.first())
+            .map(Vec::as_slice),
+        Some(b"applied-val".as_slice())
+    );
+    // Failed hook 11 must NOT have committed X-Leaked!
+    assert!(
+        !res.request.header.contains_key("X-Leaked"),
+        "MAP.md:72: failed hook must skip write-back"
+    );
+    assert!(hs.last_error(11).is_some());
+
+    // Tainted Authorization header must be masked in trace lines (raw secret absent, HMAC hash present)
+    let auth_line = res
+        .lines
+        .iter()
+        .find(|l| l.field == "header:Authorization")
+        .expect("Authorization trace line");
+    assert!(
+        auth_line.after.is_empty(),
+        "tainted header value must not appear in trace after"
+    );
+    assert!(
+        !auth_line.after_hash.is_empty(),
+        "tainted header must carry HMAC after_hash"
+    );
+
+    // dry_run_hook works standalone
+    let dry = dry_run_hook(
+        &good_def,
+        RwInput {
+            request: RwRequest {
+                method: "GET".to_owned(),
+                url: "https://hook.test/dry".parse().expect("url"),
+                header: RwHeader::new(),
+                body: Vec::new(),
+            },
+            response: RwResponse::default(),
+            stream: false,
+            is_binary: None,
+        },
+        b"k",
+    )
+    .expect("dry_run_hook");
+    assert!(dry.changed);
+}
+
+// ---------------------------------------------------------------- 5. Replay Validation & Single-Use Nonce
+
+#[tokio::test]
+async fn replay_validation_and_single_use_nonce() {
+    let tmp = TempDir::new("replay-nonce");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+
+    // Validation rejections
+    let err_scheme = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".to_owned(),
+                url: "ftp://example.com/file".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                apply_rules: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("ftp rejected");
+    assert!(matches!(
+        err_scheme,
+        ReplayError::Invalid(InvalidReplay::NotHttp)
+    ));
+
+    let err_userinfo = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".to_owned(),
+                url: "http://user:pass@example.com/".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                apply_rules: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("userinfo rejected");
+    assert!(matches!(
+        err_userinfo,
+        ReplayError::Invalid(InvalidReplay::UserInfo)
+    ));
+
+    let err_big = tr
+        .replay(
+            ReplayRequest {
+                method: "POST".to_owned(),
+                url: "http://example.com/".to_owned(),
+                headers: Vec::new(),
+                body: vec![0u8; MAX_REPLAY_BODY + 1],
+                apply_rules: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("oversized body rejected");
+    assert!(matches!(err_big, ReplayError::BodyTooLarge { .. }));
+
+    // Live echo origin returning X-Rewritten and X-Kage-Replay-Nonce presence
+    let origin_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin_ln.local_addr().expect("origin addr");
+    let origin_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = origin_ln.accept().await {
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tcp),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let rw = req
+                                .headers()
+                                .get("x-rewritten")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("none")
+                                .to_owned();
+                            let nonce = req.headers().get(REPLAY_NONCE_HEADER).is_some();
+                            Ok::<_, std::convert::Infallible>(build_resp(
+                                "text/plain",
+                                None,
+                                Bytes::from(format!("rw={rw};nonce={nonce}")),
+                            ))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    // Install rewrite rule setting X-Rewritten: from-rule
+    let set = Set::compile(
+        &[RewriteRule {
+            id: 42,
+            name: "set-rw".to_owned(),
+            enabled: true,
+            phase: PHASE_REQUEST.to_owned(),
+            priority: 1,
+            matchers: Matchers::default(),
+            actions: Some(vec![Action {
+                typ: ACTION_SET_HEADER.to_owned(),
+                name: "X-Rewritten".to_owned(),
+                regex: String::new(),
+                value: "from-rule".to_owned(),
+                sensitive: false,
+            }]),
+            note: String::new(),
+        }],
+        Options::default(),
+    );
+    tr.set_rewrite_rules(Some(Arc::new(set)));
+
+    // 1) Replay with apply_rules=false mints a single-use nonce, bypasses rewrite, and strips nonce upstream
+    let r_bypass = timeout(
+        TEST_TIMEOUT,
+        tr.replay(
+            ReplayRequest {
+                method: "GET".to_owned(),
+                url: format!("http://{origin_addr}/bypass"),
+                headers: vec![ReplayHeader {
+                    name: "X-Custom".to_owned(),
+                    value: "1".to_owned(),
+                }],
+                body: Vec::new(),
+                apply_rules: false,
+                ..Default::default()
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("replay timeout")
+    .expect("replay bypass ok");
+    assert!(r_bypass.raw.contains("rw=none;nonce=false"));
+
+    // 2) External client sending a spoofed X-Kage-Replay-Nonce must have it stripped AND rules still run!
+    let cli = proxy_client(&tr);
+    let spoof_req = cli
+        .get(format!("http://{origin_addr}/spoof"))
+        .header(REPLAY_NONCE_HEADER, "deadbeef-forged")
+        .send();
+    let spoof_resp = timeout(TEST_TIMEOUT, spoof_req)
+        .await
+        .expect("spoof timeout")
+        .expect("spoof resp");
+    let spoof_body = spoof_resp.bytes().await.expect("spoof body");
+    assert_eq!(&spoof_body[..], b"rw=from-rule;nonce=false");
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+// ---------------------------------------------------------------- 6. Live Proxy MITM (HTTPS + Compression + Pacing)
+
+#[tokio::test]
+async fn proxy_mitm_https_compression_and_proxy_url_validation() {
+    // Proxy URL validation edge cases
+    assert!(validate_proxy_url("http://127.0.0.1:8080").is_ok());
+    assert!(validate_proxy_url("socks5://user:pass@127.0.0.1:1080").is_ok());
+    assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
+    assert!(validate_proxy_url("http://").is_err());
+    assert!(validate_proxy_url("127.0.0.1:8080").is_err());
+
+    let tmp = TempDir::new("proxy-mitm");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+
+    let origin_ln = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tls origin");
+    let origin_addr = origin_ln.local_addr().expect("origin addr");
+    let acceptor = TlsAcceptor::from(make_localhost_tls());
+    let origin_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = origin_ln.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tls),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let path = req.uri().path().to_owned();
+                            let has_proxy_auth = req.headers().get("proxy-authorization").is_some();
+                            let resp = match path.as_str() {
+                                "/br" => build_resp(
+                                    "text/plain",
+                                    Some("br"),
+                                    Bytes::from_static(BROTLI_SAMPLE),
+                                ),
+                                _ => build_resp(
+                                    "text/plain",
+                                    None,
+                                    Bytes::from(format!("ok:proxy_auth={has_proxy_auth}")),
+                                ),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let cli = proxy_client(&tr);
+    let req = cli
+        .get(format!("https://localhost:{}/br", origin_addr.port()))
+        .send();
+    let resp = timeout(TEST_TIMEOUT, req)
+        .await
+        .expect("https timeout")
+        .expect("https execute");
+    let raw_wire = resp.bytes().await.expect("https body");
+    assert_eq!(&raw_wire[..], BROTLI_SAMPLE);
+
+    // FTS indexed decoded brotli body!
+    let found = tr
+        .response_containing(&["compressed-brotli-needle-000".to_owned()], 0, i64::MAX)
+        .expect("fts br search");
+    assert!(found.is_some());
+    assert_eq!(tr.count().expect("count"), 1);
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+// ---------------------------------------------------------------- 7. SOCKS5 TCP + UDP + Transparent TCP
+
+#[tokio::test]
+async fn socks5_tcp_udp_and_transparent_tcp_relay() {
+    // Unit checks: SOCKS5 UDP packet parser/builder
+    let pkt = build_socks5_udp_packet(Ipv4Addr::new(10, 0, 0, 5), 5353, b"dns-q").expect("build");
+    let (atyp, host, port, payload) = parse_socks5_udp_header(&pkt).expect("parse");
+    assert_eq!(atyp, 1);
+    assert_eq!(host, "10.0.0.5");
+    assert_eq!(port, 5353);
+    assert_eq!(payload, b"dns-q");
+    assert_eq!(
+        parse_socks5_udp_header(&[0, 1, 0, 1, 1, 2, 3, 4, 0, 53]),
+        Err(Socks5UdpError::BadReserved)
+    );
+    assert_eq!(
+        parse_socks5_udp_header(&[0, 0, 1, 1, 1, 2, 3, 4, 0, 53]),
+        Err(Socks5UdpError::Fragmented)
+    );
+    assert_eq!(
+        parse_socks5_udp_header(&[
+            0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 53
+        ]),
+        Err(Socks5UdpError::UnsupportedAtyp)
+    );
+
+    // Unit checks: parse_original_dst_ipv4 + is_self_redirect
+    let mut sa_v4 = [0u8; 16];
+    sa_v4[0..2].copy_from_slice(&2u16.to_ne_bytes()); // AF_INET
+    sa_v4[2..4].copy_from_slice(&8443u16.to_be_bytes());
+    sa_v4[4..8].copy_from_slice(&[203, 0, 113, 7]);
+    let (ip, p) = parse_original_dst_ipv4(&sa_v4).expect("parse AF_INET");
+    assert_eq!(ip, Ipv4Addr::new(203, 0, 113, 7));
+    assert_eq!(p, 8443);
+
+    let mut sa_v6 = [0u8; 16];
+    sa_v6[0..2].copy_from_slice(&10u16.to_ne_bytes()); // Linux AF_INET6
+    assert!(matches!(
+        parse_original_dst_ipv4(&sa_v6),
+        Err(TransparentTcpError::Ipv6Unsupported)
+    ));
+    assert!(parse_original_dst_ipv4(&[0u8; 4]).is_err());
+
+    let listen_sa = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1081));
+    assert!(is_self_redirect(Ipv4Addr::LOCALHOST, 1081, listen_sa));
+    assert!(!is_self_redirect(Ipv4Addr::LOCALHOST, 8080, listen_sa));
+
+    let tmp = TempDir::new("socks5-transparent");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+
+    // On non-Linux, start_transparent_tcp without custom orig_dst returns TransparentTcpNotLinux
+    #[cfg(not(target_os = "linux"))]
+    {
+        let err = tr
+            .start_transparent_tcp(TransparentTcpConfig {
+                addr: "127.0.0.1:0".to_owned(),
+                ..TransparentTcpConfig::default()
+            })
+            .await
+            .expect_err("non-Linux must reject default transparent TCP");
+        assert!(matches!(
+            err,
+            Error::TransparentTcp(TransparentTcpError::NotLinux)
+        ));
+    }
+
+    // Live TCP echo target
+    let echo_ln = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp echo");
+    let echo_addr = echo_ln.local_addr().expect("echo addr");
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_ln.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    // Transparent TCP relay using injected orig_dst hook (works cross-platform!)
+    let target_v4 = match echo_addr {
+        SocketAddr::V4(v4) => v4,
+        _ => panic!("expected v4"),
+    };
+    let dial_fn: DialFn = Arc::new(|_cancel: CancellationToken, _net: String, addr: String| {
+        Box::pin(async move {
+            let s = TcpStream::connect(&addr).await?;
+            Ok(Box::new(s) as BoxConn)
+        })
+    });
+    let t_addr = tr
+        .start_transparent_tcp(TransparentTcpConfig {
+            addr: "127.0.0.1:0".to_owned(),
+            dial_context: Some(dial_fn.clone()),
+            orig_dst: Some(Arc::new(move |_| {
+                Ok((*target_v4.ip(), i32::from(target_v4.port())))
+            })),
+            ..TransparentTcpConfig::default()
+        })
+        .await
+        .expect("start transparent with orig_dst");
+
+    let mut t_conn = timeout(TEST_TIMEOUT, TcpStream::connect(&t_addr))
+        .await
+        .expect("connect timeout")
+        .expect("connect transparent");
+    t_conn.write_all(b"transparent-ping").await.expect("write");
+    let mut t_buf = [0u8; 32];
+    let n = timeout(TEST_TIMEOUT, t_conn.read(&mut t_buf))
+        .await
+        .expect("read timeout")
+        .expect("read");
+    assert_eq!(&t_buf[..n], b"transparent-ping");
+    drop(t_conn);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let (t_rows, t_total) = tr
+        .list_raw_tcp_streams(&RawTcpFilter::default())
+        .expect("list transparent tcp");
+    assert_eq!(t_total, 1);
+    assert_eq!(t_rows[0].protocol, "tcp");
+    assert_eq!(t_rows[0].c2s_preview, b"transparent-ping");
+
+    // Live SOCKS5 UDP ASSOCIATE relay
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp echo");
+    let udp_echo_addr = udp_echo.local_addr().expect("udp echo addr");
+    let udp_echo_v4 = match udp_echo_addr {
+        SocketAddr::V4(v4) => v4,
+        _ => panic!("expected v4"),
+    };
+    let udp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        if let Ok((n, src)) = udp_echo.recv_from(&mut buf).await {
+            let mut reply = b"udp-echo:".to_vec();
+            reply.extend_from_slice(&buf[..n]);
+            let _ = udp_echo.send_to(&reply, src).await;
+        }
+    });
+
+    let resolver: Udp4ResolverFn = Arc::new(move |_cancel: CancellationToken, _addr: String| {
+        Box::pin(async move { Ok(udp_echo_v4) })
+    });
+    let s5_addr = tr
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            enable_udp: true,
+            dial_context: Some(dial_fn),
+            resolve_udp4: Some(resolver),
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start socks5");
+
+    let mut ctrl = TcpStream::connect(&s5_addr).await.expect("connect socks5");
+    ctrl.write_all(&[5, 1, 0]).await.expect("greet");
+    let mut g = [0u8; 2];
+    ctrl.read_exact(&mut g).await.expect("greet resp");
+    assert_eq!(g, [5, 0]);
+    ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .expect("udp assoc");
+    let mut rep = [0u8; 10];
+    ctrl.read_exact(&mut rep).await.expect("assoc rep");
+    assert_eq!(rep[1], 0);
+    let relay_port = u16::from_be_bytes([rep[8], rep[9]]);
+    let relay_sa = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, relay_port));
+
+    let client_udp = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind client udp");
+    let req_pkt =
+        build_socks5_udp_packet(*udp_echo_v4.ip(), udp_echo_v4.port(), b"hi-udp").expect("pkt");
+    client_udp
+        .send_to(&req_pkt, relay_sa)
+        .await
+        .expect("send udp");
+    let mut rbuf = [0u8; 512];
+    let (rn, _) = timeout(TEST_TIMEOUT, client_udp.recv_from(&mut rbuf))
+        .await
+        .expect("udp recv timeout")
+        .expect("udp recv");
+    let (_, _, _, rpayload) = parse_socks5_udp_header(&rbuf[..rn]).expect("parse udp reply");
+    assert_eq!(rpayload, b"udp-echo:hi-udp");
+    drop(ctrl);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let (_, udp_total) = tr
+        .list_raw_udp_datagrams(&RawUdpFilter::default())
+        .expect("list udp");
+    assert_eq!(udp_total, 2, "expected c2s + s2c UDP datagrams");
+
+    echo_task.abort();
+    udp_task.abort();
+    tr.close().expect("close");
+}
+
+/// Serves `ok:<path>` over HTTP/1, on TLS when `tls` is given, until aborted.
+async fn spawn_origin(tls: Option<TlsAcceptor>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = ln.local_addr().expect("origin addr");
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let body = Bytes::from(format!("ok:{}", req.uri().path()));
+                    Ok::<_, std::convert::Infallible>(build_resp("text/plain", None, body))
+                });
+                let h1 = hyper::server::conn::http1::Builder::new();
+                match tls {
+                    Some(acc) => {
+                        if let Ok(s) = acc.accept(tcp).await {
+                            let _ = h1.serve_connection(TokioIo::new(s), svc).await;
+                        }
+                    }
+                    None => {
+                        let _ = h1.serve_connection(TokioIo::new(tcp), svc).await;
+                    }
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn socks5_https_is_decrypted_and_recorded() {
+    let tmp = TempDir::new("socks5-mitm");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (tls_addr, tls_task) = spawn_origin(Some(TlsAcceptor::from(make_localhost_tls()))).await;
+    let (plain_addr, plain_task) = spawn_origin(None).await;
+
+    let s5_addr = tr
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start socks5");
+    // SOCKS5 credentials tag the connection like a proxy's Basic credentials do.
+    let cli = client_via(&tr, &format!("socks5h://kage:t9-i1@{s5_addr}"));
+    let https = format!("https://localhost:{}/secure", tls_addr.port());
+    let body = timeout(TEST_TIMEOUT, async {
+        cli.get(&https).send().await?.text().await
+    })
+    .await
+    .expect("https timeout")
+    .expect("https via socks5");
+    assert_eq!(body, "ok:/secure");
+    let plain = format!("http://127.0.0.1:{}/plain", plain_addr.port());
+    let body = timeout(TEST_TIMEOUT, async {
+        cli.get(&plain).send().await?.text().await
+    })
+    .await
+    .expect("http timeout")
+    .expect("http via socks5");
+    assert_eq!(body, "ok:/plain");
+    // Plain HTTP goes over the connection SOCKS5 dialed, whatever the Host header names.
+    let body = timeout(TEST_TIMEOUT, async {
+        cli.get(&plain)
+            .header("Host", "elsewhere.invalid")
+            .send()
+            .await?
+            .text()
+            .await
+    })
+    .await
+    .expect("pinned timeout")
+    .expect("http with foreign Host via socks5");
+    assert_eq!(body, "ok:/plain");
+    drop(cli);
+
+    // A server-first protocol is relayed once the client stays silent past the peek timeout.
+    let banner_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind banner");
+    let banner_addr = banner_ln.local_addr().expect("banner addr");
+    let banner_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = banner_ln.accept().await {
+            let _ = s.write_all(b"220 ready\r\n").await;
+            let mut buf = [0u8; 16];
+            let _ = s.read(&mut buf).await;
+        }
+    });
+    let mut s5 = TcpStream::connect(&s5_addr).await.expect("connect socks5");
+    s5.write_all(&[5, 1, 0]).await.expect("greet");
+    let mut g = [0u8; 2];
+    s5.read_exact(&mut g).await.expect("greet resp");
+    let mut connect = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    connect.extend_from_slice(&banner_addr.port().to_be_bytes());
+    s5.write_all(&connect).await.expect("connect req");
+    let mut rep = [0u8; 10];
+    s5.read_exact(&mut rep).await.expect("connect rep");
+    assert_eq!(rep[1], 0);
+    let mut banner = [0u8; 11];
+    timeout(TEST_TIMEOUT, s5.read_exact(&mut banner))
+        .await
+        .expect("banner timeout")
+        .expect("banner");
+    assert_eq!(&banner, b"220 ready\r\n");
+    drop(s5);
+    banner_task.abort();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tr.flush();
+
+    let (rows, total) = tr.page(&PageQuery::default(), 0, 10).expect("page");
+    assert_eq!(total, 3, "{rows:?}");
+    let mut urls: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .map(|r| (r.method.as_str(), r.url.as_str(), r.tag.as_str()))
+        .collect();
+    urls.sort_unstable();
+    assert_eq!(
+        urls,
+        [
+            ("GET", plain.as_str(), "t9-i1"),
+            ("GET", "http://elsewhere.invalid/plain", "t9-i1"),
+            ("GET", https.as_str(), "t9-i1"),
+        ]
+    );
+    let (raw_rows, raw_total) = tr
+        .list_raw_tcp_streams(&RawTcpFilter::default())
+        .expect("list raw tcp");
+    assert_eq!(raw_total, 1, "only the server-first stream stays raw");
+    assert_eq!(raw_rows[0].s2c_preview, b"220 ready\r\n");
+
+    // With MITM off the tunnel stays an opaque raw stream.
+    let tmp_raw = TempDir::new("socks5-raw");
+    let tr_raw = Traffic::open(tmp_raw.path(), TrafficOptions::new("")).expect("open raw");
+    let raw_addr = tr_raw
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            mitm: false,
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start raw socks5");
+    let cli = client_via(&tr_raw, &format!("socks5h://{raw_addr}"));
+    let body = timeout(TEST_TIMEOUT, async {
+        cli.get(&plain).send().await?.text().await
+    })
+    .await
+    .expect("raw timeout")
+    .expect("http via raw socks5");
+    assert_eq!(body, "ok:/plain");
+    drop(cli);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (raw_rows, raw_total) = tr_raw
+        .list_raw_tcp_streams(&RawTcpFilter::default())
+        .expect("list raw tcp");
+    assert_eq!(raw_total, 1);
+    assert!(raw_rows[0].c2s_preview.starts_with(b"GET /plain"));
+    assert_eq!(tr_raw.count().expect("count"), 0);
+    tr_raw.close().expect("close raw");
+
+    tls_task.abort();
+    plain_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+/// Opens a SOCKS5 CONNECT to `target` (no auth, IPv4); returns the stream and the reply code.
+async fn socks_connect(s5: &str, target: SocketAddr) -> (TcpStream, u8) {
+    let SocketAddr::V4(v4) = target else {
+        panic!("IPv4 target expected");
+    };
+    let mut s = TcpStream::connect(s5).await.expect("connect socks5");
+    s.write_all(&[5, 1, 0]).await.expect("greet");
+    let mut g = [0u8; 2];
+    s.read_exact(&mut g).await.expect("greet resp");
+    let mut connect = vec![5, 1, 0, 1];
+    connect.extend_from_slice(&v4.ip().octets());
+    connect.extend_from_slice(&v4.port().to_be_bytes());
+    s.write_all(&connect).await.expect("connect req");
+    let mut rep = [0u8; 10];
+    s.read_exact(&mut rep).await.expect("connect rep");
+    (s, rep[1])
+}
+
+#[tokio::test]
+async fn socks5_mitm_idle_tunnel_closes_and_frees_permit() {
+    let tmp = TempDir::new("socks5-mitm-idle");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (addr, origin_task) = spawn_origin(None).await;
+    let s5 = tr
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            max_concurrent: 1,
+            idle_timeout: Duration::from_millis(500),
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start socks5");
+
+    let (mut a, rep) = socks_connect(&s5, addr).await;
+    assert_eq!(rep, 0);
+    a.write_all(format!("GET /one HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await
+        .expect("write request");
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !buf.windows(7).any(|w| w == b"ok:/one") {
+        let n = timeout(TEST_TIMEOUT, a.read(&mut chunk))
+            .await
+            .expect("response timeout")
+            .expect("read response");
+        assert!(n > 0, "tunnel closed before the response");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    // The keep-alive tunnel holds the only permit.
+    let (_b, rep) = socks_connect(&s5, addr).await;
+    assert_eq!(rep, 0x01);
+    // Once idle, the tunnel ends.
+    let ended = timeout(TEST_TIMEOUT, a.read(&mut chunk))
+        .await
+        .expect("idle tunnel was not closed");
+    assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_c, rep) = socks_connect(&s5, addr).await;
+    assert_eq!(rep, 0, "the permit was not freed");
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn socks5_mitm_wss_redials_through_socks5_dialer() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request as WsReq, Response as WsResp};
+
+    let tmp = TempDir::new("socks5-mitm-wss");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+
+    let wss_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind wss");
+    let wss_addr = wss_ln.local_addr().expect("wss addr");
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_bg = Arc::clone(&seen);
+    let acceptor = TlsAcceptor::from(make_localhost_tls());
+    let wss_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = wss_ln.accept().await {
+            let acc = acceptor.clone();
+            let seen = Arc::clone(&seen_bg);
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let cb = |_: &WsReq, resp: WsResp| {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(resp)
+                };
+                if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tls, cb).await {
+                    use futures_util::StreamExt;
+                    let _ = ws.next().await;
+                    let _ = ws.close(None).await;
+                }
+            });
+        }
+    });
+
+    let dials = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let dials_bg = Arc::clone(&dials);
+    let direct = kage_proxy::direct_dialer();
+    let dial_fn: DialFn = Arc::new(move |cancel, network, addr| {
+        dials_bg.lock().expect("dial log").push(addr.clone());
+        direct(cancel, network, addr)
+    });
+    let s5 = tr
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            dial_context: Some(dial_fn),
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start socks5");
+
+    let (tunnel, rep) = socks_connect(&s5, wss_addr).await;
+    assert_eq!(rep, 0);
+    let ca_pem = fs::read(tr.ca_cert_path()).expect("read ca");
+    let mut roots = rustls::RootCertStore::empty();
+    for block in pem::parse_many(&ca_pem).expect("parse ca pem") {
+        if block.tag() == "CERTIFICATE" {
+            roots
+                .add(rustls_pki_types::CertificateDer::from(
+                    block.into_contents(),
+                ))
+                .expect("add root");
+        }
+    }
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tls = timeout(
+        TEST_TIMEOUT,
+        tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)).connect(
+            rustls_pki_types::ServerName::try_from("localhost").expect("sni"),
+            tunnel,
+        ),
+    )
+    .await
+    .expect("wss tls timeout")
+    .expect("wss tls ok");
+
+    let port = wss_addr.port();
+    let mut ws_req = format!("wss://localhost:{port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    // The upgrade names another host; the re-dial still goes to the tunnel's target.
+    ws_req.headers_mut().insert(
+        http::header::HOST,
+        http::HeaderValue::from_str(&format!("elsewhere.invalid:{port}")).expect("host"),
+    );
+    let (mut ws, _) = timeout(TEST_TIMEOUT, tokio_tungstenite::client_async(ws_req, tls))
+        .await
+        .expect("wss handshake timeout")
+        .expect("wss handshake ok");
+    let _ = ws.close(None).await;
+
+    assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
+    let target = format!("127.0.0.1:{port}");
+    assert_eq!(
+        *dials.lock().expect("dial log"),
+        [target.clone(), target],
+        "both dials go through the SOCKS5 dialer to the tunnel's target"
+    );
+
+    wss_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[cfg(feature = "browser-fingerprint")]
+#[tokio::test]
+async fn client_fingerprints_dedupe_and_fingerprint_replay() {
+    let tmp = TempDir::new("fp-dedupe");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (addr, origin_task) = spawn_origin(Some(TlsAcceptor::from(make_localhost_tls()))).await;
+    let base = format!("https://localhost:{}", addr.port());
+    for path in ["/a", "/b"] {
+        // A fresh client per request: two TLS connections, two hellos.
+        let body = timeout(TEST_TIMEOUT, async {
+            proxy_client(&tr)
+                .get(format!("{base}{path}"))
+                .send()
+                .await?
+                .text()
+                .await
+        })
+        .await
+        .expect("request timeout")
+        .expect("request");
+        assert_eq!(body, format!("ok:{path}"));
+    }
+    tr.flush();
+
+    let conn = Connection::open(tmp.path().join("_index/index.sqlite")).expect("open sqlite");
+    let fps: i64 = conn
+        .query_row("SELECT COUNT(*) FROM client_fingerprints", [], |r| r.get(0))
+        .expect("count fingerprints");
+    assert_eq!(fps, 1, "one row per client configuration");
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT id,fp_id FROM exchanges ORDER BY url")
+        .expect("prepare")
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(rows.len(), 2);
+    assert!(!rows[0].1.is_empty());
+    assert_eq!(rows[0].1, rows[1].1);
+    drop(conn);
+
+    let res = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: format!("{base}/c"),
+                mode: ReplayMode::Fingerprint,
+                parent_id: rows[0].0.clone(),
+                headers: vec![ReplayHeader {
+                    name: "Connection".into(),
+                    value: "keep-alive".into(),
+                }],
+                ..Default::default()
+            },
+            Some(tokio::time::Instant::now() + TEST_TIMEOUT),
+        )
+        .await
+        .expect("fingerprint replay");
+    assert_eq!(res.status, 200);
+    assert_eq!(res.body, b"ok:/c");
+    assert_eq!(res.mode_used, ReplayMode::Fingerprint);
+    assert!(res.ja4.starts_with("t13"), "{}", res.ja4);
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+// ---------------------------------------------------------------- 8. HAR 1.2 & Archive v1/v2
+
+#[test]
+fn har_and_archive_roundtrip_and_caps() {
+    let tmp1 = TempDir::new("har-arch-1");
+    let tmp2 = TempDir::new("har-arch-2");
+    let tr1 = Traffic::open(tmp1.path(), TrafficOptions::new("")).expect("open 1");
+    let tr2 = Traffic::open(tmp2.path(), TrafficOptions::new("")).expect("open 2");
+
+    let har_doc = r#"{"log":{"version":"1.2","entries":[
+      {"startedDateTime":"2026-01-02T03:04:05Z","request":{"method":"POST","url":"https://u:pw@arch.test/api?k=1","httpVersion":"HTTP/1.1","headers":[{"name":"X-A","value":"1"}],"postData":{"text":"body1"}},"response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":[{"name":"Content-Type","value":"text/plain"}],"content":{"size":4,"mimeType":"text/plain","text":"AAH+/w==","encoding":"base64"}},"_fujinExchangeId":"custom-ex-1"}
+    ]}}"#;
+    let imp1 = tr1
+        .import_har(har_doc.as_bytes(), HarImportOptions::default())
+        .expect("import har");
+    assert_eq!(imp1.imported, 1);
+    assert_eq!(imp1.failed, 0);
+
+    // Reimport dedupes
+    let imp2 = tr1
+        .import_har(har_doc.as_bytes(), HarImportOptions::default())
+        .expect("reimport har");
+    assert_eq!(imp2.skipped, 1);
+
+    // Export redacts userinfo and encodes binary as base64
+    let (exported, meta) = tr1
+        .export_har(
+            &PageQuery {
+                resp_min: -1,
+                resp_max: -1,
+                ..PageQuery::default()
+            },
+            HarExportOptions::default(),
+        )
+        .expect("export har");
+    assert_eq!(meta.exported, 1);
+    let entry = &exported.log.expect("log").entries.expect("entries")[0];
+    assert_eq!(entry.request.url, "https://arch.test/api?k=1");
+    assert_eq!(entry.response.content.encoding, "base64");
+    assert_eq!(entry.response.content.text, "AAH+/w==");
+
+    // Archive v2 export -> import into tr2
+    let blob_stage = TempDir::new("arch-blobs");
+    let exported_cnt = tr1
+        .export_hosts(&["arch.test".to_owned()], blob_stage.path())
+        .expect("export_hosts");
+    assert_eq!(exported_cnt, 1);
+    let imported = tr2
+        .import_archive(blob_stage.path())
+        .expect("import_archive v2");
+    assert_eq!(imported, 1);
+    assert_eq!(tr2.count().expect("tr2 count"), 1);
+
+    // Archive v1 compatibility
+    let v1_dir = TempDir::new("arch-v1");
+    let v1 = ArchiveSnapshot {
+        version: 1,
+        exchanges: Some(vec![ArchiveExchange {
+            id: "v1-ex-1".to_owned(),
+            ts: 1735689600,
+            host: "v1.test".to_owned(),
+            method: "GET".to_owned(),
+            url_template: "/v1".to_owned(),
+            url: "https://v1.test/v1".to_owned(),
+            status: 200,
+            content_type: "text/plain".to_owned(),
+            req_len: 0,
+            resp_len: 2,
+            req_head: "GET /v1 HTTP/1.1\n".to_owned(),
+            resp_head: "HTTP 200\n".to_owned(),
+            resp_body: b"ok".to_vec(),
+            ..ArchiveExchange::default()
+        }]),
+        blobs: None,
+    };
+    let v1_bytes = serde_json::to_vec(&v1).expect("marshal v1");
+    fs::write(v1_dir.path().join("traffic.json"), v1_bytes).expect("write v1 json");
+    assert_eq!(tr2.import_archive(v1_dir.path()).expect("v1 import"), 1);
+    assert!(tr2.exchange_exists("v1-ex-1").expect("v1 exists"));
+
+    tr1.close().expect("close 1");
+    tr2.close().expect("close 2");
+}
+
+// ---------------------------------------------------------------- 10. Security Review Regression Tests (P0/P1/P2)
+
+#[tokio::test]
+async fn socks5_udp_close_during_inflight_datagram_releases_permit() {
+    // P0-1: When the TCP control socket closes while c2s_fut is awaiting a slow DNS/egress step,
+    // level-triggered watch + child token cancellation must abort the resolver immediately and
+    // release the semaphore permit so subsequent associations succeed.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    let tmp = TempDir::new("p0-udp-close");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+
+    let entered = Arc::new(Notify::new());
+    let seen_ctx: Arc<std::sync::Mutex<Option<CancellationToken>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let entered_cb = Arc::clone(&entered);
+    let seen_ctx_cb = Arc::clone(&seen_ctx);
+    let first_call = Arc::new(AtomicBool::new(true));
+    let first_cb = Arc::clone(&first_call);
+
+    let resolver: Udp4ResolverFn = Arc::new(move |ctx: CancellationToken, _addr: String| {
+        let entered = Arc::clone(&entered_cb);
+        let seen_ctx = Arc::clone(&seen_ctx_cb);
+        let is_first = first_cb.swap(false, Ordering::SeqCst);
+        Box::pin(async move {
+            if is_first {
+                *seen_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
+                entered.notify_waiters();
+                ctx.cancelled().await;
+                Err(DialError::Other("cancelled".into()))
+            } else {
+                Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9999))
+            }
+        })
+    });
+
+    let s5_addr = tr
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            max_concurrent: 1,
+            enable_udp: true,
+            resolve_udp4: Some(resolver),
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start socks5");
+
+    // Association #1 takes the ONLY concurrency permit.
+    let mut ctrl1 = TcpStream::connect(&s5_addr).await.expect("connect 1");
+    ctrl1.write_all(&[5, 1, 0]).await.expect("greet 1");
+    let mut g = [0u8; 2];
+    ctrl1.read_exact(&mut g).await.expect("greet resp 1");
+    ctrl1
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .expect("assoc 1");
+    let mut rep = [0u8; 10];
+    ctrl1.read_exact(&mut rep).await.expect("assoc rep 1");
+    assert_eq!(rep[1], 0);
+    let relay_port = u16::from_be_bytes([rep[8], rep[9]]);
+    let relay_sa = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, relay_port));
+
+    // Send a datagram so c2s_fut enters the blocking resolver.
+    let cli_udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp");
+    let pkt = build_socks5_udp_packet(Ipv4Addr::new(10, 0, 0, 1), 53, b"slow-q").expect("pkt");
+    cli_udp.send_to(&pkt, relay_sa).await.expect("send udp");
+    timeout(TEST_TIMEOUT, entered.notified())
+        .await
+        .expect("resolver should be entered");
+
+    // Close TCP control socket while resolver is blocked in-flight!
+    drop(ctrl1);
+
+    // Association #2 MUST acquire the released permit promptly (proving no leak/hang).
+    let mut acquired = false;
+    for _ in 0..40 {
+        let mut ctrl2 = TcpStream::connect(&s5_addr).await.expect("connect 2");
+        ctrl2.write_all(&[5, 1, 0]).await.expect("greet 2");
+        ctrl2.read_exact(&mut g).await.expect("greet resp 2");
+        ctrl2
+            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .expect("assoc 2");
+        ctrl2.read_exact(&mut rep).await.expect("assoc rep 2");
+        if rep[1] == 0 {
+            acquired = true;
+            drop(ctrl2);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        seen_ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled),
+        "association close must cancel in-flight resolver token"
+    );
+    assert!(
+        acquired,
+        "second UDP ASSOCIATE must acquire the released semaphore permit"
+    );
+
+    tr.close().expect("close");
+}
+
+/// Counts pacing calls; marks connections whose proxy credentials use the user `count-pace`.
+#[derive(Default)]
+struct CountingPacer {
+    waits: std::sync::Mutex<Vec<String>>,
+    acquires: std::sync::atomic::AtomicUsize,
+}
+
+impl Pacer for CountingPacer {
+    fn is_off(&self) -> bool {
+        false
+    }
+
+    fn key(&self, scheme: &str, host: &str, port: Option<u16>) -> String {
+        format!("{scheme}://{host}:{}", port.unwrap_or(0))
+    }
+
+    fn wait<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+        self.waits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.to_owned());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn acquire<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+        _key: &'a str,
+    ) -> BoxFuture<'a, Result<PaceGuard, Box<dyn std::error::Error + Send + Sync>>> {
+        self.acquires
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(Box::new(()) as PaceGuard) })
+    }
+
+    fn is_pace_marker(&self, proxy_authorization: &str) -> bool {
+        use base64::Engine as _;
+        let Some(enc) = proxy_authorization.strip_prefix("Basic ") else {
+            return false;
+        };
+        base64::engine::general_purpose::STANDARD
+            .decode(enc.trim())
+            .is_ok_and(|dec| dec.starts_with(b"count-pace:"))
+    }
+
+    fn pace_user(&self) -> &str {
+        "count-pace"
+    }
+}
+
+#[tokio::test]
+async fn paced_connect_uses_pacer() {
+    // An HTTPS CONNECT marked with the pacer's Proxy-Authorization keeps its mark across the
+    // CONNECT upgrade: the inner request is paced once and reaches the origin without the
+    // Proxy-Authorization header.
+    let pacer = Arc::new(CountingPacer::default());
+    let tmp = TempDir::new("paced-connect");
+    let (tr, proxy_task) =
+        open_live_traffic_with(tmp.path(), Some(Arc::clone(&pacer) as Arc<dyn Pacer>)).await;
+
+    let origin_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin_ln.local_addr().expect("origin addr");
+    let acceptor = TlsAcceptor::from(make_localhost_tls());
+    let origin_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = origin_ln.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tls),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let has_pa = req.headers().get("proxy-authorization").is_some();
+                            Ok::<_, std::convert::Infallible>(build_resp(
+                                "text/plain",
+                                None,
+                                Bytes::from(format!("pa={has_pa}")),
+                            ))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let marked_proxy = tr
+        .proxy_addr()
+        .replacen("http://", "http://count-pace:count-pace@", 1);
+    let cli = client_via(&tr, &marked_proxy);
+
+    let target_url = format!("https://localhost:{}/paced", origin_addr.port());
+    let resp = timeout(TEST_TIMEOUT, cli.get(&target_url).send())
+        .await
+        .expect("https timeout")
+        .expect("https ok");
+    let body = resp.bytes().await.expect("https body");
+    assert_eq!(
+        &body[..],
+        b"pa=false",
+        "Proxy-Authorization must be stripped"
+    );
+
+    let expected_key = format!("https://localhost:{}", origin_addr.port());
+    let waits = pacer
+        .waits
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(
+        waits,
+        vec![expected_key],
+        "the inner request is paced exactly once"
+    );
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn replay_nonce_stripped_on_large_body_and_wss() {
+    // P1-3: Both >= 5 MiB streaming POST requests and wss:// upgrade requests carrying
+    // X-Kage-Replay-Nonce must strip the header in Requestheaders before forwarding upstream.
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request as WsReq, Response as WsResp};
+
+    let tmp = TempDir::new("p1-3-nonce-strip");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+
+    // A. HTTP origin checking X-Kage-Replay-Nonce on >= 5 MiB POST.
+    let http_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+    let http_addr = http_ln.local_addr().expect("http addr");
+    let http_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = http_ln.accept().await {
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tcp),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let leaked = req.headers().get(REPLAY_NONCE_HEADER).is_some();
+                            let _ = http_body_util::BodyExt::collect(req.into_body()).await;
+                            Ok::<_, std::convert::Infallible>(build_resp(
+                                "text/plain",
+                                None,
+                                Bytes::from(format!("leaked={leaked}")),
+                            ))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let cli = proxy_client(&tr);
+    let large_body = vec![b'X'; (5 << 20) + 128];
+    let big_req = cli
+        .post(format!("http://{http_addr}/large"))
+        .header(REPLAY_NONCE_HEADER, "secret-replay-nonce-large")
+        .body(large_body)
+        .send();
+    let big_resp = timeout(TEST_TIMEOUT, big_req)
+        .await
+        .expect("large timeout")
+        .expect("large ok");
+    let big_out = big_resp.bytes().await.expect("large body");
+    assert_eq!(
+        &big_out[..],
+        b"leaked=false",
+        ">= 5 MiB request must strip X-Kage-Replay-Nonce upstream"
+    );
+
+    // B. WSS origin checking X-Kage-Replay-Nonce on wss:// upgrade.
+    let wss_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind wss");
+    let wss_addr = wss_ln.local_addr().expect("wss addr");
+    let wss_leaked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wss_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wss_leaked_bg = Arc::clone(&wss_leaked);
+    let wss_seen_bg = Arc::clone(&wss_seen);
+    let acceptor = TlsAcceptor::from(make_localhost_tls());
+    let wss_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = wss_ln.accept().await {
+            let acc = acceptor.clone();
+            let leaked = Arc::clone(&wss_leaked_bg);
+            let seen = Arc::clone(&wss_seen_bg);
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let cb = |req: &WsReq, resp: WsResp| {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if req.headers().get(REPLAY_NONCE_HEADER).is_some() {
+                        leaked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(resp)
+                };
+                if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tls, cb).await {
+                    let _ = ws.next().await;
+                    let _ = ws.close(None).await;
+                }
+            });
+        }
+    });
+
+    // Establish CONNECT tunnel + TLS trusting proxy CA, then run WSS handshake with nonce header.
+    let proxy_host_port = tr.proxy_addr().trim_start_matches("http://").to_owned();
+    let mut tunnel = TcpStream::connect(&proxy_host_port)
+        .await
+        .expect("connect proxy");
+    let ws_authority = format!("localhost:{}", wss_addr.port());
+    tunnel
+        .write_all(
+            format!("CONNECT {ws_authority} HTTP/1.1\r\nHost: {ws_authority}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .expect("write connect");
+    let mut cbuf = Vec::new();
+    let mut tmp_b = [0u8; 256];
+    while !cbuf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = timeout(TEST_TIMEOUT, tunnel.read(&mut tmp_b))
+            .await
+            .expect("connect read timeout")
+            .expect("connect read");
+        assert!(n > 0);
+        cbuf.extend_from_slice(&tmp_b[..n]);
+    }
+    let ca_pem = fs::read(tr.ca_cert_path()).expect("read ca");
+    let mut roots = rustls::RootCertStore::empty();
+    for block in pem::parse_many(&ca_pem).expect("parse ca pem") {
+        if block.tag() == "CERTIFICATE" {
+            roots
+                .add(rustls_pki_types::CertificateDer::from(
+                    block.into_contents(),
+                ))
+                .expect("add root");
+        }
+    }
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tls = timeout(
+        TEST_TIMEOUT,
+        tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)).connect(
+            rustls_pki_types::ServerName::try_from("localhost").expect("sni"),
+            tunnel,
+        ),
+    )
+    .await
+    .expect("wss tls timeout")
+    .expect("wss tls ok");
+
+    let mut ws_req = format!("wss://{ws_authority}/ws")
+        .into_client_request()
+        .expect("ws req");
+    ws_req.headers_mut().insert(
+        REPLAY_NONCE_HEADER,
+        http::HeaderValue::from_static("secret-replay-nonce-wss"),
+    );
+    let (mut ws, _) = timeout(TEST_TIMEOUT, tokio_tungstenite::client_async(ws_req, tls))
+        .await
+        .expect("wss handshake timeout")
+        .expect("wss handshake ok");
+    let _ = ws.close(None).await;
+
+    assert!(wss_seen.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !wss_leaked.load(std::sync::atomic::Ordering::SeqCst),
+        "wss:// upgrade must strip X-Kage-Replay-Nonce before forwarding upstream"
+    );
+
+    http_task.abort();
+    wss_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[test]
+fn reclaim_incremental_vacuum_frees_multiple_pages_per_step() {
+    // P1-4: Verify `PRAGMA incremental_vacuum(8192)` via `exec` (exec_drain) frees >1 page
+    // per chunk when deleting a host with many inline pages.
+    let tmp = TempDir::new("p1-4-reclaim");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+
+    let chunk = "R".repeat(8000);
+    for i in 0..30 {
+        tr.record_external(ExternalExchange {
+            method: "GET".to_owned(),
+            url: format!("https://bulky.test/item/{i}"),
+            status: 200,
+            request_headers: BTreeMap::new(),
+            request_body: String::new(),
+            response_headers: BTreeMap::from([(
+                "content-type".to_owned(),
+                "text/plain".to_owned(),
+            )]),
+            response_body: format!("{chunk}-{i}"),
+        })
+        .expect("record bulky");
+    }
+    tr.record_external(ExternalExchange {
+        method: "GET".to_owned(),
+        url: "https://keeper.test/stay".to_owned(),
+        status: 200,
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        response_headers: BTreeMap::from([("content-type".to_owned(), "text/plain".to_owned())]),
+        response_body: "stay".to_owned(),
+    })
+    .expect("record keeper");
+
+    // Deleting bulky.test creates >50 freelist pages and kicks off background `reclaim()`.
+    let deleted = tr
+        .delete_hosts_exact(&["bulky.test".to_owned()])
+        .expect("delete_hosts_exact");
+    assert_eq!(deleted, 30);
+
+    // `close()` joins all reaping/reclaim background threads cleanly.
+    tr.close().expect("close joins reclaim");
+
+    let conn = Connection::open(tmp.path().join("_index/index.sqlite")).expect("open sqlite");
+    let freelist: i32 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .expect("freelist_count");
+    assert_eq!(
+        freelist, 0,
+        "incremental_vacuum via exec_drain must reclaim all freelist pages, found {freelist}"
+    );
+}
+
+#[test]
+fn import_archive_enforces_0700_dirs_and_0600_blobs() {
+    // P1-5: Restored archive blobs must be written atomically with 0700 shard dirs & 0600 files.
+    let tmp1 = TempDir::new("p1-5-src");
+    let tmp2 = TempDir::new("p1-5-dst");
+    let stage = TempDir::new("p1-5-stage");
+    let tr1 = Traffic::open(tmp1.path(), TrafficOptions::new("")).expect("open 1");
+    let tr2 = Traffic::open(tmp2.path(), TrafficOptions::new("")).expect("open 2");
+
+    let big = "B".repeat(260 * 1024);
+    tr1.record_external(ExternalExchange {
+        method: "GET".to_owned(),
+        url: "https://perm-arch.test/big".to_owned(),
+        status: 200,
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        response_headers: BTreeMap::from([("content-type".to_owned(), "text/plain".to_owned())]),
+        response_body: big,
+    })
+    .expect("record big");
+
+    assert_eq!(
+        tr1.export_hosts(&["perm-arch.test".to_owned()], stage.path())
+            .expect("export"),
+        1
+    );
+    assert_eq!(tr2.import_archive(stage.path()).expect("import"), 1);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sha_root = tmp2.path().join("_blobs/sha256");
+        let mut checked = 0usize;
+        for shard in fs::read_dir(&sha_root).expect("read sha256") {
+            let shard = shard.expect("shard");
+            let dmode = fs::metadata(shard.path())
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dmode, 0o700, "restored shard dir must be 0700");
+            for f in fs::read_dir(shard.path()).expect("read shard") {
+                let f = f.expect("blob");
+                let fmode = fs::metadata(f.path())
+                    .expect("file meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(fmode, 0o600, "restored blob file must be 0600");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 1);
+    }
+
+    tr1.close().expect("close 1");
+    tr2.close().expect("close 2");
+}
+
+#[test]
+fn sqlite_failed_commit_does_not_poison_pool() {
+    // P1-6: If `TxGuard::commit()` fails (e.g. deferred foreign-key violation at COMMIT time),
+    // the transaction must be rolled back (or the connection discarded) so the pool is NOT left
+    // in an open transaction state.
+    let tmp = TempDir::new("p1-6-tx-commit");
+    let db_path = tmp.path().join("test.sqlite");
+    let pool = SqlitePool::open(&db_path).expect("open pool");
+    pool.conn()
+        .expect("conn")
+        .exec_batch(
+            "CREATE TABLE parents(id INTEGER PRIMARY KEY);\n\
+             CREATE TABLE children(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED);",
+        )
+        .expect("create schema");
+
+    {
+        let mut tx = pool.begin().expect("begin 1");
+        tx.exec("INSERT INTO children(id, parent_id) VALUES (1, 999)", [])
+            .expect("deferred FK insert succeeds before commit");
+        let err = tx.commit().expect_err("commit must fail on deferred FK");
+        assert!(
+            matches!(
+                &err,
+                DbError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == ErrorCode::ConstraintViolation
+            ),
+            "unexpected commit error: {err}"
+        );
+    }
+
+    // Subsequent `begin()` + `commit()` on the same pool must succeed cleanly without
+    // "cannot start a transaction within a transaction".
+    let mut tx2 = pool.begin().expect("begin 2 must succeed");
+    tx2.exec("INSERT INTO parents(id) VALUES (42)", [])
+        .expect("insert parent");
+    tx2.exec("INSERT INTO children(id, parent_id) VALUES (2, 42)", [])
+        .expect("insert child");
+    tx2.commit().expect("commit 2 must succeed");
+
+    let count: i64 = pool
+        .query_row("SELECT COUNT(*) FROM children", [], |r| r.get(0))
+        .expect("count children");
+    assert_eq!(count, 1);
+    pool.close();
+}
+
+#[test]
+fn legacy_path_traversal_rejected_in_get_export_hosts_and_export_har() {
+    // P2-9: Malicious legacy `exchanges.path` values (`../outside`, `/etc/passwd`) must be
+    // rejected in `get`, `export_hosts`, and `export_har`.
+    let outer = TempDir::new("p2-9-outer");
+    let store_dir = outer.path().join("store");
+    let outside_dir = outer.path().join("outside");
+    fs::create_dir_all(&store_dir).expect("mkdir store");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    fs::write(outside_dir.join("request.http"), b"SECRET-OUTSIDE-REQ").expect("write req");
+    fs::write(outside_dir.join("response.http"), b"SECRET-OUTSIDE-RESP").expect("write resp");
+
+    let tr = Traffic::open(&store_dir, TrafficOptions::new("")).expect("open");
+    tr.close().expect("close before direct insert");
+
+    {
+        let conn = Connection::open(store_dir.join("_index/index.sqlite")).expect("open sqlite");
+        conn.execute(
+            "INSERT INTO exchanges(id, ts, host, method, url_template, url, status, content_type, req_len, resp_len, path) \
+             VALUES ('trav-1', 1735689600, 'trav.test', 'GET', '/x', 'https://trav.test/x', 200, 'text/plain', 10, 10, '../outside')",
+            [],
+        )
+        .expect("insert trav-1");
+        conn.execute(
+            "INSERT INTO exchanges(id, ts, host, method, url_template, url, status, content_type, req_len, resp_len, path) \
+             VALUES ('trav-2', 1735689601, 'abs.test', 'GET', '/y', 'https://abs.test/y', 200, 'text/plain', 10, 10, '/etc/passwd')",
+            [],
+        )
+        .expect("insert trav-2");
+    }
+
+    let tr2 = Traffic::open(&store_dir, TrafficOptions::new("")).expect("reopen");
+    assert!(tr2.get("trav-1").is_err(), "get must reject ../outside");
+    assert!(tr2.get("trav-2").is_err(), "get must reject /etc/passwd");
+
+    let arch_dir = TempDir::new("p2-9-arch");
+    assert!(
+        tr2.export_hosts(&["trav.test".to_owned()], arch_dir.path())
+            .is_err(),
+        "export_hosts must reject ../outside"
+    );
+    assert!(
+        tr2.export_hosts(&["abs.test".to_owned()], arch_dir.path())
+            .is_err(),
+        "export_hosts must reject /etc/passwd"
+    );
+
+    assert!(
+        tr2.export_har(
+            &PageQuery {
+                host: "trav.test".to_owned(),
+                resp_min: -1,
+                resp_max: -1,
+                ..PageQuery::default()
+            },
+            HarExportOptions::default(),
+        )
+        .is_err(),
+        "export_har must reject ../outside"
+    );
+    assert!(
+        tr2.export_har(
+            &PageQuery {
+                host: "abs.test".to_owned(),
+                resp_min: -1,
+                resp_max: -1,
+                ..PageQuery::default()
+            },
+            HarExportOptions::default(),
+        )
+        .is_err(),
+        "export_har must reject /etc/passwd"
+    );
+
+    tr2.close().expect("close tr2");
+}
+
+#[test]
+fn record_raw_keeps_binary_bodies_and_returns_id() {
+    let tmp = TempDir::new("record-raw");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("127.0.0.1:0")).expect("open traffic");
+    let id = tr
+        .record_raw(RawExchange {
+            method: "POST".to_owned(),
+            url: "https://grpc.test/pkg.Svc/Method".to_owned(),
+            status: 200,
+            request_headers: vec![("content-type".to_owned(), "application/grpc".to_owned())],
+            request_body: vec![0x00, 0x80, 0xff],
+            response_headers: vec![
+                ("content-type".to_owned(), "application/grpc".to_owned()),
+                ("grpc-status".to_owned(), "0".to_owned()),
+            ],
+            response_body: vec![0x00, 0x80, 0xff],
+            ..RawExchange::default()
+        })
+        .expect("record_raw");
+    let mut seen = 0;
+    tr.read_evidence(std::slice::from_ref(&id), |mut ex| {
+        assert_eq!(ex.id, id);
+        let mut req = Vec::new();
+        ex.request.read_to_end(&mut req)?;
+        let mut resp = Vec::new();
+        ex.response.read_to_end(&mut resp)?;
+        assert_eq!(req, [0x00, 0x80, 0xff]);
+        assert_eq!(resp, [0x00, 0x80, 0xff]);
+        assert!(ex.resp_head.contains("grpc-status: 0"), "{}", ex.resp_head);
+        seen += 1;
+        Ok(())
+    })
+    .expect("read evidence");
+    assert_eq!(seen, 1);
+}
+
+// ---------------------------------------------------------------- Intercept
+
+/// Origin answering `path=<path> edit=<X-Edit header>`; `/gz` answers gzip-encoded.
+async fn spawn_echo_origin(tls: bool) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = ln.local_addr().expect("origin addr");
+    let acceptor = TlsAcceptor::from(make_localhost_tls());
+    let svc = service_fn(|req: Request<Incoming>| async move {
+        let path = req.uri().path().to_owned();
+        let edit = req
+            .headers()
+            .get("x-edit")
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .unwrap_or_default();
+        let resp = if path == "/gz" {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(b"plain-gz").expect("gzip");
+            build_resp(
+                "text/plain",
+                Some("gzip"),
+                Bytes::from(enc.finish().expect("gzip")),
+            )
+        } else {
+            build_resp(
+                "text/plain",
+                None,
+                Bytes::from(format!("path={path} edit={edit}")),
+            )
+        };
+        Ok::<_, std::convert::Infallible>(resp)
+    });
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let builder = hyper::server::conn::http1::Builder::new();
+                if tls {
+                    let Ok(s) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let _ = builder.serve_connection(TokioIo::new(s), svc).await;
+                } else {
+                    let _ = builder.serve_connection(TokioIo::new(tcp), svc).await;
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+async fn wait_held(tr: &Traffic, n: usize) -> Vec<InterceptItem> {
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let items = tr.intercept().items();
+            if items.len() == n {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("held items")
+}
+
+async fn wait_held_response(tr: &Traffic) -> Vec<InterceptItem> {
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let items = tr.intercept().items();
+            if items
+                .first()
+                .is_some_and(|i| i.phase == InterceptPhase::Response)
+            {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("held response")
+}
+
+fn tagged(tr: &Traffic, tag: &str) -> reqwest::Client {
+    let proxy = tr
+        .proxy_addr()
+        .replacen("http://", &format!("http://fujin-pace:{tag}@"), 1);
+    client_via(tr, &proxy)
+}
+
+fn intercept_cfg(sources: &[&str], responses: bool, timeout_secs: u64) -> InterceptConfig {
+    InterceptConfig {
+        sources: sources.iter().map(|s| (*s).to_owned()).collect(),
+        responses,
+        timeout_secs,
+    }
+}
+
+async fn body_of(h: tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>) -> (u16, String) {
+    let resp = timeout(TEST_TIMEOUT, h)
+        .await
+        .expect("request timeout")
+        .expect("join")
+        .expect("request ok");
+    let status = resp.status().as_u16();
+    (status, resp.text().await.expect("body"))
+}
+
+#[tokio::test]
+async fn intercept_holds_selected_sources_edits_and_releases() {
+    let tmp = TempDir::new("intercept");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = spawn_echo_origin(false).await;
+    let base = format!("http://{origin}");
+    let mine = tagged(&tr, "t1-i2");
+    let other = tagged(&tr, "t9-i9");
+    let ic = Arc::clone(tr.intercept());
+
+    // Held request of a selected source; a bad edit keeps it held, a good one is applied.
+    ic.set_config(intercept_cfg(&["t1-i2"], false, 0));
+    let req = tokio::spawn(mine.get(format!("{base}/orig")).send());
+    let items = wait_held(&tr, 1).await;
+    assert_eq!(items[0].tag, "t1-i2");
+    assert_eq!(items[0].phase, InterceptPhase::Request);
+    assert_eq!(items[0].method, "GET");
+    assert_eq!(items[0].url, format!("{base}/orig"));
+    assert!(items[0].deadline_at.is_none());
+    let bad = InterceptEdit {
+        url: Some("ftp://x/".to_owned()),
+        ..InterceptEdit::default()
+    };
+    assert!(matches!(
+        ic.forward(items[0].id, Some(bad)),
+        Err(InterceptError::BadUrl(_))
+    ));
+    assert_eq!(ic.items().len(), 1, "a bad edit leaves the item held");
+    let mut headers = items[0].headers.clone();
+    headers.push(("X-Edit".to_owned(), "yés".to_owned()));
+    let edit = InterceptEdit {
+        url: Some(format!("{base}/edited")),
+        headers: Some(headers),
+        ..InterceptEdit::default()
+    };
+    ic.forward(items[0].id, Some(edit)).expect("forward");
+    assert_eq!(
+        body_of(req).await,
+        (200, "path=/edited edit=yés".to_owned())
+    );
+    assert!(matches!(
+        ic.forward(items[0].id, None),
+        Err(InterceptError::NotFound)
+    ));
+
+    // Another source passes straight through.
+    let (status, body) = body_of(tokio::spawn(other.get(format!("{base}/free")).send())).await;
+    assert_eq!((status, body.as_str()), (200, "path=/free edit="));
+    let tags: Vec<String> = ic.sources().into_iter().map(|s| s.tag).collect();
+    assert!(tags.contains(&"t1-i2".to_owned()) && tags.contains(&"t9-i9".to_owned()));
+
+    // Dropped request: the client gets an empty 502.
+    let req = tokio::spawn(mine.get(format!("{base}/drop")).send());
+    let items = wait_held(&tr, 1).await;
+    ic.drop_item(items[0].id).expect("drop");
+    assert_eq!(body_of(req).await, (502, String::new()));
+
+    // Deselecting the source forwards its held items unchanged.
+    let req = tokio::spawn(mine.get(format!("{base}/desel")).send());
+    wait_held(&tr, 1).await;
+    ic.set_config(InterceptConfig::default());
+    assert_eq!(body_of(req).await, (200, "path=/desel edit=".to_owned()));
+    assert!(ic.items().is_empty());
+
+    // Timeout forwards unchanged.
+    ic.set_config(intercept_cfg(&["t1-i2"], false, 1));
+    let started = std::time::Instant::now();
+    let req = tokio::spawn(mine.get(format!("{base}/slow")).send());
+    let items = wait_held(&tr, 1).await;
+    assert!(items[0].deadline_at.is_some());
+    assert_eq!(body_of(req).await, (200, "path=/slow edit=".to_owned()));
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    assert!(ic.items().is_empty());
+
+    // Responses: decoded for editing, the edit reaches the client.
+    ic.set_config(intercept_cfg(&["t1-i2"], true, 0));
+    let req = tokio::spawn(mine.get(format!("{base}/gz")).send());
+    let items = wait_held(&tr, 1).await;
+    assert_eq!(items[0].phase, InterceptPhase::Request);
+    ic.forward(items[0].id, None).expect("forward request");
+    let items = wait_held_response(&tr).await;
+    assert_eq!(items[0].status, 200);
+    assert_eq!(items[0].body, "plain-gz");
+    assert!(!items[0].body_base64);
+    assert!(
+        !items[0]
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+    );
+    let edit = InterceptEdit {
+        status: Some(404),
+        body: Some("ZWRpdGVk".to_owned()),
+        body_base64: true,
+        ..InterceptEdit::default()
+    };
+    ic.forward(items[0].id, Some(edit))
+        .expect("forward response");
+    assert_eq!(body_of(req).await, (404, "edited".to_owned()));
+
+    // A response forwarded unchanged keeps its encoded bytes.
+    use std::io::Read as _;
+    let req = tokio::spawn(mine.get(format!("{base}/gz")).send());
+    let items = wait_held(&tr, 1).await;
+    ic.forward(items[0].id, None).expect("forward request");
+    let items = wait_held_response(&tr).await;
+    assert_eq!(items[0].body, "plain-gz");
+    ic.forward(items[0].id, None).expect("forward response");
+    let resp = timeout(TEST_TIMEOUT, req)
+        .await
+        .expect("request timeout")
+        .expect("join")
+        .expect("request ok");
+    assert_eq!(resp.headers()["content-encoding"], "gzip");
+    let raw = resp.bytes().await.expect("body");
+    let mut plain = String::new();
+    flate2::read::GzDecoder::new(&raw[..])
+        .read_to_string(&mut plain)
+        .expect("gunzip");
+    assert_eq!(plain, "plain-gz");
+
+    ic.set_config(InterceptConfig::default());
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn intercept_tag_survives_connect_and_untagged_is_other() {
+    let tmp = TempDir::new("intercept-connect");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = spawn_echo_origin(true).await;
+    let url = format!("https://localhost:{}/tls", origin.port());
+    let ic = Arc::clone(tr.intercept());
+
+    ic.set_config(intercept_cfg(&["t1-i2"], false, 0));
+    let req = tokio::spawn(tagged(&tr, "t1-i2").get(&url).send());
+    let items = wait_held(&tr, 1).await;
+    assert_eq!(items[0].tag, "t1-i2");
+    assert_eq!(items[0].url, url);
+    ic.forward(items[0].id, None).expect("forward");
+    assert_eq!(body_of(req).await, (200, "path=/tls edit=".to_owned()));
+
+    ic.set_config(intercept_cfg(&[""], false, 0));
+    let req = tokio::spawn(proxy_client(&tr).get(&url).send());
+    let items = wait_held(&tr, 1).await;
+    assert_eq!(items[0].tag, "");
+    ic.forward_all();
+    assert_eq!(body_of(req).await, (200, "path=/tls edit=".to_owned()));
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[test]
+fn record_raw_sets_origin_tag_parent() {
+    let tmp = TempDir::new("raw-meta");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let plain = tr
+        .record_raw(RawExchange {
+            method: "GET".into(),
+            url: "https://meta.test/a".into(),
+            ..RawExchange::default()
+        })
+        .expect("record plain");
+    let id = tr
+        .record_raw(RawExchange {
+            method: "GET".into(),
+            url: "https://meta.test/b".into(),
+            origin: "repeater".into(),
+            tag: "t1-i2".into(),
+            parent_id: "X".into(),
+            ..RawExchange::default()
+        })
+        .expect("record repeater");
+    assert_ne!(plain, id);
+    let (rows, total) = tr
+        .page(
+            &PageQuery {
+                origin: "repeater".into(),
+                ..PageQuery::default()
+            },
+            0,
+            10,
+        )
+        .expect("page");
+    assert_eq!(total, 1);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].origin, "repeater");
+    assert_eq!(rows[0].tag, "t1-i2");
+    assert_eq!(rows[0].parent_id, "X");
+    assert_eq!(tr.meta(&plain).expect("meta").origin, "api");
+    tr.close().expect("close");
+}
+
+#[test]
+fn subscribe_receives_event_after_commit() {
+    let tmp = TempDir::new("events");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let mut rx = tr.subscribe();
+    let id = tr
+        .record_raw(RawExchange {
+            method: "post".into(),
+            url: "https://events.test/users/7?q=1".into(),
+            status: 201,
+            tag: "t3-planner".into(),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    let ev = rx.try_recv().expect("event");
+    assert_eq!(ev.id, id);
+    assert_eq!(ev.method, "POST");
+    assert_eq!(ev.status, 201);
+    assert_eq!(ev.host, "events.test");
+    assert_eq!(ev.url_template, "/users/{id}");
+    assert_eq!(ev.tag, "t3-planner");
+    assert_eq!(ev.origin, "api");
+    tr.close().expect("close");
+}
+
+#[test]
+fn zstd_blob_roundtrip_and_legacy_bin() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new("zstd-blob");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let body: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+    let id = tr
+        .record_raw(RawExchange {
+            method: "GET".into(),
+            url: "https://zstd.test/big".into(),
+            response_headers: vec![("content-type".into(), "application/octet-stream".into())],
+            response_body: body.clone(),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    let hash = hex::encode(Sha256::digest(&body));
+    let bucket = tmp.path().join("_blobs/sha256").join(&hash[..2]);
+    assert!(
+        bucket.join(format!("{hash}.zst")).exists(),
+        "blob stored as .zst"
+    );
+    assert!(!bucket.join(format!("{hash}.bin")).exists());
+    assert!(tr.exchange_exists(&id).expect("exists"));
+
+    let (mut r, size) = tr.blob(&hash).expect("blob");
+    assert_eq!(size, body.len() as i64);
+    let mut all = Vec::new();
+    std::io::Read::read_to_end(&mut r, &mut all).expect("read blob");
+    assert_eq!(all, body);
+    let (part, total) = tr.blob_range(&hash, 1000, 10).expect("range");
+    assert_eq!(total, body.len() as i64);
+    assert_eq!(part, &body[1000..1010]);
+
+    // A blob written before compression (`.bin`) stays readable.
+    let legacy = b"legacy plaintext blob".to_vec();
+    let lhash = hex::encode(Sha256::digest(&legacy));
+    let lbucket = tmp.path().join("_blobs/sha256").join(&lhash[..2]);
+    fs::create_dir_all(&lbucket).expect("mkdir");
+    fs::write(lbucket.join(format!("{lhash}.bin")), &legacy).expect("write legacy");
+    let (part, total) = tr.blob_range(&lhash, 7, 9).expect("legacy range");
+    assert_eq!(total, legacy.len() as i64);
+    assert_eq!(part, b"plaintext");
+    tr.close().expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_behind_flush_visible() {
+    let tmp = TempDir::new("write-behind");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let origin_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin_addr = origin_ln.local_addr().expect("origin addr");
+    let origin_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = origin_ln.accept().await {
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tcp),
+                        service_fn(|_req: Request<Incoming>| async move {
+                            Ok::<_, std::convert::Infallible>(build_resp(
+                                "text/plain",
+                                None,
+                                Bytes::from_static(b"ok"),
+                            ))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let cli = proxy_client(&tr);
+    for chunk in 0..10 {
+        let reqs = (0..50).map(|i| {
+            let cli = cli.clone();
+            let url = format!("http://{origin_addr}/wb/{chunk}/{i}");
+            async move {
+                let resp = cli.get(url).send().await.expect("send");
+                resp.bytes().await.expect("body")
+            }
+        });
+        timeout(TEST_TIMEOUT, futures_util::future::join_all(reqs))
+            .await
+            .expect("batch timeout");
+    }
+    // Every response was returned before `count`, so every exchange was enqueued.
+    assert_eq!(tr.count().expect("count"), 500);
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn replay_raw_mode_records_lineage() {
+    let tmp = TempDir::new("replay-raw");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut s, _) = ln.accept().await.expect("accept");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut chunk).await.expect("read");
+            assert!(n > 0, "client closed before the head ended");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        s.write_all(b"HTTP/1.1 201 Created\r\nX-Seen: yes\r\nContent-Length: 4\r\n\r\ndone")
+            .await
+            .expect("write");
+        buf
+    });
+    let raw = format!(
+        "GET /raw HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding : identity\r\n\r\n",
+        addr.port()
+    );
+    let res = tr
+        .replay(
+            ReplayRequest {
+                url: format!("http://{addr}/raw"),
+                mode: ReplayMode::Raw,
+                raw: Some(raw.clone().into_bytes()),
+                parent_id: "parent-1".into(),
+                tag: "t9-i1".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("replay");
+    assert_eq!(server.await.expect("server"), raw.as_bytes());
+    assert_eq!(res.status, 201);
+    assert_eq!(res.mode_used, ReplayMode::Raw);
+    assert_eq!(res.body, b"done");
+    assert!(res.raw.starts_with("HTTP/1.1 201 Created\r\n"));
+    assert!(!res.exchange_id.is_empty());
+    let meta = tr.meta(&res.exchange_id).expect("meta");
+    assert_eq!(meta.origin, "repeater");
+    assert_eq!(meta.parent_id, "parent-1");
+    assert_eq!(meta.tag, "t9-i1");
+    let (req_txt, _) = tr.get(&res.exchange_id).expect("get");
+    assert!(
+        req_txt.contains("Transfer-Encoding : identity"),
+        "{req_txt}"
+    );
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn replay_fingerprint_unavailable_errors() {
+    let tmp = TempDir::new("replay-fp");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let err = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: "https://fp.test/".into(),
+                mode: ReplayMode::Fingerprint,
+                parent_id: "missing".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("no fingerprint");
+    assert!(
+        matches!(&err, ReplayError::FingerprintUnavailable { exchange_id } if exchange_id == "missing"),
+        "{err}"
+    );
+    tr.close().expect("close");
+}
+
+#[test]
+fn sitemap_builds_tree() {
+    let tmp = TempDir::new("sitemap");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    for (method, url) in [
+        ("GET", "https://h/users/1?x=1"),
+        ("GET", "https://h/users/2?y=2"),
+        ("POST", "https://h/users/2"),
+    ] {
+        tr.record_raw(RawExchange {
+            method: method.into(),
+            url: url.into(),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    }
+    tr.record_raw(RawExchange {
+        method: "GET".into(),
+        url: "https://h/users/3?fuzz=1".into(),
+        origin: "intruder".into(),
+        ..RawExchange::default()
+    })
+    .expect("record intruder");
+    let map = tr
+        .sitemap(&SiteMapQuery {
+            hosts: vec!["h".into()],
+            ..SiteMapQuery::default()
+        })
+        .expect("sitemap");
+    assert!(!map.truncated);
+    let keys: Vec<&str> = map.nodes.iter().map(|n| n.key.as_str()).collect();
+    assert_eq!(keys, ["h", "h/users/", "h/users/{id}"]);
+    let ep = &map.nodes[2];
+    assert_eq!(ep.kind, "endpoint");
+    assert_eq!(ep.parent, "h/users/");
+    assert_eq!(ep.path, "/users/{id}");
+    assert_eq!(ep.methods, ["GET", "POST"]);
+    assert_eq!(ep.params, ["x", "y"]);
+    assert_eq!(ep.count, 3, "intruder rows stay out of the map");
+    assert_eq!(map.nodes[0].count, 3);
+    assert_eq!(map.nodes[1].count, 3);
+    assert_eq!(map.nodes[1].parent, "h");
+    let none = tr
+        .sitemap(&SiteMapQuery {
+            match_none: true,
+            ..SiteMapQuery::default()
+        })
+        .expect("empty");
+    assert!(none.nodes.is_empty());
+    tr.close().expect("close");
+}
+
+#[test]
+fn scan_view_decodes_and_finds_probe_carriers() {
+    let tmp = TempDir::new("scan-view");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(b"AKIAABCDEFGHIJKLMNOP").expect("gzip");
+    let id = tr
+        .record_raw(RawExchange {
+            method: "POST".into(),
+            url: "https://scan.test/cb?u=abc123corr.oast.test".into(),
+            request_body: b"x=abc123corr".to_vec(),
+            response_headers: vec![
+                ("content-type".into(), "text/plain".into()),
+                ("content-encoding".into(), "gzip".into()),
+            ],
+            response_body: gz.finish().expect("gzip"),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    let view = tr
+        .scan_view(&id, 1 << 20)
+        .expect("scan view")
+        .expect("exists");
+    assert_eq!(view.resp_body, b"AKIAABCDEFGHIJKLMNOP");
+    assert_eq!(view.method, "POST");
+    assert_eq!(view.req_body, b"x=abc123corr");
+    assert!(tr.scan_view("missing", 10).expect("missing").is_none());
+    let hits = tr
+        .find_exchanges_containing("abc123corr", 20)
+        .expect("find");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, id);
+    assert!(
+        tr.find_exchanges_containing("not-there-zz", 20)
+            .expect("find")
+            .is_empty()
+    );
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn replay_persona_refresh_retries_once() {
+    use kage_session::{ExtractFrom, ExtractTo, Extraction, Persona, PersonaState, RefreshMacro};
+
+    let tmp = TempDir::new("persona");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tcp),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let resp = if req.uri().path() == "/login" {
+                                build_resp(
+                                    "application/json",
+                                    None,
+                                    Bytes::from_static(br#"{"t":"B"}"#),
+                                )
+                            } else if req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                == Some("Bearer B")
+                            {
+                                build_resp("text/plain", None, Bytes::from_static(b"secret data"))
+                            } else {
+                                let mut r =
+                                    build_resp("text/plain", None, Bytes::from_static(b"no"));
+                                *r.status_mut() = http::StatusCode::UNAUTHORIZED;
+                                r
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    let login = tr
+        .record_raw(RawExchange {
+            method: "POST".into(),
+            url: format!("http://{addr}/login"),
+            request_headers: vec![("Content-Type".into(), "application/json".into())],
+            request_body: br#"{"user":"a"}"#.to_vec(),
+            ..RawExchange::default()
+        })
+        .expect("record login");
+    tr.sessions().upsert(Persona {
+        key: "t1/admin".into(),
+        state: PersonaState {
+            headers: vec![("Authorization".into(), "Bearer A".into())],
+            cookies: Vec::new(),
+        },
+        refresh: Some(RefreshMacro {
+            exchange_id: login.clone(),
+            extract: vec![Extraction {
+                from: ExtractFrom::JsonPointer {
+                    pointer: "/t".into(),
+                },
+                to: ExtractTo::Header {
+                    name: "Authorization".into(),
+                    template: "Bearer {}".into(),
+                },
+            }],
+        }),
+        ..Persona::default()
+    });
+    let resolve: kage_proxy::Resolve = Arc::new(|host: String, port: u16| {
+        Box::pin(async move {
+            tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map(Iterator::collect)
+                .map_err(|e| e.to_string())
+        })
+    });
+    let gate: kage_proxy::MacroGate = Arc::new(move |_: &str, _: &str| Ok(Arc::clone(&resolve)));
+    let res = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: format!("http://{addr}/data"),
+                mode: ReplayMode::Raw,
+                persona: Some("t1/admin".into()),
+                macro_gate: Some(gate),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("replay");
+    assert_eq!(res.status, 200, "{}", res.raw);
+    assert_eq!(res.body, b"secret data");
+    let (state, generation) = tr.sessions().snapshot("t1/admin").expect("persona");
+    assert_eq!(generation, 1);
+    assert_eq!(
+        state.headers,
+        [("Authorization".to_owned(), "Bearer B".to_owned())]
+    );
+    // The macro replay is recorded with its lineage.
+    let (macros, _) = tr
+        .page(
+            &PageQuery {
+                origin: "macro".into(),
+                ..PageQuery::default()
+            },
+            0,
+            10,
+        )
+        .expect("page");
+    assert_eq!(macros.len(), 1);
+    assert_eq!(macros[0].parent_id, login);
+    server.abort();
+    tr.close().expect("close");
+}
