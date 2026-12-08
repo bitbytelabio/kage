@@ -63,6 +63,40 @@ async fn register_poll_deregister_roundtrip() {
 }
 
 #[tokio::test]
+async fn restored_session_polls_with_the_persisted_key() {
+    let server = MockServer::start(None).await.expect("start mock");
+    let cfg = cfg(&server, None);
+    let session = Session::register(&cfg).await.expect("register");
+    let probe = session.next_probe().expect("probe");
+    let state = session.state().expect("state");
+    let cid = state.correlation_id.clone();
+    drop(session);
+
+    let restored = Session::restore(&cfg, state.clone()).expect("restore");
+    assert_eq!(restored.correlation_id(), cid);
+    assert!(server.push_interaction(
+        &format!("{cid}{}", probe.nonce),
+        "smtp",
+        "Subject: hi\r\n\r\nbody"
+    ));
+    let got = restored.poll().await.expect("poll").interactions;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].protocol, "smtp");
+    assert_eq!(got[0].raw_request, "Subject: hi\r\n\r\nbody");
+
+    assert!(server.forget(&cid));
+    restored.register_again().await.expect("register again");
+    assert_eq!(server.registered(), vec![cid]);
+
+    let mut bad = state.clone();
+    bad.correlation_id = "UPPER".into();
+    assert_matches!(Session::restore(&cfg, bad), Err(Error::Decode(_)));
+    let mut bad = state;
+    bad.private_key_der = vec![1, 2, 3];
+    assert_matches!(Session::restore(&cfg, bad), Err(Error::Crypto(_)));
+}
+
+#[tokio::test]
 async fn bad_entries_are_skipped_not_fatal() {
     let server = MockServer::start(None).await.expect("start mock");
     let session = Session::register(&cfg(&server, None))

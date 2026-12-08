@@ -310,42 +310,65 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// What a session needs to poll again after a process restart. Secret: holds the private key.
+#[derive(Clone)]
+pub struct SessionState {
+    pub correlation_id: String,
+    pub secret_key: String,
+    /// PKCS#8 DER of the session's RSA private key.
+    pub private_key_der: Vec<u8>,
+}
+
+impl std::fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionState")
+            .field("correlation_id", &self.correlation_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The HTTP client, endpoint and token header every request of a session uses.
+fn connect_parts(cfg: &Config) -> Result<(Client, Endpoint, Option<HeaderValue>), Error> {
+    let endpoint = Endpoint::parse(&cfg.server)?;
+    let token = match cfg
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        Some(t) => {
+            let mut v = HeaderValue::from_str(t)
+                .map_err(|_| Error::InvalidServer("token is not a valid header".into()))?;
+            v.set_sensitive(true);
+            Some(v)
+        }
+        None => None,
+    };
+    let mut builder = Client::builder()
+        .timeout(cfg.timeout)
+        .connect_timeout(cfg.timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    builder = match cfg
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        Some(p) => {
+            builder.proxy(reqwest::Proxy::all(p).map_err(|e| Error::InvalidProxy(e.to_string()))?)
+        }
+        None => builder.no_proxy(),
+    };
+    for pin in &cfg.resolve {
+        builder = builder.resolve_to_addrs(&pin.host, &pin.addrs);
+    }
+    Ok((builder.build()?, endpoint, token))
+}
+
 impl Session {
     /// Generates a keypair and ids, then `POST /register`s them.
     pub async fn register(cfg: &Config) -> Result<Self, Error> {
-        let endpoint = Endpoint::parse(&cfg.server)?;
-        let token = match cfg
-            .token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            Some(t) => {
-                let mut v = HeaderValue::from_str(t)
-                    .map_err(|_| Error::InvalidServer("token is not a valid header".into()))?;
-                v.set_sensitive(true);
-                Some(v)
-            }
-            None => None,
-        };
-        let mut builder = Client::builder()
-            .timeout(cfg.timeout)
-            .connect_timeout(cfg.timeout)
-            .redirect(reqwest::redirect::Policy::none());
-        builder = match cfg
-            .proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            Some(p) => builder
-                .proxy(reqwest::Proxy::all(p).map_err(|e| Error::InvalidProxy(e.to_string()))?),
-            None => builder.no_proxy(),
-        };
-        for pin in &cfg.resolve {
-            builder = builder.resolve_to_addrs(&pin.host, &pin.addrs);
-        }
-        let client = builder.build()?;
+        let (client, endpoint, token) = connect_parts(cfg)?;
         let key = crypto::generate_key()?;
         let public_key = crypto::public_key_field(&key)?;
         let session = Self {
@@ -383,6 +406,45 @@ impl Session {
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+
+    /// The ids and private key [`Session::restore`] needs to resume polling.
+    pub fn state(&self) -> Result<SessionState, Error> {
+        use rsa::pkcs8::EncodePrivateKey;
+        let der = self
+            .key
+            .to_pkcs8_der()
+            .map_err(|e| Error::Crypto(format!("encode private key: {e}")))?;
+        Ok(SessionState {
+            correlation_id: self.correlation_id.clone(),
+            secret_key: self.secret_key.clone(),
+            private_key_der: der.as_bytes().to_vec(),
+        })
+    }
+
+    /// Rebuilds a registered session from [`Session::state`] without any network I/O.
+    /// When the server lost the registration, [`Session::register_again`] restores it.
+    pub fn restore(cfg: &Config, state: SessionState) -> Result<Self, Error> {
+        use rsa::pkcs8::DecodePrivateKey;
+        let cid = &state.correlation_id;
+        if cid.len() != id::CORRELATION_ID_LEN
+            || !cid.bytes().all(|b| id::XID_ALPHABET.contains(&b))
+        {
+            return Err(Error::Decode("bad correlation id".into()));
+        }
+        let key = PrivateKey::from_pkcs8_der(&state.private_key_der)
+            .map_err(|e| Error::Crypto(format!("decode private key: {e}")))?;
+        let public_key = crypto::public_key_field(&key)?;
+        let (client, endpoint, token) = connect_parts(cfg)?;
+        Ok(Self {
+            client,
+            endpoint,
+            token,
+            correlation_id: state.correlation_id,
+            secret_key: state.secret_key,
+            key,
+            public_key,
+        })
     }
 
     /// A fresh probe; every call returns a different nonce.
