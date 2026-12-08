@@ -303,6 +303,12 @@ impl Prober<'_> {
     }
 }
 
+/// A bare GraphQL name.
+fn valid_name(name: &str) -> bool {
+    (name.starts_with('_') || name.starts_with(|c: char| c.is_ascii_alphabetic()))
+        && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
 fn quoted(msg: &str, word: &str) -> bool {
     msg.contains(&format!("\"{word}\"")) || msg.contains(&format!("'{word}'"))
 }
@@ -397,6 +403,17 @@ pub async fn recover(
         starved: false,
     };
     let bucket = cfg.bucket.max(1);
+    // A candidate that is not a bare GraphQL name would break out of the selection and could
+    // drop the `IAmWrongField` sibling, so the safety rule is enforced here too.
+    let candidates: Vec<String> = cfg
+        .candidates
+        .iter()
+        .filter(|n| valid_name(n))
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return Err("no valid candidate names".into());
+    }
     let mut out = Recovered::default();
     let mut types: BTreeMap<String, Fields> = BTreeMap::new();
     let mut queue: VecDeque<(Ctx, usize)> = VecDeque::new();
@@ -430,7 +447,7 @@ pub async fn recover(
         }
         let mut fields = Fields::new();
         let mut type_name = None;
-        for chunk in cfg.candidates.chunks(bucket) {
+        for chunk in candidates.chunks(bucket) {
             let Some(msgs) = p.ask(ctx.doc(&chunk.join(" "))).await else {
                 break;
             };
@@ -446,7 +463,7 @@ pub async fn recover(
         };
         probe_typerefs(&mut p, &ctx, &mut fields).await;
         if ctx.path.is_empty() {
-            probe_args(&mut p, &ctx, &cfg.candidates, &mut fields).await;
+            probe_args(&mut p, &ctx, &candidates, &mut fields).await;
         }
         if depth < cfg.max_depth {
             for (name, f) in &fields {

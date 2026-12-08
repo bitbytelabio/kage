@@ -170,7 +170,7 @@ pub(crate) async fn run(args: GraphqlArgs) -> CliResult {
     Ok(())
 }
 
-/// Keeps valid GraphQL names, lowercased and deduplicated in first-seen order.
+/// Keeps valid GraphQL names, deduplicated in first-seen order.
 fn sanitize(names: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for n in names {

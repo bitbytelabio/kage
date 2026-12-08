@@ -13,6 +13,8 @@ use crate::http::Connection;
 const V1: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
 const V1ALPHA: &str = "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo";
 const MAX_FILES: usize = 64;
+/// Reflection calls kept for recording; a hostile server cannot grow this without bound.
+const MAX_KEPT_CALLS: usize = 64;
 
 #[derive(Clone, PartialEq, Message)]
 struct ServerReflectionRequest {
@@ -149,7 +151,9 @@ impl Reflector {
                     )))
                 }
             };
-            self.calls.push(res);
+            if self.calls.len() < MAX_KEPT_CALLS {
+                self.calls.push(res);
+            }
             if let Some(outcome) = outcome {
                 return outcome;
             }
@@ -195,6 +199,9 @@ impl Reflector {
             let Some(dep) = missing.into_iter().find(|d| !asked.contains(d)) else {
                 break;
             };
+            if asked.len() > MAX_FILES {
+                return Err("too many descriptor requests".into());
+            }
             asked.insert(dep.clone());
             if let Some(f) = global
                 .get_file_by_name(&dep)

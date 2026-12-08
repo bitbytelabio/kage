@@ -212,6 +212,7 @@ pub async fn call(
         body,
     };
     let resp = conn.send(request.clone(), MAX_CALL_BODY).await?;
+    let body = resp.body;
     let mut out = CallResult {
         http_status: resp.status,
         headers: resp.headers,
@@ -227,15 +228,15 @@ pub async fn call(
         Wire::Connect => {
             if resp.status == 200 {
                 out.grpc_status = Some(0);
-                out.messages.push(resp.body.clone());
+                out.messages.push(body.clone());
             } else {
-                let err: Option<serde_json::Value> = serde_json::from_slice(&resp.body).ok();
+                let err: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
                 let code = err
                     .as_ref()
                     .and_then(|e| e.get("code"))
                     .and_then(|c| c.as_str())
                     .and_then(connect_code);
-                out.grpc_status = Some(code.unwrap_or_else(|| code_from_http(resp.status)));
+                out.grpc_status = Some(code.unwrap_or_else(|| code_from_http(out.http_status)));
                 out.grpc_message = err
                     .as_ref()
                     .and_then(|e| e.get("message"))
@@ -247,9 +248,9 @@ pub async fn call(
         _ => {
             let grpc_body = content_type.starts_with("application/grpc");
             let raw = if wire == Wire::GrpcWebText && grpc_body {
-                frame::text_decode(&resp.body)
+                frame::text_decode(&body)
             } else {
-                Ok(resp.body.clone())
+                Ok(body.clone())
             };
             let decoded = raw.and_then(|b| {
                 if out.truncated {
@@ -263,7 +264,7 @@ pub async fn call(
                     out.messages = msgs;
                     out.trailers.extend(trailer_frame);
                 }
-                Err(e) if grpc_body || !resp.body.is_empty() => out.decode_error = Some(e),
+                Err(e) if grpc_body || !body.is_empty() => out.decode_error = Some(e),
                 Err(_) => {}
             }
             let status = first(&out.trailers, "grpc-status")
@@ -280,15 +281,15 @@ pub async fn call(
                         .unwrap_or_default();
                 }
                 None => {
-                    out.grpc_status = Some(code_from_http(resp.status));
-                    if resp.status == 200 {
+                    out.grpc_status = Some(code_from_http(out.http_status));
+                    if out.http_status == 200 {
                         out.grpc_message = "missing grpc-status".into();
                     }
                 }
             }
         }
     }
-    out.response_body = resp.body;
+    out.response_body = body;
     Ok(out)
 }
 

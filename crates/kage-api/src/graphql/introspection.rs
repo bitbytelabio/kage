@@ -291,12 +291,13 @@ pub async fn introspect(
                         s.get("types").is_some_and(Value::is_array)
                     }
                 });
+                let cut = if reply.truncated { " (truncated)" } else { "" };
                 attempt.result = if ok {
                     "schema".into()
                 } else if let Some(e) = reply.errors.first() {
                     format!("errors: {e}")
                 } else {
-                    format!("http {}", reply.status)
+                    format!("http {}{cut}", reply.status)
                 };
                 out.attempts.push(attempt);
                 if ok {

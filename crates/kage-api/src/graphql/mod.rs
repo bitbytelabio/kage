@@ -166,7 +166,7 @@ pub fn has_mutation(doc: &str) -> bool {
     while i < b.len() {
         match b[i] {
             b'#' => {
-                while i < b.len() && b[i] != b'\n' {
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
                     i += 1;
                 }
             }
@@ -312,6 +312,10 @@ mod tests {
         assert!(!has_mutation("query { mutation }"));
         assert!(!has_mutation("query Q($mutation: Int) { a }"));
         assert!(!has_mutation("\"\"\"mutation\"\"\" query { a } # mutation"));
+        assert!(
+            has_mutation("# x\rmutation{deleteUser(id:1)}"),
+            "a comment ends at CR too"
+        );
     }
 
     #[test]
