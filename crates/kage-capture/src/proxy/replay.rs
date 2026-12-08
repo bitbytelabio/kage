@@ -99,6 +99,9 @@ pub struct ReplayResult {
     pub duration_ms: i64,
     pub truncated: bool,
     pub recorded: bool,
+    /// Response body bytes as read (capped like `raw`); not serialized.
+    #[serde(skip)]
+    pub body: Vec<u8>,
 }
 
 fn is_replay_dropped(canonical: &str) -> bool {
@@ -327,6 +330,7 @@ impl Traffic {
             duration_ms,
             truncated,
             recorded: self.replay_recorded(scheme, &target_host),
+            body: data,
         })
     }
 

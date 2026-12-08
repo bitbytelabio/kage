@@ -20,9 +20,9 @@ use hyper_util::rt::TokioIo;
 use kage_capture::{
     ArchiveExchange, ArchiveSnapshot, BoxConn, CancellationToken, DbError, DialError, DialFn,
     Error, ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InvalidReplay,
-    MAX_REPLAY_BODY, PaceGuard, Pacer, PageQuery, REPLAY_NONCE_HEADER, RawTcpFilter, RawUdpFilter,
-    ReplayError, ReplayHeader, ReplayRequest, Socks5Config, Socks5UdpError, SqlitePool, Traffic,
-    TrafficOptions, TransparentTcpConfig, TransparentTcpError, Udp4ResolverFn,
+    MAX_REPLAY_BODY, PaceGuard, Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter,
+    RawUdpFilter, ReplayError, ReplayHeader, ReplayRequest, Socks5Config, Socks5UdpError,
+    SqlitePool, Traffic, TrafficOptions, TransparentTcpConfig, TransparentTcpError, Udp4ResolverFn,
     build_socks5_udp_packet, compile_hooks, decode_body, dry_run_hook, index_body,
     is_self_redirect, parse_original_dst_ipv4, parse_socks5_udp_header, validate_hook_def,
     validate_proxy_url,
@@ -1802,4 +1802,39 @@ fn legacy_path_traversal_rejected_in_get_export_hosts_and_export_har() {
     );
 
     tr2.close().expect("close tr2");
+}
+
+#[test]
+fn record_raw_keeps_binary_bodies_and_returns_id() {
+    let tmp = TempDir::new("record-raw");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("127.0.0.1:0")).expect("open traffic");
+    let id = tr
+        .record_raw(RawExchange {
+            method: "POST".to_owned(),
+            url: "https://grpc.test/pkg.Svc/Method".to_owned(),
+            status: 200,
+            request_headers: vec![("content-type".to_owned(), "application/grpc".to_owned())],
+            request_body: vec![0x00, 0x80, 0xff],
+            response_headers: vec![
+                ("content-type".to_owned(), "application/grpc".to_owned()),
+                ("grpc-status".to_owned(), "0".to_owned()),
+            ],
+            response_body: vec![0x00, 0x80, 0xff],
+        })
+        .expect("record_raw");
+    let mut seen = 0;
+    tr.read_evidence(std::slice::from_ref(&id), |mut ex| {
+        assert_eq!(ex.id, id);
+        let mut req = Vec::new();
+        ex.request.read_to_end(&mut req)?;
+        let mut resp = Vec::new();
+        ex.response.read_to_end(&mut resp)?;
+        assert_eq!(req, [0x00, 0x80, 0xff]);
+        assert_eq!(resp, [0x00, 0x80, 0xff]);
+        assert!(ex.resp_head.contains("grpc-status: 0"), "{}", ex.resp_head);
+        seen += 1;
+        Ok(())
+    })
+    .expect("read evidence");
+    assert_eq!(seen, 1);
 }

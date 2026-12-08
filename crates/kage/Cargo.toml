@@ -16,7 +16,10 @@ path = "src/main.rs"
 browser-fingerprint = ["kage-capture/browser-fingerprint"]
 
 [dependencies]
+base64 = { workspace = true }
 clap = { workspace = true, features = ["env"] }
+hex = { workspace = true }
+kage-api = { workspace = true }
 kage-capture = { workspace = true }
 kage-intruder = { workspace = true, features = ["capture"] }
 kage-oast = { workspace = true }

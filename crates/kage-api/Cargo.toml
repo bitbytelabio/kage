@@ -1,0 +1,39 @@
+[package]
+name = "kage-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "API clients for pentesting: gRPC (reflection, protobuf, gRPC-Web, Connect) and GraphQL (introspection, fingerprint, schema recovery)"
+
+[dependencies]
+kage-mitm = { workspace = true }
+tokio = { workspace = true, features = ["net", "time", "rt", "macros", "sync"] }
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "logging", "tls12"] }
+url = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+percent-encoding = { workspace = true }
+form_urlencoded = { workspace = true }
+regex = { workspace = true }
+futures-util = { workspace = true }
+prost = { workspace = true }
+prost-types = { workspace = true }
+prost-reflect = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
+tonic = { workspace = true }
+tonic-reflection = { workspace = true }
+tonic-web = { workspace = true }
+
+[lints]
+workspace = true

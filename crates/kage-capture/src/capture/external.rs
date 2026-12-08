@@ -29,9 +29,36 @@ pub struct ExternalExchange {
     pub response_body: String,
 }
 
+/// One exchange with binary-safe bodies and ordered (possibly repeated) headers, for
+/// [`Traffic::record_raw`].
+#[derive(Debug, Clone, Default)]
+pub struct RawExchange {
+    pub method: String,
+    pub url: String,
+    pub status: i32,
+    pub request_headers: Vec<(String, String)>,
+    pub request_body: Vec<u8>,
+    pub response_headers: Vec<(String, String)>,
+    pub response_body: Vec<u8>,
+}
+
 impl Traffic {
     /// Stores an externally captured exchange through the same spill/blob/index path as proxy traffic.
     pub fn record_external(&self, e: ExternalExchange) -> Result<()> {
+        self.record_raw(RawExchange {
+            method: e.method,
+            url: e.url,
+            status: e.status,
+            request_headers: e.request_headers.into_iter().collect(),
+            request_body: e.request_body.into_bytes(),
+            response_headers: e.response_headers.into_iter().collect(),
+            response_body: e.response_body.into_bytes(),
+        })
+        .map(drop)
+    }
+
+    /// Stores an exchange with binary bodies like [`Traffic::record_external`] and returns its id.
+    pub fn record_raw(&self, e: RawExchange) -> Result<String> {
         // Kept byte for byte like a proxied target (`http::Uri`), not normalized.
         let u = match e.url.parse::<Uri>() {
             Ok(u) if !uri_hostname(&u).is_empty() => u,
@@ -47,31 +74,28 @@ impl Traffic {
         validate_external_headers(&e.request_headers)?;
         validate_external_headers(&e.response_headers)?;
         let status = if e.status == 0 { 200 } else { e.status };
+        let req_headers = to_header_map(&e.request_headers);
+        let resp_headers = to_header_map(&e.response_headers);
 
         let host = uri_hostname(&u);
         let req_head = format!(
             "{method} {} HTTP/1.1\n{}",
             rewrite::request_uri(&u),
-            header_lines_map(&to_header_map(&e.request_headers))
+            header_lines_map(&req_headers)
         );
-        let resp_head = format!(
-            "HTTP {status}\n{}",
-            header_lines_map(&to_header_map(&e.response_headers))
-        );
-        let req_ct = e
-            .request_headers
-            .get("content-type")
-            .map(String::as_str)
-            .unwrap_or("");
-        let resp_ct = e
-            .response_headers
-            .get("content-type")
-            .map(String::as_str)
-            .unwrap_or("");
+        let resp_head = format!("HTTP {status}\n{}", header_lines_map(&resp_headers));
+        let first = |m: &BTreeMap<String, Vec<String>>| {
+            m.get("content-type")
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_default()
+        };
+        let req_ct = first(&req_headers);
+        let resp_ct = first(&resp_headers);
 
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
-        let req_b = self.spill(e.request_body.as_bytes(), req_ct);
-        let resp_b = self.spill(e.response_body.as_bytes(), resp_ct);
+        let req_b = self.spill(&e.request_body, &req_ct);
+        let resp_b = self.spill(&e.response_body, &resp_ct);
 
         let now = unix_now();
         let id = self.new_exchange_id(now);
@@ -86,7 +110,7 @@ impl Traffic {
             &tmpl,
             &raw_url,
             status,
-            resp_ct,
+            &resp_ct,
             e.request_body.len(),
             e.response_body.len(),
             &req_head,
@@ -97,11 +121,11 @@ impl Traffic {
             error!(url = %raw_url, err = %err, "[traffic] failed to ingest external exchange");
             return Err(err.into());
         }
-        Ok(())
+        Ok(id)
     }
 }
 
-fn validate_external_headers(h: &BTreeMap<String, String>) -> Result<()> {
+fn validate_external_headers(h: &[(String, String)]) -> Result<()> {
     for (k, v) in h {
         if !valid_header_name(k) {
             return Err(Error::InvalidHeaderName { name: k.clone() });
@@ -113,10 +137,11 @@ fn validate_external_headers(h: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-fn to_header_map(flat: &BTreeMap<String, String>) -> BTreeMap<String, Vec<String>> {
-    let mut m = BTreeMap::new();
-    for (k, v) in flat {
-        m.insert(k.clone(), vec![v.clone()]);
+/// Groups headers by lowercase name, keeping repeated values in order.
+fn to_header_map(pairs: &[(String, String)]) -> BTreeMap<String, Vec<String>> {
+    let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in pairs {
+        m.entry(k.to_ascii_lowercase()).or_default().push(v.clone());
     }
     m
 }

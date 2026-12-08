@@ -23,6 +23,14 @@ pub(crate) const WORDLISTS: &[(&str, &str)] = &[
     ("crawl_seeds", include_str!("../wordlists/crawl_seeds.txt")),
 ];
 
+/// Text of the bundled wordlist `name` (`params`, `api`, `common`, ...).
+pub fn wordlist(name: &str) -> Option<&'static str> {
+    WORDLISTS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|&(_, text)| text)
+}
+
 /// Bundled example scripts as `(name, source)`, sorted by name; `name` is the file stem in
 /// `scripts/`, and each source starts with a `// <description>` line.
 pub const EXAMPLES: &[(&str, &str)] = &[

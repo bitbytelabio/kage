@@ -16,7 +16,7 @@ mod proxy;
 mod rewrite;
 mod store;
 
-pub use capture::external::ExternalExchange;
+pub use capture::external::{ExternalExchange, RawExchange};
 pub use capture::stream::{StreamMessage, StreamMessagePage, stream_tool_preview};
 pub use encoding::{decode_body, index_body};
 pub use error::{

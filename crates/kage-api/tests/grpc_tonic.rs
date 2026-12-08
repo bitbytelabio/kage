@@ -1,0 +1,165 @@
+//! gRPC client against a real tonic server (reflection v1/v1alpha behind tonic-web).
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use kage_api::grpc::reflection::Reflector;
+use kage_api::grpc::{Wire, call, schema};
+use kage_api::http::{ClientConfig, Connection};
+use kage_api::protobuf;
+use serde_json::json;
+use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+const METHOD: &str = "grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
+
+async fn start_server() -> SocketAddr {
+    let v1 = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET)
+        .build_v1()
+        .expect("build v1 reflection");
+    let v1alpha = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET)
+        .build_v1alpha()
+        .expect("build v1alpha reflection");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        Server::builder()
+            .accept_http1(true)
+            .layer(tonic_web::GrpcWebLayer::new())
+            .add_service(v1)
+            .add_service(v1alpha)
+            .serve_with_incoming(TcpIncoming::from(listener))
+            .await
+            .expect("tonic server");
+    });
+    addr
+}
+
+async fn connect(addr: SocketAddr, wire: Wire) -> (String, Connection) {
+    let base = format!("http://{addr}");
+    let cfg = ClientConfig {
+        timeout: TIMEOUT,
+        ..ClientConfig::default()
+    };
+    let conn = Connection::open(&cfg, &base, wire.http_version())
+        .await
+        .expect("connect");
+    (base, conn)
+}
+
+#[tokio::test]
+async fn reflection_list_describe_and_calls() {
+    let addr = start_server().await;
+    let (base, mut conn) = connect(addr, Wire::Grpc).await;
+
+    // (a) list
+    let mut refl = Reflector::new(&base, Wire::Grpc, &[], TIMEOUT);
+    let services = refl.list_services(&mut conn).await.expect("list services");
+    assert!(
+        services
+            .iter()
+            .any(|s| s == "grpc.reflection.v1.ServerReflection"),
+        "{services:?}"
+    );
+
+    // (b) describe
+    let pool = refl
+        .pool_for_symbols(
+            &mut conn,
+            &["grpc.reflection.v1.ServerReflection".to_owned()],
+        )
+        .await
+        .expect("pool");
+    let proto = schema::render(&pool, "grpc.reflection.v1.ServerReflection").expect("render");
+    assert!(
+        proto.contains("rpc ServerReflectionInfo(stream "),
+        "{proto}"
+    );
+    assert!(
+        proto.contains("message grpc.reflection.v1.ServerReflectionRequest {"),
+        "{proto}"
+    );
+
+    // (c) schema call
+    let method = schema::method(&pool, METHOD).expect("method");
+    let req = schema::encode_json(
+        &pool,
+        method.input().full_name(),
+        &json!({"listServices": ""}),
+    )
+    .expect("encode");
+    let res = call(&mut conn, &base, Wire::Grpc, METHOD, &[], &[req], TIMEOUT)
+        .await
+        .expect("call");
+    assert_eq!(res.grpc_status, Some(0), "{res:?}");
+    let decoded =
+        schema::decode_json(&pool, method.output().full_name(), &res.messages[0]).expect("decode");
+    let names: Vec<&str> = decoded["listServicesResponse"]["service"]
+        .as_array()
+        .expect("service list")
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert_eq!(names, services, "{decoded}");
+
+    // (d) raw call
+    let raw = protobuf::encode(&json!({"7": ""})).expect("raw encode");
+    let res = call(
+        &mut conn,
+        &base,
+        Wire::Grpc,
+        METHOD,
+        &[],
+        std::slice::from_ref(&raw),
+        TIMEOUT,
+    )
+    .await
+    .expect("raw call");
+    let decoded = protobuf::decode(&res.messages[0]).expect("raw decode");
+    assert!(decoded.get("6").is_some(), "{decoded}");
+
+    // (f) unknown method
+    let res = call(
+        &mut conn,
+        &base,
+        Wire::Grpc,
+        "/no.Such/Method",
+        &[],
+        std::slice::from_ref(&raw),
+        TIMEOUT,
+    )
+    .await
+    .expect("unknown call");
+    assert_eq!(res.grpc_status, Some(12), "{res:?}");
+
+    // (e) gRPC-Web and gRPC-Web-text
+    for wire in [Wire::GrpcWeb, Wire::GrpcWebText] {
+        let (base, mut conn) = connect(addr, wire).await;
+        let res = call(
+            &mut conn,
+            &base,
+            wire,
+            METHOD,
+            &[],
+            std::slice::from_ref(&raw),
+            TIMEOUT,
+        )
+        .await
+        .expect("grpc-web call");
+        assert_eq!(res.grpc_status, Some(0), "{wire:?}: {res:?}");
+        let decoded = protobuf::decode(&res.messages[0]).expect("decode");
+        assert!(decoded.get("6").is_some(), "{wire:?}: {decoded}");
+        assert!(
+            res.trailers
+                .iter()
+                .any(|(k, v)| k == "grpc-status" && v == "0"),
+            "{wire:?}: {:?}",
+            res.trailers
+        );
+    }
+}

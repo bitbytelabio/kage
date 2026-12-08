@@ -1,0 +1,325 @@
+//! gRPC, gRPC-Web and Connect calls over an [`http::Connection`](crate::http::Connection).
+
+pub mod frame;
+pub mod reflection;
+pub mod schema;
+
+use std::str::FromStr;
+use std::time::Duration;
+
+use percent_encoding::percent_decode_str;
+
+use crate::http::{Connection, HttpRequest, Version};
+
+/// Response bodies are cut at this size.
+pub const MAX_CALL_BODY: usize = 16 << 20;
+
+/// Wire protocol of a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    /// `application/grpc` over HTTP/2.
+    Grpc,
+    /// `application/grpc-web+proto` over HTTP/1.1, trailers in the body.
+    GrpcWeb,
+    /// Base64 `application/grpc-web-text` over HTTP/1.1.
+    GrpcWebText,
+    /// Connect unary `application/proto` over HTTP/1.1.
+    Connect,
+}
+
+impl Wire {
+    /// Name used by the CLI and the tools.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Grpc => "grpc",
+            Self::GrpcWeb => "grpc-web",
+            Self::GrpcWebText => "grpc-web-text",
+            Self::Connect => "connect",
+        }
+    }
+
+    /// HTTP version the wire runs over.
+    pub fn http_version(self) -> Version {
+        match self {
+            Self::Grpc => Version::Http2,
+            _ => Version::Http1,
+        }
+    }
+}
+
+impl FromStr for Wire {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "grpc" => Ok(Self::Grpc),
+            "grpc-web" => Ok(Self::GrpcWeb),
+            "grpc-web-text" => Ok(Self::GrpcWebText),
+            "connect" => Ok(Self::Connect),
+            other => Err(format!(
+                "unknown transport {other} (grpc, grpc-web, grpc-web-text, connect)"
+            )),
+        }
+    }
+}
+
+/// Outcome of one call, with the exact HTTP exchange for recording.
+#[derive(Debug, Clone, Default)]
+pub struct CallResult {
+    pub http_status: u16,
+    pub grpc_status: Option<i32>,
+    pub grpc_message: String,
+    pub headers: Vec<(String, String)>,
+    /// HTTP/2 trailers or the gRPC-Web trailer frame.
+    pub trailers: Vec<(String, String)>,
+    /// Response messages (protobuf bytes).
+    pub messages: Vec<Vec<u8>>,
+    pub request: HttpRequest,
+    pub response_body: Vec<u8>,
+    pub truncated: bool,
+    /// Why the body could not be split into messages (e.g. an HTML error page).
+    pub decode_error: Option<String>,
+}
+
+/// Name of a gRPC status code.
+pub fn status_name(code: i32) -> &'static str {
+    match code {
+        0 => "OK",
+        1 => "CANCELLED",
+        2 => "UNKNOWN",
+        3 => "INVALID_ARGUMENT",
+        4 => "DEADLINE_EXCEEDED",
+        5 => "NOT_FOUND",
+        6 => "ALREADY_EXISTS",
+        7 => "PERMISSION_DENIED",
+        8 => "RESOURCE_EXHAUSTED",
+        9 => "FAILED_PRECONDITION",
+        10 => "ABORTED",
+        11 => "OUT_OF_RANGE",
+        12 => "UNIMPLEMENTED",
+        13 => "INTERNAL",
+        14 => "UNAVAILABLE",
+        15 => "DATA_LOSS",
+        16 => "UNAUTHENTICATED",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Code of a Connect error code string (`canceled`, `invalid_argument`, ...).
+fn connect_code(name: &str) -> Option<i32> {
+    if name == "canceled" {
+        return Some(1);
+    }
+    (1..=16).find(|&c| status_name(c).eq_ignore_ascii_case(name))
+}
+
+/// gRPC code inferred from the HTTP status when `grpc-status` is absent.
+fn code_from_http(status: u16) -> i32 {
+    match status {
+        401 => 16,
+        403 => 7,
+        404 => 12,
+        429 | 502..=504 => 14,
+        _ => 2,
+    }
+}
+
+/// `/pkg.Svc/Method` from `pkg.Svc/Method` or `/pkg.Svc/Method`.
+pub fn normalize_path(path: &str) -> Result<String, String> {
+    let p = path.trim().trim_start_matches('/');
+    match p.split_once('/') {
+        Some((svc, m)) if !svc.is_empty() && !m.is_empty() && !m.contains('/') => {
+            Ok(format!("/{p}"))
+        }
+        _ => Err(format!("method {path} must look like pkg.Service/Method")),
+    }
+}
+
+const FORBIDDEN_METADATA: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+];
+
+fn header(k: &str, v: impl Into<String>) -> (String, String) {
+    (k.to_owned(), v.into())
+}
+
+/// Calls `path` with `messages` (protobuf bytes) and collects the response.
+pub async fn call(
+    conn: &mut Connection,
+    base_url: &str,
+    wire: Wire,
+    path: &str,
+    metadata: &[(String, String)],
+    messages: &[Vec<u8>],
+    timeout: Duration,
+) -> Result<CallResult, String> {
+    let path = normalize_path(path)?;
+    for (k, _) in metadata {
+        let lower = k.to_ascii_lowercase();
+        if lower.starts_with(':') || FORBIDDEN_METADATA.contains(&lower.as_str()) {
+            return Err(format!("metadata header {k} is not allowed"));
+        }
+    }
+    let secs = timeout.as_secs().clamp(1, 99_999_999);
+    let (mut headers, body) = match wire {
+        Wire::Grpc => (
+            vec![
+                header("content-type", "application/grpc"),
+                header("te", "trailers"),
+                header("grpc-timeout", format!("{secs}S")),
+            ],
+            frame::encode_frames(messages),
+        ),
+        Wire::GrpcWeb => (
+            vec![
+                header("content-type", "application/grpc-web+proto"),
+                header("accept", "application/grpc-web+proto"),
+                header("x-grpc-web", "1"),
+            ],
+            frame::encode_frames(messages),
+        ),
+        Wire::GrpcWebText => (
+            vec![
+                header("content-type", "application/grpc-web-text"),
+                header("accept", "application/grpc-web-text"),
+                header("x-grpc-web", "1"),
+            ],
+            frame::text_encode(&frame::encode_frames(messages)).into_bytes(),
+        ),
+        Wire::Connect => {
+            if messages.len() > 1 {
+                return Err("connect transport supports unary calls only".into());
+            }
+            (
+                vec![
+                    header("content-type", "application/proto"),
+                    header("connect-protocol-version", "1"),
+                    header("connect-timeout-ms", (secs * 1000).to_string()),
+                ],
+                messages.first().cloned().unwrap_or_default(),
+            )
+        }
+    };
+    headers.extend(metadata.iter().cloned());
+    let request = HttpRequest {
+        method: "POST".into(),
+        url: format!("{}{path}", base_url.trim_end_matches('/')),
+        headers,
+        body,
+    };
+    let resp = conn.send(request.clone(), MAX_CALL_BODY).await?;
+    let mut out = CallResult {
+        http_status: resp.status,
+        headers: resp.headers,
+        trailers: resp.trailers,
+        request,
+        truncated: resp.truncated,
+        ..CallResult::default()
+    };
+    let content_type = first(&out.headers, "content-type")
+        .unwrap_or_default()
+        .to_owned();
+    match wire {
+        Wire::Connect => {
+            if resp.status == 200 {
+                out.grpc_status = Some(0);
+                out.messages.push(resp.body.clone());
+            } else {
+                let err: Option<serde_json::Value> = serde_json::from_slice(&resp.body).ok();
+                let code = err
+                    .as_ref()
+                    .and_then(|e| e.get("code"))
+                    .and_then(|c| c.as_str())
+                    .and_then(connect_code);
+                out.grpc_status = Some(code.unwrap_or_else(|| code_from_http(resp.status)));
+                out.grpc_message = err
+                    .as_ref()
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+        }
+        _ => {
+            let grpc_body = content_type.starts_with("application/grpc");
+            let raw = if wire == Wire::GrpcWebText && grpc_body {
+                frame::text_decode(&resp.body)
+            } else {
+                Ok(resp.body.clone())
+            };
+            let decoded = raw.and_then(|b| {
+                if out.truncated {
+                    frame::decode_frames_partial(&b)
+                } else {
+                    frame::decode_frames(&b)
+                }
+            });
+            match decoded {
+                Ok((msgs, trailer_frame)) => {
+                    out.messages = msgs;
+                    out.trailers.extend(trailer_frame);
+                }
+                Err(e) if grpc_body || !resp.body.is_empty() => out.decode_error = Some(e),
+                Err(_) => {}
+            }
+            let status = first(&out.trailers, "grpc-status")
+                .map(|v| (v, first(&out.trailers, "grpc-message")))
+                .or_else(|| {
+                    first(&out.headers, "grpc-status")
+                        .map(|v| (v, first(&out.headers, "grpc-message")))
+                });
+            match status {
+                Some((code, msg)) => {
+                    out.grpc_status = code.trim().parse().ok();
+                    out.grpc_message = msg
+                        .map(|m| percent_decode_str(m).decode_utf8_lossy().into_owned())
+                        .unwrap_or_default();
+                }
+                None => {
+                    out.grpc_status = Some(code_from_http(resp.status));
+                    if resp.status == 200 {
+                        out.grpc_message = "missing grpc-status".into();
+                    }
+                }
+            }
+        }
+    }
+    out.response_body = resp.body;
+    Ok(out)
+}
+
+/// First value of header `name` (lowercase) in `pairs`.
+pub fn first<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_names() {
+        assert_eq!(status_name(0), "OK");
+        assert_eq!(status_name(12), "UNIMPLEMENTED");
+        assert_eq!(status_name(16), "UNAUTHENTICATED");
+        assert_eq!(status_name(99), "UNKNOWN");
+        assert_eq!(connect_code("canceled"), Some(1));
+        assert_eq!(connect_code("permission_denied"), Some(7));
+        assert_eq!(code_from_http(404), 12);
+    }
+
+    #[test]
+    fn paths() {
+        assert_eq!(normalize_path("pkg.Svc/M").unwrap(), "/pkg.Svc/M");
+        assert_eq!(normalize_path("/pkg.Svc/M").unwrap(), "/pkg.Svc/M");
+        assert!(normalize_path("pkg.Svc").is_err());
+        assert_eq!("grpc-web".parse::<Wire>().unwrap(), Wire::GrpcWeb);
+    }
+}

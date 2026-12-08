@@ -1,5 +1,7 @@
 //! `kage`: run the capture proxy standalone and read what it recorded.
 
+mod graphql;
+mod grpc;
 mod intruder;
 mod oast;
 
@@ -51,6 +53,10 @@ enum Cmd {
     Oast(oast::OastArgs),
     /// Run a Turbo Intruder-style Rhai attack script against an endpoint.
     Intruder(intruder::IntruderArgs),
+    /// Call gRPC, gRPC-Web and Connect services, with reflection and schema support.
+    Grpc(grpc::GrpcArgs),
+    /// Introspect, fingerprint and query GraphQL endpoints.
+    Graphql(graphql::GraphqlArgs),
 }
 
 #[derive(clap::Args)]
@@ -153,6 +159,8 @@ async fn run(cli: Cli) -> CliResult {
         Cmd::Har { cmd } => har(&cli.data, cmd),
         Cmd::Oast(args) => oast::run(args).await,
         Cmd::Intruder(args) => intruder::run(&cli.data, args).await,
+        Cmd::Grpc(args) => grpc::run(args).await,
+        Cmd::Graphql(args) => graphql::run(args).await,
     }
 }
 

@@ -20,6 +20,7 @@ kage-capture = { path = "crates/kage-capture" }
 kage-oast = { path = "crates/kage-oast" }
 kage-intruder = { path = "crates/kage-intruder" }
 kage-scope = { path = "crates/kage-scope" }
+kage-api = { path = "crates/kage-api" }
 
 # third-party
 aes = "0.9"
@@ -66,6 +67,12 @@ tracing = "0.1.44"
 url = "2"
 uuid = "1"
 brotli-decompressor = "6"
+prost = "0.14"
+prost-types = "0.14"
+prost-reflect = { version = "0.16", features = ["serde"] }
+tonic = "0.14"
+tonic-reflection = "0.14"
+tonic-web = "0.14"
 # BoringSSL client for the browser-fingerprint upstream (kage-mitm feature). Git pin: crates.io
 # btls 0.5.6 lacks the Chrome 152+ knobs (trust_anchors, sigalg GREASE, ML-DSA sigalgs).
 btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }
