@@ -501,7 +501,7 @@ fn ca_lru_bounded_singleflight_and_leaf_fields() {
 }
 
 #[tokio::test]
-async fn direct_request_returns_400_chinese_body() {
+async fn direct_request_returns_400_plain_body() {
     let proxy = Proxy::new(ProxyOptions {
         addr: "127.0.0.1:0".to_owned(),
         ..ProxyOptions::default()
@@ -525,7 +525,6 @@ async fn direct_request_returns_400_chinese_body() {
             .contains("content-type: text/plain; charset=utf-8"),
         "head: {head}"
     );
-    assert_eq!(body.len(), 48);
     assert_eq!(body, DIRECT_REQUEST_BODY.as_bytes());
 
     proxy.close();
