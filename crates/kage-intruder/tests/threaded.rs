@@ -689,7 +689,7 @@ async fn limits_cap_rhai_operations() {
 #[tokio::test(flavor = "multi_thread")]
 async fn limits_cap_expression_depth() {
     let srv = serve(Opts::default()).await;
-    let nested = format!("{}1{}", "(".repeat(40), ")".repeat(40));
+    let nested = format!("{}1{}", "(".repeat(20), ")".repeat(20));
     let script = format!(
         "fn queue_requests(target, wordlists) {{ let x = {nested}; }}
          fn handle_response(req, interesting) {{}}"
