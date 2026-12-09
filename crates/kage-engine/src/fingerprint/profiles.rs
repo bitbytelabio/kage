@@ -104,12 +104,12 @@ fn major(p: &Loaded) -> u32 {
 }
 
 /// Fallback when no identity matches: the newest Chrome (Windows first) for GREASE clients,
-/// else the newest Firefox.
-fn fallback(grease: bool) -> Option<&'static Loaded> {
+/// else the newest Firefox. When `require_quic` is set, only profiles with a QUIC hello qualify.
+fn fallback(grease: bool, require_quic: bool) -> Option<&'static Loaded> {
     let family = |browser: &str| {
         all()
             .iter()
-            .filter(move |p| p.profile.browser == browser)
+            .filter(move |p| p.profile.browser == browser && (!require_quic || p.quic_hello.is_some()))
             .max_by_key(|p| (major(p), u8::from(p.profile.os == "windows")))
     };
     if grease {
@@ -131,7 +131,7 @@ pub(crate) fn quic_profile_for_tcp(tcp: &HelloSpec) -> Option<&'static Loaded> {
     all()
         .iter()
         .find(|p| p.quic_hello.is_some() && p.tcp_hello.identity() == identity)
-        .or_else(|| fallback(tcp.uses_grease()).filter(|p| p.quic_hello.is_some()))
+        .or_else(|| fallback(tcp.uses_grease(), true))
 }
 
 /// The TCP side (hello and HTTP/2 start) of the profile matching a client's QUIC hello.
@@ -140,7 +140,7 @@ pub(crate) fn tcp_for_quic(quic: &HelloSpec) -> Option<(HelloSpec, Option<H2Spec
     let p = all()
         .iter()
         .find(|p| p.quic_hello.as_ref().is_some_and(|q| q.identity() == identity))
-        .or_else(|| fallback(quic.uses_grease()))?;
+        .or_else(|| fallback(quic.uses_grease(), false))?;
     Some((p.tcp_hello.clone(), p.profile.tcp.h2.clone()))
 }
 
@@ -151,7 +151,7 @@ pub(crate) fn h3_for_quic(quic: &HelloSpec) -> ClientSpec {
     let p = all()
         .iter()
         .find(|p| p.quic_hello.as_ref().is_some_and(|q| q.identity() == identity))
-        .or_else(|| fallback(quic.uses_grease()));
+        .or_else(|| fallback(quic.uses_grease(), false));
     h3_of(p)
 }
 

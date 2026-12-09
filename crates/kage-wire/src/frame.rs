@@ -42,7 +42,8 @@ impl Frame {
 }
 
 fn header(len: usize, kind: u8, flags: u8, stream: u32, out: &mut Vec<u8>) {
-    let len = u32::try_from(len).expect("frame payloads are split below 2^24");
+    assert!(len < (1 << 24), "frame payloads are split below 2^24");
+    let len = len as u32;
     out.extend_from_slice(&len.to_be_bytes()[1..]);
     out.push(kind);
     out.push(flags);
@@ -73,15 +74,45 @@ pub fn parse(buf: &mut Vec<u8>) -> Option<Frame> {
         let mut start = 0;
         let mut end = payload.len();
         if flags & PADDED != 0 {
-            let pad = payload.first().map_or(0, |&p| usize::from(p));
+            let Some(&pad) = payload.first() else {
+                payload.clear();
+                return Some(Frame {
+                    kind,
+                    flags,
+                    stream,
+                    payload,
+                    wire_len: len,
+                });
+            };
             start = 1;
-            end = end.saturating_sub(pad);
+            let pad = usize::from(pad);
+            if start + pad > end {
+                payload.clear();
+                return Some(Frame {
+                    kind,
+                    flags,
+                    stream,
+                    payload,
+                    wire_len: len,
+                });
+            }
+            end -= pad;
         }
         if kind == HEADERS && flags & PRIORITY_FLAG != 0 {
+            if start + 5 > end {
+                payload.clear();
+                return Some(Frame {
+                    kind,
+                    flags,
+                    stream,
+                    payload,
+                    wire_len: len,
+                });
+            }
             start += 5;
         }
         payload = payload
-            .get(start..end.max(start))
+            .get(start..end)
             .map(<[u8]>::to_vec)
             .unwrap_or_default();
     }

@@ -361,9 +361,13 @@ impl Run<'_, '_> {
         if body.len() > MAX_BODY_SIZE {
             return Some(trace::REASON_BODY_TOO_LARGE);
         }
-        let ce = header_get(h, "Content-Encoding").trim_ascii();
-        if !ce.is_empty() && !ce.eq_ignore_ascii_case(b"identity") {
-            return Some(trace::REASON_CONTENT_ENCODING);
+        for raw in header_values(h, "Content-Encoding") {
+            for tok in raw.split(|&b| b == b',') {
+                let tok = tok.trim_ascii();
+                if !tok.is_empty() && !tok.eq_ignore_ascii_case(b"identity") {
+                    return Some(trace::REASON_CONTENT_ENCODING);
+                }
+            }
         }
         let content_type = header_get(h, "Content-Type");
         let binary = match self.is_binary {
@@ -591,7 +595,7 @@ impl Work<'_, '_, '_> {
 }
 
 /// `Regex::replace_all` bounded by `MAX_EXPANSION`. It returns `src` itself when
-/// nothing matches, and `None` past the limit.
+/// nothing matches, and `None` past the limit before allocating past `MAX_EXPANSION`.
 fn expand_replace<'src>(re: &Regex, src: &'src [u8], template: &str) -> Option<Cow<'src, [u8]>> {
     let mut caps = re.captures_iter(src).peekable();
     if caps.peek().is_none() {
@@ -599,15 +603,111 @@ fn expand_replace<'src>(re: &Regex, src: &'src [u8], template: &str) -> Option<C
     }
     let mut dst = Vec::new();
     let mut last = 0;
+    let tmpl = template.as_bytes();
     for c in caps {
         let m = c.get(0).expect("group 0 is the whole match");
-        dst.extend_from_slice(&src[last..m.start()]);
-        c.expand(template.as_bytes(), &mut dst);
-        last = m.end();
-        if dst.len() > MAX_EXPANSION {
+        let prefix = &src[last..m.start()];
+        if dst.len().saturating_add(prefix.len()) > MAX_EXPANSION {
             return None;
         }
+        dst.extend_from_slice(prefix);
+        if !expand_template_bounded(&c, tmpl, &mut dst, MAX_EXPANSION) {
+            return None;
+        }
+        last = m.end();
     }
-    dst.extend_from_slice(&src[last..]);
-    (dst.len() <= MAX_EXPANSION).then_some(Cow::Owned(dst))
+    let tail = &src[last..];
+    if dst.len().saturating_add(tail.len()) > MAX_EXPANSION {
+        return None;
+    }
+    dst.extend_from_slice(tail);
+    Some(Cow::Owned(dst))
+}
+
+fn push_bounded(dst: &mut Vec<u8>, piece: &[u8], limit: usize) -> bool {
+    if dst.len().saturating_add(piece.len()) > limit {
+        return false;
+    }
+    dst.extend_from_slice(piece);
+    true
+}
+
+/// Expands regex replacement syntax (`$$`, `$N`, `$name`, `${N}`, `${name}`) into `dst`,
+/// aborting immediately with `false` as soon as `dst.len()` would exceed `limit`.
+fn expand_template_bounded(
+    caps: &regex::bytes::Captures<'_>,
+    tmpl: &[u8],
+    dst: &mut Vec<u8>,
+    limit: usize,
+) -> bool {
+    let mut i = 0;
+    while i < tmpl.len() {
+        let Some(rel) = tmpl[i..].iter().position(|&b| b == b'$') else {
+            return push_bounded(dst, &tmpl[i..], limit);
+        };
+        if !push_bounded(dst, &tmpl[i..i + rel], limit) {
+            return false;
+        }
+        i += rel + 1;
+        if i >= tmpl.len() {
+            return push_bounded(dst, b"$", limit);
+        }
+        match tmpl[i] {
+            b'$' => {
+                if !push_bounded(dst, b"$", limit) {
+                    return false;
+                }
+                i += 1;
+            }
+            b'{' => {
+                let start = i + 1;
+                if let Some(rel_end) = tmpl[start..].iter().position(|&b| b == b'}') {
+                    let name = &tmpl[start..start + rel_end];
+                    i = start + rel_end + 1;
+                    if let Some(m) = resolve_capture_bytes(caps, name)
+                        && !push_bounded(dst, m, limit)
+                    {
+                        return false;
+                    }
+                } else {
+                    if !push_bounded(dst, b"${", limit) {
+                        return false;
+                    }
+                    i = start;
+                }
+            }
+            b if b.is_ascii_alphanumeric() || b == b'_' => {
+                let start = i;
+                while i < tmpl.len() && (tmpl[i].is_ascii_alphanumeric() || tmpl[i] == b'_') {
+                    i += 1;
+                }
+                let name = &tmpl[start..i];
+                if let Some(m) = resolve_capture_bytes(caps, name)
+                    && !push_bounded(dst, m, limit)
+                {
+                    return false;
+                }
+            }
+            other => {
+                if !push_bounded(dst, &[b'$', other], limit) {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+    }
+    true
+}
+
+fn resolve_capture_bytes<'t>(
+    caps: &regex::bytes::Captures<'t>,
+    name: &[u8],
+) -> Option<&'t [u8]> {
+    let s = std::str::from_utf8(name).ok()?;
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        let idx: usize = s.parse().ok()?;
+        caps.get(idx).map(|m| m.as_bytes())
+    } else {
+        caps.name(s).map(|m| m.as_bytes())
+    }
 }

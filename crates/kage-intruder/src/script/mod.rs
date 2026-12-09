@@ -64,6 +64,12 @@ pub struct RunConfig {
     pub open_file: Option<OpenFile>,
     /// `None` connects by host name.
     pub resolve: Option<Resolve>,
+    /// Optional UDP/QUIC resolver for HTTP/3 engines (falls back to `scope_gate` `"udp"`, then
+    /// `resolve`).
+    pub resolve_udp: Option<Resolve>,
+    /// Optional scope gate used to route TCP (`"tcp"`) and HTTP/3 (`"udp"`) connections with the
+    /// exact transport network.
+    pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
     /// `None` queues every request.
     pub check_request: Option<CheckRequest>,
     /// `None` sends requests as queued; `persona_learn` / `persona_refresh` throw.
@@ -140,6 +146,8 @@ pub(crate) struct RunShared {
     log: Log,
     open_file: Option<OpenFile>,
     resolve: Option<Resolve>,
+    resolve_udp: Option<Resolve>,
+    scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
     check_request: Option<CheckRequest>,
     persona: Option<Arc<dyn RunPersona>>,
     limits: Limits,
@@ -151,6 +159,25 @@ impl RunShared {
         self.ast
             .get()
             .expect("the AST is stored right after compiling, before any script code runs")
+    }
+
+    fn resolve_for(&self, kind: crate::engine::EngineKind) -> Option<Resolve> {
+        match kind {
+            crate::engine::EngineKind::Http3 => self
+                .resolve_udp
+                .clone()
+                .or_else(|| {
+                    self.scope_gate
+                        .as_ref()
+                        .map(|g| crate::scope::gated_resolve_udp(Arc::clone(g)))
+                })
+                .or_else(|| self.resolve.clone()),
+            _ => self.resolve.clone().or_else(|| {
+                self.scope_gate
+                    .as_ref()
+                    .map(|g| crate::scope::gated_resolve(Arc::clone(g)))
+            }),
+        }
     }
 
     fn engines(&self) -> Vec<Arc<EngineCore>> {
@@ -195,6 +222,8 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         log,
         open_file: config.open_file,
         resolve: config.resolve,
+        resolve_udp: config.resolve_udp,
+        scope_gate: config.scope_gate,
         check_request: config.check_request,
         persona: config.persona,
         limits: config.limits,

@@ -3,9 +3,13 @@
 
 const ALPHABET: &[u8] = b"0abcdefghijklmnopqrstuvwxyz";
 
+/// Maximum words generated in a single `bruteforce.generate` call (matches `Vec` cap).
+const MAX_GENERATE: u64 = 1 << 20;
+
 /// Generates `count` words starting at `seed`; returns the next seed and the words.
 pub(crate) fn generate(seed: u64, count: u64) -> (u64, Vec<String>) {
-    let mut words = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(1 << 20));
+    let count = count.min(MAX_GENERATE);
+    let mut words = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     let mut num = seed;
     let mut limit = seed.saturating_add(count);
     while num < limit {
@@ -13,7 +17,10 @@ pub(crate) fn generate(seed: u64, count: u64) -> (u64, Vec<String>) {
             Some(w) => words.push(w),
             None => limit = limit.saturating_add(1),
         }
-        num += 1;
+        num = match num.checked_add(1) {
+            Some(next) => next,
+            None => break,
+        };
     }
     (num, words)
 }

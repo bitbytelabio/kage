@@ -147,7 +147,14 @@ impl crypto::ClientConfig for BtlsQuicClientConfig {
             next: None,
         };
         // Produces the ClientHello (BoringSSL then waits for the server).
-        let _ = session.ssl.do_handshake();
+        if let Err(e) = session.ssl.do_handshake()
+            && !matches!(
+                e.code(),
+                btls::ssl::ErrorCode::WANT_READ | btls::ssl::ErrorCode::WANT_WRITE
+            )
+        {
+            return Err(fail(&e));
+        }
         Ok(Box::new(session))
     }
 }
@@ -299,6 +306,12 @@ impl crypto::Session for BtlsSession {
     }
 }
 
+/// Safe upper bound for mirrored `initial_max_streams_{bidi,uni}` so an untrusted QUIC Initial
+/// cannot trigger synchronous O(N) stream allocation inside `quinn_proto::StreamsState::new`.
+const MAX_MIRROR_STREAMS: u64 = 1024;
+/// Safe upper bound for mirrored `max_datagram_frame_size`.
+const MAX_MIRROR_DATAGRAM_BUF: usize = 1 << 20;
+
 /// The client transport parameters sent upstream: the captured list in its order, with quinn's
 /// real source connection id, fresh GREASE, the CID limit clamped to quinn's and the chosen
 /// version in `version_information`. Parameters only quinn would send are dropped.
@@ -316,6 +329,19 @@ pub(crate) fn encode_client_tp(
         .find(|e| e.id == tp::ACTIVE_CID_LIMIT)
         .and_then(TpEntry::int)
         .unwrap_or(2);
+    let max_stream_window = [
+        tp::MAX_STREAM_DATA_BIDI_LOCAL,
+        tp::MAX_STREAM_DATA_BIDI_REMOTE,
+        tp::MAX_STREAM_DATA_UNI,
+    ]
+    .iter()
+    .filter_map(|id| quic.int(*id))
+    .max();
+    // quinn uses one stream_receive_window for all three stream types and only sends
+    // MAX_STREAM_DATA once 1/8 of it has been read. Raising any smaller advertised stream window
+    // to at least max/4 keeps wire limits strictly above quinn's update threshold (preventing
+    // flow-control deadlock on heterogeneous profiles such as Firefox).
+    let min_stream_window = max_stream_window.map(|m| m / 4).unwrap_or(0);
     let mut out = Vec::with_capacity(quic.transport_params.len() + 1);
     let mut has_scid = false;
     for e in &quic.transport_params {
@@ -335,6 +361,24 @@ pub(crate) fn encode_client_tp(
                     value,
                 }
             }
+            tp::MAX_STREAM_DATA_BIDI_LOCAL
+            | tp::MAX_STREAM_DATA_BIDI_REMOTE
+            | tp::MAX_STREAM_DATA_UNI => {
+                let limit = e
+                    .int()
+                    .unwrap_or(0)
+                    .max(min_stream_window)
+                    .min(kage_quic::varint::MAX);
+                let mut value = Vec::new();
+                kage_quic::varint::put(&mut value, limit);
+                TpEntry { id: e.id, value }
+            }
+            tp::MAX_STREAMS_BIDI | tp::MAX_STREAMS_UNI => {
+                let limit = e.int().unwrap_or(0).min(MAX_MIRROR_STREAMS);
+                let mut value = Vec::new();
+                kage_quic::varint::put(&mut value, limit);
+                TpEntry { id: e.id, value }
+            }
             tp::ACTIVE_CID_LIMIT => {
                 let limit = e.int().unwrap_or(2).min(own_cid_limit);
                 let mut value = Vec::new();
@@ -343,14 +387,25 @@ pub(crate) fn encode_client_tp(
             }
             tp::VERSION_INFORMATION if e.value.len() >= 4 => {
                 // Chosen version, then the available versions with GREASE ones fresh.
+                // RFC 9368 §6.3 requires `chosen_version` to appear in `available_versions`.
                 let mut value = version.to_be_bytes().to_vec();
+                let mut has_chosen = false;
                 for v in e.value[4..].chunks(4) {
                     match <[u8; 4]>::try_from(v) {
                         Ok(v) if tp::is_grease_version(u32::from_be_bytes(v)) => {
                             value.extend_from_slice(&tp::random_grease_version().to_be_bytes());
                         }
-                        _ => value.extend_from_slice(v),
+                        Ok(v) => {
+                            if u32::from_be_bytes(v) == version {
+                                has_chosen = true;
+                            }
+                            value.extend_from_slice(&v);
+                        }
+                        Err(_) => value.extend_from_slice(v),
                     }
+                }
+                if !has_chosen {
+                    value.extend_from_slice(&version.to_be_bytes());
                 }
                 TpEntry { id: e.id, value }
             }
@@ -387,8 +442,13 @@ pub(crate) fn quinn_configs(
     if let Some(v) = quic.int(tp::MAX_UDP_PAYLOAD).filter(|v| *v >= 1200) {
         let _ = ep.max_udp_payload_size(u16::try_from(v.min(65_527)).unwrap_or(65_527));
     }
-    if let Some(v) = quic.int(tp::INITIAL_MAX_DATA).and_then(varint) {
-        t.receive_window(v);
+    match quic.int(tp::INITIAL_MAX_DATA).and_then(varint) {
+        Some(v) => {
+            t.receive_window(v);
+        }
+        None => {
+            t.receive_window(quinn::VarInt::from_u32(0));
+        }
     }
     let stream_window = [
         tp::MAX_STREAM_DATA_BIDI_LOCAL,
@@ -401,15 +461,23 @@ pub(crate) fn quinn_configs(
     if let Some(v) = stream_window.and_then(varint) {
         t.stream_receive_window(v);
     }
-    if let Some(v) = quic.int(tp::MAX_STREAMS_BIDI).and_then(varint) {
+    if let Some(v) = quic
+        .int(tp::MAX_STREAMS_BIDI)
+        .map(|v| v.min(MAX_MIRROR_STREAMS))
+        .and_then(varint)
+    {
         t.max_concurrent_bidi_streams(v);
     }
-    if let Some(v) = quic.int(tp::MAX_STREAMS_UNI).and_then(varint) {
+    if let Some(v) = quic
+        .int(tp::MAX_STREAMS_UNI)
+        .map(|v| v.min(MAX_MIRROR_STREAMS))
+        .and_then(varint)
+    {
         t.max_concurrent_uni_streams(v);
     }
     t.datagram_receive_buffer_size(
         quic.int(tp::MAX_DATAGRAM_FRAME)
-            .map(|v| usize::try_from(v).unwrap_or(usize::MAX)),
+            .map(|v| usize::try_from(v).unwrap_or(MAX_MIRROR_DATAGRAM_BUF).min(MAX_MIRROR_DATAGRAM_BUF)),
     );
     if quic.has(tp::GREASE_QUIC_BIT) {
         ep.grease_quic_bit(true);
@@ -417,11 +485,11 @@ pub(crate) fn quinn_configs(
     let size = quic.initial_datagram_size.clamp(1200, 1500);
     t.initial_mtu(size);
     t.min_mtu(size);
-    let scid_len = usize::from(quic.scid_len);
+    let scid_len = usize::from(quic.scid_len.min(20));
     ep.cid_generator(move || {
         Box::new(quinn_proto::RandomConnectionIdGenerator::new(scid_len))
     });
-    (t, ep, Some(quic.dcid_len))
+    (t, ep, Some(quic.dcid_len.min(20)))
 }
 
 /// Records the client's QUIC hello on the connection (and the dump files).

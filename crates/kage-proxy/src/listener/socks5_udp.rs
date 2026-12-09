@@ -308,6 +308,8 @@ pub(crate) async fn handle_udp_associate(
     let aid_c2s = assoc_id.clone();
     let quic_proxy = crate::listener::socks5::mitm_proxy(&srv.t, srv.cfg.mitm);
     let quic_flows: QuicFlows = Arc::new(Mutex::new(HashMap::new()));
+    let next_flow_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let quic_flows_cleanup = Arc::clone(&quic_flows);
     let c2s_fut = async move {
         let mut buf = vec![0u8; DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE];
         loop {
@@ -331,7 +333,9 @@ pub(crate) async fn handle_udp_associate(
             let payload_copy = payload.to_vec();
             let target_addr = join_host_port(&dst_host, &dst_port.to_string());
             if let Some(proxy) = &quic_proxy {
-                let existing = lock_flows(&quic_flows).get(&target_addr).cloned();
+                let existing = lock_flows(&quic_flows)
+                    .get(&target_addr)
+                    .map(|e| e.tx.clone());
                 let opens = existing.is_none() && starts_quic_flow(&payload_copy);
                 if existing.is_some() || opens {
                     let within_budget = st_c2s
@@ -347,30 +351,33 @@ pub(crate) async fn handle_udp_associate(
                         return;
                     }
                     let d = Bytes::from(payload_copy);
-                    match existing {
-                        Some(tx) => {
-                            let _ = tx.send(d);
-                        }
-                        None => {
-                            let (tx, rx) = mpsc::unbounded_channel();
-                            let _ = tx.send(d);
-                            lock_flows(&quic_flows).insert(target_addr.clone(), tx);
-                            tokio::spawn(quic_flow(QuicFlowCtx {
-                                srv: Arc::clone(&srv_c2s),
-                                proxy: Arc::clone(proxy),
-                                flows: Arc::clone(&quic_flows),
-                                state: Arc::clone(&st_c2s),
-                                relay: Arc::clone(&relay_c2s),
-                                upstream: Arc::clone(&up_c2s),
-                                assoc_ctx: ctx_c2s.clone(),
-                                assoc_id: aid_c2s.clone(),
-                                host: dst_host,
-                                port: dst_port,
-                                target_addr,
-                                connect_headers: connect_headers.clone(),
-                                rx,
-                            }));
-                        }
+                    let forwarded = match existing {
+                        Some(tx) => tx.send(d.clone()).is_ok(),
+                        None => false,
+                    };
+                    if !forwarded {
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        let _ = tx.send(d);
+                        let flow_id =
+                            next_flow_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        lock_flows(&quic_flows)
+                            .insert(target_addr.clone(), QuicFlowEntry { id: flow_id, tx });
+                        tokio::spawn(quic_flow(QuicFlowCtx {
+                            srv: Arc::clone(&srv_c2s),
+                            proxy: Arc::clone(proxy),
+                            flows: Arc::clone(&quic_flows),
+                            flow_id,
+                            state: Arc::clone(&st_c2s),
+                            relay: Arc::clone(&relay_c2s),
+                            upstream: Arc::clone(&up_c2s),
+                            assoc_ctx: ctx_c2s.clone(),
+                            assoc_id: aid_c2s.clone(),
+                            host: dst_host,
+                            port: dst_port,
+                            target_addr,
+                            connect_headers: connect_headers.clone(),
+                            rx,
+                        }));
                     }
                     continue;
                 }
@@ -500,15 +507,37 @@ pub(crate) async fn handle_udp_associate(
     };
 
     tokio::join!(ctrl_fut, idle_fut, c2s_fut, s2c_fut);
+    // Drop all flow senders so spawned QUIC flow tasks break any Arc cycle and exit promptly.
+    lock_flows(&quic_flows_cleanup).clear();
+}
+
+struct QuicFlowEntry {
+    id: u64,
+    tx: mpsc::UnboundedSender<Bytes>,
 }
 
 /// Datagram channels of an association's QUIC flows, by `host:port` target.
-type QuicFlows = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Bytes>>>>;
+type QuicFlows = Arc<Mutex<HashMap<String, QuicFlowEntry>>>;
 
 fn lock_flows(
     f: &QuicFlows,
-) -> std::sync::MutexGuard<'_, HashMap<String, mpsc::UnboundedSender<Bytes>>> {
+) -> std::sync::MutexGuard<'_, HashMap<String, QuicFlowEntry>> {
     f.lock().expect("QUIC flow table lock holders never panic")
+}
+
+struct QuicFlowGuard {
+    flows: QuicFlows,
+    target_addr: String,
+    id: u64,
+}
+
+impl Drop for QuicFlowGuard {
+    fn drop(&mut self) {
+        let mut map = lock_flows(&self.flows);
+        if map.get(&self.target_addr).is_some_and(|e| e.id == self.id) {
+            map.remove(&self.target_addr);
+        }
+    }
 }
 
 /// A long-header datagram padded like a client Initial (RFC 9000 §14.1).
@@ -520,6 +549,7 @@ struct QuicFlowCtx {
     srv: Arc<Socks5Server>,
     proxy: Arc<kage_engine::Proxy>,
     flows: QuicFlows,
+    flow_id: u64,
     state: Arc<Mutex<AssocState>>,
     relay: Arc<UdpSocket>,
     upstream: Arc<UdpSocket>,
@@ -539,6 +569,7 @@ async fn quic_flow(cx: QuicFlowCtx) {
         srv,
         proxy,
         flows,
+        flow_id,
         state,
         relay,
         upstream,
@@ -550,21 +581,30 @@ async fn quic_flow(cx: QuicFlowCtx) {
         connect_headers,
         rx,
     } = cx;
-    let done = |flows: &QuicFlows| {
-        lock_flows(flows).remove(&target_addr);
+    let _guard = QuicFlowGuard {
+        flows,
+        target_addr: target_addr.clone(),
+        id: flow_id,
     };
     let Some(dst_v4) = resolve_and_pace_udp4(&srv, &assoc_ctx, &target_addr).await else {
-        return done(&flows);
+        return;
     };
+    if assoc_ctx.is_cancelled() {
+        return;
+    }
     let Some(client_v4) = state
         .lock()
         .expect("UDP association lock holders never panic")
         .client_udp_addr
     else {
-        return done(&flows);
+        return;
     };
     let reply_relay = Arc::clone(&relay);
+    let reply_ctx = assoc_ctx.clone();
     let reply: Arc<dyn Fn(Bytes) + Send + Sync> = Arc::new(move |b| {
+        if reply_ctx.is_cancelled() {
+            return;
+        }
         if let Ok(wrapped) = build_socks5_udp_packet(*dst_v4.ip(), dst_v4.port(), &b) {
             let _ = reply_relay.try_send_to(&wrapped, SocketAddr::V4(client_v4));
         }
@@ -574,19 +614,24 @@ async fn quic_flow(cx: QuicFlowCtx) {
     let local = relay
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-    let outcome = proxy
-        .serve_quic(
+    let outcome = tokio::select! {
+        biased;
+        () = assoc_ctx.cancelled() => return,
+        o = proxy.serve_quic(
             SocketAddr::V4(client_v4),
             local,
             target_addr.clone(),
             connect_headers,
             resolve,
             QuicClientIo { rx, tx: reply },
-        )
-        .await;
-    let QuicOutcome::Opaque { buffered, mut rx } = outcome else {
-        return done(&flows);
+        ) => o,
     };
+    let QuicOutcome::Opaque { buffered, mut rx } = outcome else {
+        return;
+    };
+    if assoc_ctx.is_cancelled() {
+        return;
+    }
     // Plain relay from here: the s2c task forwards replies once the peer is allowed.
     state
         .lock()
@@ -618,12 +663,22 @@ async fn quic_flow(cx: QuicFlowCtx) {
         }
     };
     for d in buffered {
+        if assoc_ctx.is_cancelled() {
+            return;
+        }
         send(d).await;
     }
-    while let Some(d) = rx.recv().await {
+    loop {
+        let d = tokio::select! {
+            biased;
+            () = assoc_ctx.cancelled() => return,
+            msg = rx.recv() => match msg {
+                Some(d) => d,
+                None => return,
+            },
+        };
         send(d).await;
     }
-    done(&flows);
 }
 
 fn accept_client_udp_source(

@@ -167,9 +167,16 @@ pub fn normalize_target(raw: &str) -> (Target, bool) {
         && i > 0
     {
         is_url = true;
-        def = scheme_port(&raw[..i].to_ascii_lowercase());
+        let scheme_lower = raw[..i].to_ascii_lowercase();
+        def = scheme_port(&scheme_lower);
         raw = &raw[i + 3..];
-        if let Some(end) = raw.find(['/', '?', '#']) {
+        let special = matches!(scheme_lower.as_str(), "http" | "https" | "ws" | "wss" | "ftp");
+        let end = if special {
+            raw.find(['/', '\\', '?', '#'])
+        } else {
+            raw.find(['/', '?', '#'])
+        };
+        if let Some(end) = end {
             raw = &raw[..end];
         }
         if let Some(at) = raw.rfind('@') {
@@ -235,6 +242,10 @@ pub fn normalize_target(raw: &str) -> (Target, bool) {
 /// `normalizeHost`: returns the kind and canonical form of a host.
 pub fn normalize_host(raw: &str, numeric: bool) -> Option<(&'static str, String)> {
     let lowered = raw.trim().to_lowercase();
+    if lowered.ends_with("..") {
+        return None;
+    }
+    let had_ascii_dot = lowered.ends_with('.');
     let h = lowered.strip_suffix('.').unwrap_or(&lowered);
     if h.is_empty() {
         return None;
@@ -252,13 +263,17 @@ pub fn normalize_host(raw: &str, numeric: bool) -> Option<(&'static str, String)
     // IDNA MapForLookup + BidiRule without strict underscore rejection:
     // `idna::domain_to_ascii` runs UTS #46 with `AsciiDenyList::EMPTY`,
     // `Hyphens::Allow`, `DnsLength::Ignore`, and Bidi checks.
-    let mapped = match idna::domain_to_ascii(h) {
-        Ok(name) if !name.is_empty() => name,
-        _ => h.to_string(),
+    let mapped = idna::domain_to_ascii(h).ok()?;
+    if mapped.is_empty() {
+        return None;
+    }
+    // Strip at most one trailing ASCII dot produced by Unicode dot folding (e.g., U+3002 `。`)
+    // if no ASCII trailing dot was already stripped above, then re-check IP literals.
+    let final_host = if had_ascii_dot {
+        mapped.as_str()
+    } else {
+        mapped.strip_suffix('.').unwrap_or(&mapped)
     };
-    // Strip any trailing ASCII dot produced by Unicode dot folding (e.g., U+3002 `。`)
-    // and re-check IP literals so Unicode-dotted/fullwidth-digit IPs cannot evade IP/CIDR rules.
-    let final_host = mapped.strip_suffix('.').unwrap_or(&mapped);
     if final_host.is_empty() {
         return None;
     }
@@ -267,6 +282,9 @@ pub fn normalize_host(raw: &str, numeric: bool) -> Option<(&'static str, String)
     }
     if numeric && let Some(v4) = parse_ipv4_forms(final_host) {
         return Some((TARGET_IP, v4.to_string()));
+    }
+    if !valid_hostname(final_host) {
+        return None;
     }
     Some((TARGET_DOMAIN, final_host.to_string()))
 }

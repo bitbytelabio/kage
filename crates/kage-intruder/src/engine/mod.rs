@@ -278,6 +278,7 @@ pub(crate) enum Event {
         engine: Arc<EngineCore>,
         record: Arc<Mutex<ReqRecord>>,
         callback: Callback,
+        gate: Option<Arc<Gate>>,
     },
     Read {
         callback: FnPtr,
@@ -479,6 +480,7 @@ impl EngineCore {
             engine: Arc::clone(self),
             record: job.record,
             callback: job.callback,
+            gate: job.gate,
         });
     }
 
@@ -529,30 +531,18 @@ impl EngineCore {
             return;
         }
         if self.retry_breaks_gate(&job) {
-            return self.retry_or_fail(job, "not processed by the server".to_owned());
+            return self.fail_permanently(job, "not processed by the server".to_owned());
         }
         unreach_gate(&mut job);
         self.queue.push_retry(job);
     }
 
-    pub(crate) fn retry_or_fail(self: &Arc<Self>, mut job: Job, err: String) {
+    /// Fails `job` permanently without retrying (even when `max_retries == u32::MAX`).
+    pub(crate) fn fail_permanently(self: &Arc<Self>, job: Job, err: String) {
         if self.is_cancelled() {
             return;
         }
-        job.attempts = job.attempts.saturating_add(1);
-        if self.retry_breaks_gate(&job) {
-            job.attempts = u32::MAX;
-        }
         let id = lock(&job.record).id;
-        if job.attempts <= self.cfg.max_retries {
-            self.retries.fetch_add(1, Ordering::Relaxed);
-            self.log.line(&format!(
-                "Autorecovering error ({err}); retrying request {id}"
-            ));
-            unreach_gate(&mut job);
-            self.queue.push_retry(job);
-            return;
-        }
         self.perma_fails.fetch_add(1, Ordering::Relaxed);
         self.log.line(&format!(
             "Skipping word due to multiple failures: {id} ({err})"
@@ -568,6 +558,36 @@ impl EngineCore {
             rec.set_response(None);
         }
         self.complete(job);
+    }
+
+    pub(crate) fn retry_or_fail(self: &Arc<Self>, mut job: Job, err: String) {
+        if self.is_cancelled() {
+            return;
+        }
+        if self.retry_breaks_gate(&job) {
+            return self.fail_permanently(job, err);
+        }
+        job.attempts = job.attempts.saturating_add(1);
+        let id = lock(&job.record).id;
+        if job.attempts <= self.cfg.max_retries {
+            self.retries.fetch_add(1, Ordering::Relaxed);
+            self.log.line(&format!(
+                "Autorecovering error ({err}); retrying request {id}"
+            ));
+            unreach_gate(&mut job);
+            self.queue.push_retry(job);
+            return;
+        }
+        self.fail_permanently(job, err);
+    }
+
+    /// Total active (not yet completed) requests sitting on gates that were never opened.
+    pub(crate) fn unopened_gate_active(&self) -> usize {
+        lock(&self.gates)
+            .values()
+            .filter(|g| !g.is_opening())
+            .map(|g| g.active())
+            .sum()
     }
 
     pub(crate) fn cancel(&self, reason: &str) {

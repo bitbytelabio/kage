@@ -11,7 +11,9 @@ pub(crate) use body::{HttpBody, RecvBody, empty_body, full_body};
 pub(crate) use mitm::{UpstreamTarget, handle_https_mitm, hyper_h2, spawn_upstream_conn};
 #[cfg(feature = "browser-fingerprint")]
 pub(crate) use request::SendFailure;
-pub(crate) use response::empty_response;
+pub(crate) use response::{
+    build_client_response, empty_response, proxy_auth_required_response,
+};
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -32,8 +34,9 @@ use crate::flow::{Flow, FlowDoneGuard, FlowResponse, Headers, SseData};
 use crate::sse::SseBodyStream;
 use crate::upstream::UpstreamRequestInfo;
 use body::{
-    BufferedOrStream, buffer_body_up_to_limit, incoming_to_stream, prepend_stream,
-    single_chunk_stream, stream_to_http_body,
+    BufferedOrStream, SharedTrailers, buffer_body_up_to_limit, full_body_with_trailers,
+    incoming_to_stream, new_shared_trailers, prepend_stream, single_chunk_stream,
+    stream_to_http_body_with_trailers,
 };
 use hooks::{
     run_request_error, run_request_headers, run_request_hook, run_response_headers,
@@ -43,8 +46,7 @@ use request::{
     build_flow_request, build_outgoing_request, send_on_transport, send_separate_upstream,
 };
 use response::{
-    build_client_response, is_upstream_close, proxy_auth_required_response,
-    strip_connection_close_header,
+    is_upstream_close, strip_connection_close_header,
 };
 
 /// Shared proxy state passed into MITM / forward handlers.
@@ -141,10 +143,10 @@ impl ProxyCore {
 /// Per-client-connection upstream transport state.
 #[derive(Clone)]
 pub(crate) enum UpstreamTransport {
-    /// Plain HTTP keep-alive: lazily dials per `(scheme, host:port)` (ADR-034).
+    /// Plain HTTP keep-alive: lazily dials per `(scheme, host:port)`.
     PlainHttp(Arc<AsyncMutex<Option<H1Slot>>>),
-    /// MITM TLS HTTP/1.1: single established TLS upstream connection.
-    MitmH1(Arc<AsyncMutex<Option<hyper::client::conn::http1::SendRequest<HttpBody>>>>),
+    /// MITM TLS (or tunneled) HTTP/1.1: live sender plus optional redialer when the upstream closes.
+    MitmH1(Arc<H1Upstream>),
     /// MITM TLS HTTP/2: multiplexed over the established TLS upstream connection, redialed when
     /// the server did not process a request.
     MitmH2(Arc<H2Upstream<HyperH2Sender>>),
@@ -242,6 +244,32 @@ impl<S: Clone> H2Upstream<S> {
     }
 }
 
+/// Dials a fresh HTTP/1.1 upstream connection for the same client connection.
+pub(crate) type H1DialFn = Arc<
+    dyn Fn()
+            -> BoxFuture<'static, Result<hyper::client::conn::http1::SendRequest<HttpBody>, ProxyError>>
+        + Send
+        + Sync,
+>;
+
+/// An HTTP/1.1 MITM/tunnel upstream: the live sender plus an optional redial callback.
+pub(crate) struct H1Upstream {
+    pub(crate) sender: AsyncMutex<Option<hyper::client::conn::http1::SendRequest<HttpBody>>>,
+    pub(crate) dial: Option<H1DialFn>,
+}
+
+impl H1Upstream {
+    pub(crate) fn new(
+        sender: hyper::client::conn::http1::SendRequest<HttpBody>,
+        dial: Option<H1DialFn>,
+    ) -> Self {
+        Self {
+            sender: AsyncMutex::new(Some(sender)),
+            dial,
+        }
+    }
+}
+
 pub(crate) struct H1Slot {
     key: (String, String, Option<String>),
     sender: hyper::client::conn::http1::SendRequest<HttpBody>,
@@ -271,7 +299,7 @@ pub(crate) async fn forward_flow(
     let (parts, incoming_body) = req.into_parts();
     let client_extensions = parts.extensions;
     let flow = Flow::new(Arc::clone(&conn_ctx), flow_req);
-    let _done_guard = FlowDoneGuard(flow.done());
+    let mut done_guard = Some(FlowDoneGuard(flow.done()));
     conn_ctx.flow_count.fetch_add(1, Ordering::Relaxed);
 
     let orig_host = uri_host_port(&flow.request.url).to_owned();
@@ -286,17 +314,19 @@ pub(crate) async fn forward_flow(
             .response
             .clone()
             .unwrap_or_else(|| FlowResponse::new(200, Headers::new()));
-        return build_client_response(&flow.request.method, resp, None, client_version);
+        return build_client_response(&flow.request.method, resp, None, None, None, client_version);
     }
 
     // 2. Buffer request body up to exact StreamLargeBodies (5 MiB) threshold.
     let mut req_body_stream: Option<BodyStream> = None;
+    let mut req_stream_trailers: Option<SharedTrailers> = None;
     let mut buffered_req_body: Option<Vec<u8>> = None;
 
     if !flow.stream {
         match buffer_body_up_to_limit(incoming_body, core.stream_large_bodies).await {
-            Ok(BufferedOrStream::Buffered(buf)) => {
-                flow.request.body = buf;
+            Ok(BufferedOrStream::Buffered { body, trailers }) => {
+                flow.request.body = body;
+                flow.request.trailers = trailers.map(|t| Headers::from_http_headers(&t));
                 let (next_flow, sc) = run_request_hook(&addons, flow).await;
                 flow = next_flow;
                 if sc {
@@ -304,7 +334,14 @@ pub(crate) async fn forward_flow(
                         .response
                         .clone()
                         .unwrap_or_else(|| FlowResponse::new(200, Headers::new()));
-                    return build_client_response(&flow.request.method, resp, None, client_version);
+                    return build_client_response(
+                        &flow.request.method,
+                        resp,
+                        None,
+                        None,
+                        None,
+                        client_version,
+                    );
                 }
                 if let Some(bp) = &bp
                     && bp.request(&mut flow).await == Verdict::Drop
@@ -313,9 +350,10 @@ pub(crate) async fn forward_flow(
                 }
                 buffered_req_body = Some(flow.request.body.clone());
             }
-            Ok(BufferedOrStream::Streamed(stream)) => {
+            Ok(BufferedOrStream::Streamed { stream, trailers }) => {
                 flow.stream = true;
                 req_body_stream = Some(stream);
+                req_stream_trailers = Some(trailers);
             }
             Err(err) => {
                 run_request_error(&addons, &flow, &err).await;
@@ -323,20 +361,34 @@ pub(crate) async fn forward_flow(
             }
         }
     } else {
-        req_body_stream = Some(incoming_to_stream(incoming_body));
+        let shared = new_shared_trailers();
+        req_body_stream = Some(incoming_to_stream(incoming_body, Arc::clone(&shared)));
+        req_stream_trailers = Some(shared);
     }
 
     // 3. StreamRequestModifier hook (called exactly once per flow).
     // A fully buffered body is kept (refcounted) so an unprocessed HTTP/2 request can be resent.
+    let buffered_req_trailers = flow
+        .request
+        .trailers
+        .as_ref()
+        .filter(|t| !t.is_empty())
+        .map(Headers::to_http_headers);
     let (outgoing_body, replay): (HttpBody, Option<Bytes>) = if let Some(mut s) = req_body_stream
     {
         for addon in &addons {
             s = addon.stream_request_modifier(&flow, s);
         }
-        (stream_to_http_body(s), None)
+        (
+            stream_to_http_body_with_trailers(s, req_stream_trailers, None),
+            None,
+        )
     } else if addons.is_empty() {
         let body = Bytes::from(buffered_req_body.unwrap_or_default());
-        (full_body(body.clone()), Some(body))
+        (
+            full_body_with_trailers(body.clone(), buffered_req_trailers),
+            Some(body),
+        )
     } else {
         let mut s = single_chunk_stream(buffered_req_body.unwrap_or_default());
         for addon in &addons {
@@ -360,10 +412,17 @@ pub(crate) async fn forward_flow(
             }
         }
         if exceeded {
-            (stream_to_http_body(prepend_stream(collected, s)), None)
+            let shared = buffered_req_trailers.map(|t| Arc::new(std::sync::Mutex::new(Some(t))));
+            (
+                stream_to_http_body_with_trailers(prepend_stream(collected, s), shared, None),
+                None,
+            )
         } else {
             let body = Bytes::from(collected);
-            (full_body(body.clone()), Some(body))
+            (
+                full_body_with_trailers(body.clone(), buffered_req_trailers),
+                Some(body),
+            )
         }
     };
 
@@ -453,14 +512,23 @@ pub(crate) async fn forward_flow(
             .response
             .clone()
             .unwrap_or_else(|| FlowResponse::new(status_code, Headers::new()));
-        return build_client_response(&flow.request.method, resp, None, client_version);
+        return build_client_response(&flow.request.method, resp, None, None, None, client_version);
     }
 
-    // 7. Detect SSE (`Content-Type` contains `text/event-stream`).
-    let is_sse = flow
+    // 7. Detect SSE (`Content-Type` contains `text/event-stream`, ASCII case-insensitive),
+    // only when the response is allowed to carry a body (never for HEAD / 1xx / 204 / 304).
+    let effective_status = flow
         .response
         .as_ref()
-        .is_some_and(|r| r.header.get("Content-Type").contains("text/event-stream"));
+        .map_or(status_code, |r| r.status_code);
+    let body_allowed = !is_head && body_allowed_for_status(effective_status);
+    let is_sse = body_allowed
+        && flow.response.as_ref().is_some_and(|r| {
+            r.header
+                .get("Content-Type")
+                .to_ascii_lowercase()
+                .contains("text/event-stream")
+        });
     if is_sse {
         flow.stream = true;
         flow.sse = Some(Arc::new(SseData::new()));
@@ -470,43 +538,47 @@ pub(crate) async fn forward_flow(
     // 8. Buffer response body (unless stream) up to StreamLargeBodies (5 MiB).
     let upstream_body = proxy_res.into_body();
     let mut resp_stream: Option<BodyStream> = None;
+    let mut resp_stream_trailers: Option<SharedTrailers> = None;
 
-    if !flow.stream {
-        if is_head || !body_allowed_for_status(status_code) {
-            if let Some(resp) = flow.response.as_mut() {
-                resp.body = Some(Vec::new());
+    if !body_allowed {
+        flow.stream = false;
+        if let Some(resp) = flow.response.as_mut() {
+            resp.body = Some(Vec::new());
+        }
+        if let Some(bp) = &bp
+            && bp.response(&mut flow).await == Verdict::Drop
+        {
+            return dropped(&addons, &flow).await;
+        }
+        flow = run_response_hook(&addons, flow).await;
+    } else if !flow.stream {
+        match buffer_body_up_to_limit(upstream_body, core.stream_large_bodies).await {
+            Ok(BufferedOrStream::Buffered { body, trailers }) => {
+                if let Some(resp) = flow.response.as_mut() {
+                    resp.body = Some(body);
+                    resp.trailers = trailers.map(|t| Headers::from_http_headers(&t));
+                }
+                if let Some(bp) = &bp
+                    && bp.response(&mut flow).await == Verdict::Drop
+                {
+                    return dropped(&addons, &flow).await;
+                }
+                flow = run_response_hook(&addons, flow).await;
             }
-            if let Some(bp) = &bp
-                && bp.response(&mut flow).await == Verdict::Drop
-            {
-                return dropped(&addons, &flow).await;
+            Ok(BufferedOrStream::Streamed { stream, trailers }) => {
+                flow.stream = true;
+                resp_stream = Some(stream);
+                resp_stream_trailers = Some(trailers);
             }
-            flow = run_response_hook(&addons, flow).await;
-        } else {
-            match buffer_body_up_to_limit(upstream_body, core.stream_large_bodies).await {
-                Ok(BufferedOrStream::Buffered(buf)) => {
-                    if let Some(resp) = flow.response.as_mut() {
-                        resp.body = Some(buf);
-                    }
-                    if let Some(bp) = &bp
-                        && bp.response(&mut flow).await == Verdict::Drop
-                    {
-                        return dropped(&addons, &flow).await;
-                    }
-                    flow = run_response_hook(&addons, flow).await;
-                }
-                Ok(BufferedOrStream::Streamed(stream)) => {
-                    flow.stream = true;
-                    resp_stream = Some(stream);
-                }
-                Err(err) => {
-                    run_request_error(&addons, &flow, &err).await;
-                    return empty_response(StatusCode::BAD_GATEWAY);
-                }
+            Err(err) => {
+                run_request_error(&addons, &flow, &err).await;
+                return empty_response(StatusCode::BAD_GATEWAY);
             }
         }
     } else {
-        resp_stream = Some(incoming_to_stream(upstream_body));
+        let shared = new_shared_trailers();
+        resp_stream = Some(incoming_to_stream(upstream_body, Arc::clone(&shared)));
+        resp_stream_trailers = Some(shared);
     }
 
     // 9. Wrap SSE stream and apply StreamResponseModifier.
@@ -517,22 +589,31 @@ pub(crate) async fn forward_flow(
     let method = flow.request.method.clone();
     let flow = Arc::new(flow);
 
-    let final_stream = if let Some(mut s) = resp_stream {
+    let (final_stream, stream_done_guard) = if let Some(mut s) = resp_stream {
         if is_sse {
             s = Box::pin(SseBodyStream::new(s, Arc::clone(&flow), addons.clone()));
         }
         for addon in &addons {
             s = addon.stream_response_modifier(&flow, s);
         }
-        Some(s)
+        // Move FlowDoneGuard into the returned streaming body so `flow.done()` fires only when
+        // the stream actually ends or drops.
+        (Some(s), done_guard.take())
     } else {
         // A buffered response still runs `stream_response_modifier`, with an empty stream:
         // addons ignore it when `flow.stream` is false, and every response sees the hook.
         for addon in &addons {
             let _ = addon.stream_response_modifier(&flow, Box::pin(futures_util::stream::empty()));
         }
-        None
+        (None, None)
     };
 
-    build_client_response(&method, resp_meta, final_stream, client_version)
+    build_client_response(
+        &method,
+        resp_meta,
+        final_stream,
+        resp_stream_trailers,
+        stream_done_guard,
+        client_version,
+    )
 }

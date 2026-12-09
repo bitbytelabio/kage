@@ -116,6 +116,7 @@ pub fn connect_code(name: &str) -> Option<i32> {
 /// gRPC code inferred from the HTTP status when `grpc-status` is absent.
 fn code_from_http(status: u16) -> i32 {
     match status {
+        400 => 13,
         401 => 16,
         403 => 7,
         404 => 12,
@@ -204,14 +205,31 @@ pub async fn call(
             )
         }
     };
-    headers.extend(metadata.iter().cloned());
+    // Avoid duplicating protocol-owned headers when caller metadata specifies them.
+    for (k, v) in metadata {
+        headers.retain(|(existing, _)| {
+            !(existing.eq_ignore_ascii_case(k)
+                && matches!(
+                    existing.as_str(),
+                    "content-type"
+                        | "accept"
+                        | "grpc-timeout"
+                        | "x-grpc-web"
+                        | "connect-protocol-version"
+                        | "connect-timeout-ms"
+                ))
+        });
+        headers.push((k.clone(), v.clone()));
+    }
     let request = HttpRequest {
         method: "POST".into(),
         url: format!("{}{path}", base_url.trim_end_matches('/')),
         headers,
         body,
     };
-    let resp = conn.send(request.clone(), MAX_CALL_BODY).await?;
+    let resp = tokio::time::timeout(timeout, conn.send(request.clone(), MAX_CALL_BODY))
+        .await
+        .map_err(|_| "gRPC call timed out".to_owned())??;
     let body = resp.body;
     let mut out = CallResult {
         http_status: resp.status,
@@ -223,7 +241,7 @@ pub async fn call(
     };
     let content_type = first(&out.headers, "content-type")
         .unwrap_or_default()
-        .to_owned();
+        .to_ascii_lowercase();
     match wire {
         Wire::Connect => {
             if resp.status == 200 {
@@ -247,7 +265,9 @@ pub async fn call(
         }
         _ => {
             let grpc_body = content_type.starts_with("application/grpc");
-            let raw = if wire == Wire::GrpcWebText && grpc_body {
+            let raw = if wire == Wire::GrpcWebText
+                && content_type.starts_with("application/grpc-web-text")
+            {
                 frame::text_decode(&body)
             } else {
                 Ok(body.clone())

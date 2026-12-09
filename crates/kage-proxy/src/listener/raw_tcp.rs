@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use rusqlite::{ToSql, params};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tracing::error;
 
 use crate::error::{RawCaptureError, Result};
@@ -46,7 +46,8 @@ pub struct RawTcpStream {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        serialize_with = "ser_b64"
+        serialize_with = "ser_b64",
+        deserialize_with = "de_b64"
     )]
     pub c2s_preview: Vec<u8>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -54,15 +55,23 @@ pub struct RawTcpStream {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        serialize_with = "ser_b64"
+        serialize_with = "ser_b64",
+        deserialize_with = "de_b64"
     )]
     pub s2c_preview: Vec<u8>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub s2c_blob: String,
 }
 
-fn ser_b64<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+fn ser_b64<S: Serializer>(bytes: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
     s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn de_b64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>, D::Error> {
+    let s = String::deserialize(d)?;
+    base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -75,8 +84,8 @@ pub struct RawTcpFilter {
 
 impl Traffic {
     fn new_raw_tcp_stream_id(&self, started_ms: i64) -> String {
-        let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        format!("tcp-{started_ms}-{:04}", n.rem_euclid(10_000))
+        let n = (self.seq.fetch_add(1, Ordering::Relaxed) + 1) as u64;
+        format!("tcp-{started_ms}-{n:08x}")
     }
 
     pub(crate) fn spill_raw_dir(
@@ -130,10 +139,9 @@ impl Traffic {
             .unwrap_or(started_ms);
         let dur_ms = (ended_ms - started_ms).max(0);
 
+        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let (c2s_prev, c2s_blob) = self.spill_raw_dir(&rec.c2s_data, preview_bytes);
         let (s2c_prev, s2c_blob) = self.spill_raw_dir(&rec.s2c_data, preview_bytes);
-
-        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let id = self.new_raw_tcp_stream_id(started_ms);
         let trunc = i32::from(rec.truncated);
         let host = rec.host.trim().to_lowercase();

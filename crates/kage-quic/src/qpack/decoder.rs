@@ -109,9 +109,10 @@ enum Parse<T> {
 }
 
 fn int(buf: &[u8], pos: &mut usize, prefix: u8) -> Parse<u64> {
-    match take_int(buf, pos, prefix) {
-        Some(v) => Parse::Done(v),
-        None => Parse::Need,
+    match super::take_int_res(buf, pos, prefix) {
+        Ok(v) => Parse::Done(v),
+        Err(super::IntError::NeedMore) => Parse::Need,
+        Err(super::IntError::Overflow) => Parse::Bad("integer overflow"),
     }
 }
 
@@ -120,8 +121,10 @@ fn string(buf: &[u8], pos: &mut usize, prefix: u8) -> Parse<(Vec<u8>, bool)> {
         return Parse::Need;
     };
     let h = first & (1 << prefix) != 0;
-    let Some(len) = take_int(buf, pos, prefix) else {
-        return Parse::Need;
+    let len = match super::take_int_res(buf, pos, prefix) {
+        Ok(v) => v,
+        Err(super::IntError::NeedMore) => return Parse::Need,
+        Err(super::IntError::Overflow) => return Parse::Bad("string length overflow"),
     };
     let Ok(len) = usize::try_from(len) else {
         return Parse::Bad("string length");
@@ -360,6 +363,13 @@ impl Decoder {
     }
 
     async fn wait_for(&self, ric: u64) -> Result<(), DecodeError> {
+        struct BlockedGuard<'a>(&'a Decoder);
+        impl Drop for BlockedGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.lock();
+                st.blocked = st.blocked.saturating_sub(1);
+            }
+        }
         {
             let mut st = self.lock();
             if st.closed {
@@ -373,23 +383,22 @@ impl Decoder {
             }
             st.blocked += 1;
         }
-        let res = loop {
+        let _guard = BlockedGuard(self);
+        loop {
             let notified = self.inserted.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
                 let st = self.lock();
                 if st.closed {
-                    break Err(DecodeError::Closed);
+                    return Err(DecodeError::Closed);
                 }
                 if st.table.inserted >= ric {
-                    break Ok(());
+                    return Ok(());
                 }
             }
             notified.await;
-        };
-        self.lock().blocked -= 1;
-        res
+        }
     }
 
     fn lines(
@@ -551,5 +560,26 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         d.close();
         assert_eq!(w.await.expect("join"), Err(DecodeError::Closed));
+    }
+
+    #[tokio::test]
+    async fn cancelling_wait_for_releases_blocked_slot() {
+        let d = std::sync::Arc::new(Decoder::new(220, 1, None));
+        d.feed_encoder(&h("3fbd01")).expect("capacity");
+        // Drop a blocked decode future before the encoder insert arrives.
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            d.decode(0, &h("0200 80")),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        // The single blocked slot must be freed so another decode can wait and succeed.
+        let d2 = d.clone();
+        let waiter = tokio::spawn(async move { d2.decode(4, &h("0200 80")).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        d.feed_encoder(&h("c00f 7777 772e 6578 616d 706c 652e 636f 6d"))
+            .expect("insert");
+        let s = waiter.await.expect("join").expect("unblocked after cancel");
+        assert_eq!(pairs(&s), [p(":authority", "www.example.com")]);
     }
 }

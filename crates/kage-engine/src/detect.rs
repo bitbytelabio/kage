@@ -162,15 +162,23 @@ pub(crate) fn split_host_port(addr: &str) -> (&str, Option<&str>) {
     {
         let host = &rest[..end];
         let after = &rest[end + 1..];
-        if let Some(port) = after.strip_prefix(':') {
+        if after.is_empty() {
+            return (host, None);
+        }
+        if let Some(port) = after.strip_prefix(':')
+            && !port.is_empty()
+        {
             return (host, Some(port));
         }
-        return (host, None);
+        return (addr, None);
     }
     if let Some(idx) = addr.rfind(':')
         && !addr[..idx].contains(':')
     {
-        return (&addr[..idx], Some(&addr[idx + 1..]));
+        let port = &addr[idx + 1..];
+        if !port.is_empty() {
+            return (&addr[..idx], Some(port));
+        }
     }
     (addr, None)
 }

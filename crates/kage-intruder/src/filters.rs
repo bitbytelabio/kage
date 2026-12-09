@@ -139,12 +139,19 @@ impl Filters {
             return false;
         }
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        // Check every `unique_*` cap BEFORE mutating any counter so a rejected record does not
+        // consume quota on earlier `unique_*` attributes.
         for &(attr, instances) in &self.unique {
-            let count = seen.entry((attr, rec.status(), attr.of(rec))).or_insert(0);
-            *count += 1;
-            if *count > instances {
+            let count = seen
+                .get(&(attr, rec.status(), attr.of(rec)))
+                .copied()
+                .unwrap_or(0);
+            if count >= instances {
                 return false;
             }
+        }
+        for &(attr, _) in &self.unique {
+            *seen.entry((attr, rec.status(), attr.of(rec))).or_insert(0) += 1;
         }
         true
     }

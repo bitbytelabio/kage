@@ -219,3 +219,83 @@ async fn h3_client_against_kage_server() {
     assert!(spec.setting(0x06).is_some(), "h3 advertises MAX_FIELD_SECTION_SIZE: {spec:?}");
     assert_eq!(cap.first_fields.first().map(String::as_str), Some(":method"));
 }
+
+#[tokio::test]
+async fn server_rejects_authority_smuggling_path_and_accepts_options_star() {
+    let (ep, addr) = common::server_endpoint();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let seen_srv = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        let conn = ep.accept().await.expect("incoming").await.expect("handshake");
+        let mut sc = h3::accept(conn, h3::default_server_settings()).await.expect("accept");
+        while let Some(next) = sc.next_request().await {
+            let (req, respond) = next.expect("request");
+            seen_srv
+                .lock()
+                .unwrap()
+                .push((req.method().to_string(), req.uri().to_string()));
+            let _ = respond
+                .send(Response::builder().status(200).body(Empty::<Bytes>::new()).unwrap())
+                .await;
+        }
+    });
+
+    let conn = common::dial(addr).await;
+    let (sr, driver) = h3::handshake(conn.clone(), &ClientSpec::raw()).await.expect("handshake");
+    tokio::spawn(driver);
+
+    // 1. Send a raw HEADERS frame with `:path = "@evil.example/x"` — server must reject with reset.
+    let block = kage_quic::qpack::encode_fields(
+        &[
+            (b":method".to_vec(), b"GET".to_vec()),
+            (b":scheme".to_vec(), b"https".to_vec()),
+            (b":authority".to_vec(), b"localhost".to_vec()),
+            (b":path".to_vec(), b"@evil.example/x".to_vec()),
+        ],
+        false,
+    );
+    let (mut send, mut recv) = conn.open_bi().await.expect("open_bi");
+    let mut frame = Vec::new();
+    kage_quic::varint::put(&mut frame, 0x01);
+    kage_quic::varint::put(&mut frame, block.len() as u64);
+    frame.extend_from_slice(&block);
+    send.write_all(&frame).await.expect("write raw headers");
+    send.finish().expect("finish");
+    let res = recv.read_to_end(1024).await;
+    assert!(res.is_err(), "smuggled :path must be reset, got {res:?}");
+
+    // 2. OPTIONS * must be accepted and routed cleanly.
+    let block = kage_quic::qpack::encode_fields(
+        &[
+            (b":method".to_vec(), b"OPTIONS".to_vec()),
+            (b":scheme".to_vec(), b"https".to_vec()),
+            (b":authority".to_vec(), b"localhost".to_vec()),
+            (b":path".to_vec(), b"*".to_vec()),
+        ],
+        false,
+    );
+    let (mut send, mut recv) = conn.open_bi().await.expect("open_bi");
+    let mut frame = Vec::new();
+    kage_quic::varint::put(&mut frame, 0x01);
+    kage_quic::varint::put(&mut frame, block.len() as u64);
+    frame.extend_from_slice(&block);
+    send.write_all(&frame).await.expect("write OPTIONS *");
+    send.finish().expect("finish");
+    let reply = recv.read_to_end(1024).await.expect("OPTIONS * response");
+    assert!(!reply.is_empty());
+
+    // Normal GET still works and only OPTIONS * + GET reached handler.
+    let resp = sr
+        .send(Request::get("https://localhost/ok").body(Empty::<Bytes>::new()).unwrap())
+        .await
+        .expect("GET /ok");
+    assert_eq!(resp.status(), 200);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            ("OPTIONS".to_owned(), "*".to_owned()),
+            ("GET".to_owned(), "https://localhost/ok".to_owned()),
+        ]
+    );
+}

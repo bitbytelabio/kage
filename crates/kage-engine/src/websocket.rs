@@ -37,11 +37,11 @@ use crate::upstream::{
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// Unrestricted WebSocketConfig matching gorilla/websocket's default (no message/frame cap).
+/// Bounded WebSocketConfig (64 MiB message / 16 MiB frame) to prevent single-frame OOM.
 pub(crate) fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default()
-        .max_message_size(None)
-        .max_frame_size(None)
+        .max_message_size(Some(64 << 20))
+        .max_frame_size(Some(16 << 20))
 }
 
 /// Computes `Sec-WebSocket-Accept` from a client `Sec-WebSocket-Key`.
@@ -53,7 +53,8 @@ pub(crate) fn ws_accept_key(client_key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(sha1.as_ref())
 }
 
-/// Strips WebSocket handshake headers and `Host` before forwarding on `wss://`.
+/// Strips WebSocket handshake framing headers and `Host` before forwarding on `wss://`,
+/// while preserving `Sec-WebSocket-Protocol` so subprotocol negotiation succeeds.
 pub(crate) fn clone_header_without_ws_handshake(h: &Headers) -> Headers {
     let mut out = Headers::new();
     for (k, vs) in h.iter() {
@@ -64,13 +65,29 @@ pub(crate) fn clone_header_without_ws_handshake(h: &Headers) -> Headers {
                 | "Sec-Websocket-Key"
                 | "Sec-Websocket-Version"
                 | "Sec-Websocket-Extensions"
-                | "Sec-Websocket-Protocol"
                 | "Host"
         ) {
             continue;
         }
         for v in vs {
             out.add(k, v.clone());
+        }
+    }
+    out
+}
+
+/// Extracts negotiable/session response headers (`Sec-WebSocket-Protocol`, `Set-Cookie`) from an
+/// upstream WebSocket `101 Switching Protocols` response to echo back to the client.
+fn extract_101_forward_headers(
+    resp: &tokio_tungstenite::tungstenite::handshake::client::Response,
+) -> Vec<(http::header::HeaderName, http::header::HeaderValue)> {
+    let mut out = Vec::new();
+    for (name, val) in resp.headers() {
+        let lower = name.as_str();
+        if lower.eq_ignore_ascii_case("sec-websocket-protocol")
+            || lower.eq_ignore_ascii_case("set-cookie")
+        {
+            out.push((name.clone(), val.clone()));
         }
     }
     out
@@ -124,22 +141,46 @@ where
         .map(|(_, v)| v.as_str())
         .ok_or_else(|| ProxyError::WebSocket("missing Sec-WebSocket-Key".to_owned()))?;
 
-    let server_url = format!("ws://{host}{}", head.target);
-    let upstream_req = server_url
+    let target_path = if head.target.contains("://") {
+        head.target
+            .parse::<Uri>()
+            .ok()
+            .and_then(|u| u.path_and_query().map(|pq| pq.as_str().to_owned()))
+            .unwrap_or_else(|| "/".to_owned())
+    } else {
+        head.target.clone()
+    };
+    let server_url = format!("ws://{host}{target_path}");
+    let mut upstream_req = server_url
         .into_client_request()
         .map_err(|e| ProxyError::WebSocket(format!("build upstream ws request: {e}")))?;
+    // Forward requested subprotocol(s) so RFC 6455 subprotocol negotiation succeeds.
+    for (k, v) in &head.headers {
+        if k.eq_ignore_ascii_case("sec-websocket-protocol")
+            && let Ok(val) = http::header::HeaderValue::from_str(v)
+        {
+            upstream_req
+                .headers_mut()
+                .append(http::header::SEC_WEBSOCKET_PROTOCOL, val);
+        }
+    }
 
-    // Plain ws via CONNECT: forward NO client headers.
-    let (server_ws, _resp) =
+    let (server_ws, resp) =
         tokio_tungstenite::client_async_with_config(upstream_req, server_conn, Some(ws_config()))
             .await
             .map_err(|e| ProxyError::WebSocket(format!("dial upstream ws: {e}")))?;
 
-    // Write exact 101 Switching Protocols response (matching gorilla/websocket & proxy.test.mjs).
+    // Write 101 Switching Protocols response, preserving negotiated subprotocol and cookies.
     let accept = ws_accept_key(sec_key);
-    let reply = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    let mut reply = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n"
     );
+    for (name, val) in extract_101_forward_headers(&resp) {
+        if let Ok(v) = val.to_str() {
+            reply.push_str(&format!("{}: {v}\r\n", canonical_key(name.as_str())));
+        }
+    }
+    reply.push_str("\r\n");
     client_conn
         .write_all(reply.as_bytes())
         .await
@@ -168,16 +209,41 @@ where
 /// the upstream WebSocket stream plus the `Sec-WebSocket-Accept` value for the client 101 reply.
 pub(crate) async fn dial_upstream_wss(
     req: &FlowRequest,
+    connect_authority: &str,
     conn_ctx: &Arc<ConnContext>,
     upstream_proxy_url: Option<&url::Url>,
     core: &ProxyCore,
     addons: &[Arc<dyn Addon>],
-) -> Result<(WebSocketStream<BoxUpstreamIo>, String, Uri), ProxyError> {
-    let host_str = if !req.raw.host.is_empty() {
-        req.raw.host.clone()
+) -> Result<
+    (
+        WebSocketStream<BoxUpstreamIo>,
+        String,
+        Uri,
+        Vec<(http::header::HeaderName, http::header::HeaderValue)>,
+    ),
+    ProxyError,
+> {
+    let sec_key = req.header.get("Sec-WebSocket-Key");
+    if sec_key.trim().is_empty() {
+        return Err(ProxyError::WebSocket("missing Sec-WebSocket-Key".to_owned()));
+    }
+    // Prefer req.url authority (honoring addon rewrites); if the host matches CONNECT authority
+    // without an explicit port while CONNECT specified a non-default port, retain CONNECT's port.
+    let url_host_port = uri_host_port(&req.url);
+    let mut host_str = if !url_host_port.is_empty() {
+        url_host_port.to_owned()
     } else {
-        uri_host_port(&req.url).to_owned()
+        req.raw.host.clone()
     };
+    let (h, p) = split_host_port(&host_str);
+    if p.is_none() {
+        let (ch, cp) = split_host_port(connect_authority);
+        if let Some(cp) = cp
+            && h.eq_ignore_ascii_case(ch)
+        {
+            host_str = crate::detect::join_host_port(h, cp);
+        }
+    }
     let req_uri = req.url.path_and_query().map_or("/", PathAndQuery::as_str);
     let server_url_str = format!("wss://{host_str}{req_uri}");
     let parsed_url = server_url_str
@@ -224,14 +290,14 @@ pub(crate) async fn dial_upstream_wss(
         }
     }
 
-    let (server_ws, _resp) =
+    let (server_ws, resp) =
         tokio_tungstenite::client_async_with_config(ws_req, tls_conn, Some(ws_config()))
             .await
             .map_err(|e| ProxyError::WebSocket(format!("dial wss upstream: {e}")))?;
 
-    let sec_key = req.header.get("Sec-WebSocket-Key");
     let accept = ws_accept_key(&sec_key);
-    Ok((server_ws, accept, parsed_url))
+    let extra_101 = extract_101_forward_headers(&resp);
+    Ok((server_ws, accept, parsed_url, extra_101))
 }
 
 /// TLS for an upstream `wss://` dial: the client's mirrored fingerprint (ALPN `http/1.1`, as
@@ -345,31 +411,39 @@ where
     let (server_sink, mut server_stream) = server_ws.split();
     let client_sink = Arc::new(tokio::sync::Mutex::new(client_sink));
     let server_sink = Arc::new(tokio::sync::Mutex::new(server_sink));
+    // Serializes `add_message` + addon `websocket_message` hook across c2s/s2c so addons
+    // observe messages in strict order and cannot race mutations across directions.
+    let hook_lock = Arc::new(tokio::sync::Mutex::new(()));
 
     let c2s_flow = Arc::clone(&flow);
     let c2s_addons = addons.clone();
     let c2s_client_sink = Arc::clone(&client_sink);
     let c2s_server_sink = Arc::clone(&server_sink);
+    let c2s_hook_lock = Arc::clone(&hook_lock);
 
     let c2s = async move {
         while let Some(item) = client_stream.next().await {
             match item {
                 Ok(Message::Text(text)) => {
-                    let bytes = text.as_bytes().to_vec();
-                    let idx = c2s_flow
-                        .websocket
-                        .as_ref()
-                        .map(|ws| ws.add_message(1, bytes, true));
-                    run_ws_hook_blocking(&c2s_addons, Arc::clone(&c2s_flow), WsHook::Message).await;
-                    let out = match (idx, &c2s_flow.websocket) {
-                        (Some(i), Some(ws)) => match ws.message_content(i) {
-                            Some(mutated) => match String::from_utf8(mutated) {
-                                Ok(s) => Message::Text(s.into()),
-                                Err(e) => Message::Binary(e.into_bytes().into()),
+                    let out = {
+                        let _h = c2s_hook_lock.lock().await;
+                        let bytes = text.as_bytes().to_vec();
+                        let idx = c2s_flow
+                            .websocket
+                            .as_ref()
+                            .map(|ws| ws.add_message(1, bytes, true));
+                        run_ws_hook_blocking(&c2s_addons, Arc::clone(&c2s_flow), WsHook::Message)
+                            .await;
+                        match (idx, &c2s_flow.websocket) {
+                            (Some(i), Some(ws)) => match ws.message_content(i) {
+                                Some(mutated) => match String::from_utf8(mutated) {
+                                    Ok(s) => Message::Text(s.into()),
+                                    Err(e) => Message::Binary(e.into_bytes().into()),
+                                },
+                                None => Message::Text(text),
                             },
-                            None => Message::Text(text),
-                        },
-                        _ => Message::Text(text),
+                            _ => Message::Text(text),
+                        }
                     };
                     let mut sink = c2s_server_sink.lock().await;
                     if sink.send(out).await.is_err() {
@@ -377,18 +451,22 @@ where
                     }
                 }
                 Ok(Message::Binary(bin)) => {
-                    let bytes = bin.to_vec();
-                    let idx = c2s_flow
-                        .websocket
-                        .as_ref()
-                        .map(|ws| ws.add_message(2, bytes, true));
-                    run_ws_hook_blocking(&c2s_addons, Arc::clone(&c2s_flow), WsHook::Message).await;
-                    let out = match (idx, &c2s_flow.websocket) {
-                        (Some(i), Some(ws)) => match ws.message_content(i) {
-                            Some(mutated) => Message::Binary(mutated.into()),
-                            None => Message::Binary(bin),
-                        },
-                        _ => Message::Binary(bin),
+                    let out = {
+                        let _h = c2s_hook_lock.lock().await;
+                        let bytes = bin.to_vec();
+                        let idx = c2s_flow
+                            .websocket
+                            .as_ref()
+                            .map(|ws| ws.add_message(2, bytes, true));
+                        run_ws_hook_blocking(&c2s_addons, Arc::clone(&c2s_flow), WsHook::Message)
+                            .await;
+                        match (idx, &c2s_flow.websocket) {
+                            (Some(i), Some(ws)) => match ws.message_content(i) {
+                                Some(mutated) => Message::Binary(mutated.into()),
+                                None => Message::Binary(bin),
+                            },
+                            _ => Message::Binary(bin),
+                        }
                     };
                     let mut sink = c2s_server_sink.lock().await;
                     if sink.send(out).await.is_err() {
@@ -401,16 +479,22 @@ where
                     let _ = sink.send(Message::Pong(payload)).await;
                 }
                 Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
-                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(Message::Close(cf)) => {
+                    // Flush tungstenite's queued RFC 6455 Close reply back to the client.
+                    {
+                        let mut csink = c2s_client_sink.lock().await;
+                        let _ = csink.flush().await;
+                    }
+                    let mut ssink = c2s_server_sink.lock().await;
+                    let _ = ssink.send(Message::Close(forwardable_close(cf))).await;
+                    let _ = ssink.flush().await;
+                    return;
+                }
+                Err(_) => break,
             }
         }
         let mut sink = c2s_server_sink.lock().await;
-        let _ = sink
-            .send(Message::Close(Some(CloseFrame {
-                code: CloseCode::Normal,
-                reason: "".into(),
-            })))
-            .await;
+        let _ = sink.send(Message::Close(None)).await;
         let _ = sink.close().await;
     };
 
@@ -418,26 +502,31 @@ where
     let s2c_addons = addons.clone();
     let s2c_client_sink = Arc::clone(&client_sink);
     let s2c_server_sink = Arc::clone(&server_sink);
+    let s2c_hook_lock = Arc::clone(&hook_lock);
 
     let s2c = async move {
         while let Some(item) = server_stream.next().await {
             match item {
                 Ok(Message::Text(text)) => {
-                    let bytes = text.as_bytes().to_vec();
-                    let idx = s2c_flow
-                        .websocket
-                        .as_ref()
-                        .map(|ws| ws.add_message(1, bytes, false));
-                    run_ws_hook_blocking(&s2c_addons, Arc::clone(&s2c_flow), WsHook::Message).await;
-                    let out = match (idx, &s2c_flow.websocket) {
-                        (Some(i), Some(ws)) => match ws.message_content(i) {
-                            Some(mutated) => match String::from_utf8(mutated) {
-                                Ok(s) => Message::Text(s.into()),
-                                Err(e) => Message::Binary(e.into_bytes().into()),
+                    let out = {
+                        let _h = s2c_hook_lock.lock().await;
+                        let bytes = text.as_bytes().to_vec();
+                        let idx = s2c_flow
+                            .websocket
+                            .as_ref()
+                            .map(|ws| ws.add_message(1, bytes, false));
+                        run_ws_hook_blocking(&s2c_addons, Arc::clone(&s2c_flow), WsHook::Message)
+                            .await;
+                        match (idx, &s2c_flow.websocket) {
+                            (Some(i), Some(ws)) => match ws.message_content(i) {
+                                Some(mutated) => match String::from_utf8(mutated) {
+                                    Ok(s) => Message::Text(s.into()),
+                                    Err(e) => Message::Binary(e.into_bytes().into()),
+                                },
+                                None => Message::Text(text),
                             },
-                            None => Message::Text(text),
-                        },
-                        _ => Message::Text(text),
+                            _ => Message::Text(text),
+                        }
                     };
                     let mut sink = s2c_client_sink.lock().await;
                     if sink.send(out).await.is_err() {
@@ -445,18 +534,22 @@ where
                     }
                 }
                 Ok(Message::Binary(bin)) => {
-                    let bytes = bin.to_vec();
-                    let idx = s2c_flow
-                        .websocket
-                        .as_ref()
-                        .map(|ws| ws.add_message(2, bytes, false));
-                    run_ws_hook_blocking(&s2c_addons, Arc::clone(&s2c_flow), WsHook::Message).await;
-                    let out = match (idx, &s2c_flow.websocket) {
-                        (Some(i), Some(ws)) => match ws.message_content(i) {
-                            Some(mutated) => Message::Binary(mutated.into()),
-                            None => Message::Binary(bin),
-                        },
-                        _ => Message::Binary(bin),
+                    let out = {
+                        let _h = s2c_hook_lock.lock().await;
+                        let bytes = bin.to_vec();
+                        let idx = s2c_flow
+                            .websocket
+                            .as_ref()
+                            .map(|ws| ws.add_message(2, bytes, false));
+                        run_ws_hook_blocking(&s2c_addons, Arc::clone(&s2c_flow), WsHook::Message)
+                            .await;
+                        match (idx, &s2c_flow.websocket) {
+                            (Some(i), Some(ws)) => match ws.message_content(i) {
+                                Some(mutated) => Message::Binary(mutated.into()),
+                                None => Message::Binary(bin),
+                            },
+                            _ => Message::Binary(bin),
+                        }
                     };
                     let mut sink = s2c_client_sink.lock().await;
                     if sink.send(out).await.is_err() {
@@ -468,26 +561,51 @@ where
                     let _ = sink.send(Message::Pong(payload)).await;
                 }
                 Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
-                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(Message::Close(cf)) => {
+                    // Flush tungstenite's queued RFC 6455 Close reply back to the server.
+                    {
+                        let mut ssink = s2c_server_sink.lock().await;
+                        let _ = ssink.flush().await;
+                    }
+                    let mut csink = s2c_client_sink.lock().await;
+                    let _ = csink.send(Message::Close(forwardable_close(cf))).await;
+                    let _ = csink.flush().await;
+                    return;
+                }
+                Err(_) => break,
             }
         }
         let mut sink = s2c_client_sink.lock().await;
-        let _ = sink
-            .send(Message::Close(Some(CloseFrame {
-                code: CloseCode::Normal,
-                reason: "".into(),
-            })))
-            .await;
+        let _ = sink.send(Message::Close(None)).await;
         let _ = sink.close().await;
     };
 
+    // Once one side finishes, allow a brief drain window for the peer's remaining in-flight
+    // frames and Close reply before closing the bridge.
+    let mut c2s = std::pin::pin!(c2s);
+    let mut s2c = std::pin::pin!(s2c);
     tokio::select! {
-        _ = c2s => {}
-        _ = s2c => {}
+        _ = &mut c2s => {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut s2c).await;
+        }
+        _ = &mut s2c => {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut c2s).await;
+        }
     }
 
     run_ws_hook_blocking(&addons, flow, WsHook::End).await;
     Ok(())
+}
+
+/// Drops non-wire RFC 6455 close status codes (1005/1006/1015) so tungstenite never rejects the
+/// forwarded Close frame.
+fn forwardable_close(cf: Option<CloseFrame>) -> Option<CloseFrame> {
+    cf.filter(|f| {
+        !matches!(
+            f.code,
+            CloseCode::Status | CloseCode::Abnormal | CloseCode::Tls
+        )
+    })
 }
 
 /// Helper to build `UpstreamRequestInfo` for a WSS request.

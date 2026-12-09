@@ -35,9 +35,7 @@ pub(crate) fn translate(core: &Arc<EngineCore>, job: Job) -> Option<(Job, H2Requ
     match to_h2(&job.bytes, &core.cfg.endpoint, job.kettled) {
         Ok(r) => Some((job, r)),
         Err(e) => {
-            let mut job = job;
-            job.attempts = u32::MAX;
-            core.retry_or_fail(job, e);
+            core.fail_permanently(job, e);
             None
         }
     }
@@ -61,6 +59,10 @@ pub(crate) async fn complete(
 ) -> bool {
     match tokio::time::timeout(core.cfg.timeout, recv.read(MAX_RESPONSE)).await {
         Ok(Ok(r)) => {
+            if r.truncated {
+                core.fail_permanently(job, "Response too large - 10mb max".to_owned());
+                return false;
+            }
             let fields: Vec<(Vec<u8>, Vec<u8>)> = r
                 .headers
                 .into_iter()
@@ -110,10 +112,14 @@ async fn exchange(core: Arc<EngineCore>, conn_id: String, raw: RawStream, job: J
     match tokio::time::timeout(core.cfg.timeout, write).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
+            let _ = send.reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
             core.retry_or_fail(job, format!("write: {e}"));
             return false;
         }
         Err(_) => {
+            // Reset before dropping SendStream so quinn does not emit a truncated-DATA FIN
+            // (which would trigger connection-level H3_FRAME_ERROR).
+            let _ = send.reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
             core.retry_or_fail(job, "write timed out".to_owned());
             return false;
         }
@@ -140,8 +146,14 @@ async fn run(core: Arc<EngineCore>) {
         };
         let mut held = Some(job);
         let mut tasks = JoinSet::new();
+        let mut answered = 0usize;
         let mut opened = 0;
         while opened < per_conn {
+            while let Some(done) = tasks.try_join_next() {
+                if done.unwrap_or(false) {
+                    answered += 1;
+                }
+            }
             let job = match held.take() {
                 Some(job) => job,
                 None => match core.queue.next_job(&core.cancel).await {
@@ -150,7 +162,11 @@ async fn run(core: Arc<EngineCore>) {
                 },
             };
             if sender.is_closed() {
-                core.retry_or_fail(job, "connection closed".to_owned());
+                if opened > 0 {
+                    core.requeue(job);
+                } else {
+                    core.retry_or_fail(job, "connection closed".to_owned());
+                }
                 break;
             }
             let raw = match tokio::time::timeout(core.cfg.timeout, sender.open_raw()).await {
@@ -167,7 +183,6 @@ async fn run(core: Arc<EngineCore>) {
             opened += 1;
             tasks.spawn(exchange(Arc::clone(&core), conn_id.clone(), raw, job));
         }
-        let mut answered = 0;
         while let Some(done) = tasks.join_next().await {
             if done.unwrap_or(false) {
                 answered += 1;

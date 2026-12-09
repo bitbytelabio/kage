@@ -177,7 +177,10 @@ async fn unknown_example_fails() {
     let out = kage(&["intruder".as_ref(), "--example".as_ref(), "nope".as_ref()]).await;
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("available: basic"), "{stderr}");
+    assert!(
+        stderr.contains("available:") && stderr.contains("basic"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -318,7 +318,8 @@ async fn serve_transparent(srv: Arc<TransparentServer>, listener: TcpListener) {
                             return;
                         }
                         error!(err = %err, "[traffic/transparent] transparent proxy accept error");
-                        return;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
                     }
                 };
                 let srv_conn = Arc::clone(&srv);

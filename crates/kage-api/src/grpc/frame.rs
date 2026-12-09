@@ -23,21 +23,28 @@ fn split(body: &[u8], partial: bool) -> Result<Vec<(u8, &[u8])>, String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < body.len() {
-        let Some(h) = body.get(i..i + HEADER) else {
+        let Some(h) = i.checked_add(HEADER).and_then(|end| body.get(i..end)) else {
             if partial {
                 break;
             }
             return Err("truncated gRPC frame".into());
         };
         let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
-        let Some(payload) = body.get(i + HEADER..i + HEADER + len) else {
+        let payload_start = i + HEADER;
+        let Some(payload_end) = payload_start.checked_add(len) else {
+            if partial {
+                break;
+            }
+            return Err("truncated gRPC frame".into());
+        };
+        let Some(payload) = body.get(payload_start..payload_end) else {
             if partial {
                 break;
             }
             return Err("truncated gRPC frame".into());
         };
         out.push((h[0], payload));
-        i += HEADER + len;
+        i = payload_end;
     }
     Ok(out)
 }
@@ -46,14 +53,20 @@ fn split(body: &[u8], partial: bool) -> Result<Vec<(u8, &[u8])>, String> {
 pub fn is_framed(raw: &[u8]) -> bool {
     let mut i = 0;
     while i < raw.len() {
-        let Some(h) = raw.get(i..i + HEADER) else {
+        let Some(h) = i.checked_add(HEADER).and_then(|end| raw.get(i..end)) else {
             return false;
         };
         if h[0] != 0x00 && h[0] != 0x80 {
             return false;
         }
         let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
-        i += HEADER + len;
+        let Some(next) = i.checked_add(HEADER).and_then(|s| s.checked_add(len)) else {
+            return false;
+        };
+        if next > raw.len() {
+            return false;
+        }
+        i = next;
     }
     i == raw.len() && !raw.is_empty()
 }
@@ -87,11 +100,12 @@ fn decode_frames_with(body: &[u8], partial: bool) -> Result<Frames, String> {
     Ok((msgs, trailers))
 }
 
-/// Parses `name:value\r\n` lines of a gRPC-Web trailer frame.
+/// Parses `name:value\r\n` (or `\n`) lines of a gRPC-Web trailer frame.
 pub fn parse_trailer_block(payload: &[u8]) -> Vec<(String, String)> {
     String::from_utf8_lossy(payload)
-        .split("\r\n")
+        .split('\n')
         .filter_map(|line| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
             let (k, v) = line.split_once(':')?;
             let k = k.trim();
             (!k.is_empty()).then(|| (k.to_ascii_lowercase(), v.trim_start().to_owned()))

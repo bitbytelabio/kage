@@ -369,6 +369,11 @@ fn replace_is_bounded_by_max_expansion() {
         Some(MAX_EXPANSION)
     );
     assert!(engine_expand(&re, &src, &"b".repeat(1025)).is_none());
+    // Single-match massive $0 repetition must abort immediately before allocating beyond cap.
+    let re_all = Regex::new("(?s).+").unwrap();
+    let big_src = vec![b'x'; 64 * 1024];
+    let bomb = "$0".repeat(32_768);
+    assert!(engine_expand(&re_all, &big_src, &bomb).is_none());
     assert_eq!(
         engine_expand(&re, b"xax", "[$0]").as_deref(),
         Some(&b"x[a]x"[..])

@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -24,6 +24,7 @@ struct ClientShared {
     huffman: bool,
     decoder: Arc<Decoder>,
     goaway: AtomicBool,
+    closed: AtomicBool,
     priority_update: Option<String>,
     control: tokio::sync::Mutex<Option<SendStream>>,
     // Critical streams stay open for the connection's lifetime: dropping them would finish them.
@@ -144,6 +145,7 @@ pub async fn handshake(
         huffman: spec.huffman,
         decoder: decoder.clone(),
         goaway: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
         priority_update: spec.priority_update.clone(),
         control: tokio::sync::Mutex::new(control),
         _streams: Mutex::new(streams),
@@ -159,17 +161,35 @@ async fn drive(
     decoder_stream: SendStream,
     shared: std::sync::Weak<ClientShared>,
 ) -> Result<(), H3Error> {
+    let seen_uni = Arc::new(AtomicU8::new(0));
     let accept = async {
         loop {
             let recv = conn.accept_uni().await?;
-            tokio::spawn(peer_uni(conn.clone(), recv, decoder.clone(), shared.clone()));
+            tokio::spawn(peer_uni(
+                conn.clone(),
+                recv,
+                decoder.clone(),
+                shared.clone(),
+                Arc::clone(&seen_uni),
+            ));
         }
     };
-    let res: Result<(), H3Error> = tokio::select! {
-        r = super::decoder_writer(&decoder, decoder_stream) => r,
-        r = accept => r,
+    let (res, from_decoder_writer) = tokio::select! {
+        r = super::decoder_writer(&decoder, decoder_stream) => (r, true),
+        r = accept => (r, false),
     };
+    if let Some(s) = shared.upgrade() {
+        s.closed.store(true, Ordering::Release);
+    }
     decoder.close();
+    if from_decoder_writer && res.is_err() && conn.close_reason().is_none() {
+        // RFC 9204 §4.2: failure/closure of our critical QPACK decoder stream must close the
+        // connection so pooled callers redial instead of hitting DecodeError::Closed forever.
+        conn.close(
+            frame::code(frame::H3_CLOSED_CRITICAL_STREAM),
+            b"qpack decoder stream closed",
+        );
+    }
     match res {
         Err(H3Error::Connection(
             quinn::ConnectionError::LocallyClosed | quinn::ConnectionError::ApplicationClosed(_),
@@ -189,14 +209,25 @@ async fn peer_uni(
     recv: quinn::RecvStream,
     decoder: Arc<Decoder>,
     shared: std::sync::Weak<ClientShared>,
+    seen_uni: Arc<AtomicU8>,
 ) {
     let mut reader = StreamReader::new(recv);
     let res = async {
         let Some(ty) = reader.varint().await? else {
             return Ok(());
         };
+        let claim = |bit: u8, name: &str| -> Result<(), H3Error> {
+            if seen_uni.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+                return Err(H3Error::protocol(
+                    frame::H3_STREAM_CREATION_ERROR,
+                    format!("duplicate {name} stream"),
+                ));
+            }
+            Ok(())
+        };
         match ty {
             frame::STREAM_CONTROL => {
+                claim(1 << 0, "control")?;
                 control_stream(&mut reader, &shared).await?;
                 Err(H3Error::protocol(
                     frame::H3_CLOSED_CRITICAL_STREAM,
@@ -204,6 +235,7 @@ async fn peer_uni(
                 ))
             }
             frame::STREAM_QPACK_ENCODER => {
+                claim(1 << 1, "qpack encoder")?;
                 while let Some(chunk) = reader.raw(64 * 1024).await? {
                     decoder.feed_encoder(&chunk)?;
                 }
@@ -213,8 +245,12 @@ async fn peer_uni(
                 ))
             }
             frame::STREAM_QPACK_DECODER => {
+                claim(1 << 2, "qpack decoder")?;
                 while reader.raw(64 * 1024).await?.is_some() {}
-                Ok(())
+                Err(H3Error::protocol(
+                    frame::H3_CLOSED_CRITICAL_STREAM,
+                    "qpack decoder stream closed",
+                ))
             }
             frame::STREAM_PUSH => Err(H3Error::protocol(
                 frame::H3_ID_ERROR,
@@ -354,6 +390,13 @@ impl ResponseReader {
                     out.headers.extend(s.fields.iter().map(|(n, v)| lossy(n, v)));
                     break;
                 }
+                frame::PUSH_PROMISE | frame::SETTINGS | frame::GOAWAY | frame::MAX_PUSH_ID
+                | frame::CANCEL_PUSH => {
+                    return Err(H3Error::protocol(
+                        frame::H3_FRAME_UNEXPECTED,
+                        format!("frame 0x{ty:x} on a request stream"),
+                    ));
+                }
                 _ => self.reader.skip(len).await?,
             }
         }
@@ -390,11 +433,28 @@ async fn read_head(
                 let mut fields = Vec::with_capacity(section.fields.len());
                 for (n, v) in section.fields {
                     if n == b":status" {
+                        if status.is_some() || !fields.is_empty() {
+                            return Err(H3Error::protocol(
+                                frame::H3_MESSAGE_ERROR,
+                                "duplicate or late :status pseudo-header",
+                            ));
+                        }
                         status = StatusCode::from_bytes(&v).ok();
+                        if status.is_none() {
+                            return Err(H3Error::protocol(
+                                frame::H3_MESSAGE_ERROR,
+                                "invalid :status pseudo-header",
+                            ));
+                        }
                     } else if n.first() == Some(&b':') {
                         return Err(H3Error::protocol(
                             frame::H3_MESSAGE_ERROR,
                             "unexpected pseudo-header in a response",
+                        ));
+                    } else if n.iter().any(u8::is_ascii_uppercase) {
+                        return Err(H3Error::protocol(
+                            frame::H3_MESSAGE_ERROR,
+                            "uppercase header name in HTTP/3 response",
                         ));
                     } else {
                         fields.push((n, v));
@@ -408,10 +468,11 @@ async fn read_head(
                 }
                 return Ok((status, fields));
             }
-            frame::DATA => {
+            frame::DATA | frame::PUSH_PROMISE | frame::SETTINGS | frame::GOAWAY
+            | frame::MAX_PUSH_ID | frame::CANCEL_PUSH => {
                 return Err(H3Error::protocol(
                     frame::H3_FRAME_UNEXPECTED,
-                    "DATA before response headers",
+                    format!("unexpected frame 0x{ty:x} before response headers"),
                 ));
             }
             _ => reader.skip(len).await?,
@@ -422,7 +483,9 @@ async fn read_head(
 impl SendRequest {
     /// The connection is closed or the server sent GOAWAY.
     pub fn is_closed(&self) -> bool {
-        self.inner.conn.close_reason().is_some() || self.inner.goaway.load(Ordering::Acquire)
+        self.inner.conn.close_reason().is_some()
+            || self.inner.goaway.load(Ordering::Acquire)
+            || self.inner.closed.load(Ordering::Acquire)
     }
 
     /// The underlying QUIC connection.
@@ -472,8 +535,8 @@ impl SendRequest {
     /// Sends a request and returns the response head with a streaming body.
     pub async fn send<B>(&self, req: Request<B>) -> Result<Response<RecvBody>, H3Error>
     where
-        B: http_body::Body<Data = Bytes>,
-        B::Error: std::fmt::Display,
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: std::fmt::Display + Send,
     {
         let (parts, req_body) = req.into_parts();
         let fields = self.request_fields(&parts);
@@ -491,8 +554,17 @@ impl SendRequest {
         }
         let block = qpack::encode_fields(&fields, self.inner.huffman);
         send.write_all(&frame::frame(frame::HEADERS, &block)).await?;
-        body::send_body(&mut send, req_body, self.inner.huffman).await?;
-        send.finish()?;
+        // Drive the request body concurrently with reading response headers so early server
+        // responses (e.g. 401/413 + STOP_SENDING) are never lost and full-duplex streams cannot
+        // deadlock on flow-control windows.
+        let huffman = self.inner.huffman;
+        tokio::spawn(async move {
+            if body::send_body(&mut send, req_body, huffman).await.is_ok() {
+                let _ = send.finish();
+            } else {
+                let _ = send.reset(frame::code(frame::H3_REQUEST_CANCELLED));
+            }
+        });
         let mut reader = StreamReader::new(recv);
         let (status, head) = read_head(&mut reader, &self.inner.decoder, stream_id).await?;
         let mut builder = Response::builder().status(status).version(http::Version::HTTP_3);

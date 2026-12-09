@@ -17,7 +17,6 @@ use kage_quic::h3;
 use kage_quic::quic::{self, InitialParser, InitialStatus};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use tracing::debug;
@@ -31,8 +30,8 @@ use crate::entry::{
 use crate::error::ProxyError;
 use crate::flow::Headers;
 use crate::forward::{
-    H2DialFn, H2Upstream, H3DialFn, H3Upstream, HyperH2Sender, ProxyCore, RecvBody,
-    UpstreamTransport, forward_flow, hyper_h2, spawn_upstream_conn,
+    H1DialFn, H1Upstream, H2DialFn, H2Upstream, H3DialFn, H3Upstream, HyperH2Sender, ProxyCore,
+    RecvBody, UpstreamTransport, forward_flow, hyper_h2, spawn_upstream_conn,
 };
 use crate::upstream::{UpstreamRequestInfo, build_upstream_tls_config, server_name_for_upstream};
 
@@ -203,13 +202,20 @@ impl Proxy {
                 return QuicOutcome::Handled;
             }
         };
-        let quic_dial: Option<tokio::task::JoinHandle<Result<quinn::Connection, ProxyError>>> =
-            if proxy_url.is_none() {
-                let dialer = UpstreamQuic::new(&core, &conn_ctx, &host, &resolve);
-                Some(tokio::spawn(async move { dialer.connect().await }))
-            } else {
-                None
-            };
+        struct AbortHandle<T>(Option<tokio::task::JoinHandle<T>>);
+        impl<T> Drop for AbortHandle<T> {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+        let mut quic_dial = AbortHandle(if proxy_url.is_none() {
+            let dialer = UpstreamQuic::new(&core, &conn_ctx, &host, &resolve);
+            Some(tokio::spawn(async move { dialer.connect().await }))
+        } else {
+            None
+        });
 
         // 5. Accept the client connection on a virtual socket.
         let ca = Arc::clone(&core.ca);
@@ -270,15 +276,20 @@ impl Proxy {
         let mut capture = server.capture();
 
         // 7. The upstream transport.
-        let transport = match quic_dial {
-            Some(dial) => {
-                let conn = match tokio::time::timeout(QUIC_UPSTREAM_TIMEOUT, dial).await {
+        let transport = match quic_dial.0.take() {
+            Some(mut dial) => {
+                let conn = match tokio::time::timeout(QUIC_UPSTREAM_TIMEOUT, &mut dial).await {
                     Ok(Ok(Ok(conn))) => Some(conn),
                     Ok(Ok(Err(err))) => {
                         debug!("upstream quic {authority}: {err}; falling back to TCP");
                         None
                     }
-                    _ => {
+                    Ok(Err(_)) => {
+                        debug!("upstream quic {authority} task failed; falling back to TCP");
+                        None
+                    }
+                    Err(_) => {
+                        dial.abort();
                         debug!("upstream quic {authority} timed out; falling back to TCP");
                         None
                     }
@@ -576,9 +587,38 @@ pub(crate) async fn tcp_upstream(
         .await
         .map_err(|e| ProxyError::UpstreamDial(format!("upstream h1 handshake: {e}")))?;
     spawn_upstream_conn(core, conn_ctx, conn);
-    Ok(UpstreamTransport::MitmH1(Arc::new(AsyncMutex::new(Some(
+    let (core_r, ctx_r, auth_r, sni_r, proxy_r) = (
+        Arc::clone(core),
+        Arc::clone(conn_ctx),
+        authority.to_owned(),
+        sni.to_owned(),
+        proxy_url.cloned(),
+    );
+    let dial: H1DialFn = Arc::new(move || {
+        let (core, ctx, authority, sni, proxy_url) = (
+            Arc::clone(&core_r),
+            Arc::clone(&ctx_r),
+            auth_r.clone(),
+            sni_r.clone(),
+            proxy_r.clone(),
+        );
+        Box::pin(async move {
+            let (io, _) =
+                tcp_upstream_tls(&core, &ctx, &authority, &sni, proxy_url.as_ref()).await?;
+            let (sender, conn) = hyper::client::conn::http1::Builder::new()
+                .title_case_headers(true)
+                .preserve_header_case(true)
+                .handshake(TokioIo::new(io))
+                .await
+                .map_err(|e| ProxyError::UpstreamDial(format!("upstream h1 handshake: {e}")))?;
+            spawn_upstream_conn(&core, &ctx, conn);
+            Ok(sender)
+        })
+    });
+    Ok(UpstreamTransport::MitmH1(Arc::new(H1Upstream::new(
         sender,
-    )))))
+        Some(dial),
+    ))))
 }
 
 /// TCP + TLS (ALPN `h2`, `http/1.1`) to `authority` with the server hooks; returns the stream

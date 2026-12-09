@@ -95,6 +95,11 @@ fn normalize_target_edge_cases() {
         ("http://10。0。0。5:8080/", t(TARGET_IP, "10.0.0.5", 8080)),
         ("http://１０.０.０.５:8080/", t(TARGET_IP, "10.0.0.5", 8080)),
         ("http://127。1/", t(TARGET_IP, "127.0.0.1", 80)),
+        // Backslash is an authority terminator for special schemes (WHATWG URL parity).
+        (
+            "http://127.0.0.1\\@allowed.example/",
+            t(TARGET_IP, "127.0.0.1", 80),
+        ),
     ];
     for (raw, want) in cases {
         let (got, ok) = normalize_target(raw);
@@ -108,6 +113,8 @@ fn normalize_target_edge_cases() {
         "http://app.example.com:http/",
         "http://[::1",
         "10.0.0.0/99",
+        "http://foo bar/",
+        "example.com..",
     ] {
         assert!(!normalize_target(bad).1, "raw={bad:?}");
     }
@@ -119,6 +126,8 @@ fn validate_exemption_host_and_non_public_addrs() {
         "10.0.0.5",
         "172.16.0.1",
         "192.168.1.1",
+        "10.0.0.0/8",
+        "192.168.0.0/16",
         "fd00::1",
         "203.0.113.7",
         "2001:db8::1",
@@ -141,22 +150,48 @@ fn validate_exemption_host_and_non_public_addrs() {
         "::1",
         "::ffff:127.0.0.1",
         "0.0.0.0",
+        "0.0.0.1",
         "::",
         "224.0.0.1",
         "239.255.255.250",
+        "255.255.255.255",
+        "240.0.0.1",
         "ff02::1",
+        "fec0::1",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b::127.0.0.1",
+        "::127.0.0.1",
+        "::ffff:0:169.254.169.254",
+        "2002:a9fe:a9fe::",
+        "2002:7f00:1::",
+        "169.254.169.254/32",
+        "127.0.0.0/8",
+        "0.0.0.0/0",
+        "::/0",
+        "fe80::/10",
+        "64:ff9b::/96",
     ] {
         assert!(validate_exemption_host(bad).is_err(), "{bad} must fail");
     }
 
     // None fails closed as non-public.
     assert!(is_non_public_addr(None));
-    assert!(is_non_public_addr(Some(IpAddr::V4(Ipv4Addr::new(
-        10, 0, 0, 1
-    )))));
-    assert!(is_non_public_addr(Some(IpAddr::V4(Ipv4Addr::new(
-        169, 254, 169, 254
-    )))));
+    for non_pub in [
+        "10.0.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.1",
+        "198.18.0.1",
+        "192.0.0.1",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b:1::1",
+        "2002:0a00:0001::",
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        "100::1",
+    ] {
+        let ip: IpAddr = non_pub.parse().expect("valid ip");
+        assert!(is_non_public_addr(Some(ip)), "{non_pub} must be non-public");
+    }
     assert!(!is_non_public_addr(Some(IpAddr::V4(Ipv4Addr::new(
         93, 184, 216, 34
     )))));

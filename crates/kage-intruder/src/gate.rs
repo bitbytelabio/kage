@@ -11,8 +11,8 @@ use crate::engine::{Job, lock};
 pub(crate) struct Gate {
     /// Requests that have not reached the gate yet; starts at 1 for the first request.
     remaining: AtomicUsize,
-    /// Requests queued on the gate.
-    requests: AtomicUsize,
+    /// Queued requests on this gate not yet dispatched as completed on the script thread.
+    active: AtomicUsize,
     opening: AtomicBool,
     open: watch::Sender<bool>,
     /// Gated HTTP/2 jobs, sent as one single-packet batch when the gate opens.
@@ -25,7 +25,7 @@ impl Gate {
     pub(crate) fn new() -> Gate {
         Gate {
             remaining: AtomicUsize::new(1),
-            requests: AtomicUsize::new(1),
+            active: AtomicUsize::new(1),
             opening: AtomicBool::new(false),
             open: watch::Sender::new(false),
             pending: Mutex::new(Vec::new()),
@@ -46,16 +46,22 @@ impl Gate {
 
     pub(crate) fn add_waiter(&self) {
         self.remaining.fetch_add(1, Ordering::SeqCst);
-        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.active.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn finish_one(&self) {
+        let _ = self
+            .active
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
+
+    pub(crate) fn active(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
     }
 
     /// Puts back a request that reached the gate but has to be sent again.
     pub(crate) fn rewait(&self) {
         self.remaining.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub(crate) fn requests(&self) -> usize {
-        self.requests.load(Ordering::SeqCst)
     }
 
     pub(crate) fn remaining(&self) -> usize {

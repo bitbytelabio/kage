@@ -20,6 +20,8 @@ use crate::store::Traffic;
 
 /// A client session without datagrams for this long is dropped.
 pub const DEFAULT_QUIC_REVERSE_IDLE: Duration = Duration::from_secs(60);
+/// Maximum concurrent client UDP sessions tracked by a reverse QUIC listener.
+const MAX_QUIC_REVERSE_SESSIONS: usize = 1024;
 
 /// Settings of [`Traffic::start_quic_reverse`].
 #[derive(Debug, Clone)]
@@ -41,6 +43,7 @@ impl QuicReverseServer {
 }
 
 struct Session {
+    id: u64,
     tx: mpsc::UnboundedSender<Bytes>,
     last: Instant,
 }
@@ -105,10 +108,19 @@ async fn serve(
     stop: CancellationToken,
 ) {
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+    let mut next_id = 1u64;
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(Bytes, SocketAddr)>();
     let writer = Arc::clone(&sock);
+    let writer_stop = stop.clone();
     tokio::spawn(async move {
-        while let Some((b, to)) = out_rx.recv().await {
+        loop {
+            let Some((b, to)) = (tokio::select! {
+                biased;
+                () = writer_stop.cancelled() => None,
+                msg = out_rx.recv() => msg,
+            }) else {
+                return;
+            };
             let _ = writer.send_to(&b, to).await;
         }
     });
@@ -116,7 +128,10 @@ async fn serve(
     let mut sweep = tokio::time::interval(Duration::from_secs(5));
     loop {
         let (n, src) = tokio::select! {
-            () = stop.cancelled() => return,
+            () = stop.cancelled() => {
+                lock(&sessions).clear();
+                return;
+            }
             _ = sweep.tick() => {
                 let now = Instant::now();
                 lock(&sessions).retain(|_, s| now.duration_since(s.last) < DEFAULT_QUIC_REVERSE_IDLE);
@@ -135,27 +150,44 @@ async fn serve(
             s.last = Instant::now();
             continue;
         }
+        if map.len() >= MAX_QUIC_REVERSE_SESSIONS {
+            let now = Instant::now();
+            map.retain(|_, s| now.duration_since(s.last) < DEFAULT_QUIC_REVERSE_IDLE);
+            if map.len() >= MAX_QUIC_REVERSE_SESSIONS {
+                continue;
+            }
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = tx.send(d);
+        let id = next_id;
+        next_id = next_id.wrapping_add(1);
         map.insert(
             src,
             Session {
+                id,
                 tx,
                 last: Instant::now(),
             },
         );
         drop(map);
         let out = out_tx.clone();
+        let reply_sessions = Arc::clone(&sessions);
         let reply: Arc<dyn Fn(Bytes) + Send + Sync> = Arc::new(move |b| {
+            if let Some(s) = lock(&reply_sessions).get_mut(&src).filter(|s| s.id == id) {
+                s.last = Instant::now();
+            }
             let _ = out.send((b, src));
         });
         let proxy = Arc::clone(&proxy);
         let authority = authority.clone();
         let sessions = Arc::clone(&sessions);
+        let sess_stop = stop.clone();
         tokio::spawn(async move {
             let resolve = proxy.udp_resolver(authority.clone());
-            let outcome = proxy
-                .serve_quic(
+            let outcome = tokio::select! {
+                biased;
+                () = sess_stop.cancelled() => None,
+                o = proxy.serve_quic(
                     src,
                     local,
                     authority,
@@ -165,14 +197,26 @@ async fn serve(
                         rx,
                         tx: Arc::clone(&reply),
                     },
-                )
-                .await;
-            if let QuicOutcome::Opaque { buffered, rx } = outcome
-                && let Ok(addrs) = resolve().await
-            {
-                relay_opaque(&addrs, buffered, rx, reply, DEFAULT_QUIC_REVERSE_IDLE).await;
+                ) => Some(o),
+            };
+            if let Some(QuicOutcome::Opaque { buffered, rx }) = outcome {
+                let resolved = tokio::select! {
+                    biased;
+                    () = sess_stop.cancelled() => None,
+                    r = resolve() => r.ok(),
+                };
+                if let Some(addrs) = resolved {
+                    tokio::select! {
+                        biased;
+                        () = sess_stop.cancelled() => {}
+                        () = relay_opaque(&addrs, buffered, rx, reply, DEFAULT_QUIC_REVERSE_IDLE) => {}
+                    }
+                }
             }
-            lock(&sessions).remove(&src);
+            let mut map = lock(&sessions);
+            if map.get(&src).is_some_and(|s| s.id == id) {
+                map.remove(&src);
+            }
         });
     }
 }
@@ -234,9 +278,9 @@ pub(crate) fn flow_resolver(
         Box::pin(async move {
             match f(crate::net::CancellationToken::new(), dst.to_string()).await {
                 Ok(addr) => Ok(vec![SocketAddr::V4(addr)]),
-                Err(DialError::Blocked(message)) => Err(kage_engine::ProxyError::Blocked {
-                    code: String::new(),
-                    message,
+                Err(DialError::Blocked(code)) => Err(kage_engine::ProxyError::Blocked {
+                    message: code.clone(),
+                    code,
                 }),
                 Err(err) => Err(kage_engine::ProxyError::UpstreamDial(format!(
                     "dial udp {dst}: {err}"

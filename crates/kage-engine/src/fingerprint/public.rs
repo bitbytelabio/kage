@@ -109,11 +109,14 @@ pub async fn fingerprinted_h2_send(
     ] {
         headers.remove(name);
     }
-    if headers
-        .get(header::TE)
-        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"trailers"))
-    {
+    let te_trailers = headers
+        .get_all(header::TE)
+        .iter()
+        .all(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
+    if !te_trailers {
         headers.remove(header::TE);
+    } else if headers.contains_key(header::TE) {
+        headers.insert(header::TE, header::HeaderValue::from_static("trailers"));
     }
 
     let spec = if fp.raw_hello.is_empty() && fp.quic.is_some() {
@@ -227,7 +230,13 @@ pub async fn fingerprinted_h3_send(
         let (sender, driver) = kage_quic::h3::handshake(conn, &h3_spec)
             .await
             .map_err(|e| crate::ProxyError::UpstreamDial(format!("http/3: {e}")))?;
-        tokio::spawn(driver);
+        struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _driver = AbortOnDrop(tokio::spawn(driver));
         let resp = sender
             .send(req.map(http_body_util::Full::new))
             .await

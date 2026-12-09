@@ -885,3 +885,98 @@ async fn send_refuses_gate_options_and_unopened_gates() {
     let err = run_body(r#"e.queue(t.req, "1", #{ gate: "g" }); e.send(t.req, "2");"#).await;
     assert!(err.contains("send: engine has an unopened gate"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reentrant_complete_in_handle_response_does_not_deadlock() {
+    let srv = serve(Opts::default()).await;
+    let script = r#"
+        fn queue_requests(t, w) {
+            let e = request_engine(#{ endpoint: t.endpoint, concurrent_connections: 1 });
+            e.queue(t.req, "first");
+        }
+        fn handle_response(req, i) {
+            table.add(req);
+            if req.words[0] == "first" {
+                req.engine.queue(req.template, "second");
+                req.engine.complete();
+            }
+        }
+    "#;
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_script(script, srv.endpoint("http")),
+    )
+    .await
+    .expect("re-entrant complete() must not deadlock")
+    .unwrap();
+    assert_eq!(out.script_error, None);
+    assert_eq!(out.callback_errors, 0);
+    assert_eq!(out.rows.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unopened_gate_and_pipeline_gate_and_large_learn_bucket_are_safe() {
+    let srv = serve(Opts::default()).await;
+
+    // H30: forgetting open_gate must not hang complete().
+    let script = r#"
+        fn queue_requests(t, w) {
+            let e = request_engine(#{ endpoint: t.endpoint, concurrent_connections: 2 });
+            e.queue(t.req, "a", #{ gate: "never" });
+            e.complete();
+        }
+        fn handle_response(req, i) { table.add(req); }
+    "#;
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_script(script, srv.endpoint("http")),
+    )
+    .await
+    .expect("unopened gate must not hang complete()")
+    .unwrap();
+    assert_eq!(out.script_error, None);
+    assert!(out.rows.is_empty(), "cancelled unopened-gate request must not hang or dispatch");
+
+    // H29: pipeline: true with a gate must not deadlock (pipelining disabled for gated jobs).
+    let script = r#"
+        fn queue_requests(t, w) {
+            let e = request_engine(#{
+                endpoint: t.endpoint,
+                concurrent_connections: 2,
+                requests_per_connection: 4,
+                pipeline: true,
+            });
+            e.queue(t.req, "p1", #{ gate: "g" });
+            e.queue(t.req, "p2", #{ gate: "g" });
+            e.open_gate("g");
+        }
+        fn handle_response(req, i) { table.add(req); }
+    "#;
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_script(script, srv.endpoint("http")),
+    )
+    .await
+    .expect("pipeline + gate must not deadlock")
+    .unwrap();
+    assert_eq!(out.script_error, None);
+    assert_eq!(out.rows.len(), 2);
+
+    // H31: huge sparse learn bucket id must not OOM.
+    let script = r#"
+        fn queue_requests(t, w) {
+            let e = request_engine(#{ endpoint: t.endpoint, concurrent_connections: 1 });
+            e.queue(t.req, "x", #{ learn: 1000000000 });
+        }
+        fn handle_response(req, i) { table.add(req); }
+    "#;
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_script(script, srv.endpoint("http")),
+    )
+    .await
+    .expect("large learn bucket id must succeed")
+    .unwrap();
+    assert_eq!(out.script_error, None);
+    assert_eq!(out.rows.len(), 1);
+}

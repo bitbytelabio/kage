@@ -160,6 +160,7 @@ async fn drive(
     capture: Arc<Capture>,
     tx: mpsc::Sender<Incoming>,
 ) {
+    let seen_uni = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let uni = async {
         loop {
             let recv = conn.accept_uni().await?;
@@ -168,6 +169,7 @@ async fn drive(
                 recv,
                 decoder.clone(),
                 capture.clone(),
+                Arc::clone(&seen_uni),
             ));
         }
     };
@@ -175,6 +177,7 @@ async fn drive(
         loop {
             let (send, recv) = conn.accept_bi().await?;
             tokio::spawn(request(
+                conn.clone(),
                 send,
                 recv,
                 decoder.clone(),
@@ -209,6 +212,7 @@ async fn peer_uni(
     recv: quinn::RecvStream,
     decoder: Arc<Decoder>,
     capture: Arc<Capture>,
+    seen_uni: Arc<std::sync::atomic::AtomicU8>,
 ) {
     let id = u64::from(recv.id());
     let mut reader = StreamReader::new(recv);
@@ -217,8 +221,18 @@ async fn peer_uni(
             return Ok(());
         };
         capture.with(|st| st.uni.push((id, ty)));
+        let claim = |bit: u8, name: &str| -> Result<(), H3Error> {
+            if seen_uni.fetch_or(bit, std::sync::atomic::Ordering::AcqRel) & bit != 0 {
+                return Err(H3Error::protocol(
+                    frame::H3_STREAM_CREATION_ERROR,
+                    format!("duplicate {name} stream"),
+                ));
+            }
+            Ok(())
+        };
         match ty {
             frame::STREAM_CONTROL => {
+                claim(1 << 0, "control")?;
                 control(&mut reader, &capture).await?;
                 Err(H3Error::protocol(
                     frame::H3_CLOSED_CRITICAL_STREAM,
@@ -226,6 +240,7 @@ async fn peer_uni(
                 ))
             }
             frame::STREAM_QPACK_ENCODER => {
+                claim(1 << 1, "qpack encoder")?;
                 while let Some(chunk) = reader.raw(64 * 1024).await? {
                     decoder.feed_encoder(&chunk)?;
                 }
@@ -235,8 +250,12 @@ async fn peer_uni(
                 ))
             }
             frame::STREAM_QPACK_DECODER => {
+                claim(1 << 2, "qpack decoder")?;
                 while reader.raw(64 * 1024).await?.is_some() {}
-                Ok(())
+                Err(H3Error::protocol(
+                    frame::H3_CLOSED_CRITICAL_STREAM,
+                    "qpack decoder stream closed",
+                ))
             }
             frame::STREAM_PUSH => Err(H3Error::protocol(
                 frame::H3_STREAM_CREATION_ERROR,
@@ -290,7 +309,10 @@ async fn control(reader: &mut StreamReader, capture: &Capture) -> Result<(), H3E
                     .ok_or_else(|| H3Error::protocol(frame::H3_SETTINGS_ERROR, "bad SETTINGS"))?;
                 first = false;
                 capture.with(|st| st.settings_done = true);
-            } else if matches!(ty, frame::SETTINGS | frame::DATA | frame::HEADERS) {
+            } else if matches!(
+                ty,
+                frame::SETTINGS | frame::DATA | frame::HEADERS | frame::PUSH_PROMISE
+            ) {
                 return Err(H3Error::protocol(
                     frame::H3_FRAME_UNEXPECTED,
                     "unexpected frame on the control stream",
@@ -309,6 +331,7 @@ fn malformed(send: &mut SendStream, reader: &mut StreamReader) {
 }
 
 async fn request(
+    conn: Connection,
     mut send: SendStream,
     recv: quinn::RecvStream,
     decoder: Arc<Decoder>,
@@ -322,16 +345,39 @@ async fn request(
             Ok(Some((frame::HEADERS, len))) => {
                 let block = match reader.bytes(len).await {
                     Ok(b) => b,
+                    Err(H3Error::Protocol { code, reason }) => {
+                        conn.close(frame::code(code), reason.as_bytes());
+                        return;
+                    }
                     Err(_) => return malformed(&mut send, &mut reader),
                 };
                 match decoder.decode(stream_id, &block).await {
                     Ok(s) => break s,
                     Err(e) => {
-                        malformed(&mut send, &mut reader);
-                        let _ = tx.send(Err(e.into())).await;
+                        let err: H3Error = e.into();
+                        if let H3Error::Protocol { code, reason } = &err {
+                            conn.close(frame::code(*code), reason.as_bytes());
+                        } else {
+                            malformed(&mut send, &mut reader);
+                        }
+                        let _ = tx.send(Err(err)).await;
                         return;
                     }
                 }
+            }
+            Ok(Some((
+                frame::PUSH_PROMISE
+                | frame::SETTINGS
+                | frame::GOAWAY
+                | frame::MAX_PUSH_ID
+                | frame::CANCEL_PUSH,
+                _,
+            ))) => {
+                conn.close(
+                    frame::code(frame::H3_FRAME_UNEXPECTED),
+                    b"control frame on request stream",
+                );
+                return;
             }
             Ok(Some((frame::DATA, _))) | Ok(None) | Err(_) => {
                 return malformed(&mut send, &mut reader);
@@ -370,6 +416,9 @@ async fn request(
             n if n.first() == Some(&b':') => return malformed(&mut send, &mut reader),
             _ => {
                 regular = true;
+                if n.iter().any(u8::is_ascii_uppercase) {
+                    return malformed(&mut send, &mut reader);
+                }
                 let (Ok(name), Ok(value)) = (
                     http::HeaderName::from_bytes(&n),
                     http::HeaderValue::from_bytes(&v),
@@ -406,7 +455,32 @@ async fn request(
     let (Some(scheme), Some(authority), Some(path)) = (scheme, authority, path) else {
         return malformed(&mut send, &mut reader);
     };
-    let Ok(uri) = http::Uri::try_from(format!("{scheme}://{authority}{path}")) else {
+    if path.is_empty() {
+        return malformed(&mut send, &mut reader);
+    }
+    // RFC 9114 §4.3.1: `:path` must start with '/' (or be "*" for OPTIONS). Constructing the URI
+    // with `Uri::builder()` prevents authority smuggling via `:path = "@evil.example/x"`.
+    let uri = if path == "*" {
+        if method != http::Method::OPTIONS {
+            return malformed(&mut send, &mut reader);
+        }
+        if !headers.contains_key(http::header::HOST)
+            && let Ok(val) = http::HeaderValue::from_str(&authority)
+        {
+            headers.insert(http::header::HOST, val);
+        }
+        http::Uri::from_static("*")
+    } else if path.starts_with('/') {
+        let Ok(uri) = http::Uri::builder()
+            .scheme(scheme.as_str())
+            .authority(authority.as_str())
+            .path_and_query(path.as_str())
+            .build()
+        else {
+            return malformed(&mut send, &mut reader);
+        };
+        uri
+    } else {
         return malformed(&mut send, &mut reader);
     };
     let mut req = Request::new(RecvBody::spawn(reader, decoder, stream_id, None));

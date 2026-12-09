@@ -142,6 +142,14 @@ async fn read_raw_http_response(stream: &mut TcpStream) -> (u16, String, Vec<u8>
             None
         }
     });
+    let is_chunked = head.lines().any(|l| {
+        let Some((k, v)) = l.split_once(':') else {
+            return false;
+        };
+        k.eq_ignore_ascii_case("transfer-encoding")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+    });
     let mut body = buf[header_end..].to_vec();
     if let Some(len) = content_len {
         while body.len() < len {
@@ -150,6 +158,31 @@ async fn read_raw_http_response(stream: &mut TcpStream) -> (u16, String, Vec<u8>
             body.extend_from_slice(&tmp[..n]);
         }
         body.truncate(len);
+    } else if is_chunked {
+        while let Ok(n) = stream.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        let mut decoded = Vec::new();
+        let mut pos = 0;
+        loop {
+            let rel = body[pos..]
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .expect("chunk size line");
+            let size_line = std::str::from_utf8(&body[pos..pos + rel]).expect("utf8 chunk size");
+            let size_hex = size_line.split(';').next().unwrap().trim();
+            let chunk_len = usize::from_str_radix(size_hex, 16).expect("hex chunk size");
+            pos += rel + 2;
+            if chunk_len == 0 {
+                break;
+            }
+            decoded.extend_from_slice(&body[pos..pos + chunk_len]);
+            pos += chunk_len + 2;
+        }
+        body = decoded;
     } else {
         while let Ok(n) = stream.read(&mut tmp).await {
             if n == 0 {
@@ -1229,16 +1262,16 @@ impl Addon for SseAddon {
 
 #[tokio::test]
 async fn sse_crlf_parser_and_drop_fires_sse_end() {
-    // 1. Literal "\n\n" parser behavior with CRLF input.
+    // 1. WHATWG §9.2.6 parser behavior with CRLF input and single-leading-space stripping.
     let mut parser = SseParser::new();
     let parsed =
         parser.feed(b"data: a\r\n\r\nevent: x\ndata:  b \nid: 7\n\n: c\ndata\n\ndata: tail");
-    // Note: literal "\n\n" does NOT split "\r\n\r\n", so "data: a\r\n\r\nevent: x\ndata:  b \nid: 7"
-    // merges into a single event.
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0].event, "x");
-    assert_eq!(parsed[0].data, "a\nb");
-    assert_eq!(parsed[0].id, "7");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].event, "message");
+    assert_eq!(parsed[0].data, "a");
+    assert_eq!(parsed[1].event, "x");
+    assert_eq!(parsed[1].data, " b ");
+    assert_eq!(parsed[1].id, "7");
     let tail = parser.flush().expect("tail event");
     assert_eq!(tail.event, "message");
     assert_eq!(tail.data, "tail");
@@ -2471,4 +2504,152 @@ async fn upstream_h3_policy_upgrades_tcp_clients() {
         assert_eq!(tunneled_get(proxy_addr, &target, &ca, "/c").await, want);
         task.abort();
     }
+}
+
+#[test]
+fn ca_parallel_dummy_certs_have_unique_positive_serials() {
+    let dir = TempDirGuard(unique_temp_dir("ca-serials"));
+    let ca = Arc::new(SelfSignCa::open(&dir.0).expect("open CA"));
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let ca = Arc::clone(&ca);
+        handles.push(std::thread::spawn(move || {
+            let host = format!("host-{i}.example.test");
+            let ck = ca.get_cert(&host).expect("get_cert");
+            let (_, cert) = x509_parser::parse_x509_certificate(&ck.cert[0]).expect("parse x509");
+            cert.raw_serial().to_vec()
+        }));
+    }
+    let mut serials = std::collections::HashSet::new();
+    for h in handles {
+        let s = h.join().expect("thread");
+        assert!(!s.is_empty() && s[0] & 0x80 == 0, "serial must be positive: {s:?}");
+        assert!(serials.insert(s), "duplicate X.509 serial generated");
+    }
+}
+
+#[tokio::test]
+async fn proxy_close_before_serve_exits_immediately() {
+    let proxy = Arc::new(Proxy::new(ProxyOptions::default()).unwrap());
+    proxy.close();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), proxy.serve_listener(listener))
+        .await
+        .expect("serve_listener must not hang when closed early")
+        .expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn connect_tunnel_server_speaks_first_does_not_hang() {
+    let banner_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let banner_addr = banner_listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = banner_listener.accept().await {
+            let _ = s.write_all(b"220 test-smtp ready\r\n").await;
+            let mut buf = [0u8; 64];
+            if let Ok(n) = s.read(&mut buf).await
+                && n > 0
+            {
+                let _ = s.write_all(b"250 ok\r\n").await;
+            }
+        }
+    });
+
+    let proxy = Arc::new(Proxy::new(ProxyOptions::default()).unwrap());
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+
+    let (mut tunnel, head) = connect_tunnel(proxy_addr, &banner_addr.to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(2), tunnel.read(&mut buf))
+        .await
+        .expect("server banner must arrive promptly without waiting for client bytes")
+        .expect("read banner");
+    assert_eq!(&buf[..n], b"220 test-smtp ready\r\n");
+
+    tunnel.write_all(b"EHLO test\r\n").await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), tunnel.read(&mut buf))
+        .await
+        .expect("read reply")
+        .expect("reply");
+    assert_eq!(&buf[..n], b"250 ok\r\n");
+
+    proxy.close();
+    let _ = proxy_task.await;
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn https_mitm_h2_preserves_grpc_trailers() {
+    let (origin_tls, _) = make_self_signed_origin_tls("localhost", &[b"h2"]);
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(origin_tls);
+    let origin_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = origin_listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else { return };
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    trailers.insert("grpc-message", http::HeaderValue::from_static("ok"));
+                    let frames = vec![
+                        Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from_static(b"hello"))),
+                        Ok(Frame::trailers(trailers)),
+                    ];
+                    let body = StreamBody::new(futures_util::stream::iter(frames));
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(body)
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+
+    let proxy = Arc::new(Proxy::new(ProxyOptions::default()).unwrap());
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let ca_pem = proxy.ca().root_cert_pem().into_bytes();
+
+    let (tunnel, head) = connect_tunnel(proxy_addr, &origin_addr.to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let mut cfg = (*tls_client_config_for_ca_pem(&ca_pem)).clone();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tunnel)
+        .await
+        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let resp = sender
+        .send_request(
+            Request::post(format!("https://localhost:{}/pkg.Svc/Call", origin_addr.port()))
+                .header("content-type", "application/grpc")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let collected = resp.into_body().collect().await.unwrap();
+    let trailers = collected.trailers().expect("grpc trailers must survive MITM");
+    assert_eq!(trailers.get("grpc-status").unwrap(), "0");
+    assert_eq!(trailers.get("grpc-message").unwrap(), "ok");
+    assert_eq!(collected.to_bytes().as_ref(), b"hello");
+
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
 }

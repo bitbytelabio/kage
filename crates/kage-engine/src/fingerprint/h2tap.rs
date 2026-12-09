@@ -179,7 +179,11 @@ impl H2Spec {
                 )
             })
             .collect();
-        let pseudo: Vec<&str> = self.pseudo_order.iter().map(|p| &p[1..2]).collect();
+        let pseudo: Vec<String> = self
+            .pseudo_order
+            .iter()
+            .filter_map(|p| p.chars().nth(1).map(|c| c.to_string()))
+            .collect();
         format!(
             "{}|{}|{}|{}",
             settings.join(";"),
@@ -307,7 +311,10 @@ fn parse_headers(spec: &mut H2Spec, flags: u8, payload: &[u8]) {
     // pseudo-headers come first, so the names decoded before that are kept.
     let mut decoder = loona_hpack::Decoder::new();
     let _ = decoder.decode_with_cb(block, |name, _| {
-        if name.first() == Some(&b':') {
+        if name.len() >= 2
+            && name[0] == b':'
+            && name[1..].iter().all(|b| b.is_ascii_graphic())
+        {
             spec.pseudo_order
                 .push(String::from_utf8_lossy(&name).into_owned());
         }
@@ -369,5 +376,18 @@ mod tests {
         let (spec, raw) = rt.block_on(tap_client_h2(&mut input));
         assert!(spec.is_none());
         assert_eq!(raw, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    }
+
+    #[test]
+    fn akamai_handles_short_and_non_ascii_pseudo_headers_without_panic() {
+        let mut spec = H2Spec::default();
+        spec.pseudo_order = vec![
+            ":".to_owned(),
+            ":\u{FFFD}".to_owned(),
+            ":é".to_owned(),
+            ":method".to_owned(),
+        ];
+        let ak = spec.akamai();
+        assert!(ak.ends_with("|\u{FFFD},é,m"), "got {ak}");
     }
 }

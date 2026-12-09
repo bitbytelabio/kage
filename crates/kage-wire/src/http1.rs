@@ -48,13 +48,13 @@ pub fn skip_interim(msg: &[u8]) -> usize {
     at
 }
 
-/// The first value of header `name` (case-insensitive) in `head`, which may lack its blank line.
-pub fn header<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {
+/// All values of header `name` (case-insensitive) in `head`, which may lack its blank line.
+pub fn headers_all<'a>(head: &'a [u8], name: &str) -> Vec<&'a [u8]> {
     let head_end = find(head, b"\r\n\r\n").unwrap_or(head.len());
     head[..head_end]
         .split(|&b| b == b'\n')
         .skip(1)
-        .find_map(|line| {
+        .filter_map(|line| {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let colon = line.iter().position(|&b| b == b':')?;
             line[..colon]
@@ -62,6 +62,12 @@ pub fn header<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {
                 .eq_ignore_ascii_case(name.as_bytes())
                 .then(|| line[colon + 1..].trim_ascii())
         })
+        .collect()
+}
+
+/// The first value of header `name` (case-insensitive) in `head`, which may lack its blank line.
+pub fn header<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    headers_all(head, name).into_iter().next()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -238,9 +244,14 @@ pub async fn read_response(
     };
     let header_end_at = Instant::now();
 
-    let mut close_after = wants_close(&head);
+    let mut close_after = wants_close(&head) || status == 101;
     let has_body =
         !(head_request || status == 204 || status == 304 || (100..200).contains(&status));
+    let has_chunked_te = headers_all(&head, "transfer-encoding").into_iter().any(|v| {
+        v.split(|&b| b == b',')
+            .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"chunked"))
+    });
+    let cls = headers_all(&head, "content-length");
     let body = if !has_body {
         Vec::new()
     } else if ignore_length {
@@ -249,14 +260,27 @@ pub async fn read_response(
             .await?;
         close_after |= eof;
         std::mem::take(&mut reader.buf)
-    } else if header(&head, "transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().windows(7).any(|w| w == b"chunked"))
-    {
+    } else if has_chunked_te {
         read_chunked(reader, head.len() + continue_block.len(), timeout, on_chunk).await?
-    } else if let Some(cl) = header(&head, "content-length") {
-        let cl: usize = std::str::from_utf8(cl)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
+    } else if !cls.is_empty() {
+        let mut parsed_cl: Option<usize> = None;
+        for raw_cl in cls {
+            for part in raw_cl.split(|&b| b == b',') {
+                let n: usize = std::str::from_utf8(part.trim_ascii())
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| ReadError::Protocol("can't parse content length".to_owned()))?;
+                if let Some(prev) = parsed_cl
+                    && prev != n
+                {
+                    return Err(ReadError::Protocol(
+                        "conflicting content-length headers".to_owned(),
+                    ));
+                }
+                parsed_cl = Some(n);
+            }
+        }
+        let cl = parsed_cl
             .ok_or_else(|| ReadError::Protocol("can't parse content length".to_owned()))?;
         if cl.saturating_add(head.len() + continue_block.len()) > MAX_RESPONSE {
             return Err(ReadError::TooLarge);
@@ -293,10 +317,9 @@ async fn read_chunked(
     on_chunk: &mut (dyn FnMut(&[u8]) + Send),
 ) -> Result<Vec<u8>, ReadError> {
     let mut body = Vec::new();
-    let mut pos = 0;
     loop {
-        let end = reader.line_end(pos, timeout, on_chunk).await?;
-        let line = &reader.buf[pos..end];
+        let end = reader.line_end(0, timeout, on_chunk).await?;
+        let line = &reader.buf[..end];
         let size_text = line
             .split(|&b| b == b';')
             .next()
@@ -306,76 +329,109 @@ async fn read_chunked(
             .ok()
             .and_then(|s| usize::from_str_radix(s, 16).ok())
             .ok_or_else(|| ReadError::Protocol("can't parse chunk size".to_owned()))?;
-        pos = end;
+        reader.buf.drain(..end);
         if size == 0 {
             break;
         }
         if size.saturating_add(head_len + body.len()) > MAX_RESPONSE {
             return Err(ReadError::TooLarge);
         }
-        reader.ensure(pos + size, timeout, on_chunk).await?;
-        body.extend_from_slice(&reader.buf[pos..pos + size]);
-        pos += size;
-        pos = reader.line_end(pos, timeout, on_chunk).await?;
+        reader.ensure(size, timeout, on_chunk).await?;
+        body.extend_from_slice(&reader.buf[..size]);
+        reader.buf.drain(..size);
+        let crlf_end = reader.line_end(0, timeout, on_chunk).await?;
+        if !reader.buf[..crlf_end].trim_ascii().is_empty() {
+            return Err(ReadError::Protocol("expected CRLF after chunk data".to_owned()));
+        }
+        reader.buf.drain(..crlf_end);
     }
     // Trailers, up to the blank line.
     loop {
-        let end = reader.line_end(pos, timeout, on_chunk).await?;
-        let blank = reader.buf[pos..end].trim_ascii().is_empty();
-        pos = end;
+        let end = reader.line_end(0, timeout, on_chunk).await?;
+        let blank = reader.buf[..end].trim_ascii().is_empty();
+        reader.buf.drain(..end);
         if blank {
             break;
         }
     }
-    reader.buf.drain(..pos);
     Ok(body)
 }
 
 /// Token 1 of the start line as a status code; 0 when it doesn't parse.
 pub fn status_code(msg: &[u8]) -> i64 {
     let line_end = msg.iter().position(|&b| b == b'\n').unwrap_or(msg.len());
-    std::str::from_utf8(&msg[..line_end])
+    let line = msg[..line_end].strip_suffix(b"\r").unwrap_or(&msg[..line_end]);
+    let Some(sp1) = line.iter().position(|&b| b == b' ') else {
+        return 0;
+    };
+    let rest = &line[sp1 + 1..];
+    let code_bytes = rest.split(|&b| b == b' ').next().unwrap_or_default();
+    std::str::from_utf8(code_bytes)
         .ok()
-        .and_then(|l| l.split(' ').nth(1))
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
 }
 
 fn wants_close(head: &[u8]) -> bool {
-    let conn = header(head, "connection").map(<[u8]>::to_ascii_lowercase);
+    let conns = headers_all(head, "connection");
     let has = |token: &[u8]| {
-        conn.as_ref()
-            .is_some_and(|v| v.split(|&b| b == b',').any(|t| t.trim_ascii() == token))
+        conns.iter().any(|v| {
+            v.split(|&b| b == b',')
+                .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
+        })
     };
     has(b"close") || (head.starts_with(b"HTTP/1.0") && !has(b"keep-alive"))
 }
 
-/// Removes a gzip, deflate or br `Content-Encoding` from `body`, keeping it as is on any error.
+/// Removes a single gzip, deflate or br `Content-Encoding` from `body`, keeping it as is on any error.
 pub fn decode_body(head: &[u8], body: Vec<u8>) -> Vec<u8> {
-    let Some(enc) = header(head, "content-encoding") else {
-        return body;
-    };
-    let enc = enc.trim_ascii().to_ascii_lowercase();
-    let decoded = match enc.as_slice() {
-        b"gzip" | b"x-gzip" => read_capped(flate2::read::MultiGzDecoder::new(body.as_slice())),
-        b"deflate" => read_capped(flate2::read::ZlibDecoder::new(body.as_slice()))
-            .or_else(|| read_capped(flate2::read::DeflateDecoder::new(body.as_slice()))),
-        b"br" => read_capped(brotli_decompressor::Decompressor::new(
-            body.as_slice(),
-            4096,
-        )),
-        _ => None,
-    };
-    decoded.unwrap_or(body)
+    decode_body_capped(head, body, MAX_RESPONSE).0
 }
 
-fn read_capped(reader: impl Read) -> Option<Vec<u8>> {
+/// Like [`decode_body`], capping the decoded output at `cap` bytes and reporting truncation.
+pub fn decode_body_capped(head: &[u8], body: Vec<u8>, cap: usize) -> (Vec<u8>, bool) {
+    let mut single_enc: Option<Vec<u8>> = None;
+    for raw in headers_all(head, "content-encoding") {
+        for tok in raw.split(|&b| b == b',') {
+            let tok = tok.trim_ascii();
+            if tok.is_empty() {
+                continue;
+            }
+            if single_enc.is_some() {
+                // Stacked Content-Encoding: leave untouched.
+                return (body, false);
+            }
+            single_enc = Some(tok.to_ascii_lowercase());
+        }
+    }
+    let Some(enc) = single_enc else {
+        return (body, false);
+    };
+    let decoded = match enc.as_slice() {
+        b"gzip" | b"x-gzip" => read_capped(flate2::read::MultiGzDecoder::new(body.as_slice()), cap),
+        b"deflate" => read_capped(flate2::read::ZlibDecoder::new(body.as_slice()), cap)
+            .or_else(|| read_capped(flate2::read::DeflateDecoder::new(body.as_slice()), cap)),
+        b"br" => read_capped(
+            brotli_decompressor::Decompressor::new(body.as_slice(), 4096),
+            cap,
+        ),
+        _ => None,
+    };
+    match decoded {
+        Some((out, truncated)) => (out, truncated),
+        None => (body, false),
+    }
+}
+
+fn read_capped(reader: impl Read, cap: usize) -> Option<(Vec<u8>, bool)> {
     let mut out = Vec::new();
-    reader
-        .take(MAX_RESPONSE as u64)
-        .read_to_end(&mut out)
-        .ok()?;
-    Some(out)
+    let take_limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    reader.take(take_limit).read_to_end(&mut out).ok()?;
+    let truncated = out.len() > cap;
+    if truncated {
+        out.truncate(cap);
+    }
+    Some((out, truncated))
 }
 
 #[cfg(test)]

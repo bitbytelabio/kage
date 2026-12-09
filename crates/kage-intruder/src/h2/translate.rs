@@ -22,9 +22,11 @@ const DROPPED: &[&[u8]] = &[
 /// `kettled` (Turbo Intruder's `kettled=True`) keeps every field, lets `:name` lines replace the
 /// implied pseudo-headers and decodes the `^` escapes of [`kettle_decode`] in names and values.
 pub(crate) fn to_h2(request: &[u8], ep: &Endpoint, kettled: bool) -> Result<H2Request, String> {
-    let (head, body) = match find(request, b"\r\n\r\n") {
-        Some(i) => (&request[..i], request[i + 4..].to_vec()),
-        None => (request, Vec::new()),
+    let (head, body) = match (find(request, b"\r\n\r\n"), find(request, b"\n\n")) {
+        (Some(a), Some(b)) if a <= b => (&request[..a], request[a + 4..].to_vec()),
+        (Some(a), None) => (&request[..a], request[a + 4..].to_vec()),
+        (_, Some(b)) => (&request[..b], request[b + 2..].to_vec()),
+        (None, None) => (request, Vec::new()),
     };
     let mut lines = head
         .split(|&b| b == b'\n')

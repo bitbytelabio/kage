@@ -76,11 +76,19 @@ async fn run(core: Arc<EngineCore>) {
                 },
             };
             let room = core.cfg.requests_per_connection - conn.sent;
+            let first_gated = first.gate.is_some();
             let mut batch = vec![first];
-            while batch.len() < core.cfg.read_freq.min(room) {
-                match core.queue.try_next() {
-                    Some(job) => batch.push(job),
-                    None => break,
+            // Never pipeline gated jobs: two jobs on the same worker cannot both wait at a gate.
+            if !first_gated {
+                while batch.len() < core.cfg.read_freq.min(room) {
+                    match core.queue.try_next() {
+                        Some(job) if job.gate.is_some() => {
+                            held = Some(job);
+                            break;
+                        }
+                        Some(job) => batch.push(job),
+                        None => break,
+                    }
                 }
             }
             if !conn.run_batch(&core, batch).await || conn.sent >= core.cfg.requests_per_connection
@@ -105,13 +113,17 @@ impl Conn {
                 }
                 Err(fail) => {
                     let err = match fail {
-                        WriteFail::Io(e) => format!("write: {e}"),
+                        WriteFail::Io(e) => {
+                            let err = format!("write: {e}");
+                            core.retry_or_fail(job, err.clone());
+                            err
+                        }
                         WriteFail::EarlyRead => {
-                            job.attempts = u32::MAX;
-                            "early-response".to_owned()
+                            let err = "early-response".to_owned();
+                            core.fail_permanently(job, err.clone());
+                            err
                         }
                     };
-                    core.retry_or_fail(job, err.clone());
                     for (job, _) in written {
                         core.retry_or_fail(job, err.clone());
                     }
@@ -169,9 +181,14 @@ impl Conn {
         true
     }
 
-    async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.writer.write_all(bytes).await?;
-        self.writer.flush().await
+    async fn write(&mut self, timeout: Duration, bytes: &[u8]) -> io::Result<()> {
+        let fut = async {
+            self.writer.write_all(bytes).await?;
+            self.writer.flush().await
+        };
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))?
     }
 
     /// Writes one request; returns when it counts as sent.
@@ -187,12 +204,13 @@ impl Conn {
         bytes: &[u8],
     ) -> Result<Instant, WriteFail> {
         let len = bytes.len();
+        let timeout = core.cfg.timeout;
         if let Some(gate) = job.gate.clone() {
             let split = len.saturating_sub(1);
-            self.write(&bytes[..split]).await?;
+            self.write(timeout, &bytes[..split]).await?;
             job.gate_reached = true;
             gate.wait_for_go().await;
-            self.write(&bytes[split..]).await?;
+            self.write(timeout, &bytes[split..]).await?;
             return Ok(Instant::now());
         }
         if job.pause_before != 0 {
@@ -202,10 +220,10 @@ impl Conn {
                 job.pause_before - 1
             };
             let end = end.clamp(0, len as i64) as usize;
-            self.write(&bytes[..end]).await?;
+            self.write(timeout, &bytes[..end]).await?;
             let sent = Instant::now();
             self.pause(core, job.pause_time_ms).await?;
-            self.write(&bytes[end..]).await?;
+            self.write(timeout, &bytes[end..]).await?;
             return Ok(sent);
         }
         if !job.pause_markers.is_empty() {
@@ -218,14 +236,14 @@ impl Conn {
                 .filter_map(|m| find(&bytes[at..], m).map(|i| at + i + m.len()))
                 .min()
             {
-                self.write(&bytes[at..end]).await?;
+                self.write(timeout, &bytes[at..end]).await?;
                 at = end;
                 self.pause(core, job.pause_time_ms).await?;
             }
-            self.write(&bytes[at..]).await?;
+            self.write(timeout, &bytes[at..]).await?;
             return Ok(sent);
         }
-        self.write(bytes).await?;
+        self.write(timeout, bytes).await?;
         Ok(Instant::now())
     }
 

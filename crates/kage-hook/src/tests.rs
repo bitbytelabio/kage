@@ -238,3 +238,72 @@ fn top_level_statements_never_run() {
     out.expect("runs");
     assert_eq!(req.method, "HEAD");
 }
+
+#[test]
+fn native_stdlib_and_headers_enforce_memory_limits() {
+    // 1. regex_replace_all expansion bomb must throw instead of OOMing.
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let s = "a";
+            for i in 0..16 { s += s; } // 64 KiB
+            let rep = "$0";
+            for i in 0..10 { rep += rep; } // 1024x "$0" -> 64 MiB
+            regex_replace_all(".+", s, rep);
+        }
+        "#,
+    );
+    assert!(res.is_err(), "regex_replace_all bomb must fail");
+
+    // 2. regex_captures_all huge capture count must throw.
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let s = "a";
+            for i in 0..15 { s += s; } // 32 KiB
+            regex_captures_all("(a)", s);
+        }
+        "#,
+    );
+    assert!(res.is_err(), "regex_captures_all bomb must fail");
+
+    // 3. json_encode refcounted array bomb must throw.
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let s = "a";
+            for i in 0..16 { s += s; } // 64 KiB
+            let a = [];
+            for i in 0..32 { a.push(s); } // 2 MiB JSON
+            json_encode(a);
+        }
+        "#,
+    );
+    assert!(res.is_err(), "json_encode bomb must fail");
+
+    // 4. query_encode bomb must throw.
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let s = "a";
+            for i in 0..16 { s += s; } // 64 KiB
+            let a = [];
+            for i in 0..32 { a.push(s); }
+            query_encode(#{ k: a });
+        }
+        "#,
+    );
+    assert!(res.is_err(), "query_encode bomb must fail");
+
+    // 5. add_header memory bomb must throw.
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let s = "a";
+            for i in 0..16 { s += s; } // 64 KiB
+            for i in 0..32 { req.add_header("X-Pad", s); }
+        }
+        "#,
+    );
+    assert!(res.is_err(), "add_header bomb must fail");
+}

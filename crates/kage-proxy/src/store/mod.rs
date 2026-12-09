@@ -32,7 +32,8 @@ pub(crate) use views::{
     header_lines_map, opt_nonempty, request_head, valid_header_name,
 };
 pub(crate) use write::{
-    INSERT_EXCHANGE_SQL, RecordMeta, StoredBody, StoredFp, WriteLock, WriteLockGuard, sha256_hex,
+    INSERT_EXCHANGE_SQL, RecordMeta, StoredBody, StoredFp, WriteLock, WriteLockGuard,
+    clear_replaced_exchange, sha256_hex,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -157,7 +158,7 @@ impl Traffic {
             upstream_h3,
         } = opts;
         for sub in [dir.clone(), dir.join("_index"), dir.join("_ca")] {
-            fs::create_dir_all(&sub)?;
+            create_dir_0700(&sub)?;
         }
         let blobs_root = dir.join("_blobs");
         create_dir_0700(&blobs_root)?;
@@ -165,6 +166,7 @@ impl Traffic {
 
         let index_path = dir.join("_index").join("index.sqlite");
         let db = SqlitePool::open(&index_path)?;
+        let _ = enforce_mode_0600(&index_path);
         let wmu = Arc::new(WriteLock::new());
         let (fts, inc_vac) = init_index(&db)?;
 
@@ -194,10 +196,10 @@ impl Traffic {
         let tags: TagMap = Arc::new(Mutex::new(HashMap::new()));
         let intercept = Arc::new(Intercept::new(Arc::clone(&tags)));
 
-        let mut seed = [0u8; 2];
+        let mut seed = [0u8; 4];
         // A restart within the same second must not reuse `{unix}-{seq}` ids.
         let seq0 = match getrandom::fill(&mut seed) {
-            Ok(()) => i64::from(u16::from_le_bytes(seed) % 10_000),
+            Ok(()) => i64::from(u32::from_le_bytes(seed)),
             Err(_) => 0,
         };
         let (events, _) = tokio::sync::broadcast::channel(EVENT_CAPACITY);
@@ -459,7 +461,7 @@ impl Traffic {
         if err.kind() != ProxyErrorKind::Protocol {
             return;
         }
-        let host = uri_hostname(&flow.request.url).to_owned();
+        let host = uri_hostname(&flow.request.url).to_ascii_lowercase();
         if host.is_empty() || self.tunneling(&host) {
             return;
         }
@@ -494,14 +496,15 @@ impl Traffic {
     }
 
     pub(crate) fn tunneling(&self, host: &str) -> bool {
+        let key = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
         let mut guard = self.pass.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(&until) = guard.get(host) else {
+        let Some(&until) = guard.get(&key) else {
             return false;
         };
         if Instant::now() < until {
             true
         } else {
-            guard.remove(host);
+            guard.remove(&key);
             false
         }
     }
@@ -545,11 +548,12 @@ pub fn validate_proxy_url(raw: &str) -> Result<url::Url> {
 }
 
 pub(crate) fn host_only(hostport: &str) -> String {
-    if let Some((h, _)) = split_host_port_strict(hostport) {
+    let raw = if let Some((h, _)) = split_host_port_strict(hostport) {
         h
     } else {
         hostport.to_owned()
-    }
+    };
+    raw.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase()
 }
 
 pub(crate) fn split_host_port_strict(s: &str) -> Option<(String, String)> {

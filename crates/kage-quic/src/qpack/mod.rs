@@ -25,27 +25,42 @@ pub(crate) fn put_int(out: &mut Vec<u8>, flags: u8, prefix: u8, mut v: u64) {
     out.push(v as u8);
 }
 
-/// Reads a prefixed integer from `buf[*pos..]`; `None` when truncated or overflowing.
-pub(crate) fn take_int(buf: &[u8], pos: &mut usize, prefix: u8) -> Option<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntError {
+    NeedMore,
+    Overflow,
+}
+
+/// Reads a prefixed integer from `buf[*pos..]`, distinguishing truncation from overflow.
+pub(crate) fn take_int_res(buf: &[u8], pos: &mut usize, prefix: u8) -> Result<u64, IntError> {
     let max = (1u64 << prefix) - 1;
-    let mut v = u64::from(*buf.get(*pos)?) & max;
+    let first = *buf.get(*pos).ok_or(IntError::NeedMore)?;
+    let mut v = u64::from(first) & max;
     *pos += 1;
     if v < max {
-        return Some(v);
+        return Ok(v);
     }
     let mut shift = 0u32;
     loop {
-        let b = *buf.get(*pos)?;
+        let b = *buf.get(*pos).ok_or(IntError::NeedMore)?;
         *pos += 1;
-        v = v.checked_add(u64::from(b & 0x7f).checked_shl(shift)?)?;
+        let term = u64::from(b & 0x7f)
+            .checked_shl(shift)
+            .ok_or(IntError::Overflow)?;
+        v = v.checked_add(term).ok_or(IntError::Overflow)?;
         if b & 0x80 == 0 {
-            return Some(v);
+            return Ok(v);
         }
         shift += 7;
         if shift > 62 {
-            return None;
+            return Err(IntError::Overflow);
         }
     }
+}
+
+/// Reads a prefixed integer from `buf[*pos..]`; `None` when truncated or overflowing.
+pub(crate) fn take_int(buf: &[u8], pos: &mut usize, prefix: u8) -> Option<u64> {
+    take_int_res(buf, pos, prefix).ok()
 }
 
 /// Appends a string literal whose length uses a `prefix`-bit integer with the Huffman flag just

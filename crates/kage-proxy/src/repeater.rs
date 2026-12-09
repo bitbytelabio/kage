@@ -316,10 +316,15 @@ impl Traffic {
             reason: "not found".to_owned(),
         };
         if let Some(raw) = &req.raw {
+            if self.sessions.snapshot(key).is_none() {
+                return Err(missing());
+            }
             req.raw = Some(
                 self.sessions
                     .apply_raw_h1(key, url.scheme(), raw)
-                    .ok_or_else(missing)?,
+                    .ok_or_else(|| InvalidReplay::RawRequest {
+                        reason: "no blank line ends the request head".to_owned(),
+                    })?,
             );
             return Ok(());
         }
@@ -481,7 +486,8 @@ impl Traffic {
             .trim()
             .parse()
             .map_err(|source| InvalidReplay::InvalidUri { source })?;
-        let scheme = target.scheme_str().unwrap_or("");
+        let scheme = target.scheme_str().unwrap_or("").to_ascii_lowercase();
+        let scheme = scheme.as_str();
         if scheme != "http" && scheme != "https" {
             return Err(InvalidReplay::NotHttp.into());
         }
@@ -984,9 +990,13 @@ impl Traffic {
                 reason: e.to_string(),
             }
         })?;
-        let budget = deadline.map_or(DIRECT_TIMEOUT, |d| {
-            d.saturating_duration_since(tokio::time::Instant::now())
-        });
+        let budget = match deadline {
+            Some(d) => match d.checked_duration_since(tokio::time::Instant::now()) {
+                Some(rem) if !rem.is_zero() => rem,
+                _ => return Err(fail(ReplayFailure::Timeout)),
+            },
+            None => DIRECT_TIMEOUT,
+        };
         let start = Instant::now();
         let upstream = self
             .upstream
@@ -1015,9 +1025,13 @@ impl Traffic {
                             "HTTP/3 cannot go through an upstream proxy".into(),
                         )));
                     }
-                    let addrs = kage_wire::resolve_addrs(&ep, req.resolve.as_ref())
-                        .await
-                        .map_err(wire_fail)?;
+                    let addrs = tokio::time::timeout(
+                        remaining(),
+                        kage_wire::resolve_addrs(&ep, req.resolve.as_ref()),
+                    )
+                    .await
+                    .map_err(|_| fail(ReplayFailure::Timeout))?
+                    .map_err(wire_fail)?;
                     let host = uri_hostname(&target).to_owned();
                     let ((status, headers, data, truncated), ja4) =
                         fp_h3_send(addrs, &host, fp, &fields, body, remaining())
@@ -1079,14 +1093,16 @@ impl Traffic {
             let (io, alpn) = match &fp {
                 Some(fp) => {
                     ja4 = fp_ja4(fp);
-                    fp_tls(io, fp, &host)
+                    tokio::time::timeout(remaining(), fp_tls(io, fp, &host))
                         .await
+                        .map_err(|_| fail(ReplayFailure::Timeout))?
                         .map_err(|e| fail(ReplayFailure::Wire(e)))?
                 }
                 None => {
                     let alpn: &[&[u8]] = if want_h2 { &[b"h2"] } else { &[b"http/1.1"] };
-                    kage_wire::tls_rustls(io, &host, alpn, false)
+                    tokio::time::timeout(remaining(), kage_wire::tls_rustls(io, &host, alpn, false))
                         .await
+                        .map_err(|_| fail(ReplayFailure::Timeout))?
                         .map_err(wire_fail)?
                 }
             };
@@ -1217,18 +1233,40 @@ impl Traffic {
         } else {
             req.origin.clone()
         };
+        let decoded_ce = {
+            let mut single: Option<String> = None;
+            let mut stacked = false;
+            for (n, v) in resp_headers {
+                if !n.eq_ignore_ascii_case("content-encoding") {
+                    continue;
+                }
+                for tok in v.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    if single.is_some() {
+                        stacked = true;
+                        break;
+                    }
+                    single = Some(tok.to_ascii_lowercase());
+                }
+            }
+            !stacked
+                && matches!(
+                    single.as_deref(),
+                    Some("gzip" | "x-gzip" | "deflate" | "br")
+                )
+        };
         let exchange = crate::RawExchange {
             method: wire.method.clone(),
             url: target.to_string(),
             status: i32::from(status),
             request_headers,
             request_body: wire.bytes[wire.head_end..].to_vec(),
-            // The body is stored decoded.
+            // Strip `Content-Encoding` only when the body was actually decoded; always strip
+            // hop-by-hop `Transfer-Encoding`.
             response_headers: resp_headers
                 .iter()
                 .filter(|(n, _)| {
-                    !n.eq_ignore_ascii_case("content-encoding")
-                        && !n.eq_ignore_ascii_case("transfer-encoding")
+                    !n.eq_ignore_ascii_case("transfer-encoding")
+                        && !(decoded_ce && n.eq_ignore_ascii_case("content-encoding"))
                 })
                 .cloned()
                 .collect(),
@@ -1318,7 +1356,12 @@ fn build_wire_request(
             .into());
         }
     }
-    let path = target.path_and_query().map_or("/", |p| p.as_str());
+    let raw_path = target.path_and_query().map_or("/", |p| p.as_str());
+    let path = if raw_path.starts_with('?') {
+        format!("/{raw_path}")
+    } else {
+        raw_path.to_owned()
+    };
     let mut head = format!("{method} {path} HTTP/1.1\r\n");
     let is = |h: &ReplayHeader, name: &str| h.name.eq_ignore_ascii_case(name);
     match req.headers.iter().find(|h| is(h, "host")) {
@@ -1341,7 +1384,12 @@ fn build_wire_request(
         .headers
         .iter()
         .any(|h| is(h, "content-length") || is(h, "transfer-encoding"));
-    if !req.body.is_empty() && !framed {
+    if !framed
+        && (!req.body.is_empty()
+            || method.eq_ignore_ascii_case("POST")
+            || method.eq_ignore_ascii_case("PUT")
+            || method.eq_ignore_ascii_case("PATCH"))
+    {
         let _ = write!(head, "Content-Length: {}\r\n", req.body.len());
     }
     head.push_str("\r\n");
@@ -1418,15 +1466,25 @@ fn fields_request(
             .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
             .unwrap_or_default()
     };
-    let uri = format!(
-        "{}://{}{}",
-        field(b":scheme"),
-        field(b":authority"),
-        field(b":path")
-    );
+    let scheme = field(b":scheme");
+    let authority = field(b":authority");
+    let path = field(b":path");
+    let uri = if path == "*" {
+        http::Uri::from_static("*")
+    } else {
+        http::Uri::builder()
+            .scheme(scheme.as_str())
+            .authority(authority.as_str())
+            .path_and_query(if path.is_empty() { "/" } else { path.as_str() })
+            .build()
+            .map_err(|e| format!("request uri: {e}"))?
+    };
     let mut b = http::Request::builder()
         .method(field(b":method").as_str())
         .uri(uri);
+    if path == "*" && !authority.is_empty() {
+        b = b.header(http::header::HOST, authority);
+    }
     for (n, v) in fields.iter().filter(|(n, _)| !n.starts_with(b":")) {
         b = b.header(n.as_slice(), v.as_slice());
     }
@@ -1439,7 +1497,7 @@ fn fields_request(
 fn decode_parts(
     parts: &http::response::Parts,
     data: Vec<u8>,
-    truncated: bool,
+    mut truncated: bool,
     proto: &str,
 ) -> H2Outcome {
     let headers: Vec<(String, String)> = parts
@@ -1457,7 +1515,11 @@ fn decode_parts(
         head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
     }
     head.extend_from_slice(b"\r\n");
-    let data = kage_wire::http1::decode_body(&head, data);
+    let mut data = kage_wire::http1::decode_body(&head, data);
+    if data.len() > MAX_REPLAY_RESPONSE {
+        data.truncate(MAX_REPLAY_RESPONSE);
+        truncated = true;
+    }
     (parts.status.as_u16(), headers, data, truncated)
 }
 

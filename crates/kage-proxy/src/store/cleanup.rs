@@ -134,11 +134,11 @@ impl Traffic {
     /// Removes every recorded exchange whose host contains `host` (substring LIKE).
     pub fn delete_host(&self, host: &str) -> Result<i64> {
         self.flush();
-        let like = format!("%{host}%");
+        let like = format!("%{}%", crate::store::query::escape_like(host));
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
-        let legacy = self.host_trees("host LIKE ?", &[&like as &dyn ToSql])?;
+        let legacy = self.host_trees("host LIKE ? ESCAPE '\\'", &[&like as &dyn ToSql])?;
         let mut tx = self.db.begin()?;
-        let n = self.delete_where(&mut tx, "host LIKE ?", &[&like as &dyn ToSql])?;
+        let n = self.delete_where(&mut tx, "host LIKE ? ESCAPE '\\'", &[&like as &dyn ToSql])?;
         let (stage_dir, moves) = match self.stage_trees(&legacy) {
             Ok(v) => v,
             Err((err, sd, mv)) => {
@@ -228,22 +228,30 @@ impl Traffic {
         let wmu_guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let mut unique = Vec::with_capacity(hosts.len());
         let mut seen = HashSet::with_capacity(hosts.len());
+        let mut legacy = Vec::with_capacity(hosts.len());
         for h in hosts {
-            if seen.insert(h.clone()) {
-                unique.push(h.clone());
+            let trimmed = h.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-        }
-        let mut legacy = Vec::with_capacity(unique.len());
-        for h in &unique {
-            if let Some(dir) = host_dir(&self.dir, h) {
+            if let Some(dir) = host_dir(&self.dir, trimmed) {
                 legacy.push(dir);
+            }
+            let norm = trimmed.to_ascii_lowercase();
+            if norm != trimmed
+                && let Some(dir) = host_dir(&self.dir, &norm)
+            {
+                legacy.push(dir);
+            }
+            if seen.insert(norm.clone()) {
+                unique.push(norm);
             }
         }
 
         let mut tx = self.db.begin()?;
         let mut deleted = 0i64;
         for h in &unique {
-            let n = self.delete_where(&mut tx, "host=?", &[h as &dyn ToSql])?;
+            let n = self.delete_where(&mut tx, "lower(host)=?", &[h as &dyn ToSql])?;
             deleted += n;
         }
 
@@ -422,9 +430,10 @@ impl Traffic {
 
     fn hosts_have_no_exchanges(&self, hosts: &[String]) -> Result<bool, DbError> {
         for host in hosts {
+            let norm = host.trim().to_ascii_lowercase();
             let count: i32 = self.db.query_row(
-                "SELECT count(*) FROM exchanges WHERE host=?",
-                params![host],
+                "SELECT count(*) FROM exchanges WHERE lower(host)=?",
+                params![norm],
                 |r| r.get(0),
             )?;
             if count > 0 {
@@ -437,7 +446,8 @@ impl Traffic {
     fn delete_archived_hosts(&self, hosts: &[String]) -> Result<()> {
         let mut tx = self.db.begin()?;
         for host in hosts {
-            self.delete_where(&mut tx, "host=?", &[host as &dyn ToSql])?;
+            let norm = host.trim().to_ascii_lowercase();
+            self.delete_where(&mut tx, "lower(host)=?", &[&norm as &dyn ToSql])?;
         }
         tx.commit()?;
         Ok(())
@@ -453,6 +463,13 @@ impl Traffic {
             tx.exec(
                 &format!(
                     "DELETE FROM ex_fts WHERE rowid IN (SELECT rowid FROM exchanges WHERE {where_clause})"
+                ),
+                args,
+            )
+            .map_err(|source| CleanupError::DeleteFullText { source })?;
+            tx.exec(
+                &format!(
+                    "DELETE FROM ex_fts_pending WHERE rowid IN (SELECT rowid FROM exchanges WHERE {where_clause})"
                 ),
                 args,
             )
@@ -811,12 +828,21 @@ fn gc_walk_blobs(dir: &Path, root: &Path, refs: &HashSet<String>, buckets: &mut 
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             if p != root {
                 buckets.push(p.clone());
             }
             gc_walk_blobs(&p, root, refs, buckets);
         } else if let Some(name) = entry.file_name().to_str() {
+            if name.ends_with(".tmp") {
+                continue;
+            }
             let h = name
                 .strip_suffix(".zst")
                 .or_else(|| name.strip_suffix(".bin"))
@@ -834,9 +860,15 @@ fn walk_legacy_refs(dir: &Path, root: &Path, re: &regex::bytes::Regex, refs: &mu
     };
     for entry in entries.flatten() {
         let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let name = entry.file_name();
         let name_s = name.to_string_lossy();
-        if p.is_dir() {
+        if meta.is_dir() {
             if p != root && name_s.starts_with('_') {
                 continue;
             }

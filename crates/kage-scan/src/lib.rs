@@ -262,6 +262,9 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
         })
         .register_fn("host_of", |url: &str| {
             scheme_host(url).map(|(_, host)| host).unwrap_or_default()
+        })
+        .register_fn("origin_of", |url: &str| {
+            normalized_origin(url).unwrap_or_default()
         });
     engine
 });
@@ -685,7 +688,7 @@ fn issue_from(item: Dynamic) -> Result<(Issue, Option<Confidence>), String> {
         evidence: clip(&evidence, MAX_EVIDENCE),
         dedup_key: clip(&dedup_key, MAX_EVIDENCE),
         confidence: Confidence::default(),
-        marker: clip(&marker, MAX_EVIDENCE),
+        marker: truncate_chars(&marker, MAX_EVIDENCE),
         marker_part,
         rule: None,
     };
@@ -695,6 +698,13 @@ fn issue_from(item: Dynamic) -> Result<(Issue, Option<Confidence>), String> {
 fn clip(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", &s[..at]),
+        None => s.to_owned(),
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((at, _)) => s[..at].to_owned(),
         None => s.to_owned(),
     }
 }
@@ -749,6 +759,40 @@ fn scheme_host(url: &str) -> Option<(String, String)> {
         None => authority.split(':').next().unwrap_or_default(),
     };
     Some((scheme.to_ascii_lowercase(), host.to_ascii_lowercase()))
+}
+
+/// Normalized `scheme://host:port` origin tuple (with scheme default port filled in) for RFC 6454
+/// same-origin comparison.
+fn normalized_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port_str) = if let Some(v6) = authority.strip_prefix('[') {
+        let (h, after) = v6.split_once(']')?;
+        (h.to_ascii_lowercase(), after.strip_prefix(':'))
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_ascii_lowercase(), Some(p))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port: u16 = match port_str {
+        Some(p) => p.parse().ok()?,
+        None => match scheme.as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        },
+    };
+    let host_disp = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    Some(format!("{scheme}://{host_disp}:{port}"))
 }
 
 #[cfg(test)]

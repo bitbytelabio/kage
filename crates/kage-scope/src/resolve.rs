@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{
@@ -139,7 +139,8 @@ fn configure_opts(opts: &mut ResolverOpts) {
     opts.use_hosts_file = ResolveHosts::Always;
     opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
     opts.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
-    opts.timeout = RESOLVE_TIMEOUT;
+    // Stay well below RESOLVE_TIMEOUT (3s) so hickory can fail over across nameservers.
+    opts.timeout = Duration::from_millis(1_200);
     opts.attempts = 1;
 }
 
@@ -191,9 +192,12 @@ pub struct Resolution {
 
 type FlightResult = Result<Resolution, LookupError>;
 
+/// Maximum positive entries kept in [`ResolveCache`].
+const MAX_CACHE_ENTRIES: usize = 4_096;
+
 struct CacheState {
     resolver: Arc<dyn Resolver>,
-    entries: HashMap<String, Resolution>,
+    entries: HashMap<String, (Resolution, Instant)>,
     flights: HashMap<String, watch::Receiver<Option<FlightResult>>>,
 }
 
@@ -237,9 +241,8 @@ impl ResolveCache {
                 .state
                 .lock()
                 .expect("resolve cache lock: no code panics while holding it");
-            if !fresh && let Some(e) = st.entries.get(host) {
-                let ttl = TimeDelta::from_std(RESOLVE_CACHE_TTL).unwrap_or(TimeDelta::MAX);
-                if (self.now)() - e.at < ttl {
+            if !fresh && let Some((e, inserted_at)) = st.entries.get(host) {
+                if inserted_at.elapsed() < RESOLVE_CACHE_TTL {
                     return Ok(e.clone());
                 }
             }
@@ -316,7 +319,20 @@ impl ResolveCache {
             st.flights.remove(&host);
             cleanup.armed = false;
             if let Ok(res) = &result {
-                st.entries.insert(host, res.clone());
+                if st.entries.len() >= MAX_CACHE_ENTRIES && !st.entries.contains_key(&host) {
+                    st.entries
+                        .retain(|_, (_, inserted_at)| inserted_at.elapsed() < RESOLVE_CACHE_TTL);
+                    if st.entries.len() >= MAX_CACHE_ENTRIES
+                        && let Some(oldest) = st
+                            .entries
+                            .iter()
+                            .min_by_key(|(_, (_, ts))| *ts)
+                            .map(|(k, _)| k.clone())
+                    {
+                        st.entries.remove(&oldest);
+                    }
+                }
+                st.entries.insert(host, (res.clone(), Instant::now()));
             }
         }
         let _ = tx.send(Some(result));
@@ -369,7 +385,9 @@ pub async fn resolve_route(
 }
 
 async fn system_lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, DnsError> {
-    if let Some(ip) = parse_netip_addr(host) {
+    if !host.contains('%')
+        && let Some(ip) = parse_netip_addr(host)
+    {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))

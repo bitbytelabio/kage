@@ -2,15 +2,18 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::io;
 
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
-use regex::{Regex, RegexBuilder};
+use regex::{Captures, Regex, RegexBuilder};
 use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, ImmutableString, Map};
 use sha2::{Digest, Sha256};
+
+use crate::engine::MAX_DATA_BYTES;
 
 type Fallible<T> = Result<T, Box<EvalAltResult>>;
 
@@ -18,6 +21,8 @@ type Fallible<T> = Result<T, Box<EvalAltResult>>;
 const MAX_PATTERN_BYTES: usize = 1024;
 /// Compiled size limit of one regex.
 const MAX_REGEX_SIZE: usize = 1 << 20;
+/// Maximum total elements produced by `regex_find_all` or `regex_captures_all`.
+const MAX_REGEX_ELEMENTS: usize = 16_384;
 /// Patterns kept compiled per thread, so a pattern used in a loop compiles once.
 const REGEX_CACHE_LEN: usize = 16;
 
@@ -47,39 +52,78 @@ pub(crate) fn register(engine: &mut Engine) {
             })
         })
         .register_fn("regex_find_all", |pattern: &str, text: &str| {
-            with_regex(pattern, |re| {
-                re.find_iter(text)
-                    .map(|m| Dynamic::from(m.as_str().to_owned()))
-                    .collect::<Array>()
+            with_regex_fallible(pattern, |re| {
+                let mut out = Array::new();
+                let mut total_bytes = 0usize;
+                for m in re.find_iter(text) {
+                    if out.len() >= MAX_REGEX_ELEMENTS {
+                        return Err(format!(
+                            "regex_find_all: match count exceeds {MAX_REGEX_ELEMENTS}"
+                        )
+                        .into());
+                    }
+                    total_bytes = total_bytes.saturating_add(m.as_str().len());
+                    if total_bytes > MAX_DATA_BYTES {
+                        return Err(format!(
+                            "regex_find_all: output exceeds {MAX_DATA_BYTES} bytes"
+                        )
+                        .into());
+                    }
+                    out.push(Dynamic::from(m.as_str().to_owned()));
+                }
+                Ok(out)
             })
         })
         // One array per match: index 0 is the whole match, index i group i (`()` when the
         // group did not take part).
         .register_fn("regex_captures_all", |pattern: &str, text: &str| {
-            with_regex(pattern, |re| {
-                re.captures_iter(text)
-                    .map(|caps| {
-                        Dynamic::from_array(
-                            caps.iter()
-                                .map(|g| {
-                                    g.map_or(Dynamic::UNIT, |m| {
-                                        Dynamic::from(m.as_str().to_owned())
-                                    })
-                                })
-                                .collect::<Array>(),
-                        )
-                    })
-                    .collect::<Array>()
+            with_regex_fallible(pattern, |re| {
+                let mut out = Array::new();
+                let mut total_items = 0usize;
+                let mut total_bytes = 0usize;
+                for caps in re.captures_iter(text) {
+                    let mut group_arr = Array::with_capacity(caps.len());
+                    for g in caps.iter() {
+                        total_items += 1;
+                        if total_items > MAX_REGEX_ELEMENTS {
+                            return Err(format!(
+                                "regex_captures_all: capture count exceeds {MAX_REGEX_ELEMENTS}"
+                            )
+                            .into());
+                        }
+                        if let Some(m) = g {
+                            total_bytes = total_bytes.saturating_add(m.as_str().len());
+                            if total_bytes > MAX_DATA_BYTES {
+                                return Err(format!(
+                                    "regex_captures_all: output exceeds {MAX_DATA_BYTES} bytes"
+                                )
+                                .into());
+                            }
+                            group_arr.push(Dynamic::from(m.as_str().to_owned()));
+                        } else {
+                            group_arr.push(Dynamic::UNIT);
+                        }
+                    }
+                    out.push(Dynamic::from_array(group_arr));
+                }
+                Ok(out)
             })
         })
         .register_fn(
             "regex_replace_all",
             |pattern: &str, text: &str, replacement: &str| {
-                with_regex(pattern, |re| re.replace_all(text, replacement).into_owned())
+                with_regex_fallible(pattern, |re| {
+                    replace_all_bounded(re, text, replacement, MAX_DATA_BYTES).ok_or_else(|| {
+                        format!("regex_replace_all: output exceeds {MAX_DATA_BYTES} bytes").into()
+                    })
+                })
             },
         )
         .register_fn("json_encode", |value: Dynamic| -> Fallible<String> {
-            serde_json::to_string(&value).map_err(|e| format!("json_encode: {e}").into())
+            let mut w = BoundedWriter::new(MAX_DATA_BYTES);
+            serde_json::to_writer(&mut w, &value)
+                .map_err(|e| format!("json_encode: {e}"))?;
+            String::from_utf8(w.buf).map_err(|e| format!("json_encode: {e}").into())
         })
         .register_fn("json_decode", |text: &str| -> Fallible<Dynamic> {
             serde_json::from_str(text).map_err(|e| format!("json_decode: {e}").into())
@@ -128,12 +172,16 @@ pub(crate) fn register(engine: &mut Engine) {
 
 /// Runs `f` on the compiled `pattern`.
 fn with_regex<R>(pattern: &str, f: impl FnOnce(&Regex) -> R) -> Fallible<R> {
+    with_regex_fallible(pattern, |re| Ok(f(re)))
+}
+
+fn with_regex_fallible<R>(pattern: &str, f: impl FnOnce(&Regex) -> Fallible<R>) -> Fallible<R> {
     if pattern.len() > MAX_PATTERN_BYTES {
         return Err(format!("regex pattern exceeds {MAX_PATTERN_BYTES} bytes").into());
     }
     REGEX_CACHE.with_borrow_mut(|cache| {
         if let Some((_, re)) = cache.iter().find(|(p, _)| **p == *pattern) {
-            return Ok(f(re));
+            return f(re);
         }
         let re = RegexBuilder::new(pattern)
             .size_limit(MAX_REGEX_SIZE)
@@ -144,8 +192,141 @@ fn with_regex<R>(pattern: &str, f: impl FnOnce(&Regex) -> R) -> Fallible<R> {
             cache.pop_front();
         }
         cache.push_back((pattern.into(), re));
-        Ok(out)
+        out
     })
+}
+
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl io::Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(io::Error::other(format!(
+                "output exceeds {} bytes",
+                self.limit
+            )));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn push_str_bounded(dst: &mut String, s: &str, limit: usize) -> bool {
+    if dst.len().saturating_add(s.len()) > limit {
+        return false;
+    }
+    dst.push_str(s);
+    true
+}
+
+fn replace_all_bounded(re: &Regex, text: &str, replacement: &str, limit: usize) -> Option<String> {
+    let mut dst = String::new();
+    let mut last = 0usize;
+    let tmpl = replacement.as_bytes();
+    for caps in re.captures_iter(text) {
+        let m = caps.get(0).expect("group 0 is the whole match");
+        if !push_str_bounded(&mut dst, &text[last..m.start()], limit) {
+            return None;
+        }
+        if !expand_str_bounded(&caps, replacement, tmpl, &mut dst, limit) {
+            return None;
+        }
+        last = m.end();
+    }
+    if !push_str_bounded(&mut dst, &text[last..], limit) {
+        return None;
+    }
+    Some(dst)
+}
+
+fn expand_str_bounded(
+    caps: &Captures<'_>,
+    replacement: &str,
+    tmpl: &[u8],
+    dst: &mut String,
+    limit: usize,
+) -> bool {
+    let mut i = 0;
+    while i < tmpl.len() {
+        let Some(rel) = tmpl[i..].iter().position(|&b| b == b'$') else {
+            return push_str_bounded(dst, &replacement[i..], limit);
+        };
+        if !push_str_bounded(dst, &replacement[i..i + rel], limit) {
+            return false;
+        }
+        i += rel + 1;
+        if i >= tmpl.len() {
+            return push_str_bounded(dst, "$", limit);
+        }
+        match tmpl[i] {
+            b'$' => {
+                if !push_str_bounded(dst, "$", limit) {
+                    return false;
+                }
+                i += 1;
+            }
+            b'{' => {
+                let start = i + 1;
+                if let Some(rel_end) = tmpl[start..].iter().position(|&b| b == b'}') {
+                    let name = &replacement[start..start + rel_end];
+                    i = start + rel_end + 1;
+                    if let Some(m) = resolve_capture_str(caps, name)
+                        && !push_str_bounded(dst, m, limit)
+                    {
+                        return false;
+                    }
+                } else {
+                    if !push_str_bounded(dst, "${", limit) {
+                        return false;
+                    }
+                    i = start;
+                }
+            }
+            b if b.is_ascii_alphanumeric() || b == b'_' => {
+                let start = i;
+                while i < tmpl.len() && (tmpl[i].is_ascii_alphanumeric() || tmpl[i] == b'_') {
+                    i += 1;
+                }
+                let name = &replacement[start..i];
+                if let Some(m) = resolve_capture_str(caps, name)
+                    && !push_str_bounded(dst, m, limit)
+                {
+                    return false;
+                }
+            }
+            _ => {
+                if !push_str_bounded(dst, "$", limit) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn resolve_capture_str<'t>(caps: &Captures<'t>, name: &str) -> Option<&'t str> {
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+        let idx: usize = name.parse().ok()?;
+        caps.get(idx).map(|m| m.as_str())
+    } else {
+        caps.name(name).map(|m| m.as_str())
+    }
 }
 
 /// Runs `f` on the bytes of a BLOB or of a string's UTF-8.
@@ -219,17 +400,31 @@ fn query_parse(query: &str) -> Map {
 }
 
 /// Encodes a map as a query string, names sorted. An array value repeats the name once per
-/// element; a `()` value is left out.
-fn query_encode(params: Map) -> String {
-    let mut out = form_urlencoded::Serializer::new(String::new());
+/// element; a `()` value is left out. Fails if the encoded output exceeds `MAX_DATA_BYTES`.
+fn query_encode(params: Map) -> Fallible<String> {
+    let mut out = String::new();
+    let append = |out: &mut String, k: &str, v: &str| -> Fallible<()> {
+        let mut ser = form_urlencoded::Serializer::new(String::new());
+        ser.append_pair(k, v);
+        let pair = ser.finish();
+        let sep = usize::from(!out.is_empty());
+        if out.len().saturating_add(sep).saturating_add(pair.len()) > MAX_DATA_BYTES {
+            return Err(format!("query_encode: output exceeds {MAX_DATA_BYTES} bytes").into());
+        }
+        if sep > 0 {
+            out.push('&');
+        }
+        out.push_str(&pair);
+        Ok(())
+    };
     for (name, value) in &params {
         if let Some(values) = value.read_lock::<Array>() {
             for v in values.iter() {
-                out.append_pair(name, &v.to_string());
+                append(&mut out, name, &v.to_string())?;
             }
         } else if !value.is_unit() {
-            out.append_pair(name, &value.to_string());
+            append(&mut out, name, &value.to_string())?;
         }
     }
-    out.finish()
+    Ok(out)
 }

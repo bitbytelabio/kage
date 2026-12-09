@@ -21,8 +21,9 @@ fn scan(ex) {
     }
     let origin = header(ex.req_head, "Origin");
     if type_of(origin) != "string" || origin != acao || origin == "null" { return []; }
-    let o = host_of(origin);
-    if o == "" || ex.host == "" || o == ex.host { return []; }
+    let req_orig = origin_of(origin);
+    let tgt_orig = origin_of(ex.url);
+    if req_orig == "" || tgt_orig == "" || req_orig == tgt_orig { return []; }
     let sev = if credentials { "high" } else { "low" };
     let title = if credentials { "CORS reflects a foreign origin with credentials" } else { "CORS reflects a foreign origin" };
     [#{ rule: "cors.reflected_origin", severity: sev, title: title, evidence: "Origin: " + origin + " -> Access-Control-Allow-Origin: " + acao, dedup_key: ex.url_template, marker: acao }]

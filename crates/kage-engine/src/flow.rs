@@ -69,6 +69,24 @@ impl Headers {
         }
         out
     }
+
+    pub fn to_http_headers(&self) -> http::HeaderMap {
+        let mut out = http::HeaderMap::new();
+        for (k, vs) in &self.0 {
+            if let Ok(name) = http::HeaderName::from_bytes(k.as_bytes()) {
+                for v in vs {
+                    if let Ok(val) = http::HeaderValue::from_bytes(v) {
+                        out.append(name.clone(), val);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// Completion signal fired once a flow has finished.
@@ -108,6 +126,8 @@ impl FlowDone {
             return;
         }
         let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_done() {
             return;
         }
@@ -154,6 +174,7 @@ pub struct FlowRequest {
     /// request lists headers in this order, then any other names in `header`.
     pub header_order: Vec<String>,
     pub body: Vec<u8>,
+    pub trailers: Option<Headers>,
     pub raw: RawRequestInfo,
 }
 
@@ -172,6 +193,7 @@ impl FlowRequest {
             header,
             header_order: Vec::new(),
             body: Vec::new(),
+            trailers: None,
             raw,
         }
     }
@@ -184,6 +206,8 @@ pub struct FlowResponse {
     pub header: Headers,
     /// `None` during `response_headers` unless an addon short-circuits by setting a body.
     pub body: Option<Vec<u8>>,
+    /// Trailing HTTP headers (e.g. gRPC `grpc-status` / `grpc-message` over HTTP/2).
+    pub trailers: Option<Headers>,
     /// Whether the upstream closed the connection (`Connection: close` sent to client).
     pub close: bool,
 }
@@ -194,6 +218,7 @@ impl FlowResponse {
             status_code,
             header,
             body: None,
+            trailers: None,
             close: false,
         }
     }
@@ -203,6 +228,7 @@ impl FlowResponse {
             status_code,
             header,
             body: Some(body),
+            trailers: None,
             close: false,
         }
     }
@@ -217,10 +243,16 @@ pub struct WebSocketMessage {
     pub timestamp: SystemTime,
 }
 
+/// Maximum WebSocket messages retained in memory on a [`Flow`] to bound long-lived streams.
+const MAX_WS_MESSAGES: usize = 4_096;
+/// Maximum retained WebSocket payload bytes on a [`Flow`].
+const MAX_WS_BYTES: usize = 16 << 20;
+
 /// WebSocket message log on a [`Flow`], protected by a public [`Mutex`].
 #[derive(Debug, Default)]
 pub struct WebSocketData {
     pub messages: Mutex<Vec<WebSocketMessage>>,
+    meta: Mutex<(usize, usize)>, // (base_offset, retained_bytes)
 }
 
 impl WebSocketData {
@@ -229,6 +261,7 @@ impl WebSocketData {
     }
 
     pub fn add_message(&self, msg_type: i32, content: Vec<u8>, from_client: bool) -> usize {
+        let msg_bytes = content.len();
         let msg = WebSocketMessage {
             msg_type,
             content,
@@ -236,14 +269,40 @@ impl WebSocketData {
             timestamp: SystemTime::now(),
         };
         let mut guard = self.messages.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = guard.len();
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         guard.push(msg);
-        idx
+        meta.1 = meta.1.saturating_add(msg_bytes);
+        while guard.len() > MAX_WS_MESSAGES || (guard.len() > 1 && meta.1 > MAX_WS_BYTES) {
+            let evicted = guard.remove(0);
+            meta.0 += 1;
+            meta.1 = meta.1.saturating_sub(evicted.content.len());
+        }
+        meta.0 + guard.len() - 1
     }
 
     pub fn message_content(&self, idx: usize) -> Option<Vec<u8>> {
         let guard = self.messages.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(idx).map(|m| m.content.clone())
+        let base = self.meta.lock().unwrap_or_else(|e| e.into_inner()).0;
+        let rel = idx.checked_sub(base)?;
+        guard.get(rel).map(|m| m.content.clone())
+    }
+
+    /// Returns all retained messages at or after logical `cursor` and advances `cursor`.
+    pub fn messages_since(&self, cursor: &mut usize) -> Vec<WebSocketMessage> {
+        let guard = self.messages.lock().unwrap_or_else(|e| e.into_inner());
+        let base = self.meta.lock().unwrap_or_else(|e| e.into_inner()).0;
+        let total = base + guard.len();
+        if *cursor < base {
+            *cursor = base;
+        }
+        if *cursor >= total {
+            *cursor = total;
+            return Vec::new();
+        }
+        let rel = *cursor - base;
+        let out = guard[rel..].to_vec();
+        *cursor = total;
+        out
     }
 }
 
@@ -258,10 +317,17 @@ pub struct SseEvent {
     pub time: SystemTime,
 }
 
+/// Maximum SSE events retained in memory on a [`Flow`] to avoid unbounded RAM growth.
+const MAX_SSE_RETAINED_EVENTS: usize = 4096;
+/// Maximum total SSE event bytes retained in memory on a [`Flow`].
+const MAX_SSE_RETAINED_BYTES: usize = 16 << 20;
+
 /// SSE event log on a [`Flow`], protected by a public [`Mutex`].
 #[derive(Debug, Default)]
 pub struct SseData {
     pub events: Mutex<Vec<SseEvent>>,
+    base_index: std::sync::atomic::AtomicUsize,
+    retained_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl SseData {
@@ -270,10 +336,40 @@ impl SseData {
     }
 
     pub fn add_event(&self, event: SseEvent) {
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(event);
+        let ev_bytes = event.raw.len() + event.data.len();
+        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(event);
+        let mut total = self
+            .retained_bytes
+            .fetch_add(ev_bytes, std::sync::atomic::Ordering::Relaxed)
+            + ev_bytes;
+        let mut evicted = 0usize;
+        while guard.len() > MAX_SSE_RETAINED_EVENTS
+            || (guard.len() > 1 && total > MAX_SSE_RETAINED_BYTES)
+        {
+            let removed = guard.remove(0);
+            let rm_bytes = removed.raw.len() + removed.data.len();
+            total = total.saturating_sub(rm_bytes);
+            evicted += 1;
+        }
+        if evicted > 0 {
+            self.base_index
+                .fetch_add(evicted, std::sync::atomic::Ordering::Relaxed);
+            self.retained_bytes
+                .store(total, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Returns all events added since logical cursor `*cursor` and advances `*cursor`.
+    pub fn events_since(&self, cursor: &mut usize) -> Vec<SseEvent> {
+        let guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let base = self.base_index.load(std::sync::atomic::Ordering::Relaxed);
+        let end = base + guard.len();
+        let start_logical = (*cursor).max(base).min(end);
+        let start = start_logical - base;
+        let slice = guard[start..].to_vec();
+        *cursor = end;
+        slice
     }
 }
 

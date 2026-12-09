@@ -139,7 +139,11 @@ fn compile_host(h: &str) -> Result<(String, bool)> {
     if has_port(h) {
         return Err(Error::HostMatcherWithPort);
     }
-    Ok((h.to_owned(), glob))
+    let normalized = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(h);
+    Ok((normalized.to_owned(), glob))
 }
 
 /// Whether `h` names a port: `ip:port`, `[ipv6]:port` or `name:port` (one colon, no brackets).

@@ -1,19 +1,30 @@
 //! HTTP body type plus body buffering and streaming helpers.
 
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
+use http::HeaderMap;
 use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, Empty, Full, StreamBody};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::{Body as HyperBody, Frame, Incoming, SizeHint};
 
 use crate::addon::BodyStream;
 use crate::detect::map_hyper_error;
 use crate::error::ProxyError;
+use crate::flow::FlowDoneGuard;
 
 pub(crate) type HttpBody = UnsyncBoxBody<Bytes, ProxyError>;
+
+/// Shared slot carrying trailing headers from a streaming [`IncomingStream`] to the outgoing
+/// [`HttpBody`] after any `BodyStream` modifiers run.
+pub(crate) type SharedTrailers = Arc<Mutex<Option<HeaderMap>>>;
+
+pub(super) fn new_shared_trailers() -> SharedTrailers {
+    Arc::new(Mutex::new(None))
+}
 
 /// A received body: from hyper (client requests, hyper upstream responses), from the
 /// fingerprint-faithful `http2` upstream client, or from HTTP/3 (either side).
@@ -75,9 +86,78 @@ pub(crate) fn full_body(bytes: impl Into<Bytes>) -> HttpBody {
         .boxed_unsync()
 }
 
+pub(crate) fn full_body_with_trailers(
+    bytes: impl Into<Bytes>,
+    trailers: Option<HeaderMap>,
+) -> HttpBody {
+    let data = bytes.into();
+    match trailers {
+        Some(t) if !t.is_empty() => FullWithTrailers {
+            data: (!data.is_empty()).then_some(data),
+            trailers: Some(t),
+        }
+        .boxed_unsync(),
+        _ => full_body(data),
+    }
+}
+
+struct FullWithTrailers {
+    data: Option<Bytes>,
+    trailers: Option<HeaderMap>,
+}
+
+impl HyperBody for FullWithTrailers {
+    type Data = Bytes;
+    type Error = ProxyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, ProxyError>>> {
+        if let Some(d) = self.data.take() {
+            return Poll::Ready(Some(Ok(Frame::data(d))));
+        }
+        if let Some(t) = self.trailers.take() {
+            return Poll::Ready(Some(Ok(Frame::trailers(t))));
+        }
+        Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none() && self.trailers.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let len = self.data.as_ref().map_or(0, Bytes::len) as u64;
+        SizeHint::with_exact(len)
+    }
+}
+
 pub(super) enum BufferedOrStream {
-    Buffered(Vec<u8>),
-    Streamed(BodyStream),
+    Buffered {
+        body: Vec<u8>,
+        trailers: Option<HeaderMap>,
+    },
+    Streamed {
+        stream: BodyStream,
+        trailers: SharedTrailers,
+    },
+}
+
+fn merge_trailers(dst: &mut Option<HeaderMap>, src: HeaderMap) {
+    if src.is_empty() {
+        return;
+    }
+    match dst {
+        Some(existing) => {
+            for (k, v) in src {
+                if let Some(name) = k {
+                    existing.append(name, v);
+                }
+            }
+        }
+        None => *dst = Some(src),
+    }
 }
 
 pub(super) async fn buffer_body_up_to_limit(
@@ -85,27 +165,49 @@ pub(super) async fn buffer_body_up_to_limit(
     limit: usize,
 ) -> Result<BufferedOrStream, ProxyError> {
     let mut buf = Vec::new();
+    let mut trailers: Option<HeaderMap> = None;
     while let Some(frame_res) = incoming.frame().await {
         let frame = frame_res?;
-        if let Ok(data) = frame.into_data()
-            && !data.is_empty()
-        {
-            buf.extend_from_slice(&data);
-            if buf.len() >= limit {
-                let rest = incoming_to_stream(incoming);
-                return Ok(BufferedOrStream::Streamed(prepend_stream(buf, rest)));
+        match frame.into_data() {
+            Ok(data) => {
+                if !data.is_empty() {
+                    buf.extend_from_slice(&data);
+                    if buf.len() >= limit {
+                        let shared = new_shared_trailers();
+                        if let Some(t) = trailers.take() {
+                            *shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+                        }
+                        let rest = incoming_to_stream(incoming, Arc::clone(&shared));
+                        return Ok(BufferedOrStream::Streamed {
+                            stream: prepend_stream(buf, rest),
+                            trailers: shared,
+                        });
+                    }
+                }
+            }
+            Err(frame) => {
+                if let Ok(t) = frame.into_trailers() {
+                    merge_trailers(&mut trailers, t);
+                }
             }
         }
     }
-    Ok(BufferedOrStream::Buffered(buf))
+    Ok(BufferedOrStream::Buffered {
+        body: buf,
+        trailers,
+    })
 }
 
-pub(super) fn incoming_to_stream(incoming: RecvBody) -> BodyStream {
-    Box::pin(IncomingStream { inner: incoming })
+pub(super) fn incoming_to_stream(incoming: RecvBody, trailers: SharedTrailers) -> BodyStream {
+    Box::pin(IncomingStream {
+        inner: incoming,
+        trailers,
+    })
 }
 
 struct IncomingStream {
     inner: RecvBody,
+    trailers: SharedTrailers,
 }
 
 impl Stream for IncomingStream {
@@ -117,13 +219,19 @@ impl Stream for IncomingStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
-                Poll::Ready(Some(Ok(frame))) => {
-                    if let Ok(data) = frame.into_data()
-                        && !data.is_empty()
-                    {
-                        return Poll::Ready(Some(Ok(data)));
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => {
+                        if !data.is_empty() {
+                            return Poll::Ready(Some(Ok(data)));
+                        }
                     }
-                }
+                    Err(frame) => {
+                        if let Ok(t) = frame.into_trailers() {
+                            let mut slot = self.trailers.lock().unwrap_or_else(|e| e.into_inner());
+                            merge_trailers(&mut slot, t);
+                        }
+                    }
+                },
             }
         }
     }
@@ -144,7 +252,54 @@ pub(super) fn prepend_stream(prefix: Vec<u8>, tail: BodyStream) -> BodyStream {
     Box::pin(head.chain(tail))
 }
 
-pub(super) fn stream_to_http_body(stream: BodyStream) -> HttpBody {
-    let frame_stream = stream.map(|res| res.map(Frame::data));
-    BodyExt::boxed_unsync(StreamBody::new(frame_stream))
+struct StreamWithTrailers {
+    stream: BodyStream,
+    stream_done: bool,
+    trailers: Option<SharedTrailers>,
+    _done_guard: Option<FlowDoneGuard>,
+}
+
+impl HyperBody for StreamWithTrailers {
+    type Data = Bytes;
+    type Error = ProxyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, ProxyError>>> {
+        if !self.stream_done {
+            match self.stream.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(data))) => return Poll::Ready(Some(Ok(Frame::data(data)))),
+                Poll::Ready(Some(Err(e))) => {
+                    self.stream_done = true;
+                    return Poll::Ready(Some(Err(e)));
+                }
+                Poll::Ready(None) => {
+                    self.stream_done = true;
+                }
+            }
+        }
+        if let Some(shared) = self.trailers.take()
+            && let Some(t) = shared.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && !t.is_empty()
+        {
+            return Poll::Ready(Some(Ok(Frame::trailers(t))));
+        }
+        Poll::Ready(None)
+    }
+}
+
+pub(super) fn stream_to_http_body_with_trailers(
+    stream: BodyStream,
+    trailers: Option<SharedTrailers>,
+    done_guard: Option<FlowDoneGuard>,
+) -> HttpBody {
+    StreamWithTrailers {
+        stream,
+        stream_done: false,
+        trailers,
+        _done_guard: done_guard,
+    }
+    .boxed_unsync()
 }

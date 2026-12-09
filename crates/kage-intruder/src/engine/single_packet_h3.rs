@@ -25,9 +25,16 @@ const SETTLE: Duration = Duration::from_millis(100);
 pub(crate) async fn run_batch(core: Arc<EngineCore>, jobs: Vec<Job>) {
     let (tx, rx) = oneshot::channel();
     let c = Arc::clone(&core);
+    let slot = Arc::new(std::sync::Mutex::new(Some(jobs)));
+    let thread_slot = Arc::clone(&slot);
     let spawned = std::thread::Builder::new()
         .name("kage-h3-single-packet".to_owned())
         .spawn(move || {
+            let jobs = thread_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_default();
             match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -44,6 +51,9 @@ pub(crate) async fn run_batch(core: Arc<EngineCore>, jobs: Vec<Job>) {
         });
     if let Err(e) = spawned {
         core.log.line(&format!("HTTP/3 single-packet thread: {e}"));
+        if let Some(jobs) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            fail_all(&core, jobs, &format!("HTTP/3 single-packet thread: {e}"));
+        }
         return;
     }
     let _ = rx.await;
@@ -51,7 +61,7 @@ pub(crate) async fn run_batch(core: Arc<EngineCore>, jobs: Vec<Job>) {
 
 fn fail_all(core: &Arc<EngineCore>, jobs: Vec<Job>, err: &str) {
     for job in jobs {
-        core.retry_or_fail(job, err.to_owned());
+        core.fail_permanently(job, err.to_owned());
     }
 }
 
@@ -69,21 +79,26 @@ async fn run(core: Arc<EngineCore>, jobs: Vec<Job>) {
     };
     // Phase 1: HEADERS and all DATA but the last byte; bodyless requests hold their FIN.
     let mut groups: BTreeMap<u64, Vec<Pending>> = BTreeMap::new();
-    for job in jobs {
+    let mut iter = jobs.into_iter();
+    while let Some(job) = iter.next() {
         let Some((job, req)) = translate(&core, job) else {
             continue;
         };
         let raw = match tokio::time::timeout(core.cfg.timeout, sender.open_raw()).await {
             Ok(Ok(raw)) => raw,
             Ok(Err(e)) => {
-                core.retry_or_fail(job, format!("open stream: {e}"));
+                core.fail_permanently(job, format!("open stream: {e}"));
                 continue;
             }
             Err(_) => {
-                let mut job = job;
-                job.attempts = u32::MAX;
-                core.retry_or_fail(job, "gate exceeds the server's stream credit".to_owned());
-                continue;
+                // Stream credit is exhausted; fail this job and every remaining job in the gate
+                // immediately so Phase 2 fires before already-opened streams time out.
+                let msg = "gate exceeds the server's stream credit".to_owned();
+                core.fail_permanently(job, msg.clone());
+                for rest in iter {
+                    core.fail_permanently(rest, msg.clone());
+                }
+                break;
             }
         };
         let h3::RawStream { mut send, recv } = raw;
@@ -93,9 +108,18 @@ async fn run(core: Arc<EngineCore>, jobs: Vec<Job>) {
             out.extend_from_slice(&h3::frame::header(h3::frame::DATA, req.body.len()));
             out.extend_from_slice(early);
         }
-        if let Err(e) = send.write_all(&out).await {
-            core.retry_or_fail(job, format!("write: {e}"));
-            continue;
+        match tokio::time::timeout(core.cfg.timeout, send.write_all(&out)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = send.reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
+                core.fail_permanently(job, format!("write: {e}"));
+                continue;
+            }
+            Err(_) => {
+                let _ = send.reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
+                core.fail_permanently(job, "Phase 1 write timed out".to_owned());
+                continue;
+            }
         }
         groups.entry(job.delay_ms).or_default().push(Pending {
             job,
@@ -122,11 +146,15 @@ async fn run(core: Arc<EngineCore>, jobs: Vec<Job>) {
                 match p.send.write_chunk(Bytes::copy_from_slice(&[b])).now_or_never() {
                     Some(Ok(())) => {}
                     Some(Err(e)) => {
-                        core.retry_or_fail(p.job, format!("write: {e}"));
+                        let _ = p.send.reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
+                        core.fail_permanently(p.job, format!("write: {e}"));
                         continue;
                     }
                     None => {
-                        core.retry_or_fail(
+                        // Reset before dropping so quinn does not emit a truncated-DATA FIN
+                        // (which triggers connection-level H3_FRAME_ERROR killing the whole batch).
+                        let _ = p.send.reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
+                        core.fail_permanently(
                             p.job,
                             "flow control blocked the final frame".to_owned(),
                         );
@@ -135,7 +163,8 @@ async fn run(core: Arc<EngineCore>, jobs: Vec<Job>) {
                 }
             }
             if let Err(e) = p.send.finish() {
-                core.retry_or_fail(p.job, format!("finish: {e}"));
+                let _ = p.send.reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
+                core.fail_permanently(p.job, format!("finish: {e}"));
                 continue;
             }
             sent_ok.push(p);

@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use rusqlite::{ToSql, params};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{RawCaptureError, Result};
 use crate::store::sqlite_pool::{DbError, row_bytes, row_opt_string, row_string};
@@ -35,15 +35,23 @@ pub struct RawUdpDatagram {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        serialize_with = "ser_b64"
+        serialize_with = "ser_b64",
+        deserialize_with = "de_b64"
     )]
     pub preview: Vec<u8>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub blob: String,
 }
 
-fn ser_b64<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+fn ser_b64<S: Serializer>(bytes: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
     s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn de_b64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>, D::Error> {
+    let s = String::deserialize(d)?;
+    base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -58,8 +66,8 @@ pub struct RawUdpFilter {
 
 impl Traffic {
     fn new_raw_udp_datagram_id(&self, ts_ms: i64) -> String {
-        let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        format!("udp-{ts_ms}-{:04}", n.rem_euclid(10_000))
+        let n = (self.seq.fetch_add(1, Ordering::Relaxed) + 1) as u64;
+        format!("udp-{ts_ms}-{n:08x}")
     }
 
     /// Persists one forwarded UDP datagram into `raw_udp_datagrams`.
@@ -81,9 +89,8 @@ impl Traffic {
             .map(|d| d.as_millis() as i64)
             .unwrap_or_else(unix_now_millis);
 
-        let (preview, blob_hash) = self.spill_raw_dir(&rec.payload, preview_bytes);
-
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let (preview, blob_hash) = self.spill_raw_dir(&rec.payload, preview_bytes);
         let id = self.new_raw_udp_datagram_id(ts_ms);
         let assoc_id = rec.association_id.trim().to_owned();
         let host = rec.host.trim().to_lowercase();

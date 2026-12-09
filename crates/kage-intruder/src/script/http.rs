@@ -17,17 +17,22 @@ struct Head {
 }
 
 impl Head {
-    /// The first `\r\n\r\n`, else the first `\n\n`, ends the head.
+    /// The earliest of `\r\n\r\n` and `\n\n` ends the head.
     fn find(msg: &str) -> Option<Head> {
-        match msg.find("\r\n\r\n") {
-            Some(i) => Some(Head {
-                len: i + 2,
+        match (msg.find("\r\n\r\n"), msg.find("\n\n")) {
+            (Some(a), Some(b)) if a <= b => Some(Head {
+                len: a + 2,
                 eol: "\r\n",
             }),
-            None => msg.find("\n\n").map(|i| Head {
-                len: i + 1,
+            (Some(a), None) => Some(Head {
+                len: a + 2,
+                eol: "\r\n",
+            }),
+            (_, Some(b)) => Some(Head {
+                len: b + 1,
                 eol: "\n",
             }),
+            (None, None) => None,
         }
     }
 
@@ -217,17 +222,32 @@ fn set_pair(pairs: &str, sep: char, joiner: &str, name: &str, value: &str) -> St
 
 pub(super) fn set_cookie(msg: &str, name: &str, value: &str) -> Result<String, String> {
     let head = head_of(msg, "http_set_cookie")?;
+    let has_named_cookie = |rest: &str| {
+        rest.split(';')
+            .any(|p| p.split_once('=').is_some_and(|(k, _)| k.trim() == name))
+    };
+    let found_in_any = values(msg, "cookie").any(has_named_cookie);
     let mut done = false;
     let out = rewrite_headers(
         msg,
         head,
         |text| {
-            if done || !is_named(text, "cookie") {
+            if !is_named(text, "cookie") {
+                return Some(text.to_owned());
+            }
+            let colon = text.find(':').unwrap_or(text.len());
+            let (n, rest) = (&text[..colon], &text[colon + 1..]);
+            if found_in_any {
+                if !has_named_cookie(rest) {
+                    return Some(text.to_owned());
+                }
+                done = true;
+                return Some(format!("{n}:{}", set_pair(rest, ';', "; ", name, value)));
+            }
+            if done {
                 return Some(text.to_owned());
             }
             done = true;
-            let colon = text.find(':').unwrap_or(text.len());
-            let (n, rest) = (&text[..colon], &text[colon + 1..]);
             if rest.trim().is_empty() {
                 return Some(format!("{n}: {name}={value}"));
             }

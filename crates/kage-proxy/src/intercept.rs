@@ -204,6 +204,9 @@ impl Edit {
                 if let Some(u) = self.url
                     && u != r.url
                 {
+                    if let Some(auth) = u.authority() {
+                        r.raw_host = auth.as_str().to_owned();
+                    }
                     r.url = u;
                 }
                 if let Some(hs) = self.headers {
@@ -213,6 +216,7 @@ impl Edit {
                 }
                 if let Some(b) = self.body {
                     r.body = b;
+                    r.header.del("Content-Length");
                 }
             }
             InterceptPhase::Response => {
@@ -227,6 +231,9 @@ impl Edit {
                 }
                 if let Some(b) = self.body {
                     r.body = Some(b);
+                    r.header.del("Content-Length");
+                    r.header.del("ETag");
+                    r.header.del("Content-Md5");
                 }
             }
         }
@@ -307,7 +314,8 @@ impl Intercept {
     }
 
     /// Replaces the config and forwards unchanged every held item it no longer selects.
-    pub fn set_config(&self, cfg: InterceptConfig) {
+    pub fn set_config(&self, mut cfg: InterceptConfig) {
+        cfg.timeout_secs = cfg.timeout_secs.min(MAX_TIMEOUT_SECS);
         let mut st = self.lock();
         st.cfg = cfg;
         let release: Vec<u64> = st
@@ -395,6 +403,17 @@ impl Intercept {
             let mut st = self.lock();
             if st.seen.len() >= SEEN_PRUNE_AT {
                 st.prune_seen();
+                if st.seen.len() >= SEEN_PRUNE_AT && !st.seen.contains_key(&tag) {
+                    // Evict oldest entry so adversarial unique tags cannot grow `seen` unboundedly.
+                    if let Some(oldest) = st
+                        .seen
+                        .iter()
+                        .min_by_key(|(_, ts)| *ts)
+                        .map(|(k, _)| k.clone())
+                    {
+                        st.seen.remove(&oldest);
+                    }
+                }
             }
             st.seen.insert(tag.clone(), Utc::now());
             if !st.selects(&tag, phase) {
@@ -483,6 +502,9 @@ impl Drop for HeldGuard<'_> {
     }
 }
 
+/// Maximum allowed intercept hold timeout (1 year), avoiding `chrono::TimeDelta` / `Instant` overflow.
+const MAX_TIMEOUT_SECS: u64 = 365 * 86_400;
+
 fn new_item(
     id: u64,
     tag: String,
@@ -491,9 +513,11 @@ fn new_item(
     timeout_secs: u64,
 ) -> InterceptItem {
     let created_at = Utc::now();
+    let timeout_secs = timeout_secs.min(MAX_TIMEOUT_SECS);
     let deadline_at = (timeout_secs > 0).then(|| {
-        created_at + chrono::TimeDelta::seconds(i64::try_from(timeout_secs).unwrap_or(i64::MAX))
-    });
+        chrono::TimeDelta::try_seconds(timeout_secs as i64)
+            .and_then(|d| created_at.checked_add_signed(d))
+    }).flatten();
     let req = &flow.request;
     let (status, headers, body) = match (phase, flow.response.as_ref()) {
         (InterceptPhase::Response, Some(r)) => (

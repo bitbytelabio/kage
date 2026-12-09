@@ -273,6 +273,9 @@ fn read_varint(buf: &[u8], i: &mut usize) -> Option<u64> {
     for shift in 0..10 {
         let b = *buf.get(*i)?;
         *i += 1;
+        if shift == 9 && b > 1 {
+            return None;
+        }
         v |= u64::from(b & 0x7f) << (shift * 7);
         if b < 0x80 {
             return Some(v);

@@ -214,6 +214,7 @@ mod imp {
     }
 
     struct Flow {
+        id: u64,
         tx: mpsc::UnboundedSender<Bytes>,
         last: Instant,
     }
@@ -243,23 +244,28 @@ mod imp {
             .mitm
             .then(|| Arc::clone(&t.proxy));
         let fallback = Arc::clone(&t.proxy);
-        tokio::spawn(serve(sock, cfg, proxy, fallback, stop));
+        tokio::spawn(serve(sock, bound, cfg, proxy, fallback, stop));
         Ok(bound)
     }
 
     async fn serve(
         sock: UdpSocket,
+        bound: SocketAddrV4,
         cfg: TransparentUdpConfig,
         proxy: Option<Arc<kage_engine::Proxy>>,
         resolver_proxy: Arc<kage_engine::Proxy>,
         stop: CancellationToken,
     ) {
         let flows: Flows = Arc::new(Mutex::new(HashMap::new()));
+        let mut next_id = 1u64;
         let mut buf = vec![0u8; 65_535];
         let mut sweep = tokio::time::interval(Duration::from_secs(5));
         loop {
             let (n, client, dst) = tokio::select! {
-                () = stop.cancelled() => return,
+                () = stop.cancelled() => {
+                    lock(&flows).clear();
+                    return;
+                }
                 _ = sweep.tick() => {
                     let idle = cfg.idle_timeout;
                     lock(&flows).retain(|_, f| f.last.elapsed() < idle);
@@ -270,6 +276,17 @@ mod imp {
                     _ => continue,
                 },
             };
+            // Guard against unspecified / port-0 / self-redirect UDP amplification loops.
+            if dst.ip().is_unspecified()
+                || dst.port() == 0
+                || crate::listener::transparent::is_self_redirect(
+                    std::net::IpAddr::V4(*dst.ip()),
+                    i32::from(dst.port()),
+                    SocketAddr::V4(bound),
+                )
+            {
+                continue;
+            }
             let d = Bytes::copy_from_slice(&buf[..n]);
             let key = (client, dst);
             let mut map = lock(&flows);
@@ -285,9 +302,12 @@ mod imp {
             let quic = d.len() >= 1200 && d[0] & 0x80 != 0;
             let (tx, rx) = mpsc::unbounded_channel();
             let _ = tx.send(d);
+            let id = next_id;
+            next_id = next_id.wrapping_add(1);
             map.insert(
                 key,
                 Flow {
+                    id,
                     tx,
                     last: Instant::now(),
                 },
@@ -297,7 +317,10 @@ mod imp {
                 Ok(s) => Arc::new(s),
                 Err(err) => {
                     tracing::debug!("transparent UDP reply socket for {dst}: {err}");
-                    lock(&flows).remove(&key);
+                    let mut map = lock(&flows);
+                    if map.get(&key).is_some_and(|f| f.id == id) {
+                        map.remove(&key);
+                    }
                     continue;
                 }
             };
@@ -306,11 +329,22 @@ mod imp {
             let reader = {
                 let sock = Arc::clone(&reply_sock);
                 let flows = Arc::clone(&flows);
+                let stop = stop.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 65_535];
-                    while let Ok(n) = sock.recv(&mut buf).await {
+                    loop {
+                        let n = tokio::select! {
+                            biased;
+                            () = stop.cancelled() => return,
+                            r = sock.recv(&mut buf) => match r {
+                                Ok(n) => n,
+                                Err(_) => return,
+                            }
+                        };
                         let mut map = lock(&flows);
-                        let Some(f) = map.get_mut(&key) else { return };
+                        let Some(f) = map.get_mut(&key).filter(|f| f.id == id) else {
+                            return;
+                        };
                         if f.tx.send(Bytes::copy_from_slice(&buf[..n])).is_err() {
                             return;
                         }
@@ -318,18 +352,25 @@ mod imp {
                     }
                 })
             };
+            let reply_flows = Arc::clone(&flows);
             let reply: Arc<dyn Fn(Bytes) + Send + Sync> = Arc::new(move |b| {
+                if let Some(f) = lock(&reply_flows).get_mut(&key).filter(|f| f.id == id) {
+                    f.last = Instant::now();
+                }
                 let _ = reply_sock.try_send(&b);
             });
             let resolve = flow_resolver(cfg.dial_context_udp.as_ref(), &resolver_proxy, dst);
             let proxy = if quic { proxy.clone() } else { None };
             let flows = Arc::clone(&flows);
             let idle = cfg.idle_timeout;
+            let flow_stop = stop.clone();
             tokio::spawn(async move {
                 let outcome = match proxy {
                     Some(proxy) => {
-                        proxy
-                            .serve_quic(
+                        tokio::select! {
+                            biased;
+                            () = flow_stop.cancelled() => None,
+                            o = proxy.serve_quic(
                                 SocketAddr::V4(client),
                                 SocketAddr::V4(dst),
                                 dst.to_string(),
@@ -339,21 +380,33 @@ mod imp {
                                     rx,
                                     tx: Arc::clone(&reply),
                                 },
-                            )
-                            .await
+                            ) => Some(o),
+                        }
                     }
-                    None => QuicOutcome::Opaque {
+                    None => Some(QuicOutcome::Opaque {
                         buffered: Vec::new(),
                         rx,
-                    },
+                    }),
                 };
-                if let QuicOutcome::Opaque { buffered, rx } = outcome
-                    && let Ok(addrs) = resolve().await
-                {
-                    relay_opaque(&addrs, buffered, rx, reply, idle).await;
+                if let Some(QuicOutcome::Opaque { buffered, rx }) = outcome {
+                    let resolved = tokio::select! {
+                        biased;
+                        () = flow_stop.cancelled() => None,
+                        r = resolve() => r.ok(),
+                    };
+                    if let Some(addrs) = resolved {
+                        tokio::select! {
+                            biased;
+                            () = flow_stop.cancelled() => {}
+                            () = relay_opaque(&addrs, buffered, rx, reply, idle) => {}
+                        }
+                    }
                 }
                 reader.abort();
-                lock(&flows).remove(&key);
+                let mut map = lock(&flows);
+                if map.get(&key).is_some_and(|f| f.id == id) {
+                    map.remove(&key);
+                }
             });
         }
     }

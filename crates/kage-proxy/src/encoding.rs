@@ -36,9 +36,28 @@ fn decode_with(header: &Headers, body: &[u8], limit: usize, exact: bool) -> Opti
             read_bounded_partial(r, limit)
         }
     };
-    let raw_enc = header.get("Content-Encoding");
-    let enc = raw_enc.trim().to_lowercase();
-    if enc.is_empty() || enc == "identity" || body.is_empty() || enc.contains(',') {
+    if body.is_empty() {
+        return None;
+    }
+    // Inspect every `Content-Encoding` header line and every comma-separated coding token.
+    // Stacked codings (whether comma-separated or split across multiple header lines) are
+    // refused so we never partially decode or misinterpret a multi-layer payload.
+    let mut single_enc: Option<String> = None;
+    for raw_val in header.values("Content-Encoding") {
+        let s = String::from_utf8_lossy(raw_val);
+        for tok in s.split(',') {
+            let tok = tok.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if single_enc.is_some() {
+                return None;
+            }
+            single_enc = Some(tok.to_ascii_lowercase());
+        }
+    }
+    let enc = single_enc?;
+    if enc == "identity" {
         return None;
     }
 

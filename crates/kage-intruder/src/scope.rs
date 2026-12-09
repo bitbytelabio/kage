@@ -7,15 +7,15 @@ use kage_scope::{ScopeGate, join_host_port, resolve_route};
 
 use crate::script::Resolve;
 
-/// A [`Resolve`] asking `gate` where a TCP connection to the endpoint may go: a refusal fails
-/// the engine with the gate's message; a pinned route yields the pinned addresses; a system
-/// route resolves the name with the system resolver.
-pub fn gated_resolve(gate: Arc<dyn ScopeGate>) -> Resolve {
+/// A [`Resolve`] asking `gate` where a connection for `network` (`"tcp"` or `"udp"`) may go:
+/// a refusal fails the engine with the gate's message; a pinned route yields the pinned
+/// addresses; a system route resolves the name with the system resolver.
+pub fn gated_resolve_for(gate: Arc<dyn ScopeGate>, network: &'static str) -> Resolve {
     Arc::new(move |host: String, port: u16| {
         let gate = Arc::clone(&gate);
         Box::pin(async move {
             let route = gate
-                .route("tcp".to_owned(), join_host_port(&host, &port.to_string()))
+                .route(network.to_owned(), join_host_port(&host, &port.to_string()))
                 .await
                 .map_err(|e| e.to_string())?;
             resolve_route(route, &host, port)
@@ -23,6 +23,16 @@ pub fn gated_resolve(gate: Arc<dyn ScopeGate>) -> Resolve {
                 .map_err(|e| e.to_string())
         })
     })
+}
+
+/// A [`Resolve`] asking `gate` where a TCP connection to the endpoint may go.
+pub fn gated_resolve(gate: Arc<dyn ScopeGate>) -> Resolve {
+    gated_resolve_for(gate, "tcp")
+}
+
+/// A [`Resolve`] asking `gate` where a UDP/QUIC connection to the endpoint may go.
+pub fn gated_resolve_udp(gate: Arc<dyn ScopeGate>) -> Resolve {
+    gated_resolve_for(gate, "udp")
 }
 
 #[cfg(test)]

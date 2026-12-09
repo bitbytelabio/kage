@@ -46,6 +46,9 @@ impl Endpoint {
             _ => return Err(bad("scheme must be http or https")),
         };
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(bad("userinfo is not allowed"));
+        }
         let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
             let (host, after) = v6.split_once(']').ok_or_else(|| bad("unclosed '['"))?;
             match after {
@@ -57,7 +60,12 @@ impl Endpoint {
             }
         } else {
             match authority.rsplit_once(':') {
-                Some((h, p)) => (h, Some(p)),
+                Some((h, p)) => {
+                    if h.contains(':') {
+                        return Err(bad("IPv6 addresses must be bracketed"));
+                    }
+                    (h, Some(p))
+                }
                 None => (authority, None),
             }
         };

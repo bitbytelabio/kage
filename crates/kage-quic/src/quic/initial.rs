@@ -79,10 +79,17 @@ fn parse_long_header(pkt: &[u8]) -> Option<LongHeader<'_>> {
     };
     let mut pos = 5;
     let dcid_len = usize::from(*pkt.get(pos)?);
+    // RFC 9000 §17.2: QUIC v1/v2 connection IDs MUST NOT exceed 20 bytes.
+    if QuicVersion::from_u32(version).is_some() && dcid_len > 20 {
+        return None;
+    }
     pos += 1;
     let dcid = pkt.get(pos..pos + dcid_len)?;
     pos += dcid_len;
     let scid_len = usize::from(*pkt.get(pos)?);
+    if QuicVersion::from_u32(version).is_some() && scid_len > 20 {
+        return None;
+    }
     pos += 1;
     let scid = pkt.get(pos..pos + scid_len)?;
     pos += scid_len;
@@ -261,12 +268,20 @@ impl InitialParser {
                         return Frames::Bad;
                     };
                     p = &p[len as usize..];
-                    if end > self.contiguous.len() as u64 {
+                    if end > self.contiguous.len() as u64
+                        && !self
+                            .chunks
+                            .get(&off)
+                            .is_some_and(|existing| existing.len() >= data.len())
+                    {
                         self.chunks.insert(off, data.to_vec());
                     }
                 }
                 _ => return Frames::Bad,
             }
+        }
+        if !p.is_empty() {
+            return Frames::Bad;
         }
         self.assemble();
         Frames::Ok
@@ -333,5 +348,18 @@ mod tests {
         assert!(matches!(p.feed(&junk), InitialStatus::NotQuic));
         let mut p = InitialParser::new();
         assert!(matches!(p.feed(b"hello"), InitialStatus::NotQuic));
+    }
+
+    #[test]
+    fn rejects_v1_v2_cid_longer_than_20_bytes() {
+        let mut pkt = vec![0u8; 1200];
+        pkt[0] = 0xc0; // QUIC v1 Initial long header
+        pkt[1..5].copy_from_slice(&1u32.to_be_bytes());
+        pkt[5] = 21; // illegal dcid_len > 20
+        assert!(parse_long_header(&pkt).is_none());
+
+        pkt[5] = 8;
+        pkt[6 + 8] = 21; // illegal scid_len > 20
+        assert!(parse_long_header(&pkt).is_none());
     }
 }

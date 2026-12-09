@@ -205,12 +205,18 @@ pub fn build_upstream_tls_config(
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerifier))
             .with_no_client_auth()
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        let native = rustls_native_certs::load_native_certs();
-        for cert in native.certs {
-            let _ = roots.add(cert);
-        }
-        builder.with_root_certificates(roots).with_no_client_auth()
+        static NATIVE_ROOTS: std::sync::LazyLock<Arc<rustls::RootCertStore>> =
+            std::sync::LazyLock::new(|| {
+                let mut roots = rustls::RootCertStore::empty();
+                let native = rustls_native_certs::load_native_certs();
+                for cert in native.certs {
+                    let _ = roots.add(cert);
+                }
+                Arc::new(roots)
+            });
+        builder
+            .with_root_certificates(Arc::clone(&NATIVE_ROOTS))
+            .with_no_client_auth()
     };
     cfg.alpn_protocols = alpn_protocols;
     if std::env::var_os("SSLKEYLOGFILE").is_some() {
@@ -234,8 +240,9 @@ pub fn server_name_for_upstream(
     {
         return Ok(name);
     }
-    // Fallback to IPv4 unspecified if neither SNI nor host is a valid DNS/IP literal.
-    Ok(ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into()))
+    Err(ProxyError::Tls(format!(
+        "invalid upstream TLS server name: {candidate:?}"
+    )))
 }
 
 /// Dials `target_addr` (`host:port`) directly or through `proxy_url` (`http://`, `https://`, `socks5://`).
@@ -245,8 +252,9 @@ pub async fn dial_upstream(
     ssl_insecure: bool,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     let Some(proxy) = proxy_url else {
-        let tcp = TcpStream::connect(target_addr)
+        let tcp = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
             .await
+            .map_err(|_| ProxyError::UpstreamDial(format!("dial tcp {target_addr}: timed out")))?
             .map_err(|e| ProxyError::UpstreamDial(format!("dial tcp {target_addr}: {e}")))?;
         return Ok(Box::new(tcp));
     };
@@ -572,7 +580,8 @@ pub async fn dial_http_connect_upstream(
         if status_code != 200 {
             let text = match reason {
                 Some(t) if !t.is_empty() => t.to_owned(),
-                _ => return Err(ProxyError::UpstreamDial("unknown status code".to_owned())),
+                _ if status_code == 407 => "Proxy Authentication Required".to_owned(),
+                _ => format!("HTTP {status_code}"),
             };
             if text.contains("Proxy Authentication Required") || status_code == 407 {
                 return Err(ProxyError::ProxyAuthRequired(text));

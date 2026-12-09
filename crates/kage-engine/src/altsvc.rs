@@ -19,6 +19,8 @@ pub enum UpstreamH3 {
 
 const MAX_ENTRIES: usize = 4096;
 const DEFAULT_MAX_AGE: u64 = 86_400;
+/// Cap `Alt-Svc` `ma` parameter to prevent `Instant + Duration` overflow panics.
+const MAX_MAX_AGE: u64 = 365 * 86_400;
 /// How long a failed QUIC dial keeps an authority on TCP.
 const BACKOFF: Duration = Duration::from_secs(300);
 
@@ -71,8 +73,12 @@ impl AltSvcCache {
                 continue;
             }
             let target = target.trim().trim_matches('"');
-            // Only alternatives on the same host (`":port"`).
-            let Some(port) = target.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()) else {
+            // Only alternatives on the same host (`":port"`), rejecting port 0.
+            let Some(port) = target
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p != 0)
+            else {
                 continue;
             };
             let mut max_age = DEFAULT_MAX_AGE;
@@ -84,6 +90,10 @@ impl AltSvcCache {
                     max_age = ma;
                 }
             }
+            let Some(expires) = now.checked_add(Duration::from_secs(max_age.min(MAX_MAX_AGE)))
+            else {
+                continue;
+            };
             let mut entries = self.entries();
             if entries.len() >= MAX_ENTRIES
                 && !entries.contains_key(authority)
@@ -98,7 +108,7 @@ impl AltSvcCache {
                 authority.to_owned(),
                 Entry {
                     h3_port: port,
-                    expires: now + Duration::from_secs(max_age),
+                    expires,
                 },
             );
             return;
@@ -119,7 +129,20 @@ impl AltSvcCache {
     }
 
     pub(crate) fn mark_failed(&self, authority: &str) {
-        self.failed().insert(authority.to_owned(), Instant::now());
+        let now = Instant::now();
+        let mut failed = self.failed();
+        if failed.len() >= MAX_ENTRIES && !failed.contains_key(authority) {
+            failed.retain(|_, at| now.saturating_duration_since(*at) < BACKOFF);
+            if failed.len() >= MAX_ENTRIES
+                && let Some(oldest) = failed
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(k, _)| k.clone())
+            {
+                failed.remove(&oldest);
+            }
+        }
+        failed.insert(authority.to_owned(), now);
     }
 
     pub(crate) fn in_backoff(&self, authority: &str) -> bool {
@@ -172,5 +195,19 @@ mod tests {
         assert!(!c.in_backoff(&k));
         c.mark_failed(&k);
         assert!(c.in_backoff(&k));
+    }
+
+    #[test]
+    fn huge_max_age_and_port_zero_do_not_panic_or_poison() {
+        let c = AltSvcCache::default();
+        let k = key("example.com", 443);
+        c.learn(&k, r#"h3=":0"; ma=60"#);
+        assert_eq!(c.h3_port(&k), None, "port 0 must be ignored");
+        c.learn(&k, r#"h3=":443"; ma=18446744073709551615"#);
+        assert_eq!(c.h3_port(&k), Some(443), "u64::MAX ma must clamp cleanly");
+        for i in 0..(MAX_ENTRIES + 64) {
+            c.mark_failed(&format!("host-{i}.example:443"));
+        }
+        assert!(c.failed().len() <= MAX_ENTRIES);
     }
 }

@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use regex::{Captures, Regex};
 use serde::Serialize;
 
-use super::post;
+use super::post_with_error_cap;
 use crate::http::Transport;
 
 /// Field that never exists; its error proves verbose validation and names the probed type.
@@ -278,6 +278,7 @@ struct Prober<'a> {
     headers: &'a [(String, String)],
     used: usize,
     max: usize,
+    max_errors: usize,
     error: Option<String>,
     /// A probe was refused because the budget was spent.
     starved: bool,
@@ -294,7 +295,7 @@ impl Prober<'_> {
             return None;
         }
         self.used += 1;
-        match post(self.t, self.url, self.headers, &doc).await {
+        match post_with_error_cap(self.t, self.url, self.headers, &doc, self.max_errors).await {
             Ok(r) => Some(r.errors),
             Err(e) => {
                 self.error = Some(e);
@@ -394,16 +395,18 @@ pub async fn recover(
     headers: &[(String, String)],
     cfg: &RecoverConfig,
 ) -> Result<Recovered, String> {
+    let bucket = cfg.bucket.max(1);
     let mut p = Prober {
         t,
         url,
         headers,
         used: 0,
         max: cfg.max_requests,
+        // Retain enough validation errors to always keep every candidate error plus `WRONG_FIELD`.
+        max_errors: bucket.saturating_mul(2).saturating_add(64).max(128),
         error: None,
         starved: false,
     };
-    let bucket = cfg.bucket.max(1);
     // A candidate that is not a bare GraphQL name could break out of the selection and drop
     // the `IAmWrongField` sibling, so only names are kept (trimmed, first occurrence).
     let mut seen = HashSet::new();
@@ -478,12 +481,15 @@ pub async fn recover(
                 }
                 let Some(tr) = &f.typeref else { continue };
                 let target = base_name(tr);
-                if BUILTIN_SCALARS.contains(&target) || !visited.insert(target.to_owned()) {
+                if BUILTIN_SCALARS.contains(&target) {
                     continue;
                 }
                 let Some(sel) = selection_with_stubs(name, f) else {
                     continue;
                 };
+                if !visited.insert(target.to_owned()) {
+                    continue;
+                }
                 let mut path = ctx.path.clone();
                 path.push(sel);
                 queue.push_back((Ctx { op: ctx.op, path }, depth + 1));
@@ -608,6 +614,7 @@ async fn probe_typerefs(p: &mut Prober<'_>, ctx: &Ctx, fields: &mut Fields) {
             if let Some(c) = msgs.iter().find_map(|m| {
                 RX.typeref_field[0]
                     .captures(m)
+                    .or_else(|| RX.typeref_field[5].captures(m))
                     .filter(|c| c["field"] == *name)
             }) {
                 f.typeref = Some(c["typeref"].to_owned());

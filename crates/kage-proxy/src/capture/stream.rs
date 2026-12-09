@@ -273,15 +273,7 @@ impl Sink {
 }
 
 fn ws_messages_since(ws: &WebSocketData, st: &mut StreamState) -> Vec<StreamRow> {
-    let fresh = {
-        let guard = ws.messages.lock().unwrap_or_else(|e| e.into_inner());
-        if st.consumed > guard.len() {
-            st.consumed = guard.len();
-        }
-        let slice = guard[st.consumed..].to_vec();
-        st.consumed = guard.len();
-        slice
-    };
+    let fresh = ws.messages_since(&mut st.consumed);
     let mut rows = Vec::with_capacity(fresh.len());
     for m in fresh {
         let dir = if m.from_client {
@@ -319,15 +311,7 @@ fn ws_messages_since(ws: &WebSocketData, st: &mut StreamState) -> Vec<StreamRow>
 }
 
 fn sse_events_since(sse: &SseData, st: &mut StreamState) -> Vec<StreamRow> {
-    let fresh = {
-        let guard = sse.events.lock().unwrap_or_else(|e| e.into_inner());
-        if st.consumed > guard.len() {
-            st.consumed = guard.len();
-        }
-        let slice = guard[st.consumed..].to_vec();
-        st.consumed = guard.len();
-        slice
-    };
+    let fresh = sse.events_since(&mut st.consumed);
     let mut rows = Vec::with_capacity(fresh.len());
     for e in fresh {
         st.resp_bytes += e.raw.len() as i64;
@@ -394,7 +378,7 @@ impl Traffic {
         let id = self.new_exchange_id(now);
         let (method, display, tmpl, host, target) = if let Some(u) = &rq.url {
             let (m, d, tm) = stream_display_url(&rq.method, u, kind);
-            let h = uri_hostname(u).to_owned();
+            let h = uri_hostname(u).to_ascii_lowercase();
             let tgt = if rq.method.eq_ignore_ascii_case("CONNECT") {
                 uri_host_port(u).to_owned()
             } else {
@@ -432,11 +416,7 @@ impl Traffic {
             .db
             .begin()
             .map_err(RecordError::at(RecordStep::BeginTx))?;
-        tx.exec(
-            "DELETE FROM exchange_rewrites WHERE exchange_id=?",
-            params![id],
-        )
-        .map_err(RecordError::at(RecordStep::ClearRewriteTrace))?;
+        crate::store::clear_replaced_exchange(&mut tx, &id, self.fts)?;
         tx.exec(
             INSERT_EXCHANGE_SQL,
             params![
@@ -612,11 +592,23 @@ impl Traffic {
         }
         if st.dropped {
             let meta = stream_meta_payload(st);
-            if let Err(err) = self.db.exec(
+            match self.db.exec(
                 "UPDATE stream_messages SET payload=?, size=? WHERE exchange_id=? AND direction='meta'",
                 params![meta.as_slice(), meta.len() as i64, st.id],
             ) {
-                error!(exchange_id = %st.id, err = %err, "[traffic] failed to update stream limit marker");
+                Ok(0) => {
+                    let meta_seq = st.seq + 1;
+                    if let Err(err) = self.db.exec(
+                        "INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,size,payload)\nVALUES(?,?,?,'meta',0,?,?)",
+                        params![st.id, meta_seq, unix_now(), meta.len() as i64, meta.as_slice()],
+                    ) {
+                        error!(exchange_id = %st.id, err = %err, "[traffic] failed to insert stream limit marker");
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    error!(exchange_id = %st.id, err = %err, "[traffic] failed to update stream limit marker");
+                }
             }
         }
     }
@@ -728,10 +720,11 @@ impl Traffic {
                 "event"
             };
             let (payload_str, encoding) = if msg_type == "binary" {
-                if !blob.is_empty()
-                    && let Ok((b, _)) = self.blob_range(&blob, 0, STREAM_PREVIEW as i64)
-                {
-                    payload = b;
+                if !blob.is_empty() {
+                    payload = self
+                        .blob_range(&blob, 0, STREAM_PREVIEW as i64)
+                        .map(|(b, _)| b)
+                        .unwrap_or_default();
                 }
                 (
                     base64::engine::general_purpose::STANDARD

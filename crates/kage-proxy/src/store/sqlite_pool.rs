@@ -176,8 +176,6 @@ pub(crate) fn exec_batch_drain(conn: &Connection, sql: &str) -> Result<(), DbErr
 
 struct PoolInner {
     dsn: String,
-    use_uri: bool,
-    apply_per_conn_pragmas: bool,
     idle: Vec<Connection>,
     closed: bool,
 }
@@ -201,26 +199,19 @@ impl fmt::Debug for SqlitePool {
 impl SqlitePool {
     /// Opens a pooled SQLite database at `path`.
     pub fn open(path: &Path) -> Result<Self, DbError> {
-        let cleaned = normalize_lexically(path).to_string_lossy().into_owned();
-        let has_qmark = cleaned.contains('?');
-        let (dsn, use_uri, apply_per_conn_pragmas) = if has_qmark {
-            // Bare path fallback when the directory name contains '?'.
-            (cleaned, false, false)
-        } else {
-            (format!("file:{cleaned}"), true, true)
-        };
+        // Open the normalized bare filesystem path directly (without SQLITE_OPEN_URI / `file:`)
+        // so paths containing `?` or `#` always work and per-connection pragmas always apply.
+        let dsn = normalize_lexically(path).to_string_lossy().into_owned();
 
         let mut idle = Vec::with_capacity(MIN_POOL_CONNS);
         // Open one connection eagerly to surface path/permission errors immediately.
-        let first = open_one(&dsn, use_uri, apply_per_conn_pragmas)?;
+        let first = open_one(&dsn)?;
         idle.push(first);
 
         Ok(Self {
             inner: Arc::new((
                 Mutex::new(PoolInner {
                     dsn,
-                    use_uri,
-                    apply_per_conn_pragmas,
                     idle,
                     closed: false,
                 }),
@@ -232,7 +223,7 @@ impl SqlitePool {
     /// Acquires an exclusive connection from the pool (or opens a new one on demand).
     pub fn conn(&self) -> Result<PooledConn, DbError> {
         let (lock, _) = &*self.inner;
-        let (dsn, use_uri, apply_pragmas) = {
+        let dsn = {
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
                 return Err(DbError::Closed);
@@ -243,9 +234,9 @@ impl SqlitePool {
                     conn: Some(conn),
                 });
             }
-            (g.dsn.clone(), g.use_uri, g.apply_per_conn_pragmas)
+            g.dsn.clone()
         };
-        let conn = open_one(&dsn, use_uri, apply_pragmas)?;
+        let conn = open_one(&dsn)?;
         Ok(PooledConn {
             pool: self.clone(),
             conn: Some(conn),
@@ -306,18 +297,13 @@ impl SqlitePool {
     }
 }
 
-fn open_one(dsn: &str, use_uri: bool, apply_pragmas: bool) -> Result<Connection, DbError> {
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+fn open_one(dsn: &str) -> Result<Connection, DbError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if use_uri {
-        flags |= OpenFlags::SQLITE_OPEN_URI;
-    }
     let conn = Connection::open_with_flags(dsn, flags)?;
-    if apply_pragmas {
-        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
-    }
+    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL;")?;
     Ok(conn)
 }
 

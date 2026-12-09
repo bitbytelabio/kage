@@ -136,8 +136,8 @@ impl Drop for WriteLockGuard {
 
 impl Traffic {
     pub(crate) fn new_exchange_id(&self, now_unix: i64) -> String {
-        let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        format!("{now_unix}-{:04}", n.rem_euclid(10_000))
+        let n = (self.seq.fetch_add(1, Ordering::Relaxed) + 1) as u64;
+        format!("{now_unix}-{n:08x}")
     }
 
     pub(crate) fn record(&self, flow: &Flow, meta: RecordMeta) {
@@ -259,7 +259,7 @@ impl Traffic {
         let (rq, rs, meta, id, now) = (&job.rq, &job.rs, &job.meta, &job.id, job.ts);
         let (host, tmpl, raw_url, uri) = match &rq.url {
             Some(u) => (
-                uri_hostname(u).to_owned(),
+                uri_hostname(u).to_ascii_lowercase(),
                 template_path(u.path()),
                 u.to_string(),
                 rewrite::request_uri(u).to_owned(),
@@ -280,11 +280,7 @@ impl Traffic {
         }
         let trace = self.spill_trace(&job.lines);
 
-        tx.exec(
-            "DELETE FROM exchange_rewrites WHERE exchange_id=?",
-            params![id],
-        )
-        .map_err(RecordError::at(RecordStep::ClearRewriteTrace))?;
+        clear_replaced_exchange(tx, id, self.fts)?;
         write_fingerprint(tx, meta, now)?;
         tx.exec(
             INSERT_EXCHANGE_SQL,
@@ -403,11 +399,7 @@ impl Traffic {
             .begin()
             .map_err(RecordError::at(RecordStep::BeginTx))?;
 
-        tx.exec(
-            "DELETE FROM exchange_rewrites WHERE exchange_id=?",
-            params![id],
-        )
-        .map_err(RecordError::at(RecordStep::ClearRewriteTrace))?;
+        clear_replaced_exchange(&mut tx, id, self.fts)?;
 
         write_fingerprint(&mut tx, meta, ts)?;
         tx.exec(
@@ -553,6 +545,39 @@ impl Traffic {
 
 /// Inserts (or replaces) one `exchanges` row with its provenance columns.
 pub(crate) const INSERT_EXCHANGE_SQL: &str = "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,fp_id)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)";
+
+/// Cleans dependent rows if an `id` already exists in `exchanges` before `INSERT OR REPLACE`.
+pub(crate) fn clear_replaced_exchange(
+    tx: &mut TxGuard,
+    id: &str,
+    fts: bool,
+) -> Result<(), RecordError> {
+    if fts {
+        tx.exec(
+            "DELETE FROM ex_fts WHERE rowid IN (SELECT rowid FROM exchanges WHERE id=?)",
+            params![id],
+        )
+        .map_err(RecordError::at(RecordStep::WriteFullText))?;
+        tx.exec(
+            "DELETE FROM ex_fts_pending WHERE rowid IN (SELECT rowid FROM exchanges WHERE id=?)",
+            params![id],
+        )
+        .map_err(RecordError::at(RecordStep::WriteFullText))?;
+    }
+    tx.exec("DELETE FROM blob_refs WHERE exchange_id=?", params![id])
+        .map_err(RecordError::at(RecordStep::RegisterBlobRef))?;
+    tx.exec(
+        "DELETE FROM stream_messages WHERE exchange_id=?",
+        params![id],
+    )
+    .map_err(RecordError::at(RecordStep::ClearRewriteTrace))?;
+    tx.exec(
+        "DELETE FROM exchange_rewrites WHERE exchange_id=?",
+        params![id],
+    )
+    .map_err(RecordError::at(RecordStep::ClearRewriteTrace))?;
+    Ok(())
+}
 
 /// Stores the client fingerprint of `meta` once (rows are keyed by content hash).
 fn write_fingerprint(tx: &mut TxGuard, meta: &RecordMeta, ts: i64) -> Result<(), RecordError> {

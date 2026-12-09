@@ -119,6 +119,9 @@ async fn serve(data: &Path, listen: SocketAddr, out: PathBuf) -> CliResult {
 }
 
 async fn send(profile: &str, http: &str, insecure: bool, url: &str) -> CliResult {
+    if !matches!(http, "1.1" | "2" | "3") {
+        return Err(format!("unsupported --http version {http:?} (expected 1.1, 2, or 3)").into());
+    }
     let fp = kage_engine::profile_fingerprint(profile)
         .ok_or_else(|| format!("unknown browser profile {profile:?}"))?;
     let ua = kage_engine::browser_profiles()
@@ -130,11 +133,31 @@ async fn send(profile: &str, http: &str, insecure: bool, url: &str) -> CliResult
     if uri.scheme_str() != Some("https") {
         return Err("kage fp send needs an https URL".into());
     }
-    let host = uri.host().ok_or("URL without a host")?.to_owned();
+    let raw_host = uri.host().ok_or("URL without a host")?;
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
     let port = uri.port_u16().unwrap_or(443);
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-        .await?
-        .collect();
+    let host_header = if port == 443 {
+        raw_host.to_owned()
+    } else {
+        format!("{raw_host}:{port}")
+    };
+    let deadline = tokio::time::Instant::now() + SEND_TIMEOUT;
+    let remaining = || {
+        deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .unwrap_or(Duration::from_millis(1))
+    };
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(remaining(), tokio::net::lookup_host((host.as_str(), port)))
+            .await
+            .map_err(|_| "DNS resolution timed out")??
+            .collect();
+    if addrs.is_empty() {
+        return Err(format!("DNS resolution returned no addresses for {host}").into());
+    }
     let req = http::Request::get(uri.clone())
         .header(http::header::USER_AGENT, &ua)
         .header(http::header::ACCEPT, "*/*")
@@ -147,7 +170,7 @@ async fn send(profile: &str, http: &str, insecure: bool, url: &str) -> CliResult
             req,
             MAX_BODY,
             insecure,
-            SEND_TIMEOUT,
+            remaining(),
         )
         .await?;
         eprintln!("quic ja4: {ja4}");
@@ -155,22 +178,32 @@ async fn send(profile: &str, http: &str, insecure: bool, url: &str) -> CliResult
         println!("{}", String::from_utf8_lossy(&body));
         return Ok(());
     }
-    let tcp = tokio::net::TcpStream::connect(&addrs[..]).await?;
-    let (io, alpn) =
-        kage_engine::connect_fingerprinted_tls(Box::new(tcp), &fp, &host, insecure).await?;
+    let tcp = tokio::time::timeout(remaining(), tokio::net::TcpStream::connect(&addrs[..]))
+        .await
+        .map_err(|_| "TCP connect timed out")??;
+    let (io, alpn) = tokio::time::timeout(
+        remaining(),
+        kage_engine::connect_fingerprinted_tls(Box::new(tcp), &fp, &host, insecure),
+    )
+    .await
+    .map_err(|_| "TLS handshake timed out")??;
     eprintln!("ja4: {}", fp.ja4);
     if alpn.as_deref() == Some(b"h2") {
-        let (parts, body, _) =
-            kage_engine::fingerprinted_h2_send(io, &fp, req, MAX_BODY).await?;
+        let (parts, body, _) = tokio::time::timeout(
+            remaining(),
+            kage_engine::fingerprinted_h2_send(io, &fp, req, MAX_BODY),
+        )
+        .await
+        .map_err(|_| "HTTP/2 request timed out")??;
         println!("HTTP/2 {}", parts.status.as_u16());
         println!("{}", String::from_utf8_lossy(&body));
         return Ok(());
     }
     let path = uri.path_and_query().map_or("/", |p| p.as_str());
     let raw = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {ua}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
-    let resp = kage_wire::send_h1(io, raw.as_bytes(), false, SEND_TIMEOUT, MAX_BODY).await?;
+    let resp = kage_wire::send_h1(io, raw.as_bytes(), false, remaining(), MAX_BODY).await?;
     println!("{}", String::from_utf8_lossy(&resp.raw));
     Ok(())
 }

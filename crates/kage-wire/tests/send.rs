@@ -138,3 +138,77 @@ async fn send_h3_round_trip() {
         Err(kage_wire::WireError::Dial(_))
     ));
 }
+
+#[tokio::test]
+async fn send_h2_body_larger_than_default_window_does_not_deadlock() {
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = ln.local_addr().expect("addr").port();
+    let payload = vec![b'A'; 100_000];
+    let want_len = payload.len();
+    let server = tokio::spawn(async move {
+        let (mut s, _) = ln.accept().await.expect("accept");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 16_384];
+        let mut preface_seen = false;
+        let mut received = 0usize;
+        let mut expanded = false;
+        loop {
+            let n = s.read(&mut chunk).await.expect("read");
+            assert!(n > 0, "client closed with {received}/{want_len} bytes");
+            buf.extend_from_slice(&chunk[..n]);
+            if !preface_seen {
+                if buf.len() < frame::PREFACE.len() {
+                    continue;
+                }
+                buf.drain(..frame::PREFACE.len());
+                preface_seen = true;
+            }
+            let mut done = false;
+            while let Some(f) = frame::parse(&mut buf) {
+                if f.kind == frame::DATA && f.stream == 1 {
+                    received += f.payload.len();
+                    if f.has(frame::END_STREAM) {
+                        done = true;
+                    }
+                }
+            }
+            if !expanded && received >= 65_535 {
+                expanded = true;
+                let mut out = frame::settings(&[]);
+                out.extend(frame::window_update(0, 1 << 20));
+                out.extend(frame::window_update(1, 1 << 20));
+                s.write_all(&out).await.expect("write window updates");
+            }
+            if done {
+                break;
+            }
+        }
+        let block = hpack::encode(&[(&b":status"[..], &b"200"[..])]);
+        let mut out = frame::headers(1, &block, false, 16_384);
+        out.extend(frame::data(1, received.to_string().as_bytes(), true));
+        s.write_all(&out).await.expect("write reply");
+        let _ = s.read(&mut chunk).await;
+        received
+    });
+
+    let ep = Endpoint::parse(&format!("http://127.0.0.1:{port}")).expect("endpoint");
+    let io = dial(&ep, None, None, T).await.expect("dial");
+    let (fields, _) = kage_wire::h1_to_h2_fields(
+        b"POST /redirect?next=https://app.example/cb HTTP/1.1\r\nHost: h.test\r\n\r\n",
+        "http",
+        "h.test",
+    )
+    .expect("fields");
+    assert!(
+        fields
+            .iter()
+            .any(|(n, v)| n == b":path" && v == b"/redirect?next=https://app.example/cb"),
+        "origin-form path containing :// must stay intact: {fields:?}"
+    );
+    let resp = send_h2(io, &fields, &payload, T, 1 << 20)
+        .await
+        .expect("large h2 POST must not deadlock");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, want_len.to_string().as_bytes());
+    assert_eq!(server.await.expect("server"), want_len);
+}

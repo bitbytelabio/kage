@@ -1,11 +1,14 @@
 //! Upstream response inspection and the client-facing response builders.
 
-use http::{HeaderName, HeaderValue, Response, StatusCode, Version};
+use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, Version};
 
-use super::body::{HttpBody, empty_body, full_body, stream_to_http_body};
+use super::body::{
+    HttpBody, SharedTrailers, empty_body, full_body, full_body_with_trailers,
+    stream_to_http_body_with_trailers,
+};
 use crate::addon::BodyStream;
 use crate::detect::{body_allowed_for_status, detect_content_type};
-use crate::flow::{FlowResponse, Headers};
+use crate::flow::{FlowDoneGuard, FlowResponse, Headers};
 
 pub(super) fn is_upstream_close<B>(resp: &Response<B>) -> bool {
     let has_close = resp
@@ -61,10 +64,12 @@ pub(super) fn strip_connection_close_header(headers: &mut Headers) {
 }
 
 /// Builds the client-facing HTTP response with WHATWG `Content-Type` sniffing and canonical headers.
-pub(super) fn build_client_response(
+pub(crate) fn build_client_response(
     req_method: &str,
     mut resp: FlowResponse,
     stream: Option<BodyStream>,
+    stream_trailers: Option<SharedTrailers>,
+    done_guard: Option<FlowDoneGuard>,
     client_version: Version,
 ) -> Response<HttpBody> {
     let is_head = req_method.eq_ignore_ascii_case("HEAD");
@@ -77,10 +82,18 @@ pub(super) fn build_client_response(
     }
 
     let body: HttpBody = if let Some(s) = stream {
-        // Streaming response (SSE or >= 5 MiB): drop Content-Length if SSE or unknown length.
-        stream_to_http_body(s)
+        // Streaming response (SSE or >= 5 MiB): drop Transfer-Encoding (let hyper frame it) and
+        // drop Content-Length so stream modifiers / SSE never mismatch or collide with TE.
+        resp.header.del("Transfer-Encoding");
+        resp.header.del("Content-Length");
+        stream_to_http_body_with_trailers(s, stream_trailers, done_guard)
     } else {
         let bytes = resp.body.take().unwrap_or_default();
+        let buffered_trailers: Option<HeaderMap> = resp
+            .trailers
+            .as_ref()
+            .filter(|t| !t.is_empty())
+            .map(Headers::to_http_headers);
         // Content-Type sniffing:
         // when upstream response has none of Content-Type, Content-Encoding, Transfer-Encoding
         // and a body is written, sniff via WHATWG DetectContentType.
@@ -95,7 +108,19 @@ pub(super) fn build_client_response(
             resp.header.set("Content-Type", sniffed.as_bytes().to_vec());
         }
         if is_head || !body_allowed_for_status(resp.status_code) {
+            if (100..200).contains(&resp.status_code) || resp.status_code == 204 {
+                resp.header.del("Content-Length");
+                resp.header.del("Transfer-Encoding");
+            }
             empty_body()
+        } else if buffered_trailers.is_some() {
+            // Preserve HTTP/2 and chunked HTTP/1.1 trailers (e.g. gRPC grpc-status).
+            // Drop Content-Length on HTTP/1.1 so hyper uses chunked encoding for trailers.
+            resp.header.del("Transfer-Encoding");
+            if !multiplexed {
+                resp.header.del("Content-Length");
+            }
+            full_body_with_trailers(bytes, buffered_trailers)
         } else {
             // Recompute Content-Length from actual buffered body (e.g. after rewrites).
             resp.header.del("Transfer-Encoding");
@@ -115,6 +140,8 @@ pub(super) fn build_client_response(
         if multiplexed
             && (k.eq_ignore_ascii_case("Connection")
                 || k.eq_ignore_ascii_case("Keep-Alive")
+                || k.eq_ignore_ascii_case("Proxy-Connection")
+                || k.eq_ignore_ascii_case("TE")
                 || k.eq_ignore_ascii_case("Transfer-Encoding")
                 || k.eq_ignore_ascii_case("Upgrade"))
         {
@@ -141,7 +168,7 @@ pub(crate) fn empty_response(status: StatusCode) -> Response<HttpBody> {
 }
 
 /// The 407 response sent when proxy authentication fails.
-pub(super) fn proxy_auth_required_response() -> Response<HttpBody> {
+pub(crate) fn proxy_auth_required_response() -> Response<HttpBody> {
     Response::builder()
         .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
         .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")

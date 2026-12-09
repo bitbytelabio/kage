@@ -387,13 +387,18 @@ impl HookSet {
         }
 
         // 2. Path & RawQuery (never Scheme/Host/Port)
-        let orig_uri = request_uri(&orig_req.url);
-        let mut want_uri = vm_req.path.clone();
-        if !vm_req.raw_query.is_empty() {
-            want_uri.push('?');
-            want_uri.push_str(&vm_req.raw_query);
+        let orig_path = orig_req.url.path();
+        let orig_query = orig_req.url.query().unwrap_or_default();
+        if vm_req.path.contains('?') {
+            return Err(ERR_CLASS_INVALID_URL);
         }
-        if want_uri != orig_uri {
+        if vm_req.path != orig_path || vm_req.raw_query != orig_query {
+            let orig_uri = request_uri(&orig_req.url);
+            let mut want_uri = vm_req.path.clone();
+            if !vm_req.raw_query.is_empty() {
+                want_uri.push('?');
+                want_uri.push_str(&vm_req.raw_query);
+            }
             let pq = parse_path_query(&want_uri).ok_or(ERR_CLASS_INVALID_URL)?;
             next_req.url =
                 with_path_and_query(&orig_req.url, pq).map_err(|_| ERR_CLASS_INVALID_URL)?;
@@ -428,7 +433,10 @@ impl HookSet {
             }
             next_req.body = vm_req.body.clone();
             for hdr in BODY_DEPENDENT_HEADERS {
-                next_req.header.remove(&canonical_key(hdr));
+                let ck = canonical_key(hdr);
+                next_req.header.remove(&ck);
+                let field = format!("header:{ck}");
+                lines.retain(|l| l.field != field);
             }
             lines.push(self.make_applied_line(
                 h,
@@ -475,7 +483,10 @@ impl HookSet {
             }
             next_resp.body = vm_resp.body.clone();
             for hdr in BODY_DEPENDENT_HEADERS {
-                next_resp.header.remove(&canonical_key(hdr));
+                let ck = canonical_key(hdr);
+                next_resp.header.remove(&ck);
+                let field = format!("header:{ck}");
+                lines.retain(|l| l.field != field);
             }
             lines.push(self.make_applied_line(
                 h,
@@ -638,10 +649,13 @@ fn hook_body_ineligible(
         if body.len() > MAX_BODY_SIZE {
             return Some(REASON_BODY_TOO_LARGE);
         }
-        let ce = String::from_utf8_lossy(header_get(h, "Content-Encoding"));
-        let ce = ce.trim();
-        if !ce.is_empty() && !ce.eq_ignore_ascii_case("identity") {
-            return Some(REASON_CONTENT_ENCODING);
+        for raw in header_values(h, "Content-Encoding") {
+            for tok in raw.split(|&b| b == b',') {
+                let tok = tok.trim_ascii();
+                if !tok.is_empty() && !tok.eq_ignore_ascii_case(b"identity") {
+                    return Some(REASON_CONTENT_ENCODING);
+                }
+            }
         }
         let ct = header_get(h, "Content-Type");
         let is_bin = match input.is_binary {

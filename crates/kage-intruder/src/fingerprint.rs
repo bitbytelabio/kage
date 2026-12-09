@@ -1,7 +1,7 @@
 //! Native `learn`: responses are compared on status, word count, line count and the set of
 //! header names instead of Burp's attribute set.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::record::ReqRecord;
 use kage_wire::http1::split_message;
@@ -83,7 +83,7 @@ impl Baseline {
 /// Upstream `processResponse` over [`Baseline`]s, one per `learn` level.
 #[derive(Debug, Default)]
 pub(crate) struct Learner {
-    baselines: Vec<Option<Baseline>>,
+    baselines: HashMap<u32, Baseline>,
 }
 
 impl Learner {
@@ -94,18 +94,14 @@ impl Learner {
             return true;
         }
         let fp = &fp();
-        if self.baselines.iter().flatten().any(|b| b.matches(fp)) {
+        if self.baselines.values().any(|b| b.matches(fp)) {
             return false;
         }
         if learn > 0 {
-            let at = learn as usize - 1;
-            if self.baselines.len() <= at {
-                self.baselines.resize(at + 1, None);
-            }
-            match &mut self.baselines[at] {
-                Some(b) => b.update(fp),
-                slot @ None => *slot = Some(Baseline::new(fp)),
-            }
+            self.baselines
+                .entry(learn)
+                .and_modify(|b| b.update(fp))
+                .or_insert_with(|| Baseline::new(fp));
             return false;
         }
         true

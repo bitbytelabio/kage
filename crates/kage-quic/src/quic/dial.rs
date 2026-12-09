@@ -75,7 +75,7 @@ pub async fn dial(opts: DialOptions) -> Result<quinn::Connection, DialError> {
     client.transport_config(opts.transport.clone());
     client.version(opts.version);
     if let Some(len) = opts.dcid_len {
-        let len = usize::from(len.max(8));
+        let len = usize::from(len.clamp(8, 20));
         client.initial_dst_cid_provider(Arc::new(move || {
             let mut b = vec![0u8; len];
             getrandom::fill(&mut b).expect("OS random source");
@@ -87,15 +87,31 @@ pub async fn dial(opts: DialOptions) -> Result<quinn::Connection, DialError> {
     for (i, addr) in opts.addrs.iter().enumerate() {
         // Unanswered UDP never fails fast: give each remaining address an equal share.
         let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            last = DialError::Timeout;
+            break;
+        }
         let attempt_deadline = Instant::now() + left / u32::try_from(n - i).unwrap_or(u32::MAX);
         let bind: SocketAddr = if addr.is_ipv4() {
             (Ipv4Addr::UNSPECIFIED, 0).into()
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        let sock = std::net::UdpSocket::bind(bind).map_err(DialError::Bind)?;
-        let ep = Endpoint::new(opts.endpoint.clone(), None, sock, Arc::new(TokioRuntime))
-            .map_err(DialError::Bind)?;
+        let sock = match std::net::UdpSocket::bind(bind) {
+            Ok(s) => s,
+            Err(e) => {
+                // Skip unavailable address family (e.g. IPv6 on an IPv4-only host).
+                last = DialError::Bind(e);
+                continue;
+            }
+        };
+        let ep = match Endpoint::new(opts.endpoint.clone(), None, sock, Arc::new(TokioRuntime)) {
+            Ok(ep) => ep,
+            Err(e) => {
+                last = DialError::Bind(e);
+                continue;
+            }
+        };
         let connecting = match ep.connect_with(client.clone(), *addr, &opts.server_name) {
             Ok(c) => c,
             Err(e) => {
@@ -128,11 +144,17 @@ pub fn rustls_client_crypto(
             .with_custom_certificate_verifier(Arc::new(NoVerify))
             .with_no_client_auth()
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            let _ = roots.add(cert);
-        }
-        builder.with_root_certificates(roots).with_no_client_auth()
+        static NATIVE_ROOTS: std::sync::LazyLock<Arc<rustls::RootCertStore>> =
+            std::sync::LazyLock::new(|| {
+                let mut roots = rustls::RootCertStore::empty();
+                for cert in rustls_native_certs::load_native_certs().certs {
+                    let _ = roots.add(cert);
+                }
+                Arc::new(roots)
+            });
+        builder
+            .with_root_certificates(Arc::clone(&NATIVE_ROOTS))
+            .with_no_client_auth()
     };
     cfg.alpn_protocols = alpn;
     if std::env::var_os("SSLKEYLOGFILE").is_some() {

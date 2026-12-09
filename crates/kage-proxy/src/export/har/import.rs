@@ -104,6 +104,7 @@ impl Traffic {
         }
 
         let doc = decode_har_document(raw)?;
+        self.flush();
         let entries = doc
             .log
             .as_ref()
@@ -138,7 +139,10 @@ impl Traffic {
                     continue;
                 }
             };
-            let entry_bytes = (parsed.req_body.len() + parsed.resp_body.len()) as i64;
+            let entry_bytes = (parsed.req_head.len()
+                + parsed.req_body.len()
+                + parsed.resp_head.len()
+                + parsed.resp_body.len()) as i64;
             if total_bytes + entry_bytes > opts.max_total_bytes {
                 let remaining = entries.len() - i;
                 res.truncated = true;
@@ -415,7 +419,7 @@ fn parse_har_entry(entry: &HarEntry) -> Result<ParsedHarExchange, HarEntryError>
     Ok(ParsedHarExchange {
         id,
         ts,
-        host: uri_hostname(&u).to_owned(),
+        host: uri_hostname(&u).to_ascii_lowercase(),
         method,
         url_template: template_path(u.path()),
         raw_url: canonical_url,
@@ -511,7 +515,7 @@ fn format_har_request_cookies(cookies: &[HarCookie]) -> Result<String, HarFieldE
             return Err(HarFieldError::EmptyCookieName);
         }
         if name.contains([' ', '\t', ';', '=', '\r', '\n', '\0'])
-            || c.value.contains(['\r', '\n', '\0'])
+            || c.value.contains([';', '\r', '\n', '\0'])
         {
             return Err(HarFieldError::InvalidCookie {
                 name: name.to_owned(),
@@ -533,7 +537,7 @@ fn format_har_response_cookies(cookies: &[HarCookie]) -> Result<String, HarField
             return Err(HarFieldError::EmptyCookieName);
         }
         if name.contains([' ', '\t', ';', '=', '\r', '\n', '\0'])
-            || c.value.contains(['\r', '\n', '\0'])
+            || c.value.contains([';', '\r', '\n', '\0'])
             || c.path.contains([';', '\r', '\n', '\0'])
             || c.domain.contains([';', '\r', '\n', '\0'])
             || c.expires.contains([';', '\r', '\n', '\0'])

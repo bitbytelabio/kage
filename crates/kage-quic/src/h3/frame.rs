@@ -39,7 +39,7 @@ pub const H3_MESSAGE_ERROR: u64 = 0x10e;
 pub(crate) const MAX_FRAME: u64 = 1 << 20;
 
 /// A QUIC application error code.
-pub(crate) fn code(c: u64) -> VarInt {
+pub fn code(c: u64) -> VarInt {
     VarInt::from_u64(c).expect("HTTP/3 error codes fit a varint")
 }
 

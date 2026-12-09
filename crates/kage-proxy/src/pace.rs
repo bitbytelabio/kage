@@ -48,9 +48,15 @@ impl Pacer for NoopPacer {
     }
 
     fn key(&self, scheme: &str, host: &str, port: Option<u16>) -> String {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let display = if bare.contains(':') {
+            format!("[{bare}]")
+        } else {
+            bare.to_owned()
+        };
         match port {
-            Some(port) => format!("{scheme}://{host}:{port}"),
-            None => format!("{scheme}://{host}"),
+            Some(port) => format!("{scheme}://{display}:{port}"),
+            None => format!("{scheme}://{display}"),
         }
     }
 
@@ -84,10 +90,21 @@ pub const PACE_WAIT_MAX: Duration = Duration::from_secs(30);
 
 /// [`Pacer::key`] of the `host:port` dial address `addr`.
 pub(crate) fn addr_host_key(pacer: &dyn Pacer, scheme: &str, addr: &str) -> String {
-    match addr.rsplit_once(':') {
-        Some((host, port)) => pacer.key(scheme, host, port.parse().ok()),
-        None => pacer.key(scheme, addr, None),
+    if let Some(rest) = addr.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let host = &rest[..end];
+        let port = rest[end + 1..]
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok());
+        return pacer.key(scheme, host, port);
     }
+    if let Some((host, port)) = addr.rsplit_once(':')
+        && !host.contains(':')
+    {
+        return pacer.key(scheme, host, port.parse().ok());
+    }
+    pacer.key(scheme, addr, None)
 }
 
 /// Waits for `flow.request.url`'s host under `pacer`, bounded by [`PACE_WAIT_MAX`]. Returns

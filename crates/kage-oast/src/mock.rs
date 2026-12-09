@@ -260,7 +260,7 @@ fn poll(st: &mut State, query: &str) -> Response<Full<Bytes>> {
     };
     reply(
         StatusCode::OK,
-        json!({"data": data, "extra": null, "aes_key": wrapped, "tld_data": null}),
+        json!({"data": data, "extra": null, "aes_key": wrapped, "tlddata": null}),
     )
 }
 

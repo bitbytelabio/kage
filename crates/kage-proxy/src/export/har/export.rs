@@ -11,8 +11,8 @@ use time::format_description::well_known::Rfc3339;
 use super::{
     DEFAULT_HAR_MAX_EXPORT_BYTES, DEFAULT_HAR_MAX_EXPORT_ENTRIES,
     DEFAULT_HAR_MAX_EXPORT_JSON_BYTES, HAR_VERSION, Har, HarCache, HarContent, HarCreator,
-    HarEntry, HarExportMeta, HarExportOptions, HarHeader, HarLog, HarPostData, HarRequest,
-    HarResponse, HarTimings, redact_url_userinfo,
+    HarEntry, HarExportMeta, HarExportOptions, HarHeader, HarLog, HarParam, HarPostData,
+    HarRequest, HarResponse, HarTimings, redact_url_userinfo,
 };
 use crate::error::{Error, Result};
 use crate::store::sqlite_pool::{DbError, row_bytes, row_opt_string, row_string};
@@ -105,8 +105,18 @@ impl Traffic {
         let mut entries = Vec::with_capacity(matched.len());
 
         for r in matched {
-            let (req_head, req_bytes, resp_head, resp_bytes) =
-                self.load_full_exchange(&r.id, &r.legacy_path)?;
+            let remaining_budget = opts.max_total_bytes.saturating_sub(meta.total_bytes);
+            let loaded = match self.load_full_exchange(&r.id, &r.legacy_path, remaining_budget) {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    meta.truncated = true;
+                    meta.truncated_reason = "max_bytes".to_owned();
+                    break;
+                }
+                Err(Error::Db(DbError::NoRows)) => continue,
+                Err(err) => return Err(err),
+            };
+            let (req_head, req_bytes, resp_head, resp_bytes) = loaded;
             let entry_raw_bytes =
                 (req_head.len() + req_bytes.len() + resp_head.len() + resp_bytes.len()) as i64;
             if meta.total_bytes + entry_raw_bytes > opts.max_total_bytes {
@@ -118,6 +128,22 @@ impl Traffic {
             let (req_proto, req_headers) = parse_stored_request_head(&req_head);
             let (resp_proto, resp_status_text, resp_headers) =
                 parse_stored_response_head(&resp_head);
+            let query_string: Vec<HarParam> = url::Url::parse(&r.raw_url)
+                .ok()
+                .map(|u| {
+                    u.query_pairs()
+                        .map(|(k, v)| HarParam {
+                            name: k.into_owned(),
+                            value: v.into_owned(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let redirect_url = if (300..400).contains(&r.status) {
+                find_header_value(&resp_headers, "Location")
+            } else {
+                String::new()
+            };
 
             let post_data = if !req_bytes.is_empty() {
                 let (text, enc) = encode_har_body(&req_bytes);
@@ -137,7 +163,7 @@ impl Traffic {
                 http_version: req_proto,
                 cookies: Vec::new(),
                 headers: req_headers,
-                query_string: Vec::new(),
+                query_string,
                 post_data,
                 headers_size: -1,
                 body_size: i32::try_from(req_bytes.len()).unwrap_or(i32::MAX),
@@ -162,7 +188,7 @@ impl Traffic {
                 cookies: Vec::new(),
                 headers: resp_headers,
                 content: har_content,
-                redirect_url: String::new(),
+                redirect_url,
                 headers_size: -1,
                 body_size: i32::try_from(resp_bytes.len()).unwrap_or(i32::MAX),
             };
@@ -227,7 +253,8 @@ impl Traffic {
         &self,
         id: &str,
         legacy_path: &str,
-    ) -> Result<(String, Vec<u8>, String, Vec<u8>)> {
+        max_bytes: i64,
+    ) -> Result<Option<(String, Vec<u8>, String, Vec<u8>)>> {
         let row_res = self.db.query_row(
             "SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob\nFROM exchange_bodies WHERE id=?",
             params![id],
@@ -249,17 +276,38 @@ impl Traffic {
                 let pb = read_opt_file(&legacy_dir.join("response.http"))?;
                 let (req_head, req_body) = split_legacy_http(&rb);
                 let (resp_head, resp_body) = split_legacy_http(&pb);
-                Ok((req_head, req_body, resp_head, resp_body))
+                Ok(Some((req_head, req_body, resp_head, resp_body)))
             }
             Err(e) => Err(e.into()),
             Ok((req_head, mut req_body, req_blob, resp_head, mut resp_body, resp_blob)) => {
+                let head_bytes = (req_head.len() + resp_head.len()) as i64;
+                if head_bytes > max_bytes {
+                    return Ok(None);
+                }
+                let mut used = head_bytes;
                 if let Some(h) = req_blob.filter(|s| !s.is_empty()) {
-                    req_body = self.read_blob(&h)?;
+                    let (mut r, size) = self.open_blob(&h)?;
+                    if used.saturating_add(size) > max_bytes {
+                        return Ok(None);
+                    }
+                    let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+                    std::io::Read::read_to_end(&mut r, &mut out)?;
+                    req_body = out;
+                }
+                used = used.saturating_add(req_body.len() as i64);
+                if used > max_bytes {
+                    return Ok(None);
                 }
                 if let Some(h) = resp_blob.filter(|s| !s.is_empty()) {
-                    resp_body = self.read_blob(&h)?;
+                    let (mut r, size) = self.open_blob(&h)?;
+                    if used.saturating_add(size) > max_bytes {
+                        return Ok(None);
+                    }
+                    let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+                    std::io::Read::read_to_end(&mut r, &mut out)?;
+                    resp_body = out;
                 }
-                Ok((req_head, req_body, resp_head, resp_body))
+                Ok(Some((req_head, req_body, resp_head, resp_body)))
             }
         }
     }

@@ -48,6 +48,7 @@ fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
             engine: core,
             record,
             callback,
+            gate,
         } => {
             if core.is_cancelled() {
                 return;
@@ -66,6 +67,16 @@ fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
                     .is_some_and(|filters| !filters.admit(&lock(&record))),
                 _ => false,
             };
+            // Decrement outstanding and gate active count *before* invoking user callbacks so
+            // re-entrant `engine.complete()` does not deadlock and callback sleep does not
+            // falsely trip `idle_timeout` when no requests are in flight.
+            if let Some(g) = gate {
+                g.finish_one();
+            }
+            let _ = core
+                .outstanding
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            core.touch();
             match callback {
                 Callback::Sync(done) => done.store(true, Ordering::SeqCst),
                 Callback::Default(f) | Callback::Custom(f) => {
@@ -81,10 +92,6 @@ fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
                     }
                 }
             }
-            let _ = core
-                .outstanding
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-            core.touch();
         }
         Event::Read { callback, data } => {
             if let Err(e) = callback.call::<Dynamic>(engine, shared.ast(), (data,)) {
@@ -114,7 +121,17 @@ pub(super) fn complete(
     );
     let began = Instant::now();
     let limit = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs as u64));
-    while core.outstanding.load(Ordering::SeqCst) > 0 && !core.is_finished() {
+    while !core.is_finished() {
+        let outstanding = core.outstanding.load(Ordering::SeqCst);
+        if outstanding == 0 {
+            break;
+        }
+        // If every remaining active request is blocked on an unopened gate, no callback can ever
+        // run to open those gates: cancel cleanly instead of hanging forever.
+        if outstanding <= core.unopened_gate_active() {
+            core.cancel("Cancelling run due to unopened gate(s) remaining");
+            return;
+        }
         if limit.is_some_and(|l| began.elapsed() >= l) {
             core.cancel("Aborting run due to timeout");
             return;

@@ -143,15 +143,26 @@ impl H2Conn {
 
 impl ConnShared {
     pub(crate) async fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        let mut w = self.writer.lock().await;
-        w.write_all(bytes).await?;
-        w.flush().await
+        let timeout = self.core.cfg.timeout;
+        let fut = async {
+            let mut w = self.writer.lock().await;
+            w.write_all(bytes).await?;
+            w.flush().await
+        };
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))?
     }
 
     /// Registers stream `id` for `job`, `reserved` body bytes already taken from the send
-    /// windows; its response completes once [`ConnShared::mark_sent`] ran.
-    pub(crate) fn register(&self, id: u32, job: Job, reserved: usize, final_frame: FinalFrame) {
+    /// windows; returns `false` if the connection is already closed or received GOAWAY.
+    pub(crate) fn register(&self, id: u32, job: Job, reserved: usize, final_frame: FinalFrame) -> bool {
         let mut st = lock(&self.state);
+        if st.closed || st.goaway {
+            drop(st);
+            self.core.requeue(job);
+            return false;
+        }
         let reserved = reserved as i64;
         let window = st.initial_window - reserved;
         st.conn_window -= reserved;
@@ -170,6 +181,7 @@ impl ConnShared {
                 ended: None,
             },
         );
+        true
     }
 
     pub(crate) fn mark_sent(&self, id: u32, at: Instant) {
@@ -236,11 +248,12 @@ impl ConnShared {
 
     fn fail_stream(&self, id: u32, err: String, retry: bool) {
         let s = lock(&self.state).streams.remove(&id);
-        if let Some(mut s) = s {
-            if !retry {
-                s.job.attempts = u32::MAX;
+        if let Some(s) = s {
+            if retry {
+                self.core.retry_or_fail(s.job, err);
+            } else {
+                self.core.fail_permanently(s.job, err);
             }
-            self.core.retry_or_fail(s.job, err);
             self.changed.notify_waiters();
         }
     }
@@ -303,15 +316,15 @@ impl ConnShared {
         let req = match to_h2(&job.bytes, &self.core.cfg.endpoint, job.kettled) {
             Ok(r) => r,
             Err(e) => {
-                let mut job = job;
-                job.attempts = u32::MAX;
-                self.core.retry_or_fail(job, e);
+                self.core.fail_permanently(job, e);
                 return Ok(());
             }
         };
         let block = hpack::encode(&req.headers);
         let max_frame = lock(&self.state).max_frame;
-        self.register(id, job, 0, FinalFrame::Streamed);
+        if !self.register(id, job, 0, FinalFrame::Streamed) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closing"));
+        }
         self.write(&frame::headers(id, &block, req.body.is_empty(), max_frame))
             .await?;
         self.send_body(id, &req.body).await?;
@@ -353,6 +366,7 @@ async fn reader_loop(shared: Arc<ConnShared>, mut rd: ReadHalf<BoxIo>) {
     let mut partial: Option<PartialBlock> = None;
     let mut received: u64 = 0;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut saw_settings_in_batch = false;
     let err = 'conn: loop {
         loop {
             if frame::next_len(&buf).is_some_and(|len| len > MAX_FRAME) {
@@ -361,9 +375,17 @@ async fn reader_loop(shared: Arc<ConnShared>, mut rd: ReadHalf<BoxIo>) {
             let Some(f) = frame::parse(&mut buf) else {
                 break;
             };
+            if f.kind == frame::SETTINGS && !f.has(frame::ACK) {
+                saw_settings_in_batch = true;
+            }
             if let Err(e) = handle(&shared, f, &mut decoder, &mut partial, &mut received).await {
                 break 'conn e;
             }
+        }
+        if saw_settings_in_batch {
+            saw_settings_in_batch = false;
+            shared.settings_seen.send_replace(true);
+            shared.changed.notify_waiters();
         }
         tokio::select! {
             r = rd.read(&mut chunk) => match r {
@@ -373,8 +395,12 @@ async fn reader_loop(shared: Arc<ConnShared>, mut rd: ReadHalf<BoxIo>) {
             },
             _ = tick.tick() => {
                 for id in shared.check_timeouts() {
-                    let _ = shared.write(&frame::rst_stream(id, CANCEL)).await;
                     shared.fail_stream(id, "timeout".to_owned(), true);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        shared.write(&frame::rst_stream(id, CANCEL)),
+                    )
+                    .await;
                 }
             }
         }
@@ -419,7 +445,6 @@ async fn handle(
                 .write(&frame::settings_ack())
                 .await
                 .map_err(|e| format!("write: {e}"))?;
-            shared.settings_seen.send_replace(true);
             shared.changed.notify_waiters();
         }
         frame::PING => {
@@ -493,8 +518,12 @@ async fn handle(
                 }
             };
             if too_large {
-                let _ = shared.write(&frame::rst_stream(f.stream, CANCEL)).await;
                 shared.fail_stream(f.stream, "Response too large - 10mb max".to_owned(), false);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    shared.write(&frame::rst_stream(f.stream, CANCEL)),
+                )
+                .await;
             } else if f.has(frame::END_STREAM) {
                 end_stream(shared, f.stream);
             }
@@ -575,12 +604,16 @@ fn finish_block(
     }
     {
         let mut st = lock(&shared.state);
-        if let Some(s) = st.streams.get_mut(&p.stream)
-            && s.status.is_none()
-        {
-            s.status = Some(status.unwrap_or_else(|| b"0".to_vec()));
-            s.headers = fields;
-            s.header_at = Some(Instant::now());
+        if let Some(s) = st.streams.get_mut(&p.stream) {
+            if s.status.is_none() {
+                s.status = Some(status.unwrap_or_else(|| b"0".to_vec()));
+                s.headers = fields;
+                s.header_at = Some(Instant::now());
+            } else {
+                // Preserve HTTP/2 response trailers (e.g. gRPC grpc-status).
+                s.headers
+                    .extend(fields.into_iter().filter(|(n, _)| !n.starts_with(b":")));
+            }
         }
     }
     if p.end_stream {
@@ -637,7 +670,7 @@ async fn run(core: Arc<EngineCore>) {
         let mut next_id: u32 = 1;
         let mut closed_why = "connection closed";
         let mut opened = 0;
-        while opened < per_conn {
+        while opened < per_conn && next_id <= 0x7fff_fffd {
             let room = shared
                 .wait_until(|st| st.goaway || st.in_flight() < st.max_concurrent.min(per_conn));
             if tokio::time::timeout(core.cfg.timeout, room).await.is_err() {

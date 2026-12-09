@@ -205,17 +205,45 @@ pub(super) fn build(
     engine
 }
 
+fn validate_gate_capacity(
+    core: &EngineCore,
+    kind: EngineKind,
+    name: &str,
+) -> Fallible<()> {
+    let gates = lock(&core.gates);
+    if let Some(gate) = gates.get(name)
+        && gate.is_opening()
+    {
+        return Err(format!("gate '{name}' is already open").into());
+    }
+    if kind == EngineKind::Threaded {
+        let unopened_total: usize = gates
+            .values()
+            .filter(|g| !g.is_opening())
+            .map(|g| g.active())
+            .sum();
+        if unopened_total + 1 > core.cfg.concurrent_connections {
+            return Err(
+                "You have queued more gated requests than concurrent_connections, so your run will deadlock"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn new_engine(shared: &RunShared, opts: &Map) -> Fallible<EngineHandle> {
     if shared.cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
     let cfg = EngineConfig::from_map(opts, shared.limits.max_concurrent_connections)?;
+    let resolve = shared.resolve_for(cfg.kind);
     let core = EngineCore::new(
         cfg,
         shared.events_tx.clone(),
         shared.rt.clone(),
         shared.log.clone(),
-        shared.resolve.clone(),
+        resolve,
     )?;
     let core = Arc::new(core);
     lock(&shared.engines).push(Arc::clone(&core));
@@ -368,19 +396,8 @@ fn queue(
     if o.kettled && kind == EngineKind::Threaded {
         return Err("kettled needs the http2 or http3 engine".into());
     }
-    let existing_gate = o
-        .gate
-        .as_ref()
-        .and_then(|name| lock(&core.gates).get(name).cloned());
-    if let (Some(name), Some(gate)) = (&o.gate, &existing_gate) {
-        if gate.is_opening() {
-            return Err(format!("gate '{name}' is already open").into());
-        }
-        if kind == EngineKind::Threaded && gate.requests() + 1 > core.cfg.concurrent_connections {
-            return Err(
-                "You have queued more gated requests than concurrent_connections, so your run will deadlock".into(),
-            );
-        }
+    if let Some(name) = &o.gate {
+        validate_gate_capacity(core, kind, name)?;
     }
 
     let words: Vec<String> = payload_words(payloads)
@@ -452,16 +469,40 @@ fn queue(
         }
     }
 
-    let gate = match (&o.gate, existing_gate) {
-        (None, _) => None,
-        (Some(_), Some(gate)) => {
-            gate.add_waiter();
-            Some(gate)
-        }
-        (Some(name), None) => {
-            let gate = Arc::new(Gate::new());
-            lock(&core.gates).insert(name.clone(), Arc::clone(&gate));
-            Some(gate)
+    // Re-lookup and re-validate gate state *after* backpressure `pump()` (which may have invoked
+    // callbacks that created or opened this gate).
+    let gate = match &o.gate {
+        None => None,
+        Some(name) => {
+            let mut gates = lock(&core.gates);
+            if let Some(existing) = gates.get(name)
+                && existing.is_opening()
+            {
+                return Err(format!("gate '{name}' is already open").into());
+            }
+            if kind == EngineKind::Threaded {
+                let unopened_total: usize = gates
+                    .values()
+                    .filter(|g| !g.is_opening())
+                    .map(|g| g.active())
+                    .sum();
+                if unopened_total + 1 > core.cfg.concurrent_connections {
+                    return Err(
+                        "You have queued more gated requests than concurrent_connections, so your run will deadlock".into(),
+                    );
+                }
+            }
+            match gates.get(name).cloned() {
+                Some(gate) => {
+                    gate.add_waiter();
+                    Some(gate)
+                }
+                None => {
+                    let gate = Arc::new(Gate::new());
+                    gates.insert(name.clone(), Arc::clone(&gate));
+                    Some(gate)
+                }
+            }
         }
     };
     let record = Arc::new(Mutex::new(record));

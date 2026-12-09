@@ -4,8 +4,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -299,7 +299,8 @@ async fn serve_socks5(srv: Arc<Socks5Server>, listener: TcpListener) {
                             return;
                         }
                         error!(err = %err, "[traffic/socks5] socks5 accept error");
-                        return;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
                     }
                 };
                 let srv_conn = Arc::clone(&srv);
@@ -782,19 +783,40 @@ where
     } = relay;
     let (mut cli_r, mut cli_w) = tokio::io::split(client);
     let (mut up_r, mut up_w) = tokio::io::split(upstream);
+    // Shared bidirectional activity clock so unidirectional transfers do not trip idle timeout.
+    let last_active = Arc::new(Mutex::new(Instant::now()));
+    let c2s_last = Arc::clone(&last_active);
+    let s2c_last = Arc::clone(&last_active);
     let c2s_fut = async {
-        let cap = relay_half(&mut up_w, &mut cli_r, max_bytes, idle, c2s_stop).await;
-        let _ = up_w.shutdown().await;
+        let mut stop = c2s_stop;
+        let (cap, eof) =
+            relay_half_shared(&mut up_w, &mut cli_r, max_bytes, idle, &mut stop, &c2s_last).await;
+        if eof && !*stop.borrow() {
+            tokio::select! {
+                biased;
+                _ = wait_stop(&mut stop) => {}
+                _ = tokio::time::timeout(Duration::from_secs(2), up_w.shutdown()) => {}
+            }
+        }
         cap
     };
     let s2c_fut = async {
-        let cap = relay_half(&mut cli_w, &mut up_r, max_bytes, idle, s2c_stop).await;
-        let _ = cli_w.shutdown().await;
+        let mut stop = s2c_stop;
+        let (cap, eof) =
+            relay_half_shared(&mut cli_w, &mut up_r, max_bytes, idle, &mut stop, &s2c_last).await;
+        if eof && !*stop.borrow() {
+            tokio::select! {
+                biased;
+                _ = wait_stop(&mut stop) => {}
+                _ = tokio::time::timeout(Duration::from_secs(2), cli_w.shutdown()) => {}
+            }
+        }
         cap
     };
     tokio::join!(c2s_fut, s2c_fut)
 }
 
+#[allow(dead_code)]
 pub(crate) async fn relay_half<W, R>(
     dst: &mut W,
     src: &mut R,
@@ -806,32 +828,68 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
+    let last_active = Mutex::new(Instant::now());
+    relay_half_shared(dst, src, max_bytes, idle, &mut stop_rx, &last_active)
+        .await
+        .0
+}
+
+async fn relay_half_shared<W, R>(
+    dst: &mut W,
+    src: &mut R,
+    max_bytes: i64,
+    idle: Duration,
+    stop_rx: &mut watch::Receiver<bool>,
+    last_active: &Mutex<Instant>,
+) -> (LimitedCapture, bool)
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
     let mut cap = LimitedCapture::new(max_bytes);
     let mut buf = vec![0u8; 32 * 1024];
     loop {
         if *stop_rx.borrow() {
-            return cap;
+            return (cap, false);
         }
-        let read_fut = async {
-            if !idle.is_zero() {
-                match tokio::time::timeout(idle, src.read(&mut buf)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        let read_res = loop {
+            if idle.is_zero() {
+                break tokio::select! {
+                    biased;
+                    _ = wait_stop(stop_rx) => return (cap, false),
+                    r = src.read(&mut buf) => r,
+                };
+            }
+            let elapsed = last_active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed();
+            if elapsed >= idle {
+                return (cap, false);
+            }
+            let rem = idle - elapsed;
+            tokio::select! {
+                biased;
+                _ = wait_stop(stop_rx) => return (cap, false),
+                r = src.read(&mut buf) => break r,
+                () = tokio::time::sleep(rem) => {
+                    if last_active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .elapsed()
+                        >= idle
+                    {
+                        return (cap, false);
+                    }
                 }
-            } else {
-                src.read(&mut buf).await
             }
         };
-        let read_res = tokio::select! {
-            biased;
-            _ = wait_stop(&mut stop_rx) => return cap,
-            r = read_fut => r,
-        };
         let n = match read_res {
-            Ok(0) => return cap,
+            Ok(0) => return (cap, true),
             Ok(n) => n,
-            Err(_) => return cap,
+            Err(_) => return (cap, false),
         };
+        *last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         let chunk = &buf[..n];
         cap.record(chunk);
         let write_fut = async {
@@ -846,12 +904,13 @@ where
         };
         let write_res = tokio::select! {
             biased;
-            _ = wait_stop(&mut stop_rx) => return cap,
+            _ = wait_stop(stop_rx) => return (cap, false),
             r = write_fut => r,
         };
         if write_res.is_err() {
-            return cap;
+            return (cap, false);
         }
+        *last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 }
 

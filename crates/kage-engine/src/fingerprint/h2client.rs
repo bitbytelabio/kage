@@ -21,23 +21,36 @@ pub(crate) async fn send_request(
     sender: SendRequest<Bytes>,
     req: Request<HttpBody>,
 ) -> Result<Response<RecvBody>, SendFailure> {
-    // Before the stream opens, a GOAWAY or a dead connection means nothing reached the server.
-    let not_opened = |e: http2::Error| SendFailure {
-        unprocessed: e.is_go_away() || e.is_io(),
-        err: map_h2_error(&e),
-    };
     let (parts, body) = req.into_parts();
     let end_of_stream = body.is_end_stream();
-    let mut sender = sender.ready().await.map_err(not_opened)?;
-    let (response, stream) = sender
-        .send_request(Request::from_parts(parts, ()), end_of_stream)
-        .map_err(not_opened)?;
+    let mut sender = match sender.ready().await {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(SendFailure {
+                unprocessed: e.is_go_away() || e.is_io(),
+                err: map_h2_error(&e),
+                unsent_req: Some(Request::from_parts(parts, body)),
+            });
+        }
+    };
+    let (response, stream) = match sender.send_request(Request::from_parts(parts, ()), end_of_stream)
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            return Err(SendFailure {
+                unprocessed: e.is_go_away() || e.is_io(),
+                err: map_h2_error(&e),
+                unsent_req: None,
+            });
+        }
+    };
     if !end_of_stream {
         tokio::spawn(pipe_body(body, stream));
     }
     let response = response.await.map_err(|e| SendFailure {
         unprocessed: h2_unprocessed(&e),
         err: map_h2_error(&e),
+        unsent_req: None,
     })?;
     Ok(response.map(RecvBody::H2))
 }

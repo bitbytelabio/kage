@@ -386,30 +386,21 @@ async fn h2_exchange(
         received: 0,
     };
     let mut decoder = loona_hpack::Decoder::new();
+    decoder.set_max_allowed_table_size(4_096);
     let mut partial: Option<(bool, Vec<u8>)> = None;
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     let mut sent = 0usize;
     loop {
-        // Body bytes the windows allow.
-        while sent < body.len() {
-            let room = st.conn_window.min(st.stream_window);
-            if room <= 0 {
-                break;
+        // Parse any frames already buffered first so SETTINGS/WINDOW_UPDATE take effect
+        // before deciding whether the send windows allow more body bytes.
+        loop {
+            if frame::next_len(&buf).is_some_and(|n| n > 16_384) {
+                return Err(WireError::Protocol("frame exceeds max frame size".to_owned()));
             }
-            let n = (body.len() - sent)
-                .min(st.max_frame.min(H2_DATA_CHUNK))
-                .min(usize::try_from(room).unwrap_or(usize::MAX));
-            let end = sent + n == body.len();
-            wr.write_all(&frame::data(H2_STREAM, &body[sent..sent + n], end))
-                .await?;
-            sent += n;
-            st.conn_window -= n as i64;
-            st.stream_window -= n as i64;
-        }
-        wr.flush().await?;
-
-        while let Some(f) = frame::parse(&mut buf) {
+            let Some(f) = frame::parse(&mut buf) else {
+                break;
+            };
             let reply = h2_frame(&mut st, f, &mut decoder, &mut partial, max_response)?;
             if !reply.is_empty() {
                 wr.write_all(&reply).await?;
@@ -434,6 +425,29 @@ async fn h2_exchange(
                 });
             }
         }
+
+        // Body bytes the windows allow.
+        let mut wrote_body = false;
+        while sent < body.len() {
+            let room = st.conn_window.min(st.stream_window);
+            if room <= 0 {
+                break;
+            }
+            let n = (body.len() - sent)
+                .min(st.max_frame.min(H2_DATA_CHUNK))
+                .min(usize::try_from(room).unwrap_or(usize::MAX));
+            let end = sent + n == body.len();
+            wr.write_all(&frame::data(H2_STREAM, &body[sent..sent + n], end))
+                .await?;
+            sent += n;
+            st.conn_window -= n as i64;
+            st.stream_window -= n as i64;
+            wrote_body = true;
+        }
+        if wrote_body {
+            wr.flush().await?;
+        }
+
         let n = rd.read(&mut chunk).await?;
         if n == 0 {
             return Err(WireError::Protocol(
@@ -493,6 +507,9 @@ fn h2_frame(
             }
         }
         frame::HEADERS if f.stream == H2_STREAM => {
+            if f.payload.len() > H2_MAX_HEADER_BLOCK {
+                return Err(WireError::Protocol("header block too large".to_owned()));
+            }
             let end_headers = f.has(frame::END_HEADERS);
             *partial = Some((f.has(frame::END_STREAM), f.payload));
             if end_headers {
@@ -544,11 +561,18 @@ fn h2_frame(
             }
         }
         frame::GOAWAY if !st.complete => {
+            let last = f
+                .payload
+                .get(..4)
+                .map_or(0, |p| u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff);
             let code = f
                 .payload
                 .get(4..8)
                 .map_or(0, |p| u32::from_be_bytes([p[0], p[1], p[2], p[3]]));
-            return Err(WireError::Protocol(format!("GOAWAY: {code}")));
+            // Graceful drain (RFC 9113 §6.8): if our stream was accepted, keep reading its reply.
+            if last < H2_STREAM {
+                return Err(WireError::Protocol(format!("GOAWAY: {code}")));
+            }
         }
         _ => {}
     }
@@ -564,20 +588,32 @@ fn h2_block(
     let Some((end_stream, block)) = partial.take() else {
         return Ok(());
     };
-    let fields = decoder
-        .decode(&block)
-        .map_err(|e| WireError::Protocol(format!("HPACK: {e:?}")))?;
     let mut status = None;
     let mut regular = Vec::new();
-    for (n, v) in fields {
-        if n == b":status" {
-            status = std::str::from_utf8(&v).ok().and_then(|s| s.parse().ok());
-        } else if !n.starts_with(b":") {
-            regular.push((
-                String::from_utf8_lossy(&n).into_owned(),
-                String::from_utf8_lossy(&v).into_owned(),
-            ));
-        }
+    let mut decoded_bytes = 0usize;
+    let mut too_large = false;
+    decoder
+        .decode_with_cb(&block, |n, v| {
+            if too_large {
+                return;
+            }
+            decoded_bytes = decoded_bytes.saturating_add(n.len()).saturating_add(v.len());
+            if decoded_bytes > H2_MAX_HEADER_BLOCK {
+                too_large = true;
+                return;
+            }
+            if n.as_ref() == b":status" {
+                status = std::str::from_utf8(&v).ok().and_then(|s| s.parse().ok());
+            } else if !n.starts_with(b":") {
+                regular.push((
+                    String::from_utf8_lossy(&n).into_owned(),
+                    String::from_utf8_lossy(&v).into_owned(),
+                ));
+            }
+        })
+        .map_err(|e| WireError::Protocol(format!("HPACK: {e:?}")))?;
+    if too_large {
+        return Err(WireError::Protocol("decoded headers too large".to_owned()));
     }
     match status {
         // Interim 1xx head: wait for the final one.
@@ -614,8 +650,16 @@ pub fn h1_to_h2_fields(
     let target = parts
         .next()
         .ok_or_else(|| WireError::Protocol("request line has no target".into()))?;
-    // Absolute-form targets keep only their path and query.
-    let mut path = match target.windows(3).position(|w| w == b"://") {
+    // Absolute-form targets keep only their path and query. Only match a valid scheme prefix
+    // (RFC 3986 §3.1) so origin-form paths with `://` in query parameters are not corrupted.
+    let scheme_end = target.windows(3).position(|w| w == b"://").filter(|&i| {
+        i > 0
+            && target[0].is_ascii_alphabetic()
+            && target[1..i]
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    });
+    let mut path = match scheme_end {
         Some(i) => {
             let rest = &target[i + 3..];
             match rest.iter().position(|&b| b == b'/' || b == b'?') {

@@ -98,7 +98,7 @@ impl Traffic {
         let req_headers = to_header_map(&e.request_headers);
         let resp_headers = to_header_map(&e.response_headers);
 
-        let host = uri_hostname(&u);
+        let host = uri_hostname(&u).to_ascii_lowercase();
         let req_head = match &e.request_head_raw {
             Some(raw) => raw.clone(),
             None => format!(
@@ -139,7 +139,7 @@ impl Traffic {
         if let Err(err) = self.insert_exchange(
             &id,
             now,
-            host,
+            &host,
             &method,
             &tmpl,
             &raw_url,

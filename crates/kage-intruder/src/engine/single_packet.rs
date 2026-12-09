@@ -48,9 +48,8 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
     }
     if jobs.len() > max_concurrent {
         let err = format!("gate exceeds server SETTINGS_MAX_CONCURRENT_STREAMS ({max_concurrent})");
-        for mut job in jobs.split_off(max_concurrent) {
-            job.attempts = u32::MAX;
-            core.retry_or_fail(job, err.clone());
+        for job in jobs.split_off(max_concurrent) {
+            core.fail_permanently(job, err.clone());
         }
     }
 
@@ -58,23 +57,21 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
     let mut phase1 = Vec::new();
     let mut finals: BTreeMap<u64, Vec<(u32, Vec<u8>)>> = BTreeMap::new();
     let mut id: u32 = 1;
-    for mut job in jobs {
+    for job in jobs {
         let req = match to_h2(&job.bytes, &core.cfg.endpoint, job.kettled) {
             Ok(r) => r,
             Err(e) => {
-                job.attempts = u32::MAX;
-                core.retry_or_fail(job, e);
+                core.fail_permanently(job, e);
                 continue;
             }
         };
         // Phase 1 and 2 bypass flow control, so every body must fit the windows up front.
         let need = req.body.len() as i64;
         if need > stream_window.min(conn_window) {
-            job.attempts = u32::MAX;
             let err = format!(
                 "gated request body ({need} bytes) exceeds the server's flow-control window"
             );
-            core.retry_or_fail(job, err);
+            core.fail_permanently(job, err);
             continue;
         }
         conn_window -= need;
@@ -97,7 +94,9 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
             .entry(job.delay_ms)
             .or_default()
             .push((id, frame::data(id, last, true)));
-        shared.register(id, job, req.body.len(), FinalFrame::Held);
+        if !shared.register(id, job, req.body.len(), FinalFrame::Held) {
+            break;
+        }
         id += 2;
     }
     if let Err(e) = shared.write(&phase1).await {

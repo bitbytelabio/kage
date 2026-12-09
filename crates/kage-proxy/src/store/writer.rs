@@ -96,13 +96,17 @@ impl WriteQueue {
         let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return Some(job);
         };
+        // Increment `enqueued` BEFORE publishing the job to the channel so a concurrent `flush()`
+        // cannot observe the job's existence or miss it while `write_batch` finishes ahead of us.
+        self.enqueued.fetch_add(1, Ordering::AcqRel);
         let rejected = match tx.try_send(job) {
             Ok(()) => None,
             Err(TrySendError::Full(job)) => tx.send(job).err().map(|e| e.0),
             Err(TrySendError::Disconnected(job)) => Some(job),
         };
-        if rejected.is_none() {
-            self.enqueued.fetch_add(1, Ordering::AcqRel);
+        if rejected.is_some() {
+            // Writer stopped before accepting this slot; advance `done` so `flush()` never hangs.
+            self.mark_done(1);
         }
         rejected
     }

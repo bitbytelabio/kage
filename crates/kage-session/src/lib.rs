@@ -266,10 +266,16 @@ impl Registry {
             out.extend_from_slice(line);
         }
         for (n, v) in &state.headers {
+            let n = sanitize_h1_header_token(n);
+            let v = sanitize_h1_header_value(v);
+            if n.is_empty() {
+                continue;
+            }
             out.extend_from_slice(format!("{n}: {v}").as_bytes());
             out.extend_from_slice(eol);
         }
         if let Some(cookie) = url.as_ref().and_then(|u| cookie_header(&state.cookies, u)) {
+            let cookie = sanitize_h1_header_value(&cookie);
             out.extend_from_slice(format!("Cookie: {cookie}").as_bytes());
             out.extend_from_slice(eol);
         }
@@ -298,6 +304,9 @@ impl Registry {
             return;
         };
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        let req_path = url.path();
+        let https = url.scheme() == "https";
+        let now = now_unix();
         let mut state = slot.state.write().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
         for (n, v) in headers {
@@ -308,18 +317,45 @@ impl Registry {
                     let Some((name, value)) = pair.split_once('=') else {
                         continue;
                     };
-                    changed |= put_cookie(
-                        &mut state.cookies,
-                        SessionCookie {
-                            name: name.trim().to_owned(),
-                            value: value.trim().to_owned(),
-                            domain: host.clone(),
-                            host_only: true,
-                            path: "/".to_owned(),
-                            secure: false,
-                            expires: None,
-                        },
-                    );
+                    let name = name.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let value = value.trim();
+                    // Update an existing matching jar cookie in place (longest matching path)
+                    // instead of creating a duplicate host-only cookie that sends twice.
+                    let existing_idx = state
+                        .cookies
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| {
+                            c.name == name
+                                && domain_matches(c, &host)
+                                && path_matches(&c.path, req_path)
+                                && (!c.secure || https)
+                                && c.expires.is_none_or(|e| e > now)
+                        })
+                        .max_by_key(|(_, c)| c.path.len())
+                        .map(|(i, _)| i);
+                    if let Some(idx) = existing_idx {
+                        if state.cookies[idx].value != value {
+                            state.cookies[idx].value = value.to_owned();
+                            changed = true;
+                        }
+                    } else {
+                        changed |= put_cookie(
+                            &mut state.cookies,
+                            SessionCookie {
+                                name: name.to_owned(),
+                                value: value.to_owned(),
+                                domain: host.clone(),
+                                host_only: true,
+                                path: "/".to_owned(),
+                                secure: false,
+                                expires: None,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -448,9 +484,10 @@ pub fn extract(
                 serde_json::from_slice::<serde_json::Value>(body)
                     .ok()
                     .and_then(|v| {
-                        v.pointer(pointer).map(|x| match x {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
+                        v.pointer(pointer).and_then(|x| match x {
+                            serde_json::Value::Null => None,
+                            serde_json::Value::String(s) => Some(s.clone()),
+                            other => Some(other.to_string()),
                         })
                     })
             }
@@ -492,9 +529,12 @@ type RawHead<'a> = (usize, &'static [u8], Vec<&'a [u8]>);
 
 /// [`RawHead`] of `raw`; `None` without a blank line.
 fn head_lines(raw: &[u8]) -> Option<RawHead<'_>> {
-    let (head_end, eol): (usize, &'static [u8]) = match find(raw, b"\r\n\r\n") {
-        Some(i) => (i + 2, b"\r\n"),
-        None => (find(raw, b"\n\n")? + 1, b"\n"),
+    let (head_end, eol): (usize, &'static [u8]) = match (find(raw, b"\r\n\r\n"), find(raw, b"\n\n"))
+    {
+        (Some(a), Some(b)) if a <= b => (a + 2, b"\r\n"),
+        (Some(a), None) => (a + 2, b"\r\n"),
+        (_, Some(b)) => (b + 1, b"\n"),
+        (None, None) => return None,
     };
     let mut lines: Vec<&[u8]> = Vec::new();
     let mut rest = &raw[..head_end];
@@ -504,6 +544,18 @@ fn head_lines(raw: &[u8]) -> Option<RawHead<'_>> {
         rest = &rest[end..];
     }
     Some((head_end, eol, lines))
+}
+
+fn sanitize_h1_header_token(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0' | ':'))
+        .collect()
+}
+
+fn sanitize_h1_header_value(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
 }
 
 /// The URL of a raw HTTP/1 request: an absolute request target as is, else
@@ -516,8 +568,15 @@ fn raw_h1_url(scheme: &str, lines: &[&[u8]]) -> Option<Url> {
         .nth(1)
         .map(|t| String::from_utf8_lossy(t).into_owned())
         .unwrap_or_default();
-    if target.contains("://") {
-        return Url::parse(&target).ok();
+    if let Some(pos) = target.find("://") {
+        let s = &target[..pos];
+        let valid_scheme = !s.is_empty()
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if valid_scheme {
+            return Url::parse(&target).ok();
+        }
     }
     const AUTHORITY: &str = ":authority:";
     let host = lines
@@ -581,15 +640,44 @@ fn put_cookie(jar: &mut Vec<SessionCookie>, c: SessionCookie) -> bool {
     }
 }
 
+fn is_ip_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>().is_ok()
+}
+
 /// The cookie of a `Set-Cookie` value from `url`, and whether it deletes the stored one.
 fn parse_set_cookie(raw: &str, url: &Url) -> Option<(SessionCookie, bool)> {
     let parsed = cookie::Cookie::parse(raw.trim().to_owned()).ok()?;
+    if parsed.name().is_empty() {
+        return None;
+    }
     let host = url.host_str()?.to_ascii_lowercase();
     let (domain, host_only) = match parsed.domain() {
-        Some(d) if !d.trim_start_matches('.').is_empty() => {
-            (d.trim_start_matches('.').to_ascii_lowercase(), false)
+        Some(d) => {
+            let d = d.trim().trim_start_matches('.').to_ascii_lowercase();
+            if d.is_empty() {
+                (host, true)
+            } else if is_ip_host(&host) || is_ip_host(&d) {
+                if d == host {
+                    (host, true)
+                } else {
+                    return None;
+                }
+            } else if !d.contains('.') {
+                // Reject single-label TLD cookie scopes (e.g. Domain=com) unless exact host-only match.
+                if d == host {
+                    (host, true)
+                } else {
+                    return None;
+                }
+            } else if host == d || host.ends_with(&format!(".{d}")) {
+                (d, false)
+            } else {
+                // RFC 6265 §5.3 step 6: ignore cookies whose Domain does not domain-match the request host.
+                return None;
+            }
         }
-        _ => (host, true),
+        None => (host, true),
     };
     let path = match parsed.path() {
         Some(p) if p.starts_with('/') => p.to_owned(),
@@ -626,7 +714,7 @@ fn default_path(path: &str) -> String {
 }
 
 fn domain_matches(c: &SessionCookie, host: &str) -> bool {
-    if c.host_only {
+    if c.host_only || is_ip_host(host) || is_ip_host(&c.domain) {
         return host == c.domain;
     }
     host == c.domain || host.ends_with(&format!(".{}", c.domain))
@@ -902,5 +990,44 @@ mod tests {
         }
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert_eq!(reg.snapshot("k").expect("snapshot").1, 1);
+    }
+
+    #[test]
+    fn rfc6265_domain_validation_in_place_learn_and_query_url_target() {
+        let reg = Registry::new();
+        reg.upsert(Persona {
+            key: "k".into(),
+            ..Persona::default()
+        });
+        let evil = url("https://evil.test/");
+        // Cross-domain, TLD-wide, and IP-suffix cookies must be ignored.
+        reg.learn_response(
+            "k",
+            &evil,
+            &[
+                "x=1; Domain=victim.test; Path=/",
+                "tld=1; Domain=test; Path=/",
+            ],
+        );
+        let ip_url = url("https://1.2.3.4/");
+        reg.learn_response("k", &ip_url, &["ip=1; Domain=3.4; Path=/"]);
+        assert!(reg.snapshot("k").unwrap().0.cookies.is_empty());
+
+        // Subdomain cookie learned via Set-Cookie, then updated via learn_request in place without duplicating.
+        let sub = url("https://api.app.test/v1/items");
+        reg.learn_response("k", &sub, &["sid=v1; Domain=app.test; Path=/; Secure"]);
+        reg.learn_request("k", &sub, &[("Cookie".into(), "=skip; sid=v2".into())]);
+        let st = reg.snapshot("k").unwrap().0;
+        assert_eq!(st.cookies.len(), 1);
+        assert_eq!(st.cookies[0].value, "v2");
+        assert_eq!(st.cookies[0].domain, "app.test");
+        assert!(!st.cookies[0].host_only);
+        assert!(st.cookies[0].secure);
+
+        // Origin-form request with `://` in query must still resolve against `Host: api.app.test`.
+        let raw = b"GET /redirect?next=https://evil.test/ HTTP/1.1\r\nHost: api.app.test\r\n\r\n";
+        let out = reg.apply_raw_h1("k", "https", raw).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Cookie: sid=v2\r\n"), "{text}");
     }
 }

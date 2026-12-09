@@ -10,11 +10,12 @@ use tracing::error;
 pub(crate) fn create_dir_0700(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if path.exists() {
-        return Ok(());
+        return enforce_mode_0700(path);
     }
     let mut b = fs::DirBuilder::new();
     b.recursive(true).mode(0o700);
-    b.create(path)
+    b.create(path)?;
+    enforce_mode_0700(path)
 }
 
 #[cfg(not(unix))]
@@ -63,7 +64,8 @@ pub(crate) fn write_file_0600(path: &Path, data: &[u8]) -> io::Result<()> {
         .mode(0o600)
         .open(path)?;
     f.write_all(data)?;
-    Ok(())
+    drop(f);
+    enforce_mode_0600(path)
 }
 
 #[cfg(not(unix))]

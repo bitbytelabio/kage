@@ -17,12 +17,14 @@ use crate::store::sqlite_pool::{
     DbError, TextBytes, TxGuard, row_bytes, row_opt_string, row_string,
 };
 use crate::store::{
-    Traffic, create_dir_0700, enforce_mode_0600, enforce_mode_0700, is_valid_blob_hash,
-    opt_nonempty, sha256_hex, write_file_0600,
+    BLOB_REF_RE, Traffic, create_dir_0700, enforce_mode_0600, enforce_mode_0700,
+    is_valid_blob_hash, opt_nonempty, sha256_hex, write_file_0600,
 };
 
 const ARCHIVE_VERSION_V1: i32 = 1;
 const ARCHIVE_VERSION_V2: i32 = 2;
+/// Largest single blob accepted when restoring an archive (64 MiB).
+const MAX_ARCHIVE_BLOB_BYTES: u64 = 64 << 20;
 
 /// Portable traffic subset embedded in one task archive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,7 +130,7 @@ impl Traffic {
 
         let placeholders = vec!["?"; unique.len()].join(",");
         let sql = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id\nFROM exchanges WHERE host IN ({placeholders}) ORDER BY ts,id"
+            "SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id\nFROM exchanges WHERE lower(host) IN ({placeholders}) ORDER BY ts,id"
         );
         let args: Vec<&dyn ToSql> = unique.iter().map(|h| h as &dyn ToSql).collect();
 
@@ -191,8 +193,14 @@ impl Traffic {
                     let legacy_dir = safe_legacy_dir(&self.dir, &legacy_path)?;
                     let req = read_file_ignore_missing(&legacy_dir.join("request.http"))?;
                     let resp = read_file_ignore_missing(&legacy_dir.join("response.http"))?;
-                    item.req_head = String::from_utf8_lossy(&req).into_owned();
-                    item.resp_head = String::from_utf8_lossy(&resp).into_owned();
+                    let (req_head, req_body, req_blob) = split_legacy_http_for_archive(&req);
+                    let (resp_head, resp_body, resp_blob) = split_legacy_http_for_archive(&resp);
+                    item.req_head = req_head;
+                    item.req_body = req_body;
+                    item.req_blob = req_blob;
+                    item.resp_head = resp_head;
+                    item.resp_body = resp_body;
+                    item.resp_blob = resp_blob;
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -255,11 +263,17 @@ impl Traffic {
         }
 
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut archive_blobs = HashSet::new();
         for hash in snapshot.blobs.unwrap_or_default() {
             if !is_valid_blob_hash(&hash) {
                 return Err(Error::InvalidArchivedBlob { hash });
             }
-            let data = fs::read(dir.join("blobs").join(format!("{hash}.bin")))?;
+            let blob_src = dir.join("blobs").join(format!("{hash}.bin"));
+            let meta = fs::metadata(&blob_src)?;
+            if meta.len() > MAX_ARCHIVE_BLOB_BYTES {
+                return Err(Error::InvalidArchivedBlob { hash });
+            }
+            let data = fs::read(&blob_src)?;
             if sha256_hex(&data) != hash {
                 return Err(Error::BlobChecksumMismatch { hash });
             }
@@ -272,17 +286,19 @@ impl Traffic {
             } else if dest.exists() {
                 let _ = enforce_mode_0600(&dest);
             }
+            archive_blobs.insert(hash);
         }
 
         let mut tx = self.db.begin()?;
         let mut imported = 0i64;
         for item in snapshot.exchanges.unwrap_or_default() {
+            let host = item.host.trim().to_ascii_lowercase();
             let n = tx.exec(
                 "INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?)",
                 params![
                     item.id,
                     item.ts,
-                    item.host,
+                    host,
                     item.method,
                     item.url_template,
                     item.url,
@@ -302,10 +318,16 @@ impl Traffic {
             if n == 0 {
                 continue;
             }
-            // P3-21: validate archive exchange blob hashes before storing into SQLite/blob_refs.
+            // P3-21: validate archive exchange blob hashes and verify each blob exists.
             for hash in [&item.req_blob, &item.resp_blob] {
-                if !hash.is_empty() && !is_valid_blob_hash(hash) {
-                    return Err(Error::InvalidArchivedBlob { hash: hash.clone() });
+                if !hash.is_empty() {
+                    if !is_valid_blob_hash(hash) {
+                        return Err(Error::InvalidArchivedBlob { hash: hash.clone() });
+                    }
+                    let bucket = self.dir.join("_blobs").join("sha256").join(&hash[..2]);
+                    if !archive_blobs.contains(hash) && !blob_stored(&bucket, hash) {
+                        return Err(Error::BlobNotFound { hash: hash.clone() });
+                    }
                 }
             }
             let req_body_opt = if item.req_body.is_empty() {
@@ -347,12 +369,23 @@ impl Traffic {
                     params![item.id],
                     |r| r.get(0),
                 )?;
+                let req_idx = if crate::store::is_binary_body("", &item.req_body) {
+                    String::new()
+                } else {
+                    String::from_utf8_lossy(&item.req_body).into_owned()
+                };
+                let resp_idx = if crate::store::is_binary_body(&item.content_type, &item.resp_body)
+                {
+                    String::new()
+                } else {
+                    String::from_utf8_lossy(&item.resp_body).into_owned()
+                };
                 let content = [
                     item.url.as_str(),
                     item.req_head.as_str(),
-                    &String::from_utf8_lossy(&item.req_body),
+                    req_idx.as_str(),
                     item.resp_head.as_str(),
-                    &String::from_utf8_lossy(&item.resp_body),
+                    resp_idx.as_str(),
                 ]
                 .join("\n");
                 tx.exec(
@@ -418,4 +451,25 @@ fn read_file_ignore_missing(p: &Path) -> io::Result<Vec<u8>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
+}
+
+fn split_legacy_http_for_archive(raw: &[u8]) -> (String, Vec<u8>, String) {
+    let crlf = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf = raw.windows(2).position(|w| w == b"\n\n");
+    let (head_bytes, body_bytes) = match (crlf, lf) {
+        (Some(a), Some(b)) if a <= b => (&raw[..a], &raw[a + 4..]),
+        (Some(a), None) => (&raw[..a], &raw[a + 4..]),
+        (_, Some(b)) => (&raw[..b], &raw[b + 2..]),
+        (None, None) => (raw, &[][..]),
+    };
+    let blob = BLOB_REF_RE
+        .captures(body_bytes)
+        .or_else(|| BLOB_REF_RE.captures(raw))
+        .map(|c| String::from_utf8_lossy(&c[1]).into_owned())
+        .unwrap_or_default();
+    (
+        String::from_utf8_lossy(head_bytes).into_owned(),
+        body_bytes.to_vec(),
+        blob,
+    )
 }

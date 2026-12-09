@@ -162,7 +162,10 @@ pub fn build_request(
 pub fn has_mutation(doc: &str) -> bool {
     let b = doc.as_bytes();
     let mut i = 0;
-    let mut depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut at_def_start = true;
     while i < b.len() {
         match b[i] {
             b'#' => {
@@ -171,11 +174,18 @@ pub fn has_mutation(doc: &str) -> bool {
                 }
             }
             b'"' if b[i..].starts_with(b"\"\"\"") => {
+                // GraphQL §2.9.4: inside a block string, only `\"""` is an escape sequence.
                 i += 3;
-                while i < b.len() && !b[i..].starts_with(b"\"\"\"") {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
+                while i < b.len() {
+                    if b[i..].starts_with(b"\\\"\"\"") {
+                        i += 4;
+                    } else if b[i..].starts_with(b"\"\"\"") {
+                        i += 3;
+                        break;
+                    } else {
+                        i += 1;
+                    }
                 }
-                i += 3;
                 continue;
             }
             b'"' => {
@@ -184,16 +194,49 @@ pub fn has_mutation(doc: &str) -> bool {
                     i += if b[i] == b'\\' { 2 } else { 1 };
                 }
             }
-            b'{' => depth += 1,
-            b'}' => depth = depth.saturating_sub(1),
+            b'{' => {
+                brace_depth += 1;
+                at_def_start = false;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    at_def_start = true;
+                }
+            }
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
             c if c == b'_' || c.is_ascii_alphabetic() => {
                 let start = i;
                 while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
                     i += 1;
                 }
-                let is_var = start > 0 && b[start - 1] == b'$';
-                if depth == 0 && !is_var && &b[start..i] == b"mutation" {
-                    return true;
+                let word = &b[start..i];
+                let top_level = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
+                let prefixed = start > 0 && matches!(b[start - 1], b'$' | b'@');
+                if top_level && !prefixed && at_def_start {
+                    if word == b"mutation" {
+                        return true;
+                    }
+                    if matches!(
+                        word,
+                        b"query"
+                            | b"subscription"
+                            | b"fragment"
+                            | b"type"
+                            | b"input"
+                            | b"interface"
+                            | b"union"
+                            | b"enum"
+                            | b"scalar"
+                            | b"schema"
+                            | b"directive"
+                            | b"extend"
+                    ) {
+                        at_def_start = false;
+                    }
                 }
                 continue;
             }
@@ -204,13 +247,18 @@ pub fn has_mutation(doc: &str) -> bool {
     false
 }
 
+/// Default cap on parsed `errors[].message` entries per reply.
+const DEFAULT_MAX_ERRORS: usize = 50;
+
 /// A parsed GraphQL HTTP reply.
 #[derive(Debug, Clone, Default)]
 pub struct GqlReply {
     pub status: u16,
     pub json: Option<Value>,
-    /// `errors[].message` (first 50) and Sangria's top-level `syntaxError`.
+    /// `errors[].message` (capped) and Sangria's top-level `syntaxError`.
     pub errors: Vec<String>,
+    /// True when the response carried more errors than the configured cap.
+    pub errors_truncated: bool,
     /// A non-null `data` is present (in any batch element).
     pub data_present: bool,
     pub body: Vec<u8>,
@@ -219,8 +267,18 @@ pub struct GqlReply {
 
 impl GqlReply {
     fn from_body(status: u16, body: Vec<u8>, truncated: bool) -> Self {
+        Self::from_body_with_cap(status, body, truncated, DEFAULT_MAX_ERRORS)
+    }
+
+    fn from_body_with_cap(
+        status: u16,
+        body: Vec<u8>,
+        truncated: bool,
+        max_errors: usize,
+    ) -> Self {
         let json: Option<Value> = serde_json::from_slice(&body).ok();
         let mut errors = Vec::new();
+        let mut errors_truncated = false;
         let mut data_present = false;
         let items: Vec<&Value> = match &json {
             Some(Value::Array(a)) => a.iter().collect(),
@@ -233,10 +291,11 @@ impl GqlReply {
             }
             if let Some(Value::Array(errs)) = item.get("errors") {
                 for e in errs {
-                    if errors.len() >= 50 {
-                        break;
-                    }
                     if let Some(m) = e.get("message").and_then(Value::as_str) {
+                        if errors.len() >= max_errors {
+                            errors_truncated = true;
+                            break;
+                        }
                         errors.push(m.to_owned());
                     }
                 }
@@ -249,6 +308,7 @@ impl GqlReply {
             status,
             json,
             errors,
+            errors_truncated,
             data_present,
             body,
             truncated,
@@ -269,13 +329,30 @@ async fn post(
     headers: &[(String, String)],
     query: &str,
 ) -> Result<GqlReply, String> {
+    post_with_error_cap(t, url, headers, query, DEFAULT_MAX_ERRORS).await
+}
+
+/// Sends one `POST` JSON operation with an explicit `errors` retention cap (used by schema recovery).
+async fn post_with_error_cap(
+    t: &dyn Transport,
+    url: &str,
+    headers: &[(String, String)],
+    query: &str,
+    max_errors: usize,
+) -> Result<GqlReply, String> {
     let req = build_request(
         url,
         headers,
         GqlTransport::PostJson,
         &[Operation::new(query)],
     )?;
-    send(t, req).await
+    let resp = t.send(req).await?;
+    Ok(GqlReply::from_body_with_cap(
+        resp.status,
+        resp.body,
+        resp.truncated,
+        max_errors,
+    ))
 }
 
 /// `{"query": ""}`-style body for probes that need a non-string or empty query.
@@ -315,6 +392,18 @@ mod tests {
         assert!(
             has_mutation("# x\rmutation{deleteUser(id:1)}"),
             "a comment ends at CR too"
+        );
+        assert!(
+            !has_mutation("query mutation { a }"),
+            "operation named mutation is not a mutation"
+        );
+        assert!(
+            !has_mutation("fragment mutation on Query { a }"),
+            "fragment named mutation is not a mutation"
+        );
+        assert!(
+            has_mutation("query { a(s: \"\"\"\\\\\"\"\" ) } \"\"\") } mutation { deleteAll }"),
+            "GraphQL §2.9.4 block string only escapes \\\"\"\""
         );
     }
 
@@ -396,5 +485,15 @@ mod tests {
             false,
         );
         assert_eq!(r.errors.len(), 1);
+        let many: Vec<Value> = (0..70)
+            .map(|i| json!({"message": format!("err-{i}")}))
+            .collect();
+        let body = json!({"errors": many}).to_string().into_bytes();
+        let r50 = GqlReply::from_body(200, body.clone(), false);
+        assert_eq!(r50.errors.len(), 50);
+        assert!(r50.errors_truncated);
+        let r128 = GqlReply::from_body_with_cap(200, body, false, 128);
+        assert_eq!(r128.errors.len(), 70);
+        assert!(!r128.errors_truncated);
     }
 }

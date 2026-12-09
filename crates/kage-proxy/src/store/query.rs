@@ -92,10 +92,10 @@ impl Traffic {
         );
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         if !host.is_empty() {
-            q.push_str(" WHERE host=?");
-            args.push(Box::new(host.to_owned()));
+            q.push_str(" WHERE lower(host)=?");
+            args.push(Box::new(host.trim().to_ascii_lowercase()));
         }
-        q.push_str(" ORDER BY ts DESC LIMIT ? OFFSET ?");
+        q.push_str(" ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?");
         args.push(Box::new(i64::from(size)));
         args.push(Box::new(i64::from(page) * i64::from(size)));
 
@@ -120,13 +120,13 @@ impl Traffic {
         from_ts: i64,
         to_ts: i64,
     ) -> Result<Option<String>> {
-        if lines.is_empty() {
+        if lines.is_empty() || !self.fts {
             return Ok(None);
         }
         self.flush();
         for line in lines {
             let Some((cond, arg)) = self.fts_filter(line) else {
-                return Ok(None);
+                continue;
             };
             let sql = format!(
                 "SELECT id FROM exchanges\nWHERE ts>=? AND ts<=? AND {cond}\nORDER BY ts DESC LIMIT 8"
@@ -170,9 +170,14 @@ impl Traffic {
             .ok()?;
         let (resp_head, mut resp_body, resp_blob) = row;
         let (_, _, headers) = parse_stored_response_head(&resp_head);
-        let ce = find_header_value(&headers, "Content-Encoding");
         let ct = find_header_value(&headers, "Content-Type");
-        if ce.is_empty() || is_binary_body(&ct, &[]) {
+        let mut hdr = Headers::new();
+        for h in &headers {
+            if h.name.eq_ignore_ascii_case("Content-Encoding") {
+                hdr.add("Content-Encoding", h.value.as_bytes().to_vec());
+            }
+        }
+        if !hdr.has("Content-Encoding") || is_binary_body(&ct, &[]) {
             return None;
         }
         if let Some(blob_hash) = resp_blob
@@ -180,8 +185,6 @@ impl Traffic {
         {
             resp_body = self.read_blob(&blob_hash).ok()?;
         }
-        let mut hdr = Headers::new();
-        hdr.set("Content-Encoding", ce.into_bytes());
         let dec = decode_body(&hdr, &resp_body, MAX_INDEX_BODY)?;
         if is_binary_body(&ct, &dec) {
             return None;
@@ -218,7 +221,10 @@ impl Traffic {
 
         let h = f.host.trim();
         if !h.is_empty() {
-            add("host LIKE ?", vec![Box::new(format!("%{h}%"))]);
+            add(
+                "host LIKE ? ESCAPE '\\'",
+                vec![Box::new(format!("%{}%", escape_like(h)))],
+            );
         }
         if f.match_none {
             add("1=0", Vec::new());
@@ -228,9 +234,9 @@ impl Traffic {
             let vs: Vec<Box<dyn ToSql>> = f
                 .hosts
                 .iter()
-                .map(|x| Box::new(x.clone()) as Box<dyn ToSql>)
+                .map(|x| Box::new(x.trim().to_ascii_lowercase()) as Box<dyn ToSql>)
                 .collect();
-            add(&format!("host IN ({ph})"), vs);
+            add(&format!("lower(host) IN ({ph})"), vs);
         }
         let m = f.method.trim();
         if !m.is_empty() {
@@ -238,7 +244,10 @@ impl Traffic {
         }
         let p = f.path.trim();
         if !p.is_empty() {
-            add("url_template LIKE ?", vec![Box::new(format!("%{p}%"))]);
+            add(
+                "url_template LIKE ? ESCAPE '\\'",
+                vec![Box::new(format!("%{}%", escape_like(p)))],
+            );
         }
         if let Some((cond, sargs)) = status_filter(&f.status) {
             add(cond, sargs);
@@ -252,7 +261,7 @@ impl Traffic {
         }
         let he = f.host_exact.trim();
         if !he.is_empty() {
-            add("host=?", vec![Box::new(he.to_owned())]);
+            add("lower(host)=?", vec![Box::new(he.to_ascii_lowercase())]);
         }
         if !f.template.is_empty() {
             if f.template == "/" {
@@ -279,9 +288,9 @@ impl Traffic {
         }
         let s = f.query.trim();
         if !s.is_empty() {
-            let like = format!("%{s}%");
+            let like = format!("%{}%", escape_like(s));
             // An exchange id matches exactly.
-            const META: &str = "id = ? OR host LIKE ? OR url LIKE ? OR url_template LIKE ? OR method LIKE ? OR content_type LIKE ? OR CAST(status AS TEXT) LIKE ?";
+            const META: &str = "id = ? OR host LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR url_template LIKE ? ESCAPE '\\' OR method LIKE ? ESCAPE '\\' OR content_type LIKE ? ESCAPE '\\' OR CAST(status AS TEXT) LIKE ? ESCAPE '\\'";
             if let Some((cond, arg)) = self.fts_filter(s) {
                 add(
                     &format!("(({META}) OR {cond})"),
@@ -312,10 +321,21 @@ impl Traffic {
             }
         }
         let b = f.body.trim();
-        if !b.is_empty()
-            && let Some((cond, arg)) = self.fts_filter(b)
-        {
-            add(cond, vec![Box::new(arg)]);
+        if !b.is_empty() {
+            if let Some((cond, arg)) = self.fts_filter(b) {
+                add(cond, vec![Box::new(arg)]);
+            } else {
+                let like = format!("%{}%", escape_like(b));
+                add(
+                    "id IN (SELECT id FROM exchange_bodies WHERE req_head LIKE ? ESCAPE '\\' OR CAST(req_body AS TEXT) LIKE ? ESCAPE '\\' OR resp_head LIKE ? ESCAPE '\\' OR CAST(resp_body AS TEXT) LIKE ? ESCAPE '\\')",
+                    vec![
+                        Box::new(like.clone()),
+                        Box::new(like.clone()),
+                        Box::new(like.clone()),
+                        Box::new(like),
+                    ],
+                );
+            }
         }
         (where_clause, args)
     }
@@ -461,11 +481,11 @@ impl Traffic {
             return Ok(Vec::new());
         }
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let like = format!("%{needle}%");
+        let like = format!("%{}%", escape_like(needle));
         let (cond, args): (String, Vec<Box<dyn ToSql>>) = match self.fts_filter(needle) {
             Some((cond, arg)) => (cond.to_owned(), vec![Box::new(arg)]),
             None => (
-                "(url LIKE ? OR id IN (SELECT id FROM exchange_bodies WHERE req_head LIKE ? OR CAST(req_body AS TEXT) LIKE ?))".to_owned(),
+                "(url LIKE ? ESCAPE '\\' OR id IN (SELECT id FROM exchange_bodies WHERE req_head LIKE ? ESCAPE '\\' OR CAST(req_body AS TEXT) LIKE ? ESCAPE '\\'))".to_owned(),
                 vec![Box::new(like.clone()), Box::new(like.clone()), Box::new(like)],
             ),
         };
@@ -502,18 +522,18 @@ impl Traffic {
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         let h = q.host.trim();
         if !h.is_empty() {
-            sql.push_str(" AND host LIKE ?");
-            args.push(Box::new(format!("%{h}%")));
+            sql.push_str(" AND host LIKE ? ESCAPE '\\'");
+            args.push(Box::new(format!("%{}%", escape_like(h))));
         }
         if !q.hosts.is_empty() {
             sql.push_str(&format!(
-                " AND host IN ({})",
+                " AND lower(host) IN ({})",
                 vec!["?"; q.hosts.len()].join(",")
             ));
             args.extend(
                 q.hosts
                     .iter()
-                    .map(|x| Box::new(x.clone()) as Box<dyn ToSql>),
+                    .map(|x| Box::new(x.trim().to_ascii_lowercase()) as Box<dyn ToSql>),
             );
         }
         sql.push_str(&format!(
@@ -594,9 +614,10 @@ impl Traffic {
                 }
                 let mut conds = Vec::with_capacity(prefixes.len());
                 for p in prefixes {
-                    conds.push("url LIKE ? OR url LIKE ? OR url LIKE ?");
-                    args.push(Box::new(format!("{p}/%")));
-                    args.push(Box::new(format!("{p}?%")));
+                    let ep = escape_like(&p);
+                    conds.push("url LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR url = ?");
+                    args.push(Box::new(format!("{ep}/%")));
+                    args.push(Box::new(format!("{ep}?%")));
                     args.push(Box::new(p));
                 }
                 q.push_str(" AND (");
@@ -605,9 +626,10 @@ impl Traffic {
             }
         }
         if !contains.is_empty() {
-            q.push_str(" AND (url LIKE ? OR url_template LIKE ?)");
-            args.push(Box::new(format!("%{contains}%")));
-            args.push(Box::new(format!("%{contains}%")));
+            let like = format!("%{}%", escape_like(contains));
+            q.push_str(" AND (url LIKE ? ESCAPE '\\' OR url_template LIKE ? ESCAPE '\\')");
+            args.push(Box::new(like.clone()));
+            args.push(Box::new(like));
         }
         let b = body_contains.trim();
         if !b.is_empty() {
@@ -627,7 +649,7 @@ impl Traffic {
                 }
             }
         }
-        q.push_str(" ORDER BY ts DESC LIMIT ? OFFSET ?");
+        q.push_str(" ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?");
         args.push(Box::new(i64::from(limit)));
         args.push(Box::new(i64::from(page) * i64::from(limit)));
 
@@ -660,8 +682,22 @@ pub(super) fn clamp_blob_range(offset: i64, length: i64, size: i64) -> (i64, i64
     (off, n, false)
 }
 
+pub(crate) fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub(super) fn fts_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    format!("\"{}\"", s.replace('\0', "").replace('"', "\"\""))
 }
 
 pub(super) fn status_filter(s: &str) -> Option<(&'static str, Vec<Box<dyn ToSql>>)> {

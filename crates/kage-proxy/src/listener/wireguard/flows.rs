@@ -224,7 +224,13 @@ pub(super) async fn serve_udp(
 
         let reply: Arc<dyn Fn(Bytes) + Send + Sync> = {
             let reply_tx = reply_tx.clone();
+            let flows_s2c = Arc::clone(&flows);
             Arc::new(move |b: Bytes| {
+                if let Some(f) = lock(&flows_s2c).get_mut(&key)
+                    && f.id == id
+                {
+                    f.last = Instant::now();
+                }
                 let _ = reply_tx.try_send((b.to_vec(), SocketAddr::V4(dst), SocketAddr::V4(src)));
             })
         };

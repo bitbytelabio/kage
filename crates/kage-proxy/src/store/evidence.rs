@@ -101,13 +101,16 @@ impl Traffic {
         read_blob(req_blob, &mut view.req_body);
         read_blob(resp_blob, &mut view.resp_body);
         let (_, _, headers) = crate::export::har::parse_stored_response_head(&view.resp_head);
-        let ce = crate::export::har::find_header_value(&headers, "Content-Encoding");
-        if !ce.is_empty() {
-            let mut h = kage_engine::Headers::new();
-            h.set("Content-Encoding", ce.into_bytes());
-            if let Some(decoded) = crate::encoding::decode_body(&h, &view.resp_body, max_body) {
-                view.resp_body = decoded;
+        let mut h = kage_engine::Headers::new();
+        for hdr in &headers {
+            if hdr.name.eq_ignore_ascii_case("Content-Encoding") {
+                h.add("Content-Encoding", hdr.value.as_bytes().to_vec());
             }
+        }
+        if h.has("Content-Encoding")
+            && let Some(decoded) = crate::encoding::decode_body(&h, &view.resp_body, max_body)
+        {
+            view.resp_body = decoded;
         }
         Ok(Some(view))
     }
@@ -185,11 +188,9 @@ impl Traffic {
 
         match body_res {
             Err(DbError::NoRows) if !legacy.is_empty() => {
-                if !is_local_path(Path::new(&legacy)) {
-                    return Err(Error::InvalidLegacyTrafficPath);
-                }
-                let r_file = File::open(self.dir.join(&legacy).join("request.http"))?;
-                let p_file = File::open(self.dir.join(&legacy).join("response.http"))?;
+                let legacy_dir = safe_legacy_dir(&self.dir, &legacy)?;
+                let r_file = File::open(legacy_dir.join("request.http"))?;
+                let p_file = File::open(legacy_dir.join("response.http"))?;
                 let (req_head, req_reader) = split_legacy_evidence(r_file)?;
                 let (resp_head, resp_reader) = split_legacy_evidence(p_file)?;
                 consume(EvidenceExchange {

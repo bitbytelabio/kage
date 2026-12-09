@@ -125,21 +125,21 @@ impl Connection {
         let host = u.host_str().unwrap_or_default();
         let bare = host.trim_matches(|c| c == '[' || c == ']').to_owned();
         let port = u.port_or_known_default().unwrap_or(80);
-        let addrs: Vec<SocketAddr> = match &cfg.resolve {
-            Some(resolve) => resolve(bare.clone(), port).await?,
-            None => tokio::net::lookup_host((bare.as_str(), port))
-                .await
-                .map_err(|e| format!("resolve {bare}: {e}"))?
-                .collect(),
-        };
-        if addrs.is_empty() {
-            return Err(format!("no addresses for {bare}"));
-        }
         let tls = u.scheme() == "https";
         let verify = cfg.verify_certificates;
         let connect = async {
+            let addrs: Vec<SocketAddr> = match &cfg.resolve {
+                Some(resolve) => resolve(bare.clone(), port).await?,
+                None => tokio::net::lookup_host((bare.as_str(), port))
+                    .await
+                    .map_err(|e| format!("resolve {bare}: {e}"))?
+                    .collect(),
+            };
+            if addrs.is_empty() {
+                return Err(format!("no addresses for {bare}"));
+            }
             if version == Version::Http3 {
-                return h3_connect(addrs.clone(), &bare, verify, cfg.timeout).await;
+                return h3_connect(addrs, &bare, verify, cfg.timeout).await;
             }
             let tcp = TcpStream::connect(&addrs[..])
                 .await
@@ -236,10 +236,14 @@ impl Connection {
         }
         let method = http::Method::from_bytes(req.method.as_bytes())
             .map_err(|_| format!("invalid method {}", req.method))?;
-        // Multiplexed versions carry the authority in `:authority` (absolute URI, no Host).
+        // Multiplexed versions carry the authority in `:authority` (absolute URI without userinfo/fragment, no Host).
         let h2 = matches!(self.sender, Sender::H2(_) | Sender::H3(_));
         let uri = if h2 {
-            u.as_str().to_owned()
+            let mut clean = u.clone();
+            let _ = clean.set_username("");
+            let _ = clean.set_password(None);
+            clean.set_fragment(None);
+            clean.as_str().to_owned()
         } else {
             match u.query() {
                 Some(q) => format!("{}?{q}", u.path()),
@@ -260,6 +264,16 @@ impl Connection {
             builder = builder.header(http::header::HOST, authority);
         }
         for (k, v) in &req.headers {
+            if h2
+                && (k.eq_ignore_ascii_case("host")
+                    || k.eq_ignore_ascii_case("connection")
+                    || k.eq_ignore_ascii_case("keep-alive")
+                    || k.eq_ignore_ascii_case("proxy-connection")
+                    || k.eq_ignore_ascii_case("transfer-encoding")
+                    || k.eq_ignore_ascii_case("upgrade"))
+            {
+                continue;
+            }
             let name = http::HeaderName::from_bytes(k.as_bytes())
                 .map_err(|_| format!("invalid header name {k}"))?;
             let value = http::HeaderValue::from_str(v)

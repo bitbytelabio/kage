@@ -179,9 +179,8 @@ async fn exec(args: GrpcArgs) -> Result<Value, String> {
             _,
         ) => {
             let raw = match (&base64, &hex) {
-                (Some(b), None) => STANDARD
-                    .decode(b.trim())
-                    .map_err(|e| format!("invalid base64: {e}"))?,
+                (Some(b), None) => frame::text_decode(b.as_bytes())
+                    .or_else(|_| STANDARD.decode(b.trim()).map_err(|e| format!("invalid base64: {e}")))?,
                 (None, Some(h)) => {
                     let clean: String = h.chars().filter(|c| !c.is_whitespace()).collect();
                     hex::decode(clean.trim_start_matches("0x"))
@@ -191,6 +190,9 @@ async fn exec(args: GrpcArgs) -> Result<Value, String> {
             };
             let typed = match (&file_schema, message_type.as_deref()) {
                 (Some(s), Some(t)) => Some((&s.pool, t)),
+                (None, Some(_)) => {
+                    return Err("--message-type requires --descriptor-set".into());
+                }
                 _ => None,
             };
             decode_body(&raw, bare, typed)
@@ -228,10 +230,10 @@ async fn exec(args: GrpcArgs) -> Result<Value, String> {
         }
         (GrpcCmd::Call { method, json, raw }, Some(t)) => {
             let path = normalize_path(&method)?;
-            let schema = match (file_schema, raw) {
-                (Some(s), _) => Some(s),
-                (None, true) => None,
-                (None, false) => Some(t.reflect(&path).await?),
+            let schema = match (raw, file_schema) {
+                (true, _) => None,
+                (false, Some(s)) => Some(s),
+                (false, None) => Some(t.reflect(&path).await?),
             };
             let value: Value = serde_json::from_str(json.as_deref().unwrap_or("{}"))
                 .map_err(|e| format!("--json is not JSON: {e}"))?;

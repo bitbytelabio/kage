@@ -284,10 +284,10 @@ struct PollResponse {
     data: Option<Vec<String>>,
     #[serde(default)]
     extra: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, rename = "tlddata", alias = "tld_data")]
     tld_data: Option<Vec<String>>,
     #[serde(default)]
-    aes_key: String,
+    aes_key: Option<String>,
 }
 
 /// A registered Interactsh session. Dropping it does not deregister.
@@ -469,7 +469,11 @@ impl Session {
         let mut batch = PollBatch::default();
         let data = resp.data.unwrap_or_default();
         if !data.is_empty() {
-            let aes_key = crypto::decrypt_aes_key(&self.key, &resp.aes_key)?;
+            let key_b64 = resp
+                .aes_key
+                .as_deref()
+                .ok_or_else(|| Error::Decode("poll body missing aes_key".into()))?;
+            let aes_key = crypto::decrypt_aes_key(&self.key, key_b64)?;
             for entry in &data {
                 match decrypt_interaction(&aes_key, entry) {
                     Ok(it) => batch.interactions.push(it),

@@ -15,7 +15,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tracing::debug;
 
 use crate::addon::Addon;
@@ -27,8 +27,9 @@ use crate::detect::{
 use crate::error::ProxyError;
 use crate::flow::{Flow, FlowDoneGuard, FlowRequest, FlowResponse, Headers};
 use crate::forward::{
-    HttpBody, ProxyCore, RecvBody, UpstreamTarget, UpstreamTransport, empty_body, empty_response,
-    forward_flow, full_body, handle_https_mitm, spawn_upstream_conn,
+    H1DialFn, H1Upstream, HttpBody, ProxyCore, RecvBody, UpstreamTarget, UpstreamTransport,
+    build_client_response, empty_body, empty_response, forward_flow, full_body, handle_https_mitm,
+    spawn_upstream_conn,
 };
 use crate::upstream::{BoxUpstreamIo, PrefixedStream, UpstreamProxyFn, UpstreamRequestInfo};
 use crate::websocket::handle_plain_ws;
@@ -98,7 +99,7 @@ impl fmt::Debug for ProxyOptions {
 pub struct Proxy {
     opts: ProxyOptions,
     pub(crate) core: Arc<ProxyCore>,
-    shutdown: Arc<Notify>,
+    shutdown: watch::Sender<bool>,
     bound_addr: std::sync::RwLock<Option<SocketAddr>>,
 }
 
@@ -133,10 +134,11 @@ impl Proxy {
             upstream_h3: std::sync::RwLock::new(opts.upstream_h3),
             alt_svc: crate::altsvc::AltSvcCache::default(),
         });
+        let (shutdown, _) = watch::channel(false);
         Ok(Arc::new(Self {
             opts,
             core,
-            shutdown: Arc::new(Notify::new()),
+            shutdown,
             bound_addr: std::sync::RwLock::new(None),
         }))
     }
@@ -198,7 +200,7 @@ impl Proxy {
 
     /// Signals the accept loop to stop (used in tests and clean shutdown).
     pub fn close(&self) {
-        self.shutdown.notify_waiters();
+        self.shutdown.send_replace(true);
     }
 
     /// Binds `opts.addr` and runs the proxy accept loop until [`Self::close`] is called.
@@ -220,16 +222,23 @@ impl Proxy {
             *self.bound_addr.write().unwrap_or_else(|e| e.into_inner()) = Some(local);
         }
 
+        let mut shutdown_rx = self.shutdown.subscribe();
         loop {
+            if *shutdown_rx.borrow() {
+                return Ok(());
+            }
             tokio::select! {
-                _ = self.shutdown.notified() => {
-                    return Ok(());
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return Ok(());
+                    }
                 }
                 res = listener.accept() => {
                     let (stream, remote) = match res {
                         Ok(pair) => pair,
                         Err(err) => {
                             debug!("proxy accept error: {err}");
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                             continue;
                         }
                     };
@@ -288,13 +297,6 @@ impl Proxy {
         let client_conn = Arc::new(ClientConn::new(remote));
         let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
         let _ = conn_ctx.tunnel_dial.set(TunnelDial(dial));
-        for addon in core.addons_snapshot() {
-            addon.client_connected(&client_conn);
-        }
-        let _disconnect_guard = ClientDisconnectGuard {
-            core: Arc::clone(&core),
-            client: client_conn,
-        };
         let connect_url = authority_uri(&authority);
         let intercept = core.should_intercept(&InterceptRequestInfo {
             method: "CONNECT".to_owned(),
@@ -309,7 +311,6 @@ impl Proxy {
                 upstream,
             };
         }
-        run_connect_hooks(&core, &conn_ctx, &authority, connect_url, connect_headers).await;
 
         let mut initial = Vec::with_capacity(4096);
         let mut tmp = [0u8; 4096];
@@ -325,6 +326,19 @@ impl Proxy {
                 }
             }
         }
+        // If client sent only the start of a method name (e.g. "PROP" of "PROPFIND"), read briefly
+        // until a non-uppercase byte arrives before checking `looks_like_http1`.
+        while !is_tls(&initial)
+            && initial.len() <= 16
+            && initial.iter().all(u8::is_ascii_uppercase)
+        {
+            match tokio::time::timeout(std::time::Duration::from_millis(25), client.read(&mut tmp))
+                .await
+            {
+                Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+                _ => break,
+            }
+        }
         let server_conn = Arc::new(ServerConn::new(
             authority.clone(),
             upstream.local_addr_opt(),
@@ -332,6 +346,14 @@ impl Proxy {
         ));
 
         if is_tls(&initial) {
+            for addon in core.addons_snapshot() {
+                addon.client_connected(&client_conn);
+            }
+            let _disconnect_guard = ClientDisconnectGuard {
+                core: Arc::clone(&core),
+                client: client_conn,
+            };
+            run_connect_hooks(&core, &conn_ctx, &authority, connect_url, connect_headers).await;
             conn_ctx.set_server_conn(server_conn);
             for addon in core.addons_snapshot() {
                 addon.server_connected(&conn_ctx);
@@ -367,6 +389,14 @@ impl Proxy {
                 upstream,
             };
         }
+        for addon in core.addons_snapshot() {
+            addon.client_connected(&client_conn);
+        }
+        let _disconnect_guard = ClientDisconnectGuard {
+            core: Arc::clone(&core),
+            client: client_conn,
+        };
+        run_connect_hooks(&core, &conn_ctx, &authority, connect_url, connect_headers).await;
 
         // Plain HTTP over the connection the front end dialed (and gated): a `Host` naming
         // another server cannot redirect it.
@@ -387,7 +417,41 @@ impl Proxy {
             addon.server_connected(&conn_ctx);
         }
         spawn_upstream_conn(&core, &conn_ctx, h1_conn);
-        let transport = UpstreamTransport::MitmH1(Arc::new(AsyncMutex::new(Some(sender))));
+        let redial_fn: Option<H1DialFn> = conn_ctx.tunnel_dial().map(|dial| {
+            let core_r = Arc::clone(&core);
+            let ctx_r = Arc::clone(&conn_ctx);
+            let auth_r = authority.clone();
+            let f: H1DialFn = Arc::new(move || {
+                let dial = Arc::clone(&dial);
+                let core_r = Arc::clone(&core_r);
+                let ctx_r = Arc::clone(&ctx_r);
+                let auth_r = auth_r.clone();
+                Box::pin(async move {
+                    let up = dial().await?;
+                    let sc = Arc::new(ServerConn::new(
+                        auth_r,
+                        up.local_addr_opt(),
+                        up.peer_addr_opt(),
+                    ));
+                    ctx_r.set_server_conn(sc);
+                    for addon in core_r.addons_snapshot() {
+                        addon.server_connected(&ctx_r);
+                    }
+                    let (sender, h1_conn) = hyper::client::conn::http1::Builder::new()
+                        .title_case_headers(true)
+                        .preserve_header_case(true)
+                        .handshake(TokioIo::new(up))
+                        .await
+                        .map_err(|e| {
+                            ProxyError::UpstreamDial(format!("tunneled h1 handshake: {e}"))
+                        })?;
+                    spawn_upstream_conn(&core_r, &ctx_r, h1_conn);
+                    Ok(sender)
+                })
+            });
+            f
+        });
+        let transport = UpstreamTransport::MitmH1(Arc::new(H1Upstream::new(sender, redial_fn)));
         let service = service_fn(move |req: Request<Incoming>| {
             let core = Arc::clone(&core);
             let ctx = Arc::clone(&conn_ctx);
@@ -452,10 +516,10 @@ pub(crate) async fn run_connect_hooks(
 /// where the server speaks first).
 pub const TUNNEL_PEEK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// An HTTP/1 request line start: 3 to 7 uppercase letters and a space.
+/// An HTTP/1 request line start: 3 to 16 uppercase letters and a space (covers WebDAV/extension methods).
 fn looks_like_http1(b: &[u8]) -> bool {
     let method_len = b.iter().take_while(|c| c.is_ascii_uppercase()).count();
-    (3..=7).contains(&method_len) && b.get(method_len) == Some(&b' ')
+    (3..=16).contains(&method_len) && b.get(method_len) == Some(&b' ')
 }
 
 /// A complete HTTP/1.0 or HTTP/1.1 request line (RTSP, SIP and line protocols are not).
@@ -598,20 +662,39 @@ async fn handle_connect(
     let mut flow = Flow::new(Arc::clone(&conn_ctx), flow_req);
 
     // Fire Requestheaders (the capture layer strips Proxy-Authorization and marks pace here).
+    let client_version = req.version();
     let addons = core.addons_snapshot();
     if !addons.is_empty() {
         let addons_bg = addons.clone();
+        let fallback_done = flow.done();
         flow = match tokio::task::spawn_blocking(move || {
             for addon in &addons_bg {
                 addon.request_headers(&mut flow);
+                if flow.response.is_some() {
+                    break;
+                }
             }
             flow
         })
         .await
         {
             Ok(f) => f,
-            Err(_) => return empty_response(StatusCode::BAD_GATEWAY),
+            Err(_) => {
+                fallback_done.finish();
+                return empty_response(StatusCode::BAD_GATEWAY);
+            }
         };
+        if let Some(resp) = flow.response.clone() {
+            flow.finish();
+            return build_client_response(
+                &flow.request.method,
+                resp,
+                None,
+                None,
+                None,
+                client_version,
+            );
+        }
     }
 
     // Dial-first CONNECT for both passthrough and MITM.
@@ -642,6 +725,9 @@ async fn handle_connect(
                 addon.http_connect_error(&flow, &err);
             }
             flow.finish();
+            if matches!(err, ProxyError::ProxyAuthRequired(_)) {
+                return crate::forward::proxy_auth_required_response();
+            }
             return empty_response(StatusCode::BAD_GATEWAY);
         }
     };
@@ -661,6 +747,7 @@ async fn handle_connect(
     flow.response = Some(FlowResponse::new(200, Headers::new()));
     if !addons.is_empty() {
         let addons_bg = addons.clone();
+        let fallback_done = flow.done();
         flow = match tokio::task::spawn_blocking(move || {
             for addon in &addons_bg {
                 addon.response_headers(&mut flow);
@@ -670,7 +757,10 @@ async fn handle_connect(
         .await
         {
             Ok(f) => f,
-            Err(_) => return empty_response(StatusCode::BAD_GATEWAY),
+            Err(_) => {
+                fallback_done.finish();
+                return empty_response(StatusCode::BAD_GATEWAY);
+            }
         };
     }
 
@@ -696,26 +786,51 @@ async fn handle_connect(
             return;
         }
 
-        // Peek first bytes from client after 200 Connection Established:
-        // TLS magic -> MITM TLS; plain WS upgrade -> handle_plain_ws; else blind tunnel.
+        // Peek first bytes from client after 200 Connection Established, bounded by
+        // TUNNEL_PEEK_TIMEOUT and raced against upstream readability so server-speaks-first
+        // protocols (SSH, SMTP, IMAP, MySQL, FTP) immediately enter blind tunneling without hang.
         let mut initial = Vec::with_capacity(4096);
+        let mut up_initial = Vec::new();
         let mut tmp = [0u8; 4096];
-        while initial.len() < 3 {
-            match client_io.read(&mut tmp).await {
-                Ok(0) => {
-                    flow.finish();
-                    return;
+        let mut up_tmp = [0u8; 4096];
+        let mut upstream = upstream;
+        let peek_deadline = tokio::time::Instant::now() + TUNNEL_PEEK_TIMEOUT;
+        let mut client_eof = false;
+        while initial.len() < 3 && up_initial.is_empty() {
+            let step = tokio::time::timeout_at(peek_deadline, async {
+                tokio::select! {
+                    r = client_io.read(&mut tmp) => Ok(r),
+                    r = upstream.read(&mut up_tmp) => Err(r),
                 }
-                Ok(n) => initial.extend_from_slice(&tmp[..n]),
-                Err(err) => {
+            })
+            .await;
+            match step {
+                Ok(Ok(Ok(0))) => {
+                    client_eof = true;
+                    break;
+                }
+                Ok(Ok(Ok(n))) => initial.extend_from_slice(&tmp[..n]),
+                Ok(Ok(Err(err))) => {
                     debug!("CONNECT peek error: {err}");
                     flow.finish();
                     return;
                 }
+                Ok(Err(Ok(n))) => {
+                    if n > 0 {
+                        up_initial.extend_from_slice(&up_tmp[..n]);
+                    }
+                    break;
+                }
+                Ok(Err(Err(_))) | Err(_) => break,
             }
         }
 
-        if is_tls(&initial) {
+        if client_eof && initial.is_empty() && up_initial.is_empty() {
+            flow.finish();
+            return;
+        }
+
+        if up_initial.is_empty() && is_tls(&initial) {
             conn_ctx.client_conn.set_tls(true);
             flow.finish();
             let prefixed = PrefixedStream::new(initial, client_io);
@@ -727,9 +842,31 @@ async fn handle_connect(
             return;
         }
 
+        // If client sent a partial "GET" (3 bytes) of a plain WebSocket upgrade, read 1+ more
+        // bytes briefly so `initial.starts_with(b"GET ")` can match.
+        if up_initial.is_empty()
+            && !client_eof
+            && initial.len() < 4
+            && b"GET ".starts_with(&initial)
+        {
+            if let Ok(Ok(n)) = tokio::time::timeout(
+                std::time::Duration::from_millis(25),
+                client_io.read(&mut tmp),
+            )
+            .await
+                && n > 0
+            {
+                initial.extend_from_slice(&tmp[..n]);
+            }
+        }
+
         // If client started an HTTP upgrade request split across TCP frames, allow a brief read
         // to complete the headers before deciding plain WS vs blind tunnel.
-        if initial.starts_with(b"GET ") && crate::detect::find_header_end(&initial).is_none() {
+        if up_initial.is_empty()
+            && !client_eof
+            && initial.starts_with(b"GET ")
+            && crate::detect::find_header_end(&initial).is_none()
+        {
             while initial.len() < 4096 && crate::detect::find_header_end(&initial).is_none() {
                 match tokio::time::timeout(
                     std::time::Duration::from_millis(25),
@@ -741,6 +878,14 @@ async fn handle_connect(
                     _ => break,
                 }
             }
+        }
+
+        if !up_initial.is_empty() {
+            let _done = FlowDoneGuard(flow.done());
+            let mut prefixed_client = PrefixedStream::new(initial, client_io);
+            let mut prefixed_up = PrefixedStream::new(up_initial, upstream);
+            let _ = copy_bidirectional(&mut prefixed_client, &mut prefixed_up).await;
+            return;
         }
 
         if is_websocket_plain(&initial) {

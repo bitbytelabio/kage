@@ -240,4 +240,8 @@ impl ConnContext {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    pub(crate) fn tunnel_dial(&self) -> Option<crate::TunnelDialFn> {
+        self.tunnel_dial.get().map(|d| Arc::clone(&d.0))
+    }
 }

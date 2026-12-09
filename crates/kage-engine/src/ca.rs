@@ -38,7 +38,7 @@ const CA_CERT_CER_FILE: &str = "mitmproxy-ca-cert.cer";
 const LEAF_CACHE_CAPACITY: usize = 100;
 
 struct LruCache {
-    entries: Vec<(String, Arc<CertifiedKey>)>,
+    entries: Vec<(String, Arc<CertifiedKey>, OffsetDateTime)>,
     capacity: usize,
 }
 
@@ -50,21 +50,25 @@ impl LruCache {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<Arc<CertifiedKey>> {
-        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+    fn get(&mut self, key: &str, now: OffsetDateTime) -> Option<Arc<CertifiedKey>> {
+        let pos = self.entries.iter().position(|(k, _, _)| k == key)?;
         let item = self.entries.remove(pos);
+        // Regenerate leaf certs within 24 hours of expiry on long-running daemons.
+        if now + TimeDuration::hours(24) >= item.2 {
+            return None;
+        }
         let val = Arc::clone(&item.1);
         self.entries.push(item);
         Some(val)
     }
 
-    fn insert(&mut self, key: String, val: Arc<CertifiedKey>) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+    fn insert(&mut self, key: String, val: Arc<CertifiedKey>, not_after: OffsetDateTime) {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == &key) {
             self.entries.remove(pos);
         } else if self.entries.len() >= self.capacity {
             self.entries.remove(0);
         }
-        self.entries.push((key, val));
+        self.entries.push((key, val, not_after));
     }
 
     fn len(&self) -> usize {
@@ -202,15 +206,24 @@ impl SelfSignCa {
 
     /// Returns a cached (100-entry LRU + singleflight) leaf `CertifiedKey` for `common_name`.
     pub fn get_cert(&self, common_name: &str) -> Result<Arc<CertifiedKey>, CaError> {
+        let now = OffsetDateTime::now_utc();
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = cache.get(common_name) {
+            if let Some(hit) = cache.get(common_name, now) {
                 return Ok(hit);
             }
         }
 
+        // Lock ordering is always `inflight` -> `cache` to close the cache/inflight TOCTOU
+        // without risking deadlock.
         let (call, is_leader) = {
             let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(hit) = cache.get(common_name, now) {
+                    return Ok(hit);
+                }
+            }
             if let Some(existing) = inflight.get(common_name) {
                 (Arc::clone(existing), false)
             } else {
@@ -249,20 +262,19 @@ impl SelfSignCa {
             completed: false,
         };
 
-        let result = self.dummy_cert(common_name);
-        if let Ok(cert) = &result {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.insert(common_name.to_owned(), Arc::clone(cert));
-        }
-
+        let result = self.dummy_cert_with_expiry(common_name);
         {
             let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok((cert, not_after)) = &result {
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(common_name.to_owned(), Arc::clone(cert), *not_after);
+            }
             inflight.remove(common_name);
         }
         inflight_guard.completed = true;
 
         match result {
-            Ok(cert) => {
+            Ok((cert, _)) => {
                 call.finish(Ok(Arc::clone(&cert)));
                 Ok(cert)
             }
@@ -276,7 +288,15 @@ impl SelfSignCa {
 
     /// Generates an uncached leaf `CertifiedKey` for `common_name`, reusing the CA keypair.
     pub fn dummy_cert(&self, common_name: &str) -> Result<Arc<CertifiedKey>, CaError> {
+        self.dummy_cert_with_expiry(common_name).map(|(c, _)| c)
+    }
+
+    fn dummy_cert_with_expiry(
+        &self,
+        common_name: &str,
+    ) -> Result<(Arc<CertifiedKey>, OffsetDateTime), CaError> {
         let now = OffsetDateTime::now_utc();
+        let not_after = now + TimeDuration::days(365);
         let mut params = CertificateParams::default();
         params.serial_number = Some(serial_from_now());
 
@@ -287,7 +307,7 @@ impl SelfSignCa {
         params.distinguished_name = dn;
 
         params.not_before = now - TimeDuration::hours(48);
-        params.not_after = now + TimeDuration::days(365);
+        params.not_after = not_after;
         params.is_ca = IsCa::NoCa;
         params.key_usages = Vec::new();
         params.extended_key_usages = vec![
@@ -296,17 +316,16 @@ impl SelfSignCa {
         ];
         params.use_authority_key_identifier_extension = true;
 
-        if let Ok(ip) = common_name.parse::<IpAddr>() {
+        let ip_candidate = common_name.trim_matches(|c| c == '[' || c == ']');
+        if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
             params.subject_alt_names = vec![SanType::IpAddress(ip)];
         } else if let Ok(ia5) = Ia5String::try_from(common_name) {
-            // Note: empty `common_name` (IP-literal HTTPS without SNI) produces DNSNames=[""],
-            // intentionally, per ADR-034.
             params.subject_alt_names = vec![SanType::DnsName(ia5)];
         }
 
         let leaf = params.signed_by(self.issuer.key(), &self.issuer)?;
         let ck = CertifiedKey::new(vec![leaf.der().clone()], Arc::clone(&self.signing_key));
-        Ok(Arc::new(ck))
+        Ok((Arc::new(ck), not_after))
     }
 
     /// Number of leaf certificates currently held in the LRU cache.
@@ -371,14 +390,22 @@ fn enforce_key_mode_0600(_path: &Path) -> Result<(), CaError> {
 }
 
 fn serial_from_now() -> SerialNumber {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(100_000);
-    let serial = ((nanos / 100_000) as u64).max(1);
-    let be = serial.to_be_bytes();
-    let first_nonzero = be.iter().position(|&b| b != 0).unwrap_or(7);
-    SerialNumber::from_slice(&be[first_nonzero..])
+    // RFC 5280 §4.1.2.2: unique positive integer <= 20 octets. Use 16 CSPRNG bytes so concurrent
+    // leaf signings across domains never collide (avoiding SEC_ERROR_REUSED_ISSUER_AND_SERIAL).
+    let mut buf = [0u8; 16];
+    if aws_lc_rs::rand::fill(&mut buf).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        buf = nanos.to_be_bytes();
+    }
+    buf[0] &= 0x7f;
+    if buf.iter().all(|&b| b == 0) {
+        buf[15] = 1;
+    }
+    let first_nonzero = buf.iter().position(|&b| b != 0).unwrap_or(15);
+    SerialNumber::from_slice(&buf[first_nonzero..])
 }
 
 fn encode_cert_pem(der: &CertificateDer<'_>) -> String {

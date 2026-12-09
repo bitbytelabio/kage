@@ -36,15 +36,23 @@ impl TableRow {
         let target = tokens.next().unwrap_or("/");
         // The connection went to `endpoint`, whatever authority an absolute-form target names:
         // record that, keeping only the target's path and query.
-        let url = match target
-            .strip_prefix("http://")
-            .or_else(|| target.strip_prefix("https://"))
-        {
+        let abs_rest = target
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("http://"))
+            .map(|_| &target[7..])
+            .or_else(|| {
+                target
+                    .get(..8)
+                    .filter(|p| p.eq_ignore_ascii_case("https://"))
+                    .map(|_| &target[8..])
+            });
+        let url = match abs_rest {
             Some(rest) => match rest.find(['/', '?']).map(|i| &rest[i..]) {
                 Some(path) if path.starts_with('/') => format!("{}{path}", self.endpoint),
                 Some(query) => format!("{}/{query}", self.endpoint),
                 None => format!("{}/", self.endpoint),
             },
+            None if target == "*" => format!("{}/", self.endpoint),
             None => format!("{}{target}", self.endpoint),
         };
         let (resp_headers, resp_body) = match split_message(&response) {

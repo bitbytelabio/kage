@@ -106,7 +106,7 @@ pub use error::Error;
 pub use kage_wire::http1::split_message;
 pub use log::LogSink;
 pub use record::TableRow;
-pub use scope::gated_resolve;
+pub use scope::{gated_resolve, gated_resolve_for, gated_resolve_udp};
 pub use script::{
     CheckRequest, Limits, OpenFile, Resolve, RunConfig, RunOutcome, RunPersona, TableSink, run,
 };

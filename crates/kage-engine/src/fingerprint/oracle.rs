@@ -475,11 +475,27 @@ async fn serve_quic(
     let reader = {
         let oracle = Arc::clone(&oracle);
         tokio::spawn(async move {
-            let mut parsers: HashMap<SocketAddr, (InitialParser, bool)> = HashMap::new();
+            const MAX_ORACLE_ENTRIES: usize = 1024;
+            let mut parsers: HashMap<SocketAddr, (InitialParser, Vec<u8>, bool)> = HashMap::new();
             let mut buf = vec![0u8; 65_535];
             while let Ok((n, from)) = udp.recv_from(&mut buf).await {
                 let d = Bytes::copy_from_slice(&buf[..n]);
-                let (parser, done) = parsers.entry(from).or_insert_with(|| (InitialParser::new(), false));
+                let dcid = parse_quic_dcid(&d);
+                if parsers.len() >= MAX_ORACLE_ENTRIES && !parsers.contains_key(&from) {
+                    parsers.clear();
+                }
+                let entry = parsers.entry(from).or_insert_with(|| {
+                    (InitialParser::new(), dcid.clone().unwrap_or_default(), false)
+                });
+                // If the same peer address starts a new QUIC connection (new DCID on a long header),
+                // reset the parser so the fresh ClientHello is captured.
+                if let Some(new_dcid) = dcid
+                    && !new_dcid.is_empty()
+                    && entry.1 != new_dcid
+                {
+                    *entry = (InitialParser::new(), new_dcid, false);
+                }
+                let (parser, _, done) = entry;
                 if !*done {
                     match parser.feed(&d) {
                         InitialStatus::NeedMore => {}
@@ -489,11 +505,16 @@ async fn serve_quic(
                             if let Some(hello) = HelloSpec::parse(&ci.client_hello)
                                 && let Some(spec) = QuicSpec::from_initial(&ci, &hello)
                             {
-                                oracle
+                                let mut initials = oracle
                                     .initials
                                     .lock()
-                                    .expect("oracle lock holders never panic")
-                                    .insert(from, (ci.client_hello.clone(), hello, spec));
+                                    .expect("oracle lock holders never panic");
+                                if initials.len() >= MAX_ORACLE_ENTRIES
+                                    && !initials.contains_key(&from)
+                                {
+                                    initials.clear();
+                                }
+                                initials.insert(from, (ci.client_hello.clone(), hello, spec));
                             }
                         }
                     }
@@ -514,6 +535,18 @@ async fn serve_quic(
     reader.abort();
 }
 
+fn parse_quic_dcid(d: &[u8]) -> Option<Vec<u8>> {
+    // QUIC long header: bit 7 set, 4-byte version, 1-byte DCID length, DCID bytes.
+    if d.len() < 6 || d[0] & 0x80 == 0 {
+        return None;
+    }
+    let dcid_len = usize::from(d[5]);
+    if dcid_len > 20 || d.len() < 6 + dcid_len {
+        return None;
+    }
+    Some(d[6..6 + dcid_len].to_vec())
+}
+
 async fn serve_h3(oracle: Arc<Oracle>, inc: quinn::Incoming) {
     let Ok(conn) = inc.await else { return };
     let peer = conn.remote_address();
@@ -521,7 +554,10 @@ async fn serve_h3(oracle: Arc<Oracle>, inc: quinn::Incoming) {
         return;
     };
     let capture = server.capture();
-    while let Some(Ok((req, respond))) = server.next_request().await {
+    while let Some(next) = server.next_request().await {
+        let Ok((req, respond)) = next else {
+            continue;
+        };
         let oracle = Arc::clone(&oracle);
         let mut capture = capture.clone();
         tokio::spawn(async move {

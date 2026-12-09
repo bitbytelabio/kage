@@ -14,7 +14,6 @@ use rustls::ServerConfig;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Mutex as AsyncMutex;
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 use tracing::debug;
 
@@ -24,7 +23,10 @@ use super::request::build_flow_request;
 use super::response::{build_client_response, empty_response};
 #[cfg(feature = "browser-fingerprint")]
 use super::MirrorH2Sender;
-use super::{H2DialFn, H2Upstream, HyperH2Sender, ProxyCore, UpstreamTransport, forward_flow};
+use super::{
+    H1DialFn, H1Upstream, H2DialFn, H2Upstream, HyperH2Sender, ProxyCore, UpstreamTransport,
+    forward_flow,
+};
 use crate::connection::{ConnContext, ServerConn};
 use crate::detect::split_host_port;
 use crate::error::ProxyError;
@@ -214,10 +216,15 @@ async fn mitm_tunnel<C>(
         }
     }
 
-    // Issue leaf cert for ClientHello SNI (empty SNI -> empty DNS SAN, ADR-034).
+    // Issue leaf cert for ClientHello SNI; fall back to target_host when SNI is omitted (e.g.
+    // IP-literal HTTPS per RFC 6066 §3).
     let ca = Arc::clone(&core.ca);
-    let sni_for_cert = sni.clone();
-    let cert_res = tokio::task::spawn_blocking(move || ca.get_cert(&sni_for_cert)).await;
+    let cert_name = if sni.is_empty() {
+        target_host.to_owned()
+    } else {
+        sni.clone()
+    };
+    let cert_res = tokio::task::spawn_blocking(move || ca.get_cert(&cert_name)).await;
     let certified = match cert_res {
         Ok(Ok(c)) => c,
         Ok(Err(err)) => {
@@ -323,6 +330,14 @@ async fn mitm_tunnel<C>(
         });
         let transport = UpstreamTransport::MitmH2(Arc::new(H2Upstream::new(sender, dial)));
         serve_client_h2(core, conn_ctx, connect_authority, client_tls, transport).await;
+    } else if !negotiated_str.is_empty()
+        && negotiated_str != "http/1.1"
+        && negotiated_str != "http/1.0"
+    {
+        // Non-HTTP ALPN protocol (e.g., mqtt, dot, postgresql): bridge TLS streams opaquely.
+        let mut client_tls = client_tls;
+        let mut server_tls = server_tls;
+        let _ = tokio::io::copy_bidirectional(&mut client_tls, &mut server_tls).await;
     } else {
         let (sender, h1_conn) = match hyper::client::conn::http1::Builder::new()
             .title_case_headers(true)
@@ -338,7 +353,30 @@ async fn mitm_tunnel<C>(
         };
         spawn_upstream_conn(&core, &conn_ctx, h1_conn);
 
-        let transport = UpstreamTransport::MitmH1(Arc::new(AsyncMutex::new(Some(sender))));
+        let redial = Arc::new(H2Redial {
+            core: Arc::clone(&core),
+            conn_ctx: Arc::clone(&conn_ctx),
+            authority: connect_authority.clone(),
+            sni,
+            target_host: target_host.to_owned(),
+            client_alpn: vec![b"http/1.1".to_vec()],
+            target,
+        });
+        let h1_dial: H1DialFn = Arc::new(move || {
+            let redial = Arc::clone(&redial);
+            Box::pin(async move {
+                let io = redial.tls_h1().await?;
+                let (sender, h1_conn) = hyper::client::conn::http1::Builder::new()
+                    .title_case_headers(true)
+                    .preserve_header_case(true)
+                    .handshake(TokioIo::new(io))
+                    .await
+                    .map_err(|e| ProxyError::UpstreamDial(format!("upstream h1 handshake: {e}")))?;
+                spawn_upstream_conn(&redial.core, &redial.conn_ctx, h1_conn);
+                Ok(sender)
+            })
+        });
+        let transport = UpstreamTransport::MitmH1(Arc::new(H1Upstream::new(sender, Some(h1_dial))));
         let service = mitm_service(core, conn_ctx, connect_authority, transport);
         let mut h1_builder = hyper::server::conn::http1::Builder::new();
         h1_builder
@@ -560,6 +598,37 @@ impl H2Redial {
         }
         Ok(tls)
     }
+
+    /// A fresh TCP + TLS upstream for HTTP/1.1 keep-alive redial.
+    async fn tls_h1(&self) -> Result<BoxUpstreamIo, ProxyError> {
+        let tcp = self
+            .core
+            .dial_for(&self.conn_ctx, self.target.proxy_url.as_ref(), &self.target.addr)
+            .await?;
+        self.conn_ctx.set_server_conn(Arc::new(ServerConn::new(
+            self.authority.clone(),
+            tcp.local_addr_opt(),
+            tcp.peer_addr_opt(),
+        )));
+        let addons = self.core.addons_snapshot();
+        for addon in &addons {
+            addon.server_connected(&self.conn_ctx);
+        }
+        let (tls, _alpn) = upstream_tls(
+            &self.core,
+            &self.conn_ctx,
+            &self.sni,
+            &self.target_host,
+            &self.client_alpn,
+            tcp,
+            &self.target,
+        )
+        .await?;
+        for addon in &addons {
+            addon.tls_established_server(&self.conn_ctx);
+        }
+        Ok(tls)
+    }
 }
 
 /// HTTP/2 handshake (hyper) on `io`; the connection is driven by [`spawn_upstream_conn`].
@@ -664,20 +733,28 @@ async fn serve_mitm_http(
     is_https: bool,
     mut req: Request<Incoming>,
 ) -> Response<HttpBody> {
-    // Check WSS upgrade: inside MITM TLS, `Connection` MUST equal `Upgrade` (case-insensitive)
-    // and `Upgrade` MUST equal `websocket` (case-insensitive).
+    // Check WSS upgrade per RFC 6455 §4.1 / RFC 9110 §7.6.1: `Connection` may carry a comma-
+    // separated token list (e.g. Firefox sends `Connection: keep-alive, Upgrade`).
     let is_wss = is_https
         && req.version() != Version::HTTP_2
         && req
             .headers()
-            .get(http::header::CONNECTION)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("Upgrade"))
+            .get_all(http::header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| {
+                v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+            })
         && req
             .headers()
-            .get(http::header::UPGRADE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+            .get_all(http::header::UPGRADE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| {
+                v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+            });
 
     if is_wss {
         let flow_req = build_flow_request(&req, "https", &connect_authority);
@@ -692,7 +769,14 @@ async fn serve_mitm_http(
                 .clone()
                 .unwrap_or_else(|| FlowResponse::new(200, Headers::new()));
             flow.finish();
-            return build_client_response(&flow.request.method, resp, None, req.version());
+            return build_client_response(
+                &flow.request.method,
+                resp,
+                None,
+                None,
+                None,
+                req.version(),
+            );
         }
         let base_req = flow.request.clone();
         flow.finish();
@@ -706,8 +790,9 @@ async fn serve_mitm_http(
                 return empty_response(StatusCode::OK);
             }
         };
-        let (server_ws, accept, wss_url) = match dial_upstream_wss(
+        let (server_ws, accept, wss_url, extra_101_headers) = match dial_upstream_wss(
             &base_req,
+            &connect_authority,
             &conn_ctx,
             proxy_url.as_ref(),
             &core,
@@ -751,6 +836,9 @@ async fn serve_mitm_http(
             .header("Connection", "Upgrade");
         if let Ok(val) = HeaderValue::from_str(&accept) {
             builder = builder.header("Sec-WebSocket-Accept", val);
+        }
+        for (name, val) in extra_101_headers {
+            builder = builder.header(name, val);
         }
         return builder
             .body(empty_body())

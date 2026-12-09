@@ -42,8 +42,16 @@ impl RecvBody {
         let (tx, rx) = mpsc::channel(4);
         tokio::spawn(async move {
             let _keep = keep;
-            if let Err(e) = pump(&mut reader, &decoder, stream_id, &tx).await {
-                let _ = tx.send(Err(e)).await;
+            tokio::select! {
+                biased;
+                () = tx.closed() => {
+                    let _ = reader.recv.stop(frame::code(frame::H3_REQUEST_CANCELLED));
+                }
+                res = pump(&mut reader, &decoder, stream_id, &tx) => {
+                    if let Err(e) = res {
+                        let _ = tx.send(Err(e)).await;
+                    }
+                }
             }
         });
         Self { rx: Some(rx) }
@@ -74,6 +82,25 @@ async fn pump(
                 let section = decoder.decode(stream_id, &block).await?;
                 let trailers = fields_to_headers(&section.fields)?;
                 let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                // RFC 9114 §4.1: no DATA, HEADERS, or control frames may follow trailers.
+                while let Some((next_ty, next_len)) = reader.frame_header().await? {
+                    if matches!(
+                        next_ty,
+                        frame::DATA
+                            | frame::HEADERS
+                            | frame::PUSH_PROMISE
+                            | frame::SETTINGS
+                            | frame::GOAWAY
+                            | frame::MAX_PUSH_ID
+                            | frame::CANCEL_PUSH
+                    ) {
+                        return Err(H3Error::protocol(
+                            frame::H3_FRAME_UNEXPECTED,
+                            format!("frame 0x{next_ty:x} after trailers"),
+                        ));
+                    }
+                    reader.skip(next_len).await?;
+                }
                 return Ok(());
             }
             frame::PUSH_PROMISE | frame::SETTINGS | frame::GOAWAY | frame::MAX_PUSH_ID
@@ -95,6 +122,12 @@ pub(crate) fn fields_to_headers(fields: &[(Vec<u8>, Vec<u8>)]) -> Result<HeaderM
     for (n, v) in fields {
         if n.first() == Some(&b':') {
             return Err(H3Error::protocol(frame::H3_MESSAGE_ERROR, "pseudo-header in trailers"));
+        }
+        if n.iter().any(u8::is_ascii_uppercase) {
+            return Err(H3Error::protocol(
+                frame::H3_MESSAGE_ERROR,
+                "uppercase header name in trailers",
+            ));
         }
         let name = HeaderName::from_bytes(n)
             .map_err(|_| H3Error::protocol(frame::H3_MESSAGE_ERROR, "invalid field name"))?;

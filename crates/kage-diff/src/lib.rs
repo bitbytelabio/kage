@@ -200,7 +200,7 @@ fn is_volatile_scalar(v: &Value) -> bool {
 }
 
 static HTML_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"<\s*/?\s*([A-Za-z][A-Za-z0-9-]*)[^>]*>|([^<\s]+)").expect("valid literal regex")
+    Regex::new(r"<\s*(/?)\s*([A-Za-z][A-Za-z0-9-]*)[^>]*>|([^<\s]+)").expect("valid literal regex")
 });
 
 static WORD: LazyLock<Regex> =
@@ -211,11 +211,14 @@ fn html_tokens(body: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(body);
     let mut out = Vec::new();
     for c in HTML_TOKEN.captures_iter(&text) {
-        if let Some(tag) = c.get(1) {
-            let closing = c.get(0).is_some_and(|m| m.as_str().contains('/'));
-            let slash = if closing { "/" } else { "" };
+        if let Some(tag) = c.get(2) {
+            let slash = if c.get(1).is_some_and(|m| !m.as_str().is_empty()) {
+                "/"
+            } else {
+                ""
+            };
             out.push(format!("<{slash}{}>", tag.as_str().to_ascii_lowercase()));
-        } else if let Some(t) = c.get(2) {
+        } else if let Some(t) = c.get(3) {
             out.extend(text_tokens(t.as_str().as_bytes()));
         }
     }

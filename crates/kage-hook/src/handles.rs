@@ -9,7 +9,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use kage_http::canonical_key;
 use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, INT, ImmutableString, Map};
 
+use crate::engine::MAX_DATA_BYTES;
 use crate::{Headers, Phase, Request, Response};
+
+/// Maximum total header values a hook may store on a request or response.
+const MAX_HEADER_VALUES: usize = 512;
+/// Maximum total bytes across all header names and values on a request or response.
+const MAX_HEADER_BYTES: usize = MAX_DATA_BYTES;
 
 type Fallible<T> = Result<T, Box<EvalAltResult>>;
 
@@ -86,7 +92,7 @@ impl RespHandle {
 /// A handle whose headers scripts can read and edit.
 trait HeaderView: Clone + Send + Sync + 'static {
     fn headers<R>(&self, f: impl FnOnce(&Headers) -> R) -> R;
-    fn headers_mut(&self, f: impl FnOnce(&mut Headers)) -> Fallible<()>;
+    fn headers_mut(&self, f: impl FnOnce(&mut Headers) -> Fallible<()>) -> Fallible<()>;
 }
 
 impl HeaderView for ReqHandle {
@@ -94,8 +100,12 @@ impl HeaderView for ReqHandle {
         self.read(|r| f(&r.headers))
     }
 
-    fn headers_mut(&self, f: impl FnOnce(&mut Headers)) -> Fallible<()> {
-        self.write("headers", |r| f(&mut r.headers))
+    fn headers_mut(&self, f: impl FnOnce(&mut Headers) -> Fallible<()>) -> Fallible<()> {
+        let mut st = lock(&self.0);
+        if st.phase == Phase::Response {
+            return Err(st.forbid("write to req.headers in the response phase".to_owned()));
+        }
+        f(&mut st.req.headers)
     }
 }
 
@@ -104,10 +114,22 @@ impl HeaderView for RespHandle {
         self.read(|r| f(&r.headers))
     }
 
-    fn headers_mut(&self, f: impl FnOnce(&mut Headers)) -> Fallible<()> {
-        self.write(|r| f(&mut r.headers));
-        Ok(())
+    fn headers_mut(&self, f: impl FnOnce(&mut Headers) -> Fallible<()>) -> Fallible<()> {
+        f(&mut lock(&self.0).resp.headers)
     }
+}
+
+fn headers_usage(hs: &Headers) -> (usize, usize) {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for (k, vs) in hs {
+        count = count.saturating_add(vs.len());
+        bytes = bytes.saturating_add(k.len());
+        for v in vs {
+            bytes = bytes.saturating_add(v.len());
+        }
+    }
+    (count, bytes)
 }
 
 pub(crate) fn register(engine: &mut Engine) {
@@ -231,8 +253,32 @@ fn register_headers<H: HeaderView>(engine: &mut Engine) {
             "set_header",
             |h: &mut H, name: &str, value: &str| -> Fallible<()> {
                 h.headers_mut(|hs| {
+                    let key = canonical_key(name);
+                    let mut count = 0usize;
+                    let mut bytes = 0usize;
+                    for (k, vs) in hs.iter() {
+                        if k.eq_ignore_ascii_case(name) {
+                            continue;
+                        }
+                        count = count.saturating_add(vs.len());
+                        bytes = bytes.saturating_add(k.len());
+                        for v in vs {
+                            bytes = bytes.saturating_add(v.len());
+                        }
+                    }
+                    if count.saturating_add(1) > MAX_HEADER_VALUES {
+                        return Err(
+                            format!("headers exceed {MAX_HEADER_VALUES} values").into(),
+                        );
+                    }
+                    if bytes.saturating_add(key.len()).saturating_add(value.len())
+                        > MAX_HEADER_BYTES
+                    {
+                        return Err(format!("headers exceed {MAX_HEADER_BYTES} bytes").into());
+                    }
                     hs.retain(|k, _| !k.eq_ignore_ascii_case(name));
-                    hs.insert(canonical_key(name), vec![value.to_owned()]);
+                    hs.insert(key, vec![value.to_owned()]);
+                    Ok(())
                 })
             },
         )
@@ -240,17 +286,30 @@ fn register_headers<H: HeaderView>(engine: &mut Engine) {
             "add_header",
             |h: &mut H, name: &str, value: &str| -> Fallible<()> {
                 h.headers_mut(|hs| {
-                    let key = hs
-                        .keys()
-                        .find(|k| k.eq_ignore_ascii_case(name))
-                        .cloned()
-                        .unwrap_or_else(|| canonical_key(name));
+                    let (count, bytes) = headers_usage(hs);
+                    let existing = hs.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned();
+                    let extra_key = if existing.is_some() { 0 } else { name.len() };
+                    if count.saturating_add(1) > MAX_HEADER_VALUES {
+                        return Err(
+                            format!("headers exceed {MAX_HEADER_VALUES} values").into(),
+                        );
+                    }
+                    if bytes.saturating_add(extra_key).saturating_add(value.len())
+                        > MAX_HEADER_BYTES
+                    {
+                        return Err(format!("headers exceed {MAX_HEADER_BYTES} bytes").into());
+                    }
+                    let key = existing.unwrap_or_else(|| canonical_key(name));
                     hs.entry(key).or_default().push(value.to_owned());
+                    Ok(())
                 })
             },
         )
         .register_fn("del_header", |h: &mut H, name: &str| -> Fallible<()> {
-            h.headers_mut(|hs| hs.retain(|k, _| !k.eq_ignore_ascii_case(name)))
+            h.headers_mut(|hs| {
+                hs.retain(|k, _| !k.eq_ignore_ascii_case(name));
+                Ok(())
+            })
         });
 }
 

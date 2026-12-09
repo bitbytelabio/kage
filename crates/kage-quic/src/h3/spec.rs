@@ -210,11 +210,16 @@ fn take_frame<'a>(p: &mut &'a [u8]) -> Option<(u64, &'a [u8])> {
 }
 
 /// Parses a SETTINGS payload in wire order, mapping reserved ids to [`SettingEntry::Grease`].
+/// Rejects duplicate setting identifiers and HTTP/2-reserved identifiers `0x02..=0x05` (RFC 9114 §7.2.4.1).
 pub fn parse_settings(mut p: &[u8]) -> Option<Vec<SettingEntry>> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     while !p.is_empty() {
         let id = varint::take(&mut p)?;
         let value = varint::take(&mut p)?;
+        if matches!(id, 0x02..=0x05) || !seen.insert(id) {
+            return None;
+        }
         out.push(if is_grease_id(id) {
             SettingEntry::Grease { value }
         } else {

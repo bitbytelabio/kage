@@ -274,13 +274,16 @@ impl WireGuardServer {
                 match tunn.decapsulate(Some(from.ip()), datagram, &mut wbuf) {
                     TunnResult::WriteToNetwork(b) => {
                         // A cookie reply answers a packet that only passed the MAC check: it
-                        // must not move the peer's endpoint.
+                        // must not move the peer's endpoint or drain queued encrypted packets
+                        // to an unverified source address.
                         let cookie = b.len() == COOKIE_REPLY.1 && b[0] == COOKIE_REPLY.0;
                         replies.push(b.to_vec());
-                        while let TunnResult::WriteToNetwork(b) =
-                            tunn.decapsulate(None, &[], &mut wbuf)
-                        {
-                            replies.push(b.to_vec());
+                        if !cookie {
+                            while let TunnResult::WriteToNetwork(b) =
+                                tunn.decapsulate(None, &[], &mut wbuf)
+                            {
+                                replies.push(b.to_vec());
+                            }
                         }
                         !cookie
                     }

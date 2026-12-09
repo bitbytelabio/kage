@@ -10,7 +10,7 @@ use hyper::body::Body as HyperBody;
 use hyper_util::rt::TokioIo;
 use tokio_rustls::TlsConnector;
 
-use super::body::{HttpBody, RecvBody, full_body};
+use super::body::{HttpBody, RecvBody, full_body_with_trailers};
 use super::response::is_upstream_close;
 use super::{H1Slot, H2Upstream, HyperH2Sender, ProxyCore, UpstreamTransport};
 use crate::connection::{ConnContext, ServerConn};
@@ -102,13 +102,28 @@ pub(super) fn build_outgoing_request(
     let method = Method::from_bytes(req.method.as_bytes())
         .map_err(|e| ProxyError::Other(format!("invalid method: {e}")))?;
 
-    let host_str = uri_host_port(&req.url);
+    let host_from_header = req.header.get("Host");
+    let host_str = if !host_from_header.is_empty() {
+        host_from_header.as_str()
+    } else {
+        let u = uri_host_port(&req.url);
+        if !u.is_empty() { u } else { req.raw.host.as_str() }
+    };
     let uri = if use_h2 {
         if req.url.scheme().is_some() {
             req.url.clone()
+        } else if req.url.path_and_query().is_some_and(|p| p.as_str() == "*") {
+            // OPTIONS * on HTTP/2: preserve asterisk path and pass authority via Host header.
+            http::Uri::from_static("*")
         } else {
             let mut parts = req.url.clone().into_parts();
             parts.scheme = Some(Scheme::HTTPS);
+            if parts.authority.is_none()
+                && !host_str.is_empty()
+                && let Ok(auth) = host_str.parse::<Authority>()
+            {
+                parts.authority = Some(auth);
+            }
             if parts.path_and_query.is_none() {
                 parts.path_and_query = Some(PathAndQuery::from_static("/"));
             }
@@ -133,19 +148,39 @@ pub(super) fn build_outgoing_request(
         .map_err(|e| ProxyError::Other(format!("build upstream request: {e}")))?;
 
     let exact_len = out_req.body().size_hint().exact();
+    let is_asterisk_uri = out_req
+        .uri()
+        .path_and_query()
+        .is_some_and(|p| p.as_str() == "*");
     let headers = out_req.headers_mut();
-    if !use_h2
+    if (!use_h2 || is_asterisk_uri)
         && !host_str.is_empty()
         && let Ok(hv) = HeaderValue::from_str(host_str)
     {
         headers.insert(http::header::HOST, hv);
     }
 
+    // Collect hop-by-hop headers nominated in `Connection: ...` per RFC 9110 §7.6.1.
+    let mut nominated_hop: Vec<String> = Vec::new();
+    for raw_conn in req.header.values("Connection") {
+        let s = String::from_utf8_lossy(raw_conn);
+        for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            if !tok.eq_ignore_ascii_case("close") && !tok.eq_ignore_ascii_case("keep-alive") {
+                nominated_hop.push(tok.to_ascii_lowercase());
+            }
+        }
+    }
+
     let mut saw_user_agent = false;
     // For buffered bodies on POST/PUT/PATCH, ensure Content-Length is set (even if 0); it keeps
-    // the client's position when the client sent one.
+    // the client's position when the client sent one. Skip Content-Length on HTTP/1.1 when
+    // request trailers are present so hyper uses chunked encoding.
+    let has_req_trailers = req.trailers.as_ref().is_some_and(|t| !t.is_empty());
     let content_length = exact_len
-        .filter(|&exact| exact > 0 || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH"))
+        .filter(|&exact| {
+            !(has_req_trailers && !use_h2)
+                && (exact > 0 || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH"))
+        })
         .and_then(|exact| HeaderValue::from_str(&exact.to_string()).ok());
     let mut content_length_pending = content_length.is_some();
     // Client wire order first, then names an addon added (sorted).
@@ -167,14 +202,11 @@ pub(super) fn build_outgoing_request(
         if vs.is_empty()
             || k.eq_ignore_ascii_case("Host")
             || k.eq_ignore_ascii_case("Transfer-Encoding")
-        {
-            continue;
-        }
-        if use_h2
-            && (k.eq_ignore_ascii_case("Connection")
-                || k.eq_ignore_ascii_case("Keep-Alive")
-                || k.eq_ignore_ascii_case("Proxy-Connection")
-                || k.eq_ignore_ascii_case("Upgrade"))
+            || k.eq_ignore_ascii_case("Connection")
+            || k.eq_ignore_ascii_case("Keep-Alive")
+            || k.eq_ignore_ascii_case("Proxy-Connection")
+            || k.eq_ignore_ascii_case("Upgrade")
+            || nominated_hop.iter().any(|h| k.eq_ignore_ascii_case(h))
         {
             continue;
         }
@@ -207,29 +239,33 @@ pub(super) fn build_outgoing_request(
         headers.insert(http::header::CONTENT_LENGTH, cl);
     }
     if use_h2 {
-        // HTTP/2 and HTTP/3 forbid connection-specific headers (RFC 9113 §8.2.2, RFC 9114
-        // §4.2).
+        // HTTP/2 and HTTP/3 forbid connection-specific headers and require lowercase "trailers"
+        // for TE (RFC 9113 §8.2.2, RFC 9114 §4.2).
+        let has_te = headers.contains_key(http::header::TE);
         let te_trailers = headers
             .get_all(http::header::TE)
             .iter()
             .all(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
         if !te_trailers {
             headers.remove(http::header::TE);
+        } else if has_te {
+            headers.insert(http::header::TE, HeaderValue::from_static("trailers"));
         }
     }
 
     Ok(out_req)
 }
 
-/// A failed upstream send: the error, and whether the server cannot have processed the
-/// request (RFC 9113 §8.7), so it may be resent on another connection.
+/// A failed upstream send: the error, whether the server cannot have processed the
+/// request (RFC 9113 §8.7), and optionally the unsent request itself (for non-buffered streams).
 pub(crate) struct SendFailure {
     pub(crate) err: ProxyError,
     pub(crate) unprocessed: bool,
+    pub(crate) unsent_req: Option<Request<HttpBody>>,
 }
 
 /// Sends on the live HTTP/2 upstream; a request the server did not process is resent once on
-/// a redialed connection when its body is replayable.
+/// a redialed connection when either the unsent request was returned or its body is replayable.
 async fn send_h2<S, F, Fut>(
     up: &H2Upstream<S>,
     flow_req: &FlowRequest,
@@ -247,14 +283,26 @@ where
         Ok(resp) => return Ok(resp),
         Err(f) => f,
     };
-    let Some(body) = replay.filter(|_| failure.unprocessed) else {
+    if !failure.unprocessed {
         return Err(failure.err);
+    }
+    let retry_req = match failure.unsent_req {
+        Some(unsent) => unsent,
+        None => {
+            let Some(body) = replay else {
+                return Err(failure.err);
+            };
+            let trailers = flow_req
+                .trailers
+                .as_ref()
+                .filter(|t| !t.is_empty())
+                .map(Headers::to_http_headers);
+            build_outgoing_request(flow_req, full_body_with_trailers(body, trailers), Version::HTTP_2)?
+        }
     };
     tracing::debug!(err = %failure.err, "upstream h2 did not process the request, redialing");
     let sender = up.redial(generation).await?;
-    // Rebuilt from the flow request only on retry, so the first send needs no header clone.
-    let req = build_outgoing_request(flow_req, full_body(body), Version::HTTP_2)?;
-    send(sender, req).await.map_err(|f| f.err)
+    send(sender, retry_req).await.map_err(|f| f.err)
 }
 
 /// `replay` is the request body when it was fully buffered, so a request the server did not
@@ -295,44 +343,60 @@ pub(super) async fn send_on_transport(
                 outgoing_req,
                 replay,
                 |mut s: HyperH2Sender, req| async move {
-                    s.ready().await.map_err(|e| SendFailure {
-                        unprocessed: true,
-                        err: map_hyper_error(&e, is_head),
-                    })?;
+                    if let Err(e) = s.ready().await {
+                        return Err(SendFailure {
+                            unprocessed: true,
+                            err: map_hyper_error(&e, is_head),
+                            unsent_req: Some(req),
+                        });
+                    }
                     s.try_send_request(req)
                         .await
                         .map(|r| r.map(RecvBody::Hyper))
                         .map_err(|mut e| {
                             // hyper hands the request back only when it never sent it.
-                            let returned = e.take_message().is_some();
+                            let unsent_req = e.take_message();
+                            let returned = unsent_req.is_some();
                             let e = e.into_error();
                             SendFailure {
                                 unprocessed: returned || hyper_h2_unprocessed(&e),
                                 err: map_hyper_error(&e, is_head),
+                                unsent_req,
                             }
                         })
                 },
             )
             .await;
         }
-        UpstreamTransport::MitmH1(slot) => {
-            let mut guard = slot.lock().await;
-            let Some(sender) = guard.as_mut() else {
-                return Err(ProxyError::UpstreamDial(
-                    "upstream MITM connection closed".to_owned(),
-                ));
+        UpstreamTransport::MitmH1(up) => {
+            let mut guard = up.sender.lock().await;
+            let need_dial = match guard.as_mut() {
+                Some(s) if !s.is_closed() => s.ready().await.is_err(),
+                _ => true,
             };
-            sender
-                .ready()
-                .await
-                .map_err(|e| map_hyper_error(&e, is_head))?;
-            sender
+            if need_dial {
+                *guard = None;
+                let Some(dial) = &up.dial else {
+                    return Err(ProxyError::UpstreamDial(
+                        "upstream MITM connection closed".to_owned(),
+                    ));
+                };
+                let mut fresh = dial().await?;
+                fresh
+                    .ready()
+                    .await
+                    .map_err(|e| map_hyper_error(&e, is_head))?;
+                *guard = Some(fresh);
+            }
+            guard
+                .as_mut()
+                .expect("sender populated above")
                 .send_request(outgoing_req)
                 .await
                 .map_err(|e| map_hyper_error(&e, is_head))
         }
         UpstreamTransport::PlainHttp(slot) => {
-            // ADR-034 + P1-2: resolve dynamic upstream proxy BEFORE checking the cached slot and
+            // Resolve dynamic upstream proxy BEFORE checking the cached slot and
             // key by `(scheme, host:port, upstream_proxy_url)` so changing upstream proxy or host
             // forces an immediate re-dial instead of reusing a stale connection.
             let target_addr = uri_addr(&flow_req.url);
@@ -343,6 +407,7 @@ pub(super) async fn send_on_transport(
                 url: flow_req.url.clone(),
             };
             let proxy_url = core.resolve_upstream_proxy(&info)?;
+            let is_https = scheme == "https";
             let key = (
                 scheme,
                 target_addr.clone(),
@@ -371,10 +436,24 @@ pub(super) async fn send_on_transport(
                     addon.server_connected(conn_ctx);
                 }
 
+                let io: BoxUpstreamIo = if is_https {
+                    let cfg =
+                        build_upstream_tls_config(core.ssl_insecure, vec![b"http/1.1".to_vec()])?;
+                    let host = uri_hostname(&flow_req.url);
+                    let server_name = server_name_for_upstream(host, host)?;
+                    let tls = TlsConnector::from(Arc::new(cfg))
+                        .connect(server_name, conn)
+                        .await
+                        .map_err(|e| ProxyError::Tls(format!("upstream tls handshake: {e}")))?;
+                    Box::new(tls)
+                } else {
+                    conn
+                };
+
                 let (sender, h1_conn) = hyper::client::conn::http1::Builder::new()
                     .title_case_headers(true)
                     .preserve_header_case(true)
-                    .handshake(TokioIo::new(conn))
+                    .handshake(TokioIo::new(io))
                     .await
                     .map_err(|e| map_hyper_error(&e, is_head))?;
 
