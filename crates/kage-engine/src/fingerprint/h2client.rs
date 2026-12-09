@@ -29,7 +29,7 @@ pub(crate) async fn send_request(
             return Err(SendFailure {
                 unprocessed: e.is_go_away() || e.is_io(),
                 err: map_h2_error(&e),
-                unsent_req: Some(Request::from_parts(parts, body)),
+                unsent_req: Some(Box::new(Request::from_parts(parts, body))),
             });
         }
     };

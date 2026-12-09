@@ -241,10 +241,11 @@ impl ResolveCache {
                 .state
                 .lock()
                 .expect("resolve cache lock: no code panics while holding it");
-            if !fresh && let Some((e, inserted_at)) = st.entries.get(host) {
-                if inserted_at.elapsed() < RESOLVE_CACHE_TTL {
-                    return Ok(e.clone());
-                }
+            if !fresh
+                && let Some((e, inserted_at)) = st.entries.get(host)
+                && inserted_at.elapsed() < RESOLVE_CACHE_TTL
+            {
+                return Ok(e.clone());
             }
             if let Some(existing) = st.flights.get(host) {
                 existing.clone()

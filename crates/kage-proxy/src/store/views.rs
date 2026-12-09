@@ -232,7 +232,7 @@ pub(super) fn scan_exchange_meta(
         url: row_string(r, 5)?,
         status: r.get(6)?,
         content_type: row_string(r, 7)?,
-        resp_len: r.get(8)?,
+        resp_len: i32::try_from(r.get::<_, i64>(8)?).unwrap_or(i32::MAX),
         path: row_string(r, 9)?,
         rewritten,
         origin: row_string(r, 10)?,

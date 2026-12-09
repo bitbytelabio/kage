@@ -1515,11 +1515,8 @@ fn decode_parts(
         head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
     }
     head.extend_from_slice(b"\r\n");
-    let mut data = kage_wire::http1::decode_body(&head, data);
-    if data.len() > MAX_REPLAY_RESPONSE {
-        data.truncate(MAX_REPLAY_RESPONSE);
-        truncated = true;
-    }
+    let (data, dec_trunc) = kage_wire::http1::decode_body_capped(&head, data, MAX_REPLAY_RESPONSE);
+    truncated |= dec_trunc;
     (parts.status.as_u16(), headers, data, truncated)
 }
 

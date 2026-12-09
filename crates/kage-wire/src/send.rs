@@ -12,7 +12,9 @@ use tokio_rustls::TlsConnector;
 
 use crate::endpoint::Endpoint;
 use crate::frame::{self, Frame};
-use crate::http1::{ReadError, ResponseReader, decode_body, read_response, split_message};
+use crate::http1::{
+    ReadError, ResponseReader, decode_body_capped, read_response, split_message,
+};
 use crate::{Resolve, WireError, hpack};
 
 /// Our HTTP/2 receive window (stream and connection).
@@ -215,12 +217,8 @@ async fn h3_exchange(
         head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
     }
     head.extend_from_slice(b"\r\n");
-    let mut decoded = decode_body(&head, raw.body);
-    let mut truncated = raw.truncated;
-    if decoded.len() > max_response {
-        decoded.truncate(max_response);
-        truncated = true;
-    }
+    let (decoded, dec_trunc) = decode_body_capped(&head, raw.body, max_response);
+    let truncated = raw.truncated || dec_trunc;
     Ok(H2Response {
         status: raw.status,
         headers: raw.headers,
@@ -412,11 +410,9 @@ async fn h2_exchange(
                     head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
                 }
                 head.extend_from_slice(b"\r\n");
-                let mut body = decode_body(&head, std::mem::take(&mut st.body));
-                if body.len() > max_response {
-                    body.truncate(max_response);
-                    st.truncated = true;
-                }
+                let (body, dec_trunc) =
+                    decode_body_capped(&head, std::mem::take(&mut st.body), max_response);
+                st.truncated |= dec_trunc;
                 return Ok(H2Response {
                     status: st.status.unwrap_or(0),
                     headers: std::mem::take(&mut st.headers),

@@ -380,13 +380,15 @@ mod tests {
 
     #[test]
     fn akamai_handles_short_and_non_ascii_pseudo_headers_without_panic() {
-        let mut spec = H2Spec::default();
-        spec.pseudo_order = vec![
-            ":".to_owned(),
-            ":\u{FFFD}".to_owned(),
-            ":é".to_owned(),
-            ":method".to_owned(),
-        ];
+        let spec = H2Spec {
+            pseudo_order: vec![
+                ":".to_owned(),
+                ":\u{FFFD}".to_owned(),
+                ":é".to_owned(),
+                ":method".to_owned(),
+            ],
+            ..Default::default()
+        };
         let ak = spec.akamai();
         assert!(ak.ends_with("|\u{FFFD},é,m"), "got {ak}");
     }

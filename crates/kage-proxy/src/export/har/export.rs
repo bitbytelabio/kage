@@ -18,6 +18,8 @@ use crate::error::{Error, Result};
 use crate::store::sqlite_pool::{DbError, row_bytes, row_opt_string, row_string};
 use crate::store::{PageQuery, Traffic, valid_header_name};
 
+type LoadedExchange = (String, Vec<u8>, String, Vec<u8>);
+
 impl Traffic {
     /// Exports exchanges matching `f` as a HAR 1.2 document in chronological order (`ts ASC, id ASC`).
     pub fn export_har(
@@ -135,6 +137,7 @@ impl Traffic {
                         .map(|(k, v)| HarParam {
                             name: k.into_owned(),
                             value: v.into_owned(),
+                            ..HarParam::default()
                         })
                         .collect()
                 })
@@ -254,7 +257,7 @@ impl Traffic {
         id: &str,
         legacy_path: &str,
         max_bytes: i64,
-    ) -> Result<Option<(String, Vec<u8>, String, Vec<u8>)>> {
+    ) -> Result<Option<LoadedExchange>> {
         let row_res = self.db.query_row(
             "SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob\nFROM exchange_bodies WHERE id=?",
             params![id],

@@ -261,7 +261,7 @@ pub(super) fn build_outgoing_request(
 pub(crate) struct SendFailure {
     pub(crate) err: ProxyError,
     pub(crate) unprocessed: bool,
-    pub(crate) unsent_req: Option<Request<HttpBody>>,
+    pub(crate) unsent_req: Option<Box<Request<HttpBody>>>,
 }
 
 /// Sends on the live HTTP/2 upstream; a request the server did not process is resent once on
@@ -287,7 +287,7 @@ where
         return Err(failure.err);
     }
     let retry_req = match failure.unsent_req {
-        Some(unsent) => unsent,
+        Some(unsent) => *unsent,
         None => {
             let Some(body) = replay else {
                 return Err(failure.err);
@@ -347,7 +347,7 @@ pub(super) async fn send_on_transport(
                         return Err(SendFailure {
                             unprocessed: true,
                             err: map_hyper_error(&e, is_head),
-                            unsent_req: Some(req),
+                            unsent_req: Some(Box::new(req)),
                         });
                     }
                     s.try_send_request(req)
@@ -355,7 +355,7 @@ pub(super) async fn send_on_transport(
                         .map(|r| r.map(RecvBody::Hyper))
                         .map_err(|mut e| {
                             // hyper hands the request back only when it never sent it.
-                            let unsent_req = e.take_message();
+                            let unsent_req = e.take_message().map(Box::new);
                             let returned = unsent_req.is_some();
                             let e = e.into_error();
                             SendFailure {

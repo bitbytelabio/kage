@@ -149,11 +149,13 @@ impl crypto::ClientConfig for BtlsQuicClientConfig {
         // Produces the ClientHello (BoringSSL then waits for the server).
         if let Err(e) = session.ssl.do_handshake()
             && !matches!(
-                e.code(),
+                e,
                 btls::ssl::ErrorCode::WANT_READ | btls::ssl::ErrorCode::WANT_WRITE
             )
         {
-            return Err(fail(&e));
+            return Err(ConnectError::InvalidServerName(format!(
+                "TLS handshake: {e:?}"
+            )));
         }
         Ok(Box::new(session))
     }

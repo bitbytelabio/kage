@@ -205,7 +205,7 @@ impl Edit {
                     && u != r.url
                 {
                     if let Some(auth) = u.authority() {
-                        r.raw_host = auth.as_str().to_owned();
+                        r.raw.host = auth.as_str().to_owned();
                     }
                     r.url = u;
                 }

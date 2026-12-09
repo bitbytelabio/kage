@@ -848,16 +848,14 @@ async fn handle_connect(
             && !client_eof
             && initial.len() < 4
             && b"GET ".starts_with(&initial)
-        {
-            if let Ok(Ok(n)) = tokio::time::timeout(
+            && let Ok(Ok(n)) = tokio::time::timeout(
                 std::time::Duration::from_millis(25),
                 client_io.read(&mut tmp),
             )
             .await
-                && n > 0
-            {
-                initial.extend_from_slice(&tmp[..n]);
-            }
+            && n > 0
+        {
+            initial.extend_from_slice(&tmp[..n]);
         }
 
         // If client started an HTTP upgrade request split across TCP frames, allow a brief read
