@@ -34,12 +34,16 @@
 //! Every run is bounded: 100 000 operations, 32 call levels, 8 MiB per string, 10 000 array
 //! items, 1 000 map entries and 256 variables.
 //!
-//! Built-in scripts (`scripts/*.rhai`) cover security headers and CSP, CORS, cookies,
-//! transport and authentication, caching, content type and charset, HTML (mixed content,
-//! third-party scripts and SRI, forms and CSRF, tabnabbing), parameter reflection and redirects,
-//! information disclosure (errors, stack traces, IPs, emails, cards, hashes, comments, banners,
-//! exposed files and panels, cloud endpoints, takeover fingerprints), DOM sinks, serialized
-//! objects, GraphQL, and leaked secrets (vendor tokens, connection strings, keyword proximity).
+//! Built-in scripts (`scripts/*.rhai`) cover security headers and CSP, site isolation, CORS and
+//! cross-domain policy files, cookies, transport and authentication, caching, content type and
+//! charset, HTML (mixed content, third-party scripts and SRI, forms and CSRF, tabnabbing),
+//! parameter reflection and redirects, SQL in request parameters, information disclosure
+//! (errors, stack traces, source code, file paths, IPs, emails, cards, SSNs, hashes, comments,
+//! banners, exposed files and panels, cloud endpoints, takeover fingerprints), technology
+//! fingerprints (servers, frameworks, CMS, WAF/CDN, JavaScript libraries, admin apps),
+//! JavaScript libraries and server versions with known vulnerabilities, DOM sinks, serialized
+//! objects, GraphQL, and leaked secrets (vendor tokens, connection strings, keyword proximity,
+//! JWKS, private JWKs, unsigned JWTs).
 //! [`Scanner::with_dir`] adds operator scripts and lets them replace built-ins.
 
 #![forbid(unsafe_code)]
@@ -73,6 +77,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("disclosure", include_str!("../scripts/disclosure.rhai")),
     ("dom", include_str!("../scripts/dom.rhai")),
     ("exposure", include_str!("../scripts/exposure.rhai")),
+    ("fingerprint", include_str!("../scripts/fingerprint.rhai")),
     ("graphql", include_str!("../scripts/graphql.rhai")),
     ("headers", include_str!("../scripts/headers.rhai")),
     ("html", include_str!("../scripts/html.rhai")),
@@ -81,6 +86,8 @@ const BUILTIN: &[(&str, &str)] = &[
     ("secrets_keyword", include_str!("../scripts/secrets_keyword.rhai")),
     ("serialization", include_str!("../scripts/serialization.rhai")),
     ("url", include_str!("../scripts/url.rhai")),
+    ("vulnjs", include_str!("../scripts/vulnjs.rhai")),
+    ("vulnserver", include_str!("../scripts/vulnserver.rhai")),
 ];
 
 /// One recorded exchange; bodies are already content-decoded.
@@ -1027,6 +1034,26 @@ mod tests {
         assert!(!has(&html(xfo, b"<html></html>"), "headers.clickjacking"));
         let hsts = "HTTP 200\nContent-Type: text/html; charset=utf-8\nStrict-Transport-Security: max-age=31536000\n";
         assert!(!has(&html(hsts, b"<html></html>"), "headers.hsts"));
+        assert!(has(&html(H, b"<html></html>"), "headers.site_isolation"));
+        let isolated = "HTTP 200\nContent-Type: text/html; charset=utf-8\nCross-Origin-Opener-Policy: same-origin\nCross-Origin-Embedder-Policy: require-corp\nCross-Origin-Resource-Policy: same-origin\n";
+        assert!(!has(
+            &html(isolated, b"<html></html>"),
+            "headers.site_isolation"
+        ));
+        let report_only = "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy-Report-Only: default-src 'self'\n";
+        let i = html(report_only, b"<html></html>");
+        assert!(has(&i, "headers.csp_report_only"));
+        assert!(!has(&i, "headers.no_csp"));
+        let style = "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'\n";
+        let i = html(style, b"<html></html>");
+        assert!(has(&i, "headers.csp_style_inline"));
+        assert!(has(&i, "headers.csp_no_form_action"));
+        let form = "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy: default-src 'self'; form-action 'self'\n";
+        let i = html(form, b"<html></html>");
+        assert!(!has(&i, "headers.csp_style_inline"));
+        assert!(!has(&i, "headers.csp_no_form_action"));
+        let cdn = "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy: script-src 'self' https://cdnjs.cloudflare.com; form-action 'self'\n";
+        assert!(has(&html(cdn, b"<html></html>"), "headers.csp_weak"));
     }
 
     #[test]
@@ -1039,6 +1066,19 @@ mod tests {
         assert!(!has(&i, "cors.wildcard"));
         let plain = "HTTP 200\nAccess-Control-Allow-Origin: http://app.test\nAccess-Control-Allow-Credentials: true\n";
         assert!(has(&input(plain, b""), "cors.unencrypted_origin"));
+        let mut i = input(
+            "HTTP 200\n",
+            b"<cross-domain-policy><allow-access-from domain=\"*\"/></cross-domain-policy>",
+        );
+        i.url = "https://app.test/crossdomain.xml";
+        i.content_type = "text/xml";
+        assert!(has(&i, "cors.crossdomain_policy"));
+        i.resp_body =
+            b"<cross-domain-policy><allow-access-from domain=\"*.app.test\"/></cross-domain-policy>";
+        assert!(!has(&i, "cors.crossdomain_policy"));
+        i.url = "https://app.test/clientaccesspolicy.xml";
+        i.resp_body = b"<access-policy><cross-domain-access><policy><allow-from><domain uri=\"*\"/></allow-from></policy></cross-domain-access></access-policy>";
+        assert!(has(&i, "cors.crossdomain_policy"));
     }
 
     #[test]
@@ -1111,6 +1151,23 @@ mod tests {
         let mut js = input(HEAD, b"console.log('login', user, password);");
         js.content_type = "application/javascript";
         assert!(has(&js, "disclosure.password_in_js_log"));
+        assert!(has(
+            &input(HEAD, b"<?php echo $db_password; ?>"),
+            "disclosure.source_code"
+        ));
+        assert!(has(
+            &input(
+                HEAD,
+                b"Warning: include(): failed in /var/www/html/app/config.php on line 3"
+            ),
+            "disclosure.full_path"
+        ));
+        assert!(!has(
+            &input(HEAD, b"see https://cdn.test/var/www/x.php"),
+            "disclosure.full_path"
+        ));
+        assert!(has(&input(HEAD, b"SSN: 123-45-6789"), "disclosure.ssn"));
+        assert!(!has(&input(HEAD, b"id 000-12-3456"), "disclosure.ssn"));
     }
 
     #[test]
@@ -1139,6 +1196,28 @@ mod tests {
             &input(HEAD, b"-----BEGIN PGP PRIVATE KEY BLOCK-----"),
             "secret.private_key"
         ));
+        let jwks = input(
+            HEAD,
+            br#"{"keys":[{"kty":"RSA","kid":"1","n":"sXchDaQebHnPiGvyDOAT4saGEUetSyo9MKLOoWFsueri23bOdgWp4Dy1WlUzewbgBHod5pcM9H95GQRV3JDXboIRROSBigeC5yjU1hGzHHyXss8UDprecbAYxknTcQkhslANGRUZmdTOQ5qTRsLAt6BTYuyvVRdhS8exSZEy_c4gs_7svlJJQ4H9_NxsiIoLwAEk7-Q3UXERGYw_75IDrGA84-lA_-Ct4eTlXHBIY2EaV7t7LjJaynVJCpkv4LKjTTAumiGUIuQhrNhZLuF_RJLqHpM2kgWFLU7-VTdL1VbC2tejvcI2BlMkEpk1BzBZI0KQB0GaDWFLN-aEAw3vRw","e":"AQAB"}]}"#,
+        );
+        assert!(has(&jwks, "secret.jwks"));
+        assert!(!has(&jwks, "secret.jwk_private"));
+        assert!(has(
+            &input(
+                HEAD,
+                br#"{"kty":"RSA","e":"AQAB","d":"X4cTteJY_gn4FYPsXB8rdXix5vwsg1FLN5E3EaG6RJoVH-HLLKD9"}"#
+            ),
+            "secret.jwk_private"
+        ));
+        let mut i = input(HEAD, b"");
+        i.req_head = "GET /api/x HTTP/1.1\nHost: app.test\nAuthorization: Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiIxIn0.\n";
+        let hit = passive_scan(&i)
+            .into_iter()
+            .find(|x| x.rule_id == "secret.jwt_alg_none")
+            .expect("secret.jwt_alg_none");
+        assert_eq!(hit.marker_part, MessagePart::Request);
+        i.req_head = "GET /api/x HTTP/1.1\nHost: app.test\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.\n";
+        assert!(!has(&i, "secret.jwt_alg_none"));
     }
 
     #[test]
@@ -1147,14 +1226,14 @@ mod tests {
         assert!(has(&input(HEAD, body), "secret.keyword"));
     }
 
-    #[test]
-    fn keyword_chunks_compile() {
+    /// Every chunk `script::func()` returns fits kage-hook's regex limits and has one capture
+    /// group per entry of its `names_key` array.
+    fn assert_chunks(script: &str, func: &str, names_key: &str) {
         let scripts = builtin_scripts();
-        let ast = &scripts["secrets_keyword"];
         let chunks = ENGINE
-            .call_fn::<Array>(&mut Scope::new(), ast, "chunks", ())
-            .expect("chunks()");
-        assert!(!chunks.is_empty());
+            .call_fn::<Array>(&mut Scope::new(), &scripts[script], func, ())
+            .unwrap_or_else(|e| panic!("{script}::{func}(): {e}"));
+        assert!(!chunks.is_empty(), "{script}::{func}");
         for (index, chunk) in chunks.into_iter().enumerate() {
             let map = chunk.cast::<Map>();
             let re = map
@@ -1162,15 +1241,35 @@ mod tests {
                 .and_then(|v| v.clone().into_string().ok())
                 .expect("re");
             let names = map
-                .get("names")
+                .get(names_key)
                 .and_then(|v| v.clone().try_cast::<Array>())
-                .expect("names");
-            assert!(re.len() <= 1024, "chunk {index}: {} bytes", re.len());
+                .expect(names_key);
+            assert!(
+                re.len() <= 1024,
+                "{script}::{func} chunk {index}: {} bytes",
+                re.len()
+            );
             let compiled = regex::RegexBuilder::new(&re)
                 .size_limit(1 << 20)
                 .build()
-                .unwrap_or_else(|e| panic!("chunk {index}: {e}"));
-            assert_eq!(compiled.captures_len(), names.len() + 1, "chunk {index}");
+                .unwrap_or_else(|e| panic!("{script}::{func} chunk {index}: {e}"));
+            assert_eq!(
+                compiled.captures_len(),
+                names.len() + 1,
+                "{script}::{func} chunk {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyword_chunks_compile() {
+        assert_chunks("secrets_keyword", "chunks", "names");
+    }
+
+    #[test]
+    fn vulnjs_chunks_compile() {
+        for func in ["uri_chunks", "filename_chunks", "content_chunks"] {
+            assert_chunks("vulnjs", func, "libs");
         }
     }
 
@@ -1236,6 +1335,40 @@ mod tests {
         assert!(has(
             &html(H, b"<input type=\"file\" name=\"doc\">"),
             "html.file_upload"
+        ));
+        let get = html(
+            H,
+            b"<form action=\"/login\"><input type=\"password\" name=\"p\"></form>",
+        );
+        assert!(has(&get, "html.password_get"));
+        assert!(has(&get, "html.password_autocomplete"));
+        assert!(!has(
+            &html(
+                H,
+                b"<form method=\"post\" action=\"/login\"><input type=\"password\" name=\"p\" autocomplete=\"off\"></form>"
+            ),
+            "html.password_autocomplete"
+        ));
+        assert!(has(
+            &html(
+                H,
+                b"<form method=\"post\" action=\"https://other.test/collect\"><input name=\"q\"></form>"
+            ),
+            "html.cross_domain_post"
+        ));
+        assert!(has(
+            &html(
+                H,
+                b"<html><head><link rel=\"stylesheet\" href=\"style.css\"></head></html>"
+            ),
+            "html.relative_stylesheet"
+        ));
+        assert!(!has(
+            &html(
+                H,
+                b"<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"style.css\"></head></html>"
+            ),
+            "html.relative_stylesheet"
         ));
     }
 
@@ -1340,6 +1473,13 @@ mod tests {
         i.req_head = "POST /api/x HTTP/1.1\nHost: app.test\nContent-Type: application/x-www-form-urlencoded\n";
         i.req_body = b"grant_type=password&username=a&password=b";
         assert!(has(&i, "auth.oauth_password_grant"));
+        i.req_body = b"filter=delete+from+orders";
+        assert!(has(&i, "request.sql_statement"));
+        let mut i = input(HEAD, b"");
+        i.url = "https://app.test/api/x?q=select%20name%2C%20email%20from%20users%20where%20id%3D1";
+        assert!(has(&i, "request.sql_statement"));
+        i.url = "https://app.test/api/x?q=please%20select%20one%20from%20the%20list";
+        assert!(!has(&i, "request.sql_statement"));
     }
 
     #[test]
@@ -1433,12 +1573,182 @@ mod tests {
         );
         i.status = 404;
         assert!(has(&i, "takeover.dangling"));
+        let mut i = html(
+            H,
+            b"<h1>Application Trace</h1><h2>Requests to this Application</h2>",
+        );
+        i.url = "https://app.test/trace.axd";
+        assert!(has(&i, "exposure.file"));
+        i.url = "https://app.test/elmah.axd";
+        i.resp_body = b"<title>Error log for /LM/W3SVC/1/ROOT on WEB01</title>";
+        assert!(has(&i, "exposure.file"));
+        assert!(has(
+            &html(H, b"<div id=\"__asptrace\"><table>"),
+            "exposure.panel"
+        ));
+    }
+
+    fn titles(i: &ScanInput<'_>, rule: &str) -> Vec<String> {
+        passive_scan(i)
+            .into_iter()
+            .filter(|x| x.rule_id == rule)
+            .map(|x| x.title)
+            .collect()
+    }
+
+    fn hit(i: &ScanInput<'_>, rule: &str) -> Issue {
+        passive_scan(i)
+            .into_iter()
+            .find(|x| x.rule_id == rule)
+            .unwrap_or_else(|| panic!("no {rule} issue"))
+    }
+
+    #[test]
+    fn fingerprint_rules() {
+        let i = input(
+            "HTTP 200\nServer: nginx/1.25.3\nX-Powered-By: PHP/8.2.1\nSet-Cookie: laravel_session=abc; HttpOnly\n",
+            b"{}",
+        );
+        let t = titles(&i, "tech.detected");
+        for want in [
+            "Technology: nginx 1.25.3",
+            "Technology: PHP 8.2.1",
+            "Technology: Laravel",
+        ] {
+            assert!(t.iter().any(|x| x == want), "{want} not in {t:?}");
+        }
+        let page = html(
+            H,
+            b"<meta name=\"generator\" content=\"WordPress 6.4.2\"><script src=\"/wp-includes/js/jquery/jquery.min.js?ver=3.7.1\"></script><div ng-version=\"17.0.1\"></div>",
+        );
+        let t = titles(&page, "tech.detected");
+        for want in [
+            "Technology: WordPress 6.4.2",
+            "Technology: jQuery 3.7.1",
+            "Technology: Angular 17.0.1",
+        ] {
+            assert!(t.iter().any(|x| x == want), "{want} not in {t:?}");
+        }
+        let t = titles(
+            &input("HTTP 200\nServer: AcmeHTTPd/2.1\n", b""),
+            "tech.detected",
+        );
+        assert!(
+            t.iter().any(|x| x == "Technology: AcmeHTTPd 2.1"),
+            "unknown versioned products are reported: {t:?}"
+        );
+        assert!(!has(
+            &input("HTTP 200\nServer: frontend\n", b""),
+            "tech.detected"
+        ));
+        let mut i = input(HEAD, b"");
+        i.url = "https://app.test/login.aspx";
+        let t = titles(&i, "tech.detected");
+        assert!(t.iter().any(|x| x == "Technology: ASP.NET"), "{t:?}");
+    }
+
+    #[test]
+    fn vulnjs_rules() {
+        let page = html(
+            H,
+            b"<script src=\"https://code.jquery.com/jquery-1.8.3.min.js\"></script>",
+        );
+        let h = hit(&page, "vuln.js_library");
+        assert!(
+            h.title.starts_with("jquery 1.8.3 has 7 known vulnerabilities"),
+            "{}",
+            h.title
+        );
+        assert_eq!(h.dedup_key, "jquery@1.8.3");
+        assert_eq!(h.severity, Severity::Medium);
+        let mut js = input(HEAD, b"/*! jQuery v1.12.4 | (c) jQuery Foundation */");
+        js.content_type = "application/javascript";
+        js.url = "https://app.test/static/app.js";
+        assert!(has(&js, "vuln.js_library"));
+        js.resp_body = b"/*! jQuery v3.7.1 | (c) OpenJS Foundation */";
+        assert!(!has(&js, "vuln.js_library"));
+    }
+
+    #[test]
+    fn vuln_version_order() {
+        let scripts = builtin_scripts();
+        for (a, b, want) in [
+            ("1.0.0", "1.0.0-beta", true),
+            ("3.0.0-beta1", "3.0.0", false),
+            ("1.10.0", "1.9.9", true),
+            ("2.4.49", "2.4.50", false),
+            ("1.2", "1.2.0", true),
+        ] {
+            let got = ENGINE
+                .call_fn::<bool>(
+                    &mut Scope::new(),
+                    &scripts["vulnjs"],
+                    "at_or_above",
+                    (a.to_string(), b.to_string()),
+                )
+                .expect("at_or_above");
+            assert_eq!(got, want, "at_or_above({a}, {b})");
+        }
+    }
+
+    #[test]
+    fn vulnserver_rules() {
+        let h = hit(
+            &input("HTTP 200\nServer: Apache/2.4.49 (Unix)\n", b""),
+            "vuln.server_version",
+        );
+        assert!(
+            h.title.starts_with("Apache HTTP Server 2.4.49 has "),
+            "{}",
+            h.title
+        );
+        assert_eq!(h.severity, Severity::High);
+        assert_eq!(h.confidence, Confidence::Firm);
+        let h = hit(
+            &input("HTTP 200\nServer: Apache/2.4.49 (Debian)\n", b""),
+            "vuln.server_version",
+        );
+        assert_eq!(h.confidence, Confidence::Tentative, "distro backports");
+        let h = hit(
+            &input("HTTP 200\nX-Powered-By: PHP/5.6.40\n", b""),
+            "vuln.server_version",
+        );
+        assert_eq!(h.confidence, Confidence::Tentative, "all ranges assumed");
+        assert!(!has(
+            &input("HTTP 200\nServer: Apache/2.4\n", b""),
+            "vuln.server_version"
+        ));
+    }
+
+    #[test]
+    fn large_inputs_stay_within_limits() {
+        let mut body = String::from("<html><head>");
+        for i in 0..150 {
+            // Absolute third-party URLs take the longest path: host lists and every chunk.
+            body.push_str(&format!(
+                "<script src=\"https://cdn{i}.other.test/static/lib{i}.js\"></script>"
+            ));
+        }
+        for i in 0..100 {
+            body.push_str(&format!("<link rel=\"stylesheet\" href=\"/css/s{i}.css\">"));
+        }
+        body.push_str("</head></html>");
+        let mut head = String::from(H);
+        for i in 0..100 {
+            head.push_str(&format!("Set-Cookie: c{i}=1\n"));
+        }
+        passive_scan(&html(&head, body.as_bytes()));
+        let bundle = "var a=1;\n".repeat(116_000);
+        let mut js = input(HEAD, bundle.as_bytes());
+        js.url = "https://app.test/app.js";
+        js.content_type = "application/javascript";
+        passive_scan(&js);
     }
 
     #[test]
     fn hardened_html_page_is_clean() {
         let i = html(
-            "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'\nStrict-Transport-Security: max-age=31536000\nX-Content-Type-Options: nosniff\nPermissions-Policy: camera=()\n",
+            "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'; form-action 'self'\nStrict-Transport-Security: max-age=31536000\nX-Content-Type-Options: nosniff\nPermissions-Policy: camera=()\nCross-Origin-Opener-Policy: same-origin\nCross-Origin-Embedder-Policy: require-corp\nCross-Origin-Resource-Policy: same-origin\n",
             b"<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p>ok</p></body></html>",
         );
         assert!(rules(&i).is_empty(), "{:?}", rules(&i));
@@ -1457,6 +1767,7 @@ mod tests {
                 "disclosure",
                 "dom",
                 "exposure",
+                "fingerprint",
                 "graphql",
                 "headers",
                 "html",
@@ -1465,6 +1776,8 @@ mod tests {
                 "secrets_keyword",
                 "serialization",
                 "url",
+                "vulnjs",
+                "vulnserver",
             ]
         );
     }
@@ -1501,6 +1814,7 @@ mod tests {
                 "cookie.shiro_remember_me",
                 "cookie.user_controlled",
                 "cookie.weak_flags",
+                "cors.crossdomain_policy",
                 "cors.null_origin",
                 "cors.reflected_origin",
                 "cors.unencrypted_origin",
@@ -1511,12 +1825,15 @@ mod tests {
                 "disclosure.directory_listing",
                 "disclosure.email",
                 "disclosure.file_error",
+                "disclosure.full_path",
                 "disclosure.hash",
                 "disclosure.password_in_js_log",
                 "disclosure.private_ip",
                 "disclosure.robots_txt",
+                "disclosure.source_code",
                 "disclosure.sourcemap",
                 "disclosure.sql_error",
+                "disclosure.ssn",
                 "disclosure.stack_trace",
                 "disclosure.suspicious_comment",
                 "dom.postmessage_no_origin_check",
@@ -1528,19 +1845,27 @@ mod tests {
                 "graphql.introspection",
                 "graphql.suggestions",
                 "headers.clickjacking",
+                "headers.csp_no_form_action",
+                "headers.csp_report_only",
+                "headers.csp_style_inline",
                 "headers.csp_weak",
                 "headers.hsts",
                 "headers.no_csp",
                 "headers.no_permissions_policy",
                 "headers.no_xcto",
                 "headers.referrer_policy_unsafe",
+                "headers.site_isolation",
+                "html.cross_domain_post",
                 "html.cross_domain_script",
                 "html.file_upload",
                 "html.form_https_to_http",
                 "html.form_no_csrf",
                 "html.malicious_script",
                 "html.mixed_content",
+                "html.password_autocomplete",
                 "html.password_cleartext",
+                "html.password_get",
+                "html.relative_stylesheet",
                 "html.reverse_tabnabbing",
                 "html.sri_missing",
                 "redirect.big_body",
@@ -1550,22 +1875,29 @@ mod tests {
                 "reflection.html_attribute",
                 "reflection.input_returned",
                 "reflection.js_event",
+                "request.sql_statement",
                 "secret.assignment",
                 "secret.aws_key",
                 "secret.aws_secret",
                 "secret.connection_string",
                 "secret.gcp_key",
+                "secret.jwk_private",
+                "secret.jwks",
                 "secret.jwt",
+                "secret.jwt_alg_none",
                 "secret.keyword",
                 "secret.private_key",
                 "secret.token",
                 "serialization.jsf_viewstate",
                 "serialization.object",
                 "takeover.dangling",
+                "tech.detected",
                 "tls.unencrypted",
                 "url.password_in_query",
                 "url.sensitive_param",
                 "url.session_id",
+                "vuln.js_library",
+                "vuln.server_version",
             ]
         );
         for rule in SCANNER.rules() {

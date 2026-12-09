@@ -1,5 +1,5 @@
-// Exposed files and panels (VCS metadata, env files, actuators, status pages, admin UIs), cloud
-// resource endpoints, and dangling-DNS takeover fingerprints.
+// Exposed files and panels (VCS metadata, env files, actuators, status pages, ASP.NET trace and
+// ELMAH logs, admin UIs), cloud resource endpoints, and dangling-DNS takeover fingerprints.
 fn rules() {
     [
         #{ id: "exposure.file", name: "Sensitive file exposed", severity: "high", confidence: "firm",
@@ -54,6 +54,8 @@ fn files() {
         #{ name: "Apache server-status", path: `/server-status$`, body: `Apache Server Status for`, severity: "medium" },
         #{ name: "Apache server-info", path: `/server-info$`, body: `Apache Server Information`, severity: "medium" },
         #{ name: "WordPress readme", path: `/readme\.html$`, body: `WordPress`, severity: "info" },
+        #{ name: "ASP.NET trace.axd", path: `/trace\.axd$`, body: `(?i)Application Trace|Requests to this Application`, severity: "high" },
+        #{ name: "ELMAH error log", path: `/elmah\.axd$`, body: `(?i)Error log for |ELMAH`, severity: "high" },
     ]
 }
 fn panels() {
@@ -66,6 +68,7 @@ fn panels() {
         #{ name: "phpMyAdmin", body: `<title>phpMyAdmin`, severity: "info" },
         #{ name: "Elasticsearch", body: `"tagline"\s*:\s*"You Know, for Search"`, severity: "low" },
         #{ name: "SimpleSAMLphp", body: `SimpleSAMLphp installation page`, severity: "low" },
+        #{ name: "ASP.NET page tracing", body: `<div id="__asptrace">`, severity: "medium" },
     ]
 }
 fn takeovers() {

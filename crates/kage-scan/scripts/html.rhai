@@ -1,6 +1,7 @@
 // HTML page structure: mixed content, third-party scripts and stylesheets without SRI, known
-// malicious CDNs, reverse tabnabbing, password forms over HTTP, forms without CSRF tokens, and
-// file upload fields.
+// malicious CDNs, path-relative stylesheets, reverse tabnabbing, password forms over HTTP or GET
+// and with autocomplete, forms without CSRF tokens or posting to other domains, and file upload
+// fields.
 fn rules() {
     [
         #{ id: "html.mixed_content", name: "Mixed content", severity: "low", confidence: "firm",
@@ -39,6 +40,22 @@ fn rules() {
            background: "The page has a file upload field. Upload handlers are a common source of stored XSS, path traversal and remote code execution.",
            remediation: "Validate type and size server-side, store uploads outside the web root, and serve them with a safe Content-Type.",
            cwe: [434], references: ["https://cwe.mitre.org/data/definitions/434.html"] },
+        #{ id: "html.password_get", name: "Password submitted using GET", severity: "low", confidence: "certain",
+           background: "A form with a password field submits with GET, so the password lands in the URL. URLs are logged by servers and proxies, stored in history and leaked through Referer.",
+           remediation: "Submit password forms with method=\"post\".",
+           cwe: [598], references: ["https://cwe.mitre.org/data/definitions/598.html", "https://portswigger.net/kb/issues/00400300_password-submitted-using-get-method"] },
+        #{ id: "html.password_autocomplete", name: "Password field with autocomplete enabled", severity: "info", confidence: "firm",
+           background: "A password field does not disable autocomplete, so the browser may store the password and fill it in for anyone using the device. Browsers often ignore autocomplete=off on login forms, so this mainly matters for shared or kiosk machines.",
+           remediation: "Set autocomplete=\"off\" (or \"new-password\" on registration and change forms) where stored passwords are a risk.",
+           cwe: [200], references: ["https://cwe.mitre.org/data/definitions/200.html", "https://portswigger.net/kb/issues/00500800_password-field-with-autocomplete-enabled"] },
+        #{ id: "html.cross_domain_post", name: "Form posts to another domain", severity: "info", confidence: "firm",
+           background: "A POST form submits to a different domain. Its data, possibly credentials or personal details, goes to a third party, and an injected or hijacked form could send it to an attacker.",
+           remediation: "Confirm the target domain is trusted, and restrict form targets with CSP form-action.",
+           cwe: [16], references: ["https://cwe.mitre.org/data/definitions/16.html", "https://portswigger.net/kb/issues/00400500_cross-domain-post"] },
+        #{ id: "html.relative_stylesheet", name: "Path-relative style sheet import", severity: "info", confidence: "tentative",
+           background: "A page without a doctype loads a stylesheet by a path-relative URL. Requesting the page with extra path segments makes the browser load the page itself as CSS in quirks mode, so reflected text can inject style rules (relative path overwrite).",
+           remediation: "Add <!DOCTYPE html>, use root-relative or absolute stylesheet URLs, and send X-Content-Type-Options: nosniff.",
+           cwe: [16], references: ["https://cwe.mitre.org/data/definitions/16.html", "https://portswigger.net/kb/issues/00200328_path-relative-style-sheet-import"] },
     ]
 }
 fn is_html(ex) {
@@ -79,6 +96,7 @@ fn resources(ex) {
     let out = [];
     let https = ex.scheme == "https";
     let mixed = 0;
+    let rel_css = "";
     let n = 0;
     for tag in regex_find_all(`(?i)<(?:script|link|iframe|frame|img|audio|video|source|embed|object)\b[^>]*>`, ex.resp_body) {
         n += 1;
@@ -88,6 +106,10 @@ fn resources(ex) {
         if url == "" { continue; }
         let stylesheet = name == "link" && str_attr(tag, "rel").to_lower().contains("stylesheet");
         if name == "link" && !stylesheet { continue; }
+        if stylesheet && rel_css == "" {
+            let l = url.to_lower();
+            if !(l.starts_with("/") || l.starts_with("http:") || l.starts_with("https:") || l.starts_with("data:") || l.starts_with("#")) { rel_css = url; }
+        }
         if https && mixed < 10 && url.to_lower().starts_with("http://") {
             mixed += 1;
             let sev = if ["img", "audio", "video", "source"].contains(name) { "info" } else { "low" };
@@ -105,6 +127,9 @@ fn resources(ex) {
         } else {
             out.push(#{ rule: "html.sri_missing", severity: "info", title: "Stylesheet from " + h + " without integrity", evidence: url, dedup_key: h, marker: url });
         }
+    }
+    if rel_css != "" && !regex_is_match(`(?i)^[\s\x{FEFF}]*<!doctype`, ex.resp_body.sub_string(0, 1024)) {
+        out.push(#{ rule: "html.relative_stylesheet", severity: "info", title: "Path-relative stylesheet on a page without a doctype", evidence: rel_css, dedup_key: ex.url_template, marker: rel_css });
     }
     out
 }
@@ -147,6 +172,24 @@ fn forms(ex) {
         }
         if method == "post" && !regex_is_match(`(?is)<input\b[^>]*\b(?:name|id)\s*=\s*["']?[^"'\s>]*(?:csrf|xsrf|authenticity_token|requestverificationtoken|csrfmiddlewaretoken|__csrf_magic|_token|_wpnonce|nonce)`, form) {
             out.push(#{ rule: "html.form_no_csrf", severity: "info", title: "POST form without an anti-CSRF token", evidence: open.sub_string(0, 200), dedup_key: ex.url_template + "|" + action, marker: marker });
+        }
+        if pw && method == "get" {
+            out.push(#{ rule: "html.password_get", severity: "low", title: "Password form submitted with GET", evidence: open.sub_string(0, 200), dedup_key: ex.url_template + "|" + action, marker: marker });
+        }
+        if pw && str_attr(open, "autocomplete").to_lower() != "off" {
+            for tag in regex_find_all(`(?i)<input\b[^>]*\btype\s*=\s*["']?password[^>]*>`, form) {
+                let ac = str_attr(tag, "autocomplete").to_lower();
+                if ac == "off" || ac == "new-password" { continue; }
+                let tag_marker = if tag.len() <= 200 { tag } else { "" };
+                out.push(#{ rule: "html.password_autocomplete", severity: "info", title: "Password field allows autocomplete", evidence: tag.sub_string(0, 200), dedup_key: ex.url_template + "|" + action, marker: tag_marker });
+                break;
+            }
+        }
+        if method == "post" {
+            let h = abs_host(action, ex);
+            if h != "" && !same_site(h, ex.host) {
+                out.push(#{ rule: "html.cross_domain_post", severity: "info", title: "Form posts to " + h, evidence: open.sub_string(0, 200), dedup_key: h, marker: marker });
+            }
         }
     }
     out
