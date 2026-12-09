@@ -22,8 +22,10 @@ use super::body::{HttpBody, empty_body};
 use super::hooks::run_request_headers;
 use super::request::build_flow_request;
 use super::response::{build_client_response, empty_response};
-use super::{ProxyCore, UpstreamTransport, forward_flow};
-use crate::connection::ConnContext;
+#[cfg(feature = "browser-fingerprint")]
+use super::MirrorH2Sender;
+use super::{H2DialFn, H2Upstream, HyperH2Sender, ProxyCore, UpstreamTransport, forward_flow};
+use crate::connection::{ConnContext, ServerConn};
 use crate::detect::split_host_port;
 use crate::error::ProxyError;
 use crate::flow::{Flow, FlowResponse, Headers};
@@ -42,8 +44,8 @@ impl ResolvesServerCert for SingleCertResolver {
     }
 }
 
-/// How the CONNECT target was dialed, so a failed mirrored handshake can re-dial once.
-#[cfg_attr(not(feature = "browser-fingerprint"), allow(dead_code))]
+/// How the CONNECT target was dialed, so a failed mirrored handshake or a closed HTTP/2
+/// upstream can re-dial.
 pub(crate) struct UpstreamTarget {
     pub(crate) proxy_url: Option<url::Url>,
     pub(crate) addr: String,
@@ -184,7 +186,7 @@ async fn mitm_tunnel<C>(
             &conn_ctx,
             &sni,
             target_host,
-            client_alpn,
+            &client_alpn,
             upstream_tcp,
             &target,
         )
@@ -261,6 +263,15 @@ async fn mitm_tunnel<C>(
     };
 
     if negotiated_str == "h2" {
+        let redial = Arc::new(H2Redial {
+            core: Arc::clone(&core),
+            conn_ctx: Arc::clone(&conn_ctx),
+            authority: connect_authority.clone(),
+            sni: sni.clone(),
+            target_host: target_host.to_owned(),
+            client_alpn,
+            target,
+        });
         #[cfg(feature = "browser-fingerprint")]
         if crate::fingerprint::enabled() {
             use crate::fingerprint::h2tap::{H2Spec, tap_client_h2};
@@ -276,36 +287,41 @@ async fn mitm_tunnel<C>(
                     .set((serde_json::to_string(s).unwrap_or_default(), s.akamai()));
             }
             let spec = spec.unwrap_or_else(H2Spec::chrome);
-            let (sender, h2_conn) = match spec
-                .client_builder()
-                .handshake::<_, bytes::Bytes>(server_tls)
-                .await
-            {
-                Ok(pair) => pair,
+            let sender = match mirror_h2(&core, &conn_ctx, &spec, server_tls).await {
+                Ok(sender) => sender,
                 Err(err) => {
                     debug!("upstream h2 handshake failed: {err}");
                     return;
                 }
             };
-            spawn_upstream_conn(&core, &conn_ctx, h2_conn);
-            let transport = UpstreamTransport::MitmH2Mirror(sender);
+            let dial: H2DialFn<MirrorH2Sender> = Arc::new(move || {
+                let (redial, spec) = (Arc::clone(&redial), spec.clone());
+                Box::pin(async move {
+                    let io = redial.tls().await?;
+                    mirror_h2(&redial.core, &redial.conn_ctx, &spec, io).await
+                })
+            });
+            let transport = UpstreamTransport::MitmH2Mirror(Arc::new(H2Upstream::new(sender, dial)));
             let client_io = PrefixedStream::new(tapped, client_tls);
             serve_client_h2(core, conn_ctx, connect_authority, client_io, transport).await;
             return;
         }
 
-        let (sender, h2_conn) = match hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-            .handshake(TokioIo::new(server_tls))
-            .await
-        {
-            Ok(pair) => pair,
+        let sender = match hyper_h2(&core, &conn_ctx, server_tls).await {
+            Ok(sender) => sender,
             Err(err) => {
                 debug!("upstream h2 handshake failed: {err}");
                 return;
             }
         };
-        spawn_upstream_conn(&core, &conn_ctx, h2_conn);
-        let transport = UpstreamTransport::MitmH2(sender);
+        let dial: H2DialFn<HyperH2Sender> = Arc::new(move || {
+            let redial = Arc::clone(&redial);
+            Box::pin(async move {
+                let io = redial.tls().await?;
+                hyper_h2(&redial.core, &redial.conn_ctx, io).await
+            })
+        });
+        let transport = UpstreamTransport::MitmH2(Arc::new(H2Upstream::new(sender, dial)));
         serve_client_h2(core, conn_ctx, connect_authority, client_tls, transport).await;
     } else {
         let (sender, h1_conn) = match hyper::client::conn::http1::Builder::new()
@@ -452,7 +468,7 @@ async fn upstream_tls(
     conn_ctx: &ConnContext,
     sni: &str,
     target_host: &str,
-    client_alpn: Vec<Vec<u8>>,
+    client_alpn: &[Vec<u8>],
     upstream_tcp: BoxUpstreamIo,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
     target: &UpstreamTarget,
@@ -465,7 +481,7 @@ async fn upstream_tls(
                 upstream_tcp,
                 spec,
                 host,
-                &client_alpn,
+                client_alpn,
                 core.ssl_insecure,
             )
             .await
@@ -484,7 +500,7 @@ async fn upstream_tls(
         None => upstream_tcp,
     };
 
-    let cfg = build_upstream_tls_config(core.ssl_insecure, client_alpn)?;
+    let cfg = build_upstream_tls_config(core.ssl_insecure, client_alpn.to_vec())?;
     let server_name = server_name_for_upstream(sni, target_host)?;
     let tls = TlsConnector::from(Arc::new(cfg))
         .connect(server_name, upstream_tcp)
@@ -492,6 +508,90 @@ async fn upstream_tls(
         .map_err(|e| ProxyError::Tls(format!("upstream tls handshake: {e}")))?;
     let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     Ok((Box::new(tls), alpn))
+}
+
+/// What redialing a MITM HTTP/2 upstream needs: the CONNECT target and the client's TLS
+/// parameters.
+struct H2Redial {
+    core: Arc<ProxyCore>,
+    conn_ctx: Arc<ConnContext>,
+    authority: String,
+    sni: String,
+    target_host: String,
+    client_alpn: Vec<Vec<u8>>,
+    target: UpstreamTarget,
+}
+
+impl H2Redial {
+    /// A fresh TCP + TLS upstream that negotiated `h2`, with the same server hooks as the
+    /// first dial.
+    async fn tls(&self) -> Result<BoxUpstreamIo, ProxyError> {
+        let tcp = self
+            .core
+            .dial_for(&self.conn_ctx, self.target.proxy_url.as_ref(), &self.target.addr)
+            .await?;
+        self.conn_ctx.set_server_conn(Arc::new(ServerConn::new(
+            self.authority.clone(),
+            tcp.local_addr_opt(),
+            tcp.peer_addr_opt(),
+        )));
+        let addons = self.core.addons_snapshot();
+        for addon in &addons {
+            addon.server_connected(&self.conn_ctx);
+        }
+        let (tls, alpn) = upstream_tls(
+            &self.core,
+            &self.conn_ctx,
+            &self.sni,
+            &self.target_host,
+            &self.client_alpn,
+            tcp,
+            &self.target,
+        )
+        .await?;
+        if alpn.as_deref() != Some(b"h2") {
+            return Err(ProxyError::UpstreamDial(format!(
+                "redialed upstream {} did not negotiate h2",
+                self.authority
+            )));
+        }
+        for addon in &addons {
+            addon.tls_established_server(&self.conn_ctx);
+        }
+        Ok(tls)
+    }
+}
+
+/// HTTP/2 handshake (hyper) on `io`; the connection is driven by [`spawn_upstream_conn`].
+pub(crate) async fn hyper_h2(
+    core: &Arc<ProxyCore>,
+    conn_ctx: &Arc<ConnContext>,
+    io: BoxUpstreamIo,
+) -> Result<HyperH2Sender, ProxyError> {
+    let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake(TokioIo::new(io))
+        .await
+        .map_err(|e| ProxyError::UpstreamDial(format!("upstream h2 handshake: {e}")))?;
+    spawn_upstream_conn(core, conn_ctx, conn);
+    Ok(sender)
+}
+
+/// HTTP/2 handshake mirroring the client's preface `spec` on `io`; the connection is driven by
+/// [`spawn_upstream_conn`].
+#[cfg(feature = "browser-fingerprint")]
+async fn mirror_h2(
+    core: &Arc<ProxyCore>,
+    conn_ctx: &Arc<ConnContext>,
+    spec: &crate::fingerprint::h2tap::H2Spec,
+    io: BoxUpstreamIo,
+) -> Result<MirrorH2Sender, ProxyError> {
+    let (sender, conn) = spec
+        .client_builder()
+        .handshake::<_, bytes::Bytes>(io)
+        .await
+        .map_err(|e| ProxyError::UpstreamDial(format!("upstream h2 handshake: {e}")))?;
+    spawn_upstream_conn(core, conn_ctx, conn);
+    Ok(sender)
 }
 
 /// Drives an upstream connection task and reports `server_disconnected` when it ends.

@@ -12,25 +12,33 @@ use http2::client::SendRequest;
 use http2::{RecvStream, SendStream};
 use hyper::body::{Body as _, Frame};
 
-use crate::detect::map_h2_error;
+use crate::detect::{h2_unprocessed, map_h2_error};
 use crate::error::ProxyError;
-use crate::forward::{HttpBody, RecvBody};
+use crate::forward::{HttpBody, RecvBody, SendFailure};
 
 /// Sends `req` on the connection behind `sender` and waits for the response head.
 pub(crate) async fn send_request(
-    sender: &SendRequest<Bytes>,
+    sender: SendRequest<Bytes>,
     req: Request<HttpBody>,
-) -> Result<Response<RecvBody>, ProxyError> {
+) -> Result<Response<RecvBody>, SendFailure> {
+    // Before the stream opens, a GOAWAY or a dead connection means nothing reached the server.
+    let not_opened = |e: http2::Error| SendFailure {
+        unprocessed: e.is_go_away() || e.is_io(),
+        err: map_h2_error(&e),
+    };
     let (parts, body) = req.into_parts();
     let end_of_stream = body.is_end_stream();
-    let mut sender = sender.clone().ready().await.map_err(|e| map_h2_error(&e))?;
+    let mut sender = sender.ready().await.map_err(not_opened)?;
     let (response, stream) = sender
         .send_request(Request::from_parts(parts, ()), end_of_stream)
-        .map_err(|e| map_h2_error(&e))?;
+        .map_err(not_opened)?;
     if !end_of_stream {
         tokio::spawn(pipe_body(body, stream));
     }
-    let response = response.await.map_err(|e| map_h2_error(&e))?;
+    let response = response.await.map_err(|e| SendFailure {
+        unprocessed: h2_unprocessed(&e),
+        err: map_h2_error(&e),
+    })?;
     Ok(response.map(RecvBody::H2))
 }
 

@@ -8,12 +8,15 @@ mod request;
 mod response;
 
 pub(crate) use body::{HttpBody, RecvBody, empty_body, full_body};
-pub(crate) use mitm::{UpstreamTarget, handle_https_mitm, spawn_upstream_conn};
+pub(crate) use mitm::{UpstreamTarget, handle_https_mitm, hyper_h2, spawn_upstream_conn};
+#[cfg(feature = "browser-fingerprint")]
+pub(crate) use request::SendFailure;
 pub(crate) use response::empty_response;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use http::{Request, Response, StatusCode, Version};
@@ -142,11 +145,12 @@ pub(crate) enum UpstreamTransport {
     PlainHttp(Arc<AsyncMutex<Option<H1Slot>>>),
     /// MITM TLS HTTP/1.1: single established TLS upstream connection.
     MitmH1(Arc<AsyncMutex<Option<hyper::client::conn::http1::SendRequest<HttpBody>>>>),
-    /// MITM TLS HTTP/2: multiplexed over the established TLS upstream connection.
-    MitmH2(hyper::client::conn::http2::SendRequest<HttpBody>),
+    /// MITM TLS HTTP/2: multiplexed over the established TLS upstream connection, redialed when
+    /// the server did not process a request.
+    MitmH2(Arc<H2Upstream<HyperH2Sender>>),
     /// MITM TLS HTTP/2 through the `http2` client that mirrors the client's HTTP/2 preface.
     #[cfg(feature = "browser-fingerprint")]
-    MitmH2Mirror(http2::client::SendRequest<bytes::Bytes>),
+    MitmH2Mirror(Arc<H2Upstream<MirrorH2Sender>>),
     /// HTTP/3 over QUIC, redialed once when the connection closed.
     H3(Arc<H3Upstream>),
 }
@@ -193,6 +197,48 @@ impl H3Upstream {
         let fresh = (self.dial)().await?;
         *guard = Some(fresh.clone());
         Ok(fresh)
+    }
+}
+
+/// The hyper HTTP/2 upstream sender.
+pub(crate) type HyperH2Sender = hyper::client::conn::http2::SendRequest<HttpBody>;
+/// The fingerprint-mirroring `http2` upstream sender.
+#[cfg(feature = "browser-fingerprint")]
+pub(crate) type MirrorH2Sender = http2::client::SendRequest<Bytes>;
+
+/// Dials a fresh HTTP/2 upstream connection for the same client connection.
+pub(crate) type H2DialFn<S> =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<S, ProxyError>> + Send + Sync>;
+
+/// An HTTP/2 upstream: the live sender tagged with its dial generation, plus how to dial another.
+pub(crate) struct H2Upstream<S> {
+    live: AsyncMutex<(u64, S)>,
+    dial: H2DialFn<S>,
+}
+
+impl<S: Clone> H2Upstream<S> {
+    pub(crate) fn new(sender: S, dial: H2DialFn<S>) -> Self {
+        Self {
+            live: AsyncMutex::new((0, sender)),
+            dial,
+        }
+    }
+
+    /// The live sender and its generation.
+    pub(crate) async fn current(&self) -> (u64, S) {
+        self.live.lock().await.clone()
+    }
+
+    /// Replaces generation `seen` with a fresh dial; when another request already redialed,
+    /// returns that sender instead of dialing again.
+    pub(crate) async fn redial(&self, seen: u64) -> Result<S, ProxyError> {
+        // Held across the dial: concurrent failures wait for this one connection.
+        let mut live = self.live.lock().await;
+        if live.0 == seen {
+            let fresh = (self.dial)().await?;
+            *live = (seen + 1, fresh);
+        }
+        Ok(live.1.clone())
     }
 }
 
@@ -281,13 +327,16 @@ pub(crate) async fn forward_flow(
     }
 
     // 3. StreamRequestModifier hook (called exactly once per flow).
-    let outgoing_body: HttpBody = if let Some(mut s) = req_body_stream {
+    // A fully buffered body is kept (refcounted) so an unprocessed HTTP/2 request can be resent.
+    let (outgoing_body, replay): (HttpBody, Option<Bytes>) = if let Some(mut s) = req_body_stream
+    {
         for addon in &addons {
             s = addon.stream_request_modifier(&flow, s);
         }
-        stream_to_http_body(s)
+        (stream_to_http_body(s), None)
     } else if addons.is_empty() {
-        full_body(buffered_req_body.unwrap_or_default())
+        let body = Bytes::from(buffered_req_body.unwrap_or_default());
+        (full_body(body.clone()), Some(body))
     } else {
         let mut s = single_chunk_stream(buffered_req_body.unwrap_or_default());
         for addon in &addons {
@@ -311,9 +360,10 @@ pub(crate) async fn forward_flow(
             }
         }
         if exceeded {
-            stream_to_http_body(prepend_stream(collected, s))
+            (stream_to_http_body(prepend_stream(collected, s)), None)
         } else {
-            full_body(collected)
+            let body = Bytes::from(collected);
+            (full_body(body.clone()), Some(body))
         }
     };
 
@@ -347,7 +397,15 @@ pub(crate) async fn forward_flow(
     let upstream_res = if use_separate {
         send_separate_upstream(&core, &conn_ctx, &flow.request, outgoing_req).await
     } else {
-        send_on_transport(&core, &conn_ctx, &transport, &flow.request, outgoing_req).await
+        send_on_transport(
+            &core,
+            &conn_ctx,
+            &transport,
+            &flow.request,
+            outgoing_req,
+            replay,
+        )
+        .await
     };
 
     let proxy_res = match upstream_res {

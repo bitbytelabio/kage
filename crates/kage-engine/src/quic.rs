@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use kage_quic::h3;
 use kage_quic::quic::{self, InitialParser, InitialStatus};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -31,8 +31,8 @@ use crate::entry::{
 use crate::error::ProxyError;
 use crate::flow::Headers;
 use crate::forward::{
-    H3DialFn, H3Upstream, ProxyCore, RecvBody, UpstreamTransport, forward_flow,
-    spawn_upstream_conn,
+    H2DialFn, H2Upstream, H3DialFn, H3Upstream, HyperH2Sender, ProxyCore, RecvBody,
+    UpstreamTransport, forward_flow, hyper_h2, spawn_upstream_conn,
 };
 use crate::upstream::{UpstreamRequestInfo, build_upstream_tls_config, server_name_for_upstream};
 
@@ -538,6 +538,58 @@ pub(crate) async fn tcp_upstream(
     sni: &str,
     proxy_url: Option<&url::Url>,
 ) -> Result<UpstreamTransport, ProxyError> {
+    let (io, negotiated) = tcp_upstream_tls(core, conn_ctx, authority, sni, proxy_url).await?;
+    if negotiated.as_deref() == Some(b"h2") {
+        let sender = hyper_h2(core, conn_ctx, io).await?;
+        let (core_d, ctx_d, authority_d, sni_d, proxy_url_d) = (
+            Arc::clone(core),
+            Arc::clone(conn_ctx),
+            authority.to_owned(),
+            sni.to_owned(),
+            proxy_url.cloned(),
+        );
+        let dial: H2DialFn<HyperH2Sender> = Arc::new(move || {
+            let (core, ctx, authority, sni, proxy_url) = (
+                Arc::clone(&core_d),
+                Arc::clone(&ctx_d),
+                authority_d.clone(),
+                sni_d.clone(),
+                proxy_url_d.clone(),
+            );
+            Box::pin(async move {
+                let (io, negotiated) =
+                    tcp_upstream_tls(&core, &ctx, &authority, &sni, proxy_url.as_ref()).await?;
+                if negotiated.as_deref() != Some(b"h2") {
+                    return Err(ProxyError::UpstreamDial(format!(
+                        "redialed upstream {authority} did not negotiate h2"
+                    )));
+                }
+                hyper_h2(&core, &ctx, io).await
+            })
+        });
+        return Ok(UpstreamTransport::MitmH2(Arc::new(H2Upstream::new(sender, dial))));
+    }
+    let (sender, conn) = hyper::client::conn::http1::Builder::new()
+        .title_case_headers(true)
+        .preserve_header_case(true)
+        .handshake(TokioIo::new(io))
+        .await
+        .map_err(|e| ProxyError::UpstreamDial(format!("upstream h1 handshake: {e}")))?;
+    spawn_upstream_conn(core, conn_ctx, conn);
+    Ok(UpstreamTransport::MitmH1(Arc::new(AsyncMutex::new(Some(
+        sender,
+    )))))
+}
+
+/// TCP + TLS (ALPN `h2`, `http/1.1`) to `authority` with the server hooks; returns the stream
+/// and the negotiated ALPN protocol.
+async fn tcp_upstream_tls(
+    core: &Arc<ProxyCore>,
+    conn_ctx: &Arc<ConnContext>,
+    authority: &str,
+    sni: &str,
+    proxy_url: Option<&url::Url>,
+) -> Result<(crate::upstream::BoxUpstreamIo, Option<Vec<u8>>), ProxyError> {
     let tcp = core.dial(proxy_url, authority).await?;
     let server_conn = Arc::new(ServerConn::new(
         authority.to_owned(),
@@ -587,22 +639,5 @@ pub(crate) async fn tcp_upstream(
     for addon in &addons {
         addon.tls_established_server(conn_ctx);
     }
-    if negotiated.as_deref() == Some(b"h2") {
-        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-            .handshake(TokioIo::new(io))
-            .await
-            .map_err(|e| ProxyError::UpstreamDial(format!("upstream h2 handshake: {e}")))?;
-        spawn_upstream_conn(core, conn_ctx, conn);
-        return Ok(UpstreamTransport::MitmH2(sender));
-    }
-    let (sender, conn) = hyper::client::conn::http1::Builder::new()
-        .title_case_headers(true)
-        .preserve_header_case(true)
-        .handshake(TokioIo::new(io))
-        .await
-        .map_err(|e| ProxyError::UpstreamDial(format!("upstream h1 handshake: {e}")))?;
-    spawn_upstream_conn(core, conn_ctx, conn);
-    Ok(UpstreamTransport::MitmH1(Arc::new(AsyncMutex::new(Some(
-        sender,
-    )))))
+    Ok((io, negotiated))
 }

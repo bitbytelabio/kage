@@ -960,6 +960,136 @@ async fn https_mitm_h1_h2_sniffing_passthrough_and_dead_connect() {
     origin_task.abort();
 }
 
+struct ServerGoneAddon {
+    gone: Arc<Notify>,
+}
+
+impl Addon for ServerGoneAddon {
+    fn server_disconnected(&self, _conn: &kage_engine::ConnContext) {
+        self.gone.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn https_mitm_h2_redials_after_upstream_goaway() {
+    let (origin_tls, _) = make_self_signed_origin_tls("goaway.test", &[b"h2"]);
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_acceptor = TlsAcceptor::from(origin_tls);
+    let accepted = Arc::new(AtomicUsize::new(0));
+
+    // Every origin connection serves one request, then closes gracefully (GOAWAY NO_ERROR).
+    let accepted_origin = Arc::clone(&accepted);
+    let origin_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = origin_listener.accept().await {
+            accepted_origin.fetch_add(1, Ordering::SeqCst);
+            let acceptor = origin_acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let served = Arc::new(Notify::new());
+                let served_svc = Arc::clone(&served);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let served = Arc::clone(&served_svc);
+                    async move {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        served.notify_one();
+                        let body = if body.is_empty() {
+                            Bytes::from_static(b"first")
+                        } else {
+                            body
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(200)
+                                .body(Full::new(body))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), svc);
+                tokio::pin!(conn);
+                tokio::select! {
+                    _ = conn.as_mut() => return,
+                    () = served.notified() => {}
+                }
+                conn.as_mut().graceful_shutdown();
+                let _ = conn.await;
+            });
+        }
+    });
+
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .unwrap();
+    let gone = Arc::new(Notify::new());
+    proxy.add_addon(Arc::new(ServerGoneAddon {
+        gone: Arc::clone(&gone),
+    }));
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let ca_pem = proxy.ca().root_cert_pem().into_bytes();
+
+    let (tunnel, head) = connect_tunnel(proxy_addr, &origin_addr.to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 200"));
+    let mut cfg = (*tls_client_config_for_ca_pem(&ca_pem)).clone();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("goaway.test").unwrap(), tunnel)
+        .await
+        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let r1 = sender
+        .send_request(
+            Request::builder()
+                .uri("https://goaway.test/first")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&b1[..], b"first");
+
+    tokio::time::timeout(Duration::from_secs(5), gone.notified())
+        .await
+        .expect("kage must see the upstream connection close");
+
+    let r2 = sender
+        .send_request(
+            Request::builder()
+                .method("POST")
+                .uri("https://goaway.test/second")
+                .body(Full::new(Bytes::from_static(b"replayed")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.status(),
+        StatusCode::OK,
+        "request after upstream GOAWAY must be resent on a fresh connection"
+    );
+    let b2 = r2.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&b2[..], b"replayed");
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}
+
 struct ThresholdAddon {
     response_hooks: Mutex<Vec<(String, bool, usize)>>,
     stream_mod_paths: Mutex<Vec<(String, bool)>>,

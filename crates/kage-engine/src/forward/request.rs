@@ -1,18 +1,22 @@
 //! Builds the flow request and the outgoing upstream request, and sends it on the chosen transport.
 
+use std::future::Future;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use http::uri::{Authority, PathAndQuery, Scheme};
 use http::{HeaderName, HeaderValue, Method, Request, Response, Uri, Version};
 use hyper::body::Body as HyperBody;
 use hyper_util::rt::TokioIo;
 use tokio_rustls::TlsConnector;
 
-use super::body::{HttpBody, RecvBody};
+use super::body::{HttpBody, RecvBody, full_body};
 use super::response::is_upstream_close;
-use super::{H1Slot, ProxyCore, UpstreamTransport};
+use super::{H1Slot, H2Upstream, HyperH2Sender, ProxyCore, UpstreamTransport};
 use crate::connection::{ConnContext, ServerConn};
-use crate::detect::{map_hyper_error, proto_string, uri_addr, uri_host_port, uri_hostname};
+use crate::detect::{
+    hyper_h2_unprocessed, map_hyper_error, proto_string, uri_addr, uri_host_port, uri_hostname,
+};
 use crate::error::ProxyError;
 use crate::flow::{FlowRequest, Headers};
 use crate::upstream::{
@@ -217,12 +221,51 @@ pub(super) fn build_outgoing_request(
     Ok(out_req)
 }
 
+/// A failed upstream send: the error, and whether the server cannot have processed the
+/// request (RFC 9113 §8.7), so it may be resent on another connection.
+pub(crate) struct SendFailure {
+    pub(crate) err: ProxyError,
+    pub(crate) unprocessed: bool,
+}
+
+/// Sends on the live HTTP/2 upstream; a request the server did not process is resent once on
+/// a redialed connection when its body is replayable.
+async fn send_h2<S, F, Fut>(
+    up: &H2Upstream<S>,
+    flow_req: &FlowRequest,
+    req: Request<HttpBody>,
+    replay: Option<Bytes>,
+    send: F,
+) -> Result<Response<RecvBody>, ProxyError>
+where
+    S: Clone,
+    F: Fn(S, Request<HttpBody>) -> Fut,
+    Fut: Future<Output = Result<Response<RecvBody>, SendFailure>>,
+{
+    let (generation, sender) = up.current().await;
+    let failure = match send(sender, req).await {
+        Ok(resp) => return Ok(resp),
+        Err(f) => f,
+    };
+    let Some(body) = replay.filter(|_| failure.unprocessed) else {
+        return Err(failure.err);
+    };
+    tracing::debug!(err = %failure.err, "upstream h2 did not process the request, redialing");
+    let sender = up.redial(generation).await?;
+    // Rebuilt from the flow request only on retry, so the first send needs no header clone.
+    let req = build_outgoing_request(flow_req, full_body(body), Version::HTTP_2)?;
+    send(sender, req).await.map_err(|f| f.err)
+}
+
+/// `replay` is the request body when it was fully buffered, so a request the server did not
+/// process can be resent on a redialed HTTP/2 connection.
 pub(super) async fn send_on_transport(
     core: &Arc<ProxyCore>,
     conn_ctx: &Arc<ConnContext>,
     transport: &UpstreamTransport,
     flow_req: &FlowRequest,
     outgoing_req: Request<HttpBody>,
+    replay: Option<Bytes>,
 ) -> Result<Response<RecvBody>, ProxyError> {
     let is_head = flow_req.method.eq_ignore_ascii_case("HEAD");
     let resp = match transport {
@@ -235,15 +278,42 @@ pub(super) async fn send_on_transport(
                 .map_err(|e| ProxyError::UpstreamDial(format!("http/3 upstream: {e}")));
         }
         #[cfg(feature = "browser-fingerprint")]
-        UpstreamTransport::MitmH2Mirror(sender) => {
-            return crate::fingerprint::h2client::send_request(sender, outgoing_req).await;
+        UpstreamTransport::MitmH2Mirror(up) => {
+            return send_h2(
+                up,
+                flow_req,
+                outgoing_req,
+                replay,
+                crate::fingerprint::h2client::send_request,
+            )
+            .await;
         }
-        UpstreamTransport::MitmH2(sender) => {
-            let mut s = sender.clone();
-            s.ready().await.map_err(|e| map_hyper_error(&e, is_head))?;
-            s.send_request(outgoing_req)
-                .await
-                .map_err(|e| map_hyper_error(&e, is_head))
+        UpstreamTransport::MitmH2(up) => {
+            return send_h2(
+                up,
+                flow_req,
+                outgoing_req,
+                replay,
+                |mut s: HyperH2Sender, req| async move {
+                    s.ready().await.map_err(|e| SendFailure {
+                        unprocessed: true,
+                        err: map_hyper_error(&e, is_head),
+                    })?;
+                    s.try_send_request(req)
+                        .await
+                        .map(|r| r.map(RecvBody::Hyper))
+                        .map_err(|mut e| {
+                            // hyper hands the request back only when it never sent it.
+                            let returned = e.take_message().is_some();
+                            let e = e.into_error();
+                            SendFailure {
+                                unprocessed: returned || hyper_h2_unprocessed(&e),
+                                err: map_hyper_error(&e, is_head),
+                            }
+                        })
+                },
+            )
+            .await;
         }
         UpstreamTransport::MitmH1(slot) => {
             let mut guard = slot.lock().await;

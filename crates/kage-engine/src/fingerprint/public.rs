@@ -131,7 +131,9 @@ pub async fn fingerprinted_h2_send(
         .map_err(|e| crate::detect::map_h2_error(&e))?;
     let driver = tokio::spawn(conn);
     let req = req.map(crate::forward::full_body);
-    let resp = super::h2client::send_request(&sender, req).await;
+    let resp = super::h2client::send_request(sender.clone(), req)
+        .await
+        .map_err(|f| f.err);
     let result = async {
         let (parts, mut body) = resp?.into_parts();
         let mut data = Vec::new();

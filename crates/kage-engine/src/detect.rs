@@ -235,6 +235,28 @@ pub(crate) fn map_h2_error(err: &http2::Error) -> ProxyError {
     ProxyError::Http2(err.to_string())
 }
 
+/// Whether an `http2` error on an opened stream proves the server never processed the request
+/// (RFC 9113 §8.7): a GOAWAY that excluded the stream, or `REFUSED_STREAM`.
+#[cfg(feature = "browser-fingerprint")]
+pub(crate) fn h2_unprocessed(err: &http2::Error) -> bool {
+    err.is_remote() && (err.is_go_away() || err.reason() == Some(http2::Reason::REFUSED_STREAM))
+}
+
+/// [`h2_unprocessed`] for hyper's HTTP/2 client: the `h2` error in the source chain.
+// Not `is_canceled()`: hyper also cancels a request whose stream may already be on the wire
+// when a graceful GOAWAY arrives; requests it never sent come back via `TrySendError`.
+pub(crate) fn hyper_h2_unprocessed(err: &hyper::Error) -> bool {
+    let mut cur = err.source();
+    while let Some(e) = cur {
+        if let Some(h2) = e.downcast_ref::<h2::Error>() {
+            return h2.is_remote()
+                && (h2.is_go_away() || h2.reason() == Some(h2::Reason::REFUSED_STREAM));
+        }
+        cur = e.source();
+    }
+    false
+}
+
 /// Sniffs a `Content-Type` for a body that arrived without one: file signatures and HTML/XML
 /// markup via `infer`, then `text/plain` for UTF-8 text, else `application/octet-stream`.
 pub fn detect_content_type(data: &[u8]) -> &'static str {
