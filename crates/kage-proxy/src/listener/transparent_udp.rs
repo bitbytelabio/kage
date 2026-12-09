@@ -283,7 +283,7 @@ mod imp {
             if dst.ip().is_unspecified()
                 || dst.port() == 0
                 || crate::listener::transparent::is_self_redirect(
-                    std::net::IpAddr::V4(*dst.ip()),
+                    *dst.ip(),
                     i32::from(dst.port()),
                     SocketAddr::V4(bound),
                 )
