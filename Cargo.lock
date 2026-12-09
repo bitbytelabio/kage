@@ -1942,7 +1942,7 @@ dependencies = [
 
 [[package]]
 name = "kage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1965,7 +1965,7 @@ dependencies = [
 
 [[package]]
 name = "kage-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "kage-diff"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "regex",
  "serde",
@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "kage-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "kage-hook"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "form_urlencoded",
@@ -2068,11 +2068,11 @@ dependencies = [
 
 [[package]]
 name = "kage-http"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "kage-intruder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "form_urlencoded",
@@ -2104,7 +2104,7 @@ dependencies = [
 
 [[package]]
 name = "kage-oast"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "kage-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -2183,7 +2183,7 @@ dependencies = [
 
 [[package]]
 name = "kage-quic"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "kage-rewrite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "kage-scan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kage-hook",
  "regex",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "kage-scope"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "kage-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cookie",
  "regex",
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "kage-wire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brotli-decompressor",
  "bytes",
