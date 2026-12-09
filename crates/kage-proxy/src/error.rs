@@ -126,6 +126,8 @@ pub enum Error {
     TransparentTcp(#[from] TransparentTcpError),
     #[error(transparent)]
     TransparentUdp(#[from] TransparentUdpError),
+    #[error(transparent)]
+    WireGuard(#[from] WireGuardError),
 
     #[error(transparent)]
     Cleanup(#[from] CleanupError),
@@ -384,6 +386,30 @@ fn chain(e: &reqwest::Error) -> impl fmt::Display + '_ {
         }
         f.write_str(&msg)
     })
+}
+
+/// WireGuard listener, key file or peer failure.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WireGuardError {
+    #[error("listen WireGuard on {addr}: {source}")]
+    Bind { addr: String, source: io::Error },
+    #[error("WireGuard listener already running on {addr}")]
+    AlreadyRunning { addr: SocketAddr },
+    #[error("WireGuard peer name {name:?} must be 1-64 characters of [A-Za-z0-9._-]")]
+    InvalidPeerName { name: String },
+    #[error("WireGuard peer {name:?} already exists")]
+    PeerExists { name: String },
+    #[error("WireGuard peer {name:?} not found")]
+    PeerNotFound { name: String },
+    #[error("WireGuard address pool 10.66.0.2-10.66.0.254 is exhausted")]
+    PeerLimit,
+    #[error("WireGuard key file {}: {reason}", path.display())]
+    KeyFile { path: PathBuf, reason: String },
+    #[error("generate WireGuard key: {0}")]
+    KeyGen(getrandom::Error),
+    #[error("WireGuard netstack: {0}")]
+    Netstack(io::Error),
 }
 
 /// Transparent UDP inbound failure.

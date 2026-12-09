@@ -3309,3 +3309,273 @@ async fn replay_persona_refresh_retries_once() {
     server.abort();
     tr.close().expect("close");
 }
+
+/// A WireGuard device: boringtun session plus a UDP socket connected to the listener.
+struct WgClient {
+    tunn: boringtun::noise::Tunn,
+    sock: UdpSocket,
+}
+
+const WG_CLIENT_IP: [u8; 4] = [10, 66, 0, 2];
+
+impl WgClient {
+    /// Encrypts one IP packet (a handshake initiation first, the packet queued behind it).
+    async fn send(&mut self, packet: &[u8]) {
+        let mut out = vec![0u8; packet.len() + 148];
+        if let boringtun::noise::TunnResult::WriteToNetwork(b) =
+            self.tunn.encapsulate(packet, &mut out)
+        {
+            self.sock.send(b).await.expect("wg send");
+        }
+    }
+
+    /// The next decrypted IP packet; handshake replies and queued packets are flushed on the way.
+    async fn recv(&mut self) -> Vec<u8> {
+        use boringtun::noise::TunnResult;
+        let mut rbuf = vec![0u8; 65_535];
+        let mut out = vec![0u8; 65_535 + 32];
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                let n = self.sock.recv(&mut rbuf).await.expect("wg recv");
+                match self.tunn.decapsulate(None, &rbuf[..n], &mut out) {
+                    TunnResult::WriteToNetwork(b) => {
+                        self.sock.send(b).await.expect("wg send");
+                        while let TunnResult::WriteToNetwork(b) =
+                            self.tunn.decapsulate(None, &[], &mut out)
+                        {
+                            self.sock.send(b).await.expect("wg send");
+                        }
+                    }
+                    TunnResult::WriteToTunnelV4(p, _) => return p.to_vec(),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("WireGuard reply in time")
+    }
+
+    /// The next UDP datagram from `from` to the client's `port`.
+    async fn recv_udp(&mut self, from: SocketAddrV4, port: u16) -> Vec<u8> {
+        loop {
+            let p = self.recv().await;
+            let sliced = etherparse::SlicedPacket::from_ip(&p).expect("parse IP");
+            let (Some(etherparse::NetSlice::Ipv4(ip)), Some(etherparse::TransportSlice::Udp(udp))) =
+                (&sliced.net, &sliced.transport)
+            else {
+                continue;
+            };
+            let src = SocketAddrV4::new(ip.header().source_addr(), udp.source_port());
+            if src == from && udp.destination_port() == port {
+                assert_eq!(ip.header().destination_addr(), Ipv4Addr::from(WG_CLIENT_IP));
+                return udp.payload().to_vec();
+            }
+        }
+    }
+
+    async fn send_udp(&mut self, port: u16, dst: SocketAddrV4, payload: &[u8]) {
+        let b = etherparse::PacketBuilder::ipv4(WG_CLIENT_IP, dst.ip().octets(), 64)
+            .udp(port, dst.port());
+        let mut pkt = Vec::with_capacity(b.size(payload.len()));
+        b.write(&mut pkt, payload).expect("build UDP packet");
+        self.send(&pkt).await;
+    }
+
+    async fn send_tcp(
+        &mut self,
+        port: u16,
+        dst: SocketAddrV4,
+        seq: u32,
+        flags: impl FnOnce(etherparse::PacketBuilderStep<etherparse::TcpHeader>)
+            -> etherparse::PacketBuilderStep<etherparse::TcpHeader>,
+        payload: &[u8],
+    ) {
+        let b = flags(
+            etherparse::PacketBuilder::ipv4(WG_CLIENT_IP, dst.ip().octets(), 64)
+                .tcp(port, dst.port(), seq, 65535),
+        );
+        let mut pkt = Vec::with_capacity(b.size(payload.len()));
+        b.write(&mut pkt, payload).expect("build TCP packet");
+        self.send(&pkt).await;
+    }
+
+    /// The next TCP segment from `from` to the client's `port`: (seq, syn, fin, payload).
+    async fn recv_tcp(&mut self, from: SocketAddrV4, port: u16) -> (u32, bool, bool, Vec<u8>) {
+        loop {
+            let p = self.recv().await;
+            let sliced = etherparse::SlicedPacket::from_ip(&p).expect("parse IP");
+            let (Some(etherparse::NetSlice::Ipv4(ip)), Some(etherparse::TransportSlice::Tcp(tcp))) =
+                (&sliced.net, &sliced.transport)
+            else {
+                continue;
+            };
+            let src = SocketAddrV4::new(ip.header().source_addr(), tcp.source_port());
+            if src == from && tcp.destination_port() == port {
+                return (tcp.sequence_number(), tcp.syn(), tcp.fin(), tcp.payload().to_vec());
+            }
+        }
+    }
+
+    /// Opens a TCP connection from `port` to `dst` by hand, sends `request` and returns what
+    /// the server sent once it contains `until`; every data segment is acknowledged.
+    async fn tcp_exchange(
+        &mut self,
+        port: u16,
+        dst: SocketAddrV4,
+        request: &[u8],
+        until: &str,
+    ) -> String {
+        let iss = 1000u32;
+        self.send_tcp(port, dst, iss, |b| b.syn(), &[]).await;
+        let server_seq = loop {
+            let (seq, syn, _, _) = self.recv_tcp(dst, port).await;
+            if syn {
+                break seq;
+            }
+        };
+        let mut next = server_seq.wrapping_add(1);
+        let seq = iss + 1;
+        self.send_tcp(port, dst, seq, |b| b.ack(next), &[]).await;
+        self.send_tcp(port, dst, seq, |b| b.psh().ack(next), request)
+            .await;
+        let seq = seq + request.len() as u32;
+        let mut got = Vec::new();
+        while !String::from_utf8_lossy(&got).contains(until) {
+            let (s, _, fin, payload) = self.recv_tcp(dst, port).await;
+            if s == next {
+                next = next.wrapping_add(payload.len() as u32);
+                got.extend_from_slice(&payload);
+                if fin {
+                    next = next.wrapping_add(1);
+                }
+            }
+            self.send_tcp(port, dst, seq, |b| b.ack(next), &[]).await;
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    }
+}
+
+fn wg_config_key(config: &str, field: &str) -> String {
+    config
+        .lines()
+        .find_map(|l| l.strip_prefix(field))
+        .unwrap_or_else(|| panic!("{field} in client config:\n{config}"))
+        .trim()
+        .to_owned()
+}
+
+fn wg_secret(b64: &str) -> [u8; 32] {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .expect("base64 key")
+        .try_into()
+        .expect("32-byte key")
+}
+
+#[tokio::test]
+async fn wireguard_peer_tunnels_tcp_udp_and_dns() {
+    let tmp = TempDir::new("wireguard");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = spawn_echo_origin(false).await;
+
+    let echo = UdpSocket::bind("127.0.0.1:0").await.expect("bind UDP echo");
+    let SocketAddr::V4(echo_addr) = echo.local_addr().expect("echo addr") else {
+        unreachable!("bound to IPv4");
+    };
+    let echo_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_535];
+        while let Ok((n, from)) = echo.recv_from(&mut buf).await {
+            let _ = echo.send_to(&buf[..n], from).await;
+        }
+    });
+
+    let peer = tr.add_wireguard_peer("phone-1").expect("add peer");
+    assert_eq!(peer.address, Ipv4Addr::from(WG_CLIENT_IP));
+    let bound = tr
+        .start_wireguard(kage_proxy::WireGuardConfig {
+            addr: "127.0.0.1:0".into(),
+            dns_upstream: Some(SocketAddr::V4(echo_addr)),
+            ..Default::default()
+        })
+        .await
+        .expect("start WireGuard");
+    assert_eq!(tr.wireguard_addr(), bound);
+
+    let config = tr
+        .wireguard_client_config("phone-1", &bound)
+        .expect("client config");
+    let client_secret = wg_secret(&wg_config_key(&config, "PrivateKey = "));
+    let server_public = wg_secret(&wg_config_key(&config, "PublicKey = "));
+    let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+    sock.connect(&bound).await.expect("connect client");
+    let mut wg = WgClient {
+        tunn: boringtun::noise::Tunn::new(
+            boringtun::x25519::StaticSecret::from(client_secret),
+            boringtun::x25519::PublicKey::from(server_public),
+            None,
+            None,
+            1,
+            None,
+        ),
+        sock,
+    };
+
+    // DNS to the tunnel address reaches the upstream resolver (here: the echo server).
+    let dns = SocketAddrV4::new(Ipv4Addr::new(10, 66, 0, 1), 53);
+    wg.send_udp(5353, dns, b"dns-probe").await;
+    assert_eq!(wg.recv_udp(dns, 5353).await, b"dns-probe");
+
+    // Other UDP is relayed to its destination.
+    wg.send_udp(5354, echo_addr, b"udp-probe").await;
+    assert_eq!(wg.recv_udp(echo_addr, 5354).await, b"udp-probe");
+
+    // TCP goes through the MITM proxy and is tagged with the peer name.
+    let SocketAddr::V4(origin) = origin else {
+        unreachable!("origin bound to IPv4");
+    };
+    let req = format!("GET /wg HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n");
+    let resp = wg
+        .tcp_exchange(40000, origin, req.as_bytes(), "path=/wg")
+        .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let rows = wait_exchanges(&tr, 1).await;
+    assert_eq!(rows[0].tag, "phone-1");
+    assert!(rows[0].url.contains("/wg"), "{}", rows[0].url);
+
+    // The CA onboarding page answers inside the tunnel.
+    let onboard = SocketAddrV4::new(Ipv4Addr::new(10, 66, 0, 1), 80);
+    let resp = wg
+        .tcp_exchange(
+            40001,
+            onboard,
+            b"GET /ca.pem HTTP/1.1\r\nHost: 10.66.0.1\r\n\r\n",
+            "-----END CERTIFICATE-----",
+        )
+        .await;
+    assert!(resp.contains("-----BEGIN CERTIFICATE-----"), "{resp}");
+
+    let status = tr.wireguard_status().expect("status");
+    assert!(status.running);
+    assert_eq!(status.peers.len(), 1);
+    assert!(status.peers[0].rx_bytes > 0, "{:?}", status.peers[0]);
+    assert!(status.peers[0].last_handshake_secs.is_some());
+
+    // Stopping frees the port for a restart.
+    assert!(tr.stop_wireguard().await);
+    assert!(!tr.stop_wireguard().await);
+    assert_eq!(tr.wireguard_addr(), "");
+    let again = tr
+        .start_wireguard(kage_proxy::WireGuardConfig {
+            addr: bound.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("restart on the same port");
+    assert_eq!(again, bound);
+
+    echo_task.abort();
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}

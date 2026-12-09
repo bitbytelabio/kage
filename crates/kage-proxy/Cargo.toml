@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
-description = "kage proxy: MITM recording, SQLite/FTS5 history, blobs, HAR, archive, intercept, rewrite and tamper hooks, Repeater, SOCKS5 and transparent TCP listeners"
+description = "kage proxy: MITM recording, SQLite/FTS5 history, blobs, HAR, archive, intercept, rewrite and tamper hooks, Repeater, SOCKS5, transparent TCP/UDP and WireGuard listeners"
 
 [features]
 # Upstream connections mirror the client's TLS/HTTP-2 fingerprint (see kage-engine).
@@ -14,12 +14,13 @@ browser-fingerprint = ["kage-engine/browser-fingerprint"]
 [dependencies]
 arc-swap = { workspace = true }
 base64 = { workspace = true }
+boringtun = { workspace = true }
 brotli-decompressor = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 flate2 = { workspace = true }
 form_urlencoded = { workspace = true }
-futures-util = { workspace = true }
+futures-util = { workspace = true, features = ["sink"] }
 getrandom = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
@@ -33,6 +34,7 @@ kage-rewrite = { workspace = true }
 kage-scope = { workspace = true }
 kage-session = { workspace = true }
 kage-wire = { workspace = true }
+netstack-smoltcp = { workspace = true }
 pem = { workspace = true }
 percent-encoding = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
@@ -59,6 +61,7 @@ zstd = { workspace = true }
 nix = { workspace = true, features = ["net", "socket", "uio"] }
 
 [dev-dependencies]
+etherparse = { workspace = true }
 kage-quic = { workspace = true, features = ["testing"] }
 
 [lints]

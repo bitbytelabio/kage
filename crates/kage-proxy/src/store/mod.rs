@@ -4,7 +4,7 @@
 pub(crate) mod cleanup;
 pub(crate) mod evidence;
 pub(crate) mod fts_queue;
-mod perms;
+pub(crate) mod perms;
 mod query;
 mod schema;
 pub(crate) mod sqlite_pool;
@@ -74,7 +74,7 @@ const PASS_WARNED_CAP: usize = 4096;
 
 /// Core Traffic subsystem: owns the MITM proxy (`kage-engine`), SQLite index, blob store,
 /// rewrite rules, tamper hooks, background FTS queue, snapshot sweeper, and optional
-/// SOCKS5 / transparent TCP listeners.
+/// SOCKS5 / transparent / WireGuard listeners.
 pub struct Traffic {
     pub(crate) dir: PathBuf,
     pub(crate) addr: String,
@@ -101,6 +101,9 @@ pub struct Traffic {
     pub(crate) quic_reverse: Mutex<Option<Arc<crate::listener::quic_reverse::QuicReverseServer>>>,
     pub(crate) transparent_udp:
         Mutex<Option<Arc<crate::listener::transparent_udp::TransparentUdpServer>>>,
+    pub(crate) wireguard: Mutex<Option<Arc<crate::listener::wireguard::WireGuardServer>>>,
+    /// Serialises read-modify-write of the WireGuard key file.
+    pub(crate) wireguard_keys: Mutex<()>,
     pub(crate) pacer: Arc<dyn Pacer>,
     pub(crate) intercept: Arc<Intercept>,
     pub(crate) events: tokio::sync::broadcast::Sender<ExchangeEvent>,
@@ -223,6 +226,8 @@ impl Traffic {
             transparent: Mutex::new(None),
             quic_reverse: Mutex::new(None),
             transparent_udp: Mutex::new(None),
+            wireguard: Mutex::new(None),
+            wireguard_keys: Mutex::new(()),
             pacer: Arc::clone(&pacer),
             intercept: Arc::clone(&intercept),
             events,
@@ -365,7 +370,7 @@ impl Traffic {
         self.tamper_hooks.load_full()
     }
 
-    /// Shuts down proxy, optional SOCKS5/transparent listeners, sweeper, background reaping,
+    /// Shuts down proxy, optional SOCKS5/transparent/WireGuard listeners, sweeper, background reaping,
     /// FTS queue, and SQLite pool cleanly.
     pub fn close(&self) -> Result<()> {
         {
@@ -403,6 +408,15 @@ impl Traffic {
             .take()
         {
             u.close();
+        }
+        if let Some(w) = self
+            .wireguard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            // Aborted tasks release the socket on their own; nothing to wait for here.
+            drop(w.close());
         }
         let handles: Vec<JoinHandle<()>> =
             std::mem::take(&mut *self.reaping.lock().unwrap_or_else(|e| e.into_inner()));

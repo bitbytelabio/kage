@@ -94,6 +94,12 @@ struct ProxyArgs {
     /// https origin URL, recording every exchange.
     #[arg(long, value_name = "LISTEN=URL")]
     quic_reverse: Option<String>,
+    /// Also listen for WireGuard clients (phones) on this UDP address; prints each peer's client config.
+    #[arg(long, value_name = "ADDR")]
+    wireguard: Option<String>,
+    /// Host[:port] devices dial for --wireguard (default: the bound address).
+    #[arg(long, requires = "wireguard")]
+    wireguard_endpoint: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -244,6 +250,26 @@ async fn proxy(data: &Path, args: ProxyArgs) -> CliResult {
             .await?;
         eprintln!("QUIC reverse listening on {bound} → {url}");
     }
+    if let Some(addr) = args.wireguard {
+        let bound = tr
+            .start_wireguard(kage_proxy::WireGuardConfig {
+                addr,
+                ..kage_proxy::WireGuardConfig::default()
+            })
+            .await?;
+        if tr.wireguard_status()?.peers.is_empty() {
+            tr.add_wireguard_peer("device-1")?;
+        }
+        eprintln!("WireGuard listening on {bound}");
+        let endpoint = wireguard_endpoint(args.wireguard_endpoint.as_deref(), &bound);
+        let rule = "-".repeat(60);
+        for peer in tr.wireguard_status()?.peers {
+            let name = &peer.peer.name;
+            eprintln!("{rule}\nWireGuard peer {name}:\n");
+            eprint!("{}", tr.wireguard_client_config(name, &endpoint)?);
+            eprintln!("{rule}");
+        }
+    }
     eprintln!("listening on {}", tr.proxy_addr());
     let serve = Arc::clone(&tr);
     let res = tokio::select! {
@@ -252,6 +278,25 @@ async fn proxy(data: &Path, args: ProxyArgs) -> CliResult {
     };
     tr.close()?;
     res
+}
+
+/// The `Endpoint` of the printed WireGuard configs: `flag` with the bound port added when it
+/// names none, else the bound address itself.
+fn wireguard_endpoint(flag: Option<&str>, bound: &str) -> String {
+    let Some(host) = flag.map(str::trim).filter(|h| !h.is_empty()) else {
+        return bound.to_owned();
+    };
+    let port = bound.rsplit_once(':').map_or("51820", |(_, p)| p);
+    if host.parse::<std::net::SocketAddr>().is_ok() {
+        return host.to_owned();
+    }
+    if let Ok(v6) = host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>() {
+        return format!("[{v6}]:{port}");
+    }
+    match host.rsplit_once(':') {
+        Some((_, p)) if p.parse::<u16>().is_ok() => host.to_owned(),
+        _ => format!("{host}:{port}"),
+    }
 }
 
 fn har(data: &Path, cmd: HarCmd) -> CliResult {

@@ -145,7 +145,7 @@ mod imp {
     use std::time::Instant;
 
     use bytes::Bytes;
-    use kage_engine::{Headers, QuicClientIo, QuicOutcome, QuicResolveFn};
+    use kage_engine::{Headers, QuicClientIo, QuicOutcome};
     use nix::sys::socket::{
         AddressFamily, ControlMessageOwned, MsgFlags, SockFlag, SockType, SockaddrIn, bind,
         connect, recvmsg, setsockopt, socket, sockopt,
@@ -155,8 +155,7 @@ mod imp {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::listener::quic_reverse::relay_opaque;
-    use crate::net::DialError;
+    use crate::listener::quic_reverse::{flow_resolver, relay_opaque};
 
     /// A UDP socket with `IP_TRANSPARENT` bound to `local`, optionally connected to `peer`.
     fn transparent_socket(
@@ -322,7 +321,7 @@ mod imp {
             let reply: Arc<dyn Fn(Bytes) + Send + Sync> = Arc::new(move |b| {
                 let _ = reply_sock.try_send(&b);
             });
-            let resolve = resolver(&cfg, &resolver_proxy, dst);
+            let resolve = flow_resolver(cfg.dial_context_udp.as_ref(), &resolver_proxy, dst);
             let proxy = if quic { proxy.clone() } else { None };
             let flows = Arc::clone(&flows);
             let idle = cfg.idle_timeout;
@@ -357,31 +356,5 @@ mod imp {
                 lock(&flows).remove(&key);
             });
         }
-    }
-
-    /// Where a flow to `dst` may go: the configured resolver, else the proxy's UDP resolver.
-    fn resolver(
-        cfg: &TransparentUdpConfig,
-        proxy: &kage_engine::Proxy,
-        dst: SocketAddrV4,
-    ) -> QuicResolveFn {
-        let Some(f) = cfg.dial_context_udp.clone() else {
-            return proxy.udp_resolver(dst.to_string());
-        };
-        Arc::new(move || {
-            let f = Arc::clone(&f);
-            Box::pin(async move {
-                match f(crate::net::CancellationToken::new(), dst.to_string()).await {
-                    Ok(addr) => Ok(vec![SocketAddr::V4(addr)]),
-                    Err(DialError::Blocked(message)) => Err(kage_engine::ProxyError::Blocked {
-                        code: String::new(),
-                        message,
-                    }),
-                    Err(err) => Err(kage_engine::ProxyError::UpstreamDial(format!(
-                        "dial udp {dst}: {err}"
-                    ))),
-                }
-            })
-        })
     }
 }

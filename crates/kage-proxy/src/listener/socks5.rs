@@ -718,12 +718,13 @@ pub(crate) fn mitm_proxy(t: &Weak<Traffic>, mitm: bool) -> Option<Arc<kage_engin
 }
 
 /// A front end's client connection and the upstream it dialed for it.
-pub(crate) struct Tunnel {
-    pub(crate) client: TcpStream,
+pub(crate) struct Tunnel<C> {
+    pub(crate) client: C,
     pub(crate) remote: SocketAddr,
-    /// `host:port` the client asked for (SOCKS5) or was headed to (transparent).
+    /// `host:port` the client asked for (SOCKS5) or was headed to (transparent, WireGuard).
     pub(crate) authority: String,
-    /// Headers the MITM proxy's addons see on the tunnel's CONNECT (SOCKS5 credentials).
+    /// Headers the MITM proxy's addons see on the tunnel's CONNECT (SOCKS5 credentials, the
+    /// WireGuard peer tag).
     pub(crate) connect_headers: Headers,
     pub(crate) upstream: BoxConn,
     /// Dials `authority` again the way `upstream` was dialed.
@@ -734,11 +735,14 @@ pub(crate) struct Tunnel {
 /// everything, without one) and returns its client→server and server→client captures. `None`
 /// when the proxy served it as HTTP(S): the exchanges are recorded. A served tunnel ends once
 /// no byte moved for the relay's idle timeout.
-pub(crate) async fn tunnel_or_relay(
+pub(crate) async fn tunnel_or_relay<C>(
     proxy: Option<Arc<kage_engine::Proxy>>,
-    tunnel: Tunnel,
+    tunnel: Tunnel<C>,
     relay: Relay,
-) -> Option<(LimitedCapture, LimitedCapture)> {
+) -> Option<(LimitedCapture, LimitedCapture)>
+where
+    C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
     let Some(proxy) = proxy else {
         return Some(relay_pair(tunnel.client, tunnel.upstream, relay).await);
     };

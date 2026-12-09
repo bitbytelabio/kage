@@ -877,7 +877,7 @@ fn sanitize(s: &str) -> String {
 fn store_dir(name: &str) -> bool {
     matches!(
         name.to_lowercase().as_str(),
-        "_index" | "_blobs" | "_ca" | "_delete_staging"
+        "_index" | "_blobs" | "_ca" | "_delete_staging" | "_wireguard"
     )
 }
 

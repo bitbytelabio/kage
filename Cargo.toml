@@ -36,6 +36,8 @@ rsa = "0.10"
 aws-lc-rs = "1.19"
 base64 = "0.23"
 bytes = "1"
+# Userspace WireGuard (kage-proxy WireGuard listener).
+boringtun = { version = "0.7.1", default-features = false }
 chrono = "0.4"
 flate2 = "1.1"
 form_urlencoded = "1.2.3"
@@ -48,10 +50,12 @@ http-body = "1"
 http-body-util = "0.1"
 hyper = "1.13"
 hyper-util = "0.1"
+etherparse = "0.16"
 idna = "1.1"
 infer = "0.19"
 loona-hpack = "0.4.3"
 nix = { version = "0.32", default-features = false }
+netstack-smoltcp = "0.2.5"
 pem = "3"
 # QUIC transport for HTTP/3 (kage-quic). Crypto is pluggable: rustls for raw sends, BoringSSL
 # (btls) for browser-fingerprinted upstreams.

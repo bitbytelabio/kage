@@ -3,18 +3,19 @@
 //! HTTP/3 is relayed to the target unchanged).
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use kage_engine::{Headers, QuicClientIo, QuicOutcome};
+use kage_engine::{Headers, QuicClientIo, QuicOutcome, QuicResolveFn};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::socks5::normalize_bind_addr;
 use crate::error::{Error, Result};
+use crate::net::{DialError, Udp4ResolverFn};
 use crate::store::Traffic;
 
 /// A client session without datagrams for this long is dropped.
@@ -216,4 +217,31 @@ pub(crate) async fn relay_opaque(
             () = tokio::time::sleep(idle) => return,
         }
     }
+}
+
+/// Where a UDP flow to `dst` may go: the configured resolver `dial` (its gate maps to
+/// [`kage_engine::ProxyError::Blocked`]), else the proxy's UDP resolver.
+pub(crate) fn flow_resolver(
+    dial: Option<&Udp4ResolverFn>,
+    proxy: &kage_engine::Proxy,
+    dst: SocketAddrV4,
+) -> QuicResolveFn {
+    let Some(f) = dial.cloned() else {
+        return proxy.udp_resolver(dst.to_string());
+    };
+    Arc::new(move || {
+        let f = Arc::clone(&f);
+        Box::pin(async move {
+            match f(crate::net::CancellationToken::new(), dst.to_string()).await {
+                Ok(addr) => Ok(vec![SocketAddr::V4(addr)]),
+                Err(DialError::Blocked(message)) => Err(kage_engine::ProxyError::Blocked {
+                    code: String::new(),
+                    message,
+                }),
+                Err(err) => Err(kage_engine::ProxyError::UpstreamDial(format!(
+                    "dial udp {dst}: {err}"
+                ))),
+            }
+        })
+    })
 }

@@ -198,6 +198,20 @@ impl TransparentServer {
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
+
+    /// Dials the original destination through the egress governor.
+    async fn dial(&self, target_addr: &str) -> Option<BoxConn> {
+        let dial_fn = self.cfg.dial_context.clone().unwrap_or_else(direct_dialer);
+        dial_governed(
+            self.pacer.as_ref(),
+            &dial_fn,
+            self.cfg.pace_timeout,
+            self.cfg.dial_timeout,
+            self.subscribe_stop(),
+            target_addr,
+        )
+        .await
+    }
 }
 
 impl Traffic {
@@ -338,7 +352,7 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
 
     let host = orig_ip.to_string();
     let target_addr = join_host_port(&host, &orig_port.to_string());
-    let Some(upstream) = dial_transparent_target(&srv, &target_addr).await else {
+    let Some(upstream) = srv.dial(&target_addr).await else {
         return;
     };
 
@@ -359,7 +373,7 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
             let srv = Arc::clone(&srv);
             let target = target_addr.clone();
             Box::pin(async move {
-                dial_transparent_target(&srv, &target)
+                srv.dial(&target)
                     .await
                     .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
                     .ok_or_else(|| {
@@ -404,23 +418,28 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     }
 }
 
-/// Dials the original destination through the egress governor; `None` when the dial failed
-/// or the listener stopped.
-async fn dial_transparent_target(srv: &TransparentServer, target_addr: &str) -> Option<BoxConn> {
-    let mut stop_rx = srv.subscribe_stop();
+/// Dials `target_addr` through the egress governor; `None` when the dial failed or `stop_rx`
+/// signalled a stop.
+pub(crate) async fn dial_governed(
+    pacer: &dyn Pacer,
+    dial_fn: &DialFn,
+    pace_timeout: Duration,
+    dial_timeout: Duration,
+    mut stop_rx: watch::Receiver<bool>,
+    target_addr: &str,
+) -> Option<BoxConn> {
     if *stop_rx.borrow() {
         return None;
     }
     let cancel = CancellationToken::new();
-    let pace_key = addr_host_key(srv.pacer.as_ref(), "tcp", target_addr);
-    let dial_fn = srv.cfg.dial_context.clone().unwrap_or_else(direct_dialer);
+    let pace_key = addr_host_key(pacer, "tcp", target_addr);
     let fut = governed_dial(
-        srv.pacer.as_ref(),
+        pacer,
         &cancel,
         &pace_key,
-        srv.cfg.pace_timeout,
-        &dial_fn,
-        srv.cfg.dial_timeout,
+        pace_timeout,
+        dial_fn,
+        dial_timeout,
         target_addr.to_owned(),
     );
     tokio::select! {

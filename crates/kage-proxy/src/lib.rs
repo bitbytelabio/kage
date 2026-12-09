@@ -1,5 +1,5 @@
-//! Burp-style proxy: the MITM proxy (`kage-engine`, ADR-018, ADR-034), SOCKS5 and transparent
-//! listeners, the SQLite exchange history with its blob store, intercept, rewrite rules, tamper
+//! Burp-style proxy: the MITM proxy (`kage-engine`, ADR-018, ADR-034), SOCKS5, transparent and
+//! WireGuard listeners, the SQLite exchange history with its blob store, intercept, rewrite rules, tamper
 //! hooks (`kage-hook`, `kage-rewrite`), HAR import/export and the Repeater. Dialing and pacing
 //! are injected by the embedder ([`DialFn`], [`Pacer`]).
 
@@ -24,7 +24,7 @@ pub use encoding::{decode_body, index_body};
 pub use error::{
     BoxError, CleanupError, Error, HarError, HookError, InvalidReplay, ProxyUrlError,
     RawCaptureError, RecordError, RecordStep, ReplayError, ReplayFailure, Result,
-    TransparentTcpError, TransparentUdpError,
+    TransparentTcpError, TransparentUdpError, WireGuardError,
 };
 pub use export::archive::{ArchiveExchange, ArchiveSnapshot};
 pub use export::har::{
@@ -51,6 +51,10 @@ pub use listener::socks5::{
     DEFAULT_SOCKS5_UDP_MAX_DATAGRAMS, OnRecordTcpFn, OnRecordUdpFn, Socks5Config,
 };
 pub use listener::socks5_udp::{Socks5UdpError, build_socks5_udp_packet, parse_socks5_udp_header};
+pub use listener::wireguard::{
+    DEFAULT_WIREGUARD_ADDR, WIREGUARD_TUNNEL_ADDR, WireGuardConfig, WireGuardPeer,
+    WireGuardPeerStatus, WireGuardStatus, system_dns_upstream,
+};
 pub use listener::transparent_udp::{DEFAULT_TRANSPARENT_UDP_ADDR, TransparentUdpConfig};
 pub use listener::transparent::{
     DEFAULT_TRANSPARENT_TCP_ADDR, OrigDstFn, TransparentTcpConfig, is_self_redirect,
