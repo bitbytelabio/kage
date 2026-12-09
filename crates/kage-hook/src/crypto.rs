@@ -6,14 +6,17 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit};
 use base64::Engine as _;
 use cbc::cipher::block_padding::Pkcs7;
-use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
+use cbc::cipher::{
+    BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit,
+    StreamCipher,
+};
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use rhai::{Blob, Dynamic, Engine, INT, Map};
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 
-use crate::stdlib::{BASE64_URL, Fallible, json_compact, with_bytes};
+use crate::stdlib::{BASE64_URL, Fallible, json_compact, with_bytes, with_text};
 
 /// Longest output of `random_bytes`.
 const MAX_RANDOM_BYTES: INT = 4096;
@@ -72,14 +75,68 @@ pub(crate) fn register(engine: &mut Engine) {
         .register_fn("base32_encode", |data: Dynamic| {
             with_bytes(&data, "base32_encode", |b| data_encoding::BASE32.encode(b))
         })
-        .register_fn("base32_decode", |text: &str| {
-            base32_decode(text, "base32_decode")
+        .register_fn("base32_decode", |data: Dynamic| -> Fallible<Blob> {
+            with_text(&data, "base32_decode", |t| {
+                base32_decode_with(&data_encoding::BASE32, t, "base32_decode")
+            })?
         })
         .register_fn("unix_time", unix_time)
         .register_fn("totp", |secret: &str| totp(secret, &Map::new()))
         .register_fn("totp", |secret: &str, opts: Map| totp(secret, &opts))
-        .register_fn("jwt_decode", jwt_decode)
-        .register_fn("jwt_sign", jwt_sign);
+        .register_fn("jwt_decode", |data: Dynamic| -> Fallible<Map> {
+            with_text(&data, "jwt_decode", jwt_decode)?
+        })
+        .register_fn("jwt_sign", jwt_sign)
+        .register_fn("hash", |data: Dynamic, alg: &str| hash(&data, alg))
+        .register_fn("hmac", |key: Dynamic, data: Dynamic, alg: &str| {
+            hmac(&key, &data, alg)
+        })
+        .register_fn("aes_ecb_encrypt", |key: Dynamic, data: Dynamic| {
+            aes_ecb(&key, &data, true, "aes_ecb_encrypt")
+        })
+        .register_fn("aes_ecb_decrypt", |key: Dynamic, data: Dynamic| {
+            aes_ecb(&key, &data, false, "aes_ecb_decrypt")
+        })
+        .register_fn(
+            "aes_ctr_encrypt",
+            |key: Dynamic, iv: Dynamic, data: Dynamic| aes_ctr(&key, &iv, &data, "aes_ctr_encrypt"),
+        )
+        .register_fn(
+            "aes_ctr_decrypt",
+            |key: Dynamic, iv: Dynamic, data: Dynamic| aes_ctr(&key, &iv, &data, "aes_ctr_decrypt"),
+        )
+        .register_fn(
+            "aes_cfb_encrypt",
+            |key: Dynamic, iv: Dynamic, data: Dynamic| {
+                aes_cfb(&key, &iv, &data, true, "aes_cfb_encrypt")
+            },
+        )
+        .register_fn(
+            "aes_cfb_decrypt",
+            |key: Dynamic, iv: Dynamic, data: Dynamic| {
+                aes_cfb(&key, &iv, &data, false, "aes_cfb_decrypt")
+            },
+        )
+        .register_fn(
+            "des_cbc_encrypt",
+            |key: Dynamic, iv: Dynamic, data: Dynamic| {
+                des_cbc(&key, &iv, &data, true, "des_cbc_encrypt")
+            },
+        )
+        .register_fn(
+            "des_cbc_decrypt",
+            |key: Dynamic, iv: Dynamic, data: Dynamic| {
+                des_cbc(&key, &iv, &data, false, "des_cbc_decrypt")
+            },
+        )
+        .register_fn("des_ecb_encrypt", |key: Dynamic, data: Dynamic| {
+            des_ecb(&key, &data, true, "des_ecb_encrypt")
+        })
+        .register_fn("des_ecb_decrypt", |key: Dynamic, data: Dynamic| {
+            des_ecb(&key, &data, false, "des_ecb_decrypt")
+        })
+        .register_fn("rc4", |key: Dynamic, data: Dynamic| rc4(&key, &data))
+        .register_fn("xor", |key: Dynamic, data: Dynamic| xor(&key, &data));
 }
 
 fn digest<D: Digest>(data: &Dynamic, func: &str) -> Fallible<Blob> {
@@ -169,39 +226,273 @@ fn aes_cbc(
     encrypt: bool,
     func: &str,
 ) -> Fallible<Blob> {
-    fn run<C: cbc::cipher::BlockCipherEncrypt + cbc::cipher::BlockCipherDecrypt + KeyInit>(
-        key: &[u8],
-        iv: &[u8],
-        data: &[u8],
-        encrypt: bool,
-        func: &str,
-    ) -> Fallible<Blob>
-    where
-        cbc::Encryptor<C>: KeyIvInit + BlockModeEncrypt,
-        cbc::Decryptor<C>: KeyIvInit + BlockModeDecrypt,
-    {
-        if encrypt {
-            let enc = cbc::Encryptor::<C>::new_from_slices(key, iv)
-                .map_err(|e| format!("{func}: {e}"))?;
-            Ok(enc.encrypt_padded_vec::<Pkcs7>(data))
-        } else {
-            let dec = cbc::Decryptor::<C>::new_from_slices(key, iv)
-                .map_err(|e| format!("{func}: {e}"))?;
-            dec.decrypt_padded_vec::<Pkcs7>(data)
-                .map_err(|_| format!("{func}: bad padding").into())
-        }
-    }
     let key = bytes(key, func)?;
     let iv = bytes(iv, func)?;
     let data = bytes(data, func)?;
-    if iv.len() != 16 {
-        return Err(format!("{func}: iv must be 16 bytes").into());
-    }
+    check_iv(&iv, 16, func)?;
     match key.len() {
-        16 => run::<aes::Aes128>(&key, &iv, &data, encrypt, func),
-        24 => run::<aes::Aes192>(&key, &iv, &data, encrypt, func),
-        32 => run::<aes::Aes256>(&key, &iv, &data, encrypt, func),
-        _ => Err(format!("{func}: key must be 16, 24 or 32 bytes").into()),
+        16 => cbc_run::<aes::Aes128>(&key, &iv, &data, encrypt, func),
+        24 => cbc_run::<aes::Aes192>(&key, &iv, &data, encrypt, func),
+        32 => cbc_run::<aes::Aes256>(&key, &iv, &data, encrypt, func),
+        _ => Err(aes_key_error(func)),
+    }
+}
+
+fn check_iv(iv: &[u8], len: usize, func: &str) -> Fallible<()> {
+    if iv.len() == len {
+        Ok(())
+    } else {
+        Err(format!("{func}: iv must be {len} bytes").into())
+    }
+}
+
+fn aes_key_error(func: &str) -> Box<rhai::EvalAltResult> {
+    format!("{func}: key must be 16, 24 or 32 bytes").into()
+}
+
+fn des_key_error(func: &str) -> Box<rhai::EvalAltResult> {
+    format!("{func}: key must be 8, 16 or 24 bytes").into()
+}
+
+/// CBC with PKCS#7 padding over block cipher `C`.
+fn cbc_run<C: BlockCipherEncrypt + BlockCipherDecrypt + KeyInit>(
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+    encrypt: bool,
+    func: &str,
+) -> Fallible<Blob>
+where
+    cbc::Encryptor<C>: KeyIvInit + BlockModeEncrypt,
+    cbc::Decryptor<C>: KeyIvInit + BlockModeDecrypt,
+{
+    if encrypt {
+        let enc =
+            cbc::Encryptor::<C>::new_from_slices(key, iv).map_err(|e| format!("{func}: {e}"))?;
+        Ok(enc.encrypt_padded_vec::<Pkcs7>(data))
+    } else {
+        let dec =
+            cbc::Decryptor::<C>::new_from_slices(key, iv).map_err(|e| format!("{func}: {e}"))?;
+        dec.decrypt_padded_vec::<Pkcs7>(data)
+            .map_err(|_| format!("{func}: bad padding").into())
+    }
+}
+
+/// ECB with PKCS#7 padding over block cipher `C`.
+fn ecb_run<C: BlockCipherEncrypt + BlockCipherDecrypt + KeyInit>(
+    key: &[u8],
+    data: &[u8],
+    encrypt: bool,
+    func: &str,
+) -> Fallible<Blob>
+where
+    ecb::Encryptor<C>: KeyInit + BlockModeEncrypt,
+    ecb::Decryptor<C>: KeyInit + BlockModeDecrypt,
+{
+    if encrypt {
+        let enc = <ecb::Encryptor<C> as KeyInit>::new_from_slice(key)
+            .map_err(|e| format!("{func}: {e}"))?;
+        Ok(enc.encrypt_padded_vec::<Pkcs7>(data))
+    } else {
+        let dec = <ecb::Decryptor<C> as KeyInit>::new_from_slice(key)
+            .map_err(|e| format!("{func}: {e}"))?;
+        dec.decrypt_padded_vec::<Pkcs7>(data)
+            .map_err(|_| format!("{func}: bad padding").into())
+    }
+}
+
+/// AES-ECB with PKCS#7 padding.
+fn aes_ecb(key: &Dynamic, data: &Dynamic, encrypt: bool, func: &str) -> Fallible<Blob> {
+    let key = bytes(key, func)?;
+    let data = bytes(data, func)?;
+    match key.len() {
+        16 => ecb_run::<aes::Aes128>(&key, &data, encrypt, func),
+        24 => ecb_run::<aes::Aes192>(&key, &data, encrypt, func),
+        32 => ecb_run::<aes::Aes256>(&key, &data, encrypt, func),
+        _ => Err(aes_key_error(func)),
+    }
+}
+
+/// AES-CTR with a 128-bit big-endian counter; encryption and decryption are the same.
+fn aes_ctr(key: &Dynamic, iv: &Dynamic, data: &Dynamic, func: &str) -> Fallible<Blob> {
+    let key = bytes(key, func)?;
+    let iv = bytes(iv, func)?;
+    let mut buf = bytes(data, func)?;
+    check_iv(&iv, 16, func)?;
+    let applied = match key.len() {
+        16 => ctr::Ctr128BE::<aes::Aes128>::new_from_slices(&key, &iv)
+            .map(|mut c| c.apply_keystream(&mut buf)),
+        24 => ctr::Ctr128BE::<aes::Aes192>::new_from_slices(&key, &iv)
+            .map(|mut c| c.apply_keystream(&mut buf)),
+        32 => ctr::Ctr128BE::<aes::Aes256>::new_from_slices(&key, &iv)
+            .map(|mut c| c.apply_keystream(&mut buf)),
+        _ => return Err(aes_key_error(func)),
+    };
+    applied.map_err(|e| format!("{func}: {e}"))?;
+    Ok(buf)
+}
+
+/// AES-CFB-128 without padding.
+fn aes_cfb(
+    key: &Dynamic,
+    iv: &Dynamic,
+    data: &Dynamic,
+    encrypt: bool,
+    func: &str,
+) -> Fallible<Blob> {
+    let key = bytes(key, func)?;
+    let iv = bytes(iv, func)?;
+    let mut buf = bytes(data, func)?;
+    check_iv(&iv, 16, func)?;
+    let applied = match (key.len(), encrypt) {
+        (16, true) => cfb_mode::Encryptor::<aes::Aes128>::new_from_slices(&key, &iv)
+            .map(|c| c.encrypt(&mut buf)),
+        (24, true) => cfb_mode::Encryptor::<aes::Aes192>::new_from_slices(&key, &iv)
+            .map(|c| c.encrypt(&mut buf)),
+        (32, true) => cfb_mode::Encryptor::<aes::Aes256>::new_from_slices(&key, &iv)
+            .map(|c| c.encrypt(&mut buf)),
+        (16, false) => cfb_mode::Decryptor::<aes::Aes128>::new_from_slices(&key, &iv)
+            .map(|c| c.decrypt(&mut buf)),
+        (24, false) => cfb_mode::Decryptor::<aes::Aes192>::new_from_slices(&key, &iv)
+            .map(|c| c.decrypt(&mut buf)),
+        (32, false) => cfb_mode::Decryptor::<aes::Aes256>::new_from_slices(&key, &iv)
+            .map(|c| c.decrypt(&mut buf)),
+        _ => return Err(aes_key_error(func)),
+    };
+    applied.map_err(|e| format!("{func}: {e}"))?;
+    Ok(buf)
+}
+
+/// DES (8-byte key) or 3DES (16 or 24 bytes) in CBC mode with PKCS#7 padding.
+fn des_cbc(
+    key: &Dynamic,
+    iv: &Dynamic,
+    data: &Dynamic,
+    encrypt: bool,
+    func: &str,
+) -> Fallible<Blob> {
+    let key = bytes(key, func)?;
+    let iv = bytes(iv, func)?;
+    let data = bytes(data, func)?;
+    check_iv(&iv, 8, func)?;
+    match key.len() {
+        8 => cbc_run::<des::Des>(&key, &iv, &data, encrypt, func),
+        16 => cbc_run::<des::TdesEde2>(&key, &iv, &data, encrypt, func),
+        24 => cbc_run::<des::TdesEde3>(&key, &iv, &data, encrypt, func),
+        _ => Err(des_key_error(func)),
+    }
+}
+
+/// DES or 3DES in ECB mode with PKCS#7 padding.
+fn des_ecb(key: &Dynamic, data: &Dynamic, encrypt: bool, func: &str) -> Fallible<Blob> {
+    let key = bytes(key, func)?;
+    let data = bytes(data, func)?;
+    match key.len() {
+        8 => ecb_run::<des::Des>(&key, &data, encrypt, func),
+        16 => ecb_run::<des::TdesEde2>(&key, &data, encrypt, func),
+        24 => ecb_run::<des::TdesEde3>(&key, &data, encrypt, func),
+        _ => Err(des_key_error(func)),
+    }
+}
+
+/// RC4 keystream XORed into `data`; the key is 1..=256 bytes.
+fn rc4(key: &Dynamic, data: &Dynamic) -> Fallible<Blob> {
+    let key = bytes(key, "rc4")?;
+    let mut buf = bytes(data, "rc4")?;
+    if !(1..=256).contains(&key.len()) {
+        return Err("rc4: key must be 1..=256 bytes".into());
+    }
+    let mut s: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let mut j = 0u8;
+    for i in 0..256 {
+        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+        s.swap(i, usize::from(j));
+    }
+    let (mut i, mut j) = (0u8, 0u8);
+    for b in &mut buf {
+        i = i.wrapping_add(1);
+        j = j.wrapping_add(s[usize::from(i)]);
+        s.swap(usize::from(i), usize::from(j));
+        *b ^= s[usize::from(s[usize::from(i)].wrapping_add(s[usize::from(j)]))];
+    }
+    Ok(buf)
+}
+
+/// `data` XORed with `key` repeated.
+fn xor(key: &Dynamic, data: &Dynamic) -> Fallible<Blob> {
+    let key = bytes(key, "xor")?;
+    if key.is_empty() {
+        return Err("xor: key must not be empty".into());
+    }
+    with_bytes(data, "xor", |b| {
+        b.iter()
+            .zip(key.iter().cycle())
+            .map(|(d, k)| d ^ k)
+            .collect()
+    })
+}
+
+/// Lowercase `alg` without `-`, `_` and `/`, so `SHA-512/256` is `sha512256`.
+fn normalize_alg(alg: &str) -> String {
+    alg.chars()
+        .filter(|c| !matches!(c, '-' | '_' | '/'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Digest or checksum of `data` named by `alg`.
+fn hash(data: &Dynamic, alg: &str) -> Fallible<Blob> {
+    const F: &str = "hash";
+    match normalize_alg(alg).as_str() {
+        "md4" => digest::<md4::Md4>(data, F),
+        "md5" => digest::<Md5>(data, F),
+        "sha1" => digest::<Sha1>(data, F),
+        "sha224" => digest::<Sha224>(data, F),
+        "sha256" => digest::<Sha256>(data, F),
+        "sha384" => digest::<Sha384>(data, F),
+        "sha512" => digest::<Sha512>(data, F),
+        "sha512224" => digest::<Sha512_224>(data, F),
+        "sha512256" => digest::<Sha512_256>(data, F),
+        "sha3224" => digest::<sha3::Sha3_224>(data, F),
+        "sha3256" => digest::<sha3::Sha3_256>(data, F),
+        "sha3384" => digest::<sha3::Sha3_384>(data, F),
+        "sha3512" => digest::<sha3::Sha3_512>(data, F),
+        "keccak256" => digest::<sha3::Keccak256>(data, F),
+        "ripemd160" => digest::<ripemd::Ripemd160>(data, F),
+        "blake2b" => digest::<blake2::Blake2b512>(data, F),
+        "blake2s" => digest::<blake2::Blake2s256>(data, F),
+        "crc32" => with_bytes(data, F, |b| crc32fast::hash(b).to_be_bytes().to_vec()),
+        "adler32" => with_bytes(data, F, |b| adler32(b).to_be_bytes().to_vec()),
+        _ => Err(format!("hash: unsupported algorithm {alg}").into()),
+    }
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let (mut a, mut b) = (1u32, 0u32);
+    // 5552 bytes is the longest run before `b` can overflow a u32.
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
+    }
+    b << 16 | a
+}
+
+/// HMAC of `data` under `key` with the digest named by `alg`.
+fn hmac(key: &Dynamic, data: &Dynamic, alg: &str) -> Fallible<Blob> {
+    const F: &str = "hmac";
+    match normalize_alg(alg).as_str() {
+        "md5" => hmac_dyn::<Hmac<Md5>>(key, data, F),
+        "sha1" => hmac_dyn::<Hmac<Sha1>>(key, data, F),
+        "sha224" => hmac_dyn::<Hmac<Sha224>>(key, data, F),
+        "sha256" => hmac_dyn::<Hmac<Sha256>>(key, data, F),
+        "sha384" => hmac_dyn::<Hmac<Sha384>>(key, data, F),
+        "sha512" => hmac_dyn::<Hmac<Sha512>>(key, data, F),
+        _ => Err(format!("hmac: unsupported algorithm {alg}").into()),
     }
 }
 
@@ -214,8 +505,12 @@ fn random_bytes(n: INT) -> Fallible<Blob> {
     Ok(out)
 }
 
-/// RFC 4648 base32, any case, whitespace ignored, padding optional.
-fn base32_decode(text: &str, func: &str) -> Fallible<Blob> {
+/// RFC 4648 base32 in `enc`'s alphabet, any case, whitespace ignored, padding optional.
+pub(crate) fn base32_decode_with(
+    enc: &data_encoding::Encoding,
+    text: &str,
+    func: &str,
+) -> Fallible<Blob> {
     let mut norm: String = text
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '=')
@@ -224,8 +519,7 @@ fn base32_decode(text: &str, func: &str) -> Fallible<Blob> {
     while !norm.len().is_multiple_of(8) {
         norm.push('=');
     }
-    data_encoding::BASE32
-        .decode(norm.as_bytes())
+    enc.decode(norm.as_bytes())
         .map_err(|e| format!("{func}: {e}").into())
 }
 
@@ -264,7 +558,8 @@ fn totp(secret_b32: &str, opts: &Map) -> Fallible<String> {
             .map_err(|t| format!("totp: algorithm must be a string, got {t}"))?
             .to_ascii_uppercase(),
     };
-    let key = base32_decode(secret_b32, "totp").map_err(|_| "totp: secret is not valid base32")?;
+    let key = base32_decode_with(&data_encoding::BASE32, secret_b32, "totp")
+        .map_err(|_| "totp: secret is not valid base32")?;
     let counter = (time / period.unsigned_abs()).to_be_bytes();
     let h = match algorithm.as_str() {
         "SHA1" => hmac_raw::<Hmac<Sha1>>(&key, &counter),

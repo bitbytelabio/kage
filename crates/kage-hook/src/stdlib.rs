@@ -36,6 +36,12 @@ pub(crate) const BASE64_URL: GeneralPurpose = GeneralPurpose::new(
         .with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
+/// Standard alphabet; decodes with or without padding.
+pub(crate) const BASE64_STD_LENIENT: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
 /// Compiled patterns, oldest first.
 type RegexCache = VecDeque<(Box<str>, Regex)>;
 
@@ -125,36 +131,50 @@ pub(crate) fn register(engine: &mut Engine) {
             String::from_utf8(json_compact(&value, "json_encode")?)
                 .map_err(|e| format!("json_encode: {e}").into())
         })
-        .register_fn("json_decode", |text: &str| -> Fallible<Dynamic> {
-            serde_json::from_str(text).map_err(|e| format!("json_decode: {e}").into())
+        .register_fn("json_decode", |data: Dynamic| -> Fallible<Dynamic> {
+            with_bytes(&data, "json_decode", |b| {
+                serde_json::from_slice::<Dynamic>(b)
+            })?
+            .map_err(|e| format!("json_decode: {e}").into())
         })
         .register_fn("base64_encode", |data: Dynamic| {
             with_bytes(&data, "base64_encode", |b| STANDARD.encode(b))
         })
-        .register_fn("base64_decode", |text: &str| -> Fallible<Blob> {
-            STANDARD
-                .decode(text)
-                .map_err(|e| format!("base64_decode: {e}").into())
+        .register_fn("base64_decode", |data: Dynamic| -> Fallible<Blob> {
+            with_bytes(&data, "base64_decode", |b| {
+                base64_decode_with(&BASE64_STD_LENIENT, b, "base64_decode")
+            })?
         })
         .register_fn("base64url_encode", |data: Dynamic| {
             with_bytes(&data, "base64url_encode", |b| BASE64_URL.encode(b))
         })
-        .register_fn("base64url_decode", |text: &str| -> Fallible<Blob> {
-            BASE64_URL
-                .decode(text)
-                .map_err(|e| format!("base64url_decode: {e}").into())
+        .register_fn("base64url_decode", |data: Dynamic| -> Fallible<Blob> {
+            with_bytes(&data, "base64url_decode", |b| {
+                base64_decode_with(&BASE64_URL, b, "base64url_decode")
+            })?
         })
         .register_fn("hex_encode", |data: Dynamic| {
             with_bytes(&data, "hex_encode", |b| hex::encode(b))
         })
-        .register_fn("hex_decode", |text: &str| -> Fallible<Blob> {
-            hex::decode(text).map_err(|e| format!("hex_decode: {e}").into())
+        .register_fn("hex_decode", |data: Dynamic| -> Fallible<Blob> {
+            with_bytes(&data, "hex_decode", |b| {
+                crate::codec::hex_decode_lenient(b, "hex_decode")
+            })?
         })
-        .register_fn("url_encode", |text: &str| -> String {
-            form_urlencoded::byte_serialize(text.as_bytes()).collect()
+        .register_fn("url_encode", |data: Dynamic| {
+            with_bytes(&data, "url_encode", |b| {
+                form_urlencoded::byte_serialize(b).collect::<String>()
+            })
         })
-        .register_fn("url_decode", url_decode)
-        .register_fn("query_parse", query_parse)
+        .register_fn("url_decode", |data: Dynamic| -> Fallible<String> {
+            let out = with_bytes(&data, "url_decode", |b| {
+                crate::codec::percent_decode(b, true, "url_decode")
+            })??;
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        })
+        .register_fn("query_parse", |data: Dynamic| {
+            with_bytes(&data, "query_parse", query_parse)
+        })
         .register_fn("query_encode", query_encode)
         .register_fn("sha256", |data: Dynamic| {
             with_bytes(&data, "sha256", |b| Sha256::digest(b).to_vec())
@@ -169,6 +189,9 @@ pub(crate) fn register(engine: &mut Engine) {
             hmac_dyn::<Hmac<Sha256>>(&key, &data, "hmac_sha256_hex").map(hex::encode)
         });
     crate::crypto::register(engine);
+    crate::codec::register(engine);
+    crate::compress::register(engine);
+    crate::bake::register(engine);
 }
 
 /// Runs `f` on the compiled `pattern`.
@@ -356,43 +379,50 @@ pub(crate) fn json_compact(value: &Dynamic, func: &str) -> Fallible<Vec<u8>> {
     Ok(w.buf)
 }
 
-/// Decodes `application/x-www-form-urlencoded` text: `+` is a space and `%XX` a byte. A `%`
-/// not followed by two hex digits throws.
-fn url_decode(text: &str) -> Fallible<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hi = bytes.get(i + 1).copied().and_then(hex_digit);
-                let lo = bytes.get(i + 2).copied().and_then(hex_digit);
-                let (Some(hi), Some(lo)) = (hi, lo) else {
-                    let end = (i + 3).min(bytes.len());
-                    let bad = String::from_utf8_lossy(&bytes[i..end]);
-                    return Err(format!("url_decode: invalid escape {bad:?}").into());
-                };
-                out.push(hi << 4 | lo);
-                i += 2;
-            }
-            b => out.push(b),
-        }
-        i += 1;
+/// Runs `f` on a string, or on a BLOB holding valid UTF-8.
+pub(crate) fn with_text<R>(value: &Dynamic, func: &str, f: impl FnOnce(&str) -> R) -> Fallible<R> {
+    if let Some(s) = value.read_lock::<ImmutableString>() {
+        return Ok(f(&s));
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    if let Some(blob) = value.read_lock::<Blob>() {
+        return match std::str::from_utf8(&blob) {
+            Ok(s) => Ok(f(s)),
+            Err(_) => Err(format!("{func}: input is not valid UTF-8").into()),
+        };
+    }
+    Err(format!(
+        "{func}: expected a string or BLOB, got {}",
+        value.type_name()
+    )
+    .into())
 }
 
-fn hex_digit(b: u8) -> Option<u8> {
-    char::from(b)
-        .to_digit(16)
-        .and_then(|d| u8::try_from(d).ok())
+/// Decodes base64 with `engine`, ignoring ASCII whitespace.
+pub(crate) fn base64_decode_with(
+    engine: &GeneralPurpose,
+    input: &[u8],
+    func: &str,
+) -> Fallible<Vec<u8>> {
+    let compact: Vec<u8>;
+    let input = if input.iter().any(u8::is_ascii_whitespace) {
+        compact = input
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        &compact[..]
+    } else {
+        input
+    };
+    engine
+        .decode(input)
+        .map_err(|e| format!("{func}: {e}").into())
 }
 
 /// Parses a query string into a map of name to the array of its values, in order.
-fn query_parse(query: &str) -> Map {
+fn query_parse(query: &[u8]) -> Map {
     let mut pairs: BTreeMap<String, Array> = BTreeMap::new();
-    for (name, value) in form_urlencoded::parse(query.as_bytes()) {
+    for (name, value) in form_urlencoded::parse(query) {
         pairs
             .entry(name.into_owned())
             .or_default()

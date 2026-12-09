@@ -323,9 +323,7 @@ fn register_headers<H: HeaderView>(engine: &mut Engine) {
                         }
                     }
                     if count.saturating_add(1) > MAX_HEADER_VALUES {
-                        return Err(
-                            format!("headers exceed {MAX_HEADER_VALUES} values").into(),
-                        );
+                        return Err(format!("headers exceed {MAX_HEADER_VALUES} values").into());
                     }
                     if bytes.saturating_add(key.len()).saturating_add(value.len())
                         > MAX_HEADER_BYTES
@@ -346,9 +344,7 @@ fn register_headers<H: HeaderView>(engine: &mut Engine) {
                     let existing = hs.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned();
                     let extra_key = if existing.is_some() { 0 } else { name.len() };
                     if count.saturating_add(1) > MAX_HEADER_VALUES {
-                        return Err(
-                            format!("headers exceed {MAX_HEADER_VALUES} values").into(),
-                        );
+                        return Err(format!("headers exceed {MAX_HEADER_VALUES} values").into());
                     }
                     if bytes.saturating_add(extra_key).saturating_add(value.len())
                         > MAX_HEADER_BYTES
