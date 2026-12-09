@@ -232,9 +232,11 @@ async fn gate_releases_last_bytes_together() {
     let first = srv.log.first_byte.lock().unwrap().expect("bytes arrived");
     let done = srv.log.completed.lock().unwrap().clone();
     assert_eq!(done.len(), 5);
+    // The script sleeps 300ms after queueing, but `first` is stamped when the
+    // server reads the first bytes, which lands slightly after `sleep` starts.
     for t in &done {
         assert!(
-            t.duration_since(first) >= Duration::from_millis(300),
+            t.duration_since(first) >= Duration::from_millis(250),
             "{:?}",
             t.duration_since(first)
         );
