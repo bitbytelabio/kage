@@ -20,7 +20,7 @@ use hyper_util::rt::TokioIo;
 use kage_engine::Headers;
 use kage_proxy::{
     ArchiveExchange, ArchiveSnapshot, BoxConn, CancellationToken, DbError, DialError, DialFn,
-    Error, ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InterceptConfig,
+    ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InterceptConfig,
     InterceptEdit, InterceptError, InterceptItem, InterceptPhase, InvalidReplay, MAX_REPLAY_BODY,
     PaceGuard, Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter,
     ReplayError, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, SiteMapQuery, Socks5Config,
@@ -1021,7 +1021,7 @@ async fn socks5_tcp_udp_and_transparent_tcp_relay() {
             .expect_err("non-Linux must reject default transparent TCP");
         assert!(matches!(
             err,
-            Error::TransparentTcp(TransparentTcpError::NotLinux)
+            kage_proxy::Error::TransparentTcp(TransparentTcpError::NotLinux)
         ));
     }
 

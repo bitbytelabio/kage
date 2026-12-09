@@ -1,4 +1,12 @@
 // Session cookies set over https without Secure or HttpOnly.
+fn rules() {
+    [
+        #{ id: "cookie.weak_flags", name: "Session cookie without Secure or HttpOnly", severity: "low", confidence: "firm",
+           background: "A session-like cookie is set over HTTPS without Secure or HttpOnly. Without Secure it can leak over plain HTTP; without HttpOnly, script injection can steal it.",
+           remediation: "Set Secure and HttpOnly on session cookies.",
+           cwe: [614, 1004], references: ["https://cwe.mitre.org/data/definitions/614.html"] },
+    ]
+}
 fn scan(ex) {
     if ex.scheme != "https" { return []; }
     let out = [];
@@ -18,7 +26,7 @@ fn scan(ex) {
         if missing.is_empty() { continue; }
         let shown = if missing.len() == 2 { "Secure and HttpOnly" } else { missing[0] };
         let listed = if missing.len() == 2 { "Secure, HttpOnly" } else { missing[0] };
-        out.push(#{ rule: "cookie.weak_flags", severity: "low", title: "Session cookie " + name + " without " + shown, evidence: "Set-Cookie: " + name + "=…; missing " + listed, dedup_key: name });
+        out.push(#{ rule: "cookie.weak_flags", severity: "low", title: "Session cookie " + name + " without " + shown, evidence: "Set-Cookie: " + name + "=…; missing " + listed, dedup_key: name, marker: name + "=" });
     }
     out
 }

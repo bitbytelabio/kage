@@ -9,11 +9,22 @@
 //! content-decoded and read as lossy UTF-8.
 //!
 //! `scan` returns `()` or an array of issue maps
-//! `#{ rule, severity, title, evidence, dedup_key }`: `rule` is dotted lowercase
-//! (`secret.aws_key`, at most 64 chars), `severity` one of `info`, `low`, `medium`, `high`,
-//! `title` a non-empty string; `evidence` and `dedup_key` are optional strings. Text fields are
-//! clipped to 200 chars. A malformed issue is dropped and reported as a [`ScriptError`], as is a
-//! script that throws or exceeds its limits; the other scripts still run.
+//! `#{ rule, severity, title, evidence, dedup_key, confidence, marker, marker_part }`: `rule` is
+//! dotted lowercase (`secret.aws_key`, at most 64 chars), `severity` one of `info`, `low`,
+//! `medium`, `high`, `title` a non-empty string; `evidence` and `dedup_key` are optional strings.
+//! `confidence` (`certain`, `firm` or `tentative`) overrides the rule's default. `marker` is the
+//! exact text to highlight in the exchange (it may be the raw secret), found in `marker_part`
+//! (`request` or `response`, the default). Text fields are clipped to 200 chars. A malformed
+//! issue is dropped and reported as a [`ScriptError`], as is a script that throws or exceeds its
+//! limits; the other scripts still run.
+//!
+//! A script may also define `fn rules()`, returning the issue types it emits (Burp "issue
+//! definitions"): an array of `#{ id, name, severity, confidence, background, remediation, cwe,
+//! references }`. `id`, `name` and `severity` are required; `cwe` is up to 8 integers in
+//! 1..=9999 and `references` up to 8 `http(s)://` URLs. Each [`Issue`] carries its rule's
+//! [`RuleInfo`] and a [`Confidence`]: the script's value, else the rule's, else firm. A bad
+//! definition is skipped with a load warning; the script still scans. When two scripts define the
+//! same rule id, the later one in id order wins.
 //!
 //! Besides Rhai's standard functions and the `kage-hook` helpers (`regex_*`, `json_*`,
 //! `base64*`, `hex_*`, `url_*`, `query_*`, `sha256*`, `hmac_sha256*`), scripts can call
@@ -106,6 +117,78 @@ impl Severity {
     }
 }
 
+/// How sure a rule is that a hit is real (Burp's certain / firm / tentative).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    Tentative,
+    #[default]
+    Firm,
+    Certain,
+}
+
+impl Confidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Confidence::Tentative => "tentative",
+            Confidence::Firm => "firm",
+            Confidence::Certain => "certain",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "tentative" => Some(Confidence::Tentative),
+            "firm" => Some(Confidence::Firm),
+            "certain" => Some(Confidence::Certain),
+            _ => None,
+        }
+    }
+}
+
+/// The half of an exchange an issue's marker is found in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessagePart {
+    Request,
+    #[default]
+    Response,
+}
+
+impl MessagePart {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MessagePart::Request => "request",
+            MessagePart::Response => "response",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "request" => Some(MessagePart::Request),
+            "response" => Some(MessagePart::Response),
+            _ => None,
+        }
+    }
+}
+
+/// Issue type of a rule (Burp "issue definition"), from the script's optional `fn rules()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleInfo {
+    pub id: String,
+    pub name: String,
+    /// The typical severity; a hit may report another.
+    pub severity: Severity,
+    /// The default confidence of a hit that does not set its own.
+    pub confidence: Confidence,
+    pub background: String,
+    pub remediation: String,
+    #[serde(default)]
+    pub cwe: Vec<u32>,
+    #[serde(default)]
+    pub references: Vec<String>,
+}
+
 /// A rule hit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issue {
@@ -116,6 +199,16 @@ pub struct Issue {
     pub evidence: String,
     /// Identifies the same finding across exchanges of one host (with `rule_id`).
     pub dedup_key: String,
+    #[serde(default)]
+    pub confidence: Confidence,
+    /// The exact text to highlight in `marker_part`; unlike `evidence`, it may be a raw secret.
+    #[serde(default)]
+    pub marker: String,
+    #[serde(default)]
+    pub marker_part: MessagePart,
+    /// The rule's definition, when its script declares one.
+    #[serde(default)]
+    pub rule: Option<RuleInfo>,
 }
 
 /// A script that failed on one exchange (runtime error, operation limit, malformed issue).
@@ -135,6 +228,7 @@ pub struct ScanOutcome {
 /// Compiled scan scripts, run in id order. Cheap to share; scans on any thread.
 pub struct Scanner {
     scripts: Vec<(String, Arc<AST>)>,
+    rules: BTreeMap<String, RuleInfo>,
 }
 
 static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
@@ -177,34 +271,32 @@ impl Scanner {
     ///
     /// # Panics
     ///
-    /// When a built-in script does not compile (a build defect the unit tests catch).
+    /// When a built-in script does not compile or declares a bad rule (a build defect the unit
+    /// tests catch).
     #[must_use]
     pub fn builtin() -> Scanner {
-        let scripts = BUILTIN
-            .iter()
-            .map(|(id, src)| {
-                let ast = compile(src).unwrap_or_else(|e| panic!("built-in scan script {id}: {e}"));
-                ((*id).to_owned(), Arc::new(ast))
-            })
-            .collect();
-        Scanner { scripts }
+        let mut warnings = Vec::new();
+        let scanner = Scanner::assemble(builtin_scripts(), &mut warnings);
+        assert!(warnings.is_empty(), "built-in scan rules: {warnings:?}");
+        scanner
     }
 
     /// The built-in scripts plus `dir/*.rhai` (not recursive), named by file stem; a script
     /// named like a built-in replaces it. Files that fail to load are skipped and reported as
-    /// `"{path}: {reason}"` warnings; a missing `dir` is no warning.
+    /// `"{path}: {reason}"` warnings, bad rule definitions as `"{script}: rules(): {reason}"`;
+    /// a missing `dir` is no warning.
     #[must_use]
     pub fn with_dir(dir: &Path) -> (Scanner, Vec<String>) {
-        let mut scripts: BTreeMap<String, Arc<AST>> = Scanner::builtin().scripts.into_iter().collect();
+        let mut scripts = builtin_scripts();
         let mut warnings = Vec::new();
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return (Scanner::from_map(scripts), warnings);
+                return (Scanner::assemble(scripts, &mut warnings), warnings);
             }
             Err(e) => {
                 warnings.push(format!("{}: {e}", dir.display()));
-                return (Scanner::from_map(scripts), warnings);
+                return (Scanner::assemble(scripts, &mut warnings), warnings);
             }
         };
         let mut paths: Vec<_> = entries
@@ -221,12 +313,65 @@ impl Scanner {
                 Err(reason) => warnings.push(format!("{}: {reason}", path.display())),
             }
         }
-        (Scanner::from_map(scripts), warnings)
+        let scanner = Scanner::assemble(scripts, &mut warnings);
+        (scanner, warnings)
     }
 
-    fn from_map(scripts: BTreeMap<String, Arc<AST>>) -> Scanner {
+    /// Collects the rule definitions of `scripts` (in id order; a later definition of the same
+    /// rule wins) and builds the scanner. Bad definitions are skipped with a warning.
+    fn assemble(scripts: BTreeMap<String, Arc<AST>>, warnings: &mut Vec<String>) -> Scanner {
+        let mut rules = BTreeMap::new();
+        let mut owners: BTreeMap<String, String> = BTreeMap::new();
+        for (script, ast) in &scripts {
+            if !ast
+                .iter_functions()
+                .any(|f| f.name == "rules" && f.params.is_empty())
+            {
+                continue;
+            }
+            let out = ENGINE.call_fn_with_options::<Dynamic>(
+                CallFnOptions::new().eval_ast(false).rewind_scope(true),
+                &mut Scope::new(),
+                ast,
+                "rules",
+                (),
+            );
+            let value = match out {
+                Ok(v) => v,
+                Err(e) => {
+                    warnings.push(format!("{script}: rules(): {e}"));
+                    continue;
+                }
+            };
+            let type_name = value.type_name();
+            let Some(items) = value.try_cast::<Array>() else {
+                warnings.push(format!(
+                    "{script}: rules(): returned {type_name}, not an array"
+                ));
+                continue;
+            };
+            for (index, item) in items.into_iter().enumerate() {
+                let rule = match rule_info_from(item) {
+                    Ok(rule) => rule,
+                    Err(reason) => {
+                        warnings.push(format!("{script}: rules(): rule {index}: {reason}"));
+                        continue;
+                    }
+                };
+                if let Some(prev) = owners.insert(rule.id.clone(), script.clone())
+                    && prev != *script
+                {
+                    warnings.push(format!(
+                        "rule {}: defined by {prev} and {script}; {script} wins",
+                        rule.id
+                    ));
+                }
+                rules.insert(rule.id.clone(), rule);
+            }
+        }
         Scanner {
             scripts: scripts.into_iter().collect(),
+            rules,
         }
     }
 
@@ -234,6 +379,11 @@ impl Scanner {
     #[must_use]
     pub fn ids(&self) -> Vec<&str> {
         self.scripts.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    /// The rule definitions the scripts declare, by id.
+    pub fn rules(&self) -> impl Iterator<Item = &RuleInfo> {
+        self.rules.values()
     }
 
     /// Runs every script over `i`; issues come in script order.
@@ -272,13 +422,135 @@ impl Scanner {
             };
             for (index, item) in items.into_iter().enumerate() {
                 match issue_from(item) {
-                    Ok(issue) => outcome.issues.push(issue),
-                    Err(reason) => outcome.errors.push(fail(format!("issue {index}: {reason}"))),
+                    Ok((mut issue, confidence)) => {
+                        issue.rule = self.rules.get(&issue.rule_id).cloned();
+                        issue.confidence = confidence
+                            .or_else(|| issue.rule.as_ref().map(|r| r.confidence))
+                            .unwrap_or_default();
+                        outcome.issues.push(issue);
+                    }
+                    Err(reason) => outcome
+                        .errors
+                        .push(fail(format!("issue {index}: {reason}"))),
                 }
             }
         }
         outcome
     }
+}
+
+/// The compiled built-in scripts, by id.
+///
+/// # Panics
+///
+/// When a built-in script does not compile.
+fn builtin_scripts() -> BTreeMap<String, Arc<AST>> {
+    BUILTIN
+        .iter()
+        .map(|(id, src)| {
+            let ast = compile(src).unwrap_or_else(|e| panic!("built-in scan script {id}: {e}"));
+            ((*id).to_owned(), Arc::new(ast))
+        })
+        .collect()
+}
+
+/// Longest rule name.
+const MAX_RULE_NAME: usize = 200;
+/// Longest rule background or remediation.
+const MAX_RULE_TEXT: usize = 2000;
+/// Longest reference URL.
+const MAX_REFERENCE: usize = 300;
+/// Most CWE ids or references per rule.
+const MAX_RULE_LIST: usize = 8;
+
+/// Validates one rule definition map from `fn rules()`.
+fn rule_info_from(item: Dynamic) -> Result<RuleInfo, String> {
+    let type_name = item.type_name();
+    let mut map = item
+        .try_cast::<Map>()
+        .ok_or_else(|| format!("{type_name} is not a map"))?;
+    let mut text = |key: &str, required: bool| -> Result<String, String> {
+        match map.remove(key) {
+            None => Ok(String::new()),
+            Some(v) if v.is_unit() && !required => Ok(String::new()),
+            Some(v) => v
+                .into_immutable_string()
+                .map(|s| s.to_string())
+                .map_err(|t| format!("{key} is {t}, not a string")),
+        }
+    };
+    let id = text("id", true)?;
+    if !valid_rule_id(&id) {
+        return Err(format!(
+            "invalid id {id:?} (dotted [a-z0-9_] parts, at most {MAX_ID} chars)"
+        ));
+    }
+    let name = text("name", true)?;
+    if name.is_empty() {
+        return Err("name is empty".to_owned());
+    }
+    let severity = text("severity", true)?;
+    let severity = Severity::parse(&severity)
+        .ok_or_else(|| format!("invalid severity {severity:?} (use info, low, medium or high)"))?;
+    let confidence = text("confidence", false)?;
+    let confidence = if confidence.is_empty() {
+        Confidence::default()
+    } else {
+        Confidence::parse(&confidence).ok_or_else(|| {
+            format!("invalid confidence {confidence:?} (use certain, firm or tentative)")
+        })?
+    };
+    let background = text("background", false)?;
+    let remediation = text("remediation", false)?;
+    let list = |map: &mut Map, key: &str| -> Result<Array, String> {
+        match map.remove(key) {
+            None => Ok(Array::new()),
+            Some(v) if v.is_unit() => Ok(Array::new()),
+            Some(v) => {
+                let t = v.type_name();
+                let items = v
+                    .try_cast::<Array>()
+                    .ok_or_else(|| format!("{key} is {t}, not an array"))?;
+                if items.len() > MAX_RULE_LIST {
+                    return Err(format!(
+                        "{key} has {} items (at most {MAX_RULE_LIST})",
+                        items.len()
+                    ));
+                }
+                Ok(items)
+            }
+        }
+    };
+    let cwe = list(&mut map, "cwe")?
+        .into_iter()
+        .map(|v| {
+            v.as_int()
+                .ok()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (1..=9999).contains(n))
+                .ok_or_else(|| "cwe items must be integers in 1..=9999".to_owned())
+        })
+        .collect::<Result<Vec<u32>, String>>()?;
+    let references = list(&mut map, "references")?
+        .into_iter()
+        .map(|v| {
+            v.into_immutable_string()
+                .ok()
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .map(|s| clip(&s, MAX_REFERENCE))
+                .ok_or_else(|| "references must be http(s):// URL strings".to_owned())
+        })
+        .collect::<Result<Vec<String>, String>>()?;
+    Ok(RuleInfo {
+        id,
+        name: clip(&name, MAX_RULE_NAME),
+        severity,
+        confidence,
+        background: clip(&background, MAX_RULE_TEXT),
+        remediation: clip(&remediation, MAX_RULE_TEXT),
+        cwe,
+        references,
+    })
 }
 
 /// Compiles `source`, keeping only its functions; it must define `scan` with one parameter.
@@ -346,14 +618,20 @@ fn exchange_map(i: &ScanInput<'_>) -> Map {
     m.insert("host".into(), text(&host));
     m.insert("content_type".into(), text(i.content_type));
     m.insert("req_head".into(), text(i.req_head));
-    m.insert("req_body".into(), text(&String::from_utf8_lossy(i.req_body)));
+    m.insert(
+        "req_body".into(),
+        text(&String::from_utf8_lossy(i.req_body)),
+    );
     m.insert("resp_head".into(), text(i.resp_head));
-    m.insert("resp_body".into(), text(&String::from_utf8_lossy(i.resp_body)));
+    m.insert(
+        "resp_body".into(),
+        text(&String::from_utf8_lossy(i.resp_body)),
+    );
     m
 }
 
-/// Validates one issue map a script returned.
-fn issue_from(item: Dynamic) -> Result<Issue, String> {
+/// Validates one issue map a script returned; the confidence is `None` when the map has none.
+fn issue_from(item: Dynamic) -> Result<(Issue, Option<Confidence>), String> {
     let type_name = item.type_name();
     let mut map = item
         .try_cast::<Map>()
@@ -375,22 +653,43 @@ fn issue_from(item: Dynamic) -> Result<Issue, String> {
         ));
     }
     let severity = text("severity", true)?;
-    let severity = Severity::parse(&severity).ok_or_else(|| {
-        format!("invalid severity {severity:?} (use info, low, medium or high)")
-    })?;
+    let severity = Severity::parse(&severity)
+        .ok_or_else(|| format!("invalid severity {severity:?} (use info, low, medium or high)"))?;
     let title = text("title", true)?;
     if title.is_empty() {
         return Err("title is empty".to_owned());
     }
     let evidence = text("evidence", false)?;
     let dedup_key = text("dedup_key", false)?;
-    Ok(Issue {
+    let confidence = text("confidence", false)?;
+    let confidence = if confidence.is_empty() {
+        None
+    } else {
+        Some(Confidence::parse(&confidence).ok_or_else(|| {
+            format!("invalid confidence {confidence:?} (use certain, firm or tentative)")
+        })?)
+    };
+    let marker = text("marker", false)?;
+    let marker_part = text("marker_part", false)?;
+    let marker_part = if marker_part.is_empty() {
+        MessagePart::default()
+    } else {
+        MessagePart::parse(&marker_part).ok_or_else(|| {
+            format!("invalid marker_part {marker_part:?} (use request or response)")
+        })?
+    };
+    let issue = Issue {
         rule_id: rule,
         severity,
         title: clip(&title, MAX_EVIDENCE),
         evidence: clip(&evidence, MAX_EVIDENCE),
         dedup_key: clip(&dedup_key, MAX_EVIDENCE),
-    })
+        confidence: Confidence::default(),
+        marker: clip(&marker, MAX_EVIDENCE),
+        marker_part,
+        rule: None,
+    };
+    Ok((issue, confidence))
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -478,7 +777,11 @@ mod tests {
     /// The built-in scripts' issues on `i`; no script may fail.
     fn passive_scan(i: &ScanInput<'_>) -> Vec<Issue> {
         let out = SCANNER.scan(i);
-        assert!(out.errors.is_empty(), "built-in scripts failed: {:?}", out.errors);
+        assert!(
+            out.errors.is_empty(),
+            "built-in scripts failed: {:?}",
+            out.errors
+        );
         out.issues
     }
 
@@ -623,8 +926,104 @@ mod tests {
     fn builtin_scripts_compile() {
         assert_eq!(
             Scanner::builtin().ids(),
-            ["cookies", "cors", "disclosure", "graphql", "headers", "secrets"]
+            [
+                "cookies",
+                "cors",
+                "disclosure",
+                "graphql",
+                "headers",
+                "secrets"
+            ]
         );
+    }
+
+    #[test]
+    fn builtin_rules_cover_emitted_rules() {
+        let ids: Vec<&str> = SCANNER.rules().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "cookie.weak_flags",
+                "cors.null_origin",
+                "cors.reflected_origin",
+                "disclosure.sourcemap",
+                "disclosure.stack_trace",
+                "graphql.introspection",
+                "headers.no_csp",
+                "secret.assignment",
+                "secret.aws_key",
+                "secret.gcp_key",
+                "secret.jwt",
+                "secret.private_key",
+            ]
+        );
+        for rule in SCANNER.rules() {
+            assert!(
+                !rule.background.is_empty() && !rule.remediation.is_empty() && !rule.cwe.is_empty(),
+                "{rule:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn aws_issue_carries_definition_and_marker() {
+        let hits = passive_scan(&input(HEAD, b"key AKIAABCDEFGHIJKLMNOP"));
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        assert_eq!(
+            hit.rule.as_ref().expect("rule").name,
+            "AWS access key disclosed"
+        );
+        assert_eq!(hit.confidence, Confidence::Certain);
+        assert_eq!(hit.marker, "AKIAABCDEFGHIJKLMNOP");
+        assert_eq!(hit.marker_part, MessagePart::Response);
+    }
+
+    #[test]
+    fn script_confidence_overrides_rule_default() {
+        const RULES: &str =
+            r#"fn rules() { [#{ id: "x.y", name: "XY", severity: "low", confidence: "firm" }] }"#;
+        let with = format!(
+            r#"{RULES} fn scan(ex) {{ [#{{ rule: "x.y", severity: "low", title: "t", confidence: "tentative" }}] }}"#
+        );
+        let without = format!(
+            r#"{RULES} fn scan(ex) {{ [#{{ rule: "x.y", severity: "low", title: "t" }}] }}"#
+        );
+        for (src, want) in [(with, Confidence::Tentative), (without, Confidence::Firm)] {
+            let dir = ScriptDir::new("conf", &[("xy.rhai", &src)]);
+            let (scanner, warnings) = Scanner::with_dir(&dir.0);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let out = scanner.scan(&input(HEAD, b""));
+            let hit = out
+                .issues
+                .iter()
+                .find(|x| x.rule_id == "x.y")
+                .expect("x.y issue");
+            assert_eq!(hit.confidence, want);
+            assert_eq!(hit.rule.as_ref().expect("rule").name, "XY");
+        }
+    }
+
+    #[test]
+    fn bad_rules_entry_warns_and_script_still_scans() {
+        let dir = ScriptDir::new(
+            "badrules",
+            &[(
+                "bad.rhai",
+                r#"fn rules() { [#{ id: "BAD", name: "x", severity: "low" }] } fn scan(ex) { [#{ rule: "bad.hit", severity: "low", title: "hit" }] }"#,
+            )],
+        );
+        let (scanner, warnings) = Scanner::with_dir(&dir.0);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("rules():"), "{warnings:?}");
+        let out = scanner.scan(&input(HEAD, b""));
+        let hit = out
+            .issues
+            .iter()
+            .find(|x| x.rule_id == "bad.hit")
+            .expect("bad.hit issue");
+        assert!(hit.rule.is_none());
+        assert_eq!(hit.confidence, Confidence::Firm);
     }
 
     /// A fresh directory holding `files`; removed on drop.
@@ -632,10 +1031,8 @@ mod tests {
 
     impl ScriptDir {
         fn new(name: &str, files: &[(&str, &str)]) -> ScriptDir {
-            let dir = std::env::temp_dir().join(format!(
-                "kage-scan-test-{}-{name}",
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("kage-scan-test-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("create script dir");
             for (file, src) in files {
@@ -668,7 +1065,10 @@ mod tests {
         let (scanner, warnings) = Scanner::with_dir(&dir.0);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         let ids = scanner.ids();
-        assert!(ids.contains(&"custom") && ids.contains(&"headers"), "{ids:?}");
+        assert!(
+            ids.contains(&"custom") && ids.contains(&"headers"),
+            "{ids:?}"
+        );
         let mut i = input("HTTP 200\nContent-Type: text/html\n", b"<html></html>");
         i.content_type = "text/html";
         i.url = "https://app.test/admin";
@@ -698,14 +1098,22 @@ mod tests {
         let out = scanner.scan(&input(HEAD, br#"{"k":"AKIAABCDEFGHIJKLMNOP"}"#));
         let failed: Vec<&str> = out.errors.iter().map(|e| e.script.as_str()).collect();
         assert_eq!(failed, ["badrule", "loop"], "{:?}", out.errors);
-        assert!(out.errors[0].message.starts_with("issue 0: "), "{:?}", out.errors);
+        assert!(
+            out.errors[0].message.starts_with("issue 0: "),
+            "{:?}",
+            out.errors
+        );
         assert!(out.issues.iter().any(|x| x.rule_id == "secret.aws_key"));
     }
 
     #[test]
     fn wire_round_trip() {
         let mut buf = Vec::new();
-        wire::encode_request(1, &input(HEAD, br#"{"k":"AKIAABCDEFGHIJKLMNOP"}"#), &mut buf);
+        wire::encode_request(
+            1,
+            &input(HEAD, br#"{"k":"AKIAABCDEFGHIJKLMNOP"}"#),
+            &mut buf,
+        );
         wire::encode_request(2, &input(HEAD, b""), &mut buf);
         let mut out = Vec::new();
         wire::serve(&Scanner::builtin(), Cursor::new(buf), &mut out).expect("serve");
@@ -718,12 +1126,16 @@ mod tests {
         }
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].id, 1);
-        assert!(
-            frames[0]
-                .outcome
-                .issues
-                .iter()
-                .any(|x| x.rule_id == "secret.aws_key")
+        let aws = frames[0]
+            .outcome
+            .issues
+            .iter()
+            .find(|x| x.rule_id == "secret.aws_key")
+            .expect("aws issue");
+        assert_eq!(aws.marker, "AKIAABCDEFGHIJKLMNOP");
+        assert_eq!(
+            aws.rule.as_ref().map(|r| r.name.as_str()),
+            Some("AWS access key disclosed")
         );
         assert_eq!(frames[1].id, 2);
         assert!(frames[1].outcome.issues.is_empty());

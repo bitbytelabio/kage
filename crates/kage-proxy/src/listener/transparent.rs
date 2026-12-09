@@ -152,7 +152,7 @@ fn original_dst_ipv4(conn: &TcpStream) -> Result<(Ipv4Addr, i32), TransparentTcp
     }
     let addr = getsockopt(conn, sockopt::OriginalDst)
         .map_err(|source| TransparentTcpError::GetOriginalDst { source })?;
-    let family = u16::from(addr.sin_family);
+    let family: u16 = addr.sin_family;
     if family == LINUX_AF_INET6 {
         return Err(TransparentTcpError::Ipv6Unsupported);
     }
