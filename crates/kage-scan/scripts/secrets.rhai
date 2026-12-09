@@ -133,7 +133,7 @@ fn scan(ex) {
     let text = ex.resp_head + "\n" + ex.resp_body;
     let out = tokens(text);
     out += connection_strings(text);
-    for c in regex_captures_all(`(?i)aws_?secret_?access_?key["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})\b`, text) {
+    for c in regex_captures_all(`(?i)aws_?secret_?access_?key["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})(?:[^A-Za-z0-9/+=]|$)`, text) {
         let v = c[1];
         out.push(#{ rule: "secret.aws_secret", severity: "high", title: "AWS secret access key in a response", evidence: "aws_secret_access_key=" + mask_secret(v), dedup_key: v, marker: v });
         if out.len() >= 40 { break; }

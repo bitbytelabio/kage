@@ -1009,6 +1009,10 @@ mod tests {
         assert!(has(&html(weak, b"<html></html>"), "headers.csp_weak"));
         let nonce = "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy: script-src 'self' 'unsafe-inline' 'nonce-abc'\n";
         assert!(!has(&html(nonce, b"<html></html>"), "headers.csp_weak"));
+        let meta = b"<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self' 'unsafe-inline'\"></head></html>";
+        assert!(has(&html(H, meta), "headers.csp_weak"));
+        let split = "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy: frame-ancestors 'self'\nContent-Security-Policy: default-src 'self'\n";
+        assert!(!has(&html(split, b"<html></html>"), "headers.csp_weak"));
         let referrer = "HTTP 200\nContent-Type: text/html; charset=utf-8\nReferrer-Policy: unsafe-url\n";
         assert!(has(
             &html(referrer, b"<html></html>"),
@@ -1053,13 +1057,15 @@ mod tests {
         assert!(has(&input(persistent, b""), "cookie.persistent_session"));
         let expired = "HTTP 200\nSet-Cookie: sid=abc; Secure; HttpOnly; SameSite=Lax; Max-Age=0\n";
         assert!(!has(&input(expired, b""), "cookie.persistent_session"));
+        let reset = "HTTP 200\nSet-Cookie: a=; Max-Age=0\nSet-Cookie: a=2\n";
+        assert!(!has(&input(reset, b""), "cookie.duplicate"));
         let shiro = "HTTP 200\nSet-Cookie: rememberMe=deleteMe; Path=/\n";
         assert!(has(&input(shiro, b""), "cookie.shiro_remember_me"));
     }
 
     #[test]
     fn disclosure_rules() {
-        let cases: [(&[u8], &str); 9] = [
+        let cases: [(&[u8], &str); 8] = [
             (
                 b"You have an error in your SQL syntax; check the manual",
                 "disclosure.sql_error",
@@ -1077,12 +1083,9 @@ mod tests {
                 "disclosure.hash",
             ),
             (b"goroutine 1 [running]:", "disclosure.stack_trace"),
-            (b"hello", ""),
         ];
         for (body, rule) in cases {
-            if !rule.is_empty() {
-                assert!(has(&input(HEAD, body), rule), "{rule}");
-            }
+            assert!(has(&input(HEAD, body), rule), "{rule}");
         }
         assert!(!has(&input(HEAD, b"version 1.10.0.12.7"), "disclosure.private_ip"));
         assert!(!has(&input(HEAD, b"logo@2x.png"), "disclosure.email"));
@@ -1099,6 +1102,12 @@ mod tests {
         robots.url = "https://app.test/robots.txt";
         robots.content_type = "text/plain";
         assert!(has(&robots, "disclosure.robots_txt"));
+        // Thousands of comments must not overflow the regex result limits.
+        let mut bundle = "// note\n".repeat(20_000);
+        bundle.push_str("/* FIXME: drop legacy path */\n");
+        let mut many = input(HEAD, bundle.as_bytes());
+        many.content_type = "application/javascript";
+        assert!(has(&many, "disclosure.suspicious_comment"));
         let mut js = input(HEAD, b"console.log('login', user, password);");
         js.content_type = "application/javascript";
         assert!(has(&js, "disclosure.password_in_js_log"));

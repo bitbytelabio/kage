@@ -25,7 +25,7 @@ fn scan(ex) {
     if !is_javascript(ex) && !is_html(ex) { return []; }
     let out = [];
     let body = ex.resp_body;
-    let m = regex_find(`(?:\.(?:innerHTML|outerHTML)\s*\+?=|\.insertAdjacentHTML\s*\(|document\.write(?:ln)?\s*\(|\beval\s*\(|\bsetTimeout\s*\(|\bsetInterval\s*\(|\bnew\s+Function\s*\(|\blocation(?:\.href)?\s*=|\.src\s*=|\$\s*\(|\bjQuery\s*\(|\.html\s*\()[^;\n]{0,120}?\b(?:location\.(?:hash|search)|document\.(?:URL|documentURI|baseURI|referrer)|window\.name)\b`, body);
+    let m = regex_find(`(?:\.(?:innerHTML|outerHTML)\s*\+?=|\.insertAdjacentHTML\s*\(|document\.write(?:ln)?\s*\(|\beval\s*\(|\bsetTimeout\s*\(|\bsetInterval\s*\(|\bnew\s+Function\s*\(|\blocation(?:\.href)?\s*=|\.src\s*=|\$\s*\(|\bjQuery\s*\(|\.html\s*\()[^;\n{}]{0,120}?\b(?:location\.(?:hash|search)|document\.(?:URL|documentURI|baseURI|referrer)|window\.name)\b`, body);
     if type_of(m) == "string" {
         out.push(#{ rule: "dom.source_sink", severity: "low", title: "URL-controlled value reaches a DOM sink", evidence: m, dedup_key: ex.url_template, marker: m });
     }

@@ -172,41 +172,28 @@ fn hashes(ex) {
     }
     out
 }
+// The first comment holding a developer note or secret word. Each pattern only matches such
+// comments, so no comment array is built on large bodies.
 fn comments(ex) {
-    let out = [];
-    let texts = [];
+    let kinds = [];
     if is_html(ex) {
-        let n = 0;
-        for c in regex_captures_all(`(?s)<!--(.*?)-->`, ex.resp_body) {
-            n += 1;
-            if n > 200 { break; }
-            texts.push(c[1]);
-        }
+        kinds.push(#{ re: `(?s)<!--(?:[^-]|-[^-])*?(?:\b(?:TODO|FIXME|HACK|XXX|BUG)\b|(?i:\b(?:passw(?:or)?d|pwd|secret|api[_-]?key|credentials?|private[ _]key)\b))(?:[^-]|-[^-])*?-->`, open: 4, close: 3 });
     }
     if is_javascript(ex) {
-        let n = 0;
-        for c in regex_captures_all(`(?s)/\*(.*?)\*/`, ex.resp_body) {
-            n += 1;
-            if n > 200 { break; }
-            texts.push(c[1]);
-        }
-        n = 0;
-        for c in regex_captures_all(`(?m)(?:^|[^:"'\\/])//([^\n]*)`, ex.resp_body) {
-            n += 1;
-            if n > 200 { break; }
-            texts.push(c[1]);
-        }
+        kinds.push(#{ re: `(?s)/\*(?:[^*]|\*[^/])*?(?:\b(?:TODO|FIXME|HACK|XXX|BUG)\b|(?i:\b(?:passw(?:or)?d|pwd|secret|api[_-]?key|credentials?|private[ _]key)\b))(?:[^*]|\*[^/])*?\*/`, open: 2, close: 2 });
+        kinds.push(#{ re: `(?m)(?:^|[^:"'\\/])//[^\n]*?(?:\b(?:TODO|FIXME|HACK|XXX|BUG)\b|(?i:\b(?:passw(?:or)?d|pwd|secret|api[_-]?key|credentials?|private[ _]key)\b))[^\n]*`, open: -1, close: 0 });
     }
-    for t in texts {
-        let word = regex_find(`\b(?:TODO|FIXME|HACK|XXX|BUG)\b|(?i:\b(?:passw(?:or)?d|pwd|secret|api[_-]?key|credentials?|private[ _]key)\b)`, t);
-        if type_of(word) != "string" { continue; }
-        let shown = t;
-        shown.trim();
-        let marker = if shown.len() <= 200 { shown } else { word };
-        out.push(#{ rule: "disclosure.suspicious_comment", severity: "info", title: "Suspicious comment (" + word + ")", evidence: shown, dedup_key: ex.url_template, marker: marker });
-        return out;
+    for k in kinds {
+        let m = regex_find(k.re, ex.resp_body);
+        if type_of(m) != "string" { continue; }
+        let start = if k.open < 0 { m.index_of("//") + 2 } else { k.open };
+        let t = m.sub_string(start, m.len() - start - k.close);
+        t.trim();
+        let word = regex_find(`(?:\b(?:TODO|FIXME|HACK|XXX|BUG)\b|(?i:\b(?:passw(?:or)?d|pwd|secret|api[_-]?key|credentials?|private[ _]key)\b))`, t);
+        let marker = if t.len() <= 200 { t } else { word };
+        return [#{ rule: "disclosure.suspicious_comment", severity: "info", title: "Suspicious comment (" + word + ")", evidence: t, dedup_key: ex.url_template, marker: marker }];
     }
-    out
+    []
 }
 fn first_hit(ex, rule, sev, title, pattern) {
     let m = regex_find(pattern, ex.resp_body);
@@ -234,12 +221,15 @@ fn scan(ex) {
             break;
         }
     }
-    out += first_hit(ex, "disclosure.sql_error", "medium", "SQL error message in a response",
-        `You have an error in your SQL syntax|Warning: mysqli?_[a-z_]+\(|MySqlException|com\.mysql\.jdbc|Unclosed quotation mark (?:after|before) the character string|Incorrect syntax near|Microsoft OLE DB Provider for (?:ODBC Drivers|SQL Server)|\[Microsoft\]\[ODBC|ODBC SQL Server Driver|System\.Data\.SqlClient|ORA-[0-9]{5}:|PLS-[0-9]{5}:|quoted string not properly terminated|PostgreSQL query failed|pg_query\(\)|PSQLException|ERROR:\s+syntax error at or near|SQLSTATE\[[0-9A-Z]{5}\]|SQLite3::|sqlite3\.OperationalError|SQLITE_ERROR|Microsoft JET Database Engine|DB2 SQL error|\[IBM\]\[CLI Driver\]|Dynamic SQL Error`);
-    out += first_hit(ex, "disclosure.debug_page", "medium", "Framework debug page",
-        `You're seeing this error because you have <code>DEBUG = True</code>|Whoops! There was an error\.|<title>Action Controller: Exception caught</title>|Server Error in '[^']*' Application\.|ASP\.NET is configured to show verbose error messages|<title>Werkzeug Debugger</title>|Symfony\\Component\\[A-Za-z\\]+Exception|Whitelabel Error Page|vendor/laravel/framework`);
-    out += first_hit(ex, "disclosure.file_error", "info", "File system error in a response",
-        `failed to open stream|No such file or directory|The system cannot find the (?:file|path) specified|open_basedir restriction in effect|Cannot find module '`);
+    // Server error pages; client bundles embed these strings in their own error handling.
+    if !js {
+        out += first_hit(ex, "disclosure.sql_error", "medium", "SQL error message in a response",
+            `You have an error in your SQL syntax|Warning: mysqli?_[a-z_]+\(|MySqlException|com\.mysql\.jdbc|Unclosed quotation mark (?:after|before) the character string|Incorrect syntax near|Microsoft OLE DB Provider for (?:ODBC Drivers|SQL Server)|\[Microsoft\]\[ODBC|ODBC SQL Server Driver|System\.Data\.SqlClient|ORA-[0-9]{5}:|PLS-[0-9]{5}:|quoted string not properly terminated|PostgreSQL query failed|pg_query\(\)|PSQLException|ERROR:\s+syntax error at or near|SQLSTATE\[[0-9A-Z]{5}\]|SQLite3::|sqlite3\.OperationalError|SQLITE_ERROR|Microsoft JET Database Engine|DB2 SQL error|\[IBM\]\[CLI Driver\]|Dynamic SQL Error`);
+        out += first_hit(ex, "disclosure.debug_page", "medium", "Framework debug page",
+            `You're seeing this error because you have <code>DEBUG = True</code>|Whoops! There was an error\.|<title>Action Controller: Exception caught</title>|Server Error in '[^']*' Application\.|ASP\.NET is configured to show verbose error messages|<title>Werkzeug Debugger</title>|Symfony\\Component\\[A-Za-z\\]+Exception|Whitelabel Error Page|vendor/laravel/framework`);
+        out += first_hit(ex, "disclosure.file_error", "info", "File system error in a response",
+            `failed to open stream|No such file or directory|The system cannot find the (?:file|path) specified|open_basedir restriction in effect|Cannot find module '`);
+    }
     out += first_hit(ex, "disclosure.directory_listing", "low", "Directory listing",
         `<title>Index of /|<h1>Index of /|\[To Parent Directory\]|<title>Directory Listing For /|<title>Directory listing for /`);
     out += private_ips(ex);

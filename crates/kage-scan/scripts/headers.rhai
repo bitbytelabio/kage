@@ -70,11 +70,13 @@ fn parse_csp(p) {
     }
     d
 }
-fn csp_weaknesses(p) {
+// Weaknesses of one policy; a policy without script-src/default-src is only weak when no
+// policy has one (browsers enforce every policy).
+fn csp_weaknesses(p, any_script_policy) {
     let d = parse_csp(p);
     let src = ();
     if d.contains("script-src") { src = d["script-src"]; } else if d.contains("default-src") { src = d["default-src"]; }
-    if type_of(src) == "()" { return ["no script-src or default-src"]; }
+    if type_of(src) == "()" { return if any_script_policy { [] } else { ["no script-src or default-src"] }; }
     let w = [];
     let strong = false;
     let sd = src.contains("'strict-dynamic'");
@@ -98,16 +100,21 @@ fn scan(ex) {
     for p in header_csp { policies.push(p); }
     let html = is_html(ex);
     if html {
-        for c in regex_captures_all(`(?i)<meta[^>]+http-equiv\s*=\s*["']?content-security-policy["']?[^>]*content\s*=\s*["']([^"']+)`, head_of_body(ex, 4096)) {
-            policies.push(c[1]);
+        for c in regex_captures_all(`(?i)<meta[^>]+http-equiv\s*=\s*["']?content-security-policy["']?[^>]*content\s*=\s*(?:"([^"]*)"|'([^']*)')`, head_of_body(ex, 4096)) {
+            policies.push(if type_of(c[1]) == "string" { c[1] } else { c[2] });
         }
     }
     if ex.status == 200 && ex.content_type.to_lower().contains("text/html") && policies.is_empty() {
         out.push(#{ rule: "headers.no_csp", severity: "info", title: "HTML served without a Content-Security-Policy", evidence: ex.url, dedup_key: "" });
     }
     if !html { return out; }
+    let any_script_policy = false;
     for p in policies {
-        let w = csp_weaknesses(p);
+        let d = parse_csp(p);
+        if d.contains("script-src") || d.contains("default-src") { any_script_policy = true; }
+    }
+    for p in policies {
+        let w = csp_weaknesses(p, any_script_policy);
         if w.is_empty() { continue; }
         let sev = if w.contains("'unsafe-inline' in script-src") || w.contains("wildcard or scheme source in script-src") { "medium" } else { "low" };
         let marker = if p.len() <= 200 { p } else { "" };

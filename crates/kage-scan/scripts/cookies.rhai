@@ -53,7 +53,7 @@ fn parse_cookie(line) {
 fn max_age(c) {
     if !c.attrs.contains("max-age") { return (); }
     let m = c.attrs["max-age"];
-    if !regex_is_match(`^-?[0-9]+$`, m) { return (); }
+    if !regex_is_match(`^-?[0-9]{1,18}$`, m) { return (); }
     parse_int(m)
 }
 fn is_deleted(c) {
@@ -69,7 +69,10 @@ fn scan(ex) {
         let c = parse_cookie(line);
         let name = c.name;
         if name == "" { continue; }
-        if seen.contains(name) {
+        let deleted = is_deleted(c);
+        if deleted {
+            // Clearing a cookie before setting it again is not a duplicate.
+        } else if seen.contains(name) {
             if !dup.contains(name) {
                 dup.push(name);
                 out.push(#{ rule: "cookie.duplicate", severity: "info", title: "Cookie " + name + " set more than once", evidence: "Set-Cookie: " + name + "=… (repeated)", dedup_key: name, marker: name + "=" });
@@ -80,7 +83,7 @@ fn scan(ex) {
         if name == "rememberMe" && c.value == "deleteMe" {
             out.push(#{ rule: "cookie.shiro_remember_me", severity: "info", title: "Apache Shiro detected (rememberMe=deleteMe)", evidence: "Set-Cookie: rememberMe=deleteMe", dedup_key: "", marker: "rememberMe=deleteMe" });
         }
-        if is_deleted(c) { continue; }
+        if deleted { continue; }
         let session = regex_is_match(`(?i)sess|sid|auth|token|jwt`, name);
         if session && ex.scheme == "https" {
             let missing = [];
