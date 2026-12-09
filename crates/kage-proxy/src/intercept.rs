@@ -331,6 +331,11 @@ impl Intercept {
         }
     }
 
+    /// How many items are held (without copying them).
+    pub fn held_len(&self) -> usize {
+        self.lock().held.len()
+    }
+
     /// Held items in arrival order.
     pub fn items(&self) -> Vec<InterceptItem> {
         self.lock().held.values().map(|h| h.item.clone()).collect()
