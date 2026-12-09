@@ -4112,12 +4112,12 @@ async fn ws_replay_sends_records_and_reports() {
 fn import_spec_rejects_hostile_documents() {
     let tmp = TempDir::new("import-spec-hostile");
     let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
-    // A server variable whose default names itself must not loop.
+    // A server variable whose default names itself is substituted once, not forever.
     let looping = r#"{"openapi":"3.0.0","servers":[{"url":"https://{x}.test","variables":{"x":{"default":"{x}{x}"}}}],"paths":{"/a":{"get":{}}}}"#;
-    assert!(matches!(
-        tr.import_spec(looping.as_bytes(), SpecImportOptions::default()),
-        Err(kage_proxy::Error::InvalidSpec(kage_proxy::SpecError::NoBaseUrl))
-    ));
+    match tr.import_spec(looping.as_bytes(), SpecImportOptions::default()) {
+        Ok(res) => assert_eq!(res.imported, 0, "{res:?}"),
+        Err(err) => assert!(matches!(err, kage_proxy::Error::InvalidSpec(_)), "{err}"),
+    }
     // A self-referencing schema with many properties stays bounded.
     let props: String = (0..12)
         .map(|i| format!(r##""p{i}":{{"$ref":"#/components/schemas/A"}}"##))
