@@ -168,11 +168,25 @@ pub(super) fn build(
     extra: &[(String, Arc<str>)],
 ) -> Engine {
     let mut engine = Engine::new();
-    // Attack scripts loop over large wordlists: no operation or nesting limit unless the
-    // embedder sets one (0 = unlimited).
+    // Attack scripts loop over large wordlists: no operation limit unless the embedder sets one
+    // (0 = unlimited), but always enforce safe stack/collection ceilings so malformed scripts
+    // cannot stack-overflow or OOM the host process.
     let limits = shared.limits;
     engine.set_max_operations(limits.max_operations);
-    engine.set_max_expr_depths(limits.max_expr_depth, limits.max_function_expr_depth);
+    let expr_depth = if limits.max_expr_depth > 0 {
+        limits.max_expr_depth
+    } else {
+        128
+    };
+    let fn_expr_depth = if limits.max_function_expr_depth > 0 {
+        limits.max_function_expr_depth
+    } else {
+        64
+    };
+    engine.set_max_expr_depths(expr_depth, fn_expr_depth);
+    engine.set_max_string_size(16 * 1024 * 1024);
+    engine.set_max_array_size(65_536);
+    engine.set_max_map_size(16_384);
     engine.disable_symbol("eval");
     let log = shared.log.clone();
     engine.on_print(move |s| log.out(s));

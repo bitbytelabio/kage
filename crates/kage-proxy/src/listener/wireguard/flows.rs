@@ -147,10 +147,13 @@ pub(super) async fn handle_tcp(
     }
 }
 
+/// Maximum buffered inbound datagrams queued per UDP flow before dropping excess packets.
+const FLOW_QUEUE_CAP: usize = 512;
+
 struct Flow {
     /// Tells this flow from a later one under the same key.
     id: u64,
-    tx: mpsc::UnboundedSender<Bytes>,
+    tx: mpsc::Sender<Bytes>,
     last: Instant,
     idle: Duration,
 }
@@ -188,11 +191,14 @@ pub(super) async fn serve_udp(
         let key = (src, dst);
         let d = Bytes::from(payload);
         let mut map = lock(&flows);
-        if let Some(f) = map.get_mut(&key)
-            && f.tx.send(d.clone()).is_ok()
-        {
-            f.last = Instant::now();
-            continue;
+        if let Some(f) = map.get_mut(&key) {
+            match f.tx.try_send(d.clone()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {
+                    f.last = Instant::now();
+                    continue;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
         }
         if map.len() >= MAX_FLOWS {
             continue;
@@ -209,8 +215,8 @@ pub(super) async fn serve_udp(
         let id = next_id;
         let idle = if dns { DNS_IDLE } else { UDP_IDLE };
         let quic = !dns && srv.cfg.mitm && d.len() >= 1200 && d[0] & 0x80 != 0;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let _ = tx.send(d);
+        let (tx, rx) = mpsc::channel(FLOW_QUEUE_CAP);
+        let _ = tx.try_send(d);
         map.insert(
             key,
             Flow {

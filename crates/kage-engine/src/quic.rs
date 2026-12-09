@@ -41,7 +41,7 @@ pub type QuicResolveFn =
 
 /// The client side of one QUIC flow: datagrams from the client, and how to answer it.
 pub struct QuicClientIo {
-    pub rx: mpsc::UnboundedReceiver<Bytes>,
+    pub rx: mpsc::Receiver<Bytes>,
     pub tx: Arc<dyn Fn(Bytes) + Send + Sync>,
 }
 
@@ -52,7 +52,7 @@ pub enum QuicOutcome {
     /// Not an interceptable QUIC connection: relay `buffered` (already read) and then `rx`.
     Opaque {
         buffered: Vec<Bytes>,
-        rx: mpsc::UnboundedReceiver<Bytes>,
+        rx: mpsc::Receiver<Bytes>,
     },
 }
 

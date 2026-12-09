@@ -352,12 +352,15 @@ pub(crate) async fn handle_udp_associate(
                     }
                     let d = Bytes::from(payload_copy);
                     let forwarded = match existing {
-                        Some(tx) => tx.send(d.clone()).is_ok(),
+                        Some(tx) => !matches!(
+                            tx.try_send(d.clone()),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ),
                         None => false,
                     };
                     if !forwarded {
-                        let (tx, rx) = mpsc::unbounded_channel();
-                        let _ = tx.send(d);
+                        let (tx, rx) = mpsc::channel(512);
+                        let _ = tx.try_send(d);
                         let flow_id =
                             next_flow_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         lock_flows(&quic_flows)
@@ -513,7 +516,7 @@ pub(crate) async fn handle_udp_associate(
 
 struct QuicFlowEntry {
     id: u64,
-    tx: mpsc::UnboundedSender<Bytes>,
+    tx: mpsc::Sender<Bytes>,
 }
 
 /// Datagram channels of an association's QUIC flows, by `host:port` target.
@@ -559,7 +562,7 @@ struct QuicFlowCtx {
     port: i32,
     target_addr: String,
     connect_headers: Headers,
-    rx: mpsc::UnboundedReceiver<Bytes>,
+    rx: mpsc::Receiver<Bytes>,
 }
 
 /// Serves one QUIC flow of an association through the MITM proxy; relays it (and records its
