@@ -2331,11 +2331,11 @@ fn quic_pair(
 ) {
     let client: SocketAddr = "10.0.0.1:50000".parse().unwrap();
     let proxy_local: SocketAddr = "10.0.0.2:443".parse().unwrap();
-    let (c2p_tx, c2p_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+    let (c2p_tx, c2p_rx) = tokio::sync::mpsc::channel::<Bytes>(512);
     let (ep, to_client) = kage_quic::testing::virtual_client(
         client,
         Arc::new(move |_, b| {
-            let _ = c2p_tx.send(b);
+            let _ = c2p_tx.try_send(b);
         }),
     );
     let io = kage_engine::QuicClientIo {

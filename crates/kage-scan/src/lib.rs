@@ -317,8 +317,13 @@ impl Scanner {
         };
         let mut paths: Vec<_> = entries
             .filter_map(Result::ok)
+            .filter(|e| {
+                // `DirEntry::file_type` does not follow symlinks: skip symlinked scripts so
+                // an untrusted symlink in `scripts_dir` can never read files outside it.
+                e.file_type().is_ok_and(|ft| ft.is_file())
+                    && e.path().extension().is_some_and(|x| x == "rhai")
+            })
             .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "rhai"))
             .collect();
         paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         for path in paths {

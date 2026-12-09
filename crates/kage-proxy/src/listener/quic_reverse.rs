@@ -42,9 +42,11 @@ impl QuicReverseServer {
     }
 }
 
+const FLOW_QUEUE_CAP: usize = 512;
+
 struct Session {
     id: u64,
-    tx: mpsc::UnboundedSender<Bytes>,
+    tx: mpsc::Sender<Bytes>,
     last: Instant,
 }
 
@@ -109,7 +111,7 @@ async fn serve(
 ) {
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
     let mut next_id = 1u64;
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(Bytes, SocketAddr)>();
+    let (out_tx, mut out_rx) = mpsc::channel::<(Bytes, SocketAddr)>(2048);
     let writer = Arc::clone(&sock);
     let writer_stop = stop.clone();
     tokio::spawn(async move {
@@ -144,11 +146,14 @@ async fn serve(
         };
         let d = Bytes::copy_from_slice(&buf[..n]);
         let mut map = lock(&sessions);
-        if let Some(s) = map.get_mut(&src)
-            && s.tx.send(d.clone()).is_ok()
-        {
-            s.last = Instant::now();
-            continue;
+        if let Some(s) = map.get_mut(&src) {
+            match s.tx.try_send(d.clone()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {
+                    s.last = Instant::now();
+                    continue;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
         }
         if map.len() >= MAX_QUIC_REVERSE_SESSIONS {
             let now = Instant::now();
@@ -157,8 +162,8 @@ async fn serve(
                 continue;
             }
         }
-        let (tx, rx) = mpsc::unbounded_channel();
-        let _ = tx.send(d);
+        let (tx, rx) = mpsc::channel(FLOW_QUEUE_CAP);
+        let _ = tx.try_send(d);
         let id = next_id;
         next_id = next_id.wrapping_add(1);
         map.insert(
@@ -176,7 +181,7 @@ async fn serve(
             if let Some(s) = lock(&reply_sessions).get_mut(&src).filter(|s| s.id == id) {
                 s.last = Instant::now();
             }
-            let _ = out.send((b, src));
+            let _ = out.try_send((b, src));
         });
         let proxy = Arc::clone(&proxy);
         let authority = authority.clone();
@@ -226,7 +231,7 @@ async fn serve(
 pub(crate) async fn relay_opaque(
     addrs: &[SocketAddr],
     buffered: Vec<Bytes>,
-    mut rx: mpsc::UnboundedReceiver<Bytes>,
+    mut rx: mpsc::Receiver<Bytes>,
     reply: Arc<dyn Fn(Bytes) + Send + Sync>,
     idle: Duration,
 ) {

@@ -213,9 +213,12 @@ mod imp {
         .await
     }
 
+    /// Maximum buffered datagrams queued per transparent UDP flow before dropping excess packets.
+    const FLOW_QUEUE_CAP: usize = 512;
+
     struct Flow {
         id: u64,
-        tx: mpsc::UnboundedSender<Bytes>,
+        tx: mpsc::Sender<Bytes>,
         last: Instant,
     }
 
@@ -290,18 +293,21 @@ mod imp {
             let d = Bytes::copy_from_slice(&buf[..n]);
             let key = (client, dst);
             let mut map = lock(&flows);
-            if let Some(f) = map.get_mut(&key)
-                && f.tx.send(d.clone()).is_ok()
-            {
-                f.last = Instant::now();
-                continue;
+            if let Some(f) = map.get_mut(&key) {
+                match f.tx.try_send(d.clone()) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {
+                        f.last = Instant::now();
+                        continue;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                }
             }
             if map.len() >= cfg.max_flows {
                 continue;
             }
             let quic = d.len() >= 1200 && d[0] & 0x80 != 0;
-            let (tx, rx) = mpsc::unbounded_channel();
-            let _ = tx.send(d);
+            let (tx, rx) = mpsc::channel(FLOW_QUEUE_CAP);
+            let _ = tx.try_send(d);
             let id = next_id;
             next_id = next_id.wrapping_add(1);
             map.insert(
@@ -345,7 +351,10 @@ mod imp {
                         let Some(f) = map.get_mut(&key).filter(|f| f.id == id) else {
                             return;
                         };
-                        if f.tx.send(Bytes::copy_from_slice(&buf[..n])).is_err() {
+                        if matches!(
+                            f.tx.try_send(Bytes::copy_from_slice(&buf[..n])),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ) {
                             return;
                         }
                         f.last = Instant::now();
