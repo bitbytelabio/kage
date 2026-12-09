@@ -1,5 +1,6 @@
 // Leaked secrets in a response: cloud keys, private keys, vendor tokens, connection strings,
-// high-entropy assignments, JWTs.
+// high-entropy assignments, JWTs, JSON Web Key Sets and private JWKs, and unsigned (alg none)
+// JWTs in requests or responses.
 fn rules() {
     [
         #{ id: "secret.aws_key", name: "AWS access key disclosed", severity: "high", confidence: "certain",
@@ -34,6 +35,18 @@ fn rules() {
            background: "A response assigns a 40-character value to an AWS secret access key. With the matching key id it signs API calls as that AWS identity.",
            remediation: "Deactivate and rotate the key pair, and never send AWS credentials to clients.",
            cwe: [798], references: ["https://cwe.mitre.org/data/definitions/798.html"] },
+        #{ id: "secret.jwks", name: "JSON Web Key Set disclosed", severity: "info", confidence: "certain",
+           background: "A response contains a JSON Web Key Set. Public key sets are expected at discovery endpoints, but a set served elsewhere may hold keys not meant to be public and maps the token signing setup for attacks such as algorithm confusion.",
+           remediation: "Confirm the set holds only public keys and is served only where clients need it.",
+           cwe: [200], references: ["https://cwe.mitre.org/data/definitions/200.html", "https://portswigger.net/kb/issues/00600700_json-web-key-set-disclosed"] },
+        #{ id: "secret.jwk_private", name: "JWT private key disclosed", severity: "high", confidence: "certain",
+           background: "A response contains a JSON Web Key with private members (d, p, q, dp, dq, qi) or a symmetric key (k). Anyone holding it can sign tokens the server accepts.",
+           remediation: "Replace the key pair, remove private members from served keys, and keep signing keys server-side.",
+           cwe: [321, 200], references: ["https://cwe.mitre.org/data/definitions/321.html", "https://portswigger.net/kb/issues/00600800_jwt-private-key-disclosed"] },
+        #{ id: "secret.jwt_alg_none", name: "Unsigned JWT (alg none)", severity: "medium", confidence: "firm",
+           background: "A JSON Web Token uses the none algorithm, so it carries no signature. If the server accepts such tokens, anyone can forge claims and impersonate any user.",
+           remediation: "Reject tokens with alg none and verify every token against an allow-listed algorithm and key.",
+           cwe: [345], references: ["https://cwe.mitre.org/data/definitions/345.html", "https://portswigger.net/web-security/jwt"] },
     ]
 }
 fn token_kinds() {
@@ -129,6 +142,23 @@ fn connection_strings(text) {
     }
     out
 }
+// The first JWT in `text` whose header says alg none.
+fn unsigned_jwts(text, part) {
+    let n = 0;
+    for t in regex_find_all(`\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*`, text) {
+        n += 1;
+        if n > 20 { break; }
+        let head = t.split(".")[0];
+        let none = false;
+        try {
+            none = regex_is_match(`(?i)"alg"\s*:\s*"none"`, base64url_decode(head).as_string());
+        } catch { }
+        if none {
+            return [#{ rule: "secret.jwt_alg_none", severity: "medium", title: "Unsigned JWT (alg none) in the " + part, evidence: mask_secret(t), dedup_key: head, marker: t, marker_part: part }];
+        }
+    }
+    []
+}
 fn scan(ex) {
     let text = ex.resp_head + "\n" + ex.resp_body;
     let out = tokens(text);
@@ -164,5 +194,19 @@ fn scan(ex) {
     if type_of(jwt) == "string" {
         out.push(#{ rule: "secret.jwt", severity: "low", title: "JWT in a response body", evidence: mask_secret(jwt), dedup_key: ex.url_template, marker: jwt });
     }
+    let body = ex.resp_body;
+    if body.contains("\"kty\"") {
+        if regex_is_match(`"keys"\s*:\s*\[`, body) {
+            out.push(#{ rule: "secret.jwks", severity: "info", title: "JSON Web Key Set in a response", evidence: ex.url, dedup_key: ex.url_template, marker: "\"keys\"" });
+        }
+        let jwk_re = `"(d|p|q|dp|dq|qi|k)"\s*:\s*"([A-Za-z0-9_-]{16,})"`;
+        let m = regex_find(jwk_re, body);
+        if type_of(m) == "string" {
+            let c = regex_captures_all(jwk_re, m)[0];
+            out.push(#{ rule: "secret.jwk_private", severity: "high", title: "Private JWK member " + c[1] + " in a response", evidence: c[1] + ": " + mask_secret(c[2]), dedup_key: c[2], marker: c[2] });
+        }
+    }
+    out += unsigned_jwts(ex.req_head, "request");
+    out += unsigned_jwts(text, "response");
     out
 }

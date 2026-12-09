@@ -1,5 +1,6 @@
-// Security headers on HTML documents: CSP presence and strength, framing, HSTS, nosniff,
-// Permissions-Policy, Referrer-Policy, and pages served over plain HTTP.
+// Security headers on HTML documents: CSP presence and strength (report-only policies, public
+// script hosts, inline styles, form-action), framing, site isolation (COOP/COEP/CORP), HSTS,
+// nosniff, Permissions-Policy, Referrer-Policy, and pages served over plain HTTP.
 fn rules() {
     [
         #{ id: "headers.no_csp", name: "Content Security Policy not set", severity: "info", confidence: "certain",
@@ -34,6 +35,22 @@ fn rules() {
            background: "A page is served over plain HTTP. Anyone on the network path can read and modify it, including credentials and session cookies.",
            remediation: "Serve the site only over HTTPS and redirect HTTP to HTTPS.",
            cwe: [319], references: ["https://cwe.mitre.org/data/definitions/319.html"] },
+        #{ id: "headers.site_isolation", name: "Site isolation headers missing", severity: "info", confidence: "firm",
+           background: "A document lacks Cross-Origin-Opener-Policy, Cross-Origin-Embedder-Policy or Cross-Origin-Resource-Policy, so it is not process-isolated from cross-origin pages and is more exposed to Spectre-style side channels and cross-window attacks.",
+           remediation: "Send Cross-Origin-Opener-Policy: same-origin, Cross-Origin-Embedder-Policy: require-corp (or credentialless) and Cross-Origin-Resource-Policy: same-origin where compatible.",
+           cwe: [693], references: ["https://cwe.mitre.org/data/definitions/693.html", "https://www.zaproxy.org/docs/alerts/90004/"] },
+        #{ id: "headers.csp_report_only", name: "Content-Security-Policy not enforced (report-only)", severity: "info", confidence: "certain",
+           background: "The page sends only Content-Security-Policy-Report-Only. Browsers report violations of that policy but do not block anything, so it gives no protection against XSS.",
+           remediation: "Once the reports are clean, send the policy as Content-Security-Policy.",
+           cwe: [693], references: ["https://cwe.mitre.org/data/definitions/693.html", "https://portswigger.net/kb/issues/00200509_content-security-policy-not-enforced"] },
+        #{ id: "headers.csp_style_inline", name: "CSP allows inline styles", severity: "info", confidence: "firm",
+           background: "The page's Content-Security-Policy allows 'unsafe-inline' styles. Injected CSS can then restyle the page for UI redressing or exfiltrate data such as CSRF tokens through attribute selectors.",
+           remediation: "Drop 'unsafe-inline' from style-src and use nonces or hashes for the inline styles the page needs.",
+           cwe: [116], references: ["https://cwe.mitre.org/data/definitions/116.html", "https://portswigger.net/kb/issues/00200505_content-security-policy-allows-untrusted-style-execution"] },
+        #{ id: "headers.csp_no_form_action", name: "CSP does not restrict form targets", severity: "info", confidence: "firm",
+           background: "The page's Content-Security-Policy has no form-action directive, and default-src does not cover form submissions. Injected markup can then add or retarget a form that sends user input to an attacker's site.",
+           remediation: "Add form-action 'self' (or the specific origins forms submit to) to the policy.",
+           cwe: [116], references: ["https://cwe.mitre.org/data/definitions/116.html", "https://portswigger.net/kb/issues/00200508_content-security-policy-allows-form-hijacking"] },
     ]
 }
 fn is_html(ex) {
@@ -53,6 +70,21 @@ fn join(a, sep) {
 }
 fn head_of_body(ex, n) {
     ex.resp_body.sub_string(0, n)
+}
+// A CSP source on a host where anyone can publish scripts (public CDNs, cloud hosting).
+fn is_public_script_host(s) {
+    let t = s;
+    if t.starts_with("https://") { t = t.sub_string(8); } else if t.starts_with("http://") { t = t.sub_string(7); }
+    let i = t.index_of("/");
+    if i >= 0 { t = t.sub_string(0, i); }
+    i = t.index_of(":");
+    if i >= 0 { t = t.sub_string(0, i); }
+    if t.starts_with("*.") { t = t.sub_string(2); }
+    if t == "" { return false; }
+    for b in ["cdnjs.cloudflare.com", "cdn.jsdelivr.net", "unpkg.com", "googleapis.com", "google.com", "gstatic.com", "raw.githubusercontent.com", "github.io", "cloudfront.net", "amazonaws.com", "herokuapp.com", "firebaseapp.com", "appspot.com", "azurewebsites.net", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "code.jquery.com", "rawgit.com", "blob.core.windows.net"] {
+        if t == b || t.ends_with("." + b) { return true; }
+    }
+    false
 }
 // Directive name -> array of lowercase sources.
 fn parse_csp(p) {
@@ -90,6 +122,9 @@ fn csp_weaknesses(p, any_script_policy) {
         for s in src {
             if ["*", "http:", "https:", "data:"].contains(s) { w.push("wildcard or scheme source in script-src"); break; }
         }
+        for s in src {
+            if is_public_script_host(s) { w.push("script-src allows public host " + s); break; }
+        }
     }
     w
 }
@@ -105,7 +140,12 @@ fn scan(ex) {
         }
     }
     if ex.status == 200 && ex.content_type.to_lower().contains("text/html") && policies.is_empty() {
-        out.push(#{ rule: "headers.no_csp", severity: "info", title: "HTML served without a Content-Security-Policy", evidence: ex.url, dedup_key: "" });
+        let ro = header(ex.resp_head, "Content-Security-Policy-Report-Only");
+        if type_of(ro) == "string" {
+            out.push(#{ rule: "headers.csp_report_only", severity: "info", title: "Content-Security-Policy is report-only", evidence: "Content-Security-Policy-Report-Only: " + ro, dedup_key: "", marker: "Content-Security-Policy-Report-Only" });
+        } else {
+            out.push(#{ rule: "headers.no_csp", severity: "info", title: "HTML served without a Content-Security-Policy", evidence: ex.url, dedup_key: "" });
+        }
     }
     if !html { return out; }
     let any_script_policy = false;
@@ -119,6 +159,29 @@ fn scan(ex) {
         let sev = if w.contains("'unsafe-inline' in script-src") || w.contains("wildcard or scheme source in script-src") { "medium" } else { "low" };
         let marker = if p.len() <= 200 { p } else { "" };
         out.push(#{ rule: "headers.csp_weak", severity: sev, title: "Weak Content-Security-Policy: " + w[0], evidence: join(w, "; "), dedup_key: p, marker: marker });
+    }
+    if !policies.is_empty() {
+        let form_action = false;
+        let style_done = false;
+        for p in policies {
+            let d = parse_csp(p);
+            if d.contains("form-action") { form_action = true; }
+            if style_done { continue; }
+            let st = ();
+            if d.contains("style-src") { st = d["style-src"]; } else if d.contains("default-src") { st = d["default-src"]; }
+            if type_of(st) == "()" || !st.contains("'unsafe-inline'") { continue; }
+            let strong = false;
+            for s in st {
+                if s.starts_with("'nonce-") || s.starts_with("'sha256-") || s.starts_with("'sha384-") || s.starts_with("'sha512-") { strong = true; }
+            }
+            if !strong {
+                style_done = true;
+                out.push(#{ rule: "headers.csp_style_inline", severity: "info", title: "CSP allows inline styles ('unsafe-inline' in style-src)", evidence: p.sub_string(0, 200), dedup_key: "" });
+            }
+        }
+        if !form_action {
+            out.push(#{ rule: "headers.csp_no_form_action", severity: "info", title: "CSP has no form-action directive", evidence: policies[0].sub_string(0, 200), dedup_key: "" });
+        }
     }
     if !is_document(ex) { return out; }
     let ok2xx = ex.status >= 200 && ex.status < 300;
@@ -141,6 +204,22 @@ fn scan(ex) {
                 if t != "deny" && t != "sameorigin" {
                     out.push(#{ rule: "headers.clickjacking", severity: "low", title: "X-Frame-Options value " + v + " is not enforced", evidence: "X-Frame-Options: " + v, dedup_key: "invalid", marker: v });
                 }
+            }
+        }
+        for s in [
+            #{ h: "Cross-Origin-Opener-Policy", ok: ["same-origin", "same-origin-allow-popups", "noopener-allow-popups"] },
+            #{ h: "Cross-Origin-Embedder-Policy", ok: ["require-corp", "credentialless"] },
+            #{ h: "Cross-Origin-Resource-Policy", ok: ["same-origin", "same-site", "cross-origin"] },
+        ] {
+            let v = header(ex.resp_head, s.h);
+            if type_of(v) != "string" {
+                out.push(#{ rule: "headers.site_isolation", severity: "info", title: s.h + " missing", evidence: ex.url, dedup_key: s.h.to_lower() });
+                continue;
+            }
+            let t = v.split(";")[0];
+            t.trim();
+            if !s.ok.contains(t.to_lower()) {
+                out.push(#{ rule: "headers.site_isolation", severity: "info", title: s.h + " is " + v, evidence: s.h + ": " + v, dedup_key: s.h.to_lower(), marker: v });
             }
         }
     }

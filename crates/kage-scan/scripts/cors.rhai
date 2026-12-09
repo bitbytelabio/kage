@@ -1,5 +1,6 @@
-// CORS: the null origin with credentials, a reflected foreign origin, wildcards, and plain-HTTP
-// origins trusted with credentials.
+// CORS: the null origin with credentials, a reflected foreign origin, wildcards, plain-HTTP
+// origins trusted with credentials, and Flash/Silverlight cross-domain policy files open to any
+// domain.
 fn rules() {
     [
         #{ id: "cors.null_origin", name: "CORS: null origin trusted with credentials", severity: "medium", confidence: "certain",
@@ -22,10 +23,46 @@ fn rules() {
            background: "An HTTPS response trusts an http:// origin with credentials. A network attacker who controls that plain-HTTP origin can read authenticated HTTPS responses.",
            remediation: "Trust only https:// origins for credentialed CORS.",
            cwe: [942], references: ["https://cwe.mitre.org/data/definitions/942.html"] },
+        #{ id: "cors.crossdomain_policy", name: "Cross-domain policy file allows any domain", severity: "medium", confidence: "certain",
+           background: "crossdomain.xml (Flash) or clientaccesspolicy.xml (Silverlight) grants every domain access. Clients that honour these files, such as legacy plugins and some native or desktop apps, let any site read authenticated responses from this host.",
+           remediation: "Remove the policy file, or list only trusted domains in it.",
+           cwe: [942], references: ["https://cwe.mitre.org/data/definitions/942.html", "https://portswigger.net/kb/issues/00200400_flash-cross-domain-policy", "https://portswigger.net/kb/issues/00200500_silverlight-cross-domain-policy"] },
     ]
 }
+fn path_of(url) {
+    let u = url;
+    let i = u.index_of("#");
+    if i >= 0 { u = u.sub_string(0, i); }
+    i = u.index_of("?");
+    if i >= 0 { u = u.sub_string(0, i); }
+    let s = u.index_of("://");
+    if s >= 0 {
+        let rest = u.sub_string(s + 3);
+        let p = rest.index_of("/");
+        u = if p >= 0 { rest.sub_string(p) } else { "/" };
+    }
+    u.to_lower()
+}
+fn crossdomain(ex) {
+    if ex.status != 200 { return []; }
+    let path = path_of(ex.url);
+    let m = ();
+    let title = "";
+    let key = "";
+    if path.ends_with("/crossdomain.xml") {
+        m = regex_find(`(?i)<allow-access-from\b[^>]*\bdomain\s*=\s*["']\*["']`, ex.resp_body);
+        title = "Flash cross-domain policy allows any domain";
+        key = "crossdomain.xml";
+    } else if path.ends_with("/clientaccesspolicy.xml") {
+        m = regex_find(`(?i)<domain\b[^>]*\buri\s*=\s*["']\*["']`, ex.resp_body);
+        title = "Silverlight cross-domain policy allows any domain";
+        key = "clientaccesspolicy.xml";
+    }
+    if type_of(m) != "string" { return []; }
+    [#{ rule: "cors.crossdomain_policy", severity: "medium", title: title, evidence: m, dedup_key: key, marker: m }]
+}
 fn scan(ex) {
-    let out = [];
+    let out = crossdomain(ex);
     let acao = header(ex.resp_head, "Access-Control-Allow-Origin");
     if type_of(acao) != "string" { return out; }
     let acac = header(ex.resp_head, "Access-Control-Allow-Credentials");

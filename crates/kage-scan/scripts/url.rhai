@@ -1,6 +1,6 @@
 // Sensitive data in URLs and cleartext authentication: session ids and passwords in query
-// strings, sensitive parameters, leaks through Referer, HTTP auth over plain HTTP, and the
-// OAuth password grant.
+// strings, sensitive parameters, leaks through Referer, HTTP auth over plain HTTP, the OAuth
+// password grant, and SQL statements in request parameters.
 fn rules() {
     [
         #{ id: "url.session_id", name: "Session id in URL", severity: "medium", confidence: "firm",
@@ -27,6 +27,10 @@ fn rules() {
            background: "The client uses the OAuth password grant, handing the user's password to the client. The grant is deprecated because it exposes credentials and cannot support MFA.",
            remediation: "Use the authorization code flow with PKCE.",
            cwe: [522], references: ["https://cwe.mitre.org/data/definitions/522.html"] },
+        #{ id: "request.sql_statement", name: "SQL statement in request parameter", severity: "medium", confidence: "tentative",
+           background: "A request parameter carries a full SQL statement. The client may be building queries that the server executes, which allows arbitrary SQL.",
+           remediation: "Build queries on the server from validated parameters; never accept SQL from clients.",
+           cwe: [598, 89], references: ["https://cwe.mitre.org/data/definitions/598.html", "https://portswigger.net/kb/issues/00400480_sql-statement-in-request-parameter"] },
     ]
 }
 fn query_of(url) {
@@ -59,6 +63,23 @@ fn first_word(v) {
 fn scan(ex) {
     let out = [];
     let qs = query_parse(query_of(ex.url));
+    let ct = header(ex.req_head, "Content-Type");
+    let bq = if type_of(ct) == "string" && ct.to_lower().contains("application/x-www-form-urlencoded") { query_parse(ex.req_body) } else { #{} };
+    let sql = 0;
+    for params in [qs, bq] {
+        for k in params.keys() {
+            if sql >= 3 { break; }
+            let texts = [k];
+            texts += params[k];
+            for t in texts {
+                if type_of(regex_find(`(?i)\b(?:select[ \t\r\n]+[A-Za-z0-9_*,.\x60"\[\]() \t\r\n]{1,200}?[ \t\r\n]+from[ \t\r\n]+[A-Za-z0-9_.\x60"\[\]]+(?:[ \t\r\n]+(?:where|order[ \t\r\n]+by|group[ \t\r\n]+by|limit|join|inner|left)\b|[ \t\r\n]*(?:;|$))|insert[ \t\r\n]+into[ \t\r\n]+[A-Za-z0-9_.\x60"\[\]]+[ \t\r\n]*(?:\(|values\b|select\b)|update[ \t\r\n]+[A-Za-z0-9_.\x60"\[\]]+[ \t\r\n]+set[ \t\r\n]+[A-Za-z0-9_.\x60"\[\]]+[ \t\r\n]*=|delete[ \t\r\n]+from[ \t\r\n]+[A-Za-z0-9_.\x60"\[\]]+(?:[ \t\r\n]+where\b|[ \t\r\n]*(?:;|$))|union[ \t\r\n]+(?:all[ \t\r\n]+)?select\b)`, t)) != "string" { continue; }
+                sql += 1;
+                let v = if t == k { first_value(params[k]) } else { t };
+                out.push(#{ rule: "request.sql_statement", severity: "medium", title: "SQL statement in parameter " + k, evidence: k + "=" + v.sub_string(0, 120), dedup_key: ex.url_template + "|" + k, marker: k + "=", marker_part: "request" });
+                break;
+            }
+        }
+    }
     let reported = [];
     for k in qs.keys() {
         let n = k.to_lower();
@@ -132,13 +153,9 @@ fn scan(ex) {
             if v.to_lower() == "password" { grant = "query"; }
         }
     }
-    let ct = header(ex.req_head, "Content-Type");
-    if grant == "" && type_of(ct) == "string" && ct.to_lower().contains("application/x-www-form-urlencoded") {
-        let bq = query_parse(ex.req_body);
-        if bq.contains("grant_type") {
-            for v in bq["grant_type"] {
-                if v.to_lower() == "password" { grant = "body"; }
-            }
+    if grant == "" && bq.contains("grant_type") {
+        for v in bq["grant_type"] {
+            if v.to_lower() == "password" { grant = "body"; }
         }
     }
     if grant != "" {

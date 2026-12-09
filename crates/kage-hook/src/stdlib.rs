@@ -23,8 +23,9 @@ const MAX_PATTERN_BYTES: usize = 1024;
 const MAX_REGEX_SIZE: usize = 1 << 20;
 /// Maximum total elements produced by `regex_find_all` or `regex_captures_all`.
 const MAX_REGEX_ELEMENTS: usize = 16_384;
-/// Patterns kept compiled per thread, so a pattern used in a loop compiles once.
-const REGEX_CACHE_LEN: usize = 256;
+/// Patterns kept compiled per thread, so a pattern used in a loop compiles once; sized above the
+/// built-in scan scripts' distinct patterns (~230).
+const REGEX_CACHE_LEN: usize = 512;
 
 /// URL-safe alphabet; encodes without padding, decodes with or without it.
 const BASE64_URL: GeneralPurpose = GeneralPurpose::new(

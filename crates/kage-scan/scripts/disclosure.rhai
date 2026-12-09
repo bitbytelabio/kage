@@ -1,6 +1,7 @@
-// Information disclosure: source maps, stack traces, SQL and debug errors, private IPs, emails,
-// card numbers, password hashes, suspicious comments, directory listings, robots.txt, and
-// passwords written to the browser console.
+// Information disclosure: source maps, stack traces, SQL and debug errors, server-side source
+// code, server file paths, private IPs, emails, card numbers, US Social Security numbers,
+// password hashes, suspicious comments, directory listings, robots.txt, and passwords written to
+// the browser console.
 fn rules() {
     [
         #{ id: "disclosure.sourcemap", name: "JavaScript source map exposed", severity: "info", confidence: "firm",
@@ -55,6 +56,18 @@ fn rules() {
            background: "Client code logs a password or secret to the console. Anyone with access to the browser, extensions or log collectors can read it.",
            remediation: "Remove logging of credentials from client code.",
            cwe: [532], references: ["https://cwe.mitre.org/data/definitions/532.html"] },
+        #{ id: "disclosure.source_code", name: "Server-side source code disclosed", severity: "low", confidence: "firm",
+           background: "A response contains server-side source (PHP, ASP.NET, JSP or ColdFusion tags) that should have been executed, not served. Source reveals logic, file layout and often credentials.",
+           remediation: "Make sure the server executes these files instead of serving them, and keep backups and copies out of the web root.",
+           cwe: [540, 200], references: ["https://cwe.mitre.org/data/definitions/540.html", "https://www.zaproxy.org/docs/alerts/10099/", "https://portswigger.net/kb/issues/006000b0_source-code-disclosure"] },
+        #{ id: "disclosure.full_path", name: "Server file path disclosed", severity: "low", confidence: "tentative",
+           background: "A response contains an absolute file path on the server (for example under /var/www or C:\\inetpub). It reveals the deployment layout and helps target path traversal and file inclusion.",
+           remediation: "Return generic error pages and keep server paths out of responses.",
+           cwe: [209], references: ["https://cwe.mitre.org/data/definitions/209.html", "https://www.zaproxy.org/docs/alerts/110009/"] },
+        #{ id: "disclosure.ssn", name: "US Social Security number disclosed", severity: "medium", confidence: "tentative",
+           background: "A response contains a number in the format of a US Social Security number. Exposed SSNs enable identity theft and break privacy regulations.",
+           remediation: "Never return full Social Security numbers; mask all but the last four digits.",
+           cwe: [359, 200], references: ["https://cwe.mitre.org/data/definitions/359.html", "https://portswigger.net/kb/issues/00600400_social-security-numbers-disclosed"] },
     ]
 }
 fn is_html(ex) {
@@ -161,6 +174,23 @@ fn cards(ex) {
     }
     out
 }
+fn ssns(ex) {
+    let out = [];
+    let ct = ex.content_type.to_lower();
+    if ct.contains("image/") || ct.contains("css") || ct.contains("font") || is_javascript(ex) { return out; }
+    let n = 0;
+    let reported = [];
+    for c in regex_captures_all(`\b([0-9]{3})-([0-9]{2})-([0-9]{4})\b`, ex.resp_body) {
+        n += 1;
+        if n > 50 || reported.len() >= 3 { break; }
+        if c[1] == "000" || c[1] == "666" || c[1].starts_with("9") || c[2] == "00" || c[3] == "0000" { continue; }
+        let num = c[0];
+        if reported.contains(num) { continue; }
+        reported.push(num);
+        out.push(#{ rule: "disclosure.ssn", severity: "medium", title: "Social Security number in a response", evidence: mask_secret(num), dedup_key: num, marker: num });
+    }
+    out
+}
 fn hashes(ex) {
     let out = [];
     let reported = [];
@@ -229,12 +259,21 @@ fn scan(ex) {
             `You're seeing this error because you have <code>DEBUG = True</code>|Whoops! There was an error\.|<title>Action Controller: Exception caught</title>|Server Error in '[^']*' Application\.|ASP\.NET is configured to show verbose error messages|<title>Werkzeug Debugger</title>|Symfony\\Component\\[A-Za-z\\]+Exception|Whitelabel Error Page|vendor/laravel/framework`);
         out += first_hit(ex, "disclosure.file_error", "info", "File system error in a response",
             `failed to open stream|No such file or directory|The system cannot find the (?:file|path) specified|open_basedir restriction in effect|Cannot find module '`);
+        out += first_hit(ex, "disclosure.source_code", "low", "Server-side source code in a response",
+            `<\?php[\s]|<%@\s*(?:Page|Control|Master|WebHandler|WebService|Application|Import|Assembly|Register|OutputCache|Language)\b|<%@\s*(?:page|include|taglib)\s|(?i:<cf(?:set|query|component|function|include)\b)`);
+        let path_re = `(?:^|[^A-Za-z0-9._/~-])((?:/(?:var/www|home/[A-Za-z0-9._-]{1,32}|usr/(?:local|share|lib)|opt|srv|root|Users/[A-Za-z0-9._-]{1,32}|Library/WebServer)/|[A-Za-z]:\\(?:inetpub|Windows|Users|Program Files(?: \(x86\))?|xampp|wamp64|wamp)\\)[A-Za-z0-9._/\\-]{1,160}\.(?:php|phtml|inc|py|rb|java|jsp|class|aspx?|cs|vb|go|pl|cgi|conf|ini|log|ya?ml|json|xml|ts))\b`;
+        let fm = regex_find(path_re, ex.resp_body);
+        if type_of(fm) == "string" {
+            let p = regex_captures_all(path_re, fm)[0][1];
+            out.push(#{ rule: "disclosure.full_path", severity: "low", title: "Server file path in a response", evidence: p, dedup_key: ex.url_template, marker: p });
+        }
     }
     out += first_hit(ex, "disclosure.directory_listing", "low", "Directory listing",
         `<title>Index of /|<h1>Index of /|\[To Parent Directory\]|<title>Directory Listing For /|<title>Directory listing for /`);
     out += private_ips(ex);
     out += emails(ex);
     out += cards(ex);
+    out += ssns(ex);
     out += hashes(ex);
     out += comments(ex);
     if ex.status == 200 && path_of(ex.url).ends_with("/robots.txt") {
