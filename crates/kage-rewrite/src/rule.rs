@@ -25,6 +25,9 @@ pub(crate) const SNAPSHOT_VALUE_MAX: usize = 4 << 10;
 pub const PHASE_REQUEST: &str = "request";
 /// The phase of a rule that rewrites the response.
 pub const PHASE_RESPONSE: &str = "response";
+/// The phase of a tamper hook run on each WebSocket message; its matchers see the handshake
+/// request as a request-phase rule does. Not a rewrite rule phase.
+pub const PHASE_WS_MESSAGE: &str = "ws_message";
 
 /// Request action.
 pub const ACTION_SET_METHOD: &str = "set_method";

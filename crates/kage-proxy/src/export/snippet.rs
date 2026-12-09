@@ -1,0 +1,263 @@
+//! Renders a recorded request as a curl command, a Python `requests` call, or raw HTTP/1.1.
+
+use std::fmt::Write as _;
+use std::str::FromStr;
+
+use http::Uri;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, SnippetError};
+use crate::store::Traffic;
+
+/// Largest request body a snippet embeds.
+pub const MAX_SNIPPET_BODY: usize = 1 << 20;
+
+/// Output of [`Traffic::export_snippet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnippetFormat {
+    /// A `curl` command line for a POSIX shell.
+    Curl,
+    /// A Python script calling `requests.request`.
+    Python,
+    /// Raw HTTP/1.1 request bytes as Latin-1 text, CRLF line endings.
+    Http,
+}
+
+impl FromStr for SnippetFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "curl" => Ok(Self::Curl),
+            "python" => Ok(Self::Python),
+            "http" => Ok(Self::Http),
+            other => Err(format!(
+                "unknown snippet format {other:?} (curl, python, http)"
+            )),
+        }
+    }
+}
+
+/// Headers the HTTP client recomputes, left out of curl and Python snippets.
+const CLIENT_SET_HEADERS: [&str; 6] = [
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "proxy-connection",
+    "accept-encoding",
+];
+
+struct Parsed {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+}
+
+impl Traffic {
+    /// Renders the request of exchange `id` as `format`; `None` when `id` is unknown.
+    pub fn export_snippet(&self, id: &str, format: SnippetFormat) -> Result<Option<String>> {
+        let Some(view) = self.scan_view(id, MAX_SNIPPET_BODY + 1)? else {
+            return Ok(None);
+        };
+        if view.req_body.len() > MAX_SNIPPET_BODY {
+            return Err(SnippetError::BodyTooLarge {
+                limit: MAX_SNIPPET_BODY,
+            }
+            .into());
+        }
+        let uri: Uri = view.url.parse().map_err(|_| SnippetError::NotHttp)?;
+        if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
+            return Err(SnippetError::NotHttp.into());
+        }
+        let parsed = parse_head(&view.req_head, &view.method, &uri);
+        let body = &view.req_body;
+        Ok(Some(match format {
+            SnippetFormat::Http => render_http(&parsed, &uri, body),
+            SnippetFormat::Curl => render_curl(&parsed, &view.url, body),
+            SnippetFormat::Python => render_python(&parsed, &view.url, body),
+        }))
+    }
+}
+
+/// Splits a stored request head (`METHOD target PROTO\nName: value\n…`).
+fn parse_head(head: &str, method: &str, uri: &Uri) -> Parsed {
+    let mut lines = head.lines();
+    let mut first = lines.next().unwrap_or_default().split_whitespace();
+    let method = first
+        .next()
+        .map_or_else(|| method.to_owned(), str::to_owned);
+    let target = first.next().map_or_else(
+        || {
+            uri.path_and_query()
+                .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned())
+        },
+        str::to_owned,
+    );
+    let headers = lines
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            let name = name.trim();
+            // h2 pseudo-headers are not request headers.
+            if name.is_empty() || name.starts_with(':') {
+                return None;
+            }
+            Some((name.to_owned(), value.trim().to_owned()))
+        })
+        .collect();
+    Parsed {
+        method,
+        target,
+        headers,
+    }
+}
+
+fn client_set(name: &str) -> bool {
+    CLIENT_SET_HEADERS
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h))
+}
+
+fn render_http(p: &Parsed, uri: &Uri, body: &[u8]) -> String {
+    let mut out = format!("{} {} HTTP/1.1\r\n", p.method, p.target);
+    if !p
+        .headers
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("host"))
+    {
+        let authority = uri.authority().map_or("", |a| a.as_str());
+        let _ = write!(out, "Host: {authority}\r\n");
+    }
+    let mut had_length = false;
+    for (name, value) in &p.headers {
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            had_length = true;
+            continue;
+        }
+        let _ = write!(out, "{name}: {value}\r\n");
+    }
+    if had_length || !body.is_empty() {
+        let _ = write!(out, "Content-Length: {}\r\n", body.len());
+    }
+    out.push_str("\r\n");
+    out.push_str(&kage_wire::bytes::latin1_decode(body));
+    out
+}
+
+/// Single-quotes `s` for a POSIX shell.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Quotes arbitrary bytes as a bash `$'…'` string.
+fn sh_ansi_quote(b: &[u8]) -> String {
+    let mut out = String::from("$'");
+    for &c in b {
+        match c {
+            b'\\' => out.push_str(r"\\"),
+            b'\'' => out.push_str(r"\'"),
+            0x20..=0x7e => out.push(char::from(c)),
+            _ => {
+                let _ = write!(out, "\\x{c:02x}");
+            }
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn render_curl(p: &Parsed, url: &str, body: &[u8]) -> String {
+    // A stored method is an HTTP token, which may still hold shell metacharacters.
+    let method = if p
+        .method
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        p.method.clone()
+    } else {
+        sh_quote(&p.method)
+    };
+    let mut out = format!("curl -i -s -k -X {method} {}", sh_quote(url));
+    for (name, value) in &p.headers {
+        if client_set(name) {
+            continue;
+        }
+        let _ = write!(out, " \\\n  -H {}", sh_quote(&format!("{name}: {value}")));
+    }
+    if !body.is_empty() {
+        let quoted = match std::str::from_utf8(body) {
+            Ok(text) if !text.contains('\0') => sh_quote(text),
+            _ => sh_ansi_quote(body),
+        };
+        // --data-raw: a body starting with `@` is data, not a file name to read.
+        let _ = write!(out, " \\\n  --data-raw {quoted}");
+    }
+    out
+}
+
+/// JSON string literal, which is also a valid Python string literal.
+fn py_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+fn py_bytes(b: &[u8]) -> String {
+    let mut out = String::from("b\"");
+    for &c in b {
+        match c {
+            b'\\' => out.push_str(r"\\"),
+            b'"' => out.push_str("\\\""),
+            0x20..=0x7e => out.push(char::from(c)),
+            _ => {
+                let _ = write!(out, "\\x{c:02x}");
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn render_python(p: &Parsed, url: &str, body: &[u8]) -> String {
+    // Repeated names merge into one entry, in first-seen order.
+    let mut merged: Vec<(String, String)> = Vec::new();
+    for (name, value) in &p.headers {
+        if client_set(name) {
+            continue;
+        }
+        match merged
+            .iter_mut()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            Some((_, v)) => {
+                v.push_str(if name.eq_ignore_ascii_case("cookie") {
+                    "; "
+                } else {
+                    ", "
+                });
+                v.push_str(value);
+            }
+            None => merged.push((name.clone(), value.clone())),
+        }
+    }
+    let mut out = String::from("import requests\n\nresp = requests.request(\n");
+    let _ = writeln!(out, "    {},", py_str(&p.method));
+    let _ = writeln!(out, "    {},", py_str(url));
+    if merged.is_empty() {
+        out.push_str("    headers={},\n");
+    } else {
+        out.push_str("    headers={\n");
+        for (name, value) in &merged {
+            let _ = writeln!(out, "        {}: {},", py_str(name), py_str(value));
+        }
+        out.push_str("    },\n");
+    }
+    if !body.is_empty() {
+        let _ = writeln!(out, "    data={},", py_bytes(body));
+    }
+    out.push_str("    verify=False,\n    allow_redirects=False,\n)\n");
+    out.push_str("print(resp.status_code)\nprint(resp.text[:2000])\n");
+    out
+}

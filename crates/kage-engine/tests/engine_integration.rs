@@ -1370,6 +1370,8 @@ struct WsAddon {
     ends: Arc<Notify>,
     end_count: AtomicUsize,
     mutate_client_msg: bool,
+    /// A client message reading `drop-me` is marked dropped instead of mutated.
+    drop_client_msg: bool,
     seen: Mutex<Vec<(bool, String)>>,
 }
 
@@ -1384,7 +1386,9 @@ impl Addon for WsAddon {
             if let Some(last) = guard.last_mut() {
                 let text = String::from_utf8_lossy(&last.content).into_owned();
                 self.seen.lock().unwrap().push((last.from_client, text));
-                if self.mutate_client_msg && last.from_client {
+                if self.drop_client_msg && last.from_client && last.content == b"drop-me" {
+                    last.dropped = true;
+                } else if self.mutate_client_msg && last.from_client {
                     last.content = b"hooked-before-forward".to_vec();
                 }
             }
@@ -1441,6 +1445,7 @@ async fn websocket_plain_via_connect_and_wss_inside_mitm() {
         ends: Arc::clone(&ws_end_notify),
         end_count: AtomicUsize::new(0),
         mutate_client_msg: true,
+        drop_client_msg: true,
         seen: Mutex::new(Vec::new()),
     });
     proxy.add_addon(addon.clone());
@@ -1463,6 +1468,8 @@ async fn websocket_plain_via_connect_and_wss_inside_mitm() {
         let (mut ws, _) = tokio_tungstenite::client_async(req, tunnel)
             .await
             .expect("plain ws handshake");
+        // A dropped message never reaches the origin, so the first echo is of the next one.
+        ws.send(WsMessage::Text("drop-me".into())).await.unwrap();
         ws.send(WsMessage::Text("orig".into())).await.unwrap();
         let reply = ws.next().await.unwrap().unwrap();
         assert_eq!(reply.to_text().unwrap(), "echo:hooked-before-forward");

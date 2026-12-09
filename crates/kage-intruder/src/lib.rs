@@ -66,7 +66,9 @@
 //! `randstr(len, allow_digits)`, `mean(array)`, `stddev(array)`, `sleep(ms)` (callbacks keep
 //! running), `read_lines(path)` (lazy line iterator), `read_file(path)`, plus the `kage-hook`
 //! helpers (`regex_*` including `regex_find_all`, `json_*`, `base64*`, `hex_*`, `url_*`,
-//! `query_*`, `sha256*`, `hmac_sha256*`).
+//! `query_*`, `sha256*`, `hmac_sha256*`, `md5*`, `sha1*`, `sha512*`, `hmac_sha1*`,
+//! `hmac_sha512*`, `aes_gcm_*`, `aes_cbc_*`, `random_bytes`, `base32_*`, `unix_time`, `totp`,
+//! `jwt_decode`, `jwt_sign`).
 //!
 //! Raw HTTP/1 helpers (Latin-1 text in, new text out): `http_header(msg, name)` (first value
 //! or `()`), `http_headers(msg, name)`, `http_body(msg)`, `http_response_cookies(resp)` (map of
@@ -74,6 +76,11 @@
 //! `http_remove_header(req, name)`, `http_set_cookie(req, name, value)`,
 //! `http_set_param(req, name, value)` (form body or query; URL-encodes the value),
 //! `http_set_request_line(req, method, target)` and `http_set_body(req, body)`.
+//! `http_insertion_points(req)` lists the insertion points of a request (`#{id, kind, name,
+//! value}`: path ids, query, headers, cookies, form, JSON leaves, multipart, and JSON or
+//! base64 JSON nested in them) and `http_insert(req, id, payload[, raw])` writes a payload into
+//! one, encoded for its place unless `raw`. A queue option `literal: true` sends the template
+//! as-is (no `%s` markers), for requests built with `http_insert`.
 //!
 //! With a [`RunPersona`], `persona_learn(req)` stores the `Set-Cookie` values of `req`'s
 //! response in the persona and returns how many it saw, and `persona_refresh()` refreshes the

@@ -8,6 +8,13 @@ repository.workspace = true
 description = "Sandboxed Rhai tamper hooks for captured proxy traffic"
 
 [dependencies]
+aes = { workspace = true }
+aes-gcm = { workspace = true }
+cbc = { workspace = true }
+data-encoding = { workspace = true }
+getrandom = { workspace = true }
+md-5 = { workspace = true }
+sha1 = { workspace = true }
 base64 = { workspace = true }
 form_urlencoded = { workspace = true }
 kage-http = { workspace = true }

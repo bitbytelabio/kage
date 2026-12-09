@@ -22,7 +22,7 @@ use crate::engine::{
 use crate::gate::Gate;
 use crate::h2::translate::to_h2;
 use crate::record::{ReqRecord, TableRow};
-use crate::template::{expand, random_string, substitute_random};
+use crate::template::{expand, literal, random_string, substitute_random};
 use kage_wire::bytes::{latin1_decode, wire_bytes};
 
 type Fallible<T> = Result<T, Box<EvalAltResult>>;
@@ -278,6 +278,8 @@ struct QueueOpts {
     delay_ms: u64,
     fix_content_length: bool,
     kettled: bool,
+    /// The template is sent as-is: `%s` is not a payload marker and `$randomplz` stays.
+    literal: bool,
 }
 
 impl QueueOpts {
@@ -293,6 +295,7 @@ impl QueueOpts {
             delay_ms: 0,
             fix_content_length: true,
             kettled: false,
+            literal: false,
         };
         let Some(map) = map else {
             return Ok(o);
@@ -340,6 +343,7 @@ impl QueueOpts {
                     o.fix_content_length = value.as_bool().map_err(|_| wrong("a bool"))?
                 }
                 "kettled" => o.kettled = value.as_bool().map_err(|_| wrong("a bool"))?,
+                "literal" => o.literal = value.as_bool().map_err(|_| wrong("a bool"))?,
                 _ => return Err(format!("{what}: unknown option '{key}'").into()),
             }
         }
@@ -421,7 +425,14 @@ fn queue(
             Cow::Owned(s) => s,
         })
         .collect();
-    let mut expanded = expand(&substitute_random(&template), &words, o.fix_content_length)?;
+    let mut expanded = if o.literal {
+        if !words.is_empty() {
+            return Err(format!("{what}: option 'literal' takes no payloads").into());
+        }
+        literal(&template, o.fix_content_length)
+    } else {
+        expand(&substitute_random(&template), &words, o.fix_content_length)?
+    };
     if let Some(persona) = &shared.persona {
         expanded = persona
             .apply(core.cfg.endpoint.scheme.as_str(), expanded)
@@ -978,6 +989,7 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
     });
 
     super::http::register(engine);
+    super::insertion::register(engine);
 
     let s = Arc::clone(shared);
     engine.register_fn("persona_learn", move |req: ReqHandle| -> Fallible<i64> {

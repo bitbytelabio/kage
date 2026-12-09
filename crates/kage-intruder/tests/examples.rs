@@ -175,6 +175,13 @@ async fn answer(target: &str, head: &str, body: &str, cache: &Cache) -> (u16, St
                 format!("<p>{}</p>", unescape(&pct_decode(param("q")))),
             );
         }
+        "/fuzz" => {
+            return if body.contains('\'') {
+                (500, String::new(), "error\n".to_owned())
+            } else {
+                (200, String::new(), "ok\n".to_owned())
+            };
+        }
         "/sqli" => {
             return if sql_broken(&pct_decode(param("q"))) {
                 (
@@ -865,4 +872,21 @@ async fn smuggle_pause() {
         labels(&out.rows),
         ["Pause-based desync - expected-response"]
     );
+}
+
+const FUZZ_REQ: &str =
+    "POST /fuzz HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"q\":\"a\",\"n\":1}";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fuzz_params_flags_breaking_point() {
+    let (out, lines) = run_example("fuzz-params", FUZZ_REQ, "'").await;
+    assert!(
+        out.rows.iter().any(|r| r.label == "json:/q <= '"),
+        "rows: {:?}, log: {lines:#?}",
+        out.rows.iter().map(|r| &r.label).collect::<Vec<_>>()
+    );
+
+    let (out, lines) = run_example("fuzz-params", FUZZ_REQ, "list").await;
+    assert!(out.rows.is_empty());
+    assert!(lines.iter().any(|l| l.contains("json:/q = a")), "{lines:#?}");
 }

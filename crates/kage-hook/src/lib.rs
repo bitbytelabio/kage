@@ -23,13 +23,17 @@
 //! `regex_find_all`, `regex_captures_all`, `regex_replace_all`, `json_encode`, `json_decode`,
 //! `base64_encode`, `base64_decode`, `base64url_encode`, `base64url_decode`, `hex_encode`,
 //! `hex_decode`, `url_encode`, `url_decode`, `query_parse`, `query_encode`, `sha256`,
-//! `sha256_hex`, `hmac_sha256` and `hmac_sha256_hex`.
+//! `sha256_hex`, `hmac_sha256`, `hmac_sha256_hex`, `md5`, `md5_hex`, `sha1`, `sha1_hex`,
+//! `sha512`, `sha512_hex`, `hmac_sha1`, `hmac_sha1_hex`, `hmac_sha512`, `hmac_sha512_hex`,
+//! `aes_gcm_encrypt`, `aes_gcm_decrypt`, `aes_cbc_encrypt`, `aes_cbc_decrypt`, `random_bytes`,
+//! `base32_encode`, `base32_decode`, `unix_time`, `totp`, `jwt_decode` and `jwt_sign`.
 //!
 //! Every run is bounded: 100 000 operations, 32 call levels, 1 MiB per string or BLOB, 1 000 map
 //! entries, 256 variables, and the caller's deadline.
 
 #![forbid(unsafe_code)]
 
+mod crypto;
 mod engine;
 mod error;
 mod handles;
@@ -40,12 +44,14 @@ mod stdlib;
 mod tests;
 
 pub use error::{CompileError, RunError};
-pub use message::{Headers, Request, Response};
+pub use message::{Headers, Request, Response, WsMessage};
 pub use program::{MAX_SOURCE_BYTES, Phase, Program};
 
 /// Registers the helper functions hooks get besides Rhai's own (`regex_*` including
 /// `regex_captures_all`, `json_*`,
-/// `base64*`, `hex_*`, `url_*`, `query_*`, `sha256*`, `hmac_sha256*`) on another engine.
+/// `base64*`, `hex_*`, `url_*`, `query_*`, `sha256*`, `hmac_sha256*`, `md5*`, `sha1*`,
+/// `sha512*`, `hmac_sha1*`, `hmac_sha512*`, `aes_gcm_*`, `aes_cbc_*`, `random_bytes`, `base32_*`,
+/// `unix_time`, `totp`, `jwt_decode`, `jwt_sign`) on another engine.
 pub fn register_stdlib(engine: &mut rhai::Engine) {
     stdlib::register(engine)
 }

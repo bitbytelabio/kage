@@ -77,20 +77,20 @@ enum HarFieldError {
     UnsupportedEncoding { encoding: String },
 }
 
-struct ParsedHarExchange {
-    id: String,
-    ts: i64,
-    host: String,
-    method: String,
-    url_template: String,
-    raw_url: String,
-    status: i32,
-    req_ct: String,
-    resp_ct: String,
-    req_head: String,
-    req_body: Vec<u8>,
-    resp_head: String,
-    resp_body: Vec<u8>,
+pub(crate) struct ParsedHarExchange {
+    pub(crate) id: String,
+    pub(crate) ts: i64,
+    pub(crate) host: String,
+    pub(crate) method: String,
+    pub(crate) url_template: String,
+    pub(crate) raw_url: String,
+    pub(crate) status: i32,
+    pub(crate) req_ct: String,
+    pub(crate) resp_ct: String,
+    pub(crate) req_head: String,
+    pub(crate) req_body: Vec<u8>,
+    pub(crate) resp_head: String,
+    pub(crate) resp_body: Vec<u8>,
 }
 
 impl Traffic {
@@ -177,7 +177,7 @@ impl Traffic {
         Ok(res)
     }
 
-    fn insert_har_exchange(&self, ex: &ParsedHarExchange) -> Result<bool> {
+    pub(crate) fn insert_har_exchange(&self, ex: &ParsedHarExchange) -> Result<bool> {
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         match self
             .db

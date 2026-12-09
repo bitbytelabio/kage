@@ -17,14 +17,15 @@ mod pace;
 mod repeater;
 mod rewrite;
 mod store;
+mod ws_replay;
 
 pub use capture::external::{ExternalExchange, RawExchange};
 pub use capture::stream::{StreamMessage, StreamMessagePage, stream_tool_preview};
 pub use encoding::{decode_body, index_body};
 pub use error::{
     BoxError, CleanupError, Error, HarError, HookError, InvalidReplay, ProxyUrlError,
-    RawCaptureError, RecordError, RecordStep, ReplayError, ReplayFailure, Result,
-    TransparentTcpError, TransparentUdpError, WireGuardError,
+    RawCaptureError, RecordError, RecordStep, ReplayError, ReplayFailure, Result, SnippetError,
+    SpecError, TransparentTcpError, TransparentUdpError, WireGuardError,
 };
 pub use export::archive::{ArchiveExchange, ArchiveSnapshot};
 pub use export::har::{
@@ -33,6 +34,11 @@ pub use export::har::{
     DEFAULT_HAR_MAX_IMPORT_ENTRIES, HAR_VERSION, Har, HarCache, HarContent, HarCookie, HarCreator,
     HarEntry, HarExportMeta, HarExportOptions, HarHeader, HarImportError, HarImportOptions,
     HarImportResult, HarLog, HarParam, HarPostData, HarRequest, HarResponse, HarTimings,
+};
+pub use export::snippet::{MAX_SNIPPET_BODY, SnippetFormat};
+pub use export::spec::{
+    DEFAULT_SPEC_MAX_OPERATIONS, MAX_SPEC_BYTES, SpecImportError, SpecImportOptions,
+    SpecImportResult, spec_targets,
 };
 pub use intercept::{
     Intercept, InterceptConfig, InterceptEdit, InterceptError, InterceptItem, InterceptPhase,
@@ -73,11 +79,15 @@ pub use repeater::{
 };
 pub use rewrite::flow::{RewriteStats, SnapTable};
 pub use rewrite::hooks::{
-    DEFAULT_HOOK_TIMEOUT, DEFAULT_PHASE_HOOK_TIMEOUT, HookDef, HookSet, compile_hooks,
-    dry_run_hook, validate_hook_def,
+    DEFAULT_HOOK_TIMEOUT, DEFAULT_PHASE_HOOK_TIMEOUT, HookDef, HookSet, WsApply, compile_hooks,
+    dry_run_hook, dry_run_ws_hook, validate_hook_def,
 };
 pub use store::cleanup::HostDeleteStage;
 pub use store::evidence::{EvidenceExchange, ProbeResponse, ScanView};
+pub use ws_replay::{
+    DEFAULT_WS_IDLE_MS, MAX_WS_IDLE_MS, MAX_WS_REPLAY_MESSAGES, MAX_WS_REPLAY_RECEIVED,
+    WsReplayMessage, WsReplayRequest, WsReplayResult,
+};
 pub use store::sqlite_pool::{DbError, PooledConn, SqlitePool, TextBytes, TxGuard};
 pub use store::{
     ExchangeEvent, ExchangeMeta, HostCount, PageQuery, REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL,

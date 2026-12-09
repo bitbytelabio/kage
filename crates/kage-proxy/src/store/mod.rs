@@ -69,6 +69,10 @@ use crate::store::writer::WriteQueue;
 const EVENT_CAPACITY: usize = 4096;
 
 pub(crate) const PASSTHROUGH_TTL: Duration = Duration::from_secs(60);
+/// How long a host stays tunneled after its client rejected the MITM certificate.
+pub(crate) const PINNED_PASSTHROUGH_TTL: Duration = Duration::from_secs(600);
+/// Two aborted client handshakes to one host within this window count as a rejection.
+const PIN_STRIKE_WINDOW: Duration = Duration::from_secs(30);
 /// Hosts remembered by `Store::pass_warned`; past this the set restarts, so a host may warn again.
 const PASS_WARNED_CAP: usize = 4096;
 
@@ -92,6 +96,8 @@ pub struct Traffic {
     pub(crate) pass: Mutex<HashMap<String, Instant>>,
     /// Hosts whose passthrough fallback was already logged at WARN; repeats log at DEBUG.
     pub(crate) pass_warned: Mutex<HashSet<String>>,
+    /// Host to the time of its last aborted client handshake (see `note_client_tls_failure`).
+    pub(crate) pin_strikes: Mutex<HashMap<String, Instant>>,
     pub(crate) upstream: RwLock<Option<url::Url>>,
     pub(crate) rewrite_rules: ArcSwapOption<rewrite::Set>,
     pub(crate) tamper_hooks: ArcSwapOption<HookSet>,
@@ -219,6 +225,7 @@ impl Traffic {
             sweeping: Mutex::new(None),
             pass: Mutex::new(HashMap::new()),
             pass_warned: Mutex::new(HashSet::new()),
+            pin_strikes: Mutex::new(HashMap::new()),
             upstream: RwLock::new(None),
             rewrite_rules: ArcSwapOption::empty(),
             tamper_hooks: ArcSwapOption::empty(),
@@ -464,7 +471,80 @@ impl Traffic {
         if host.is_empty() || self.tunneling(&host) {
             return;
         }
-        let until = Instant::now() + PASSTHROUGH_TTL;
+        self.enter_passthrough(
+            host,
+            PASSTHROUGH_TTL,
+            err,
+            "[traffic] MITM failed, falling back to passthrough",
+        );
+    }
+
+    /// Tunnels the host of `authority` for `PINNED_PASSTHROUGH_TTL` when its client rejected the
+    /// MITM certificate: at once on a certificate alert, or on the second abort within
+    /// `PIN_STRIKE_WINDOW` (clients that drop the connection without an alert). The failing
+    /// connection is lost; the next CONNECT to the host is tunneled.
+    pub(crate) fn note_client_tls_failure(&self, authority: &str, err: &std::io::Error) {
+        use std::io::ErrorKind;
+        let host = host_only(authority);
+        if host.is_empty() || self.tunneling(&host) {
+            return;
+        }
+        let alert = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<rustls::Error>())
+            .is_some_and(|e| {
+                matches!(
+                    e,
+                    rustls::Error::AlertReceived(
+                        rustls::AlertDescription::BadCertificate
+                            | rustls::AlertDescription::UnsupportedCertificate
+                            | rustls::AlertDescription::CertificateUnknown
+                            | rustls::AlertDescription::UnknownCA
+                    )
+                )
+            });
+        if !alert {
+            if !matches!(
+                err.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+            ) {
+                return;
+            }
+            let now = Instant::now();
+            let mut strikes = self.pin_strikes.lock().unwrap_or_else(|e| e.into_inner());
+            match strikes.get(&host) {
+                Some(&at) if now.duration_since(at) < PIN_STRIKE_WINDOW => {
+                    strikes.remove(&host);
+                }
+                _ => {
+                    if strikes.len() >= PASS_WARNED_CAP {
+                        strikes.clear();
+                    }
+                    strikes.insert(host, now);
+                    return;
+                }
+            }
+        }
+        self.enter_passthrough(
+            host,
+            PINNED_PASSTHROUGH_TTL,
+            err,
+            "[traffic] client rejected the MITM certificate, falling back to passthrough",
+        );
+    }
+
+    /// Tunnels `host` for `ttl`, warning the first time a host enters passthrough.
+    fn enter_passthrough(
+        &self,
+        host: String,
+        ttl: Duration,
+        err: &dyn fmt::Display,
+        msg: &'static str,
+    ) {
+        let until = Instant::now() + ttl;
         let mut guard = self.pass.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.contains_key(&host) {
             guard.insert(host.clone(), until);
@@ -477,19 +557,9 @@ impl Traffic {
                 warned.insert(host.clone())
             };
             if first {
-                warn!(
-                    host = %host,
-                    ttl_secs = PASSTHROUGH_TTL.as_secs(),
-                    err = %err,
-                    "[traffic] MITM failed, falling back to passthrough"
-                );
+                warn!(host = %host, ttl_secs = ttl.as_secs(), err = %err, "{msg}");
             } else {
-                debug!(
-                    host = %host,
-                    ttl_secs = PASSTHROUGH_TTL.as_secs(),
-                    err = %err,
-                    "[traffic] MITM failed, falling back to passthrough"
-                );
+                debug!(host = %host, ttl_secs = ttl.as_secs(), err = %err, "{msg}");
             }
         }
     }

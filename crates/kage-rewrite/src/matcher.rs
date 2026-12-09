@@ -8,7 +8,9 @@ use regex::bytes::Regex;
 
 use crate::engine::hostname;
 use crate::error::PatternError;
-use crate::rule::{CompiledRule, MAX_PATTERN_SIZE, PHASE_REQUEST, PHASE_RESPONSE, is_valid_token};
+use crate::rule::{
+    CompiledRule, MAX_PATTERN_SIZE, PHASE_REQUEST, PHASE_RESPONSE, PHASE_WS_MESSAGE, is_valid_token,
+};
 use crate::{
     Error, Header, HeaderMatcher, Matchers, Request, Response, Result, header_values, request_uri,
 };
@@ -227,11 +229,14 @@ pub struct CompiledMatchers {
     r: CompiledRule,
 }
 
-/// Validates and compiles `m` for `phase` ([`PHASE_REQUEST`] or [`PHASE_RESPONSE`]).
+/// Validates and compiles `m` for `phase` ([`PHASE_REQUEST`], [`PHASE_RESPONSE`] or
+/// [`PHASE_WS_MESSAGE`], which matches like [`PHASE_REQUEST`]).
 pub fn compile_matchers(phase: &str, m: &Matchers) -> Result<CompiledMatchers> {
-    if phase != PHASE_REQUEST && phase != PHASE_RESPONSE {
-        return Err(Error::InvalidPhase);
-    }
+    let phase = match phase {
+        PHASE_REQUEST | PHASE_WS_MESSAGE => PHASE_REQUEST,
+        PHASE_RESPONSE => PHASE_RESPONSE,
+        _ => return Err(Error::InvalidPhase),
+    };
     let mut r = CompiledRule {
         phase: phase.to_owned(),
         ..CompiledRule::default()

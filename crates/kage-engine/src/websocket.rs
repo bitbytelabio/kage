@@ -396,6 +396,29 @@ async fn run_ws_hook_blocking(addons: &[Arc<dyn Addon>], flow: Arc<Flow>, kind: 
     .await;
 }
 
+/// The message to forward once the addons ran on message `idx`: its possibly edited content
+/// (a text message no longer UTF-8 goes out as binary), or `None` when an addon dropped it.
+fn hooked_message(
+    ws: Option<&WebSocketData>,
+    idx: Option<usize>,
+    original: Message,
+) -> Option<Message> {
+    let (Some(ws), Some(i)) = (ws, idx) else {
+        return Some(original);
+    };
+    match ws.message_state(i) {
+        Some((_, true)) => None,
+        Some((content, false)) => Some(match original {
+            Message::Text(_) => match String::from_utf8(content) {
+                Ok(s) => Message::Text(s.into()),
+                Err(e) => Message::Binary(e.into_bytes().into()),
+            },
+            _ => Message::Binary(content.into()),
+        }),
+        None => Some(original),
+    }
+}
+
 /// Bidirectional WebSocket message relay.
 async fn forward_messages<C, S>(
     client_ws: WebSocketStream<C>,
@@ -434,16 +457,10 @@ where
                             .map(|ws| ws.add_message(1, bytes, true));
                         run_ws_hook_blocking(&c2s_addons, Arc::clone(&c2s_flow), WsHook::Message)
                             .await;
-                        match (idx, &c2s_flow.websocket) {
-                            (Some(i), Some(ws)) => match ws.message_content(i) {
-                                Some(mutated) => match String::from_utf8(mutated) {
-                                    Ok(s) => Message::Text(s.into()),
-                                    Err(e) => Message::Binary(e.into_bytes().into()),
-                                },
-                                None => Message::Text(text),
-                            },
-                            _ => Message::Text(text),
-                        }
+                        hooked_message(c2s_flow.websocket.as_deref(), idx, Message::Text(text))
+                    };
+                    let Some(out) = out else {
+                        continue;
                     };
                     let mut sink = c2s_server_sink.lock().await;
                     if sink.send(out).await.is_err() {
@@ -460,13 +477,10 @@ where
                             .map(|ws| ws.add_message(2, bytes, true));
                         run_ws_hook_blocking(&c2s_addons, Arc::clone(&c2s_flow), WsHook::Message)
                             .await;
-                        match (idx, &c2s_flow.websocket) {
-                            (Some(i), Some(ws)) => match ws.message_content(i) {
-                                Some(mutated) => Message::Binary(mutated.into()),
-                                None => Message::Binary(bin),
-                            },
-                            _ => Message::Binary(bin),
-                        }
+                        hooked_message(c2s_flow.websocket.as_deref(), idx, Message::Binary(bin))
+                    };
+                    let Some(out) = out else {
+                        continue;
                     };
                     let mut sink = c2s_server_sink.lock().await;
                     if sink.send(out).await.is_err() {
@@ -517,16 +531,10 @@ where
                             .map(|ws| ws.add_message(1, bytes, false));
                         run_ws_hook_blocking(&s2c_addons, Arc::clone(&s2c_flow), WsHook::Message)
                             .await;
-                        match (idx, &s2c_flow.websocket) {
-                            (Some(i), Some(ws)) => match ws.message_content(i) {
-                                Some(mutated) => match String::from_utf8(mutated) {
-                                    Ok(s) => Message::Text(s.into()),
-                                    Err(e) => Message::Binary(e.into_bytes().into()),
-                                },
-                                None => Message::Text(text),
-                            },
-                            _ => Message::Text(text),
-                        }
+                        hooked_message(s2c_flow.websocket.as_deref(), idx, Message::Text(text))
+                    };
+                    let Some(out) = out else {
+                        continue;
                     };
                     let mut sink = s2c_client_sink.lock().await;
                     if sink.send(out).await.is_err() {
@@ -543,13 +551,10 @@ where
                             .map(|ws| ws.add_message(2, bytes, false));
                         run_ws_hook_blocking(&s2c_addons, Arc::clone(&s2c_flow), WsHook::Message)
                             .await;
-                        match (idx, &s2c_flow.websocket) {
-                            (Some(i), Some(ws)) => match ws.message_content(i) {
-                                Some(mutated) => Message::Binary(mutated.into()),
-                                None => Message::Binary(bin),
-                            },
-                            _ => Message::Binary(bin),
-                        }
+                        hooked_message(s2c_flow.websocket.as_deref(), idx, Message::Binary(bin))
+                    };
+                    let Some(out) = out else {
+                        continue;
                     };
                     let mut sink = s2c_client_sink.lock().await;
                     if sink.send(out).await.is_err() {

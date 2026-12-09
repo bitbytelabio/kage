@@ -108,6 +108,12 @@ pub enum Error {
     /// The HAR document was rejected as a whole.
     #[error("invalid HAR: {0}")]
     InvalidHar(#[from] HarError),
+    /// The spec document was rejected as a whole.
+    #[error("invalid spec: {0}")]
+    InvalidSpec(#[from] SpecError),
+    /// The exchange cannot be rendered as a snippet.
+    #[error("snippet: {0}")]
+    Snippet(#[from] SnippetError),
     #[error(transparent)]
     EncodeHarEntry(serde_json::Error),
 
@@ -246,6 +252,32 @@ pub enum RawCaptureError {
     RegisterUdpBlobRef { source: DbError },
     #[error("commit raw udp tx: {source}")]
     CommitUdpTx { source: DbError },
+}
+
+/// Why a spec document was rejected by [`crate::Traffic::import_spec`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SpecError {
+    #[error("empty document")]
+    Empty,
+    #[error("document exceeds {limit} bytes")]
+    TooLarge { limit: usize },
+    #[error("malformed JSON or YAML: {0}")]
+    Malformed(String),
+    #[error("not an OpenAPI 3, Swagger 2 or Postman v2.1 document")]
+    UnknownFormat,
+    #[error("no absolute http(s) base URL: set base_url")]
+    NoBaseUrl,
+}
+
+/// Why an exchange cannot be rendered by [`crate::Traffic::export_snippet`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SnippetError {
+    #[error("request body exceeds {limit} bytes")]
+    BodyTooLarge { limit: usize },
+    #[error("exchange is not an http(s) request")]
+    NotHttp,
 }
 
 /// Why a HAR document was rejected (rendered after `invalid HAR: `).
@@ -525,8 +557,10 @@ pub enum CleanupError {
 pub enum HookError {
     #[error("name cannot be empty")]
     EmptyName,
-    #[error("phase must be request or response")]
+    #[error("phase must be request, response or ws_message")]
     InvalidPhase,
+    #[error("ws_message hooks match on host, methods, url_regex and headers only")]
+    WsMatchers,
     #[error("matchers: {0}")]
     Matchers(#[source] kage_rewrite::Error),
     #[error(transparent)]

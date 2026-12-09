@@ -27,7 +27,9 @@
 //! same rule id, the later one in id order wins.
 //!
 //! Besides Rhai's standard functions and the `kage-hook` helpers (`regex_*`, `json_*`,
-//! `base64*`, `hex_*`, `url_*`, `query_*`, `sha256*`, `hmac_sha256*`), scripts can call
+//! `base64*`, `hex_*`, `url_*`, `query_*`, `sha256*`, `hmac_sha256*`, `md5*`, `sha1*`, `sha512*`,
+//! `hmac_sha1*`, `hmac_sha512*`, `aes_*`, `random_bytes`, `base32_*`, `unix_time`, `totp`, `jwt_*`),
+//! scripts can call
 //! `shannon_entropy(s)`, `mask_secret(s)` (the first 6 chars and `…`), `header(head, name)`
 //! (the first value, or `()`), `header_values(head, name)` and `host_of(url)`.
 //!

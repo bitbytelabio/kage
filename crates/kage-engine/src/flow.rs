@@ -241,6 +241,8 @@ pub struct WebSocketMessage {
     pub content: Vec<u8>,
     pub from_client: bool,
     pub timestamp: SystemTime,
+    /// Set by an addon in `websocket_message`: the message is not forwarded.
+    pub dropped: bool,
 }
 
 /// Maximum WebSocket messages retained in memory on a [`Flow`] to bound long-lived streams.
@@ -267,6 +269,7 @@ impl WebSocketData {
             content,
             from_client,
             timestamp: SystemTime::now(),
+            dropped: false,
         };
         let mut guard = self.messages.lock().unwrap_or_else(|e| e.into_inner());
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -280,11 +283,12 @@ impl WebSocketData {
         meta.0 + guard.len() - 1
     }
 
-    pub fn message_content(&self, idx: usize) -> Option<Vec<u8>> {
+    /// Content and dropped flag of message `idx` (as returned by `add_message`), while retained.
+    pub fn message_state(&self, idx: usize) -> Option<(Vec<u8>, bool)> {
         let guard = self.messages.lock().unwrap_or_else(|e| e.into_inner());
         let base = self.meta.lock().unwrap_or_else(|e| e.into_inner()).0;
         let rel = idx.checked_sub(base)?;
-        guard.get(rel).map(|m| m.content.clone())
+        guard.get(rel).map(|m| (m.content.clone(), m.dropped))
     }
 
     /// Returns all retained messages at or after logical `cursor` and advances `cursor`.

@@ -25,3 +25,14 @@ pub struct Response {
     pub headers: Headers,
     pub body: Vec<u8>,
 }
+
+/// One WebSocket message a `ws_message` hook sees.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WsMessage {
+    /// Sent by the client (`c2s`), else by the server (`s2c`).
+    pub from_client: bool,
+    pub binary: bool,
+    pub body: Vec<u8>,
+    /// The hook called `msg.drop()`: the message is not forwarded.
+    pub dropped: bool,
+}

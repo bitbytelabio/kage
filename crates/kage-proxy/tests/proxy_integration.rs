@@ -20,14 +20,14 @@ use hyper_util::rt::TokioIo;
 use kage_engine::Headers;
 use kage_proxy::{
     ArchiveExchange, ArchiveSnapshot, BoxConn, CancellationToken, DbError, DialError, DialFn,
-    ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InterceptConfig,
-    InterceptEdit, InterceptError, InterceptItem, InterceptPhase, InvalidReplay, MAX_REPLAY_BODY,
-    PaceGuard, Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter,
-    ReplayError, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, SiteMapQuery, Socks5Config,
-    Socks5UdpError, SqlitePool, Traffic, TrafficOptions, TransparentTcpConfig, TransparentTcpError,
-    Udp4ResolverFn, build_socks5_udp_packet, compile_hooks, decode_body, dry_run_hook, index_body,
-    is_self_redirect, parse_original_dst_ipv4, parse_socks5_udp_header, validate_hook_def,
-    validate_proxy_url,
+    ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InterceptConfig, InterceptEdit,
+    InterceptError, InterceptItem, InterceptPhase, InvalidReplay, MAX_REPLAY_BODY, PaceGuard,
+    Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter, ReplayError,
+    ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, SiteMapQuery, SnippetFormat, Socks5Config,
+    Socks5UdpError, SpecImportOptions, SqlitePool, Traffic, TrafficOptions, TransparentTcpConfig,
+    TransparentTcpError, Udp4ResolverFn, build_socks5_udp_packet, compile_hooks, decode_body,
+    dry_run_hook, index_body, is_self_redirect, parse_original_dst_ipv4, parse_socks5_udp_header,
+    validate_hook_def, validate_proxy_url,
 };
 use kage_rewrite::{
     ACTION_SET_HEADER, Action, Header as RwHeader, Input as RwInput, Matchers, Options,
@@ -125,6 +125,13 @@ fn proxy_client(tr: &Traffic) -> reqwest::Client {
 }
 
 fn make_localhost_tls() -> Arc<rustls::ServerConfig> {
+    make_localhost_tls_with_cert().0
+}
+
+fn make_localhost_tls_with_cert() -> (
+    Arc<rustls::ServerConfig>,
+    rustls_pki_types::CertificateDer<'static>,
+) {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
             .expect("generate localhost cert");
@@ -138,7 +145,7 @@ fn make_localhost_tls() -> Arc<rustls::ServerConfig> {
         .with_no_client_auth()
         .with_single_cert(vec![cert.der().clone()], key_der)
         .expect("server cert");
-    Arc::new(cfg)
+    (Arc::new(cfg), cert.der().clone())
 }
 
 fn build_resp(ct: &str, enc: Option<&str>, body: Bytes) -> Response<Full<Bytes>> {
@@ -3645,5 +3652,490 @@ async fn wireguard_peer_tunnels_tcp_udp_and_dns() {
     echo_task.abort();
     origin_task.abort();
     proxy_task.abort();
+    tr.close().expect("close");
+}
+
+/// CONNECTs to `authority` through `proxy` and runs a TLS handshake trusting `roots` only.
+async fn connect_tls_via(
+    proxy: &str,
+    authority: &str,
+    roots: rustls::RootCertStore,
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let mut tunnel = TcpStream::connect(proxy).await?;
+    tunnel
+        .write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
+        .await?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tunnel.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("tls versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(
+            rustls_pki_types::ServerName::try_from("localhost").expect("sni"),
+            tunnel,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn pinned_client_falls_back_to_passthrough() {
+    let tmp = TempDir::new("pinned-passthrough");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (server_cfg, origin_cert) = make_localhost_tls_with_cert();
+    let acceptor = TlsAcceptor::from(server_cfg);
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let port = ln.local_addr().expect("origin addr").port();
+    let origin_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acc.accept(tcp).await {
+                    let _ = tls.write_all(b"hello").await;
+                    let _ = tls.shutdown().await;
+                }
+            });
+        }
+    });
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(origin_cert.clone()).expect("add origin root");
+    let proxy = tr.proxy_addr().trim_start_matches("http://").to_owned();
+    let authority = format!("localhost:{port}");
+
+    let first = timeout(TEST_TIMEOUT, connect_tls_via(&proxy, &authority, roots.clone()))
+        .await
+        .expect("first handshake timeout");
+    assert!(first.is_err(), "the MITM certificate must fail a client pinning the origin");
+
+    // The proxy learns of the rejection after the client gave up; give it a moment.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut tls = timeout(TEST_TIMEOUT, connect_tls_via(&proxy, &authority, roots))
+        .await
+        .expect("second handshake timeout")
+        .expect("second handshake is tunneled to the origin");
+    let peer = tls.get_ref().1.peer_certificates().expect("peer certs")[0].clone();
+    assert_eq!(peer, origin_cert, "the tunneled handshake presents the origin certificate");
+    let mut got = Vec::new();
+    let _ = timeout(TEST_TIMEOUT, tls.read_to_end(&mut got)).await;
+    assert_eq!(got, b"hello");
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[test]
+fn export_snippet_formats() {
+    let tmp = TempDir::new("export-snippet");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let id = tr
+        .record_raw(RawExchange {
+            method: "POST".to_owned(),
+            url: "https://t.test/a?x=1".to_owned(),
+            status: 200,
+            request_headers: vec![
+                ("X-A".to_owned(), "it's".to_owned()),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+            ],
+            request_body: br#"{"k":"v"}"#.to_vec(),
+            ..RawExchange::default()
+        })
+        .expect("record");
+
+    let curl = tr
+        .export_snippet(&id, SnippetFormat::Curl)
+        .expect("curl")
+        .expect("exists");
+    assert!(curl.starts_with("curl "), "{curl}");
+    assert!(curl.contains("-X POST 'https://t.test/a?x=1'"), "{curl}");
+    assert!(curl.contains(r"-H 'x-a: it'\''s'"), "{curl}");
+    assert!(curl.contains(r#"--data-raw '{"k":"v"}'"#), "{curl}");
+
+    let http = tr
+        .export_snippet(&id, SnippetFormat::Http)
+        .expect("http")
+        .expect("exists");
+    assert!(http.starts_with("POST /a?x=1 HTTP/1.1\r\n"), "{http}");
+    assert!(http.contains("Host: t.test\r\n"), "{http}");
+    assert!(http.contains("Content-Length: 9\r\n"), "{http}");
+    assert!(http.ends_with("\r\n\r\n{\"k\":\"v\"}"), "{http}");
+
+    let py = tr
+        .export_snippet(&id, SnippetFormat::Python)
+        .expect("python")
+        .expect("exists");
+    assert!(py.contains("requests.request("), "{py}");
+    assert!(py.contains(r#"data=b"{\"k\":\"v\"}""#), "{py}");
+
+    assert!(
+        tr.export_snippet("no-such-id", SnippetFormat::Curl)
+            .expect("unknown id")
+            .is_none()
+    );
+    tr.close().expect("close");
+}
+
+#[test]
+fn import_spec_openapi_and_postman() {
+    let tmp = TempDir::new("import-spec");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let openapi = r"
+openapi: 3.0.0
+info: {title: pets, version: '1'}
+servers: [{url: https://api.test/v1}]
+paths:
+  /pets/{id}:
+    get:
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: integer}}
+        - {name: limit, in: query, example: 5, schema: {type: integer}}
+  /pets:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: {type: string}
+                tag: {type: string, enum: [cat]}
+";
+    let res = tr
+        .import_spec(openapi.as_bytes(), SpecImportOptions::default())
+        .expect("import openapi");
+    assert_eq!(res.format, "openapi3");
+    assert_eq!(res.imported, 2, "{res:?}");
+    let heads: Vec<(String, String)> = res
+        .ids
+        .iter()
+        .map(|id| tr.get(id).expect("get imported"))
+        .collect();
+    assert!(
+        heads
+            .iter()
+            .any(|(req, _)| req.contains("GET /v1/pets/1?limit=5 HTTP/1.1")),
+        "{heads:?}"
+    );
+    assert!(
+        heads
+            .iter()
+            .any(|(req, _)| req.contains(r#"{"name":"string","tag":"cat"}"#)),
+        "{heads:?}"
+    );
+    assert_eq!(tr.meta(&res.ids[0]).expect("meta").origin, "import");
+    let again = tr
+        .import_spec(openapi.as_bytes(), SpecImportOptions::default())
+        .expect("import again");
+    assert_eq!((again.imported, again.skipped), (0, 2));
+    let map = tr.sitemap(&SiteMapQuery::default()).expect("sitemap");
+    assert!(map.nodes.iter().any(|n| n.key == "api.test"), "{map:?}");
+
+    let postman = r#"{
+      "info": {"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+      "variable": [{"key": "user", "value": "bob"}],
+      "item": [{"name": "login", "request": {
+        "method": "POST", "url": "{{baseUrl}}/login",
+        "body": {"mode": "raw", "raw": "{\"u\":\"{{user}}\"}", "options": {"raw": {"language": "json"}}}
+      }}]
+    }"#;
+    let res = tr
+        .import_spec(
+            postman.as_bytes(),
+            SpecImportOptions {
+                base_url: "https://p.test".to_owned(),
+                ..SpecImportOptions::default()
+            },
+        )
+        .expect("import postman");
+    assert_eq!((res.format.as_str(), res.imported), ("postman", 1), "{res:?}");
+    let (req, _) = tr.get(&res.ids[0]).expect("get postman");
+    assert!(req.contains("POST /login HTTP/1.1"), "{req}");
+    assert!(req.contains(r#"{"u":"bob"}"#), "{req}");
+    assert_eq!(tr.meta(&res.ids[0]).expect("meta").url, "https://p.test/login");
+
+    let other = TempDir::new("import-spec-scope");
+    let tr2 = Traffic::open(other.path(), TrafficOptions::new("")).expect("open scoped");
+    let res = tr2
+        .import_spec(
+            openapi.as_bytes(),
+            SpecImportOptions {
+                allowed_targets: Some(BTreeSet::from(["other.test:443".to_owned()])),
+                ..SpecImportOptions::default()
+            },
+        )
+        .expect("import scoped");
+    assert_eq!(res.failed, 2);
+    assert!(res.errors.iter().all(|e| e.reason == "host not allowed"));
+    assert_eq!(
+        kage_proxy::spec_targets(openapi.as_bytes(), &SpecImportOptions::default())
+            .expect("targets"),
+        vec!["api.test:443".to_owned()]
+    );
+
+    let no_server = "openapi: 3.0.0\npaths: {/a: {get: {}}}\n";
+    assert!(matches!(
+        tr2.import_spec(no_server.as_bytes(), SpecImportOptions::default()),
+        Err(kage_proxy::Error::InvalidSpec(kage_proxy::SpecError::NoBaseUrl))
+    ));
+    tr2.close().expect("close scoped");
+    tr.close().expect("close");
+}
+
+/// The next frame of `ws` as text.
+async fn ws_read_text<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::StreamExt;
+    timeout(TEST_TIMEOUT, ws.next())
+        .await
+        .expect("ws read timeout")
+        .expect("ws open")
+        .expect("ws frame")
+        .into_text()
+        .expect("text")
+        .to_string()
+}
+
+/// A plain `ws://` origin echoing every text message; returns its address.
+async fn ws_echo_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    use futures_util::{SinkExt, StreamExt};
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind ws origin");
+    let addr = ln.local_addr().expect("ws origin addr");
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                while let Some(Ok(msg)) = ws.next().await {
+                    if msg.is_text() || msg.is_binary() {
+                        if ws.send(msg).await.is_err() {
+                            return;
+                        }
+                    } else if msg.is_close() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn ws_message_hooks_rewrite_and_drop() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let tmp = TempDir::new("ws-message-hooks");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = ws_echo_origin().await;
+    let def = HookDef {
+        id: 1,
+        name: "ws".to_owned(),
+        enabled: true,
+        phase: "ws_message".to_owned(),
+        matchers: Matchers {
+            host: "127.0.0.1".to_owned(),
+            ..Matchers::default()
+        },
+        source: r#"fn on_ws_message(req, msg) {
+            if msg.direction != "c2s" { return; }
+            if msg.body_text == "secret" { msg.drop(); return; }
+            let t = msg.body_text; t.replace("ping", "pong"); msg.body_text = t;
+        }"#
+        .to_owned(),
+        ..HookDef::default()
+    };
+    let (hs, errs) = compile_hooks(&[def], b"k");
+    assert!(errs.is_empty(), "{errs:?}");
+    tr.set_tamper_hooks(Some(Arc::new(hs)));
+
+    let proxy = tr.proxy_addr().trim_start_matches("http://").to_owned();
+    let mut tunnel = TcpStream::connect(&proxy).await.expect("connect proxy");
+    tunnel
+        .write_all(format!("CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n").as_bytes())
+        .await
+        .expect("write connect");
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tunnel.read(&mut chunk).await.expect("read connect");
+        assert!(n > 0, "proxy closed the CONNECT");
+        head.extend_from_slice(&chunk[..n]);
+    }
+    let (mut ws, _) = timeout(
+        TEST_TIMEOUT,
+        tokio_tungstenite::client_async(format!("ws://{origin}/chat"), tunnel),
+    )
+    .await
+    .expect("ws handshake timeout")
+    .expect("ws handshake");
+    ws.send(WsMsg::Text("ping".into())).await.expect("send ping");
+    assert_eq!(ws_read_text(&mut ws).await, "pong");
+    ws.send(WsMsg::Text("secret".into())).await.expect("send secret");
+    ws.send(WsMsg::Text("after".into())).await.expect("send after");
+    assert_eq!(ws_read_text(&mut ws).await, "after", "the dropped message never reached the origin");
+    let _ = ws.close(None).await;
+
+    // The capture records the rewritten message and not the dropped one.
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    let payloads = loop {
+        let (rows, _) = tr
+            .page(
+                &PageQuery {
+                    resp_min: -1,
+                    resp_max: -1,
+                    ..PageQuery::default()
+                },
+                0,
+                10,
+            )
+            .expect("page");
+        let msgs = rows
+            .iter()
+            .find(|r| r.url.starts_with("ws://"))
+            .map(|r| tr.stream_messages(&r.id, 0, 50).expect("stream messages").0)
+            .unwrap_or_default();
+        if msgs.len() >= 4 || tokio::time::Instant::now() > deadline {
+            break msgs.into_iter().map(|m| m.payload).collect::<Vec<_>>();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(payloads.iter().any(|p| p == "pong"), "{payloads:?}");
+    assert!(!payloads.iter().any(|p| p == "secret"), "{payloads:?}");
+    assert!(!payloads.iter().any(|p| p == "ping"), "{payloads:?}");
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn ws_replay_sends_records_and_reports() {
+    use kage_proxy::{WsReplayMessage, WsReplayRequest};
+
+    let tmp = TempDir::new("ws-replay");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let (origin, origin_task) = ws_echo_origin().await;
+    let text = |s: &str| WsReplayMessage {
+        data: s.as_bytes().to_vec(),
+        ..WsReplayMessage::default()
+    };
+    let res = timeout(
+        TEST_TIMEOUT,
+        tr.replay_ws(
+            WsReplayRequest {
+                url: format!("ws://{origin}/chat"),
+                headers: vec![ReplayHeader {
+                    name: "Origin".to_owned(),
+                    value: "https://evil.test".to_owned(),
+                }],
+                // The delay lets the echo of `a` arrive before `b` goes out.
+                messages: vec![
+                    text("a"),
+                    WsReplayMessage {
+                        delay_ms: 200,
+                        ..text("b")
+                    },
+                ],
+                idle_ms: 300,
+                parent_id: "p1".to_owned(),
+                ..WsReplayRequest::default()
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("replay timeout")
+    .expect("replay");
+    assert_eq!((res.status, res.sent, res.received), (101, 2, 2), "{res:?}");
+    let meta = tr.meta(&res.exchange_id).expect("meta");
+    assert_eq!(meta.origin, "repeater");
+    assert_eq!(meta.parent_id, "p1");
+    let (req_head, _) = tr.get(&res.exchange_id).expect("get");
+    assert!(req_head.contains("https://evil.test"), "{req_head}");
+    let (msgs, _) = tr.stream_messages(&res.exchange_id, 0, 10).expect("messages");
+    let convo: Vec<(String, String)> = msgs
+        .into_iter()
+        .map(|m| (m.direction, m.payload))
+        .collect();
+    let pair = |d: &str, p: &str| (d.to_owned(), p.to_owned());
+    assert_eq!(
+        convo,
+        [pair("c2s", "a"), pair("s2c", "a"), pair("c2s", "b"), pair("s2c", "b")]
+    );
+
+    // An origin refusing the upgrade: its status, nothing recorded.
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind 403");
+    let refuse = ln.local_addr().expect("403 addr");
+    let refuse_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = ln.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = tcp.read(&mut buf).await;
+            let _ = tcp
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+    });
+    let res = tr
+        .replay_ws(
+            WsReplayRequest {
+                url: format!("ws://{refuse}/chat"),
+                ..WsReplayRequest::default()
+            },
+            None,
+        )
+        .await
+        .expect("refused replay");
+    assert_eq!(res.status, 403);
+    assert!(res.exchange_id.is_empty());
+
+    refuse_task.abort();
+    origin_task.abort();
+    tr.close().expect("close");
+}
+
+#[test]
+fn import_spec_rejects_hostile_documents() {
+    let tmp = TempDir::new("import-spec-hostile");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    // A server variable whose default names itself must not loop.
+    let looping = r#"{"openapi":"3.0.0","servers":[{"url":"https://{x}.test","variables":{"x":{"default":"{x}{x}"}}}],"paths":{"/a":{"get":{}}}}"#;
+    assert!(matches!(
+        tr.import_spec(looping.as_bytes(), SpecImportOptions::default()),
+        Err(kage_proxy::Error::InvalidSpec(kage_proxy::SpecError::NoBaseUrl))
+    ));
+    // A self-referencing schema with many properties stays bounded.
+    let props: String = (0..12)
+        .map(|i| format!(r##""p{i}":{{"$ref":"#/components/schemas/A"}}"##))
+        .collect::<Vec<_>>()
+        .join(",");
+    let recursive = format!(
+        r##"{{"openapi":"3.0.0","servers":[{{"url":"https://api.test"}}],"components":{{"schemas":{{"A":{{"type":"object","properties":{{{props}}}}}}}}},"paths":{{"/a":{{"post":{{"requestBody":{{"content":{{"application/json":{{"schema":{{"$ref":"#/components/schemas/A"}}}}}}}}}}}}}}}}"##
+    );
+    let res = tr
+        .import_spec(recursive.as_bytes(), SpecImportOptions::default())
+        .expect("recursive import");
+    assert_eq!(res.imported, 1, "{res:?}");
+    // A header example carrying a line break fails that operation.
+    let injected = r#"{"openapi":"3.0.0","servers":[{"url":"https://api.test"}],"paths":{"/h":{"get":{"parameters":[{"name":"X-A","in":"header","example":"a\nHost: evil.test"}]}}}}"#;
+    let res = tr
+        .import_spec(injected.as_bytes(), SpecImportOptions::default())
+        .expect("injected import");
+    assert_eq!((res.imported, res.failed), (0, 1), "{res:?}");
+    assert!(res.errors[0].reason.contains("line break"), "{res:?}");
     tr.close().expect("close");
 }

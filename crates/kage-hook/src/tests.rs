@@ -2,7 +2,7 @@ use std::assert_matches;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::{CompileError, Program, Request, Response, RunError};
+use crate::{CompileError, Program, Request, Response, RunError, WsMessage};
 
 fn request() -> Request {
     Request {
@@ -233,6 +233,59 @@ fn stdlib_functions() {
 }
 
 #[test]
+fn crypto_functions() {
+    let (out, req) = run_req(
+        r#"
+        fn on_request(req) {
+            req.set_header("X-Md5", md5_hex(""));
+            req.set_header("X-Sha1", sha1_hex(""));
+            req.set_header("X-Hmac1", hmac_sha1_hex("key", "The quick brown fox jumps over the lazy dog"));
+            req.set_header("X-Totp", totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", #{ time: 59, digits: 8 }));
+            let key = hex_decode("2b7e151628aed2a6abf7158809cf4f3c");
+            let iv = hex_decode("000102030405060708090a0b0c0d0e0f");
+            let pt = hex_decode("6bc1bee22e409f96e93d7e117393172a");
+            let ct = aes_cbc_encrypt(key, iv, pt);
+            req.set_header("X-Cbc", hex_encode(ct));
+            req.set_header("X-Cbc-Back", hex_encode(aes_cbc_decrypt(key, iv, ct)));
+            let nonce = random_bytes(12);
+            let sealed = aes_gcm_encrypt(key, nonce, "secret", "aad");
+            req.set_header("X-Gcm", aes_gcm_decrypt(key, nonce, sealed, "aad").as_string());
+            sealed[0] = sealed[0] ^ 1;
+            let gcm_bad = "";
+            try { aes_gcm_decrypt(key, nonce, sealed, "aad"); } catch (e) { gcm_bad = e; }
+            req.set_header("X-Gcm-Bad", gcm_bad);
+            let t = jwt_sign(#{ alg: "HS256", typ: "JWT" }, #{ sub: "1" }, "k");
+            let d = jwt_decode(t);
+            req.set_header("X-Jwt-Sub", d.payload.sub);
+            req.set_header("X-Jwt-Sig", `${d.signature == hmac_sha256("k", d.signing_input)}`);
+            req.set_header("X-Jwt-None", `${jwt_sign(#{ alg: "none" }, #{ sub: "1" }, "").ends_with(".")}`);
+            let rs = "";
+            try { jwt_sign(#{ alg: "RS256" }, #{}, "k"); } catch (e) { rs = e; }
+            req.set_header("X-Jwt-Rs", rs);
+            req.set_header("X-B32", base32_decode(base32_encode("hello")).as_string());
+            req.set_header("X-Rand", random_bytes(16).len().to_string());
+        }
+        "#,
+    );
+    out.expect("runs");
+    let header = |name: &str| req.headers[name][0].clone();
+    assert_eq!(header("X-Md5"), "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(header("X-Sha1"), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    assert_eq!(header("X-Hmac1"), "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9");
+    assert_eq!(header("X-Totp"), "94287082");
+    assert!(header("X-Cbc").starts_with("7649abac8119b246cee98e9b12e9197d"));
+    assert_eq!(header("X-Cbc-Back"), "6bc1bee22e409f96e93d7e117393172a");
+    assert_eq!(header("X-Gcm"), "secret");
+    assert_eq!(header("X-Gcm-Bad"), "aes_gcm_decrypt: authentication failed");
+    assert_eq!(header("X-Jwt-Sub"), "1");
+    assert_eq!(header("X-Jwt-Sig"), "true");
+    assert_eq!(header("X-Jwt-None"), "true");
+    assert!(header("X-Jwt-Rs").starts_with("jwt_sign: unsupported alg RS256"));
+    assert_eq!(header("X-B32"), "hello");
+    assert_eq!(header("X-Rand"), "16");
+}
+
+#[test]
 fn top_level_statements_never_run() {
     let (out, req) = run_req("throw \"at load\"; fn on_request(req) { req.method = \"HEAD\"; }");
     out.expect("runs");
@@ -306,4 +359,46 @@ fn native_stdlib_and_headers_enforce_memory_limits() {
         "#,
     );
     assert!(res.is_err(), "add_header bomb must fail");
+}
+
+#[test]
+fn ws_message_hook() {
+    let run = |src: &str, from_client: bool, body: &[u8]| {
+        let prog = Program::compile("ws_message", src.as_bytes()).expect("compiles");
+        let mut msg = WsMessage {
+            from_client,
+            binary: false,
+            body: body.to_vec(),
+            dropped: false,
+        };
+        let out = prog.run_ws_message(&request(), &mut msg, None);
+        (out, msg)
+    };
+    // Rhai's `replace` edits the string in place and returns `()`.
+    let rewrite = r#"fn on_ws_message(req, msg) { let t = msg.body_text; t.replace("ping", "pong"); msg.body_text = t; }"#;
+    let (out, msg) = run(rewrite, true, b"ping!");
+    out.expect("runs");
+    assert_eq!(msg.body, b"pong!");
+    assert!(!msg.dropped);
+
+    let drop_s2c = r#"fn on_ws_message(req, msg) { if msg.direction == "s2c" && msg.kind == "text" { msg.drop(); } }"#;
+    let (out, msg) = run(drop_s2c, false, b"x");
+    out.expect("runs");
+    assert!(msg.dropped);
+    let (out, msg) = run(drop_s2c, true, b"x");
+    out.expect("runs");
+    assert!(!msg.dropped);
+
+    let (out, msg) = run(
+        r#"fn on_ws_message(req, msg) { msg.body_text = "changed"; req.method = "POST"; }"#,
+        true,
+        b"x",
+    );
+    assert_matches!(out, Err(RunError::ForbiddenMutation(ref d)) if d.contains("ws_message phase"));
+    assert_eq!(msg.body, b"x", "a failed run leaves the message unchanged");
+
+    assert_matches!(
+        Program::compile("ws_message", b"fn on_request(req) {}"),
+        Err(CompileError::MissingEntry { .. })
+    );
 }

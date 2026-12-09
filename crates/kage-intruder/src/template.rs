@@ -91,6 +91,17 @@ pub(crate) fn expand(
     Ok(bytes)
 }
 
+/// `template` as wire bytes with no marker substitution, so a payload already written into it
+/// may hold `%s`.
+pub(crate) fn literal(template: &str, fix_content_length: bool) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(template.len());
+    push_wire(&mut bytes, template);
+    if fix_content_length {
+        fix_length(&mut bytes);
+    }
+    bytes
+}
+
 fn fix_length(bytes: &mut Vec<u8>) {
     const NAME: &[u8] = b"Content-Length: ";
     let Some(head_end) = find(bytes, b"\r\n\r\n") else {
@@ -121,6 +132,18 @@ mod tests {
 
     fn w(words: &[&str]) -> Vec<String> {
         words.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn literal_keeps_markers() {
+        assert_eq!(
+            literal("GET /?q=%s HTTP/1.1\r\n\r\n", true),
+            b"GET /?q=%s HTTP/1.1\r\n\r\n"
+        );
+        assert_eq!(
+            literal("POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n%s", true),
+            b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n%s"
+        );
     }
 
     #[test]

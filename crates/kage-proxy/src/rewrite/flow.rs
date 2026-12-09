@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 
 use http::Uri;
 use kage_engine::{
-    Addon, BodyStream, ClientConn, Flow, FlowDone, FlowRequest, Headers, ProxyError, uri_hostname,
+    Addon, BodyStream, ClientConn, ConnContext, Flow, FlowDone, FlowRequest, Headers, ProxyError,
+    uri_hostname,
 };
 use kage_rewrite::{
     self as rewrite, ApplyResult, ERR_CLASS_PANIC, ERR_CLASS_TRANSPORT, Input, MAX_BODY_SIZE,
     OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED, PHASE_REQUEST, PHASE_RESPONSE,
-    SOURCE_KIND_RULE, TraceLine,
+    PHASE_WS_MESSAGE, SOURCE_KIND_RULE, TraceLine,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -908,6 +909,48 @@ impl Sink {
         }
     }
 
+    /// Runs the `ws_message` tamper hooks on the message just added to `flow`. The engine holds
+    /// its relay lock across `add_message` and this call, so the last message is that one.
+    fn tamper_ws_message(&self, flow: &Flow) {
+        let Some(t) = self.t.upgrade() else {
+            return;
+        };
+        let Some(hooks) = t.tamper_hooks() else {
+            return;
+        };
+        let Some(ws) = flow.websocket.as_deref() else {
+            return;
+        };
+        if hooks.is_empty(PHASE_WS_MESSAGE) {
+            return;
+        }
+        let (from_client, binary, body) = {
+            let guard = ws.messages.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(last) = guard.last() else {
+                return;
+            };
+            (last.from_client, last.msg_type == 2, last.content.clone())
+        };
+        let applied = catch_unwind(AssertUnwindSafe(|| {
+            hooks.apply_ws(&engine_request(&flow.request), from_client, binary, &body)
+        }));
+        match applied {
+            Ok(r) if r.changed => {
+                let mut guard = ws.messages.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(last) = guard.last_mut() {
+                    last.content = r.body;
+                    last.dropped = r.dropped;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => error!(
+                host = %uri_hostname(&flow.request.url),
+                class = ERR_CLASS_PANIC,
+                "[traffic] tamper hooks panicked on a WebSocket message, sent as-is"
+            ),
+        }
+    }
+
     pub(crate) fn rewrite_stream(
         &self,
         t: &Traffic,
@@ -1240,6 +1283,12 @@ impl Addon for Sink {
         }
     }
 
+    fn client_tls_failed(&self, _conn: &ConnContext, authority: &str, err: &std::io::Error) {
+        if let Some(t) = self.t.upgrade() {
+            t.note_client_tls_failure(authority, err);
+        }
+    }
+
     fn request_error(&self, flow: &Flow, err: &ProxyError) {
         let Some(t) = self.t.upgrade() else {
             return;
@@ -1292,6 +1341,7 @@ impl Addon for Sink {
     }
 
     fn websocket_message(&self, flow: &Flow) {
+        self.tamper_ws_message(flow);
         self.on_ws_message(flow);
     }
 

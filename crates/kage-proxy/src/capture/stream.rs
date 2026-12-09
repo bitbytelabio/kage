@@ -2,7 +2,7 @@
 //! public `Mutex` (zero reflection / zero `unsafe`), limits + `'meta'` row, and pagination.
 
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::natural_key::template_path;
 use base64::Engine as _;
@@ -110,7 +110,15 @@ impl Sink {
             .insert(flow.id, Arc::clone(&st_arc));
 
         let (rq, rs, lines, _res) = self.rewrite_stream(&t, flow, kind);
-        match t.record_stream_start(&rq, &rs, kind, &lines, &self.conn_tag(flow)) {
+        match t.record_stream_start(
+            &rq,
+            &rs,
+            kind,
+            &lines,
+            &self.conn_tag(flow),
+            crate::origin::PROXY,
+            "",
+        ) {
             Ok(id) => {
                 st.id = id;
                 if kind == "sse" {
@@ -154,7 +162,15 @@ impl Sink {
             return;
         }
         let (rq, rs, lines, res) = self.rewrite_stream(&t, flow, "sse");
-        let rec_res = t.record_stream_start(&rq, &rs, "sse", &lines, &self.conn_tag(flow));
+        let rec_res = t.record_stream_start(
+            &rq,
+            &rs,
+            "sse",
+            &lines,
+            &self.conn_tag(flow),
+            crate::origin::PROXY,
+            "",
+        );
         if res.changed
             && let Some(resp) = flow.response.as_mut()
         {
@@ -272,42 +288,44 @@ impl Sink {
     }
 }
 
+/// Messages added since the last call, without those a tamper hook dropped (never sent).
 fn ws_messages_since(ws: &WebSocketData, st: &mut StreamState) -> Vec<StreamRow> {
     let fresh = ws.messages_since(&mut st.consumed);
     let mut rows = Vec::with_capacity(fresh.len());
-    for m in fresh {
-        let dir = if m.from_client {
+    for m in fresh.into_iter().filter(|m| !m.dropped) {
+        if m.from_client {
             st.req_bytes += m.content.len() as i64;
-            "c2s"
         } else {
             st.resp_bytes += m.content.len() as i64;
-            "s2c"
-        };
-        let ctype = if m.msg_type == WS_BINARY {
-            "application/octet-stream"
-        } else {
-            "text/plain; charset=utf-8"
-        };
-        let ts = m
-            .timestamp
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let size = i32::try_from(m.content.len()).unwrap_or(i32::MAX);
-        rows.push(StreamRow {
-            ts,
-            direction: dir,
-            kind: m.msg_type,
-            event: String::new(),
-            event_id: String::new(),
-            retry: 0,
-            size,
-            payload: m.content,
-            truncated: false,
-            ctype,
-        });
+        }
+        rows.push(ws_row(m.from_client, m.msg_type, m.content, m.timestamp));
     }
     rows
+}
+
+/// The stored row of one WebSocket message.
+fn ws_row(from_client: bool, kind: i32, payload: Vec<u8>, at: SystemTime) -> StreamRow {
+    let ctype = if kind == WS_BINARY {
+        "application/octet-stream"
+    } else {
+        "text/plain; charset=utf-8"
+    };
+    let ts = at
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    StreamRow {
+        ts,
+        direction: if from_client { "c2s" } else { "s2c" },
+        kind,
+        event: String::new(),
+        event_id: String::new(),
+        retry: 0,
+        size: i32::try_from(payload.len()).unwrap_or(i32::MAX),
+        payload,
+        truncated: false,
+        ctype,
+    }
 }
 
 fn sse_events_since(sse: &SseData, st: &mut StreamState) -> Vec<StreamRow> {
@@ -366,6 +384,7 @@ fn stream_display_url(req_method: &str, req_url: &Uri, kind: &str) -> (String, S
 }
 
 impl Traffic {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_stream_start(
         &self,
         rq: &RequestView,
@@ -373,6 +392,8 @@ impl Traffic {
         kind: &str,
         lines: &[TraceLine],
         tag: &str,
+        origin: &str,
+        parent_id: &str,
     ) -> Result<String, RecordError> {
         let now = unix_now();
         let id = self.new_exchange_id(now);
@@ -430,9 +451,9 @@ impl Traffic {
                 ct,
                 rq.body.len() as i64,
                 0i64,
-                crate::origin::PROXY,
+                origin,
                 tag,
-                "",
+                parent_id,
                 ""
             ],
         )
@@ -472,6 +493,45 @@ impl Traffic {
             .map_err(RecordError::at(RecordStep::WriteFullText))?;
         }
         tx.commit().map_err(RecordError::at(RecordStep::Commit))?;
+        Ok(id)
+    }
+
+    /// Records a finished WebSocket replay: the handshake `rq` and its messages
+    /// `(from_client, kind, payload, at)` in order, under the stream limits of a capture.
+    pub(crate) fn record_ws_replay(
+        &self,
+        rq: &RequestView,
+        tag: &str,
+        origin: &str,
+        parent_id: &str,
+        msgs: Vec<(bool, i32, Vec<u8>, SystemTime)>,
+    ) -> Result<String, RecordError> {
+        let id = self.record_stream_start(
+            rq,
+            &ResponseView::default(),
+            "websocket",
+            &[],
+            tag,
+            origin,
+            parent_id,
+        )?;
+        let mut st = StreamState {
+            id: id.clone(),
+            ..StreamState::default()
+        };
+        let rows = msgs
+            .into_iter()
+            .map(|(from_client, kind, payload, at)| {
+                if from_client {
+                    st.req_bytes += payload.len() as i64;
+                } else {
+                    st.resp_bytes += payload.len() as i64;
+                }
+                ws_row(from_client, kind, payload, at)
+            })
+            .collect();
+        self.persist_stream(&mut st, rows);
+        self.finish_stream(&st);
         Ok(id)
     }
 

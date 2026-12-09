@@ -55,6 +55,7 @@ pub const EXAMPLES: &[(&str, &str)] = &[
     ("csrf-chain", include_str!("../scripts/csrf-chain.rhai")),
     ("debug", include_str!("../scripts/debug.rhai")),
     ("decorators", include_str!("../scripts/decorators.rhai")),
+    ("fuzz-params", include_str!("../scripts/fuzz-params.rhai")),
     (
         "header-discovery",
         include_str!("../scripts/header-discovery.rhai"),

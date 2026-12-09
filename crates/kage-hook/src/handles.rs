@@ -10,7 +10,7 @@ use kage_http::canonical_key;
 use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, INT, ImmutableString, Map};
 
 use crate::engine::MAX_DATA_BYTES;
-use crate::{Headers, Phase, Request, Response};
+use crate::{Headers, Phase, Request, Response, WsMessage};
 
 /// Maximum total header values a hook may store on a request or response.
 const MAX_HEADER_VALUES: usize = 512;
@@ -24,6 +24,7 @@ pub(crate) struct RunState {
     phase: Phase,
     pub(crate) req: Request,
     pub(crate) resp: Response,
+    pub(crate) ws: WsMessage,
     pub(crate) violation: Option<String>,
 }
 
@@ -35,6 +36,18 @@ impl RunState {
             phase,
             req,
             resp,
+            ws: WsMessage::default(),
+            violation: None,
+        }))
+    }
+
+    /// State of a `ws_message` run: the handshake `req` and the message.
+    pub(crate) fn shared_ws(req: Request, ws: WsMessage) -> Shared {
+        Arc::new(Mutex::new(RunState {
+            phase: Phase::WsMessage,
+            req,
+            resp: Response::default(),
+            ws,
             violation: None,
         }))
     }
@@ -58,6 +71,19 @@ pub(crate) struct ReqHandle(pub(crate) Shared);
 #[derive(Clone)]
 pub(crate) struct RespHandle(pub(crate) Shared);
 
+#[derive(Clone)]
+pub(crate) struct WsMsgHandle(pub(crate) Shared);
+
+impl WsMsgHandle {
+    fn read<R>(&self, f: impl FnOnce(&WsMessage) -> R) -> R {
+        f(&lock(&self.0).ws)
+    }
+
+    fn write(&self, f: impl FnOnce(&mut WsMessage)) {
+        f(&mut lock(&self.0).ws);
+    }
+}
+
 impl ReqHandle {
     fn read<R>(&self, f: impl FnOnce(&Request) -> R) -> R {
         f(&lock(&self.0).req)
@@ -66,8 +92,9 @@ impl ReqHandle {
     /// Applies `f` unless the request is read-only in this phase.
     fn write(&self, field: &str, f: impl FnOnce(&mut Request)) -> Fallible<()> {
         let mut st = lock(&self.0);
-        if st.phase == Phase::Response {
-            return Err(st.forbid(format!("write to req.{field} in the response phase")));
+        if st.phase != Phase::Request {
+            let phase = st.phase.as_str();
+            return Err(st.forbid(format!("write to req.{field} in the {phase} phase")));
         }
         f(&mut st.req);
         Ok(())
@@ -102,8 +129,9 @@ impl HeaderView for ReqHandle {
 
     fn headers_mut(&self, f: impl FnOnce(&mut Headers) -> Fallible<()>) -> Fallible<()> {
         let mut st = lock(&self.0);
-        if st.phase == Phase::Response {
-            return Err(st.forbid("write to req.headers in the response phase".to_owned()));
+        if st.phase != Phase::Request {
+            let phase = st.phase.as_str();
+            return Err(st.forbid(format!("write to req.headers in the {phase} phase")));
         }
         f(&mut st.req.headers)
     }
@@ -135,6 +163,7 @@ fn headers_usage(hs: &Headers) -> (usize, usize) {
 pub(crate) fn register(engine: &mut Engine) {
     register_request(engine);
     register_response(engine);
+    register_ws_message(engine);
     register_headers::<ReqHandle>(engine);
     register_headers::<RespHandle>(engine);
 }
@@ -224,6 +253,33 @@ fn register_response(engine: &mut Engine) {
         .register_set("body_text", |h: &mut RespHandle, v: ImmutableString| {
             h.write(|r| r.body = v.as_bytes().to_vec());
         });
+}
+
+fn register_ws_message(engine: &mut Engine) {
+    engine
+        .register_type_with_name::<WsMsgHandle>("WsMessage")
+        .register_get("direction", |h: &mut WsMsgHandle| -> ImmutableString {
+            h.read(|m| if m.from_client { "c2s" } else { "s2c" }.into())
+        })
+        .register_get("kind", |h: &mut WsMsgHandle| -> ImmutableString {
+            h.read(|m| if m.binary { "binary" } else { "text" }.into())
+        })
+        .register_get("body", |h: &mut WsMsgHandle| -> Blob {
+            h.read(|m| m.body.clone())
+        })
+        .register_set("body", |h: &mut WsMsgHandle, v: Blob| {
+            h.write(|m| m.body = v);
+        })
+        .register_set("body", |h: &mut WsMsgHandle, v: ImmutableString| {
+            h.write(|m| m.body = v.as_bytes().to_vec());
+        })
+        .register_get("body_text", |h: &mut WsMsgHandle| -> String {
+            h.read(|m| String::from_utf8_lossy(&m.body).into_owned())
+        })
+        .register_set("body_text", |h: &mut WsMsgHandle, v: ImmutableString| {
+            h.write(|m| m.body = v.as_bytes().to_vec());
+        })
+        .register_fn("drop", |h: &mut WsMsgHandle| h.write(|m| m.dropped = true));
 }
 
 fn register_headers<H: HeaderView>(engine: &mut Engine) {

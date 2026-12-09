@@ -45,6 +45,7 @@ rustls = { workspace = true, features = ["aws_lc_rs", "logging", "std", "tls12"]
 rustls-pki-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+serde_norway = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["formatting", "parsing"] }

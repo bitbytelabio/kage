@@ -8,14 +8,15 @@ use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::Hmac;
 use regex::{Captures, Regex, RegexBuilder};
 use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, ImmutableString, Map};
 use sha2::{Digest, Sha256};
 
+use crate::crypto::hmac_dyn;
 use crate::engine::MAX_DATA_BYTES;
 
-type Fallible<T> = Result<T, Box<EvalAltResult>>;
+pub(crate) type Fallible<T> = Result<T, Box<EvalAltResult>>;
 
 /// Longest regex pattern a script may compile.
 const MAX_PATTERN_BYTES: usize = 1024;
@@ -28,7 +29,7 @@ const MAX_REGEX_ELEMENTS: usize = 16_384;
 const REGEX_CACHE_LEN: usize = 512;
 
 /// URL-safe alphabet; encodes without padding, decodes with or without it.
-const BASE64_URL: GeneralPurpose = GeneralPurpose::new(
+pub(crate) const BASE64_URL: GeneralPurpose = GeneralPurpose::new(
     &alphabet::URL_SAFE,
     GeneralPurposeConfig::new()
         .with_encode_padding(false)
@@ -121,10 +122,8 @@ pub(crate) fn register(engine: &mut Engine) {
             },
         )
         .register_fn("json_encode", |value: Dynamic| -> Fallible<String> {
-            let mut w = BoundedWriter::new(MAX_DATA_BYTES);
-            serde_json::to_writer(&mut w, &value)
-                .map_err(|e| format!("json_encode: {e}"))?;
-            String::from_utf8(w.buf).map_err(|e| format!("json_encode: {e}").into())
+            String::from_utf8(json_compact(&value, "json_encode")?)
+                .map_err(|e| format!("json_encode: {e}").into())
         })
         .register_fn("json_decode", |text: &str| -> Fallible<Dynamic> {
             serde_json::from_str(text).map_err(|e| format!("json_decode: {e}").into())
@@ -164,11 +163,12 @@ pub(crate) fn register(engine: &mut Engine) {
             with_bytes(&data, "sha256_hex", |b| hex::encode(Sha256::digest(b)))
         })
         .register_fn("hmac_sha256", |key: Dynamic, data: Dynamic| {
-            hmac_sha256(&key, &data, "hmac_sha256")
+            hmac_dyn::<Hmac<Sha256>>(&key, &data, "hmac_sha256")
         })
         .register_fn("hmac_sha256_hex", |key: Dynamic, data: Dynamic| {
-            hmac_sha256(&key, &data, "hmac_sha256_hex").map(hex::encode)
+            hmac_dyn::<Hmac<Sha256>>(&key, &data, "hmac_sha256_hex").map(hex::encode)
         });
+    crate::crypto::register(engine);
 }
 
 /// Runs `f` on the compiled `pattern`.
@@ -331,7 +331,11 @@ fn resolve_capture_str<'t>(caps: &Captures<'t>, name: &str) -> Option<&'t str> {
 }
 
 /// Runs `f` on the bytes of a BLOB or of a string's UTF-8.
-fn with_bytes<R>(value: &Dynamic, func: &str, f: impl FnOnce(&[u8]) -> R) -> Fallible<R> {
+pub(crate) fn with_bytes<R>(
+    value: &Dynamic,
+    func: &str,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Fallible<R> {
     if let Some(blob) = value.read_lock::<Blob>() {
         return Ok(f(&blob));
     }
@@ -345,11 +349,11 @@ fn with_bytes<R>(value: &Dynamic, func: &str, f: impl FnOnce(&[u8]) -> R) -> Fal
     .into())
 }
 
-fn hmac_sha256(key: &Dynamic, data: &Dynamic, func: &str) -> Fallible<Blob> {
-    let mut mac = with_bytes(key, func, Hmac::<Sha256>::new_from_slice)?
-        .map_err(|e| format!("{func}: {e}"))?;
-    with_bytes(data, func, |b| mac.update(b))?;
-    Ok(mac.finalize().into_bytes().to_vec())
+/// Compact JSON of `value`, bounded by `MAX_DATA_BYTES`.
+pub(crate) fn json_compact(value: &Dynamic, func: &str) -> Fallible<Vec<u8>> {
+    let mut w = BoundedWriter::new(MAX_DATA_BYTES);
+    serde_json::to_writer(&mut w, value).map_err(|e| format!("{func}: {e}"))?;
+    Ok(w.buf)
 }
 
 /// Decodes `application/x-www-form-urlencoded` text: `+` is a space and `%XX` a byte. A `%`

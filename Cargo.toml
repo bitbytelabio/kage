@@ -98,6 +98,12 @@ btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83f
 tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }
 http2 = "0.5.20"
 hmac = "0.13"
+sha1 = "0.11"
+md-5 = "0.11"
+aes-gcm = "0.11"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+data-encoding = "2"
+serde_norway = "0.9"
 rhai = { version = "1.27", default-features = false }
 x509-parser = "0.18"
 clap = { version = "4", features = ["derive"] }

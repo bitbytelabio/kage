@@ -26,6 +26,9 @@ pub trait Addon: Send + Sync {
     fn response(&self, _flow: &mut Flow) {}
     fn request_error(&self, _flow: &Flow, _err: &ProxyError) {}
     fn http_connect_error(&self, _flow: &Flow, _err: &ProxyError) {}
+    /// The client aborted the TLS handshake with the MITM certificate of `authority`, as a client
+    /// pinning its certificates does.
+    fn client_tls_failed(&self, _conn: &ConnContext, _authority: &str, _err: &std::io::Error) {}
 
     fn stream_request_modifier(&self, _flow: &Flow, body: BodyStream) -> BodyStream {
         body

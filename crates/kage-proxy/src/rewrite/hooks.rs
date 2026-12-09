@@ -7,16 +7,19 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use kage_engine::uri_hostname;
-use kage_hook::{Headers as VmHeaders, Program, Request as VmRequest, Response as VmResponse};
+use kage_hook::{
+    Headers as VmHeaders, Program, Request as VmRequest, Response as VmResponse,
+    WsMessage as VmWsMessage,
+};
 use kage_http::canonical_key;
 use kage_rewrite::{
     ApplyResult, BODY_DEPENDENT_HEADERS, CompiledMatchers, ERR_CLASS_INVALID_URL, Header, Input,
     LastError, MAX_BODY_SIZE, Matchers, OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED,
-    PHASE_REQUEST, PHASE_RESPONSE, REASON_BINARY, REASON_BODY_TOO_LARGE, REASON_CONTENT_ENCODING,
-    REASON_NO_BODY_ALLOWED, REASON_STREAM, Request, Response, SOURCE_KIND_HOOK, TraceLine,
-    body_allowed, compile_matchers, fingerprint, has_connection_header, header_get, header_target,
-    header_value, header_values, is_valid_token, parse_path_query, request_uri, sha256_hex,
-    with_path_and_query,
+    PHASE_REQUEST, PHASE_RESPONSE, PHASE_WS_MESSAGE, REASON_BINARY, REASON_BODY_TOO_LARGE,
+    REASON_CONTENT_ENCODING, REASON_NO_BODY_ALLOWED, REASON_STREAM, Request, Response,
+    SOURCE_KIND_HOOK, TraceLine, body_allowed, compile_matchers, fingerprint,
+    has_connection_header, header_get, header_target, header_value, header_values, is_valid_token,
+    parse_path_query, request_uri, sha256_hex, with_path_and_query,
 };
 use serde::Serialize;
 
@@ -82,6 +85,7 @@ impl HookErrorTable {
 pub struct HookSet {
     req: Vec<CompiledHook>,
     resp: Vec<CompiledHook>,
+    ws: Vec<CompiledHook>,
     trace_key: Vec<u8>,
     errors: HookErrorTable,
     pub hook_timeout: Duration,
@@ -97,8 +101,17 @@ fn compile_hook_def(def: &HookDef) -> Result<CompiledHook, HookError> {
     if def.name.trim().is_empty() {
         return Err(HookError::EmptyName);
     }
-    if def.phase != PHASE_REQUEST && def.phase != PHASE_RESPONSE {
+    if def.phase != PHASE_REQUEST && def.phase != PHASE_RESPONSE && def.phase != PHASE_WS_MESSAGE {
         return Err(HookError::InvalidPhase);
+    }
+    let m = &def.matchers;
+    if def.phase == PHASE_WS_MESSAGE
+        && (!m.body_regex.is_empty()
+            || !m.status.is_empty()
+            || !m.resp_headers.is_empty()
+            || !m.resp_body_regex.is_empty())
+    {
+        return Err(HookError::WsMatchers);
     }
     let cm = compile_matchers(&def.phase, &def.matchers).map_err(HookError::Matchers)?;
     let prog = Program::compile(&def.phase, def.source.as_bytes())?;
@@ -146,6 +159,7 @@ pub fn compile_hooks(defs: &[HookDef], trace_key: &[u8]) -> (HookSet, BTreeMap<i
     let mut hs = HookSet {
         req: Vec::new(),
         resp: Vec::new(),
+        ws: Vec::new(),
         trace_key: trace_key.to_vec(),
         errors: HookErrorTable::default(),
         hook_timeout: DEFAULT_HOOK_TIMEOUT,
@@ -157,13 +171,7 @@ pub fn compile_hooks(defs: &[HookDef], trace_key: &[u8]) -> (HookSet, BTreeMap<i
             continue;
         }
         match compile_hook_def(d) {
-            Ok(ch) => {
-                if ch.phase == PHASE_REQUEST {
-                    hs.req.push(ch);
-                } else {
-                    hs.resp.push(ch);
-                }
-            }
+            Ok(ch) => hs.hooks_mut(&ch.phase.clone()).push(ch),
             Err(err) => {
                 load_errors.insert(d.id, err);
             }
@@ -180,9 +188,13 @@ pub fn dry_run_hook(
 ) -> Result<ApplyResult, HookError> {
     let ch = compile_hook_def(def)?;
     let phase = ch.phase.clone();
+    if phase == PHASE_WS_MESSAGE {
+        return Err(HookError::InvalidPhase);
+    }
     let mut hs = HookSet {
         req: Vec::new(),
         resp: Vec::new(),
+        ws: Vec::new(),
         trace_key: trace_key.to_vec(),
         errors: HookErrorTable::default(),
         hook_timeout: DEFAULT_HOOK_TIMEOUT,
@@ -196,13 +208,63 @@ pub fn dry_run_hook(
     Ok(hs.apply(&phase, input, None))
 }
 
+/// Outcome of the `ws_message` hooks on one message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WsApply {
+    /// The message after the hooks; the original when none changed it.
+    pub body: Vec<u8>,
+    /// A hook dropped the message: it is not forwarded.
+    pub dropped: bool,
+    /// A hook changed the body or dropped the message.
+    pub changed: bool,
+}
+
+/// Compiles and runs one `ws_message` hook (regardless of `enabled`) on a message of the
+/// WebSocket whose handshake is `handshake`; a hook of another phase is
+/// [`HookError::InvalidPhase`].
+pub fn dry_run_ws_hook(
+    def: &HookDef,
+    handshake: &Request,
+    from_client: bool,
+    binary: bool,
+    body: &[u8],
+    trace_key: &[u8],
+) -> Result<WsApply, HookError> {
+    let ch = compile_hook_def(def)?;
+    if ch.phase != PHASE_WS_MESSAGE {
+        return Err(HookError::InvalidPhase);
+    }
+    let hs = HookSet {
+        req: Vec::new(),
+        resp: Vec::new(),
+        ws: vec![ch],
+        trace_key: trace_key.to_vec(),
+        errors: HookErrorTable::default(),
+        hook_timeout: DEFAULT_HOOK_TIMEOUT,
+        phase_timeout: DEFAULT_PHASE_HOOK_TIMEOUT,
+    };
+    Ok(hs.apply_ws(handshake, from_client, binary, body))
+}
+
 impl HookSet {
-    pub fn len(&self, phase: &str) -> usize {
-        if phase == PHASE_REQUEST {
-            self.req.len()
-        } else {
-            self.resp.len()
+    fn hooks(&self, phase: &str) -> &[CompiledHook] {
+        match phase {
+            PHASE_RESPONSE => &self.resp,
+            PHASE_WS_MESSAGE => &self.ws,
+            _ => &self.req,
         }
+    }
+
+    fn hooks_mut(&mut self, phase: &str) -> &mut Vec<CompiledHook> {
+        match phase {
+            PHASE_RESPONSE => &mut self.resp,
+            PHASE_WS_MESSAGE => &mut self.ws,
+            _ => &mut self.req,
+        }
+    }
+
+    pub fn len(&self, phase: &str) -> usize {
+        self.hooks(phase).len()
     }
 
     pub fn is_empty(&self, phase: &str) -> bool {
@@ -304,6 +366,73 @@ impl HookSet {
         res
     }
 
+    /// Runs the `ws_message` hooks matching the `handshake` request on one WebSocket message, in
+    /// order, failing open per hook; stops after the first hook that drops the message.
+    pub fn apply_ws(
+        &self,
+        handshake: &Request,
+        from_client: bool,
+        binary: bool,
+        body: &[u8],
+    ) -> WsApply {
+        let mut msg = VmWsMessage {
+            from_client,
+            binary,
+            body: body.to_vec(),
+            dropped: false,
+        };
+        let mut changed = false;
+        if self.ws.is_empty() {
+            return WsApply {
+                body: msg.body,
+                dropped: false,
+                changed,
+            };
+        }
+        let vm_req = vm_request(handshake);
+        let no_resp = Response::default();
+        let phase_budget = if self.phase_timeout.is_zero() {
+            DEFAULT_PHASE_HOOK_TIMEOUT
+        } else {
+            self.phase_timeout
+        };
+        let phase_deadline = Instant::now() + phase_budget;
+        let base_timeout = if self.hook_timeout.is_zero() {
+            DEFAULT_HOOK_TIMEOUT
+        } else {
+            self.hook_timeout
+        };
+        for h in &self.ws {
+            if !h.matchers.match_head(handshake, &no_resp) {
+                continue;
+            }
+            let now = Instant::now();
+            if now >= phase_deadline {
+                self.errors.record(h.id, "timeout");
+                continue;
+            }
+            let deadline = now + (phase_deadline - now).min(base_timeout);
+            let mut next = msg.clone();
+            match h.prog.run_ws_message(&vm_req, &mut next, Some(deadline)) {
+                Ok(()) => {
+                    if next != msg {
+                        changed = true;
+                        msg = next;
+                    }
+                    if msg.dropped {
+                        break;
+                    }
+                }
+                Err(err) => self.errors.record(h.id, err.class()),
+            }
+        }
+        WsApply {
+            body: msg.body,
+            dropped: msg.dropped,
+            changed,
+        }
+    }
+
     fn run_one(
         &self,
         h: &CompiledHook,
@@ -313,25 +442,7 @@ impl HookSet {
         tainted: Option<&BTreeSet<String>>,
         timeout: Duration,
     ) -> Result<(Request, Response, Vec<TraceLine>), &'static str> {
-        // The hook sees the path and query as received (escaped).
-        let path = match req.url.path() {
-            "" => "/",
-            p => p,
-        };
-        let mut vm_req = VmRequest {
-            scheme: req.url.scheme_str().unwrap_or("").to_owned(),
-            host: uri_hostname(&req.url).to_owned(),
-            port: req
-                .url
-                .port()
-                .map(|p| p.as_str().to_owned())
-                .unwrap_or_default(),
-            method: req.method.clone(),
-            path: path.to_owned(),
-            raw_query: req.url.query().unwrap_or("").to_owned(),
-            headers: clone_header_to_vm(&req.header),
-            body: req.body.clone(),
-        };
+        let mut vm_req = vm_request(req);
         let deadline = Some(Instant::now() + timeout);
 
         if phase == PHASE_REQUEST {
@@ -713,6 +824,28 @@ fn hook_trace_error(h: &CompiledHook, phase: &str, class: &str) -> TraceLine {
         before_hash: String::new(),
         after_hash: String::new(),
         after: Vec::new(),
+    }
+}
+
+/// The request as a hook sees it: path and query as received (escaped).
+fn vm_request(req: &Request) -> VmRequest {
+    let path = match req.url.path() {
+        "" => "/",
+        p => p,
+    };
+    VmRequest {
+        scheme: req.url.scheme_str().unwrap_or("").to_owned(),
+        host: uri_hostname(&req.url).to_owned(),
+        port: req
+            .url
+            .port()
+            .map(|p| p.as_str().to_owned())
+            .unwrap_or_default(),
+        method: req.method.clone(),
+        path: path.to_owned(),
+        raw_query: req.url.query().unwrap_or("").to_owned(),
+        headers: clone_header_to_vm(&req.header),
+        body: req.body.clone(),
     }
 }
 
