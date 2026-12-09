@@ -109,7 +109,9 @@ fn fallback(grease: bool, require_quic: bool) -> Option<&'static Loaded> {
     let family = |browser: &str| {
         all()
             .iter()
-            .filter(move |p| p.profile.browser == browser && (!require_quic || p.quic_hello.is_some()))
+            .filter(move |p| {
+                p.profile.browser == browser && (!require_quic || p.quic_hello.is_some())
+            })
             .max_by_key(|p| (major(p), u8::from(p.profile.os == "windows")))
     };
     if grease {
@@ -139,7 +141,11 @@ pub(crate) fn tcp_for_quic(quic: &HelloSpec) -> Option<(HelloSpec, Option<H2Spec
     let identity = quic.identity();
     let p = all()
         .iter()
-        .find(|p| p.quic_hello.as_ref().is_some_and(|q| q.identity() == identity))
+        .find(|p| {
+            p.quic_hello
+                .as_ref()
+                .is_some_and(|q| q.identity() == identity)
+        })
         .or_else(|| fallback(quic.uses_grease(), false))?;
     Some((p.tcp_hello.clone(), p.profile.tcp.h2.clone()))
 }
@@ -150,7 +156,11 @@ pub(crate) fn h3_for_quic(quic: &HelloSpec) -> ClientSpec {
     let identity = quic.identity();
     let p = all()
         .iter()
-        .find(|p| p.quic_hello.as_ref().is_some_and(|q| q.identity() == identity))
+        .find(|p| {
+            p.quic_hello
+                .as_ref()
+                .is_some_and(|q| q.identity() == identity)
+        })
         .or_else(|| fallback(quic.uses_grease(), false));
     h3_of(p)
 }
@@ -207,7 +217,13 @@ pub fn profile_fingerprint(id: &str) -> Option<crate::ClientFingerprint> {
         .h2
         .as_ref()
         .and_then(|h| serde_json::to_string(h).ok());
-    let akamai = p.profile.tcp.h2.as_ref().map(H2Spec::akamai).unwrap_or_default();
+    let akamai = p
+        .profile
+        .tcp
+        .h2
+        .as_ref()
+        .map(H2Spec::akamai)
+        .unwrap_or_default();
     let quic = match (&p.profile.quic, &p.quic_hello) {
         (Some(q), Some(hello)) => Some(crate::QuicFingerprint {
             raw_hello: q.hello.clone(),

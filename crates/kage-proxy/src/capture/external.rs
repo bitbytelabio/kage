@@ -77,7 +77,11 @@ impl Traffic {
 
     /// [`Traffic::record_raw`], linking the exchange to the client fingerprint it was sent
     /// with.
-    pub(crate) fn record_raw_with_fp(&self, e: RawExchange, fp: Option<StoredFp>) -> Result<String> {
+    pub(crate) fn record_raw_with_fp(
+        &self,
+        e: RawExchange,
+        fp: Option<StoredFp>,
+    ) -> Result<String> {
         // Kept byte for byte like a proxied target (`http::Uri`), not normalized.
         let u = match e.url.parse::<Uri>() {
             Ok(u) if !uri_hostname(&u).is_empty() => u,

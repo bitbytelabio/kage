@@ -59,7 +59,9 @@ impl Table {
 
     fn evict_to(&mut self, limit: u64) {
         while self.size > limit {
-            let Some((n, v)) = self.entries.pop_front() else { break };
+            let Some((n, v)) = self.entries.pop_front() else {
+                break;
+            };
             self.size -= entry_size(&n, &v);
         }
     }
@@ -267,7 +269,9 @@ impl Decoder {
         } else if first & 0x20 != 0 {
             let cap = need!(int(buf, pos, 5));
             if cap > self.max_capacity {
-                return Err(DecodeError::EncoderStream("capacity above the advertised maximum"));
+                return Err(DecodeError::EncoderStream(
+                    "capacity above the advertised maximum",
+                ));
             }
             st.table.capacity = cap;
             st.table.evict_to(cap);
@@ -300,10 +304,14 @@ impl Decoder {
 
     /// Decodes the field section of request/response stream `stream_id`, waiting while it
     /// references entries not inserted yet.
-    pub async fn decode(&self, stream_id: u64, block: &[u8]) -> Result<DecodedSection, DecodeError> {
+    pub async fn decode(
+        &self,
+        stream_id: u64,
+        block: &[u8],
+    ) -> Result<DecodedSection, DecodeError> {
         let mut pos = 0;
-        let enc_ric = take_int(block, &mut pos, 8)
-            .ok_or(DecodeError::Decompression("truncated prefix"))?;
+        let enc_ric =
+            take_int(block, &mut pos, 8).ok_or(DecodeError::Decompression("truncated prefix"))?;
         let sign = *block
             .get(pos)
             .ok_or(DecodeError::Decompression("truncated prefix"))?
@@ -345,14 +353,18 @@ impl Decoder {
         let max_entries = self.max_capacity / 32;
         let full_range = 2 * max_entries;
         if enc > full_range {
-            return Err(DecodeError::Decompression("required insert count out of range"));
+            return Err(DecodeError::Decompression(
+                "required insert count out of range",
+            ));
         }
         let max_value = total_inserts + max_entries;
         let max_wrapped = (max_value / full_range) * full_range;
         let mut ric = max_wrapped + enc - 1;
         if ric > max_value {
             if ric <= full_range {
-                return Err(DecodeError::Decompression("required insert count out of range"));
+                return Err(DecodeError::Decompression(
+                    "required insert count out of range",
+                ));
             }
             ric -= full_range;
         }
@@ -498,7 +510,10 @@ mod tests {
     async fn rfc9204_appendix_b() {
         let d = Decoder::new(220, 100, None);
         // B.1: literal with static name reference, no dynamic table.
-        let s = d.decode(0, &h("0000 510b 2f69 6e64 6578 2e68 746d 6c")).await.expect("B.1");
+        let s = d
+            .decode(0, &h("0000 510b 2f69 6e64 6578 2e68 746d 6c"))
+            .await
+            .expect("B.1");
         assert_eq!(pairs(&s), [p(":path", "/index.html")]);
         assert!(d.take_output().is_empty());
 
@@ -510,13 +525,18 @@ mod tests {
         let s = d.decode(4, &h("0381 10 11")).await.expect("B.2 section");
         assert_eq!(
             pairs(&s),
-            [p(":authority", "www.example.com"), p(":path", "/sample/path")]
+            [
+                p(":authority", "www.example.com"),
+                p(":path", "/sample/path")
+            ]
         );
         assert_eq!(d.take_output(), h("02 84"));
 
         // B.3: speculative insert.
-        d.feed_encoder(&h("4a63 7573 746f 6d2d 6b65 790c 6375 7374 6f6d 2d76 616c 7565"))
-            .expect("B.3");
+        d.feed_encoder(&h(
+            "4a63 7573 746f 6d2d 6b65 790c 6375 7374 6f6d 2d76 616c 7565",
+        ))
+        .expect("B.3");
         assert_eq!(d.take_output(), h("01"));
 
         // B.4: duplicate, then a section mixing dynamic and static references.
@@ -524,12 +544,17 @@ mod tests {
         let s = d.decode(8, &h("0500 80 c1 81")).await.expect("B.4 section");
         assert_eq!(
             pairs(&s),
-            [p(":authority", "www.example.com"), p(":path", "/"), p("custom-key", "custom-value")]
+            [
+                p(":authority", "www.example.com"),
+                p(":path", "/"),
+                p("custom-key", "custom-value")
+            ]
         );
         assert_eq!(d.take_output(), h("01 88"));
 
         // B.5: insert with dynamic name reference evicts the oldest entry.
-        d.feed_encoder(&h("810d 6375 7374 6f6d 2d76 616c 7565 32")).expect("B.5");
+        d.feed_encoder(&h("810d 6375 7374 6f6d 2d76 616c 7565 32"))
+            .expect("B.5");
         assert_eq!(d.take_output(), h("01"));
         let st = d.lock();
         assert_eq!(st.table.inserted, 5);

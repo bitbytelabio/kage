@@ -270,12 +270,7 @@ impl GqlReply {
         Self::from_body_with_cap(status, body, truncated, DEFAULT_MAX_ERRORS)
     }
 
-    fn from_body_with_cap(
-        status: u16,
-        body: Vec<u8>,
-        truncated: bool,
-        max_errors: usize,
-    ) -> Self {
+    fn from_body_with_cap(status: u16, body: Vec<u8>, truncated: bool, max_errors: usize) -> Self {
         let json: Option<Value> = serde_json::from_slice(&body).ok();
         let mut errors = Vec::new();
         let mut errors_truncated = false;

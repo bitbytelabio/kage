@@ -21,7 +21,10 @@ pub(crate) async fn worker(core: Arc<EngineCore>) {
 
 /// Dials QUIC and runs the HTTP/3 handshake; returns the sender and the connection id.
 pub(crate) async fn open(core: &Arc<EngineCore>) -> Result<(SendRequest, String), String> {
-    let conn = core.connect_quic().await.map_err(|e| format!("connect: {e}"))?;
+    let conn = core
+        .connect_quic()
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
     let (sender, driver) = h3::handshake(conn, &h3::ClientSpec::raw())
         .await
         .map_err(|e| format!("HTTP/3 handshake: {e}"))?;

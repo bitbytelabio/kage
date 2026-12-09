@@ -90,7 +90,10 @@ impl Traffic {
         let local = sock.local_addr()?;
         let stop = CancellationToken::new();
         {
-            let mut guard = self.quic_reverse.lock().expect("QUIC reverse lock holders never panic");
+            let mut guard = self
+                .quic_reverse
+                .lock()
+                .expect("QUIC reverse lock holders never panic");
             if guard.is_some() {
                 return Err(Error::QuicReverseAlreadyRunning);
             }

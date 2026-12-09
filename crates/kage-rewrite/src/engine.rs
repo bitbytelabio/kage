@@ -699,10 +699,7 @@ fn expand_template_bounded(
     true
 }
 
-fn resolve_capture_bytes<'t>(
-    caps: &regex::bytes::Captures<'t>,
-    name: &[u8],
-) -> Option<&'t [u8]> {
+fn resolve_capture_bytes<'t>(caps: &regex::bytes::Captures<'t>, name: &[u8]) -> Option<&'t [u8]> {
     let s = std::str::from_utf8(name).ok()?;
     if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
         let idx: usize = s.parse().ok()?;

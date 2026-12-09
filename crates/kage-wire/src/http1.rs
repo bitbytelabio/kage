@@ -247,10 +247,12 @@ pub async fn read_response(
     let mut close_after = wants_close(&head) || status == 101;
     let has_body =
         !(head_request || status == 204 || status == 304 || (100..200).contains(&status));
-    let has_chunked_te = headers_all(&head, "transfer-encoding").into_iter().any(|v| {
-        v.split(|&b| b == b',')
-            .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"chunked"))
-    });
+    let has_chunked_te = headers_all(&head, "transfer-encoding")
+        .into_iter()
+        .any(|v| {
+            v.split(|&b| b == b',')
+                .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"chunked"))
+        });
     let cls = headers_all(&head, "content-length");
     let body = if !has_body {
         Vec::new()
@@ -341,7 +343,9 @@ async fn read_chunked(
         reader.buf.drain(..size);
         let crlf_end = reader.line_end(0, timeout, on_chunk).await?;
         if !reader.buf[..crlf_end].trim_ascii().is_empty() {
-            return Err(ReadError::Protocol("expected CRLF after chunk data".to_owned()));
+            return Err(ReadError::Protocol(
+                "expected CRLF after chunk data".to_owned(),
+            ));
         }
         reader.buf.drain(..crlf_end);
     }
@@ -360,7 +364,9 @@ async fn read_chunked(
 /// Token 1 of the start line as a status code; 0 when it doesn't parse.
 pub fn status_code(msg: &[u8]) -> i64 {
     let line_end = msg.iter().position(|&b| b == b'\n').unwrap_or(msg.len());
-    let line = msg[..line_end].strip_suffix(b"\r").unwrap_or(&msg[..line_end]);
+    let line = msg[..line_end]
+        .strip_suffix(b"\r")
+        .unwrap_or(&msg[..line_end]);
     let Some(sp1) = line.iter().position(|&b| b == b' ') else {
         return 0;
     };

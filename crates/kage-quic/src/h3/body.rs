@@ -107,7 +107,10 @@ async fn pump(
                 }
                 return Ok(());
             }
-            frame::PUSH_PROMISE | frame::SETTINGS | frame::GOAWAY | frame::MAX_PUSH_ID
+            frame::PUSH_PROMISE
+            | frame::SETTINGS
+            | frame::GOAWAY
+            | frame::MAX_PUSH_ID
             | frame::CANCEL_PUSH => {
                 return Err(H3Error::protocol(
                     frame::H3_FRAME_UNEXPECTED,
@@ -125,7 +128,10 @@ pub(crate) fn fields_to_headers(fields: &[(Vec<u8>, Vec<u8>)]) -> Result<HeaderM
     let mut map = HeaderMap::with_capacity(fields.len());
     for (n, v) in fields {
         if n.first() == Some(&b':') {
-            return Err(H3Error::protocol(frame::H3_MESSAGE_ERROR, "pseudo-header in trailers"));
+            return Err(H3Error::protocol(
+                frame::H3_MESSAGE_ERROR,
+                "pseudo-header in trailers",
+            ));
         }
         if n.iter().any(u8::is_ascii_uppercase) {
             return Err(H3Error::protocol(
@@ -193,7 +199,8 @@ where
         match f.into_data() {
             Ok(data) => {
                 if !data.is_empty() {
-                    send.write_all(&frame::header(frame::DATA, data.len())).await?;
+                    send.write_all(&frame::header(frame::DATA, data.len()))
+                        .await?;
                     send.write_chunk(data).await?;
                 }
             }
@@ -205,7 +212,8 @@ where
                         .map(|(n, v)| (n.as_str().as_bytes().to_vec(), v.as_bytes().to_vec()))
                         .collect();
                     let block = crate::qpack::encode_fields(&fields, huffman);
-                    send.write_all(&frame::frame(frame::HEADERS, &block)).await?;
+                    send.write_all(&frame::frame(frame::HEADERS, &block))
+                        .await?;
                 }
             }
         }

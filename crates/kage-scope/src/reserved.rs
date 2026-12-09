@@ -87,7 +87,12 @@ fn embedded_ipv4s(v6: Ipv6Addr) -> [Option<Ipv4Addr>; 2] {
         return [Some(Ipv4Addr::new(o[12], o[13], o[14], o[15])), None];
     }
     // Deprecated IPv4-compatible: ::a.b.c.d (excluding :: and ::1, handled natively)
-    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0
+    if s[0] == 0
+        && s[1] == 0
+        && s[2] == 0
+        && s[3] == 0
+        && s[4] == 0
+        && s[5] == 0
         && !v6.is_unspecified()
         && !v6.is_loopback()
     {
@@ -121,10 +126,7 @@ fn is_transition_v6(v6: Ipv6Addr) -> bool {
 fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_private()
-                || is_v4_cgnat(v4)
-                || is_v4_benchmarking(v4)
-                || is_v4_ietf_protocol(v4)
+            v4.is_private() || is_v4_cgnat(v4) || is_v4_benchmarking(v4) || is_v4_ietf_protocol(v4)
         }
         IpAddr::V6(v6) => {
             v6.is_unique_local()
@@ -216,9 +218,17 @@ fn overlaps_u128(a: (u128, u128), b: (u128, u128)) -> bool {
 
 const FORBIDDEN_V4_RANGES: &[(Ipv4Addr, u32, &str)] = &[
     (Ipv4Addr::new(0, 0, 0, 0), 8, "the unspecified"),
-    (Ipv4Addr::new(100, 100, 100, 200), 32, "an instance-metadata"),
+    (
+        Ipv4Addr::new(100, 100, 100, 200),
+        32,
+        "an instance-metadata",
+    ),
     (Ipv4Addr::new(127, 0, 0, 0), 8, "a loopback"),
-    (Ipv4Addr::new(169, 254, 0, 0), 16, "a link-local (metadata range)"),
+    (
+        Ipv4Addr::new(169, 254, 0, 0),
+        16,
+        "a link-local (metadata range)",
+    ),
     (Ipv4Addr::new(224, 0, 0, 0), 4, "a multicast"),
     (Ipv4Addr::new(240, 0, 0, 0), 4, "a reserved"),
 ];
@@ -271,8 +281,16 @@ fn validate_cidr_exemption(host: &str) -> Result<(), ReservedAddress> {
                     128,
                     "an instance-metadata",
                 ),
-                (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10, "a link-local (metadata range)"),
-                (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10, "a site-local"),
+                (
+                    Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+                    10,
+                    "a link-local (metadata range)",
+                ),
+                (
+                    Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0),
+                    10,
+                    "a site-local",
+                ),
                 (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8, "a multicast"),
             ];
             for &(net, prefix, kind) in direct {

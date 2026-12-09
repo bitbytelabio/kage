@@ -11,8 +11,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 /// A rustls QUIC server config with a fresh self-signed certificate for `names`, ALPN `h3`.
 pub fn server_config(names: &[&str]) -> quinn::ServerConfig {
-    let ck = rcgen::generate_simple_self_signed(names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>())
-        .expect("self-signed certificate");
+    let ck = rcgen::generate_simple_self_signed(
+        names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>(),
+    )
+    .expect("self-signed certificate");
     let cert = CertificateDer::from(ck.cert.der().to_vec());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -72,7 +74,9 @@ where
                     let capture = capture.clone();
                     tokio::spawn(async move {
                         let (parts, body) = req.into_parts();
-                        let Ok(collected) = body.collect().await else { return };
+                        let Ok(collected) = body.collect().await else {
+                            return;
+                        };
                         let trailers = collected.trailers().cloned();
                         let resp = handler(OriginRequest {
                             method: parts.method,
@@ -84,9 +88,8 @@ where
                         });
                         let (mut parts, body) = resp.into_parts();
                         let trailers = parts.extensions.remove::<Trailers>().map(|t| t.0);
-                        let body = Full::new(body).with_trailers(async move {
-                            trailers.map(Ok::<_, !>)
-                        });
+                        let body =
+                            Full::new(body).with_trailers(async move { trailers.map(Ok::<_, !>) });
                         let _ = respond.send(Response::from_parts(parts, body)).await;
                     });
                 }
@@ -123,8 +126,7 @@ pub fn connect(
     server_name: &str,
     alpn: &[&[u8]],
 ) -> quinn::Connecting {
-    let crypto =
-        crate::quic::rustls_client_crypto(true, alpn.iter().map(|p| p.to_vec()).collect());
+    let crypto = crate::quic::rustls_client_crypto(true, alpn.iter().map(|p| p.to_vec()).collect());
     ep.connect_with(quinn::ClientConfig::new(crypto), server, server_name)
         .expect("connect")
 }

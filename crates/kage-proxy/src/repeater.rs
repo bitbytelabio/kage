@@ -1415,10 +1415,7 @@ fn normalize_multiplexed_fields(fields: &mut Vec<(Vec<u8>, Vec<u8>)>) {
     fields.retain_mut(|(name, value)| {
         name.make_ascii_lowercase();
         match name.as_slice() {
-            b"connection"
-            | b"keep-alive"
-            | b"proxy-connection"
-            | b"transfer-encoding"
+            b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
             | b"upgrade" => false,
             b"te" => value.eq_ignore_ascii_case(b"trailers"),
             _ => true,

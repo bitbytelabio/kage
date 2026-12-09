@@ -107,7 +107,11 @@ pub(super) fn build_outgoing_request(
         host_from_header.as_str()
     } else {
         let u = uri_host_port(&req.url);
-        if !u.is_empty() { u } else { req.raw.host.as_str() }
+        if !u.is_empty() {
+            u
+        } else {
+            req.raw.host.as_str()
+        }
     };
     let uri = if use_h2 {
         if req.url.scheme().is_some() {
@@ -297,7 +301,11 @@ where
                 .as_ref()
                 .filter(|t| !t.is_empty())
                 .map(Headers::to_http_headers);
-            build_outgoing_request(flow_req, full_body_with_trailers(body, trailers), Version::HTTP_2)?
+            build_outgoing_request(
+                flow_req,
+                full_body_with_trailers(body, trailers),
+                Version::HTTP_2,
+            )?
         }
     };
     tracing::debug!(err = %failure.err, "upstream h2 did not process the request, redialing");

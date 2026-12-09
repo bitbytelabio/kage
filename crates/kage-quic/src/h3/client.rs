@@ -87,12 +87,18 @@ pub async fn handshake(
     spec: &ClientSpec,
 ) -> Result<(SendRequest, ClientDriver), H3Error> {
     let decoder = Arc::new(Decoder::new(
-        spec.setting(spec::SETTINGS_QPACK_MAX_TABLE_CAPACITY).unwrap_or(0),
-        spec.setting(spec::SETTINGS_QPACK_BLOCKED_STREAMS).unwrap_or(0),
+        spec.setting(spec::SETTINGS_QPACK_MAX_TABLE_CAPACITY)
+            .unwrap_or(0),
+        spec.setting(spec::SETTINGS_QPACK_BLOCKED_STREAMS)
+            .unwrap_or(0),
         spec.setting(spec::SETTINGS_MAX_FIELD_SECTION_SIZE),
     ));
     let mut order = spec.uni_order.clone();
-    for required in [UniKind::Control, UniKind::QpackEncoder, UniKind::QpackDecoder] {
+    for required in [
+        UniKind::Control,
+        UniKind::QpackEncoder,
+        UniKind::QpackDecoder,
+    ] {
         if !order.contains(&required) {
             order.push(required);
         }
@@ -352,8 +358,7 @@ impl ResponseReader {
 
     /// Reads the final response; the body is cut at `max_response` bytes.
     pub async fn read(mut self, max_response: usize) -> Result<RawResponse, H3Error> {
-        let (status, fields) =
-            read_head(&mut self.reader, &self.decoder, self.stream_id).await?;
+        let (status, fields) = read_head(&mut self.reader, &self.decoder, self.stream_id).await?;
         let head_at = std::time::Instant::now();
         let mut out = RawResponse {
             status: status.as_u16(),
@@ -387,10 +392,14 @@ impl ResponseReader {
                 frame::HEADERS => {
                     let block = self.reader.bytes(len).await?;
                     let s = self.decoder.decode(self.stream_id, &block).await?;
-                    out.headers.extend(s.fields.iter().map(|(n, v)| lossy(n, v)));
+                    out.headers
+                        .extend(s.fields.iter().map(|(n, v)| lossy(n, v)));
                     break;
                 }
-                frame::PUSH_PROMISE | frame::SETTINGS | frame::GOAWAY | frame::MAX_PUSH_ID
+                frame::PUSH_PROMISE
+                | frame::SETTINGS
+                | frame::GOAWAY
+                | frame::MAX_PUSH_ID
                 | frame::CANCEL_PUSH => {
                     return Err(H3Error::protocol(
                         frame::H3_FRAME_UNEXPECTED,
@@ -468,8 +477,12 @@ async fn read_head(
                 }
                 return Ok((status, fields));
             }
-            frame::DATA | frame::PUSH_PROMISE | frame::SETTINGS | frame::GOAWAY
-            | frame::MAX_PUSH_ID | frame::CANCEL_PUSH => {
+            frame::DATA
+            | frame::PUSH_PROMISE
+            | frame::SETTINGS
+            | frame::GOAWAY
+            | frame::MAX_PUSH_ID
+            | frame::CANCEL_PUSH => {
                 return Err(H3Error::protocol(
                     frame::H3_FRAME_UNEXPECTED,
                     format!("unexpected frame 0x{ty:x} before response headers"),
@@ -495,7 +508,10 @@ impl SendRequest {
 
     fn request_fields(&self, parts: &http::request::Parts) -> Vec<(Vec<u8>, Vec<u8>)> {
         let uri = &parts.uri;
-        let host = parts.headers.get(http::header::HOST).map(|h| h.as_bytes().to_vec());
+        let host = parts
+            .headers
+            .get(http::header::HOST)
+            .map(|h| h.as_bytes().to_vec());
         let authority = uri
             .authority()
             .map(|a| a.as_str().as_bytes().to_vec())
@@ -553,7 +569,8 @@ impl SendRequest {
                 .await?;
         }
         let block = qpack::encode_fields(&fields, self.inner.huffman);
-        send.write_all(&frame::frame(frame::HEADERS, &block)).await?;
+        send.write_all(&frame::frame(frame::HEADERS, &block))
+            .await?;
         // Drive the request body concurrently with reading response headers so early server
         // responses (e.g. 401/413 + STOP_SENDING) are never lost and full-duplex streams cannot
         // deadlock on flow-control windows.
@@ -567,14 +584,19 @@ impl SendRequest {
         });
         let mut reader = StreamReader::new(recv);
         let (status, head) = read_head(&mut reader, &self.inner.decoder, stream_id).await?;
-        let mut builder = Response::builder().status(status).version(http::Version::HTTP_3);
+        let mut builder = Response::builder()
+            .status(status)
+            .version(http::Version::HTTP_3);
         let headers = builder.headers_mut().expect("builder has no error yet");
         for (n, v) in head {
             let (Ok(n), Ok(v)) = (
                 http::HeaderName::from_bytes(&n),
                 http::HeaderValue::from_bytes(&v),
             ) else {
-                return Err(H3Error::protocol(frame::H3_MESSAGE_ERROR, "invalid response field"));
+                return Err(H3Error::protocol(
+                    frame::H3_MESSAGE_ERROR,
+                    "invalid response field",
+                ));
             };
             headers.append(n, v);
         }

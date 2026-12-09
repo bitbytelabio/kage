@@ -56,8 +56,9 @@ pub fn h3_fingerprint(fp: &ClientFingerprint) -> Option<ClientFingerprint> {
 /// those of the matching browser profile.
 fn tcp_side(fp: &ClientFingerprint) -> Result<(HelloSpec, Option<H2Spec>), crate::ProxyError> {
     if fp.raw_hello.is_empty() {
-        let quic = quic_hello(fp)
-            .ok_or_else(|| crate::ProxyError::Tls("stored client hello does not parse".to_owned()))?;
+        let quic = quic_hello(fp).ok_or_else(|| {
+            crate::ProxyError::Tls("stored client hello does not parse".to_owned())
+        })?;
         return super::profiles::tcp_for_quic(&quic).ok_or_else(|| {
             crate::ProxyError::Tls("no TCP fingerprint for this QUIC client".to_owned())
         });
@@ -277,7 +278,10 @@ mod tests {
     #[test]
     fn h3_fingerprint_names_what_quic_presents() {
         let chrome = crate::profile_fingerprint("chrome-158-windows").expect("embedded profile");
-        assert_eq!(h3_fingerprint(&chrome).map(|f| f.id), Some(chrome.id.clone()));
+        assert_eq!(
+            h3_fingerprint(&chrome).map(|f| f.id),
+            Some(chrome.id.clone())
+        );
         // A TCP-only capture presents the QUIC side of the browser profile it matches.
         let tcp_only = ClientFingerprint {
             id: "captured".into(),
@@ -302,7 +306,10 @@ mod tests {
                 .expect("one request")
                 .expect("request ok");
             let names: Vec<String> = req.headers().keys().map(|k| k.to_string()).collect();
-            let resp = http::Response::builder().status(200).body(()).expect("resp");
+            let resp = http::Response::builder()
+                .status(200)
+                .body(())
+                .expect("resp");
             let mut send = respond.send_response(resp, false).expect("send response");
             send.send_data(Bytes::from_static(b"ok"), true)
                 .expect("send data");

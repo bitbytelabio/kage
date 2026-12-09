@@ -455,9 +455,15 @@ mod tests {
             let mut resp = http::Response::builder()
                 .status(200)
                 .header("content-type", "application/grpc")
-                .body(Bytes::from(format!("{} {} {}", req.method, req.uri, req.body.len())))
+                .body(Bytes::from(format!(
+                    "{} {} {}",
+                    req.method,
+                    req.uri,
+                    req.body.len()
+                )))
                 .expect("response");
-            resp.extensions_mut().insert(kage_quic::testing::Trailers(t));
+            resp.extensions_mut()
+                .insert(kage_quic::testing::Trailers(t));
             resp
         });
         let url = format!("https://127.0.0.1:{}/svc/M", addr.port());
@@ -481,9 +487,13 @@ mod tests {
             assert_eq!(resp.body, format!("POST {url} 3").as_bytes());
             assert_eq!(resp.trailers, [("grpc-status".to_owned(), "0".to_owned())]);
         }
-        let err = Connection::open(&ClientConfig::default(), "http://127.0.0.1:1/", Version::Http3)
-            .await
-            .err();
+        let err = Connection::open(
+            &ClientConfig::default(),
+            "http://127.0.0.1:1/",
+            Version::Http3,
+        )
+        .await
+        .err();
         assert_eq!(err.as_deref(), Some("HTTP/3 needs https"));
     }
 

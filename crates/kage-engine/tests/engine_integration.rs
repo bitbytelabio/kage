@@ -695,7 +695,9 @@ async fn scope_gate_pins_direct_dials_and_refuses_blocked() {
     let port = origin_addr.port();
 
     // A pinned route sends the unresolvable name to the pinned loopback address.
-    let pin_gate = fixed_gate(Ok(Route::Pinned(vec![std::net::Ipv4Addr::LOCALHOST.into()])));
+    let pin_gate = fixed_gate(Ok(Route::Pinned(vec![
+        std::net::Ipv4Addr::LOCALHOST.into(),
+    ])));
     let proxy = Proxy::new(ProxyOptions {
         addr: "127.0.0.1:0".to_owned(),
         scope_gate: Some(Arc::clone(&pin_gate) as Arc<dyn ScopeGate>),
@@ -2445,7 +2447,15 @@ async fn tunneled_get(proxy_addr: SocketAddr, target: &str, ca_pem: &[u8], path:
         )
         .await
         .unwrap();
-    String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -2459,13 +2469,17 @@ async fn upstream_h3_policy_upgrades_tcp_clients() {
     });
     let port = h3.port();
     let (origin_tls, _) = make_self_signed_origin_tls("localhost", &[b"http/1.1"]);
-    let tcp = TcpListener::bind(("127.0.0.1", port)).await.expect("same port on TCP");
+    let tcp = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("same port on TCP");
     let acceptor = TlsAcceptor::from(origin_tls);
     tokio::spawn(async move {
         while let Ok((s, _)) = tcp.accept().await {
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
-                let Ok(tls) = acceptor.accept(s).await else { return };
+                let Ok(tls) = acceptor.accept(s).await else {
+                    return;
+                };
                 let svc = service_fn(move |req: Request<Incoming>| async move {
                     Ok::<_, std::convert::Infallible>(
                         Response::builder()
@@ -2530,7 +2544,10 @@ fn ca_parallel_dummy_certs_have_unique_positive_serials() {
     let mut serials = std::collections::HashSet::new();
     for h in handles {
         let s = h.join().expect("thread");
-        assert!(!s.is_empty() && s[0] & 0x80 == 0, "serial must be positive: {s:?}");
+        assert!(
+            !s.is_empty() && s[0] & 0x80 == 0,
+            "serial must be positive: {s:?}"
+        );
         assert!(serials.insert(s), "duplicate X.509 serial generated");
     }
 }
@@ -2596,13 +2613,17 @@ async fn https_mitm_h2_preserves_grpc_trailers() {
         while let Ok((stream, _)) = origin_listener.accept().await {
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
-                let Ok(tls) = acceptor.accept(stream).await else { return };
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
                 let svc = service_fn(|_req: Request<Incoming>| async move {
                     let mut trailers = http::HeaderMap::new();
                     trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
                     trailers.insert("grpc-message", http::HeaderValue::from_static("ok"));
                     let frames = vec![
-                        Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from_static(b"hello"))),
+                        Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from_static(
+                            b"hello",
+                        ))),
                         Ok(Frame::trailers(trailers)),
                     ];
                     let body = StreamBody::new(futures_util::stream::iter(frames));
@@ -2642,16 +2663,21 @@ async fn https_mitm_h2_preserves_grpc_trailers() {
     });
     let resp = sender
         .send_request(
-            Request::post(format!("https://localhost:{}/pkg.Svc/Call", origin_addr.port()))
-                .header("content-type", "application/grpc")
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
+            Request::post(format!(
+                "https://localhost:{}/pkg.Svc/Call",
+                origin_addr.port()
+            ))
+            .header("content-type", "application/grpc")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let collected = resp.into_body().collect().await.unwrap();
-    let trailers = collected.trailers().expect("grpc trailers must survive MITM");
+    let trailers = collected
+        .trailers()
+        .expect("grpc trailers must survive MITM");
     assert_eq!(trailers.get("grpc-status").unwrap(), "0");
     assert_eq!(trailers.get("grpc-message").unwrap(), "ok");
     assert_eq!(collected.to_bytes().as_ref(), b"hello");

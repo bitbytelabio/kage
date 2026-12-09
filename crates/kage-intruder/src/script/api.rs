@@ -15,10 +15,10 @@ use super::RunShared;
 use super::dispatch::{self, pump};
 use crate::bruteforce;
 use crate::bundled;
-use crate::engine::{single_packet, single_packet_h3};
 use crate::engine::{
     Callback, EngineConfig, EngineCore, EngineKind, Job, STATE_NEW, STATE_QUEUED, lock,
 };
+use crate::engine::{single_packet, single_packet_h3};
 use crate::gate::Gate;
 use crate::h2::translate::to_h2;
 use crate::record::{ReqRecord, TableRow};
@@ -219,11 +219,7 @@ pub(super) fn build(
     engine
 }
 
-fn validate_gate_capacity(
-    core: &EngineCore,
-    kind: EngineKind,
-    name: &str,
-) -> Fallible<()> {
+fn validate_gate_capacity(core: &EngineCore, kind: EngineKind, name: &str) -> Fallible<()> {
     let gates = lock(&core.gates);
     if let Some(gate) = gates.get(name)
         && gate.is_opening()

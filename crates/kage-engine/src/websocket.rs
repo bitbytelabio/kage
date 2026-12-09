@@ -225,7 +225,9 @@ pub(crate) async fn dial_upstream_wss(
 > {
     let sec_key = req.header.get("Sec-WebSocket-Key");
     if sec_key.trim().is_empty() {
-        return Err(ProxyError::WebSocket("missing Sec-WebSocket-Key".to_owned()));
+        return Err(ProxyError::WebSocket(
+            "missing Sec-WebSocket-Key".to_owned(),
+        ));
     }
     // Prefer req.url authority (honoring addon rewrites); if the host matches CONNECT authority
     // without an explicit port while CONNECT specified a non-default port, retain CONNECT's port.

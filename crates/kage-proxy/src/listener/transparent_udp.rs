@@ -243,9 +243,7 @@ mod imp {
         let SocketAddr::V4(bound) = sock.local_addr()? else {
             return Err(TransparentUdpError::NotLinux.into());
         };
-        let proxy = cfg
-            .mitm
-            .then(|| Arc::clone(&t.proxy));
+        let proxy = cfg.mitm.then(|| Arc::clone(&t.proxy));
         let fallback = Arc::clone(&t.proxy);
         tokio::spawn(serve(sock, bound, cfg, proxy, fallback, stop));
         Ok(bound)

@@ -723,11 +723,18 @@ async fn limits_cap_randstr_len() {
              fn handle_response(req, interesting) {{}}"
         )
     };
-    let out = run_with(&script("randstr(9);"), srv.endpoint("http"), with_limits(limits))
-        .await
-        .unwrap();
+    let out = run_with(
+        &script("randstr(9);"),
+        srv.endpoint("http"),
+        with_limits(limits),
+    )
+    .await
+    .unwrap();
     let err = out.script_error.expect("randstr refused");
-    assert!(err.contains("randstr: len 9 exceeds the limit of 8"), "{err}");
+    assert!(
+        err.contains("randstr: len 9 exceeds the limit of 8"),
+        "{err}"
+    );
 
     let out = run_with(
         &script("randstr(8); randstr(8, false);"),
@@ -935,7 +942,10 @@ async fn unopened_gate_and_pipeline_gate_and_large_learn_bucket_are_safe() {
     .expect("unopened gate must not hang complete()")
     .unwrap();
     assert_eq!(out.script_error, None);
-    assert!(out.rows.is_empty(), "cancelled unopened-gate request must not hang or dispatch");
+    assert!(
+        out.rows.is_empty(),
+        "cancelled unopened-gate request must not hang or dispatch"
+    );
 
     // H29: pipeline: true with a gate must not deadlock (pipelining disabled for gated jobs).
     let script = r#"

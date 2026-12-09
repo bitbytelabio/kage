@@ -90,7 +90,11 @@ fn classify(ua: &str) -> (&'static str, String, &'static str) {
     let major = |token: &str| {
         ua.split(token)
             .nth(1)
-            .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>())
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            })
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "0".to_owned())
     };
@@ -138,7 +142,9 @@ fn profile_id(ua: &str) -> String {
 
 impl Oracle {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(IpAddr, String), Entry>> {
-        self.entries.lock().expect("oracle lock holders never panic")
+        self.entries
+            .lock()
+            .expect("oracle lock holders never panic")
     }
 
     fn emit(&self, event: &str, ua: &str) {
@@ -182,13 +188,7 @@ impl Oracle {
     }
 
     /// Stores what one request's connection captured; emits progress events.
-    fn merge(
-        &self,
-        ip: IpAddr,
-        ua: &str,
-        tcp: Option<TcpCapture>,
-        quic: Option<QuicCapture>,
-    ) {
+    fn merge(&self, ip: IpAddr, ua: &str, tcp: Option<TcpCapture>, quic: Option<QuicCapture>) {
         let mut entries = self.lock();
         let entry = entries.entry((client_ip(ip), ua.to_owned())).or_default();
         entry.ua = ua.to_owned();
@@ -332,7 +332,10 @@ pub async fn serve_fingerprint_oracle(
         .with_safe_default_protocol_versions()
         .map_err(|e| ProxyError::Tls(e.to_string()))?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(CaResolver::new(Arc::clone(&ca), "localhost".into())));
+        .with_cert_resolver(Arc::new(CaResolver::new(
+            Arc::clone(&ca),
+            "localhost".into(),
+        )));
     tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     // No session tickets: a browser's later connections (Edge preconnects before its first
     // request) would otherwise resume, and a resumed hello is not its canonical fingerprint.
@@ -374,10 +377,7 @@ async fn bind_pair(listen: SocketAddr) -> Result<(TcpListener, UdpSocket), Proxy
             Err(e) => return Err(e.into()),
         }
     }
-    Err(last.map_or_else(
-        || ProxyError::Other("bind oracle".into()),
-        Into::into,
-    ))
+    Err(last.map_or_else(|| ProxyError::Other("bind oracle".into()), Into::into))
 }
 
 async fn serve_tcp(
@@ -412,7 +412,10 @@ async fn serve_tcp(
         let capture = Arc::clone(&capture);
         service_fn(move |req: Request<Incoming>| {
             let oracle = Arc::clone(&oracle);
-            let capture = capture.lock().expect("oracle lock holders never panic").clone();
+            let capture = capture
+                .lock()
+                .expect("oracle lock holders never panic")
+                .clone();
             async move {
                 let ua = user_agent(req.headers());
                 let protocol = if req.version() == http::Version::HTTP_2 {
@@ -485,7 +488,11 @@ async fn serve_quic(
                     parsers.clear();
                 }
                 let entry = parsers.entry(from).or_insert_with(|| {
-                    (InitialParser::new(), dcid.clone().unwrap_or_default(), false)
+                    (
+                        InitialParser::new(),
+                        dcid.clone().unwrap_or_default(),
+                        false,
+                    )
                 });
                 // If the same peer address starts a new QUIC connection (new DCID on a long header),
                 // reset the parser so the fresh ClientHello is captured.
@@ -603,7 +610,8 @@ mod tests {
     fn classifies_user_agents() {
         let chrome = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
         let edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.3000.1";
-        let firefox = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0";
+        let firefox =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0";
         let safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15";
         assert_eq!(profile_id(chrome), "chrome-158-macos");
         assert_eq!(profile_id(edge), "edge-158-windows");
@@ -685,10 +693,23 @@ mod tests {
                     assert_eq!(tcp_report["akamai"], h2.akamai(), "{} akamai", p.id);
                 }
             } else {
-                assert_eq!(segment(got_identity, "c"), segment(&want_identity, "c"), "{}", p.id);
-                assert_eq!(segment(got_identity, "a"), segment(&want_identity, "a"), "{}", p.id);
+                assert_eq!(
+                    segment(got_identity, "c"),
+                    segment(&want_identity, "c"),
+                    "{}",
+                    p.id
+                );
+                assert_eq!(
+                    segment(got_identity, "a"),
+                    segment(&want_identity, "a"),
+                    "{}",
+                    p.id
+                );
                 if got_identity != want_identity {
-                    eprintln!("{} tcp identity differs:\n  want {want_identity}\n  got  {got_identity}", p.id);
+                    eprintln!(
+                        "{} tcp identity differs:\n  want {want_identity}\n  got  {got_identity}",
+                        p.id
+                    );
                 }
             }
 
@@ -712,20 +733,36 @@ mod tests {
             let want_q = qhello.identity();
             let got_q = report["quic_identity"].as_str().unwrap_or("");
             let want_spec = serde_json::to_value(&q.spec).expect("spec json");
-            assert_eq!(tp_ids(&report["quic_spec"]), tp_ids(&want_spec), "{} TP ids", p.id);
-            let got_h3: Option<ClientSpec> =
-                serde_json::from_value(report["h3_spec"].clone()).ok();
+            assert_eq!(
+                tp_ids(&report["quic_spec"]),
+                tp_ids(&want_spec),
+                "{} TP ids",
+                p.id
+            );
+            let got_h3: Option<ClientSpec> = serde_json::from_value(report["h3_spec"].clone()).ok();
             let want_h3 = profiles::h3_spec_of(loaded);
             if chromium {
                 assert_eq!(got_q, want_q, "{} quic identity", p.id);
                 let got_h3 = got_h3.expect("h3 spec captured");
-                assert_eq!(settings(&got_h3), settings(&want_h3), "{} h3 settings", p.id);
-                assert_eq!(got_h3.pseudo_order, want_h3.pseudo_order, "{} pseudo order", p.id);
+                assert_eq!(
+                    settings(&got_h3),
+                    settings(&want_h3),
+                    "{} h3 settings",
+                    p.id
+                );
+                assert_eq!(
+                    got_h3.pseudo_order, want_h3.pseudo_order,
+                    "{} pseudo order",
+                    p.id
+                );
             } else {
                 assert_eq!(segment(got_q, "c"), segment(&want_q, "c"), "{}", p.id);
                 assert_eq!(segment(got_q, "a"), segment(&want_q, "a"), "{}", p.id);
                 if got_q != want_q {
-                    eprintln!("{} quic identity differs:\n  want {want_q}\n  got  {got_q}", p.id);
+                    eprintln!(
+                        "{} quic identity differs:\n  want {want_q}\n  got  {got_q}",
+                        p.id
+                    );
                 }
             }
         }

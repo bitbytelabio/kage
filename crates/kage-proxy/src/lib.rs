@@ -57,14 +57,14 @@ pub use listener::socks5::{
     DEFAULT_SOCKS5_UDP_MAX_DATAGRAMS, OnRecordTcpFn, OnRecordUdpFn, Socks5Config,
 };
 pub use listener::socks5_udp::{Socks5UdpError, build_socks5_udp_packet, parse_socks5_udp_header};
-pub use listener::wireguard::{
-    DEFAULT_WIREGUARD_ADDR, WIREGUARD_TUNNEL_ADDR, WireGuardConfig, WireGuardPeer,
-    WireGuardPeerStatus, WireGuardStatus, system_dns_upstream,
-};
-pub use listener::transparent_udp::{DEFAULT_TRANSPARENT_UDP_ADDR, TransparentUdpConfig};
 pub use listener::transparent::{
     DEFAULT_TRANSPARENT_TCP_ADDR, OrigDstFn, TransparentTcpConfig, is_self_redirect,
     parse_original_dst_ipv4,
+};
+pub use listener::transparent_udp::{DEFAULT_TRANSPARENT_UDP_ADDR, TransparentUdpConfig};
+pub use listener::wireguard::{
+    DEFAULT_WIREGUARD_ADDR, WIREGUARD_TUNNEL_ADDR, WireGuardConfig, WireGuardPeer,
+    WireGuardPeerStatus, WireGuardStatus, system_dns_upstream,
 };
 pub use natural_key::template_path;
 pub use net::{
@@ -74,8 +74,7 @@ pub use net::{
 pub use pace::{NoopPacer, PACE_WAIT_MAX, PaceGuard, Pacer};
 pub use repeater::{
     FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroGate,
-    REPLAY_NONCE_HEADER,
-    ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, ReplayResult,
+    REPLAY_NONCE_HEADER, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, ReplayResult,
 };
 pub use rewrite::flow::{RewriteStats, SnapTable};
 pub use rewrite::hooks::{
@@ -84,10 +83,6 @@ pub use rewrite::hooks::{
 };
 pub use store::cleanup::HostDeleteStage;
 pub use store::evidence::{EvidenceExchange, ProbeResponse, ScanView};
-pub use ws_replay::{
-    DEFAULT_WS_IDLE_MS, MAX_WS_IDLE_MS, MAX_WS_REPLAY_MESSAGES, MAX_WS_REPLAY_RECEIVED,
-    WsReplayMessage, WsReplayRequest, WsReplayResult,
-};
 pub use store::sqlite_pool::{DbError, PooledConn, SqlitePool, TextBytes, TxGuard};
 pub use store::{
     ExchangeEvent, ExchangeMeta, HostCount, PageQuery, REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL,
@@ -95,6 +90,10 @@ pub use store::{
     validate_proxy_url,
 };
 pub use store::{MAX_BLOB_READ, clip_bytes, is_binary_body, truncate_utf8};
+pub use ws_replay::{
+    DEFAULT_WS_IDLE_MS, MAX_WS_IDLE_MS, MAX_WS_REPLAY_MESSAGES, MAX_WS_REPLAY_RECEIVED,
+    WsReplayMessage, WsReplayRequest, WsReplayResult,
+};
 
 /// Values of `exchanges.origin`: where a recorded exchange came from.
 pub mod origin {

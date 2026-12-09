@@ -156,7 +156,13 @@ impl ConnShared {
 
     /// Registers stream `id` for `job`, `reserved` body bytes already taken from the send
     /// windows; returns `false` if the connection is already closed or received GOAWAY.
-    pub(crate) fn register(&self, id: u32, job: Job, reserved: usize, final_frame: FinalFrame) -> bool {
+    pub(crate) fn register(
+        &self,
+        id: u32,
+        job: Job,
+        reserved: usize,
+        final_frame: FinalFrame,
+    ) -> bool {
         let mut st = lock(&self.state);
         if st.closed || st.goaway {
             drop(st);
@@ -323,7 +329,10 @@ impl ConnShared {
         let block = hpack::encode(&req.headers);
         let max_frame = lock(&self.state).max_frame;
         if !self.register(id, job, 0, FinalFrame::Streamed) {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "connection closing"));
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closing",
+            ));
         }
         self.write(&frame::headers(id, &block, req.body.is_empty(), max_frame))
             .await?;

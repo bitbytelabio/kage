@@ -85,8 +85,14 @@ const BUILTIN: &[(&str, &str)] = &[
     ("html", include_str!("../scripts/html.rhai")),
     ("reflection", include_str!("../scripts/reflection.rhai")),
     ("secrets", include_str!("../scripts/secrets.rhai")),
-    ("secrets_keyword", include_str!("../scripts/secrets_keyword.rhai")),
-    ("serialization", include_str!("../scripts/serialization.rhai")),
+    (
+        "secrets_keyword",
+        include_str!("../scripts/secrets_keyword.rhai"),
+    ),
+    (
+        "serialization",
+        include_str!("../scripts/serialization.rhai"),
+    ),
     ("url", include_str!("../scripts/url.rhai")),
     ("vulnjs", include_str!("../scripts/vulnjs.rhai")),
     ("vulnserver", include_str!("../scripts/vulnserver.rhai")),
@@ -1027,7 +1033,8 @@ mod tests {
         assert!(has(&html(H, meta), "headers.csp_weak"));
         let split = "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy: frame-ancestors 'self'\nContent-Security-Policy: default-src 'self'\n";
         assert!(!has(&html(split, b"<html></html>"), "headers.csp_weak"));
-        let referrer = "HTTP 200\nContent-Type: text/html; charset=utf-8\nReferrer-Policy: unsafe-url\n";
+        let referrer =
+            "HTTP 200\nContent-Type: text/html; charset=utf-8\nReferrer-Policy: unsafe-url\n";
         assert!(has(
             &html(referrer, b"<html></html>"),
             "headers.referrer_policy_unsafe"
@@ -1065,7 +1072,8 @@ mod tests {
 
     #[test]
     fn cors_rules() {
-        let both = "HTTP 200\nAccess-Control-Allow-Origin: *\nAccess-Control-Allow-Credentials: true\n";
+        let both =
+            "HTTP 200\nAccess-Control-Allow-Origin: *\nAccess-Control-Allow-Credentials: true\n";
         assert!(has(&input(both, b""), "cors.wildcard_credentials"));
         let mut i = input("HTTP 200\nAccess-Control-Allow-Origin: *\n", b"{}");
         assert!(has(&i, "cors.wildcard"));
@@ -1090,7 +1098,10 @@ mod tests {
 
     #[test]
     fn cookies_rules() {
-        let i = input("HTTP 200\nSet-Cookie: sessionid=abc; Secure; HttpOnly\n", b"");
+        let i = input(
+            "HTTP 200\nSet-Cookie: sessionid=abc; Secure; HttpOnly\n",
+            b"",
+        );
         assert!(has(&i, "cookie.no_samesite"));
         let strict = "HTTP 200\nSet-Cookie: sessionid=abc; Secure; HttpOnly; SameSite=Strict\n";
         assert!(!has(&input(strict, b""), "cookie.no_samesite"));
@@ -1134,9 +1145,15 @@ mod tests {
         for (body, rule) in cases {
             assert!(has(&input(HEAD, body), rule), "{rule}");
         }
-        assert!(!has(&input(HEAD, b"version 1.10.0.12.7"), "disclosure.private_ip"));
+        assert!(!has(
+            &input(HEAD, b"version 1.10.0.12.7"),
+            "disclosure.private_ip"
+        ));
         assert!(!has(&input(HEAD, b"logo@2x.png"), "disclosure.email"));
-        assert!(!has(&input(HEAD, b"card 4111111111111112 ok"), "disclosure.credit_card"));
+        assert!(!has(
+            &input(HEAD, b"card 4111111111111112 ok"),
+            "disclosure.credit_card"
+        ));
         assert!(has(
             &html(H, b"<html><!-- TODO remove admin password --></html>"),
             "disclosure.suspicious_comment"
@@ -1662,7 +1679,8 @@ mod tests {
         );
         let h = hit(&page, "vuln.js_library");
         assert!(
-            h.title.starts_with("jquery 1.8.3 has 7 known vulnerabilities"),
+            h.title
+                .starts_with("jquery 1.8.3 has 7 known vulnerabilities"),
             "{}",
             h.title
         );

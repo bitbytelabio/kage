@@ -57,7 +57,10 @@ mod tests {
 
     #[test]
     fn static_references() {
-        let out = encode_fields(&[f(":method", "GET"), f(":path", "/x"), f("x-y", "z")], false);
+        let out = encode_fields(
+            &[f(":method", "GET"), f(":path", "/x"), f("x-y", "z")],
+            false,
+        );
         // 0xd1 = indexed static 17; 0x51 = name ref static 1 (:path); then literal-literal.
         assert_eq!(hex::encode(out), "0000d151022f7823782d79017a");
     }

@@ -170,7 +170,10 @@ pub fn normalize_target(raw: &str) -> (Target, bool) {
         let scheme_lower = raw[..i].to_ascii_lowercase();
         def = scheme_port(&scheme_lower);
         raw = &raw[i + 3..];
-        let special = matches!(scheme_lower.as_str(), "http" | "https" | "ws" | "wss" | "ftp");
+        let special = matches!(
+            scheme_lower.as_str(),
+            "http" | "https" | "ws" | "wss" | "ftp"
+        );
         let end = if special {
             raw.find(['/', '\\', '?', '#'])
         } else {

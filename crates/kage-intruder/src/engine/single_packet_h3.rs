@@ -143,17 +143,25 @@ async fn run(core: Arc<EngineCore>, jobs: Vec<Job>) {
         let mut sent_ok = Vec::with_capacity(count);
         for mut p in group {
             if let Some(b) = p.last {
-                match p.send.write_chunk(Bytes::copy_from_slice(&[b])).now_or_never() {
+                match p
+                    .send
+                    .write_chunk(Bytes::copy_from_slice(&[b]))
+                    .now_or_never()
+                {
                     Some(Ok(())) => {}
                     Some(Err(e)) => {
-                        let _ = p.send.reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
+                        let _ = p
+                            .send
+                            .reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
                         core.fail_permanently(p.job, format!("write: {e}"));
                         continue;
                     }
                     None => {
                         // Reset before dropping so quinn does not emit a truncated-DATA FIN
                         // (which triggers connection-level H3_FRAME_ERROR killing the whole batch).
-                        let _ = p.send.reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
+                        let _ = p
+                            .send
+                            .reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
                         core.fail_permanently(
                             p.job,
                             "flow control blocked the final frame".to_owned(),
@@ -163,7 +171,9 @@ async fn run(core: Arc<EngineCore>, jobs: Vec<Job>) {
                 }
             }
             if let Err(e) = p.send.finish() {
-                let _ = p.send.reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
+                let _ = p
+                    .send
+                    .reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
                 core.fail_permanently(p.job, format!("finish: {e}"));
                 continue;
             }

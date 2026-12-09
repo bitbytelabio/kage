@@ -4,8 +4,8 @@
 use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, quic as hp};
 use aws_lc_rs::hkdf;
 use bytes::BytesMut;
-use quinn::crypto::{self, CryptoError, KeyPair, Keys};
 use quinn::Side;
+use quinn::crypto::{self, CryptoError, KeyPair, Keys};
 use serde::{Deserialize, Serialize};
 
 /// A QUIC version kage can decrypt Initials of.
@@ -58,14 +58,18 @@ impl QuicVersion {
                     0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3,
                     0x68, 0xc8, 0x4e,
                 ],
-                [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb],
+                [
+                    0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
+                ],
             ),
             Self::V2 => (
                 [
                     0x8f, 0xb4, 0xb0, 0x1b, 0x56, 0xac, 0x48, 0xe2, 0x60, 0xfb, 0xcb, 0xce, 0xad,
                     0x7c, 0xcc, 0x92,
                 ],
-                [0xd8, 0x69, 0x69, 0xbc, 0x2d, 0x7c, 0x6d, 0x99, 0x90, 0xef, 0xb0, 0x4a],
+                [
+                    0xd8, 0x69, 0x69, 0xbc, 0x2d, 0x7c, 0x6d, 0x99, 0x90, 0xef, 0xb0, 0x4a,
+                ],
             ),
         }
     }
@@ -167,7 +171,11 @@ impl PacketKey {
         );
         let mut iv_arr = [0u8; 12];
         iv_arr.copy_from_slice(&iv);
-        Self { key, iv: iv_arr, aead }
+        Self {
+            key,
+            iv: iv_arr,
+            aead,
+        }
     }
 
     fn nonce(&self, packet: u64) -> Nonce {
@@ -251,7 +259,10 @@ impl HeaderKey {
         };
         let pn_len = usize::from(plain_first & 0x03) + 1;
         packet[0] ^= mask[0] & bits;
-        for (b, m) in packet[pn_offset..pn_offset + pn_len].iter_mut().zip(&mask[1..]) {
+        for (b, m) in packet[pn_offset..pn_offset + pn_len]
+            .iter_mut()
+            .zip(&mask[1..])
+        {
             *b ^= m;
         }
     }
@@ -347,9 +358,8 @@ pub fn next_secret(version: QuicVersion, aead: Aead, secret: &[u8]) -> Vec<u8> {
 /// Retry integrity tag (RFC 9001 §5.8) over `packet` (the Retry packet without its tag).
 pub fn retry_tag(version: QuicVersion, orig_dcid: &[u8], packet: &[u8]) -> [u8; 16] {
     let (key, nonce) = version.retry_key_nonce();
-    let key = LessSafeKey::new(
-        UnboundKey::new(&aead::AES_128_GCM, &key).expect("16-byte AES-128 key"),
-    );
+    let key =
+        LessSafeKey::new(UnboundKey::new(&aead::AES_128_GCM, &key).expect("16-byte AES-128 key"));
     let mut aad = Vec::with_capacity(1 + orig_dcid.len() + packet.len());
     aad.push(orig_dcid.len() as u8);
     aad.extend_from_slice(orig_dcid);
@@ -447,7 +457,8 @@ mod tests {
         hk.decrypt(1, &mut packet);
         assert_eq!(&packet[..4], &h("4200bff4")[..]);
         let mut payload = BytesMut::from(&packet[4..]);
-        pk.decrypt(654_360_564, &packet[..4], &mut payload).expect("decrypts");
+        pk.decrypt(654_360_564, &packet[..4], &mut payload)
+            .expect("decrypts");
         assert_eq!(&payload[..], b"\x01");
     }
 

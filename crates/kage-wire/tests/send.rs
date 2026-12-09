@@ -111,7 +111,10 @@ async fn send_h3_round_trip() {
             .unwrap_or_default();
         http::Response::builder()
             .status(200)
-            .header("x-echo", format!("{} {} {ua} {}", req.method, req.uri, req.body.len()))
+            .header(
+                "x-echo",
+                format!("{} {} {ua} {}", req.method, req.uri, req.body.len()),
+            )
             .body(bytes::Bytes::from_static(b"ok"))
             .expect("response")
     });
@@ -127,8 +130,10 @@ async fn send_h3_round_trip() {
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, b"ok");
     assert!(
-        resp.headers
-            .contains(&("x-echo".to_owned(), "POST https://127.0.0.1/x?y=1 1 4".to_owned())),
+        resp.headers.contains(&(
+            "x-echo".to_owned(),
+            "POST https://127.0.0.1/x?y=1 1 4".to_owned()
+        )),
         "{:?}",
         resp.headers
     );

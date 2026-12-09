@@ -94,7 +94,10 @@ impl StreamReader {
                 return if self.buf.is_empty() {
                     Ok(None)
                 } else {
-                    Err(H3Error::protocol(H3_FRAME_ERROR, "stream ended inside a varint"))
+                    Err(H3Error::protocol(
+                        H3_FRAME_ERROR,
+                        "stream ended inside a varint",
+                    ))
                 };
             }
         }
@@ -120,7 +123,10 @@ impl StreamReader {
         let n = n as usize;
         while self.buf.len() < n {
             if !self.fill().await? {
-                return Err(H3Error::protocol(H3_FRAME_ERROR, "stream ended inside a frame"));
+                return Err(H3Error::protocol(
+                    H3_FRAME_ERROR,
+                    "stream ended inside a frame",
+                ));
             }
         }
         Ok(self.buf.split_to(n).freeze())
@@ -129,9 +135,15 @@ impl StreamReader {
     /// Up to `max` bytes (at least one); errors at end of stream.
     pub(crate) async fn chunk(&mut self, max: u64) -> Result<Bytes, H3Error> {
         if self.buf.is_empty() && !self.fill().await? {
-            return Err(H3Error::protocol(H3_FRAME_ERROR, "stream ended inside a frame"));
+            return Err(H3Error::protocol(
+                H3_FRAME_ERROR,
+                "stream ended inside a frame",
+            ));
         }
-        let n = self.buf.len().min(usize::try_from(max).unwrap_or(usize::MAX));
+        let n = self
+            .buf
+            .len()
+            .min(usize::try_from(max).unwrap_or(usize::MAX));
         Ok(self.buf.split_to(n).freeze())
     }
 

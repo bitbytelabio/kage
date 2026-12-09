@@ -98,9 +98,18 @@ mod tests {
     #[test]
     fn round_trip_keeps_order() {
         let entries = vec![
-            TpEntry { id: INITIAL_SCID, value: vec![] },
-            TpEntry { id: MAX_IDLE, value: vec![0x80, 0x00, 0x75, 0x30] },
-            TpEntry { id: 0x1a2a3a4a5a, value: vec![1, 2, 3] },
+            TpEntry {
+                id: INITIAL_SCID,
+                value: vec![],
+            },
+            TpEntry {
+                id: MAX_IDLE,
+                value: vec![0x80, 0x00, 0x75, 0x30],
+            },
+            TpEntry {
+                id: 0x1a2a3a4a5a,
+                value: vec![1, 2, 3],
+            },
         ];
         let raw = encode_tp(&entries);
         assert_eq!(parse_tp(&raw), Some(entries.clone()));

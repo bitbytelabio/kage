@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use kage_proxy::{Traffic, TrafficOptions};
 use kage_intruder::{RunConfig, TableRow, TableSink};
+use kage_proxy::{Traffic, TrafficOptions};
 
 #[derive(clap::Args)]
 pub(crate) struct IntruderArgs {

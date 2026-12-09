@@ -10,11 +10,13 @@ use std::any::Any;
 use std::sync::{Arc, LazyLock};
 
 use btls::ex_data::Index;
-use btls::ssl::{QuicEncryptionLevel, QuicMethod, QuicMethodError, Ssl, SslAlert, SslCipherRef, SslRef};
+use btls::ssl::{
+    QuicEncryptionLevel, QuicMethod, QuicMethodError, Ssl, SslAlert, SslCipherRef, SslRef,
+};
 use kage_quic::h3::{ClientH3Capture, ClientSpec};
+use kage_quic::quic::ClientInitial;
 use kage_quic::quic::keys::{self, Aead, QuicVersion};
 use kage_quic::quic::tp::{self, TpEntry};
-use kage_quic::quic::ClientInitial;
 use quinn::crypto::{self, ExportKeyingMaterialError, KeyPair, Keys};
 use quinn::{ConnectError, ConnectionId, Side, TransportErrorCode};
 use quinn_proto::TransportError;
@@ -46,9 +48,8 @@ struct QuicState {
     alert: Option<u8>,
 }
 
-static STATE: LazyLock<Index<Ssl, QuicState>> = LazyLock::new(|| {
-    Ssl::new_ex_index().expect("BoringSSL allocates an ex-data index")
-});
+static STATE: LazyLock<Index<Ssl, QuicState>> =
+    LazyLock::new(|| Ssl::new_ex_index().expect("BoringSSL allocates an ex-data index"));
 
 fn state(ssl: &mut SslRef) -> Result<&mut QuicState, QuicMethodError> {
     ssl.ex_data_mut(*STATE).ok_or(QuicMethodError)
@@ -130,10 +131,19 @@ impl crypto::ClientConfig for BtlsQuicClientConfig {
         let fail = |e: &dyn std::fmt::Display| ConnectError::InvalidServerName(e.to_string());
         let entry = connector_for(CtxProfile::from_quic_spec(&self.spec, self.ssl_insecure))
             .map_err(|e| fail(&e))?;
-        let mut ssl = configure_ssl(&entry, &self.spec, server_name, &self.alpn, self.ssl_insecure)
-            .map_err(|e| fail(&e))?;
+        let mut ssl = configure_ssl(
+            &entry,
+            &self.spec,
+            server_name,
+            &self.alpn,
+            self.ssl_insecure,
+        )
+        .map_err(|e| fail(&e))?;
         ssl.set_connect_state();
-        if self.spec.has_extension(EXT_QUIC_TRANSPORT_PARAMETERS_LEGACY) {
+        if self
+            .spec
+            .has_extension(EXT_QUIC_TRANSPORT_PARAMETERS_LEGACY)
+        {
             ssl.set_quic_use_legacy_codepoint(true);
         }
         let tp = encode_client_tp(&self.quic, params, version);
@@ -282,7 +292,9 @@ impl crypto::Session for BtlsSession {
         let (aead, local, remote) = self.next.as_mut()?;
         *local = keys::next_secret(version, *aead, local);
         *remote = keys::next_secret(version, *aead, remote);
-        Some(keys::packet_keys_from_secrets(version, *aead, local, remote))
+        Some(keys::packet_keys_from_secrets(
+            version, *aead, local, remote,
+        ))
     }
 
     fn is_valid_retry(&self, orig_dst_cid: &ConnectionId, header: &[u8], payload: &[u8]) -> bool {
@@ -477,10 +489,11 @@ pub(crate) fn quinn_configs(
     {
         t.max_concurrent_uni_streams(v);
     }
-    t.datagram_receive_buffer_size(
-        quic.int(tp::MAX_DATAGRAM_FRAME)
-            .map(|v| usize::try_from(v).unwrap_or(MAX_MIRROR_DATAGRAM_BUF).min(MAX_MIRROR_DATAGRAM_BUF)),
-    );
+    t.datagram_receive_buffer_size(quic.int(tp::MAX_DATAGRAM_FRAME).map(|v| {
+        usize::try_from(v)
+            .unwrap_or(MAX_MIRROR_DATAGRAM_BUF)
+            .min(MAX_MIRROR_DATAGRAM_BUF)
+    }));
     if quic.has(tp::GREASE_QUIC_BIT) {
         ep.grease_quic_bit(true);
     }
@@ -488,9 +501,7 @@ pub(crate) fn quinn_configs(
     t.initial_mtu(size);
     t.min_mtu(size);
     let scid_len = usize::from(quic.scid_len.min(20));
-    ep.cid_generator(move || {
-        Box::new(quinn_proto::RandomConnectionIdGenerator::new(scid_len))
-    });
+    ep.cid_generator(move || Box::new(quinn_proto::RandomConnectionIdGenerator::new(scid_len)));
     (t, ep, Some(quic.dcid_len.min(20)))
 }
 
@@ -508,7 +519,10 @@ pub(crate) fn capture_client(conn_ctx: &ConnContext, initial: &ClientInitial, au
     };
     if let Some(d) = super::Dump::new(hello.server_name.as_deref().unwrap_or(authority)) {
         d.write("quic-hello", &initial.client_hello);
-        d.write_ext("quic.json", serde_json::to_string(&spec).unwrap_or_default().as_bytes());
+        d.write_ext(
+            "quic.json",
+            serde_json::to_string(&spec).unwrap_or_default().as_bytes(),
+        );
         let _ = conn_ctx.quic_dump.set(d);
     }
     let _ = conn_ctx.client_quic.set(QuicCapture {
@@ -593,7 +607,11 @@ pub(crate) fn mirror_for(conn_ctx: &ConnContext, ssl_insecure: bool) -> Option<Q
         return None;
     }
     if let Some(q) = conn_ctx.client_quic.get() {
-        return Some(QuicMirror::new(q.hello.clone(), q.spec.clone(), ssl_insecure));
+        return Some(QuicMirror::new(
+            q.hello.clone(),
+            q.spec.clone(),
+            ssl_insecure,
+        ));
     }
     let tcp = conn_ctx.client_hello()?;
     let (hello, quic) = super::profiles::quic_for_tcp(tcp)?;
@@ -625,17 +643,50 @@ mod tests {
             scid_len: 0,
             initial_datagram_size: 1250,
             transport_params: vec![
-                TpEntry { id: tp::MAX_DATAGRAM_FRAME, value: int(65_536) },
-                TpEntry { id: 0x4752, value: b"\x00\x00\x00\x01".to_vec() },
-                TpEntry { id: tp::INITIAL_SCID, value: Vec::new() },
-                TpEntry { id: tp::MAX_IDLE, value: int(30_000) },
-                TpEntry { id: 27, value: vec![1, 2, 3] },
-                TpEntry { id: tp::ACTIVE_CID_LIMIT, value: int(8) },
-                TpEntry { id: tp::INITIAL_MAX_DATA, value: int(15_728_640) },
-                TpEntry { id: tp::VERSION_INFORMATION, value: vec![0, 0, 0, 1, 0, 0, 0, 1] },
-                TpEntry { id: tp::MAX_STREAM_DATA_BIDI_LOCAL, value: int(6_291_456) },
-                TpEntry { id: tp::MAX_STREAMS_BIDI, value: int(100) },
-                TpEntry { id: tp::GREASE_QUIC_BIT, value: Vec::new() },
+                TpEntry {
+                    id: tp::MAX_DATAGRAM_FRAME,
+                    value: int(65_536),
+                },
+                TpEntry {
+                    id: 0x4752,
+                    value: b"\x00\x00\x00\x01".to_vec(),
+                },
+                TpEntry {
+                    id: tp::INITIAL_SCID,
+                    value: Vec::new(),
+                },
+                TpEntry {
+                    id: tp::MAX_IDLE,
+                    value: int(30_000),
+                },
+                TpEntry {
+                    id: 27,
+                    value: vec![1, 2, 3],
+                },
+                TpEntry {
+                    id: tp::ACTIVE_CID_LIMIT,
+                    value: int(8),
+                },
+                TpEntry {
+                    id: tp::INITIAL_MAX_DATA,
+                    value: int(15_728_640),
+                },
+                TpEntry {
+                    id: tp::VERSION_INFORMATION,
+                    value: vec![0, 0, 0, 1, 0, 0, 0, 1],
+                },
+                TpEntry {
+                    id: tp::MAX_STREAM_DATA_BIDI_LOCAL,
+                    value: int(6_291_456),
+                },
+                TpEntry {
+                    id: tp::MAX_STREAMS_BIDI,
+                    value: int(100),
+                },
+                TpEntry {
+                    id: tp::GREASE_QUIC_BIT,
+                    value: Vec::new(),
+                },
             ],
         }
     }
@@ -648,13 +699,21 @@ mod tests {
         assert_eq!(dcid, Some(8));
         // quinn's own parameters for a client with a 4-byte source connection id.
         let own = [
-            TpEntry { id: tp::INITIAL_SCID, value: vec![9, 9, 9, 9] },
-            TpEntry { id: tp::ACTIVE_CID_LIMIT, value: vec![5] },
-            TpEntry { id: tp::MIN_ACK_DELAY, value: vec![0x40, 0x64] },
+            TpEntry {
+                id: tp::INITIAL_SCID,
+                value: vec![9, 9, 9, 9],
+            },
+            TpEntry {
+                id: tp::ACTIVE_CID_LIMIT,
+                value: vec![5],
+            },
+            TpEntry {
+                id: tp::MIN_ACK_DELAY,
+                value: vec![0x40, 0x64],
+            },
         ];
-        let quinn_params =
-            TransportParameters::read(Side::Server, &mut &tp::encode_tp(&own)[..])
-                .expect("quinn parses its own parameters");
+        let quinn_params = TransportParameters::read(Side::Server, &mut &tp::encode_tp(&own)[..])
+            .expect("quinn parses its own parameters");
         let out = tp::parse_tp(&encode_client_tp(&spec, &quinn_params, 1)).expect("parses");
         let ids: Vec<u64> = out.iter().map(|e| e.id).collect();
         assert_eq!(ids.len(), spec.transport_params.len());
@@ -676,7 +735,11 @@ mod tests {
     /// The first flight of a QUIC client dialing through `crypto`, decrypted.
     async fn first_flight(
         crypto: Arc<dyn quinn::crypto::ClientConfig>,
-        transport: Option<(Arc<quinn::TransportConfig>, quinn::EndpointConfig, Option<u8>)>,
+        transport: Option<(
+            Arc<quinn::TransportConfig>,
+            quinn::EndpointConfig,
+            Option<u8>,
+        )>,
     ) -> (ClientInitial, usize) {
         use kage_quic::quic::{InitialParser, InitialStatus};
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
@@ -688,7 +751,11 @@ mod tests {
             }),
         );
         let (t, ep_cfg, dcid) = transport.unwrap_or_else(|| {
-            (Arc::new(quinn::TransportConfig::default()), quinn::EndpointConfig::default(), None)
+            (
+                Arc::new(quinn::TransportConfig::default()),
+                quinn::EndpointConfig::default(),
+                None,
+            )
         });
         let ep = quinn::Endpoint::new_with_abstract_socket(
             ep_cfg,
@@ -751,7 +818,10 @@ mod tests {
         // A TLS 1.3-only BoringSSL hello carries no TLS 1.2 extensions (extended master
         // secret, EC point formats) that rustls still sends; the rest keeps its order.
         let tls13_only = |exts: &[u16]| -> Vec<u16> {
-            exts.iter().copied().filter(|e| ![0x0017, 0x000b].contains(e)).collect()
+            exts.iter()
+                .copied()
+                .filter(|e| ![0x0017, 0x000b].contains(e))
+                .collect()
         };
         assert_eq!(
             got.extensions,
@@ -786,7 +856,9 @@ mod tests {
         opts.transport = m.transport;
         opts.endpoint = m.endpoint;
         opts.dcid_len = m.dcid_len;
-        let conn = kage_quic::quic::dial(opts).await.expect("btls QUIC handshake");
+        let conn = kage_quic::quic::dial(opts)
+            .await
+            .expect("btls QUIC handshake");
         let (status, body) =
             kage_quic::testing::h3_get(conn, &format!("https://localhost:{}/x", origin.port()))
                 .await;

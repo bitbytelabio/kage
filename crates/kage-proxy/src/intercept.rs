@@ -519,10 +519,12 @@ fn new_item(
 ) -> InterceptItem {
     let created_at = Utc::now();
     let timeout_secs = timeout_secs.min(MAX_TIMEOUT_SECS);
-    let deadline_at = (timeout_secs > 0).then(|| {
-        chrono::TimeDelta::try_seconds(timeout_secs as i64)
-            .and_then(|d| created_at.checked_add_signed(d))
-    }).flatten();
+    let deadline_at = (timeout_secs > 0)
+        .then(|| {
+            chrono::TimeDelta::try_seconds(timeout_secs as i64)
+                .and_then(|d| created_at.checked_add_signed(d))
+        })
+        .flatten();
     let req = &flow.request;
     let (status, headers, body) = match (phase, flow.response.as_ref()) {
         (InterceptPhase::Response, Some(r)) => (

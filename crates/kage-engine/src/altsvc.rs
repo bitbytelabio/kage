@@ -38,7 +38,9 @@ pub(crate) struct AltSvcCache {
 
 /// The cache key of `host` and `port`.
 pub(crate) fn key(host: &str, port: u16) -> String {
-    let host = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let host = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -48,11 +50,15 @@ pub(crate) fn key(host: &str, port: u16) -> String {
 
 impl AltSvcCache {
     fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
-        self.entries.lock().expect("alt-svc cache lock holders never panic")
+        self.entries
+            .lock()
+            .expect("alt-svc cache lock holders never panic")
     }
 
     fn failed(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
-        self.failed.lock().expect("alt-svc cache lock holders never panic")
+        self.failed
+            .lock()
+            .expect("alt-svc cache lock holders never panic")
     }
 
     /// Applies one `Alt-Svc` header value received from `authority` (a [`key`]).
@@ -184,10 +190,17 @@ mod tests {
     fn learns_same_host_h3_and_clear() {
         let c = AltSvcCache::default();
         let k = key("Example.com", 443);
-        c.learn(&k, r#"h3-29=":443", h3=":8443"; ma=60, h2="alt.example:443""#);
+        c.learn(
+            &k,
+            r#"h3-29=":443", h3=":8443"; ma=60, h2="alt.example:443""#,
+        );
         assert_eq!(c.h3_port(&k), Some(8443));
         c.learn(&k, r#"h3="other.example:443""#);
-        assert_eq!(c.h3_port(&k), Some(8443), "alternatives on another host are ignored");
+        assert_eq!(
+            c.h3_port(&k),
+            Some(8443),
+            "alternatives on another host are ignored"
+        );
         c.learn(&k, "clear");
         assert_eq!(c.h3_port(&k), None);
         c.learn(&k, r#"h3=":443"; ma=0"#);

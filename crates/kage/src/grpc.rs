@@ -179,8 +179,11 @@ async fn exec(args: GrpcArgs) -> Result<Value, String> {
             _,
         ) => {
             let raw = match (&base64, &hex) {
-                (Some(b), None) => frame::text_decode(b.as_bytes())
-                    .or_else(|_| STANDARD.decode(b.trim()).map_err(|e| format!("invalid base64: {e}")))?,
+                (Some(b), None) => frame::text_decode(b.as_bytes()).or_else(|_| {
+                    STANDARD
+                        .decode(b.trim())
+                        .map_err(|e| format!("invalid base64: {e}"))
+                })?,
                 (None, Some(h)) => {
                     let clean: String = h.chars().filter(|c| !c.is_whitespace()).collect();
                     hex::decode(clean.trim_start_matches("0x"))

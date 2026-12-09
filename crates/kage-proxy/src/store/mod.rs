@@ -565,7 +565,9 @@ impl Traffic {
     }
 
     pub(crate) fn tunneling(&self, host: &str) -> bool {
-        let key = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+        let key = host
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase();
         let mut guard = self.pass.lock().unwrap_or_else(|e| e.into_inner());
         let Some(&until) = guard.get(&key) else {
             return false;
@@ -622,7 +624,8 @@ pub(crate) fn host_only(hostport: &str) -> String {
     } else {
         hostport.to_owned()
     };
-    raw.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase()
+    raw.trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase()
 }
 
 pub(crate) fn split_host_port_strict(s: &str) -> Option<(String, String)> {

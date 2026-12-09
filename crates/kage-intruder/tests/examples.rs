@@ -874,8 +874,7 @@ async fn smuggle_pause() {
     );
 }
 
-const FUZZ_REQ: &str =
-    "POST /fuzz HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"q\":\"a\",\"n\":1}";
+const FUZZ_REQ: &str = "POST /fuzz HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"q\":\"a\",\"n\":1}";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn fuzz_params_flags_breaking_point() {
@@ -888,5 +887,8 @@ async fn fuzz_params_flags_breaking_point() {
 
     let (out, lines) = run_example("fuzz-params", FUZZ_REQ, "list").await;
     assert!(out.rows.is_empty());
-    assert!(lines.iter().any(|l| l.contains("json:/q = a")), "{lines:#?}");
+    assert!(
+        lines.iter().any(|l| l.contains("json:/q = a")),
+        "{lines:#?}"
+    );
 }

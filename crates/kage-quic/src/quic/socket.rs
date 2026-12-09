@@ -26,7 +26,9 @@ pub struct VirtualSocket {
 
 impl fmt::Debug for VirtualSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VirtualSocket").field("local", &self.local).finish()
+        f.debug_struct("VirtualSocket")
+            .field("local", &self.local)
+            .finish()
     }
 }
 
@@ -36,7 +38,10 @@ impl fmt::Debug for VirtualSocket {
 pub fn virtual_socket(
     local: SocketAddr,
     send: SendFn,
-) -> (Arc<VirtualSocket>, mpsc::UnboundedSender<(SocketAddr, Bytes)>) {
+) -> (
+    Arc<VirtualSocket>,
+    mpsc::UnboundedSender<(SocketAddr, Bytes)>,
+) {
     let (tx, rx) = mpsc::unbounded_channel();
     (
         Arc::new(VirtualSocket {
@@ -63,7 +68,10 @@ impl AsyncUdpSocket for VirtualSocket {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        let seg = transmit.segment_size.unwrap_or(transmit.contents.len()).max(1);
+        let seg = transmit
+            .segment_size
+            .unwrap_or(transmit.contents.len())
+            .max(1);
         for chunk in transmit.contents.chunks(seg) {
             (self.send)(transmit.destination, Bytes::copy_from_slice(chunk));
         }

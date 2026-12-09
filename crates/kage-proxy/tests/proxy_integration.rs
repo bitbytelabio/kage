@@ -178,7 +178,8 @@ fn fingerprint_store_gains_quic_columns() {
     let cols: Vec<String> = tr
         .db()
         .with_conn(|c| {
-            let mut stmt = c.prepare("SELECT name FROM pragma_table_info('client_fingerprints')")?;
+            let mut stmt =
+                c.prepare("SELECT name FROM pragma_table_info('client_fingerprints')")?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
@@ -188,9 +189,15 @@ fn fingerprint_store_gains_quic_columns() {
         })
         .expect("table_info");
     for col in ["quic_hello", "quic_ja4", "quic_spec"] {
-        assert!(cols.iter().any(|c| c == col), "missing column {col}: {cols:?}");
+        assert!(
+            cols.iter().any(|c| c == col),
+            "missing column {col}: {cols:?}"
+        );
     }
-    assert_eq!(tr.exchange_fingerprint_summary("nope").expect("summary"), None);
+    assert_eq!(
+        tr.exchange_fingerprint_summary("nope").expect("summary"),
+        None
+    );
     tr.close().expect("close");
 }
 
@@ -2846,7 +2853,10 @@ async fn repeater_http3_raw_records_http3_head() {
         )
         .await
         .expect_err("plain http");
-    assert!(err.to_string().contains("HTTP/3 needs an https url"), "{err}");
+    assert!(
+        err.to_string().contains("HTTP/3 needs an https url"),
+        "{err}"
+    );
 
     let err = tr
         .replay(
@@ -2917,7 +2927,10 @@ async fn quic_reverse_records_http3_exchange() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     let (req_txt, _) = tr.get(&rows[0].id).expect("get");
     assert!(
-        req_txt.lines().next().is_some_and(|l| l.ends_with(" HTTP/3")),
+        req_txt
+            .lines()
+            .next()
+            .is_some_and(|l| l.ends_with(" HTTP/3")),
         "{req_txt}"
     );
     conn.close(0u32.into(), b"");
@@ -2961,7 +2974,11 @@ async fn socks5_udp_quic_is_intercepted_as_http3() {
     ));
 
     // A QUIC client whose datagrams travel inside SOCKS5 UDP headers.
-    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind client udp"));
+    let udp = Arc::new(
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind client udp"),
+    );
     let local = udp.local_addr().expect("client addr");
     let out = Arc::clone(&udp);
     let (ep, inbound) = kage_quic::testing::virtual_client(
@@ -2995,11 +3012,17 @@ async fn socks5_udp_quic_is_intercepted_as_http3() {
     assert_eq!(status, 200);
     assert_eq!(body, "socks /s");
     let rows = wait_exchanges(&tr, 1).await;
-    assert_eq!(rows[0].url, format!("https://127.0.0.1:{}/s", origin.port()));
+    assert_eq!(
+        rows[0].url,
+        format!("https://127.0.0.1:{}/s", origin.port())
+    );
     let (_, udp_total) = tr
         .list_raw_udp_datagrams(&RawUdpFilter::default())
         .expect("list udp");
-    assert_eq!(udp_total, 0, "an intercepted flow records exchanges, not datagrams");
+    assert_eq!(
+        udp_total, 0,
+        "an intercepted flow records exchanges, not datagrams"
+    );
     conn.close(0u32.into(), b"");
     reader.abort();
     drop(ctrl);
@@ -3039,8 +3062,9 @@ async fn transparent_udp_intercepts_quic() {
     };
     // The client targets an address nobody serves; the gate sends the flow to the origin.
     let target = SocketAddrV4::new(Ipv4Addr::new(10, 99, 99, 1), 443);
-    let resolver: Udp4ResolverFn =
-        Arc::new(move |_cancel: CancellationToken, _addr: String| Box::pin(async move { Ok(origin_v4) }));
+    let resolver: Udp4ResolverFn = Arc::new(move |_cancel: CancellationToken, _addr: String| {
+        Box::pin(async move { Ok(origin_v4) })
+    });
     tr.start_transparent_udp(kage_proxy::TransparentUdpConfig {
         addr: "127.0.0.1:1082".into(),
         dial_context_udp: Some(resolver),
@@ -3049,8 +3073,13 @@ async fn transparent_udp_intercepts_quic() {
     .await
     .expect("start transparent udp");
 
-    let fd = socket(AddressFamily::Inet, SockType::Datagram, SockFlag::SOCK_CLOEXEC, None)
-        .expect("socket");
+    let fd = socket(
+        AddressFamily::Inet,
+        SockType::Datagram,
+        SockFlag::SOCK_CLOEXEC,
+        None,
+    )
+    .expect("socket");
     setsockopt(&fd, sockopt::Mark, &1).expect("SO_MARK");
     bind(
         fd.as_raw_fd(),
@@ -3073,8 +3102,7 @@ async fn transparent_udp_intercepts_quic() {
     .await
     .expect("handshake in time")
     .expect("handshake through TPROXY");
-    let (status, body) =
-        kage_quic::testing::h3_get(conn.clone(), "https://localhost/t").await;
+    let (status, body) = kage_quic::testing::h3_get(conn.clone(), "https://localhost/t").await;
     assert_eq!(status, 200);
     assert_eq!(body, "tproxy /t");
     let rows = wait_exchanges(&tr, 1).await;
@@ -3461,13 +3489,18 @@ impl WgClient {
         port: u16,
         dst: SocketAddrV4,
         seq: u32,
-        flags: impl FnOnce(etherparse::PacketBuilderStep<etherparse::TcpHeader>)
-            -> etherparse::PacketBuilderStep<etherparse::TcpHeader>,
+        flags: impl FnOnce(
+            etherparse::PacketBuilderStep<etherparse::TcpHeader>,
+        ) -> etherparse::PacketBuilderStep<etherparse::TcpHeader>,
         payload: &[u8],
     ) {
         let b = flags(
-            etherparse::PacketBuilder::ipv4(WG_CLIENT_IP, dst.ip().octets(), 64)
-                .tcp(port, dst.port(), seq, 65535),
+            etherparse::PacketBuilder::ipv4(WG_CLIENT_IP, dst.ip().octets(), 64).tcp(
+                port,
+                dst.port(),
+                seq,
+                65535,
+            ),
         );
         let mut pkt = Vec::with_capacity(b.size(payload.len()));
         b.write(&mut pkt, payload).expect("build TCP packet");
@@ -3486,7 +3519,12 @@ impl WgClient {
             };
             let src = SocketAddrV4::new(ip.header().source_addr(), tcp.source_port());
             if src == from && tcp.destination_port() == port {
-                return (tcp.sequence_number(), tcp.syn(), tcp.fin(), tcp.payload().to_vec());
+                return (
+                    tcp.sequence_number(),
+                    tcp.syn(),
+                    tcp.fin(),
+                    tcp.payload().to_vec(),
+                );
             }
         }
     }
@@ -3713,10 +3751,16 @@ async fn pinned_client_falls_back_to_passthrough() {
     let proxy = tr.proxy_addr().trim_start_matches("http://").to_owned();
     let authority = format!("localhost:{port}");
 
-    let first = timeout(TEST_TIMEOUT, connect_tls_via(&proxy, &authority, roots.clone()))
-        .await
-        .expect("first handshake timeout");
-    assert!(first.is_err(), "the MITM certificate must fail a client pinning the origin");
+    let first = timeout(
+        TEST_TIMEOUT,
+        connect_tls_via(&proxy, &authority, roots.clone()),
+    )
+    .await
+    .expect("first handshake timeout");
+    assert!(
+        first.is_err(),
+        "the MITM certificate must fail a client pinning the origin"
+    );
 
     // The proxy learns of the rejection after the client gave up; give it a moment.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -3725,7 +3769,10 @@ async fn pinned_client_falls_back_to_passthrough() {
         .expect("second handshake timeout")
         .expect("second handshake is tunneled to the origin");
     let peer = tls.get_ref().1.peer_certificates().expect("peer certs")[0].clone();
-    assert_eq!(peer, origin_cert, "the tunneled handshake presents the origin certificate");
+    assert_eq!(
+        peer, origin_cert,
+        "the tunneled handshake presents the origin certificate"
+    );
     let mut got = Vec::new();
     let _ = timeout(TEST_TIMEOUT, tls.read_to_end(&mut got)).await;
     assert_eq!(got, b"hello");
@@ -3858,11 +3905,18 @@ paths:
             },
         )
         .expect("import postman");
-    assert_eq!((res.format.as_str(), res.imported), ("postman", 1), "{res:?}");
+    assert_eq!(
+        (res.format.as_str(), res.imported),
+        ("postman", 1),
+        "{res:?}"
+    );
     let (req, _) = tr.get(&res.ids[0]).expect("get postman");
     assert!(req.contains("POST /login HTTP/1.1"), "{req}");
     assert!(req.contains(r#"{"u":"bob"}"#), "{req}");
-    assert_eq!(tr.meta(&res.ids[0]).expect("meta").url, "https://p.test/login");
+    assert_eq!(
+        tr.meta(&res.ids[0]).expect("meta").url,
+        "https://p.test/login"
+    );
 
     let other = TempDir::new("import-spec-scope");
     let tr2 = Traffic::open(other.path(), TrafficOptions::new("")).expect("open scoped");
@@ -3886,7 +3940,9 @@ paths:
     let no_server = "openapi: 3.0.0\npaths: {/a: {get: {}}}\n";
     assert!(matches!(
         tr2.import_spec(no_server.as_bytes(), SpecImportOptions::default()),
-        Err(kage_proxy::Error::InvalidSpec(kage_proxy::SpecError::NoBaseUrl))
+        Err(kage_proxy::Error::InvalidSpec(
+            kage_proxy::SpecError::NoBaseUrl
+        ))
     ));
     tr2.close().expect("close scoped");
     tr.close().expect("close");
@@ -3911,7 +3967,9 @@ where
 /// A plain `ws://` origin echoing every text message; returns its address.
 async fn ws_echo_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     use futures_util::{SinkExt, StreamExt};
-    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind ws origin");
+    let ln = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ws origin");
     let addr = ln.local_addr().expect("ws origin addr");
     let task = tokio::spawn(async move {
         while let Ok((tcp, _)) = ln.accept().await {
@@ -3983,11 +4041,21 @@ async fn ws_message_hooks_rewrite_and_drop() {
     .await
     .expect("ws handshake timeout")
     .expect("ws handshake");
-    ws.send(WsMsg::Text("ping".into())).await.expect("send ping");
+    ws.send(WsMsg::Text("ping".into()))
+        .await
+        .expect("send ping");
     assert_eq!(ws_read_text(&mut ws).await, "pong");
-    ws.send(WsMsg::Text("secret".into())).await.expect("send secret");
-    ws.send(WsMsg::Text("after".into())).await.expect("send after");
-    assert_eq!(ws_read_text(&mut ws).await, "after", "the dropped message never reached the origin");
+    ws.send(WsMsg::Text("secret".into()))
+        .await
+        .expect("send secret");
+    ws.send(WsMsg::Text("after".into()))
+        .await
+        .expect("send after");
+    assert_eq!(
+        ws_read_text(&mut ws).await,
+        "after",
+        "the dropped message never reached the origin"
+    );
     let _ = ws.close(None).await;
 
     // The capture records the rewritten message and not the dropped one.
@@ -4067,15 +4135,19 @@ async fn ws_replay_sends_records_and_reports() {
     assert_eq!(meta.parent_id, "p1");
     let (req_head, _) = tr.get(&res.exchange_id).expect("get");
     assert!(req_head.contains("https://evil.test"), "{req_head}");
-    let (msgs, _) = tr.stream_messages(&res.exchange_id, 0, 10).expect("messages");
-    let convo: Vec<(String, String)> = msgs
-        .into_iter()
-        .map(|m| (m.direction, m.payload))
-        .collect();
+    let (msgs, _) = tr
+        .stream_messages(&res.exchange_id, 0, 10)
+        .expect("messages");
+    let convo: Vec<(String, String)> = msgs.into_iter().map(|m| (m.direction, m.payload)).collect();
     let pair = |d: &str, p: &str| (d.to_owned(), p.to_owned());
     assert_eq!(
         convo,
-        [pair("c2s", "a"), pair("s2c", "a"), pair("c2s", "b"), pair("s2c", "b")]
+        [
+            pair("c2s", "a"),
+            pair("s2c", "a"),
+            pair("c2s", "b"),
+            pair("s2c", "b")
+        ]
     );
 
     // An origin refusing the upgrade: its status, nothing recorded.
@@ -4086,7 +4158,9 @@ async fn ws_replay_sends_records_and_reports() {
             let mut buf = [0u8; 2048];
             let _ = tcp.read(&mut buf).await;
             let _ = tcp
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
         }
     });

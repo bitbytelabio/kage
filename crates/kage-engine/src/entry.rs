@@ -253,8 +253,7 @@ impl Proxy {
 }
 
 /// Future of a [`TunnelDialFn`].
-pub type TunnelDialFuture =
-    Pin<Box<dyn Future<Output = Result<BoxUpstreamIo, ProxyError>> + Send>>;
+pub type TunnelDialFuture = Pin<Box<dyn Future<Output = Result<BoxUpstreamIo, ProxyError>> + Send>>;
 
 /// Dials a tunnel's target again the way its front end dialed it (gate, pacing): used for the
 /// TLS fallback after a failed mirrored handshake and for `wss` upgrades inside the tunnel.
@@ -328,9 +327,7 @@ impl Proxy {
         }
         // If client sent only the start of a method name (e.g. "PROP" of "PROPFIND"), read briefly
         // until a non-uppercase byte arrives before checking `looks_like_http1`.
-        while !is_tls(&initial)
-            && initial.len() <= 16
-            && initial.iter().all(u8::is_ascii_uppercase)
+        while !is_tls(&initial) && initial.len() <= 16 && initial.iter().all(u8::is_ascii_uppercase)
         {
             match tokio::time::timeout(std::time::Duration::from_millis(25), client.read(&mut tmp))
                 .await
@@ -459,7 +456,15 @@ impl Proxy {
             let authority = authority.clone();
             async move {
                 Ok::<Response<HttpBody>, Infallible>(
-                    forward_flow(core, ctx, transport, "http", &authority, req.map(RecvBody::Hyper)).await,
+                    forward_flow(
+                        core,
+                        ctx,
+                        transport,
+                        "http",
+                        &authority,
+                        req.map(RecvBody::Hyper),
+                    )
+                    .await,
                 )
             }
         });
@@ -608,7 +613,15 @@ async fn serve_entry_http(
             .expect("direct request 400 response");
     }
 
-    forward_flow(core, conn_ctx, transport, "http", "", req.map(RecvBody::Hyper)).await
+    forward_flow(
+        core,
+        conn_ctx,
+        transport,
+        "http",
+        "",
+        req.map(RecvBody::Hyper),
+    )
+    .await
 }
 
 /// `host:port` as an authority-form target; the default target `/` when it is no valid

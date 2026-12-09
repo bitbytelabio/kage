@@ -366,7 +366,9 @@ mod tests {
         let mut p = SseParser::new();
         // Leading BOM split across chunks + CRLF + single-space stripping + trailing space kept.
         assert!(p.feed(&[0xEF, 0xBB]).is_empty());
-        let evs = p.feed(b"\xBFdata:  a \r\n\r\nevent: custom\rdata:\rdata: b\r\r: comment\ndata\n\ndata: tail");
+        let evs = p.feed(
+            b"\xBFdata:  a \r\n\r\nevent: custom\rdata:\rdata: b\r\r: comment\ndata\n\ndata: tail",
+        );
         assert_eq!(evs.len(), 2);
         assert_eq!(evs[0].event, "message");
         assert_eq!(evs[0].data, " a ");

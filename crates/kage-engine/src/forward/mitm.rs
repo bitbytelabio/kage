@@ -17,12 +17,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 use tracing::debug;
 
+#[cfg(feature = "browser-fingerprint")]
+use super::MirrorH2Sender;
 use super::body::{HttpBody, empty_body};
 use super::hooks::run_request_headers;
 use super::request::build_flow_request;
 use super::response::{build_client_response, empty_response};
-#[cfg(feature = "browser-fingerprint")]
-use super::MirrorH2Sender;
 use super::{
     H1DialFn, H1Upstream, H2DialFn, H2Upstream, HyperH2Sender, ProxyCore, UpstreamTransport,
     forward_flow,
@@ -265,7 +265,15 @@ async fn mitm_tunnel<C>(
     };
 
     if let Some(transport) = h3_transport {
-        serve_client(core, conn_ctx, connect_authority, client_tls, transport, &dump).await;
+        serve_client(
+            core,
+            conn_ctx,
+            connect_authority,
+            client_tls,
+            transport,
+            &dump,
+        )
+        .await;
         return;
     }
     let Some(server_tls) = server_tls else {
@@ -311,7 +319,8 @@ async fn mitm_tunnel<C>(
                     mirror_h2(&redial.core, &redial.conn_ctx, &spec, io).await
                 })
             });
-            let transport = UpstreamTransport::MitmH2Mirror(Arc::new(H2Upstream::new(sender, dial)));
+            let transport =
+                UpstreamTransport::MitmH2Mirror(Arc::new(H2Upstream::new(sender, dial)));
             let client_io = PrefixedStream::new(tapped, client_tls);
             serve_client_h2(core, conn_ctx, connect_authority, client_io, transport).await;
             return;
@@ -569,7 +578,11 @@ impl H2Redial {
     async fn tls(&self) -> Result<BoxUpstreamIo, ProxyError> {
         let tcp = self
             .core
-            .dial_for(&self.conn_ctx, self.target.proxy_url.as_ref(), &self.target.addr)
+            .dial_for(
+                &self.conn_ctx,
+                self.target.proxy_url.as_ref(),
+                &self.target.addr,
+            )
             .await?;
         self.conn_ctx.set_server_conn(Arc::new(ServerConn::new(
             self.authority.clone(),
@@ -606,7 +619,11 @@ impl H2Redial {
     async fn tls_h1(&self) -> Result<BoxUpstreamIo, ProxyError> {
         let tcp = self
             .core
-            .dial_for(&self.conn_ctx, self.target.proxy_url.as_ref(), &self.target.addr)
+            .dial_for(
+                &self.conn_ctx,
+                self.target.proxy_url.as_ref(),
+                &self.target.addr,
+            )
             .await?;
         self.conn_ctx.set_server_conn(Arc::new(ServerConn::new(
             self.authority.clone(),

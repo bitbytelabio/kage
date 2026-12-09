@@ -9,7 +9,8 @@ use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 pub fn server_crypto() -> Arc<QuicServerConfig> {
-    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("self-signed cert");
+    let ck =
+        rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("self-signed cert");
     let cert = CertificateDer::from(ck.cert.der().to_vec());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());

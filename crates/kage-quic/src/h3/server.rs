@@ -125,7 +125,9 @@ pub async fn accept(conn: Connection, settings: Vec<SettingEntry>) -> Result<Ser
     buf.extend_from_slice(&frame::frame(frame::SETTINGS, &payload));
     control.write_all(&buf).await?;
     let mut encoder = conn.open_uni().await?;
-    encoder.write_all(&[frame::STREAM_QPACK_ENCODER as u8]).await?;
+    encoder
+        .write_all(&[frame::STREAM_QPACK_ENCODER as u8])
+        .await?;
     let mut decoder_stream = conn.open_uni().await?;
     decoder_stream
         .write_all(&[frame::STREAM_QPACK_DECODER as u8])
@@ -293,7 +295,10 @@ async fn control(reader: &mut StreamReader, capture: &Capture) -> Result<(), H3E
                 break;
             };
             if len > frame::MAX_FRAME {
-                return Err(H3Error::protocol(frame::H3_FRAME_ERROR, "control frame too large"));
+                return Err(H3Error::protocol(
+                    frame::H3_FRAME_ERROR,
+                    "control frame too large",
+                ));
             }
             let Some(payload) = p.get(..len as usize) else {
                 break;

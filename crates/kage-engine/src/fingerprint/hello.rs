@@ -348,7 +348,10 @@ impl HelloSpec {
             hex_list(&norm)
         }
         fn protos(list: &[Vec<u8>]) -> String {
-            list.iter().map(|p| hex_bytes(p)).collect::<Vec<_>>().join(",")
+            list.iter()
+                .map(|p| hex_bytes(p))
+                .collect::<Vec<_>>()
+                .join(",")
         }
         let mut exts: Vec<u16> = self
             .extensions

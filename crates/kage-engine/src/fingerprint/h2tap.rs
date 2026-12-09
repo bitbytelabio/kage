@@ -311,10 +311,7 @@ fn parse_headers(spec: &mut H2Spec, flags: u8, payload: &[u8]) {
     // pseudo-headers come first, so the names decoded before that are kept.
     let mut decoder = loona_hpack::Decoder::new();
     let _ = decoder.decode_with_cb(block, |name, _| {
-        if name.len() >= 2
-            && name[0] == b':'
-            && name[1..].iter().all(|b| b.is_ascii_graphic())
-        {
+        if name.len() >= 2 && name[0] == b':' && name[1..].iter().all(|b| b.is_ascii_graphic()) {
             spec.pseudo_order
                 .push(String::from_utf8_lossy(&name).into_owned());
         }

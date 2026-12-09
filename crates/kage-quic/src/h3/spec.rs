@@ -15,9 +15,14 @@ pub const SETTINGS_H3_DATAGRAM: u64 = 0x33;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingEntry {
-    Known { id: u64, value: u64 },
+    Known {
+        id: u64,
+        value: u64,
+    },
     /// A reserved id (`0x1f * N + 0x21`), fresh per connection.
-    Grease { value: u64 },
+    Grease {
+        value: u64,
+    },
 }
 
 /// A unidirectional stream the client opens at connection start.
@@ -76,7 +81,11 @@ impl ClientSpec {
                     value: 0,
                 },
             ],
-            uni_order: vec![UniKind::Control, UniKind::QpackEncoder, UniKind::QpackDecoder],
+            uni_order: vec![
+                UniKind::Control,
+                UniKind::QpackEncoder,
+                UniKind::QpackDecoder,
+            ],
             control_extra: Vec::new(),
             pseudo_order: pseudo(&[":method", ":scheme", ":authority", ":path"]),
             huffman: false,
@@ -102,7 +111,11 @@ impl ClientSpec {
                 },
                 SettingEntry::Grease { value: 0 },
             ],
-            uni_order: vec![UniKind::Control, UniKind::QpackEncoder, UniKind::QpackDecoder],
+            uni_order: vec![
+                UniKind::Control,
+                UniKind::QpackEncoder,
+                UniKind::QpackDecoder,
+            ],
             control_extra: Vec::new(),
             pseudo_order: pseudo(&[":method", ":path", ":authority", ":scheme"]),
             huffman: true,
@@ -141,7 +154,8 @@ impl ClientSpec {
                 }
             } else if !matches!(
                 ty,
-                super::frame::GOAWAY | super::frame::PRIORITY_UPDATE_REQUEST
+                super::frame::GOAWAY
+                    | super::frame::PRIORITY_UPDATE_REQUEST
                     | super::frame::PRIORITY_UPDATE_PUSH
             ) {
                 control_extra.push(ExtraFrame::Raw {
@@ -281,7 +295,12 @@ mod tests {
         assert!(is_grease_id(grease));
         let mut control = vec![0x00];
         let mut settings = Vec::new();
-        for (id, v) in [(0x01u64, 65_536u64), (0x06, 262_144), (0x07, 100), (grease, 7)] {
+        for (id, v) in [
+            (0x01u64, 65_536u64),
+            (0x06, 262_144),
+            (0x07, 100),
+            (grease, 7),
+        ] {
             varint::put(&mut settings, id);
             varint::put(&mut settings, v);
         }
@@ -308,7 +327,10 @@ mod tests {
         assert_eq!(spec.control_extra, [ExtraFrame::Grease { len: 2 }]);
         assert_eq!(spec.priority_update.as_deref(), Some("u=0, i"));
         assert_eq!(spec.uni_order.last(), Some(&UniKind::Grease));
-        assert_eq!(spec.pseudo_order, [":method", ":authority", ":scheme", ":path"]);
+        assert_eq!(
+            spec.pseudo_order,
+            [":method", ":authority", ":scheme", ":path"]
+        );
         assert!(spec.huffman);
         assert_eq!(cap.settings_text(), "1=65536,6=262144,7=100,GREASE=7");
     }

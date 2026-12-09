@@ -42,9 +42,18 @@ fn upload() -> Frames {
 fn chrome_like() -> ClientSpec {
     ClientSpec {
         settings: vec![
-            SettingEntry::Known { id: 0x01, value: 65_536 },
-            SettingEntry::Known { id: 0x06, value: 262_144 },
-            SettingEntry::Known { id: 0x07, value: 100 },
+            SettingEntry::Known {
+                id: 0x01,
+                value: 65_536,
+            },
+            SettingEntry::Known {
+                id: 0x06,
+                value: 262_144,
+            },
+            SettingEntry::Known {
+                id: 0x07,
+                value: 100,
+            },
             SettingEntry::Grease { value: 3 },
         ],
         uni_order: vec![
@@ -54,7 +63,9 @@ fn chrome_like() -> ClientSpec {
             UniKind::Grease,
         ],
         control_extra: vec![ExtraFrame::Grease { len: 4 }],
-        pseudo_order: [":method", ":authority", ":scheme", ":path"].map(String::from).to_vec(),
+        pseudo_order: [":method", ":authority", ":scheme", ":path"]
+            .map(String::from)
+            .to_vec(),
         huffman: true,
         priority_update: Some("u=0, i".into()),
     }
@@ -67,9 +78,10 @@ fn h3_origin() -> std::net::SocketAddr {
         while let Some(inc) = ep.accept().await {
             tokio::spawn(async move {
                 let conn = inc.await.expect("handshake");
-                let mut srv = ::h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn))
-                    .await
-                    .expect("h3 server");
+                let mut srv =
+                    ::h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn))
+                        .await
+                        .expect("h3 server");
                 while let Ok(Some(resolver)) = srv.accept().await {
                     tokio::spawn(async move {
                         let (req, mut stream) = resolver.resolve_request().await.expect("request");
@@ -80,7 +92,10 @@ fn h3_origin() -> std::net::SocketAddr {
                         }
                         let tr = stream.recv_trailers().await.expect("trailers");
                         let t = tr
-                            .and_then(|t| t.get("x-trailer").map(|v| v.to_str().unwrap_or("").to_owned()))
+                            .and_then(|t| {
+                                t.get("x-trailer")
+                                    .map(|v| v.to_str().unwrap_or("").to_owned())
+                            })
                             .unwrap_or_else(|| "-".into());
                         let ua = req
                             .headers()
@@ -98,7 +113,10 @@ fn h3_origin() -> std::net::SocketAddr {
                             .await
                             .expect("send response");
                         let body = format!("{} {} {n} {t}", req.method(), req.uri().path());
-                        stream.send_data(Bytes::from(body)).await.expect("send data");
+                        stream
+                            .send_data(Bytes::from(body))
+                            .await
+                            .expect("send data");
                         let mut trailers = HeaderMap::new();
                         trailers.insert("x-done", HeaderValue::from_static("1"));
                         stream.send_trailers(trailers).await.expect("send trailers");
@@ -131,7 +149,9 @@ async fn kage_client_against_h3_server() {
         assert_eq!(collected.trailers().expect("trailers")["x-done"], "1");
         assert_eq!(collected.to_bytes(), "GET /get 0 -");
 
-        let req = Request::post("https://localhost/up").body(upload()).expect("request");
+        let req = Request::post("https://localhost/up")
+            .body(upload())
+            .expect("request");
         let resp = sr.send(req).await.expect("POST");
         let body = resp.into_body().collect().await.expect("body").to_bytes();
         assert_eq!(body, format!("POST /up {BIG} up"));
@@ -144,11 +164,22 @@ async fn h3_client_against_kage_server() {
     let (ep, addr) = common::server_endpoint();
     let (cap_tx, cap_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let conn = ep.accept().await.expect("incoming").await.expect("handshake");
-        let mut sc = h3::accept(conn, h3::default_server_settings()).await.expect("accept");
+        let conn = ep
+            .accept()
+            .await
+            .expect("incoming")
+            .await
+            .expect("handshake");
+        let mut sc = h3::accept(conn, h3::default_server_settings())
+            .await
+            .expect("accept");
         let mut cap = sc.capture();
         tokio::spawn(async move {
-            let c = cap.wait_for(Option::is_some).await.expect("capture").clone();
+            let c = cap
+                .wait_for(Option::is_some)
+                .await
+                .expect("capture")
+                .clone();
             let _ = cap_tx.send(c);
         });
         while let Some(next) = sc.next_request().await {
@@ -166,7 +197,10 @@ async fn h3_client_against_kage_server() {
                 let mut trailers = HeaderMap::new();
                 trailers.insert("x-done", HeaderValue::from_static("1"));
                 let out = Frames(VecDeque::from([
-                    Frame::data(Bytes::from(format!("{} {} {n} {t}", parts.method, parts.uri))),
+                    Frame::data(Bytes::from(format!(
+                        "{} {} {n} {t}",
+                        parts.method, parts.uri
+                    ))),
                     Frame::trailers(trailers),
                 ]));
                 respond
@@ -184,7 +218,11 @@ async fn h3_client_against_kage_server() {
     tokio::spawn(async move { driver.wait_idle().await });
 
     let mut s = sr
-        .send_request(Request::get("https://localhost/a?b=c").body(()).expect("request"))
+        .send_request(
+            Request::get("https://localhost/a?b=c")
+                .body(())
+                .expect("request"),
+        )
         .await
         .expect("send");
     s.finish().await.expect("finish");
@@ -195,13 +233,22 @@ async fn h3_client_against_kage_server() {
         body.extend_from_slice(&d.copy_to_bytes(d.remaining()));
     }
     assert_eq!(body, b"GET https://localhost/a?b=c 0 -");
-    assert_eq!(s.recv_trailers().await.expect("trailers").expect("some")["x-done"], "1");
+    assert_eq!(
+        s.recv_trailers().await.expect("trailers").expect("some")["x-done"],
+        "1"
+    );
 
     let mut s = sr
-        .send_request(Request::post("https://localhost/up").body(()).expect("request"))
+        .send_request(
+            Request::post("https://localhost/up")
+                .body(())
+                .expect("request"),
+        )
         .await
         .expect("send");
-    s.send_data(Bytes::from(vec![1u8; BIG])).await.expect("data");
+    s.send_data(Bytes::from(vec![1u8; BIG]))
+        .await
+        .expect("data");
     let mut t = HeaderMap::new();
     t.insert("x-trailer", HeaderValue::from_static("up"));
     s.send_trailers(t).await.expect("trailers");
@@ -211,13 +258,29 @@ async fn h3_client_against_kage_server() {
     while let Some(mut d) = s.recv_data().await.expect("data") {
         body.extend_from_slice(&d.copy_to_bytes(d.remaining()));
     }
-    assert_eq!(body, format!("POST https://localhost/up {BIG} up").as_bytes());
+    assert_eq!(
+        body,
+        format!("POST https://localhost/up {BIG} up").as_bytes()
+    );
 
-    let cap = cap_rx.await.expect("capture published").expect("capture set");
+    let cap = cap_rx
+        .await
+        .expect("capture published")
+        .expect("capture set");
     let spec = ClientSpec::from_capture(&cap).expect("capture parses");
-    assert!(spec.settings.iter().any(|s| matches!(s, SettingEntry::Grease { .. })));
-    assert!(spec.setting(0x06).is_some(), "h3 advertises MAX_FIELD_SECTION_SIZE: {spec:?}");
-    assert_eq!(cap.first_fields.first().map(String::as_str), Some(":method"));
+    assert!(
+        spec.settings
+            .iter()
+            .any(|s| matches!(s, SettingEntry::Grease { .. }))
+    );
+    assert!(
+        spec.setting(0x06).is_some(),
+        "h3 advertises MAX_FIELD_SECTION_SIZE: {spec:?}"
+    );
+    assert_eq!(
+        cap.first_fields.first().map(String::as_str),
+        Some(":method")
+    );
 }
 
 #[tokio::test]
@@ -226,8 +289,15 @@ async fn server_rejects_authority_smuggling_path_and_accepts_options_star() {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
     let seen_srv = std::sync::Arc::clone(&seen);
     tokio::spawn(async move {
-        let conn = ep.accept().await.expect("incoming").await.expect("handshake");
-        let mut sc = h3::accept(conn, h3::default_server_settings()).await.expect("accept");
+        let conn = ep
+            .accept()
+            .await
+            .expect("incoming")
+            .await
+            .expect("handshake");
+        let mut sc = h3::accept(conn, h3::default_server_settings())
+            .await
+            .expect("accept");
         while let Some(next) = sc.next_request().await {
             let (req, respond) = next.expect("request");
             seen_srv
@@ -235,13 +305,20 @@ async fn server_rejects_authority_smuggling_path_and_accepts_options_star() {
                 .unwrap()
                 .push((req.method().to_string(), req.uri().to_string()));
             let _ = respond
-                .send(Response::builder().status(200).body(Empty::<Bytes>::new()).unwrap())
+                .send(
+                    Response::builder()
+                        .status(200)
+                        .body(Empty::<Bytes>::new())
+                        .unwrap(),
+                )
                 .await;
         }
     });
 
     let conn = common::dial(addr).await;
-    let (sr, driver) = h3::handshake(conn.clone(), &ClientSpec::raw()).await.expect("handshake");
+    let (sr, driver) = h3::handshake(conn.clone(), &ClientSpec::raw())
+        .await
+        .expect("handshake");
     tokio::spawn(driver);
 
     // 1. Send a raw HEADERS frame with `:path = "@evil.example/x"` — server must reject with reset.
@@ -286,7 +363,11 @@ async fn server_rejects_authority_smuggling_path_and_accepts_options_star() {
 
     // Normal GET still works and only OPTIONS * + GET reached handler.
     let resp = sr
-        .send(Request::get("https://localhost/ok").body(Empty::<Bytes>::new()).unwrap())
+        .send(
+            Request::get("https://localhost/ok")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
         .await
         .expect("GET /ok");
     assert_eq!(resp.status(), 200);

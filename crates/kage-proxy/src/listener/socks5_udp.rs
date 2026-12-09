@@ -522,9 +522,7 @@ struct QuicFlowEntry {
 /// Datagram channels of an association's QUIC flows, by `host:port` target.
 type QuicFlows = Arc<Mutex<HashMap<String, QuicFlowEntry>>>;
 
-fn lock_flows(
-    f: &QuicFlows,
-) -> std::sync::MutexGuard<'_, HashMap<String, QuicFlowEntry>> {
+fn lock_flows(f: &QuicFlows) -> std::sync::MutexGuard<'_, HashMap<String, QuicFlowEntry>> {
     f.lock().expect("QUIC flow table lock holders never panic")
 }
 

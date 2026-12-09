@@ -173,7 +173,9 @@ impl Proxy {
         // 4. Connection context.
         let client_conn = Arc::new(ClientConn::new(Some(client)));
         let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
-        conn_ctx.intercept.store(true, std::sync::atomic::Ordering::Relaxed);
+        conn_ctx
+            .intercept
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         for addon in core.addons_snapshot() {
             addon.client_connected(&client_conn);
         }
@@ -183,7 +185,9 @@ impl Proxy {
         };
         run_connect_hooks(&core, &conn_ctx, &authority, connect_url, connect_headers).await;
         conn_ctx.client_conn.set_tls(true);
-        conn_ctx.client_conn.set_negotiated_protocol("h3".to_owned());
+        conn_ctx
+            .client_conn
+            .set_negotiated_protocol("h3".to_owned());
         #[cfg(feature = "browser-fingerprint")]
         crate::fingerprint::quic::capture_client(&conn_ctx, &initial, &authority);
 
@@ -414,9 +418,11 @@ impl ProxyCore {
 
 /// The HTTP/3 connection start sent upstream: the client's own when mirroring, else plain.
 pub(crate) fn upstream_spec(
-    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] conn_ctx: &ConnContext,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
-    capture: Option<&h3::ClientH3Capture>,
+    conn_ctx: &ConnContext,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] capture: Option<
+        &h3::ClientH3Capture,
+    >,
 ) -> h3::ClientSpec {
     #[cfg(feature = "browser-fingerprint")]
     if crate::fingerprint::enabled() {
@@ -509,7 +515,9 @@ pub(crate) async fn h3_upstream(
             h3_handshake(&core, &ctx, &authority, conn, &spec).await
         })
     });
-    Ok(UpstreamTransport::H3(Arc::new(H3Upstream::new(sender, dial))))
+    Ok(UpstreamTransport::H3(Arc::new(H3Upstream::new(
+        sender, dial,
+    ))))
 }
 
 async fn h3_handshake(
@@ -578,7 +586,9 @@ pub(crate) async fn tcp_upstream(
                 hyper_h2(&core, &ctx, io).await
             })
         });
-        return Ok(UpstreamTransport::MitmH2(Arc::new(H2Upstream::new(sender, dial))));
+        return Ok(UpstreamTransport::MitmH2(Arc::new(H2Upstream::new(
+            sender, dial,
+        ))));
     }
     let (sender, conn) = hyper::client::conn::http1::Builder::new()
         .title_case_headers(true)
@@ -649,16 +659,20 @@ async fn tcp_upstream_tls(
     };
     #[cfg(feature = "browser-fingerprint")]
     let mirrored = match crate::fingerprint::quic::tcp_mirror_spec(conn_ctx) {
-        Some(spec) => match crate::fingerprint::tls::connect(tcp, &spec, &host, &alpn, core.ssl_insecure).await {
-            Ok(tls) => {
-                let negotiated = tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
-                Ok((Box::new(tls) as crate::upstream::BoxUpstreamIo, negotiated))
+        Some(spec) => {
+            match crate::fingerprint::tls::connect(tcp, &spec, &host, &alpn, core.ssl_insecure)
+                .await
+            {
+                Ok(tls) => {
+                    let negotiated = tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
+                    Ok((Box::new(tls) as crate::upstream::BoxUpstreamIo, negotiated))
+                }
+                Err(err) => {
+                    debug!("mirrored upstream TLS failed, retrying with rustls: {err}");
+                    Err(core.dial(proxy_url, authority).await?)
+                }
             }
-            Err(err) => {
-                debug!("mirrored upstream TLS failed, retrying with rustls: {err}");
-                Err(core.dial(proxy_url, authority).await?)
-            }
-        },
+        }
         None => Err(tcp),
     };
     #[cfg(not(feature = "browser-fingerprint"))]

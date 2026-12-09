@@ -12,9 +12,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::endpoint::Endpoint;
 use crate::frame::{self, Frame};
-use crate::http1::{
-    ReadError, ResponseReader, decode_body_capped, read_response, split_message,
-};
+use crate::http1::{ReadError, ResponseReader, decode_body_capped, read_response, split_message};
 use crate::{Resolve, WireError, hpack};
 
 /// Our HTTP/2 receive window (stream and connection).
@@ -192,7 +190,10 @@ async fn h3_exchange(
         .map_err(h3_err)?;
     tokio::spawn(driver);
     let mut stream = sender.open_raw().await.map_err(h3_err)?;
-    let mut out = h3::frame::frame(h3::frame::HEADERS, &kage_quic::qpack::encode_literal(fields));
+    let mut out = h3::frame::frame(
+        h3::frame::HEADERS,
+        &kage_quic::qpack::encode_literal(fields),
+    );
     if !body.is_empty() {
         out.extend_from_slice(&h3::frame::header(h3::frame::DATA, body.len()));
         out.extend_from_slice(body);
@@ -238,8 +239,8 @@ pub async fn tls_rustls(
     let cfg =
         kage_engine::build_upstream_tls_config(!verify, alpn.iter().map(|p| p.to_vec()).collect())
             .map_err(|e| WireError::Tls(e.to_string()))?;
-    let name =
-        kage_engine::server_name_for_upstream("", host).map_err(|e| WireError::Tls(e.to_string()))?;
+    let name = kage_engine::server_name_for_upstream("", host)
+        .map_err(|e| WireError::Tls(e.to_string()))?;
     let stream = TlsConnector::from(Arc::new(cfg))
         .connect(name, io)
         .await
@@ -394,7 +395,9 @@ async fn h2_exchange(
         // before deciding whether the send windows allow more body bytes.
         loop {
             if frame::next_len(&buf).is_some_and(|n| n > 16_384) {
-                return Err(WireError::Protocol("frame exceeds max frame size".to_owned()));
+                return Err(WireError::Protocol(
+                    "frame exceeds max frame size".to_owned(),
+                ));
             }
             let Some(f) = frame::parse(&mut buf) else {
                 break;
@@ -557,10 +560,9 @@ fn h2_frame(
             }
         }
         frame::GOAWAY if !st.complete => {
-            let last = f
-                .payload
-                .get(..4)
-                .map_or(0, |p| u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff);
+            let last = f.payload.get(..4).map_or(0, |p| {
+                u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff
+            });
             let code = f
                 .payload
                 .get(4..8)
@@ -593,7 +595,9 @@ fn h2_block(
             if too_large {
                 return;
             }
-            decoded_bytes = decoded_bytes.saturating_add(n.len()).saturating_add(v.len());
+            decoded_bytes = decoded_bytes
+                .saturating_add(n.len())
+                .saturating_add(v.len());
             if decoded_bytes > H2_MAX_HEADER_BLOCK {
                 too_large = true;
                 return;

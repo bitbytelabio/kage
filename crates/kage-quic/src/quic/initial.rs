@@ -301,7 +301,8 @@ impl InitialParser {
             self.contiguous.extend_from_slice(&data[skip..]);
         }
         let have = self.contiguous.len() as u64;
-        self.chunks.retain(|off, data| *off + data.len() as u64 > have);
+        self.chunks
+            .retain(|off, data| *off + data.len() as u64 > have);
     }
 
     fn status(&mut self) -> InitialStatus {
@@ -317,7 +318,10 @@ impl InitialParser {
             return InitialStatus::NeedMore;
         }
         self.done = true;
-        let started = self.started.as_ref().expect("started before any CRYPTO data");
+        let started = self
+            .started
+            .as_ref()
+            .expect("started before any CRYPTO data");
         InitialStatus::Complete(ClientInitial {
             version: started.version,
             dcid: started.dcid.clone(),

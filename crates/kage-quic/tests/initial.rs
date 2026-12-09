@@ -31,9 +31,12 @@ async fn multi_datagram_post_quantum_hello() {
     // quinn + rustls offer X25519MLKEM768 first: the ClientHello spans two Initial datagrams.
     let (tx, mut rx) = mpsc::unbounded_channel::<Bytes>();
     let local: SocketAddr = "127.0.0.1:40000".parse().expect("addr");
-    let (sock, _inbound) = quic::virtual_socket(local, Arc::new(move |_, b| {
-        let _ = tx.send(b);
-    }));
+    let (sock, _inbound) = quic::virtual_socket(
+        local,
+        Arc::new(move |_, b| {
+            let _ = tx.send(b);
+        }),
+    );
     let ep = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
@@ -60,7 +63,10 @@ async fn multi_datagram_post_quantum_hello() {
             InitialStatus::NotQuic => panic!("quinn's Initial must parse"),
         }
     };
-    assert!(fed >= 2, "an ML-KEM key share needs more than one datagram, got {fed}");
+    assert!(
+        fed >= 2,
+        "an ML-KEM key share needs more than one datagram, got {fed}"
+    );
     assert_eq!(ci.client_hello[0], 0x01);
     assert!(ci.client_hello.len() > 1200);
     let sni = b"example.com";

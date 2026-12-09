@@ -33,17 +33,17 @@ pub(crate) async fn send_request(
             });
         }
     };
-    let (response, stream) = match sender.send_request(Request::from_parts(parts, ()), end_of_stream)
-    {
-        Ok(pair) => pair,
-        Err(e) => {
-            return Err(SendFailure {
-                unprocessed: e.is_go_away() || e.is_io(),
-                err: map_h2_error(&e),
-                unsent_req: None,
-            });
-        }
-    };
+    let (response, stream) =
+        match sender.send_request(Request::from_parts(parts, ()), end_of_stream) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return Err(SendFailure {
+                    unprocessed: e.is_go_away() || e.is_io(),
+                    err: map_h2_error(&e),
+                    unsent_req: None,
+                });
+            }
+        };
     if !end_of_stream {
         tokio::spawn(pipe_body(body, stream));
     }

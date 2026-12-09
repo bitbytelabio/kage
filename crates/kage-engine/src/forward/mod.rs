@@ -11,9 +11,7 @@ pub(crate) use body::{HttpBody, RecvBody, empty_body, full_body};
 pub(crate) use mitm::{UpstreamTarget, handle_https_mitm, hyper_h2, spawn_upstream_conn};
 #[cfg(feature = "browser-fingerprint")]
 pub(crate) use request::SendFailure;
-pub(crate) use response::{
-    build_client_response, empty_response, proxy_auth_required_response,
-};
+pub(crate) use response::{build_client_response, empty_response, proxy_auth_required_response};
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -45,9 +43,7 @@ use hooks::{
 use request::{
     build_flow_request, build_outgoing_request, send_on_transport, send_separate_upstream,
 };
-use response::{
-    is_upstream_close, strip_connection_close_header,
-};
+use response::{is_upstream_close, strip_connection_close_header};
 
 /// Shared proxy state passed into MITM / forward handlers.
 pub(crate) struct ProxyCore {
@@ -74,8 +70,13 @@ impl ProxyCore {
         match &self.scope_gate {
             None => crate::upstream::dial_upstream(proxy_url, target_addr, self.ssl_insecure).await,
             Some(gate) => {
-                crate::upstream::dial_gated(gate.as_ref(), proxy_url, target_addr, self.ssl_insecure)
-                    .await
+                crate::upstream::dial_gated(
+                    gate.as_ref(),
+                    proxy_url,
+                    target_addr,
+                    self.ssl_insecure,
+                )
+                .await
             }
         }
     }
@@ -171,8 +172,9 @@ impl UpstreamTransport {
 }
 
 /// Dials a fresh HTTP/3 upstream connection.
-pub(crate) type H3DialFn =
-    Arc<dyn Fn() -> BoxFuture<'static, Result<kage_quic::h3::SendRequest, ProxyError>> + Send + Sync>;
+pub(crate) type H3DialFn = Arc<
+    dyn Fn() -> BoxFuture<'static, Result<kage_quic::h3::SendRequest, ProxyError>> + Send + Sync,
+>;
 
 /// An HTTP/3 upstream: the live sender plus how to dial another one.
 pub(crate) struct H3Upstream {
@@ -246,9 +248,10 @@ impl<S: Clone> H2Upstream<S> {
 
 /// Dials a fresh HTTP/1.1 upstream connection for the same client connection.
 pub(crate) type H1DialFn = Arc<
-    dyn Fn()
-            -> BoxFuture<'static, Result<hyper::client::conn::http1::SendRequest<HttpBody>, ProxyError>>
-        + Send
+    dyn Fn() -> BoxFuture<
+            'static,
+            Result<hyper::client::conn::http1::SendRequest<HttpBody>, ProxyError>,
+        > + Send
         + Sync,
 >;
 
@@ -374,8 +377,7 @@ pub(crate) async fn forward_flow(
         .as_ref()
         .filter(|t| !t.is_empty())
         .map(Headers::to_http_headers);
-    let (outgoing_body, replay): (HttpBody, Option<Bytes>) = if let Some(mut s) = req_body_stream
-    {
+    let (outgoing_body, replay): (HttpBody, Option<Bytes>) = if let Some(mut s) = req_body_stream {
         for addon in &addons {
             s = addon.stream_request_modifier(&flow, s);
         }
