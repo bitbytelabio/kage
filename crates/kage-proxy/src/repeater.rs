@@ -1014,10 +1014,13 @@ impl Traffic {
             if scheme != "https" {
                 return Err(InvalidReplay::Http3NeedsHttps.into());
             }
-            let (fields, _) = kage_wire::h1_to_h2_fields(&wire.bytes, &scheme, &authority)
+            let (mut fields, _) = kage_wire::h1_to_h2_fields(&wire.bytes, &scheme, &authority)
                 .map_err(|e| InvalidReplay::RawRequest {
                     reason: e.to_string(),
                 })?;
+            if req.raw.is_none() {
+                normalize_multiplexed_fields(&mut fields);
+            }
             let (outcome, ja4) = match &fp {
                 Some(fp) => {
                     if upstream.is_some() {
@@ -1113,10 +1116,13 @@ impl Traffic {
         };
 
         let outcome = if h2 {
-            let (fields, _) = kage_wire::h1_to_h2_fields(&wire.bytes, &scheme, &authority)
+            let (mut fields, _) = kage_wire::h1_to_h2_fields(&wire.bytes, &scheme, &authority)
                 .map_err(|e| InvalidReplay::RawRequest {
                     reason: e.to_string(),
                 })?;
+            if req.raw.is_none() {
+                normalize_multiplexed_fields(&mut fields);
+            }
             let (status, headers, data, truncated) = match &fp {
                 Some(fp) => fp_h2_send(io, fp, &fields, body, remaining())
                     .await
@@ -1401,6 +1407,23 @@ fn build_wire_request(
         bytes,
         head_end,
     })
+}
+
+/// Normalizes structured (non-raw) HTTP/2 and HTTP/3 request headers per RFC 9113 §8.2 /
+/// RFC 9114 §4.2: lowercase field names and drop connection-specific headers.
+fn normalize_multiplexed_fields(fields: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+    fields.retain_mut(|(name, value)| {
+        name.make_ascii_lowercase();
+        match name.as_slice() {
+            b"connection"
+            | b"keep-alive"
+            | b"proxy-connection"
+            | b"transfer-encoding"
+            | b"upgrade" => false,
+            b"te" => value.eq_ignore_ascii_case(b"trailers"),
+            _ => true,
+        }
+    });
 }
 
 /// The fingerprint of browser profile `id`.

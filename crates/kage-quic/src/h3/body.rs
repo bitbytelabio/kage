@@ -82,8 +82,10 @@ async fn pump(
                 let section = decoder.decode(stream_id, &block).await?;
                 let trailers = fields_to_headers(&section.fields)?;
                 let _ = tx.send(Ok(Frame::trailers(trailers))).await;
-                // RFC 9114 §4.1: no DATA, HEADERS, or control frames may follow trailers.
-                while let Some((next_ty, next_len)) = reader.frame_header().await? {
+                // RFC 9114 §4.1: reject any forbidden frame already buffered after trailers
+                // without blocking on QUIC FIN (some H3 clients, e.g. `h3::client`'s
+                // `send_trailers`, wait for the response before finishing the send stream).
+                while let Some((next_ty, next_len)) = reader.try_buffered_frame_header() {
                     if matches!(
                         next_ty,
                         frame::DATA
@@ -99,7 +101,9 @@ async fn pump(
                             format!("frame 0x{next_ty:x} after trailers"),
                         ));
                     }
-                    reader.skip(next_len).await?;
+                    if !reader.try_skip_buffered(next_len) {
+                        break;
+                    }
                 }
                 return Ok(());
             }

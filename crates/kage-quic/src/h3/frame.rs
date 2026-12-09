@@ -144,6 +144,29 @@ impl StreamReader {
         Ok(())
     }
 
+    /// Peeks and consumes a frame header from already-buffered bytes without awaiting more I/O.
+    pub(crate) fn try_buffered_frame_header(&mut self) -> Option<(u64, u64)> {
+        let mut p = &self.buf[..];
+        let ty = varint::take(&mut p)?;
+        let len = varint::take(&mut p)?;
+        let used = self.buf.len() - p.len();
+        self.buf.advance(used);
+        Some((ty, len))
+    }
+
+    /// Consumes `n` already-buffered bytes without awaiting more I/O; returns `false` if fewer
+    /// bytes are buffered.
+    pub(crate) fn try_skip_buffered(&mut self, n: u64) -> bool {
+        let Ok(n) = usize::try_from(n) else {
+            return false;
+        };
+        if self.buf.len() < n {
+            return false;
+        }
+        self.buf.advance(n);
+        true
+    }
+
     /// Up to `max` raw bytes (buffered first); `None` at end of stream.
     pub(crate) async fn raw(&mut self, max: usize) -> Result<Option<Bytes>, H3Error> {
         if self.buf.is_empty() && !self.fill().await? {

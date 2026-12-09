@@ -119,7 +119,7 @@ async fn send_h3_round_trip() {
     let conn = kage_wire::dial_quic(&ep, None, None, false, T)
         .await
         .expect("dial quic");
-    let raw = b"POST /x?y=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Kage: 1\r\n\r\nbody";
+    let raw = b"POST /x?y=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nx-kage: 1\r\n\r\nbody";
     let (fields, body) = kage_wire::h1_to_h2_fields(raw, "https", "127.0.0.1").expect("fields");
     let resp = kage_wire::send_h3(conn, &fields, &body, T, 1 << 20)
         .await
