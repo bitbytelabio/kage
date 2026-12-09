@@ -250,6 +250,27 @@ impl Traffic {
         if !o.is_empty() {
             add("origin=?", vec![Box::new(o.to_owned())]);
         }
+        let he = f.host_exact.trim();
+        if !he.is_empty() {
+            add("host=?", vec![Box::new(he.to_owned())]);
+        }
+        if !f.template.is_empty() {
+            if f.template == "/" {
+                add("(url_template='/' OR url_template='')", Vec::new());
+            } else {
+                add("url_template=?", vec![Box::new(f.template.clone())]);
+            }
+        }
+        if !f.template_prefix.is_empty() {
+            let n = f.template_prefix.chars().count() as i64;
+            add(
+                "substr(url_template,1,?)=?",
+                vec![Box::new(n), Box::new(f.template_prefix.clone())],
+            );
+        }
+        if f.exclude_probes {
+            add("origin NOT IN ('intruder','authz')", Vec::new());
+        }
         if f.resp_min >= 0 {
             add("resp_len>=?", vec![Box::new(f.resp_min)]);
         }

@@ -3153,6 +3153,74 @@ fn sitemap_builds_tree() {
 }
 
 #[test]
+fn page_filters_select_site_map_nodes() {
+    let tmp = TempDir::new("sitemap-page");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    for (url, origin) in [
+        ("https://h/users/1", ""),
+        ("https://h/users/2", ""),
+        ("https://h/users", ""),
+        ("https://h/v1/users/9", ""),
+        ("https://sub.h/users/5", ""),
+        ("https://h/users/3", "intruder"),
+    ] {
+        tr.record_raw(RawExchange {
+            method: "GET".into(),
+            url: url.into(),
+            origin: origin.into(),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    }
+    let total = |q: PageQuery| tr.page(&q, 0, 50).expect("page").1;
+    assert_eq!(
+        total(PageQuery {
+            host_exact: "h".into(),
+            exclude_probes: true,
+            ..PageQuery::default()
+        }),
+        4,
+        "exact host leaves out sub.h and the intruder probe"
+    );
+    assert_eq!(
+        total(PageQuery {
+            host_exact: "h".into(),
+            template: "/users/{id}".into(),
+            exclude_probes: true,
+            ..PageQuery::default()
+        }),
+        2
+    );
+    assert_eq!(
+        total(PageQuery {
+            host_exact: "h".into(),
+            template: "/users/{id}".into(),
+            ..PageQuery::default()
+        }),
+        3
+    );
+    assert_eq!(
+        total(PageQuery {
+            host_exact: "h".into(),
+            template_prefix: "/users/".into(),
+            exclude_probes: true,
+            ..PageQuery::default()
+        }),
+        2,
+        "prefix leaves out /users and /v1/users/{{id}}"
+    );
+    assert_eq!(
+        total(PageQuery {
+            host_exact: "h".into(),
+            template: "/users".into(),
+            ..PageQuery::default()
+        }),
+        1
+    );
+    tr.close().expect("close");
+}
+
+#[test]
 fn scan_view_decodes_and_finds_probe_carriers() {
     let tmp = TempDir::new("scan-view");
     let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");

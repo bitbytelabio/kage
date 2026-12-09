@@ -136,6 +136,14 @@ pub struct PageQuery {
     pub rewritten: String,
     /// Exact `origin` filter; empty matches every origin.
     pub origin: String,
+    /// Exact host; empty matches every host.
+    pub host_exact: String,
+    /// Exact URL template ("/" also matches an empty template); empty matches every template.
+    pub template: String,
+    /// Literal URL-template prefix (no wildcards); empty matches every template.
+    pub template_prefix: String,
+    /// Leaves out intruder and authorization-matrix probes, as the site map does.
+    pub exclude_probes: bool,
     pub resp_min: i64,
     pub resp_max: i64,
     pub sort: String,
@@ -155,6 +163,10 @@ impl Default for PageQuery {
             status: String::new(),
             rewritten: String::new(),
             origin: String::new(),
+            host_exact: String::new(),
+            template: String::new(),
+            template_prefix: String::new(),
+            exclude_probes: false,
             resp_min: -1,
             resp_max: -1,
             sort: String::new(),
