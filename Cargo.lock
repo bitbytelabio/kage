@@ -2227,6 +2227,7 @@ name = "kage-scan"
 version = "0.1.0"
 dependencies = [
  "kage-hook",
+ "regex",
  "rhai",
  "serde",
  "serde_json",

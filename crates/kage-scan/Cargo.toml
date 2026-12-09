@@ -13,5 +13,8 @@ rhai = { workspace = true, features = ["std", "sync", "no_module", "no_time"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
+[dev-dependencies]
+regex = { workspace = true }
+
 [lints]
 workspace = true

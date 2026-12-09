@@ -34,10 +34,13 @@
 //! Every run is bounded: 100 000 operations, 32 call levels, 8 MiB per string, 10 000 array
 //! items, 1 000 map entries and 256 variables.
 //!
-//! Built-in scripts (`scripts/*.rhai`) cover leaked secrets (AWS, GCP, private keys,
-//! high-entropy assignments, JWTs), reflected or `null` CORS origins with credentials, session
-//! cookies without `Secure`/`HttpOnly`, HTML without a CSP, source maps, stack traces and GraphQL
-//! introspection. [`Scanner::with_dir`] adds operator scripts and lets them replace built-ins.
+//! Built-in scripts (`scripts/*.rhai`) cover security headers and CSP, CORS, cookies,
+//! transport and authentication, caching, content type and charset, HTML (mixed content,
+//! third-party scripts and SRI, forms and CSRF, tabnabbing), parameter reflection and redirects,
+//! information disclosure (errors, stack traces, IPs, emails, cards, hashes, comments, banners,
+//! exposed files and panels, cloud endpoints, takeover fingerprints), DOM sinks, serialized
+//! objects, GraphQL, and leaked secrets (vendor tokens, connection strings, keyword proximity).
+//! [`Scanner::with_dir`] adds operator scripts and lets them replace built-ins.
 
 #![forbid(unsafe_code)]
 
@@ -62,12 +65,22 @@ const MAX_ID: usize = 64;
 
 /// Built-in scripts, by id.
 const BUILTIN: &[(&str, &str)] = &[
+    ("banners", include_str!("../scripts/banners.rhai")),
+    ("cache", include_str!("../scripts/cache.rhai")),
+    ("content", include_str!("../scripts/content.rhai")),
     ("cookies", include_str!("../scripts/cookies.rhai")),
     ("cors", include_str!("../scripts/cors.rhai")),
     ("disclosure", include_str!("../scripts/disclosure.rhai")),
+    ("dom", include_str!("../scripts/dom.rhai")),
+    ("exposure", include_str!("../scripts/exposure.rhai")),
     ("graphql", include_str!("../scripts/graphql.rhai")),
     ("headers", include_str!("../scripts/headers.rhai")),
+    ("html", include_str!("../scripts/html.rhai")),
+    ("reflection", include_str!("../scripts/reflection.rhai")),
     ("secrets", include_str!("../scripts/secrets.rhai")),
+    ("secrets_keyword", include_str!("../scripts/secrets_keyword.rhai")),
+    ("serialization", include_str!("../scripts/serialization.rhai")),
+    ("url", include_str!("../scripts/url.rhai")),
 ];
 
 /// One recorded exchange; bodies are already content-decoded.
@@ -907,7 +920,7 @@ mod tests {
     #[test]
     fn weak_session_cookie() {
         let i = input(
-            "HTTP 200\nSet-Cookie: SESSIONID=abc; Path=/; HttpOnly\n",
+            "HTTP 200\nSet-Cookie: SESSIONID=abc; Path=/; HttpOnly; SameSite=Lax\n",
             b"",
         );
         let hits = passive_scan(&i);
@@ -916,9 +929,12 @@ mod tests {
         assert_eq!(hits[0].dedup_key, "SESSIONID");
         assert_eq!(hits[0].title, "Session cookie SESSIONID without Secure");
         assert_eq!(hits[0].evidence, "Set-Cookie: SESSIONID=…; missing Secure");
-        let ok = input("HTTP 200\nSet-Cookie: sid=abc; Secure; HttpOnly\n", b"");
+        let ok = input(
+            "HTTP 200\nSet-Cookie: sid=abc; Secure; HttpOnly; SameSite=Lax\n",
+            b"",
+        );
         assert!(rules(&ok).is_empty());
-        let mut http = input("HTTP 200\nSet-Cookie: sid=abc\n", b"");
+        let mut http = input("HTTP 200\nSet-Cookie: sid=abc; SameSite=Lax\n", b"");
         http.url = "http://app.test/";
         assert!(rules(&http).is_empty());
     }
@@ -927,9 +943,9 @@ mod tests {
     fn html_without_csp() {
         let mut i = input("HTTP 200\nContent-Type: text/html\n", b"<html></html>");
         i.content_type = "text/html; charset=utf-8";
-        assert_eq!(rules(&i), ["headers.no_csp"]);
+        assert!(has(&i, "headers.no_csp"));
         i.resp_head = "HTTP 200\nContent-Security-Policy: default-src 'self'\n";
-        assert!(rules(&i).is_empty());
+        assert!(!has(&i, "headers.no_csp"));
     }
 
     #[test]
@@ -966,17 +982,480 @@ mod tests {
         assert!(rules(&i).is_empty());
     }
 
+    fn has(i: &ScanInput<'_>, rule: &str) -> bool {
+        rules(i).iter().any(|r| r == rule)
+    }
+
+    fn html<'a>(head: &'a str, body: &'a [u8]) -> ScanInput<'a> {
+        let mut i = input(head, body);
+        i.content_type = "text/html; charset=utf-8";
+        i
+    }
+
+    const H: &str = "HTTP 200\nContent-Type: text/html; charset=utf-8\n";
+
+    #[test]
+    fn headers_rules() {
+        let i = html(H, b"<html></html>");
+        for rule in [
+            "headers.clickjacking",
+            "headers.hsts",
+            "headers.no_xcto",
+            "headers.no_permissions_policy",
+        ] {
+            assert!(has(&i, rule), "{rule}");
+        }
+        let weak = "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy: script-src 'self' 'unsafe-inline'\n";
+        assert!(has(&html(weak, b"<html></html>"), "headers.csp_weak"));
+        let nonce = "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy: script-src 'self' 'unsafe-inline' 'nonce-abc'\n";
+        assert!(!has(&html(nonce, b"<html></html>"), "headers.csp_weak"));
+        let referrer = "HTTP 200\nContent-Type: text/html; charset=utf-8\nReferrer-Policy: unsafe-url\n";
+        assert!(has(
+            &html(referrer, b"<html></html>"),
+            "headers.referrer_policy_unsafe"
+        ));
+        let mut i = html(H, b"<html></html>");
+        i.url = "http://app.test/";
+        assert!(has(&i, "tls.unencrypted"));
+        i.url = "http://localhost/";
+        assert!(!has(&i, "tls.unencrypted"));
+        let xfo = "HTTP 200\nContent-Type: text/html; charset=utf-8\nX-Frame-Options: DENY\n";
+        assert!(!has(&html(xfo, b"<html></html>"), "headers.clickjacking"));
+        let hsts = "HTTP 200\nContent-Type: text/html; charset=utf-8\nStrict-Transport-Security: max-age=31536000\n";
+        assert!(!has(&html(hsts, b"<html></html>"), "headers.hsts"));
+    }
+
+    #[test]
+    fn cors_rules() {
+        let both = "HTTP 200\nAccess-Control-Allow-Origin: *\nAccess-Control-Allow-Credentials: true\n";
+        assert!(has(&input(both, b""), "cors.wildcard_credentials"));
+        let mut i = input("HTTP 200\nAccess-Control-Allow-Origin: *\n", b"{}");
+        assert!(has(&i, "cors.wildcard"));
+        i.content_type = "application/javascript";
+        assert!(!has(&i, "cors.wildcard"));
+        let plain = "HTTP 200\nAccess-Control-Allow-Origin: http://app.test\nAccess-Control-Allow-Credentials: true\n";
+        assert!(has(&input(plain, b""), "cors.unencrypted_origin"));
+    }
+
+    #[test]
+    fn cookies_rules() {
+        let i = input("HTTP 200\nSet-Cookie: sessionid=abc; Secure; HttpOnly\n", b"");
+        assert!(has(&i, "cookie.no_samesite"));
+        let strict = "HTTP 200\nSet-Cookie: sessionid=abc; Secure; HttpOnly; SameSite=Strict\n";
+        assert!(!has(&input(strict, b""), "cookie.no_samesite"));
+        let mut i = input("HTTP 200\nSet-Cookie: pref=1; Domain=.app.test\n", b"");
+        i.url = "https://www.app.test/x";
+        assert!(has(&i, "cookie.parent_domain"));
+        let dup = "HTTP 200\nSet-Cookie: a=1\nSet-Cookie: a=2\n";
+        assert!(has(&input(dup, b""), "cookie.duplicate"));
+        let persistent =
+            "HTTP 200\nSet-Cookie: sid=abc; Secure; HttpOnly; SameSite=Lax; Max-Age=3600\n";
+        assert!(has(&input(persistent, b""), "cookie.persistent_session"));
+        let expired = "HTTP 200\nSet-Cookie: sid=abc; Secure; HttpOnly; SameSite=Lax; Max-Age=0\n";
+        assert!(!has(&input(expired, b""), "cookie.persistent_session"));
+        let shiro = "HTTP 200\nSet-Cookie: rememberMe=deleteMe; Path=/\n";
+        assert!(has(&input(shiro, b""), "cookie.shiro_remember_me"));
+    }
+
+    #[test]
+    fn disclosure_rules() {
+        let cases: [(&[u8], &str); 9] = [
+            (
+                b"You have an error in your SQL syntax; check the manual",
+                "disclosure.sql_error",
+            ),
+            (b"<title>Werkzeug Debugger</title>", "disclosure.debug_page"),
+            (
+                b"failed to open stream: No such file or directory",
+                "disclosure.file_error",
+            ),
+            (b"backend at 10.0.12.7:8080", "disclosure.private_ip"),
+            (b"contact admin@corp-mail.io", "disclosure.email"),
+            (b"card 4111111111111111 ok", "disclosure.credit_card"),
+            (
+                b"$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy",
+                "disclosure.hash",
+            ),
+            (b"goroutine 1 [running]:", "disclosure.stack_trace"),
+            (b"hello", ""),
+        ];
+        for (body, rule) in cases {
+            if !rule.is_empty() {
+                assert!(has(&input(HEAD, body), rule), "{rule}");
+            }
+        }
+        assert!(!has(&input(HEAD, b"version 1.10.0.12.7"), "disclosure.private_ip"));
+        assert!(!has(&input(HEAD, b"logo@2x.png"), "disclosure.email"));
+        assert!(!has(&input(HEAD, b"card 4111111111111112 ok"), "disclosure.credit_card"));
+        assert!(has(
+            &html(H, b"<html><!-- TODO remove admin password --></html>"),
+            "disclosure.suspicious_comment"
+        ));
+        assert!(has(
+            &html(H, b"<title>Index of /backup</title>"),
+            "disclosure.directory_listing"
+        ));
+        let mut robots = input(HEAD, b"User-agent: *\nDisallow: /admin\n");
+        robots.url = "https://app.test/robots.txt";
+        robots.content_type = "text/plain";
+        assert!(has(&robots, "disclosure.robots_txt"));
+        let mut js = input(HEAD, b"console.log('login', user, password);");
+        js.content_type = "application/javascript";
+        assert!(has(&js, "disclosure.password_in_js_log"));
+    }
+
+    #[test]
+    fn secrets_rules() {
+        assert!(has(
+            &input(HEAD, b"ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"),
+            "secret.token"
+        ));
+        assert!(has(
+            &input(HEAD, b"mongodb+srv://admin:S3cr3tPass@cluster0.db.net/x"),
+            "secret.connection_string"
+        ));
+        assert!(!has(
+            &input(HEAD, b"postgres://user:password@db"),
+            "secret.connection_string"
+        ));
+        assert!(has(
+            &input(
+                HEAD,
+                b"aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+            ),
+            "secret.aws_secret"
+        ));
+        assert!(has(&input(HEAD, b"ABIAABCDEFGHIJKLMNOP"), "secret.aws_key"));
+        assert!(has(
+            &input(HEAD, b"-----BEGIN PGP PRIVATE KEY BLOCK-----"),
+            "secret.private_key"
+        ));
+    }
+
+    #[test]
+    fn secrets_keyword_rules() {
+        let body = br#"adobe_key = "0123456789abcdef0123456789abcdef""#;
+        assert!(has(&input(HEAD, body), "secret.keyword"));
+    }
+
+    #[test]
+    fn keyword_chunks_compile() {
+        let scripts = builtin_scripts();
+        let ast = &scripts["secrets_keyword"];
+        let chunks = ENGINE
+            .call_fn::<Array>(&mut Scope::new(), ast, "chunks", ())
+            .expect("chunks()");
+        assert!(!chunks.is_empty());
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let map = chunk.cast::<Map>();
+            let re = map
+                .get("re")
+                .and_then(|v| v.clone().into_string().ok())
+                .expect("re");
+            let names = map
+                .get("names")
+                .and_then(|v| v.clone().try_cast::<Array>())
+                .expect("names");
+            assert!(re.len() <= 1024, "chunk {index}: {} bytes", re.len());
+            let compiled = regex::RegexBuilder::new(&re)
+                .size_limit(1 << 20)
+                .build()
+                .unwrap_or_else(|e| panic!("chunk {index}: {e}"));
+            assert_eq!(compiled.captures_len(), names.len() + 1, "chunk {index}");
+        }
+    }
+
+    #[test]
+    fn graphql_rules() {
+        let mut i = input(
+            HEAD,
+            br#"{"errors":[{"message":"Cannot query field \"usr\" on type \"Query\". Did you mean \"user\"?"}]}"#,
+        );
+        i.url = "https://app.test/graphql";
+        i.req_body = br#"{"query":"{ usr }"}"#;
+        assert!(has(&i, "graphql.suggestions"));
+        let mut i = input(HEAD, br#"{"data":{"me":{"id":"1"}}}"#);
+        i.url = "https://app.test/graphql?query=%7B%20me%20%7B%20id%20%7D%20%7D";
+        assert!(has(&i, "graphql.get_query"));
+    }
+
+    #[test]
+    fn html_rules() {
+        let cases: [(&[u8], &str); 7] = [
+            (
+                b"<script src=\"http://cdn.test/a.js\"></script>",
+                "html.mixed_content",
+            ),
+            (
+                b"<script src=\"https://cdn.other.test/a.js\"></script>",
+                "html.cross_domain_script",
+            ),
+            (
+                b"<link rel=\"stylesheet\" href=\"https://cdn.other.test/a.css\">",
+                "html.sri_missing",
+            ),
+            (
+                b"<script src=\"https://cdn.polyfill.io/v3/polyfill.min.js\"></script>",
+                "html.malicious_script",
+            ),
+            (
+                b"<a href=\"https://other.test/\" target=\"_blank\" rel=\"opener\">x</a>",
+                "html.reverse_tabnabbing",
+            ),
+            (
+                b"<form method=\"post\" action=\"/save\"><input name=\"title\"></form>",
+                "html.form_no_csrf",
+            ),
+            (
+                b"<form method=\"post\" action=\"http://app.test/save\"><input name=\"q\"></form>",
+                "html.form_https_to_http",
+            ),
+        ];
+        for (body, rule) in cases {
+            assert!(has(&html(H, body), rule), "{rule}");
+        }
+        let sri = b"<script src=\"https://cdn.other.test/a.js\" integrity=\"sha384-x\"></script>";
+        assert!(!has(&html(H, sri), "html.cross_domain_script"));
+        let csrf = b"<form method=\"post\" action=\"/save\"><input type=\"hidden\" name=\"csrf_token\" value=\"x\"><input name=\"title\"></form>";
+        assert!(!has(&html(H, csrf), "html.form_no_csrf"));
+        let mut login = html(
+            H,
+            b"<form method=\"post\" action=\"/login\"><input type=\"password\" name=\"p\"></form>",
+        );
+        login.url = "http://app.test/login";
+        assert!(has(&login, "html.password_cleartext"));
+        assert!(has(
+            &html(H, b"<input type=\"file\" name=\"doc\">"),
+            "html.file_upload"
+        ));
+    }
+
+    #[test]
+    fn dom_rules() {
+        let mut i = input(HEAD, b"el.innerHTML = location.hash.slice(1);");
+        i.content_type = "application/javascript";
+        assert!(has(&i, "dom.source_sink"));
+        i.resp_body = b"window.addEventListener('message', function(e){ eval(e.data); });";
+        assert!(has(&i, "dom.postmessage_no_origin_check"));
+        i.resp_body = b"window.addEventListener('message', function(e){ if (e.origin !== 'https://a') return; eval(e.data); });";
+        assert!(!has(&i, "dom.postmessage_no_origin_check"));
+    }
+
+    #[test]
+    fn serialization_rules() {
+        let mut i = input(HEAD, b"");
+        i.req_head = "GET /api/x HTTP/1.1\nHost: app.test\nCookie: state=rO0ABXNyABFqYXZhLnV0aWwuSGFzaE1hcA\n";
+        let hits = passive_scan(&i);
+        let hit = hits
+            .iter()
+            .find(|x| x.rule_id == "serialization.object")
+            .expect("serialization.object");
+        assert_eq!(hit.marker_part, MessagePart::Request);
+        assert!(has(
+            &input(HEAD, b"data=rO0ABXNyABFqYXZhLnV0aWwuSGFzaE1hcA"),
+            "serialization.object"
+        ));
+        let jsf = b"<input type=\"hidden\" name=\"javax.faces.ViewState\" value=\"rO0ABXVyABNbTGphdmEubGFuZy5PYmplY3Q7\">";
+        assert!(has(&html(H, jsf), "serialization.jsf_viewstate"));
+    }
+
+    #[test]
+    fn reflection_rules() {
+        let mut i = input("HTTP 302\nLocation: https://evil.test/x\n", b"");
+        i.status = 302;
+        i.url = "https://app.test/go?next=https://evil.test/x";
+        assert!(has(&i, "redirect.user_controlled"));
+        let mut i = input(
+            "HTTP 302\nLocation: /home\n",
+            b"<a href=/a>a</a><a href=/b>b</a>",
+        );
+        i.status = 302;
+        assert!(has(&i, "redirect.big_body"));
+        let cases: [(&str, &[u8], &str); 3] = [
+            (
+                "https://app.test/api/x?q=probe1234",
+                b"<input value=\"probe1234\">",
+                "reflection.html_attribute",
+            ),
+            (
+                "https://app.test/api/x?cb=probe1234",
+                b"<div onclick=\"go('probe1234')\">",
+                "reflection.js_event",
+            ),
+            (
+                "https://app.test/api/x?q=probe12345",
+                b"<p>Results for probe12345</p>",
+                "reflection.input_returned",
+            ),
+        ];
+        for (url, body, rule) in cases {
+            let mut i = html(H, body);
+            i.url = url;
+            assert!(has(&i, rule), "{rule}");
+        }
+        let mut i = html(H, b"<p>x</p>");
+        i.url = "https://app.test/api/x?enc=windows-1252";
+        i.content_type = "text/html; charset=windows-1252";
+        assert!(has(&i, "reflection.charset"));
+        let mut i = input("HTTP 200\nSet-Cookie: lang=probe1234\n", b"");
+        i.url = "https://app.test/api/x?lang=probe1234";
+        assert!(has(&i, "cookie.user_controlled"));
+        let mut i = input("HTTP 200\nSet-Cookie: remember=hunter2pass\n", b"");
+        i.method = "POST";
+        i.req_head = "POST /api/x HTTP/1.1\nHost: app.test\nContent-Type: application/x-www-form-urlencoded\n";
+        i.req_body = b"user=bob&password=hunter2pass";
+        assert!(has(&i, "cookie.password_value"));
+    }
+
+    #[test]
+    fn url_rules() {
+        let mut i = input(HEAD, b"");
+        i.url = "https://app.test/x;jsessionid=1A530637289A03B0";
+        assert!(has(&i, "url.session_id"));
+        i.url = "https://app.test/api/x?sid=abc";
+        assert!(!has(&i, "url.session_id"));
+        i.url = "https://app.test/api/x?user=bob&password=secret1";
+        assert!(has(&i, "url.password_in_query"));
+        assert!(has(&i, "url.sensitive_param"));
+        i.url = "https://app.test/api/x?email=bob@corp.io";
+        assert!(has(&i, "url.sensitive_param"));
+        let mut i = input(HEAD, b"");
+        i.req_head = "GET /api/x HTTP/1.1\nHost: app.test\nReferer: https://other.test/page?token=abcdef123456\n";
+        assert!(has(&i, "referer.sensitive_leak"));
+        let mut i = input(HEAD, b"");
+        i.url = "http://app.test/x";
+        i.req_head = "GET /x HTTP/1.1\nHost: app.test\nAuthorization: Basic Ym9iOnB3\n";
+        assert!(has(&i, "auth.cleartext"));
+        let mut i = input(HEAD, b"");
+        i.method = "POST";
+        i.req_head = "POST /api/x HTTP/1.1\nHost: app.test\nContent-Type: application/x-www-form-urlencoded\n";
+        i.req_body = b"grant_type=password&username=a&password=b";
+        assert!(has(&i, "auth.oauth_password_grant"));
+    }
+
+    #[test]
+    fn banners_rules() {
+        let cases = [
+            ("Server: Apache/2.4.41 (Ubuntu)", "banner.server_version"),
+            ("X-Powered-By: PHP/7.4.3", "banner.x_powered_by"),
+            ("X-AspNet-Version: 4.0.30319", "banner.aspnet_version"),
+            ("X-Backend-Server: app-02", "banner.backend_server"),
+            ("X-Debug-Token: 1a2b3c", "banner.debug_header"),
+            ("Server: Apache/2.2.15 OpenSSL/1.0.1e", "banner.heartbleed"),
+            ("Allow: GET, POST, TRACE", "banner.dangerous_methods"),
+        ];
+        for (header, rule) in cases {
+            let head = format!("HTTP 200\n{header}\n");
+            assert!(has(&input(&head, b""), rule), "{rule}");
+        }
+        assert!(!has(
+            &input("HTTP 200\nX-Powered-By: Express\n", b""),
+            "banner.x_powered_by"
+        ));
+        let mut i = input(
+            "HTTP 404\n",
+            b"<address>Apache/2.4.41 (Ubuntu) Server at app.test Port 443</address>",
+        );
+        i.status = 404;
+        assert!(has(&i, "banner.in_page"));
+    }
+
+    #[test]
+    fn cache_rules() {
+        let mut i = input(HEAD, b"{}");
+        i.req_head = "GET /api/x HTTP/1.1\nHost: app.test\nCookie: sid=1\n";
+        assert!(has(&i, "cache.sensitive_cacheable"));
+        i.resp_head = "HTTP 200\nContent-Type: application/json\nCache-Control: no-store\n";
+        assert!(!has(&i, "cache.sensitive_cacheable"));
+        i.resp_head = "HTTP 200\nContent-Type: application/json\nX-Cache: HIT from cdn\n";
+        assert!(has(&i, "cache.hit_authenticated"));
+        let i = input(
+            "HTTP 200\nSet-Cookie: a=1\nCache-Control: public, max-age=600\n",
+            b"",
+        );
+        assert!(has(&i, "cache.set_cookie_cacheable"));
+    }
+
+    #[test]
+    fn content_rules() {
+        let mut i = input("HTTP 200\n", b"hello");
+        i.content_type = "";
+        assert!(has(&i, "content.type_missing"));
+        assert!(has(
+            &input(HEAD, b"<!DOCTYPE html><html></html>"),
+            "content.type_mismatch"
+        ));
+        let mut i = input("HTTP 200\n", br#"{"a":1}"#);
+        i.content_type = "text/html";
+        assert!(has(&i, "content.type_mismatch"));
+        let multi = "HTTP 200\nContent-Type: text/html\nContent-Type: application/json\n";
+        assert!(has(&input(multi, b"{}"), "content.multiple_types"));
+        let mut i = input("HTTP 200\n", b"<html></html>");
+        i.content_type = "text/html";
+        assert!(has(&i, "content.charset_missing"));
+        i.resp_body = b"<html><meta charset=\"utf-8\"></html>";
+        assert!(!has(&i, "content.charset_missing"));
+        assert!(has(
+            &html(H, b"<html><meta charset=\"iso-8859-1\"></html>"),
+            "content.charset_mismatch"
+        ));
+    }
+
+    #[test]
+    fn exposure_rules() {
+        let mut i = input("HTTP 200\n", b"[core]\n\trepositoryformatversion = 0\n");
+        i.url = "https://app.test/.git/config";
+        i.content_type = "text/plain";
+        assert!(has(&i, "exposure.file"));
+        assert!(has(
+            &html(
+                H,
+                b"<title>Prometheus Time Series Collection and Processing Server</title>"
+            ),
+            "exposure.panel"
+        ));
+        assert!(has(
+            &input(HEAD, b"var db = 'https://myapp-1234.firebaseio.com';"),
+            "exposure.cloud_endpoint"
+        ));
+        let mut i = input(
+            "HTTP 404\n",
+            b"<Error><Code>NoSuchBucket</Code><BucketName>x</BucketName></Error>",
+        );
+        i.status = 404;
+        assert!(has(&i, "takeover.dangling"));
+    }
+
+    #[test]
+    fn hardened_html_page_is_clean() {
+        let i = html(
+            "HTTP 200\nContent-Type: text/html; charset=utf-8\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'\nStrict-Transport-Security: max-age=31536000\nX-Content-Type-Options: nosniff\nPermissions-Policy: camera=()\n",
+            b"<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p>ok</p></body></html>",
+        );
+        assert!(rules(&i).is_empty(), "{:?}", rules(&i));
+    }
+
     #[test]
     fn builtin_scripts_compile() {
         assert_eq!(
             Scanner::builtin().ids(),
             [
+                "banners",
+                "cache",
+                "content",
                 "cookies",
                 "cors",
                 "disclosure",
+                "dom",
+                "exposure",
                 "graphql",
                 "headers",
-                "secrets"
+                "html",
+                "reflection",
+                "secrets",
+                "secrets_keyword",
+                "serialization",
+                "url",
             ]
         );
     }
@@ -987,18 +1466,97 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "auth.cleartext",
+                "auth.oauth_password_grant",
+                "banner.aspnet_version",
+                "banner.backend_server",
+                "banner.dangerous_methods",
+                "banner.debug_header",
+                "banner.heartbleed",
+                "banner.in_page",
+                "banner.server_version",
+                "banner.x_powered_by",
+                "cache.hit_authenticated",
+                "cache.sensitive_cacheable",
+                "cache.set_cookie_cacheable",
+                "content.charset_mismatch",
+                "content.charset_missing",
+                "content.multiple_types",
+                "content.type_mismatch",
+                "content.type_missing",
+                "cookie.duplicate",
+                "cookie.no_samesite",
+                "cookie.parent_domain",
+                "cookie.password_value",
+                "cookie.persistent_session",
+                "cookie.shiro_remember_me",
+                "cookie.user_controlled",
                 "cookie.weak_flags",
                 "cors.null_origin",
                 "cors.reflected_origin",
+                "cors.unencrypted_origin",
+                "cors.wildcard",
+                "cors.wildcard_credentials",
+                "disclosure.credit_card",
+                "disclosure.debug_page",
+                "disclosure.directory_listing",
+                "disclosure.email",
+                "disclosure.file_error",
+                "disclosure.hash",
+                "disclosure.password_in_js_log",
+                "disclosure.private_ip",
+                "disclosure.robots_txt",
                 "disclosure.sourcemap",
+                "disclosure.sql_error",
                 "disclosure.stack_trace",
+                "disclosure.suspicious_comment",
+                "dom.postmessage_no_origin_check",
+                "dom.source_sink",
+                "exposure.cloud_endpoint",
+                "exposure.file",
+                "exposure.panel",
+                "graphql.get_query",
                 "graphql.introspection",
+                "graphql.suggestions",
+                "headers.clickjacking",
+                "headers.csp_weak",
+                "headers.hsts",
                 "headers.no_csp",
+                "headers.no_permissions_policy",
+                "headers.no_xcto",
+                "headers.referrer_policy_unsafe",
+                "html.cross_domain_script",
+                "html.file_upload",
+                "html.form_https_to_http",
+                "html.form_no_csrf",
+                "html.malicious_script",
+                "html.mixed_content",
+                "html.password_cleartext",
+                "html.reverse_tabnabbing",
+                "html.sri_missing",
+                "redirect.big_body",
+                "redirect.user_controlled",
+                "referer.sensitive_leak",
+                "reflection.charset",
+                "reflection.html_attribute",
+                "reflection.input_returned",
+                "reflection.js_event",
                 "secret.assignment",
                 "secret.aws_key",
+                "secret.aws_secret",
+                "secret.connection_string",
                 "secret.gcp_key",
                 "secret.jwt",
+                "secret.keyword",
                 "secret.private_key",
+                "secret.token",
+                "serialization.jsf_viewstate",
+                "serialization.object",
+                "takeover.dangling",
+                "tls.unencrypted",
+                "url.password_in_query",
+                "url.sensitive_param",
+                "url.session_id",
             ]
         );
         for rule in SCANNER.rules() {
@@ -1114,7 +1672,7 @@ mod tests {
             "{ids:?}"
         );
         let mut i = input("HTTP 200\nContent-Type: text/html\n", b"<html></html>");
-        i.content_type = "text/html";
+        i.content_type = "text/html; charset=utf-8";
         i.url = "https://app.test/admin";
         let out = scanner.scan(&i);
         assert!(out.errors.is_empty(), "{:?}", out.errors);
