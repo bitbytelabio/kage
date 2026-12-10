@@ -3363,6 +3363,7 @@ async fn replay_persona_refresh_retries_once() {
                     template: "Bearer {}".into(),
                 },
             }],
+            ..RefreshMacro::default()
         }),
         ..Persona::default()
     });

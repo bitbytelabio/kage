@@ -468,7 +468,7 @@ fn mcp_adapter_speaks_the_ida_shape() {
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert_eq!(
-        names,
+        names[..6],
         [
             "session_open",
             "session_list",
@@ -477,6 +477,40 @@ fn mcp_adapter_speaks_the_ida_shape() {
             "ref",
             "call"
         ]
+    );
+    assert!(
+        names.contains(&"history_ls")
+            && names.contains(&"issue_add")
+            && !names.contains(&"vault_reveal"),
+        "{names:?}"
+    );
+    let r = ask(
+        json!({"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "issue_add", "arguments": {"title": "typed tool finding"}}}),
+    );
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = ask(
+        json!({"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "issue_add", "arguments": {"title": "x", "bogus": 1}}}),
+    );
+    assert_eq!(
+        r["result"]["isError"], true,
+        "unknown arguments are refused: {r}"
+    );
+    let res = ask(json!({"jsonrpc": "2.0", "id": 22, "method": "resources/list"}));
+    assert!(
+        res["result"]["resources"]
+            .to_string()
+            .contains("kage://issues"),
+        "{res}"
+    );
+    let read = ask(
+        json!({"jsonrpc": "2.0", "id": 23, "method": "resources/read", "params": {"uri": "kage://issues"}}),
+    );
+    assert!(
+        read["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("typed tool finding"),
+        "{read}"
     );
     let r = ask(
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "exec", "arguments": {"code": "fn sq(x) { x * x } sq(7)"}}}),
@@ -718,4 +752,111 @@ fn intercept_holds_the_sessions_traffic_and_forwards_edits() {
         !shown.to_string().contains("eve-token"),
         "persona values are masked: {shown}"
     );
+}
+
+#[test]
+fn mcp_asks_before_sending() {
+    let p = Project::new("mcp-approve");
+    let spawn = |approve: &str| {
+        p.cmd("t", None)
+            .args(["mcp", "--approve", approve, "--no-events"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let read = |out: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    // A client that cannot prompt is refused under an explicit policy.
+    let mut child = spawn("sends");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+    )
+    .unwrap();
+    read(&mut out);
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "exec", "arguments": {"code": "1"}}})).unwrap();
+    let r = read(&mut out);
+    assert_eq!(r["result"]["isError"], true);
+    assert!(
+        r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("approval required"),
+        "{r}"
+    );
+    // Reads pass without a prompt.
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "issue_ls", "arguments": {}}})).unwrap();
+    assert_eq!(read(&mut out)["result"]["isError"], false);
+    drop(stdin);
+    let _ = child.wait();
+
+    // With elicitation, `auto` prompts: a decline refuses, an accept runs.
+    let mut child = spawn("auto");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {"elicitation": {}}}})).unwrap();
+    read(&mut out);
+    for (id, action, error) in [(2, "decline", true), (3, "accept", false)] {
+        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "exec", "arguments": {"code": "6 * 7"}}})).unwrap();
+        let ask = read(&mut out);
+        assert_eq!(ask["method"], "elicitation/create", "{ask}");
+        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"action": action, "content": {"approve": true}}})).unwrap();
+        let r = read(&mut out);
+        assert_eq!(r["id"], id);
+        assert_eq!(r["result"]["isError"], error, "{r}");
+        if !error {
+            assert_eq!(r["result"]["content"][0]["text"], "42");
+        }
+    }
+    drop(stdin);
+    let _ = child.wait();
+
+    // Watch events arrive as log notifications.
+    let mut child = p
+        .cmd("t", None)
+        .args(["mcp", "--approve", "none"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+    )
+    .unwrap();
+    read(&mut out);
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "issue_add", "arguments": {"title": "notify me"}}})).unwrap();
+    let mut seen = false;
+    for _ in 0..20 {
+        let m = read(&mut out);
+        if m["method"] == "notifications/message"
+            && m["params"]["data"]["line"]
+                .as_str()
+                .is_some_and(|l| l.contains("notify me"))
+        {
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen, "the issue event was forwarded");
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
 }

@@ -196,7 +196,7 @@ impl Kage for Service {
         let r = r.into_inner();
         let s = self.d.session_for(&r.session).map_err(|e| e.to_status())?;
         self.d.sessions.touch(&s);
-        let (desc, handler) = self.d.registry().handler(&r.r#fn).map_err(call_status)?;
+        let (desc, _) = self.d.registry().handler(&r.r#fn).map_err(call_status)?;
         if s.ro && desc.effect != Effect::Reads {
             return Err(call_status(CallError::new(
                 "read_only",
@@ -230,17 +230,82 @@ impl Kage for Service {
                 exit::DAEMON,
             )));
         }
-        let out = handler(
-            Cx {
-                d: Arc::clone(&self.d),
-                s: Arc::clone(&s),
-                exec: false,
-            },
-            args,
-        )
-        .await
-        .map_err(call_status)?;
+        // Idempotent retries: the first result of (session, key, fn) answers a repeat with the
+        // same arguments; a repeat while the first is still running is told to wait (exit 5).
+        // Revealing calls are never cached: the stored result would hold plaintext secrets and
+        // a replay would skip the reveal audit.
+        let idem = (!r.idempotency_key.is_empty() && desc.effect != Effect::Reads && !reveals)
+            .then(|| {
+                use sha2::Digest as _;
+                let hash = hex::encode(sha2::Sha256::digest(args.to_string().as_bytes()));
+                (format!("{}\0{}\0{}", s.id, r.idempotency_key, r.r#fn), hash)
+            });
+        let _inflight = match &idem {
+            Some((slot, hash)) => {
+                // Claim the slot first: a call finishing between the lookup and the claim
+                // would otherwise run twice.
+                if !self
+                    .d
+                    .idem_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(slot.clone())
+                {
+                    return Err(call_status(CallError::new(
+                        "in_progress",
+                        format!(
+                            "{} with this idempotency key is still running; retry later",
+                            r.r#fn
+                        ),
+                        exit::PENDING,
+                    )));
+                }
+                let guard = InflightGuard {
+                    d: Arc::clone(&self.d),
+                    slot: slot.clone(),
+                };
+                if let Some((prev, result)) =
+                    self.d.state.idem_get(&s.id, &r.idempotency_key, &r.r#fn)
+                {
+                    if &prev != hash {
+                        return Err(call_status(CallError::usage(format!(
+                            "idempotency key {:?} was used for {} with other arguments",
+                            r.idempotency_key, r.r#fn
+                        ))));
+                    }
+                    return Ok(Response::new(CallResp {
+                        result_json: if reveals {
+                            result
+                        } else {
+                            self.d.mask_output(&s, &result)
+                        },
+                    }));
+                }
+                Some(guard)
+            }
+            None => None,
+        };
+        let out = crate::fns::audit::DIRECT
+            .scope(
+                (),
+                self.d.registry().call(
+                    Cx {
+                        d: Arc::clone(&self.d),
+                        s: Arc::clone(&s),
+                        exec: false,
+                    },
+                    &r.r#fn,
+                    args,
+                ),
+            )
+            .await
+            .map_err(call_status)?;
         let text = out.to_string();
+        if let Some((_, hash)) = &idem {
+            self.d
+                .state
+                .idem_put(&s.id, &r.idempotency_key, &r.r#fn, hash, &text);
+        }
         Ok(Response::new(CallResp {
             result_json: if reveals {
                 text
@@ -577,4 +642,20 @@ fn hex_to_bytes(h: &str) -> Vec<u8> {
     (0..h.len() / 2)
         .filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok())
         .collect()
+}
+
+/// Frees an idempotency slot when its call ends, however it ends.
+struct InflightGuard {
+    d: Arc<crate::daemon::Daemon>,
+    slot: String,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.d
+            .idem_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.slot);
+    }
 }

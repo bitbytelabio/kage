@@ -32,6 +32,7 @@ impl HostList {
             include: rules,
             exclude: Vec::new(),
             locked: false,
+            enforce: false,
         })
         .map_err(|errs| {
             Error::NetRule(

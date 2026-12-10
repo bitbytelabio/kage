@@ -101,7 +101,7 @@ fn passkey_summary(p: &PasskeyRecord) -> Value {
 fn patch_of(a: &Args<'_>) -> AccountPatch {
     AccountPatch {
         target: a.str("target"),
-        username: a.str("user").or_else(|| a.str("username")),
+        username: a.str("user"),
         email: a.str("email"),
         display_name: a.str("display_name"),
         role: a.str("role"),
@@ -507,7 +507,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("account.hotp", Effect::Mutates)
             .doc("The HOTP code of the stored counter; the counter then advances.")
             .arg("name", "string", "account name")
-            .returns("map"),
+            .returns("map")
+            .opts(&[(
+                "label",
+                "string",
+                "HOTP seed label (default: the account's only one)",
+            )]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.hotp", &v);

@@ -81,6 +81,77 @@ pub struct CallResult {
     pub decode_error: Option<String>,
 }
 
+/// A call made from JSON: the exact exchange and its JSON view.
+#[derive(Debug, Clone)]
+pub struct JsonCall {
+    pub result: CallResult,
+    /// `{path, transport, http_status, grpc_status, grpc_status_name, grpc_message, headers,
+    /// trailers, messages, decode_error, duration_ms}`.
+    pub view: serde_json::Value,
+}
+
+/// Calls `path` with the JSON `request` (an array sends one message per element), encoded and
+/// decoded with the method's types from `pool`, or schema-less (JSON keyed by field number)
+/// without one.
+#[allow(clippy::too_many_arguments)]
+pub async fn call_json(
+    conn: &mut Connection,
+    endpoint: &str,
+    wire: Wire,
+    path: &str,
+    metadata: &[(String, String)],
+    timeout: Duration,
+    pool: Option<&schema::DescriptorPool>,
+    request: &serde_json::Value,
+) -> Result<JsonCall, String> {
+    let path = normalize_path(path)?;
+    let items: Vec<&serde_json::Value> = match request {
+        serde_json::Value::Array(v) => v.iter().collect(),
+        other => vec![other],
+    };
+    let types = match pool {
+        Some(p) => {
+            let m = schema::method(p, &path)?;
+            Some((
+                p,
+                m.input().full_name().to_owned(),
+                m.output().full_name().to_owned(),
+            ))
+        }
+        None => None,
+    };
+    let mut messages = Vec::with_capacity(items.len());
+    for item in items {
+        messages.push(match &types {
+            Some((p, input, _)) => schema::encode_json(p, input, item)?,
+            None => crate::protobuf::encode(item)?,
+        });
+    }
+    let started = std::time::Instant::now();
+    let res = call(conn, endpoint, wire, &path, metadata, &messages, timeout).await?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let typed = types.as_ref().map(|(p, _, output)| (*p, output.as_str()));
+    let decoded: Vec<serde_json::Value> = res
+        .messages
+        .iter()
+        .map(|m| schema::message_json(typed, m))
+        .collect();
+    let view = serde_json::json!({
+        "path": path,
+        "transport": wire.name(),
+        "http_status": res.http_status,
+        "grpc_status": res.grpc_status,
+        "grpc_status_name": res.grpc_status.map(status_name),
+        "grpc_message": res.grpc_message,
+        "headers": res.headers,
+        "trailers": res.trailers,
+        "messages": decoded,
+        "decode_error": res.decode_error,
+        "duration_ms": duration_ms,
+    });
+    Ok(JsonCall { result: res, view })
+}
+
 /// Name of a gRPC status code.
 pub fn status_name(code: i32) -> &'static str {
     match code {

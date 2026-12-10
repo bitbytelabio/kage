@@ -12,6 +12,7 @@ pub mod cli;
 mod config;
 mod control;
 mod daemon;
+mod egress;
 mod events;
 mod fns;
 mod jobs;

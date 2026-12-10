@@ -40,9 +40,44 @@ pub(crate) async fn poll_and_emit(d: &std::sync::Arc<Daemon>) -> Result<Vec<Valu
             &format!("{} {} from={}{corr}{}", Handle::new(Kind::Oast, &h.nonce), h.protocol, if h.remote.is_empty() { "?" } else { &h.remote }, if h.label.is_empty() { String::new() } else { format!(" label={}", h.label) }),
             json!({"probe": h.nonce, "protocol": h.protocol, "from": h.remote, "exchange": h.exchange, "label": h.label}),
         );
+        file_blind_hit(d, &h);
         out.push(h.json());
     }
     Ok(out)
+}
+
+/// An out-of-band hit from an active-scan probe is a finding: the injected payload made the
+/// target (or something behind it) reach the probe domain.
+fn file_blind_hit(d: &Daemon, h: &crate::oast::Hit) {
+    if h.exchange.is_empty() {
+        return;
+    }
+    let Ok(meta) = d.traffic.meta(&h.exchange) else {
+        return;
+    };
+    if meta.origin != kage_proxy::origin::SCANNER {
+        return;
+    }
+    let first_line = h.raw_request.lines().next().unwrap_or_default();
+    let issue = kage_proxy::NewIssue {
+        source: "active".to_owned(),
+        rule: "oast-interaction".to_owned(),
+        severity: "high".to_owned(),
+        confidence: "firm".to_owned(),
+        title: format!("Out-of-band {} interaction from an injected payload", h.protocol),
+        host: meta.host.clone(),
+        url: meta.url.clone(),
+        exchange: h.exchange.clone(),
+        evidence: format!("{} from {}: {first_line}", h.protocol, if h.remote.is_empty() { "?" } else { &h.remote }),
+        detail: "A probe carrying a unique {{oast}} domain caused the target side to contact it: blind SSRF, command injection or XML external entity resolution, depending on the payload (see the exchange).".to_owned(),
+        session: h.session.clone(),
+        dedup: format!("oast|{}|{}|{}", meta.method, meta.url_template, h.protocol),
+        cwe: "918,78,611".to_owned(),
+        remediation: "Find which payload in the probe triggered the lookup; block server-side fetches of user-supplied hosts, avoid shells and disable XML external entities.".to_owned(),
+    };
+    if let Ok(Some(id)) = d.traffic.issue_add(&issue) {
+        super::issues::announce(d, id);
+    }
 }
 
 fn nonce_of(raw: &str) -> Result<String, CallError> {

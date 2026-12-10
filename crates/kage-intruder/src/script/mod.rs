@@ -3,7 +3,7 @@
 mod api;
 mod dispatch;
 mod http;
-mod insertion;
+pub(crate) mod insertion;
 
 use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};

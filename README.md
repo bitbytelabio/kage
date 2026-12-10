@@ -13,9 +13,10 @@ Kage brings a recording MITM proxy, traffic history, HAR tools, out-of-band inte
 | **Capture proxy** | Record HTTP(S), h2c and HTTP/3 traffic, with upstream proxies (HTTP, SOCKS5/5h, SOCKS4/4a; per-host routes), SOCKS5 and SOCKS5 UDP listeners, reverse HTTP(S) and QUIC listeners, a recording DNS forwarder (DNS mode), and invisible proxying. Upstream TLS verification, extra CAs and client certificates (mTLS) per host; passthrough and intercept-only host lists. Linux also supports transparent TCP and UDP listeners. |
 | **Live traffic control** | Intercept requests, responses and WebSocket messages, narrowed by host, method, URL and Rhai filters; match/replace rules and Rhai tamper hooks on live traffic with a per-exchange trace; live Rhai taps; WebSocket message injection. |
 | **Sequencer** | Token randomness analysis: per-position entropy, per-bit effective entropy and FIPS 140-2 tests over tokens collected by a replay job or from history. |
-| **History & HAR** | Query recorded exchanges and import or export HAR 1.2 files. |
+| **History & import/export** | Query recorded exchanges; import or export HAR 1.2; import OpenAPI 3, Swagger 2, Postman v2.1, GraphQL (SDL or introspection) and WSDL as request-only exchanges; export requests as curl, Python or raw HTTP. |
+| **Active scan & crawl** | Built-in active checks over every insertion point (SQL injection, reflected XSS, SSTI, path traversal, command injection, XXE, open redirect, SSRF, CRLF; blind cases through OAST) with CWE and remediation; a crawler job (links, forms, scripts, robots.txt, sitemaps; or a browser profile reading the live DOM); findings as SARIF, JSON, Markdown or HTML. |
 | **OAST** | Generate a probe domain and poll an Interactsh server for out-of-band interactions. |
-| **Intruder** | Run Turbo Intruder-style request scripts written in Rhai, including HTTP/2, HTTP/3 and gated (single-packet) requests. |
+| **Intruder** | Run Turbo Intruder-style request scripts written in Rhai, including HTTP/2, HTTP/3 and gated (single-packet) requests; or marker attacks (sniper, battering ram, pitchfork, cluster bomb) with generators (numbers, dates, character sets, files), payload processing and grep/extract columns. |
 | **gRPC** | List, describe and call gRPC, gRPC-Web and Connect services through server reflection, a descriptor set or schema-less protobuf; decode captured gRPC bodies. |
 | **GraphQL** | Introspect (with bypass variants), fingerprint the engine, and recover the schema from field suggestions when introspection is off. |
 | **Agent CLI** | `kage` verbs and `kage exec` (Rhai) against a per-project daemon, `kaged`: paged NDJSON views, Repeater with diffs, intercept, personas, background jobs (Intruder, active checks, scripts, authz matrix, sequencer), live passive scan and issues, events. Built for coding agents; see [`skills/kage/SKILL.md`](skills/kage/SKILL.md). |
@@ -67,10 +68,16 @@ kage ls --host example.com --method GET --status 2xx --limit 20
 kage show 1796880000-0000002a --part resp --grep token
 kage send 1796880000-0000002a --set-header 'X-Test: 1' --diff 1796880000-0000002a
 
-# Export or import HAR 1.2.
+# Export or import HAR 1.2 (standalone, or through the daemon with every history filter).
 kage har export --out traffic.har
-kage har export --host example.com --out example.har
 kage har import traffic.har
+kage export har example.har --host example.com --status 2xx
+kage export snippet 1796880000-0000002a --format python
+
+# API descriptions become request-only exchanges, ready for repeater, intruder and scans.
+kage import spec openapi.yaml --base-url https://api.example.com
+kage import spec schema.graphql --base-url https://example.com/graphql
+kage import spec service.wsdl
 
 # Add a SOCKS5 listener or forward through an upstream proxy.
 kage proxy --socks5 127.0.0.1:1080
@@ -93,6 +100,13 @@ kage rewrite add --name no-csp --phase response --del-header Content-Security-Po
 kage hook add --name sign --source @sign.rhai
 kage icpt on --websocket --filter 'f.method == "POST" && f.path.starts_with("/api/")'
 kage job start sequencer --from 1796880000-0000002a --cookie SESSIONID --count 1000
+
+# Crawl, scan, report.
+kage job start crawl --url https://app.example.com/ --max-pages 500
+kage job start scan --host app.example.com --builtin sqli,xss,ssrf
+kage job start intruder --from ID --markers '["alice","hunter2"]' --attack cluster_bomb \
+  --sets '[["alice","admin"], "file:pw.txt"]' --process '["encode:url"]' --extract '["token=(\\w+)"]'
+kage issue report --format sarif --out kage.sarif
 ```
 
 ## Agent CLI
@@ -103,10 +117,13 @@ kage ref "send as persona"              # search the API; kage ref --dump prints
 kage exec -e 'history.ls(#{host: "t.com", limit: 5}).items'
 kage job start intruder --from ID --marker 1 --payloads @ids.txt && kage job wait 1
 kage account new alice --gen-password 24 --mailbox new --profile new
-kage watch --lines                      # KAGE-EVENT lines: held, tap, oast, mail, job-done, issue…
+kage watch --lines                      # KAGE-EVENT lines: held, tap, oast, mail, job-progress, job-done, issue…
+kage scope enforce true                 # refuse sends outside the scope and to private addresses
+kage --idempotency-key retry-7 send ID   # a retried call returns the first result
+kage audit ls --fn http.                # who sent or changed what
 ```
 
-Every verb is a registry function (`kage call FUNC '{json}'`, `kage <group> --help`). Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon unavailable or refused, 5 still running, 6 script error, 7 budget, 8 cancelled, 9 vault sealed. `kage mcp` serves the same API as an MCP server over stdio; `kaged --control-tcp 127.0.0.1:P` serves it as gRPC-Web with a bearer token for a browser UI. Projects share data through `kage pack` files and read-only links (`kage link add`, `kage --project NAME`).
+Every verb is a registry function (`kage call FUNC '{json}'`, `kage <group> --help`). Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon unavailable or refused, 5 still running, 6 script error, 7 budget, 8 cancelled, 9 vault sealed. `kage mcp` serves the same API as an MCP server over stdio: typed tools per function (`--tools core|all|NS,…`), `kage://` resources, watch events as notifications and approval prompts before sends (`--approve`); `kaged --control-tcp 127.0.0.1:P` serves it as gRPC-Web with a bearer token for a browser UI. Projects share data through `kage pack` files and read-only links (`kage link add`, `kage --project NAME`).
 
 ## HTTP/3 and QUIC
 
@@ -157,7 +174,12 @@ kage graphql https://api.example.com/graphql fingerprint
 kage graphql https://api.example.com/graphql recover --wordlist words.txt
 ```
 
-Both print JSON; an error prints `{"error": ...}` and exits with status 1. Recovery sends only documents that fail validation, so no resolver runs.
+Both print JSON; an error prints `{"error": ...}` and exits with status 1. Recovery sends only documents that fail validation, so no resolver runs. These standalone tools bypass the daemon; the registry functions `graphql.query`, `graphql.introspect` (with `import`), `graphql.fingerprint`, `grpc.ls` and `grpc.call` send through it instead, so scope enforcement, the pacer and the request budget apply and the traffic is recorded (origin `api`):
+
+```sh
+kage call graphql.introspect '{"url": "https://api.example.com/graphql", "import": true}'
+kage call grpc.call '{"endpoint": "https://api.example.com", "method": "acme.v1.Orders/GetOrder", "message": {"orderId": "2"}}'
+```
 
 For the examples above, add `./target/release/` before `kage` or put the binary on your `PATH`. Run `kage proxy --help`, `kage oast listen --help`, `kage intruder --help`, `kage grpc --help` or `kage graphql --help` for the available options.
 

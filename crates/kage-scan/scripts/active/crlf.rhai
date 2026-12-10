@@ -1,0 +1,22 @@
+// CRLF / HTTP response header injection (CWE-113).
+
+fn check(ex) {
+    let found = [];
+    let t = kg_token();
+    for p in kg_points(ex, 40) {
+        if !["query", "path", "header", "cookie", "form"].contains(p.kind) {
+            continue;
+        }
+        for q in [["%0d%0aX-Kage-Injected:%20" + t, true], ["\r\nX-Kage-Injected: " + t, true], ["%E5%98%8A%E5%98%8DX-Kage-Injected:%20" + t, true]] {
+            let r = scan.probe(ex.id, p.id, p.value + q[0], #{raw: q[1]});
+            if kg_header(r, "x-kage-injected") == t {
+                found.push(kg_issue("crlf-injection", "HTTP response header injection (CRLF)", "medium", "certain", p, r,
+                    "X-Kage-Injected: " + t,
+                    "Line breaks in the value end up in the response headers, allowing header injection, cache poisoning or response splitting.",
+                    "113", "Reject or encode CR and LF in values written to headers; use the framework's header APIs."));
+                break;
+            }
+        }
+    }
+    found
+}

@@ -14,9 +14,23 @@ pub(crate) enum Fmt {
     Text,
 }
 
+/// One JSON document per line, however long (`--json` or `KAGE_NDJSON=1`).
+static STRICT_NDJSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes every JSON value print on one line (an explicit `--json`).
+pub(crate) fn set_strict_ndjson() {
+    STRICT_NDJSON.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn strict_ndjson() -> bool {
+    STRICT_NDJSON.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var("KAGE_NDJSON").is_ok_and(|v| v == "1")
+}
+
 impl Fmt {
     pub(crate) fn pick(json: bool, text: bool) -> Self {
         if json {
+            set_strict_ndjson();
             Fmt::Json
         } else if text || crate::client::stdout_tty() {
             Fmt::Text
@@ -55,10 +69,11 @@ pub(crate) fn text(s: &str) {
 
 /// Prints one JSON value: compact for agents, pretty on a TTY.
 /// JSON is never hard-wrapped (that would break parsers): a compact value longer than
-/// [`WRAP_WIDTH`] is pretty-printed instead, which is still one JSON document.
+/// [`WRAP_WIDTH`] is pretty-printed instead, which is still one JSON document, unless strict
+/// NDJSON was asked for (`--json`, `KAGE_NDJSON=1`): then every value is one line.
 pub(crate) fn value(fmt: Fmt, v: &Value) {
     let compact = v.to_string();
-    let s = if fmt == Fmt::Json && compact.len() <= WRAP_WIDTH {
+    let s = if fmt == Fmt::Json && (compact.len() <= WRAP_WIDTH || strict_ndjson()) {
         compact
     } else {
         serde_json::to_string_pretty(v).unwrap_or(compact)

@@ -99,6 +99,10 @@ pub(crate) struct RefArgs {
     /// Write .d.rhai editor definitions into DIR.
     #[arg(long, value_name = "DIR")]
     defs: Option<PathBuf>,
+    /// Print JSON Schemas of the argument objects (every function, or those whose name
+    /// contains the query words).
+    #[arg(long)]
+    schema: bool,
 }
 
 #[derive(clap::Args)]
@@ -329,6 +333,20 @@ pub(crate) fn reference(fmt: Fmt, a: RefArgs) -> Result<u8, RpcError> {
     }
     if a.dump {
         output::text(&kage_daemon::api_dump());
+        return Ok(exit::OK);
+    }
+    if a.schema {
+        let words: Vec<String> = a.query.iter().map(|w| w.to_ascii_lowercase()).collect();
+        let mut out = serde_json::Map::new();
+        for d in kage_daemon::functions() {
+            if words.iter().all(|w| d.name.contains(w.as_str())) {
+                out.insert(
+                    d.name.clone(),
+                    json!({"description": d.doc, "effect": d.effect, "input_schema": d.json_schema()}),
+                );
+            }
+        }
+        output::value(fmt, &Value::Object(out));
         return Ok(exit::OK);
     }
     if a.query.is_empty() {

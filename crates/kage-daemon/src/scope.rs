@@ -125,3 +125,33 @@ impl ScopeMgr {
         Ok(epoch)
     }
 }
+
+impl ScopeMgr {
+    /// Turns agent egress enforcement on or off (operator lock respected, audited).
+    pub(crate) fn set_enforce(&self, on: bool, session: &str) -> Result<i64, CallError> {
+        {
+            let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+            if f.locked {
+                return Err(CallError::new(
+                    "scope_locked",
+                    "scope.toml is locked by the operator (locked = true)",
+                    4,
+                ));
+            }
+            f.enforce = on;
+            let raw = toml::to_string_pretty(&*f).map_err(|e| CallError::runtime(e.to_string()))?;
+            kage_rpc::paths::write_atomic_0600(&self.path, raw.as_bytes())
+                .map_err(|e| CallError::runtime(format!("write scope.toml: {e}")))?;
+        }
+        let epoch = self.epoch();
+        self.traffic
+            .append_scope_audit(
+                session,
+                if on { "enforce-on" } else { "enforce-off" },
+                "",
+                epoch,
+            )
+            .map_err(|e| CallError::runtime(e.to_string()))?;
+        Ok(epoch)
+    }
+}

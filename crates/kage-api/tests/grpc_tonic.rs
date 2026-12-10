@@ -174,3 +174,47 @@ async fn reflection_list_describe_and_calls() {
         );
     }
 }
+
+#[tokio::test]
+async fn call_json_encodes_with_reflection_and_decodes_replies() {
+    let addr = start_server().await;
+    let (base, mut conn) = connect(addr, Wire::Grpc).await;
+    let mut refl = Reflector::new(&base, Wire::Grpc, &[], TIMEOUT);
+    let pool = refl
+        .pool_for_symbols(&mut conn, &[reflection_symbol(METHOD).to_owned()])
+        .await
+        .expect("reflection");
+    let done = kage_api::grpc::call_json(
+        &mut conn,
+        &base,
+        Wire::Grpc,
+        METHOD,
+        &[],
+        TIMEOUT,
+        Some(&pool),
+        &json!({"listServices": ""}),
+    )
+    .await
+    .expect("call");
+    assert_eq!(done.view["grpc_status"], 0, "{}", done.view);
+    let services = done.view["messages"][0].to_string();
+    assert!(
+        services.contains("grpc.reflection.v1.ServerReflection"),
+        "{services}"
+    );
+    assert!(!done.result.request.body.is_empty() && !done.result.response_body.is_empty());
+    // Schema-less: field 7 is list_services.
+    let raw = kage_api::grpc::call_json(
+        &mut conn,
+        &base,
+        Wire::Grpc,
+        METHOD,
+        &[],
+        TIMEOUT,
+        None,
+        &json!({"7": ""}),
+    )
+    .await
+    .expect("raw call");
+    assert_eq!(raw.view["grpc_status"], 0, "{}", raw.view);
+}

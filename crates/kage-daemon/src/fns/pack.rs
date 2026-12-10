@@ -360,6 +360,8 @@ fn import(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                     s("title"),
                     s("exchange")
                 ),
+                cwe: s("cwe"),
+                remediation: s("remediation"),
             };
             if let Ok(Some(_)) = d.traffic.issue_add(&ni) {
                 n += 1;

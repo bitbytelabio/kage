@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use kage_proxy::{MacroGate, ReplayMode, Resolve};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
-use kage_session::{Extraction, Persona, PersonaState, RefreshMacro, SessionCookie};
+use kage_session::{
+    Extraction, Indicator, MacroStep, Persona, PersonaState, RefreshMacro, SessionCookie,
+};
 use kage_view::redact_value;
 use serde_json::{Value, json};
 
@@ -15,7 +17,7 @@ use super::http::{Draft, SendOpts, send_draft};
 use crate::daemon::{Cx, Daemon};
 
 /// Dials macro targets through the system resolver (the scope view never blocks).
-pub(crate) fn open_gate() -> MacroGate {
+fn open_gate() -> MacroGate {
     Arc::new(|_host: &str, _method: &str| {
         let r: Resolve = Arc::new(|host: String, port: u16| {
             Box::pin(async move {
@@ -33,6 +35,17 @@ pub(crate) fn open_gate() -> MacroGate {
         });
         Ok(r)
     })
+}
+
+/// The gate login macros of `cx`'s sends dial through: the egress gate when the session's
+/// egress is enforced, else [`open_gate`].
+pub(crate) fn macro_gate(cx: &Cx) -> MacroGate {
+    match crate::egress::EgressGate::for_session(cx) {
+        Some(g) => Arc::new(move |_host: &str, _method: &str| {
+            Ok(kage_intruder::gated_resolve(Arc::clone(&g)))
+        }),
+        None => open_gate(),
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -135,12 +148,16 @@ fn summary(d: &Daemon, key: &str, reveal: bool) -> Value {
             redact_value(v)
         }
     };
+    let mac = d.traffic.sessions().refresh_macro(key);
     json!({
         "key": key,
         "generation": generation,
         "headers": state.headers.iter().map(|(k, v)| json!([k, show(v)])).collect::<Vec<_>>(),
         "cookies": state.cookies.iter().map(|c| json!({"name": c.name, "value": show(&c.value), "domain": c.domain, "path": c.path})).collect::<Vec<_>>(),
-        "refresh": d.traffic.sessions().refresh_macro(key).map(|m| m.exchange_id),
+        "refresh": mac.as_ref().map(|m| &m.exchange_id),
+        "refresh_steps": mac.as_ref().map_or(0, |m| m.steps.len().max(1)),
+        "logged_in": mac.as_ref().and_then(|m| m.logged_in.clone()),
+        "logged_out": mac.as_ref().and_then(|m| m.logged_out.clone()),
     })
 }
 
@@ -194,10 +211,74 @@ fn extract_arg(a: &Args<'_>) -> Result<Vec<Extraction>, CallError> {
     }
 }
 
+fn exchange_of(raw: &str) -> Result<String, CallError> {
+    Ok(super::history::ex_id(&Args::new("persona.set", &json!({"id": raw})), "id")?.id)
+}
+
+fn indicator_arg(a: &Args<'_>, key: &str) -> Result<Option<Indicator>, CallError> {
+    let Some(v) = a.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let i: Indicator = serde_json::from_value(v.clone()).map_err(|e| {
+        CallError::usage(format!("{key}: {e}"))
+            .with_hint(r#"{"status": [200], "body": "Sign out", "url_contains": "/account"}"#)
+    })?;
+    i.validate().map_err(CallError::usage)?;
+    Ok(Some(i))
+}
+
+/// The refresh macro of `persona.set`: `refresh_from` (+ `extract`), or `steps`, with the
+/// logged-in/out indicators.
+fn macro_arg(a: &Args<'_>) -> Result<Option<RefreshMacro>, CallError> {
+    let mut steps = Vec::new();
+    if let Some(Value::Array(items)) = a.get("steps") {
+        for (i, s) in items.iter().enumerate() {
+            let bad = |m: String| CallError::usage(format!("steps[{i}]: {m}"));
+            let from = s["from"]
+                .as_str()
+                .ok_or_else(|| bad("needs `from` (an exchange)".to_owned()))?;
+            let set_headers = s["set_header"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|h| {
+                    h.as_str()
+                        .and_then(|h| h.split_once(':'))
+                        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+                        .ok_or_else(|| bad(format!("set_header {h} must look like `Name: value`")))
+                })
+                .collect::<Result<_, _>>()?;
+            let list = |k: &str| s.get(k).cloned().unwrap_or_else(|| json!([]));
+            steps.push(MacroStep {
+                exchange_id: exchange_of(from)?,
+                url: s["url"].as_str().map(str::to_owned),
+                body: s["body"].as_str().map(str::to_owned),
+                set_headers,
+                capture: serde_json::from_value(list("capture"))
+                    .map_err(|e| bad(format!("capture: {e}")))?,
+                extract: serde_json::from_value(list("extract"))
+                    .map_err(|e| bad(format!("extract: {e}")))?,
+            });
+        }
+    }
+    let exchange_id = match (a.str("refresh_from"), steps.last()) {
+        (Some(id), _) => exchange_of(&id)?,
+        (None, Some(last)) => last.exchange_id.clone(),
+        (None, None) => return Ok(None),
+    };
+    Ok(Some(RefreshMacro {
+        exchange_id,
+        extract: extract_arg(a)?,
+        steps,
+        logged_in: indicator_arg(a, "logged_in")?,
+        logged_out: indicator_arg(a, "logged_out")?,
+    }))
+}
+
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("persona.set", Effect::Mutates)
-            .doc("Creates or replaces a persona: headers, cookies, a refresh macro (a recorded login exchange plus extraction rules) and the statuses that trigger it. `tag` makes traffic of that source tag teach the persona (cookies, Authorization).")
+            .doc("Creates or replaces a persona: headers, cookies, a refresh macro (one recorded login exchange plus extraction rules, or `steps`: a multi-step login with the jar carried between steps and {{var:NAME}} captures) and what triggers it: statuses (`refresh_on`) and logged-in/out indicators. Sends as the persona refresh it once and retry when a response shows it logged out. `tag` makes traffic of that source tag teach the persona (cookies, Authorization).")
             .arg("key", "string", "persona name")
             .returns("map")
             .opts(&[
@@ -207,18 +288,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("refresh_from", "string", "login exchange replayed to refresh"),
                 ("extract", "array", "extraction rules for the refresh"),
                 ("refresh_on", "array", "statuses that trigger a refresh (default 401, 419, 440)"),
+                ("steps", "array", "multi-step login: [{from, url?, body?, set_header?: [\"Name: value\"], capture?: [{name, from}], extract?: [...]}] replayed in order with the jar carried along; {{var:NAME}} in url/body/headers takes a value captured earlier"),
+                ("logged_in", "map", "indicator {status?, body?, header?, url_contains?}: a covered response NOT matching it means logged out"),
+                ("logged_out", "map", "indicator {status?, body?, header?, url_contains?}: a response matching it means logged out"),
                 ("tag", "string", "learn from this source tag's traffic"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("persona.set", &v);
             let key = a.req_str("key")?;
-            let refresh = match a.str("refresh_from") {
-                Some(id) => Some(RefreshMacro {
-                    exchange_id: super::history::ex_id(&Args::new("persona.set", &json!({"id": id})), "id")?.id,
-                    extract: extract_arg(&a)?,
-                }),
-                None => None,
-            };
+            let refresh = macro_arg(&a)?;
             let refresh_on: Vec<u16> = a.strings("refresh_on").iter().filter_map(|s| s.parse().ok()).collect();
             cx.d.traffic.sessions().upsert(Persona {
                 key: key.clone(),
@@ -299,7 +377,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 cx.d.traffic
                     .refresh_persona(
                         &key,
-                        Some(open_gate()),
+                        Some(macro_gate(&cx)),
                         None,
                         Some(tokio::time::Instant::now() + Duration::from_secs(60)),
                     )
@@ -380,7 +458,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let refresh_on = cx.d.traffic.sessions().refresh_on(&key);
                 cx.d.traffic.sessions().upsert(Persona { key: key.clone(), state, refresh: None, refresh_on_status: refresh_on, generation: 0 });
             }
-            let refresh = (!res.exchange_id.is_empty()).then(|| RefreshMacro { exchange_id: res.exchange_id.clone(), extract: extract.clone() });
+            let refresh = (!res.exchange_id.is_empty()).then(|| RefreshMacro { exchange_id: res.exchange_id.clone(), extract: extract.clone(), ..RefreshMacro::default() });
             let current = cx.d.traffic.sessions().snapshot(&key).map(|s| s.0).unwrap_or_default();
             cx.d.traffic.sessions().upsert(Persona {
                 key: key.clone(),

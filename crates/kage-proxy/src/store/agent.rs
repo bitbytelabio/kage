@@ -73,7 +73,9 @@ CREATE TABLE IF NOT EXISTS issues (
   state      TEXT NOT NULL DEFAULT 'new', -- new, confirmed, false_positive, fixed, reported
   note       TEXT NOT NULL DEFAULT '',
   session    TEXT NOT NULL DEFAULT '',
-  dedup      TEXT NOT NULL UNIQUE
+  dedup      TEXT NOT NULL UNIQUE,
+  cwe        TEXT NOT NULL DEFAULT '',     -- comma-separated CWE ids
+  remediation TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_issues_host ON issues(host, severity);
 ";
@@ -720,6 +722,11 @@ pub struct NewIssue {
     pub session: String,
     /// Same key = same finding (re-filing updates nothing). Empty: rule + host + title.
     pub dedup: String,
+    /// CWE ids, comma-separated (`79`, `89,20`).
+    #[serde(default)]
+    pub cwe: String,
+    #[serde(default)]
+    pub remediation: String,
 }
 
 /// A stored finding.
@@ -741,6 +748,9 @@ pub struct IssueRow {
     pub state: String,
     pub note: String,
     pub session: String,
+    /// CWE ids, comma-separated.
+    pub cwe: String,
+    pub remediation: String,
 }
 
 /// Filters of [`Traffic::issues`].
@@ -769,7 +779,7 @@ pub fn severity_rank(s: &str) -> i64 {
     }
 }
 
-const ISSUE_COLS: &str = "id,ts,updated,source,rule,severity,confidence,title,host,url,exchange,evidence,detail,state,note,session";
+const ISSUE_COLS: &str = "id,ts,updated,source,rule,severity,confidence,title,host,url,exchange,evidence,detail,state,note,session,cwe,remediation";
 const SEVERITY_RANK_SQL: &str = "(CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)";
 
 fn issue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IssueRow> {
@@ -790,6 +800,8 @@ fn issue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IssueRow> {
         state: r.get(13)?,
         note: r.get(14)?,
         session: r.get(15)?,
+        cwe: r.get(16)?,
+        remediation: r.get(17)?,
     })
 }
 
@@ -805,7 +817,7 @@ impl Traffic {
         let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.db.conn()?;
         let n = conn.exec(
-            "INSERT OR IGNORE INTO issues(ts,updated,source,rule,severity,confidence,title,host,url,exchange,evidence,detail,session,dedup) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO issues(ts,updated,source,rule,severity,confidence,title,host,url,exchange,evidence,detail,session,dedup,cwe,remediation) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 now,
                 now,
@@ -820,7 +832,9 @@ impl Traffic {
                 i.evidence,
                 i.detail,
                 i.session,
-                dedup
+                dedup,
+                i.cwe,
+                i.remediation
             ],
         )?;
         Ok((n > 0).then(|| conn.conn_ref().last_insert_rowid()))
@@ -900,4 +914,33 @@ impl Traffic {
         )?;
         Ok(n > 0)
     }
+}
+
+/// Adds the issue columns that shipped after the table did.
+pub(crate) fn ensure_issue_columns(
+    conn: &crate::store::sqlite_pool::PooledConn,
+) -> std::result::Result<(), crate::store::sqlite_pool::DbError> {
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.conn_ref().prepare("PRAGMA table_info(issues)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            existing.insert(r.get::<_, String>(1)?);
+        }
+    }
+    for (name, ddl) in [
+        (
+            "cwe",
+            "ALTER TABLE issues ADD COLUMN cwe TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "remediation",
+            "ALTER TABLE issues ADD COLUMN remediation TEXT NOT NULL DEFAULT ''",
+        ),
+    ] {
+        if !existing.contains(name) {
+            conn.exec_batch(ddl)?;
+        }
+    }
+    Ok(())
 }

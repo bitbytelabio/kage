@@ -142,6 +142,80 @@ impl FnDesc {
         format!("{}({}) -> {}", self.name, params.join(", "), self.returns)
     }
 
+    /// The declared type of argument `k` (a parameter or an option).
+    fn type_of(&self, k: &str) -> Option<&'static str> {
+        self.params
+            .iter()
+            .find(|p| !p.flatten && p.name == k)
+            .map(|p| p.ty)
+            .or_else(|| {
+                self.options
+                    .iter()
+                    .find(|(o, _, _)| *o == k)
+                    .map(|(_, t, _)| *t)
+            })
+    }
+
+    /// Refuses an argument object with a key the function does not declare (with a "did you
+    /// mean" hint), or a value that cannot be the declared type. Values stay lenient where the
+    /// handlers coerce: numbers and booleans as strings, arrays as comma-separated strings, maps
+    /// as JSON text.
+    pub fn check_args(&self, args: &Value) -> Result<(), CallError> {
+        let Some(map) = args.as_object() else {
+            return Err(CallError::usage(format!(
+                "{}: arguments must be a JSON object",
+                self.name
+            )));
+        };
+        for (k, v) in map {
+            let Some(ty) = self.type_of(k) else {
+                let names = self
+                    .params
+                    .iter()
+                    .filter(|p| !p.flatten)
+                    .map(|p| p.name)
+                    .chain(self.options.iter().map(|(o, _, _)| *o));
+                let hint = match suggest(k, names) {
+                    Some(s) => format!("did you mean `{s}`? signature: {}", self.signature()),
+                    None => format!("signature: {} (kage ref {})", self.signature(), self.name),
+                };
+                let mut err = CallError::usage(format!("{}: unknown argument `{k}`", self.name))
+                    .with_hint(hint);
+                err.code = "unknown_argument".to_owned();
+                return Err(err);
+            };
+            if !value_fits(ty, v) {
+                return Err(CallError::usage(format!(
+                    "{}: `{k}` must be {}, got {v}",
+                    self.name,
+                    type_phrase(ty)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// A JSON Schema (draft 2020-12) of the argument object.
+    pub fn json_schema(&self) -> Value {
+        let mut props = Map::new();
+        let mut required = Vec::new();
+        for p in self.params.iter().filter(|p| !p.flatten) {
+            props.insert(p.name.to_owned(), schema_of(p.ty, p.doc));
+            if p.required {
+                required.push(Value::String(p.name.to_owned()));
+            }
+        }
+        for (name, ty, doc) in &self.options {
+            props.insert((*name).to_owned(), schema_of(ty, doc));
+        }
+        let mut s = Map::new();
+        s.insert("type".to_owned(), Value::String("object".to_owned()));
+        s.insert("properties".to_owned(), Value::Object(props));
+        s.insert("required".to_owned(), Value::Array(required));
+        s.insert("additionalProperties".to_owned(), Value::Bool(false));
+        Value::Object(s)
+    }
+
     /// Builds the argument object from positional values (the Rhai calling convention):
     /// the i-th value binds to the i-th parameter; a flattened map merges its keys.
     pub fn bind_positional(&self, values: Vec<Value>) -> Result<Value, CallError> {
@@ -240,15 +314,22 @@ struct Entry<C> {
     handler: Handler<C>,
 }
 
+/// Told about every finished [`Registry::call`]: the context, the function, its arguments,
+/// the result and how long it took.
+pub type CallObserver<C> =
+    Arc<dyn Fn(&C, &FnDesc, &Value, &Result<Value, CallError>, std::time::Duration) + Send + Sync>;
+
 /// Registered functions, by dotted name.
 pub struct Registry<C> {
     fns: BTreeMap<String, Entry<C>>,
+    observer: std::sync::OnceLock<CallObserver<C>>,
 }
 
 impl<C> Default for Registry<C> {
     fn default() -> Self {
         Self {
             fns: BTreeMap::new(),
+            observer: std::sync::OnceLock::new(),
         }
     }
 }
@@ -294,26 +375,95 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
         }
     }
 
-    /// Calls `name` with an argument object (`null` is `{}`).
+    /// Calls `name` with an argument object (`null` is `{}`), checked against its descriptor.
     pub async fn call(&self, cx: C, name: &str, args: Value) -> Result<Value, CallError> {
-        let (_, h) = self.handler(name)?;
+        let (desc, h) = self.handler(name)?;
         let args = if args.is_null() {
             Value::Object(Map::new())
         } else {
             args
         };
-        if !args.is_object() {
-            return Err(CallError::usage(format!(
-                "{name}: arguments must be a JSON object"
-            )));
-        }
-        h(cx, args).await
+        let Some(o) = self.observer.get() else {
+            desc.check_args(&args)?;
+            return h(cx, args).await;
+        };
+        let started = std::time::Instant::now();
+        let res = match desc.check_args(&args) {
+            Ok(()) => h(cx.clone(), args.clone()).await,
+            Err(e) => Err(e),
+        };
+        o(&cx, desc, &args, &res, started.elapsed());
+        res
+    }
+
+    /// Installs the observer told about every call (once; later calls are ignored).
+    pub fn observe(&self, f: CallObserver<C>) {
+        let _ = self.observer.set(f);
     }
 
     /// The registered name closest to `name` (method part or whole name), when close enough.
     pub fn suggest(&self, name: &str) -> Option<String> {
         suggest(name, self.fns.keys().map(String::as_str))
     }
+}
+
+/// Whether `v` can be an argument of declared type `ty` (as the handlers coerce it).
+fn value_fits(ty: &str, v: &Value) -> bool {
+    match (ty, v) {
+        (_, Value::Null) => true,
+        ("int", Value::Number(n)) => {
+            n.as_i64().is_some() || n.as_f64().is_some_and(|f| f.fract() == 0.0)
+        }
+        ("int", Value::String(s)) => s.trim().is_empty() || s.trim().parse::<i64>().is_ok(),
+        ("float", Value::Number(_)) => true,
+        ("float", Value::String(s)) => s.trim().parse::<f64>().is_ok(),
+        ("bool", Value::Bool(_) | Value::Number(_)) => true,
+        ("bool", Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "1" | "true" | "false" | "yes" | "no" | "on" | "off"
+        ),
+        ("array", Value::Array(_) | Value::String(_)) => true,
+        ("map", Value::Object(_) | Value::String(_)) => true,
+        (
+            "string" | "path" | "file_or_text",
+            Value::String(_) | Value::Number(_) | Value::Bool(_),
+        ) => true,
+        ("int" | "float" | "bool" | "array" | "map" | "string" | "path" | "file_or_text", _) => {
+            false
+        }
+        _ => true,
+    }
+}
+
+fn type_phrase(ty: &str) -> &'static str {
+    match ty {
+        "int" => "an integer",
+        "float" => "a number",
+        "bool" => "a boolean",
+        "array" => "an array (or a comma-separated string)",
+        "map" => "a map",
+        _ => "a string",
+    }
+}
+
+fn schema_of(ty: &str, doc: &str) -> Value {
+    let t = match ty {
+        "int" => Some("integer"),
+        "float" => Some("number"),
+        "bool" => Some("boolean"),
+        "array" => Some("array"),
+        "map" => Some("object"),
+        "string" | "path" | "file_or_text" => Some("string"),
+        _ => None,
+    };
+    let mut m = Map::new();
+    if let Some(t) = t {
+        m.insert("type".to_owned(), Value::String(t.to_owned()));
+    }
+    if !doc.is_empty() {
+        m.insert("description".to_owned(), Value::String(doc.to_owned()));
+    }
+    Value::Object(m)
 }
 
 /// The candidate closest to `name` by edit distance (whole name, or the method part after
@@ -486,6 +636,47 @@ mod tests {
         assert!(err.hint.contains("history.ls"), "{}", err.hint);
         let err = r.call((), "histroy.get", Value::Null).await.unwrap_err();
         assert!(err.hint.contains("history.get"), "{}", err.hint);
+    }
+
+    #[tokio::test]
+    async fn unknown_keys_and_bad_types_are_refused() {
+        let mut r = reg();
+        r.register(
+            FnDesc::new("http.send", Effect::Sends).opts(&[
+                ("persona", "string", "send as"),
+                ("timeout", "int", "seconds"),
+                ("hooks", "bool", ""),
+                ("set_header", "array", ""),
+            ]),
+            |(), v| async move { Ok(v) },
+        );
+        let err = r
+            .call((), "http.send", json!({"perona": "bob"}))
+            .await
+            .unwrap_err();
+        assert_eq!((err.exit, err.code.as_str()), (2, "unknown_argument"));
+        assert!(err.hint.contains("`persona`"), "{}", err.hint);
+        let err = r
+            .call((), "http.send", json!({"timeout": "soon"}))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("an integer"), "{}", err.message);
+        assert!(
+            r.call((), "http.send", json!({"hooks": {"x": 1}}))
+                .await
+                .is_err()
+        );
+        // Lenient forms the handlers coerce stay accepted.
+        let ok = json!({"timeout": "30", "hooks": "yes", "set_header": "A: 1", "persona": 7});
+        assert_eq!(r.call((), "http.send", ok.clone()).await.unwrap(), ok);
+
+        let s = r.get("http.send").unwrap().json_schema();
+        assert_eq!(s["additionalProperties"], json!(false));
+        assert_eq!(s["properties"]["timeout"]["type"], "integer");
+        assert_eq!(
+            r.get("history.get").unwrap().json_schema()["required"],
+            json!(["id"])
+        );
     }
 
     #[test]

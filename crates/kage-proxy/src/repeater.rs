@@ -314,9 +314,18 @@ impl Traffic {
         let Some(gate) = base.macro_gate.clone() else {
             return Ok(res);
         };
-        if !self.sessions.refresh_on(&key).contains(&status)
-            || self.sessions.refresh_macro(&key).is_none()
-        {
+        let Some(mac) = self.sessions.refresh_macro(&key) else {
+            return Ok(res);
+        };
+        let logged_out = self.sessions.refresh_on(&key).contains(&status) || {
+            let headers: Vec<(String, String)> = res
+                .headers
+                .iter()
+                .map(|h| (h.name.clone(), h.value.clone()))
+                .collect();
+            mac.logged_out_by(url.as_str(), status, &headers, &res.body)
+        };
+        if !logged_out {
             return Ok(res);
         }
         if let Err(err) = self
@@ -411,68 +420,149 @@ impl Traffic {
             .ok_or_else(|| persona_err("no refresh macro".to_owned()))?;
         self.sessions
             .refresh(key, seen, |state| async move {
-                let t = Arc::clone(self);
-                let id = mac.exchange_id.clone();
-                let view = tokio::task::spawn_blocking(move || t.scan_view(&id, MACRO_MAX_BODY))
-                    .await
-                    .map_err(|e| format!("macro exchange read: {e}"))?
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("macro exchange {} not found", mac.exchange_id))?;
-                let resolve = match &gate {
-                    Some(gate) => {
-                        let host = url::Url::parse(&view.url)
-                            .ok()
-                            .and_then(|u| u.host_str().map(str::to_owned))
-                            .unwrap_or_default();
-                        Some(gate(&host, &view.method)?)
+                if mac.steps.is_empty() {
+                    let step = kage_session::MacroStep {
+                        exchange_id: mac.exchange_id.clone(),
+                        ..kage_session::MacroStep::default()
+                    };
+                    let (url, headers, body) = self
+                        .macro_step(
+                            &step,
+                            None,
+                            &std::collections::HashMap::new(),
+                            gate.as_ref(),
+                            deadline,
+                        )
+                        .await?;
+                    let mut next = state;
+                    let n = kage_session::extract(&headers, &body, &mac.extract, &url, &mut next)?;
+                    if n == 0 {
+                        return Err("refresh macro extracted nothing".to_owned());
                     }
-                    None => None,
-                };
-                let headers = view
-                    .req_head
-                    .lines()
-                    .skip(1)
-                    .filter_map(|l| l.split_once(':'))
-                    .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
-                    .filter(|(n, _)| {
-                        !n.eq_ignore_ascii_case("content-length")
-                            && !n.eq_ignore_ascii_case("transfer-encoding")
-                    })
-                    .map(|(name, value)| ReplayHeader { name, value })
-                    .collect();
-                let res = self
-                    .replay_once(
-                        ReplayRequest {
-                            method: view.method.clone(),
-                            url: view.url.clone(),
-                            headers,
-                            body: view.req_body,
-                            mode: ReplayMode::Auto,
-                            parent_id: mac.exchange_id.clone(),
-                            origin: crate::origin::MACRO.to_owned(),
-                            resolve,
-                            ..ReplayRequest::default()
-                        },
-                        deadline,
-                    )
-                    .await
-                    .map_err(|e| format!("macro replay: {e}"))?;
-                let url = url::Url::parse(&view.url).map_err(|e| format!("macro url: {e}"))?;
-                let resp_headers: Vec<(String, String)> = res
-                    .headers
-                    .iter()
-                    .map(|h| (h.name.clone(), h.value.clone()))
-                    .collect();
+                    return Ok(next);
+                }
+                // Multi-step: the jar is carried from step to step; captures fill later steps.
                 let mut next = state;
-                let n =
-                    kage_session::extract(&resp_headers, &res.body, &mac.extract, &url, &mut next)?;
-                if n == 0 {
-                    return Err("refresh macro extracted nothing".to_owned());
+                let mut vars = std::collections::HashMap::new();
+                let mut learned = 0usize;
+                let last = mac.steps.len() - 1;
+                for (i, step) in mac.steps.iter().enumerate() {
+                    let (url, headers, body) = self
+                        .macro_step(step, Some(&next), &vars, gate.as_ref(), deadline)
+                        .await
+                        .map_err(|e| format!("step {}: {e}", i + 1))?;
+                    let cookies: Vec<&str> = headers
+                        .iter()
+                        .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
+                        .map(|(_, v)| v.as_str())
+                        .collect();
+                    learned += usize::from(next.learn_set_cookies(&url, &cookies));
+                    for c in &step.capture {
+                        let value = kage_session::read_value(&c.from, &headers, &body, &url)?
+                            .ok_or_else(|| {
+                                format!("step {}: capture {} found nothing", i + 1, c.name)
+                            })?;
+                        vars.insert(c.name.clone(), value);
+                    }
+                    learned +=
+                        kage_session::extract(&headers, &body, &step.extract, &url, &mut next)?;
+                    if i == last {
+                        // The macro's own rules read the final response.
+                        learned +=
+                            kage_session::extract(&headers, &body, &mac.extract, &url, &mut next)?;
+                    }
+                }
+                if learned == 0 {
+                    return Err(
+                        "refresh macro learned nothing (no Set-Cookie, no extraction)".to_owned(),
+                    );
                 }
                 Ok(next)
             })
             .await
             .map_err(|e| persona_err(e.to_string()))
+    }
+
+    /// Replays one login macro step: the recorded request with the step's overrides and
+    /// variables, sent with `state`'s headers and cookies when given. Returns the URL and the
+    /// response headers and body.
+    async fn macro_step(
+        self: &Arc<Self>,
+        step: &kage_session::MacroStep,
+        state: Option<&kage_session::PersonaState>,
+        vars: &std::collections::HashMap<String, String>,
+        gate: Option<&MacroGate>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(url::Url, Vec<(String, String)>, Vec<u8>), String> {
+        let t = Arc::clone(self);
+        let id = step.exchange_id.clone();
+        let view = tokio::task::spawn_blocking(move || t.scan_view(&id, MACRO_MAX_BODY))
+            .await
+            .map_err(|e| format!("macro exchange read: {e}"))?
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("macro exchange {} not found", step.exchange_id))?;
+        let target = match &step.url {
+            Some(u) => kage_session::fill_vars(u, vars)?,
+            None => view.url.clone(),
+        };
+        let url = url::Url::parse(&target).map_err(|e| format!("macro url: {e}"))?;
+        let resolve = match gate {
+            Some(gate) => Some(gate(url.host_str().unwrap_or_default(), &view.method)?),
+            None => None,
+        };
+        let mut headers: Vec<(String, String)> = view
+            .req_head
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
+            .filter(|(n, _)| {
+                !n.eq_ignore_ascii_case("content-length")
+                    && !n.eq_ignore_ascii_case("transfer-encoding")
+            })
+            .collect();
+        if step.url.is_some() {
+            // Another target: the recorded Host would point at the old one.
+            headers.retain(|(h, _)| !h.eq_ignore_ascii_case("host"));
+        }
+        // The persona first: a step's own headers (a captured token) win over it.
+        if let Some(s) = state {
+            s.apply(&url, &mut headers);
+        }
+        for (n, v) in &step.set_headers {
+            headers.retain(|(h, _)| !h.eq_ignore_ascii_case(n));
+            headers.push((n.clone(), kage_session::fill_vars(v, vars)?));
+        }
+        let body = match &step.body {
+            Some(b) => kage_session::fill_vars(b, vars)?.into_bytes(),
+            None => view.req_body,
+        };
+        let res = self
+            .replay_once(
+                ReplayRequest {
+                    method: view.method.clone(),
+                    url: url.to_string(),
+                    headers: headers
+                        .into_iter()
+                        .map(|(name, value)| ReplayHeader { name, value })
+                        .collect(),
+                    body,
+                    mode: ReplayMode::Auto,
+                    parent_id: step.exchange_id.clone(),
+                    origin: crate::origin::MACRO.to_owned(),
+                    resolve,
+                    ..ReplayRequest::default()
+                },
+                deadline,
+            )
+            .await
+            .map_err(|e| format!("macro replay: {e}"))?;
+        let resp_headers = res
+            .headers
+            .iter()
+            .map(|h| (h.name.clone(), h.value.clone()))
+            .collect();
+        Ok((url, resp_headers, res.body))
     }
 
     /// The id the proxy recorded a proxy-mode replay under: recording runs on the proxy's

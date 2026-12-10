@@ -52,6 +52,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 "include": f.include,
                 "exclude": f.exclude,
                 "locked": f.locked,
+                "enforce": f.enforce,
+                "enforced": crate::egress::enforced(&cx.d, &cx.s),
                 "epoch": cx.d.scope.epoch(),
                 "unset": f.include.is_empty(),
                 "file": cx.d.paths.data.join("scope.toml"),
@@ -74,6 +76,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("map")
             .opts(&[("exclude", "bool", "remove from the exclude list")]),
         |cx: Cx, v| blocking(cx, move |cx| edit(cx, v, "scope.rm", false)),
+    );
+    r.register(
+        FnDesc::new("scope.enforce", Effect::Mutates)
+            .doc("Turns agent egress enforcement on or off for the project (scope.toml `enforce`): sends, jobs and macros to out-of-scope targets, or to names resolving to non-public addresses the scope does not include (cloud metadata, loopback, private ranges), are refused with error[scope_blocked] (exit 4). Proxied client traffic is never blocked. A session may override it with `session set scope.enforce=on|off`.")
+            .arg("on", "bool", "enforce")
+            .returns("map"),
+        |cx: Cx, v| {
+            blocking(cx, move |cx| {
+                let a = Args::new("scope.enforce", &v);
+                let on = a.bool("on")?;
+                let epoch = cx.d.scope.set_enforce(on, &cx.s.id)?;
+                cx.d.events.emit(
+                    "scope-edit",
+                    &cx.s.id,
+                    &format!("enforce={on} epoch={epoch}"),
+                    json!({"enforce": on, "epoch": epoch}),
+                );
+                Ok(json!({"enforce": on, "enforced": crate::egress::enforced(&cx.d, &cx.s)}))
+            })
+        },
     );
     r.register(
         FnDesc::new("scope.check", Effect::Reads)

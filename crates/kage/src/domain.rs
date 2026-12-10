@@ -434,6 +434,7 @@ pub(crate) struct Globals {
     pub(crate) text: bool,
     pub(crate) data: Option<std::path::PathBuf>,
     pub(crate) session: Option<String>,
+    pub(crate) idempotency_key: Option<String>,
 }
 
 /// Splits global flags out of an external verb's words.
@@ -455,11 +456,19 @@ pub(crate) fn globals(words: Vec<String>) -> Result<(Vec<String>, Globals), RpcE
             "--session" => {
                 g.session = Some(it.next().ok_or_else(|| usage("--session needs a value"))?)
             }
+            "--idempotency-key" => {
+                g.idempotency_key = Some(
+                    it.next()
+                        .ok_or_else(|| usage("--idempotency-key needs a value"))?,
+                )
+            }
             _ => {
                 if let Some(v) = w.strip_prefix("--data=") {
                     g.data = Some(v.into());
                 } else if let Some(v) = w.strip_prefix("--session=") {
                     g.session = Some(v.to_owned());
+                } else if let Some(v) = w.strip_prefix("--idempotency-key=") {
+                    g.idempotency_key = Some(v.to_owned());
                 } else {
                     out.push(w);
                 }

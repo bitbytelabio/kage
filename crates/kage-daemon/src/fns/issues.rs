@@ -25,10 +25,14 @@ fn issue_json(i: &IssueRow, full: bool) -> Value {
         "host": i.host,
         "state": i.state,
         "source": i.source,
+        "rule": i.rule,
         "x": i.exchange,
     });
+    if !i.cwe.is_empty() {
+        v["cwe"] = json!(i.cwe);
+    }
     if full {
-        v["rule"] = json!(i.rule);
+        v["remediation"] = json!(i.remediation);
         v["confidence"] = json!(i.confidence);
         v["url"] = json!(kage_view::one_line(&i.url, 2048));
         v["evidence"] = json!(fence("evidence", &i.id.to_string(), &i.evidence));
@@ -107,6 +111,22 @@ impl Passive {
                         .unwrap_or_default(),
                     session: String::new(),
                     dedup: format!("passive|{}|{host}|{}", i.rule_id, i.dedup_key),
+                    cwe: i
+                        .rule
+                        .as_ref()
+                        .map(|r| {
+                            r.cwe
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default(),
+                    remediation: i
+                        .rule
+                        .as_ref()
+                        .map(|r| r.remediation.clone())
+                        .unwrap_or_default(),
                 };
                 if let Ok(Some(n)) = d.traffic.issue_add(&ni) {
                     out.push(n);
@@ -186,6 +206,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("evidence", "string", "evidence"),
                 ("detail", "string", "description"),
                 ("confidence", "string", "certain, firm, tentative"),
+                ("cwe", "string", "CWE id(s), comma-separated"),
+                ("remediation", "string", "how to fix"),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -216,6 +238,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     evidence: a.str_or("evidence", ""),
                     detail: a.str_or("detail", ""),
                     session: cx.s.id.clone(),
+                    cwe: a.str_or("cwe", ""),
+                    remediation: a.str_or("remediation", ""),
                 };
                 match cx.d.traffic.issue_add(&ni).map_err(proxy_err)? {
                     Some(id) => {

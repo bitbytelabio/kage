@@ -38,6 +38,7 @@ fn host_matcher(rule: &str) -> Result<HostMatcher, CallError> {
         include: vec![rule.to_owned()],
         exclude: Vec::new(),
         locked: false,
+        enforce: false,
     })
     .map_err(|errs| {
         CallError::usage(

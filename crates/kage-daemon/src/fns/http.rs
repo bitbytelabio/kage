@@ -2,7 +2,6 @@
 //! warnings and request budgets.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kage_proxy::{
@@ -302,22 +301,32 @@ pub(crate) fn diff_ids(cx: &Cx, a: &str, b: &str) -> Result<Value, CallError> {
     Ok(v)
 }
 
-/// Checks and counts the session's request budget (`budget.requests`).
+/// Checks and counts the request budget (`budget.requests`) of the session and of every
+/// ancestor session: a subagent's requests count against its parents' caps too. Counters live
+/// in the project state, so a daemon restart does not reset them.
 pub(crate) fn spend(cx: &Cx, n: i64) -> Result<(), CallError> {
-    if let Some(cap) =
-        cx.s.setting("budget.requests")
-            .and_then(|v| v.parse::<i64>().ok())
-    {
-        let sent = cx.s.sent.load(Ordering::Relaxed);
-        if sent + n > cap {
-            return Err(
-                CallError::budget(format!("request budget exhausted ({sent}/{cap})"))
-                    .with_hint("raise it: kage session set budget.requests=N (empty = no cap)"),
-            );
-        }
+    let cap =
+        |s: &crate::sessions::Session| s.setting("budget.requests").and_then(|v| v.parse().ok());
+    let mut chain: Vec<(String, Option<i64>)> = vec![(cx.s.id.clone(), cap(&cx.s))];
+    let mut parent = cx.s.parent.clone();
+    while !parent.is_empty() && chain.len() < 16 {
+        let Some(p) = cx.d.sessions.resolve(&parent) else {
+            break;
+        };
+        chain.push((p.id.clone(), cap(&p)));
+        parent = p.parent.clone();
     }
-    cx.s.sent.fetch_add(n, Ordering::Relaxed);
-    Ok(())
+    cx.d.state
+        .budget_spend(&chain, n)
+        .map_err(|(who, sent, cap)| {
+            let whose = if who == cx.s.id {
+                String::new()
+            } else {
+                format!(" of parent session {who}")
+            };
+            CallError::budget(format!("request budget{whose} exhausted ({sent}/{cap})"))
+                .with_hint("raise it: kage session set budget.requests=N (empty = no cap)")
+        })
 }
 
 /// Warns (and emits `scope-out`) when `url` is outside an active scope; never blocks.
@@ -376,7 +385,6 @@ pub(crate) async fn send_draft(
         texts.push(r);
     }
     let probes = oast_probes(cx, &texts).await?;
-    spend(cx, 1)?;
     let cx2 = cx.clone();
     let probes2 = probes.clone();
     let (req, secrets) = tokio::task::spawn_blocking(move || -> Result<_, CallError> {
@@ -419,6 +427,7 @@ pub(crate) async fn send_draft(
                 mode,
                 http_version: http,
                 raw,
+                macro_gate: persona.is_some().then(|| super::persona::macro_gate(&cx2)),
                 persona,
                 parent_id: d.parent.clone(),
                 tag: cx2.s.tag.clone(),
@@ -431,7 +440,18 @@ pub(crate) async fn send_draft(
     .await
     .map_err(|e| CallError::runtime(e.to_string()))??;
     cx.s.remember_secrets(&secrets);
+    let mut req = req;
     let url = req.url.clone();
+    crate::egress::check(cx, &url).await?;
+    // Enforced: dial the addresses the gate approves (no re-resolution in between), which
+    // takes a direct mode; proxy mode stays only when rewrite rules and hooks were asked for.
+    if let Some(gate) = crate::egress::EgressGate::for_session(cx) {
+        req.resolve = Some(kage_intruder::gated_resolve(gate));
+        if req.mode == ReplayMode::Proxy && !req.apply_rules {
+            req.mode = ReplayMode::Auto;
+        }
+    }
+    spend(cx, 1)?;
     if let Ok(u) = url::Url::parse(&url) {
         let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
         cx.d.pacer
@@ -602,6 +622,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("http.ws", &v);
             let url = a.req_str("url")?;
+            let http_url = url.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
+            crate::egress::check(&cx, &http_url).await?;
             let mut headers: Vec<ReplayHeader> = Vec::new();
             let mut parent = String::new();
             if a.get("from").is_some() {
@@ -641,6 +663,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         idle_ms: u64::try_from(a.i64_or("idle_ms", 0)?.max(0)).unwrap_or(0),
                         parent_id: parent,
                         tag: cx.s.tag.clone(),
+                        resolve: crate::egress::EgressGate::for_session(&cx).map(kage_intruder::gated_resolve),
                         ..WsReplayRequest::default()
                     },
                     Some(tokio::time::Instant::now() + Duration::from_secs(60)),

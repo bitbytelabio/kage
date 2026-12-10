@@ -119,6 +119,8 @@ pub struct Daemon {
     pub(crate) control: std::sync::Mutex<Option<std::net::SocketAddr>>,
     /// Vault values to mask in outputs, refreshed every 2 s.
     pub(crate) masks: std::sync::Mutex<(std::time::Instant, MaskTable)>,
+    /// Idempotency keys of calls in flight (`session\0key\0fn`).
+    pub(crate) idem_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// `(plaintext, mask)` pairs, longest plaintext first.
@@ -432,6 +434,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     let config = Arc::new(crate::config::ConfigFile::load(data.join("kage.toml")));
     let oast = crate::oast::Oast::new(Arc::clone(&state), Arc::clone(&config));
     let (passive, passive_warnings) = crate::fns::issues::Passive::load(&data);
+    registry.observe(crate::fns::audit::observer());
     let engine = Engine::new(registry, tokio::runtime::Handle::current());
     let shutdown = CancellationToken::new();
     let d = Arc::new(Daemon {
@@ -465,6 +468,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         browser: tokio::sync::OnceCell::new(),
         browsers: std::sync::Mutex::new(std::collections::HashMap::new()),
         control: std::sync::Mutex::new(None),
+        idem_inflight: std::sync::Mutex::default(),
         masks: std::sync::Mutex::new((
             std::time::Instant::now() - Duration::from_secs(60),
             Arc::new(Vec::new()),
@@ -621,7 +625,7 @@ async fn pump(d: Arc<Daemon>) {
                     if !ev.tag.is_empty() {
                         d.sessions.touch_tag(&ev.tag);
                     }
-                    if to_scan.len() < 5000 && ![kage_proxy::origin::INTRUDER, kage_proxy::origin::AUTHZ, kage_proxy::origin::SEQUENCER, kage_proxy::origin::DNS].contains(&ev.origin.as_str()) {
+                    if to_scan.len() < 5000 && ![kage_proxy::origin::INTRUDER, kage_proxy::origin::AUTHZ, kage_proxy::origin::SEQUENCER, kage_proxy::origin::DNS, kage_proxy::origin::SCANNER].contains(&ev.origin.as_str()) {
                         to_scan.push(ev.id.clone());
                     }
                     if to_tap.len() < crate::fns::tap::MAX_PENDING && !d.taps.is_empty() {
@@ -676,6 +680,8 @@ async fn pump(d: Arc<Daemon>) {
 async fn assist_loop(d: Arc<Daemon>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut n: u64 = 0;
+    // Rows done per running job at the last progress event.
+    let mut progress: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     loop {
         tokio::select! {
             () = d.shutdown.cancelled() => return,
@@ -710,6 +716,13 @@ async fn assist_loop(d: Arc<Daemon>) {
             let _ =
                 tokio::task::spawn_blocking(move || crate::fns::persona::persist_dirty(&d2)).await;
         }
+        if n.is_multiple_of(5) {
+            let d2 = Arc::clone(&d);
+            let last = std::mem::take(&mut progress);
+            progress = tokio::task::spawn_blocking(move || job_progress(&d2, &last))
+                .await
+                .unwrap_or_default();
+        }
     }
 }
 
@@ -733,4 +746,43 @@ async fn housekeeping(d: Arc<Daemon>) {
             }
         }
     }
+}
+
+/// Emits `job-progress` for each running job whose row count moved since `last`; returns the
+/// new counts.
+fn job_progress(
+    d: &Daemon,
+    last: &std::collections::HashMap<i64, i64>,
+) -> std::collections::HashMap<i64, i64> {
+    let mut now_done = std::collections::HashMap::new();
+    for id in d.jobs.running() {
+        let Ok(Some(j)) = crate::jobs::get(&d.state, id) else {
+            continue;
+        };
+        // A job that just ended has had its job-done event.
+        if j["state"] != "running" {
+            continue;
+        }
+        let done = j["done"].as_i64().unwrap_or(0);
+        let planned = j["planned"].as_i64().unwrap_or(0);
+        now_done.insert(id, done);
+        if last.get(&id).copied().unwrap_or(0) == done {
+            continue;
+        }
+        let pct = if planned > 0 {
+            format!(" ({}%)", done * 100 / planned)
+        } else {
+            String::new()
+        };
+        d.events.emit(
+            "job-progress",
+            j["session"].as_str().unwrap_or_default(),
+            &format!(
+                "kage://job/{id} {} {done}/{planned}{pct}",
+                j["kind"].as_str().unwrap_or_default()
+            ),
+            json!({"job": id, "kind": j["kind"], "done": done, "planned": planned}),
+        );
+    }
+    now_done
 }

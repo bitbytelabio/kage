@@ -116,6 +116,10 @@ pub mod origin {
     pub const AUTHZ: &str = "authz";
     /// A sequencer sample request.
     pub const SEQUENCER: &str = "sequencer";
+    /// An active scan probe.
+    pub const SCANNER: &str = "scanner";
+    /// A crawler fetch (part of the site map, unlike probes).
+    pub const SPIDER: &str = "spider";
     /// A persona refresh (login) macro.
     pub const MACRO: &str = "macro";
     /// An imported HAR or archive entry.

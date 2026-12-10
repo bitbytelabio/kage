@@ -174,6 +174,8 @@ pub(crate) fn curl(proxy: &str, tag: &str, url: &str) {
 pub(crate) struct Seen {
     pub(crate) line: String,
     pub(crate) headers: Vec<(String, String)>,
+    /// The body, lossily decoded.
+    pub(crate) body: String,
 }
 
 impl Seen {
@@ -229,6 +231,7 @@ impl Target {
                     let req = Seen {
                         line: line.trim_end().to_owned(),
                         headers,
+                        body: String::from_utf8_lossy(&body).into_owned(),
                     };
                     let (status, ct, body) = route(&req);
                     seen.lock().unwrap().push(req);

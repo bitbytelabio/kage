@@ -27,6 +27,11 @@ pub struct ScopeFile {
     /// Refuse edits (operator lock).
     #[serde(default)]
     pub locked: bool,
+    /// Enforce the scope on agent egress: sends, jobs and macros to out-of-scope targets, or to
+    /// names resolving to non-public addresses outside the scope, are refused. The view stays
+    /// as is; proxied client traffic is never blocked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,6 +415,7 @@ mod tests {
                 "https://app.target.com/logout".into(),
             ],
             locked: false,
+            enforce: false,
         })
         .unwrap()
     }

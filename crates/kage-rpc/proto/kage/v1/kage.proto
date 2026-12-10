@@ -69,6 +69,9 @@ message CallReq {
   string session = 1;
   string fn = 2;
   string args_json = 3;
+  // Retry-safe calls: a `sends`/`mutates` call repeated with the same key, function and
+  // arguments within 24 h returns the first result instead of acting again.
+  string idempotency_key = 4;
 }
 
 message CallResp {

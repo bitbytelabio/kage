@@ -1,0 +1,27 @@
+// Server-side request forgery (CWE-918): URL-like values pointed at {{oast}} (filed when the
+// out-of-band hit arrives) and at the cloud metadata service.
+
+fn check(ex) {
+    let found = [];
+    let names = ["url", "uri", "link", "src", "source", "dest", "target", "callback", "webhook", "feed", "host", "domain", "site", "image", "img", "avatar", "endpoint", "proxy", "fetch", "load", "path", "file", "document", "pdf"];
+    let marker = "(ami-id|instance-id|iam/|computeMetadata|metadata/v1)";
+    if regex_is_match(marker, scan.probe(ex.id).body) {
+        return found;
+    }
+    for p in kg_points(ex, 40) {
+        let n = p.name.to_lower();
+        if !(names.contains(n) || p.value.starts_with("http") || regex_is_match("^[a-z0-9.-]+\\.[a-z]{2,}(/|$)", p.value)) {
+            continue;
+        }
+        scan.probe(ex.id, p.id, "http://{{oast}}/");
+        let r = scan.probe(ex.id, p.id, "http://169.254.169.254/latest/meta-data/");
+        let m = regex_find(marker, r.body);
+        if m != () {
+            found.push(kg_issue("ssrf-metadata", "Server-side request forgery (cloud metadata reachable)", "critical", "certain", p, r,
+                kg_around(r.body, m),
+                "The server fetched the URL in the value and returned the cloud metadata service's answer.",
+                "918", "Fetch only allow-listed hosts; resolve and block private, loopback and link-local addresses; require IMDSv2."));
+        }
+    }
+    found
+}

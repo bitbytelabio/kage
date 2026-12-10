@@ -266,3 +266,27 @@ pub(crate) fn ranked_json(r: &Ranked) -> Value {
     }
     v
 }
+
+/// Records the `job.start` arguments of a job (for `job.restart`).
+pub(crate) fn set_args(db: &StateDb, id: i64, args: &Value) {
+    let _ = db.conn().execute(
+        "UPDATE jobs SET args=? WHERE id=?",
+        params![args.to_string(), id],
+    );
+}
+
+/// The `job.start` arguments of a job; `None` when it has none recorded.
+pub(crate) fn args(db: &StateDb, id: i64) -> Result<Option<Value>, CallError> {
+    let raw: Option<String> = db
+        .conn()
+        .query_row("SELECT args FROM jobs WHERE id=?", params![id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(db_err)?;
+    match raw {
+        None => Err(CallError::not_found(format!("no job {id}"))),
+        Some(s) if s.is_empty() => Ok(None),
+        Some(s) => Ok(serde_json::from_str(&s).ok()),
+    }
+}

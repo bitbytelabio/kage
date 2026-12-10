@@ -32,12 +32,12 @@ pub(crate) const SETTINGS: &[(&str, &str)] = &[
         "cap on browser profiles running at once when this session starts one; empty = no cap",
     ),
     (
-        "budget.requests",
-        "cap on requests sent by send/exec/jobs for this session; empty = no cap",
+        "scope.enforce",
+        "`on` or `off`: refuse this session's sends, jobs and macros to out-of-scope or non-public targets; empty = scope.toml `enforce`",
     ),
     (
-        "browser.max_running",
-        "cap on concurrently running browser profiles; empty = no cap",
+        "budget.requests",
+        "cap on requests sent by send/exec/jobs for this session and the sessions it opens (counted in the project state, so restarts and subagents do not reset it); empty = no cap",
     ),
 ];
 
@@ -51,8 +51,6 @@ pub(crate) struct Session {
     pub created_at: i64,
     expires_at: AtomicI64,
     pub settings: Mutex<BTreeMap<String, String>>,
-    /// Requests sent on behalf of this session (request budget).
-    pub sent: AtomicI64,
     /// Persistent Rhai state of `kage exec`.
     pub script: tokio::sync::Mutex<Option<kage_script::engine::SessionState>>,
     /// Vault values this session sent through placeholders: `(value, masked)`, masked in its
@@ -141,7 +139,6 @@ impl Session {
             created_at: p.created_at,
             expires_at: AtomicI64::new(p.expires_at),
             settings: Mutex::new(p.settings),
-            sent: AtomicI64::new(0),
             script: tokio::sync::Mutex::new(None),
             masked: Mutex::new(Vec::new()),
         }
@@ -319,7 +316,6 @@ impl Sessions {
             created_at: now,
             expires_at: AtomicI64::new(now + self.ttl.as_secs() as i64),
             settings: Mutex::new(settings),
-            sent: AtomicI64::new(0),
             script: tokio::sync::Mutex::new(None),
             masked: Mutex::new(Vec::new()),
         });

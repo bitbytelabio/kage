@@ -42,12 +42,217 @@ pub struct PersonaState {
     pub cookies: Vec<SessionCookie>,
 }
 
+impl PersonaState {
+    /// Replaces `Cookie` and this state's header names in `headers` with its headers and its
+    /// cookies matching `url`.
+    pub fn apply(&self, url: &Url, headers: &mut Vec<(String, String)>) {
+        headers.retain(|(n, _)| {
+            !n.eq_ignore_ascii_case("cookie")
+                && !self
+                    .headers
+                    .iter()
+                    .any(|(pn, _)| pn.eq_ignore_ascii_case(n))
+        });
+        headers.extend(self.headers.iter().cloned());
+        if let Some(cookie) = cookie_header(&self.cookies, url) {
+            headers.push(("Cookie".to_owned(), cookie));
+        }
+    }
+
+    /// Stores the `Set-Cookie` values a response from `url` sent (expired ones removed);
+    /// whether the jar changed.
+    pub fn learn_set_cookies(&mut self, url: &Url, set_cookie_values: &[&str]) -> bool {
+        let mut changed = false;
+        for raw in set_cookie_values {
+            if let Some((c, delete)) = parse_set_cookie(raw, url) {
+                if delete {
+                    let before = self.cookies.len();
+                    self.cookies.retain(|k| {
+                        !(k.name == c.name && k.domain == c.domain && k.path == c.path)
+                    });
+                    changed |= self.cookies.len() != before;
+                } else {
+                    changed |= put_cookie(&mut self.cookies, c);
+                }
+            }
+        }
+        changed
+    }
+}
+
 /// A login macro: a recorded exchange replayed to refresh the persona, and where its new
 /// credentials are read from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshMacro {
+    /// The login exchange (with `steps`: the last step's).
     pub exchange_id: String,
+    /// Applied to that exchange's response (one-step macros).
     pub extract: Vec<Extraction>,
+    /// A multi-step login (CSRF preflight, SSO hops, MFA): replayed in order with the
+    /// persona's jar carried between steps; values captured by a step fill `{{var:NAME}}` in
+    /// later steps. Empty: replay `exchange_id` alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<MacroStep>,
+    /// A response matching this shows the persona is logged out (refresh it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged_out: Option<Indicator>,
+    /// A response to the indicator's scope NOT matching this shows the persona is logged out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged_in: Option<Indicator>,
+}
+
+/// One request of a multi-step login macro.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MacroStep {
+    /// The recorded exchange this step replays.
+    pub exchange_id: String,
+    /// Replaces the recorded URL (may hold `{{var:NAME}}`).
+    pub url: Option<String>,
+    /// Replaces the recorded body (may hold `{{var:NAME}}`).
+    pub body: Option<String>,
+    /// `Name: value` headers set on the request (values may hold `{{var:NAME}}`).
+    pub set_headers: Vec<(String, String)>,
+    /// Values read from this step's response into variables for later steps.
+    pub capture: Vec<Capture>,
+    /// Values written into the persona from this step's response.
+    pub extract: Vec<Extraction>,
+}
+
+/// A variable captured from a macro step's response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capture {
+    pub name: String,
+    pub from: ExtractFrom,
+}
+
+/// A logged-in or logged-out test over a response: every set part must match.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Indicator {
+    /// Statuses (any of).
+    pub status: Vec<u16>,
+    /// A regex over the response body.
+    pub body: Option<String>,
+    /// A regex over the response headers as `name: value` lines.
+    pub header: Option<String>,
+    /// Only responses whose URL contains this are tested (empty: all).
+    pub url_contains: String,
+}
+
+impl Indicator {
+    /// Whether the indicator applies to `url` at all.
+    pub fn covers(&self, url: &str) -> bool {
+        self.url_contains.is_empty() || url.contains(&self.url_contains)
+    }
+
+    /// Whether the response matches; an invalid regex never matches.
+    pub fn matches(&self, status: u16, headers: &[(String, String)], body: &[u8]) -> bool {
+        if !self.status.is_empty() && !self.status.contains(&status) {
+            return false;
+        }
+        if let Some(p) = &self.body
+            && !Regex::new(p).is_ok_and(|re| re.is_match(&String::from_utf8_lossy(body)))
+        {
+            return false;
+        }
+        if let Some(p) = &self.header {
+            let text: String = headers.iter().map(|(n, v)| format!("{n}: {v}\n")).collect();
+            if !Regex::new(p).is_ok_and(|re| re.is_match(&text)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The first invalid regex, if any.
+    pub fn validate(&self) -> Result<(), String> {
+        for p in self.body.iter().chain(self.header.iter()) {
+            Regex::new(p).map_err(|e| format!("indicator regex {p:?}: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl RefreshMacro {
+    /// Whether a response to `url` shows the persona logged out by the indicators.
+    pub fn logged_out_by(
+        &self,
+        url: &str,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> bool {
+        if let Some(out) = &self.logged_out
+            && out.covers(url)
+            && out.matches(status, headers, body)
+        {
+            return true;
+        }
+        if let Some(inn) = &self.logged_in
+            && inn.covers(url)
+            && !inn.matches(status, headers, body)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// The value `from` selects in a response (see [`ExtractFrom`]).
+pub fn read_value(
+    from: &ExtractFrom,
+    headers: &[(String, String)],
+    body: &[u8],
+    url: &Url,
+) -> Result<Option<String>, String> {
+    Ok(match from {
+        ExtractFrom::SetCookie { name } => headers
+            .iter()
+            .filter(|(h, _)| h.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, v)| parse_set_cookie(v, url))
+            .find(|(c, delete)| !delete && c.name == *name)
+            .map(|(c, _)| c.value),
+        ExtractFrom::Header { name } => headers
+            .iter()
+            .find(|(h, _)| h.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone()),
+        ExtractFrom::BodyRegex { pattern } => {
+            let re = Regex::new(pattern).map_err(|e| format!("body_regex: {e}"))?;
+            re.captures(&String::from_utf8_lossy(body))
+                .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+        }
+        ExtractFrom::JsonPointer { pointer } => serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.pointer(pointer).and_then(|x| match x {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    other => Some(other.to_string()),
+                })
+            }),
+    })
+}
+
+/// `text` with every `{{var:NAME}}` replaced by its captured value; an unknown name is an
+/// error.
+pub fn fill_vars(text: &str, vars: &HashMap<String, String>) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("{{var:") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 6..];
+        let end = after
+            .find("}}")
+            .ok_or_else(|| "unterminated {{var:…}}".to_owned())?;
+        let name = after[..end].trim();
+        out.push_str(vars.get(name).ok_or_else(|| {
+            format!("macro variable {name:?} was not captured by an earlier step")
+        })?);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,18 +432,10 @@ impl Registry {
         let Some(slot) = self.slot(key) else {
             return false;
         };
-        let state = slot.state.read().unwrap_or_else(|e| e.into_inner());
-        headers.retain(|(n, _)| {
-            !n.eq_ignore_ascii_case("cookie")
-                && !state
-                    .headers
-                    .iter()
-                    .any(|(pn, _)| pn.eq_ignore_ascii_case(n))
-        });
-        headers.extend(state.headers.iter().cloned());
-        if let Some(cookie) = cookie_header(&state.cookies, url) {
-            headers.push(("Cookie".to_owned(), cookie));
-        }
+        slot.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .apply(url, headers);
         true
     }
 
@@ -370,21 +567,11 @@ impl Registry {
         let Some(slot) = self.slot(key) else {
             return;
         };
-        let mut state = slot.state.write().unwrap_or_else(|e| e.into_inner());
-        let mut changed = false;
-        for raw in set_cookie_values {
-            if let Some((c, delete)) = parse_set_cookie(raw, url) {
-                if delete {
-                    let before = state.cookies.len();
-                    state.cookies.retain(|k| {
-                        !(k.name == c.name && k.domain == c.domain && k.path == c.path)
-                    });
-                    changed |= state.cookies.len() != before;
-                } else {
-                    changed |= put_cookie(&mut state.cookies, c);
-                }
-            }
-        }
+        let changed = slot
+            .state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .learn_set_cookies(url, set_cookie_values);
         if changed {
             slot.dirty.store(true, Ordering::Release);
         }
@@ -464,34 +651,7 @@ pub fn extract(
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let mut n = 0;
     for e in ex {
-        let value = match &e.from {
-            ExtractFrom::SetCookie { name } => headers
-                .iter()
-                .filter(|(h, _)| h.eq_ignore_ascii_case("set-cookie"))
-                .filter_map(|(_, v)| parse_set_cookie(v, url))
-                .find(|(c, delete)| !delete && c.name == *name)
-                .map(|(c, _)| c.value),
-            ExtractFrom::Header { name } => headers
-                .iter()
-                .find(|(h, _)| h.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.clone()),
-            ExtractFrom::BodyRegex { pattern } => {
-                let re = Regex::new(pattern).map_err(|e| format!("body_regex: {e}"))?;
-                re.captures(&String::from_utf8_lossy(body))
-                    .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
-            }
-            ExtractFrom::JsonPointer { pointer } => {
-                serde_json::from_slice::<serde_json::Value>(body)
-                    .ok()
-                    .and_then(|v| {
-                        v.pointer(pointer).and_then(|x| match x {
-                            serde_json::Value::Null => None,
-                            serde_json::Value::String(s) => Some(s.clone()),
-                            other => Some(other.to_string()),
-                        })
-                    })
-            }
-        };
+        let value = read_value(&e.from, headers, body, url)?;
         let Some(value) = value else {
             continue;
         };
@@ -759,6 +919,65 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    #[test]
+    fn indicators_and_macro_variables() {
+        let out = Indicator {
+            body: Some("(?i)sign in".into()),
+            ..Indicator::default()
+        };
+        let inn = Indicator {
+            status: vec![200],
+            header: Some("(?m)^x-user: ".into()),
+            url_contains: "/api/".into(),
+            ..Indicator::default()
+        };
+        let m = RefreshMacro {
+            logged_out: Some(out),
+            logged_in: Some(inn),
+            ..RefreshMacro::default()
+        };
+        let h = |v: &[(&str, &str)]| {
+            v.iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert!(m.logged_out_by("https://t/home", 200, &[], b"Please Sign In"));
+        assert!(
+            !m.logged_out_by("https://t/home", 200, &[], b"hello"),
+            "logged_in covers /api/ only"
+        );
+        assert!(
+            m.logged_out_by("https://t/api/me", 200, &[], b"{}"),
+            "no x-user header on an /api/ answer"
+        );
+        assert!(!m.logged_out_by("https://t/api/me", 200, &h(&[("x-user", "alice")]), b"{}"));
+        assert!(
+            m.logged_out_by("https://t/api/me", 302, &h(&[("x-user", "alice")]), b""),
+            "status must match too"
+        );
+        assert!(
+            Indicator {
+                body: Some("(".into()),
+                ..Indicator::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        let vars: HashMap<String, String> = [("csrf".to_owned(), "t1".to_owned())].into();
+        assert_eq!(
+            fill_vars("a={{var:csrf}}&b={{ var:csrf }}", &vars).unwrap(),
+            "a=t1&b={{ var:csrf }}"
+        );
+        assert_eq!(fill_vars("x{{var: csrf }}y", &vars).unwrap(), "xt1y");
+        assert!(
+            fill_vars("{{var:nope}}", &vars)
+                .unwrap_err()
+                .contains("nope")
+        );
+        assert!(fill_vars("{{var:csrf", &vars).is_err());
+    }
 
     fn cookie(
         name: &str,

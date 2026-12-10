@@ -20,7 +20,7 @@ fn info(cx: &Cx) -> Value {
         "ro": s.ro,
         "expires_at": rpc.expires_at,
         "settings": rpc.settings,
-        "sent": s.sent.load(std::sync::atomic::Ordering::Relaxed),
+        "sent": cx.d.state.budget_sent(&s.id),
     })
 }
 
@@ -67,6 +67,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             match key.as_str() {
                 "scope" if !value.is_empty() && kage_proxy::ScopeFilter::parse(&value).is_none() => {
                     return Err(CallError::usage("scope must be in or all"));
+                }
+                "scope.enforce" if !matches!(value.as_str(), "" | "on" | "off" | "true" | "false" | "1" | "0") => {
+                    return Err(CallError::usage("scope.enforce must be on or off (empty: the project's scope.toml)"));
+                }
+                "scope.enforce" if cx.d.scope.file().locked && cx.d.scope.file().enforce && matches!(value.as_str(), "off" | "false" | "0") => {
+                    return Err(CallError::new("scope_locked", "scope.toml is locked by the operator with enforcement on", kage_rpc::exit::DAEMON));
                 }
                 "vault.reveal" if !matches!(value.as_str(), "" | "never" | "always") => {
                     return Err(CallError::usage("vault.reveal must be never or always"));

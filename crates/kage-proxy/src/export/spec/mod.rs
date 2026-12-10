@@ -1,8 +1,11 @@
-//! OpenAPI 3, Swagger 2 and Postman v2.1 import: every operation becomes a request-only
+//! OpenAPI 3, Swagger 2, Postman v2.1, GraphQL (SDL or introspection JSON) and WSDL 1.1
+//! import: every operation becomes a request-only
 //! exchange (status 0, no response) with origin `import`.
 
+mod graphql;
 mod openapi;
 mod postman;
+mod wsdl;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +23,16 @@ pub const DEFAULT_SPEC_MAX_OPERATIONS: usize = 2000;
 pub const MAX_SPEC_BYTES: usize = 16 << 20;
 /// Exchange ids reported in [`SpecImportResult::ids`].
 const MAX_RESULT_IDS: usize = 200;
+/// Operations a document may yield: one past the cap, so the import still reports truncation.
+fn op_budget(opts: &SpecImportOptions) -> usize {
+    let max = if opts.max_operations == 0 {
+        DEFAULT_SPEC_MAX_OPERATIONS
+    } else {
+        opts.max_operations
+    };
+    max.saturating_add(1)
+}
+
 /// Errors reported in [`SpecImportResult::errors`].
 const MAX_SPEC_ERRORS: usize = 50;
 /// Boundary of generated `multipart/form-data` bodies.
@@ -63,6 +76,7 @@ pub struct SpecImportError {
 }
 
 /// A request built from one operation of a spec document.
+#[derive(Debug)]
 struct Op {
     label: String,
     method: String,
@@ -174,11 +188,24 @@ fn build_operations(
             limit: MAX_SPEC_BYTES,
         });
     }
+    let text = String::from_utf8_lossy(raw);
+    if wsdl::looks_like_wsdl(&text) {
+        return Ok(("wsdl", wsdl::operations(&text, opts)?));
+    }
     let doc: Value = match serde_json::from_slice(raw) {
         Ok(v) => v,
+        Err(_) if graphql::looks_like_sdl(&text) => {
+            return Ok(("graphql", graphql::operations_from_sdl(&text, opts)?));
+        }
         Err(json_err) => serde_norway::from_slice(raw)
             .map_err(|yaml_err| SpecError::Malformed(format!("{json_err}; as YAML: {yaml_err}")))?,
     };
+    if graphql::is_introspection(&doc) {
+        return Ok((
+            "graphql",
+            graphql::operations_from_introspection(&doc, opts)?,
+        ));
+    }
     if doc
         .get("openapi")
         .and_then(Value::as_str)

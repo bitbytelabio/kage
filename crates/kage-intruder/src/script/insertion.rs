@@ -848,6 +848,35 @@ fn insert(msg: &str, id: &str, payload: &str, raw: bool) -> Result<String, Strin
     }
 }
 
+/// One insertion point of a request (see the module docs for ids and kinds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertionPoint {
+    pub id: String,
+    pub kind: &'static str,
+    pub name: String,
+    /// The decoded current value.
+    pub value: String,
+}
+
+/// The insertion points of a raw HTTP/1 request (Latin-1 text), in order.
+pub fn insertion_points(msg: &str) -> Vec<InsertionPoint> {
+    points(msg)
+        .into_iter()
+        .map(|p| InsertionPoint {
+            id: p.id,
+            kind: p.kind,
+            name: p.name,
+            value: p.value,
+        })
+        .collect()
+}
+
+/// `msg` with `payload` written into point `id`, encoded for its place unless `raw`; a body
+/// point fixes `Content-Length`.
+pub fn insert_payload(msg: &str, id: &str, payload: &str, raw: bool) -> Result<String, String> {
+    insert(msg, id, payload, raw)
+}
+
 pub(super) fn register(engine: &mut Engine) {
     engine
         .register_fn("http_insertion_points", |msg: &str| -> Array {

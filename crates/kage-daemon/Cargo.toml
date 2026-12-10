@@ -36,16 +36,19 @@ base64 = { workspace = true }
 kage-engine = { workspace = true }
 kage-proxy = { workspace = true }
 kage-http = { workspace = true }
+kage-api = { workspace = true }
 kage-hook = { workspace = true }
 kage-rewrite = { workspace = true }
 kage-rpc = { workspace = true }
 kage-scope = { workspace = true }
 kage-script = { workspace = true, features = ["engine"] }
 kage-view = { workspace = true }
+md-5 = { workspace = true }
 nix = { workspace = true, features = ["signal", "process"] }
 regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha1 = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "net", "sync", "fs"] }
 tokio-stream = { workspace = true, features = ["net", "sync"] }

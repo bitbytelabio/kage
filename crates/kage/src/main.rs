@@ -33,7 +33,8 @@ use output::Fmt;
     about = "kage: a CLI-first Burp Suite for agents. Verbs talk to kaged (spawned on demand); \
              `kage ref <topic>` documents the API, `kage exec` runs Rhai against it.",
     after_help = "Registry verbs (kage <group> --help): send, diff, account, secret, vault, passkey, otp, persona, icpt, \
-                  rewrite, hook, tap, ws, net, seq, oast, mail, captcha, browser, job, issue, authz, pack, link, config. \
+                  rewrite, hook, tap, ws, net, seq, oast, mail, captcha, browser, job, scan, issue, authz, audit, import, \
+                  export, pack, link, config (graphql.* and grpc.* through `kage call`). \
                   Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon, 5 pending (wait again), \
                   6 script error, 7 budget, 8 cancelled, 9 vault sealed."
 )]
@@ -54,6 +55,10 @@ pub(crate) struct Cli {
     /// Read a linked project (kage link add) through its own kaged, read-only.
     #[arg(long, global = true, value_name = "LINK")]
     project: Option<String>,
+    /// Retry-safe call (default: KAGE_IDEMPOTENCY_KEY): repeating a sending or mutating
+    /// command with the same key and arguments within 24 h returns the first result.
+    #[arg(long, global = true, value_name = "KEY")]
+    idempotency_key: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -81,8 +86,9 @@ pub(crate) enum Cmd {
         #[arg(long, value_enum, default_value_t = verbs::Shell::Sh)]
         shell: verbs::Shell,
     },
-    /// MCP server over stdio (IDA-MCP shaped: session_open/list/close, exec, ref, call).
-    Mcp,
+    /// MCP server over stdio: session_open/list/close, exec, ref, call, typed tools per
+    /// registry function, kage:// resources, event notifications and approval prompts.
+    Mcp(mcp::McpArgs),
     /// Project links: other projects read with --project NAME or kage://@NAME/… handles.
     #[command(subcommand)]
     Link(links::LinkCmd),
@@ -180,6 +186,14 @@ fn main() -> ExitCode {
         .init();
     let cli = Cli::parse();
     let fmt = Fmt::pick(cli.json, cli.text);
+    if let Some(k) = cli
+        .idempotency_key
+        .clone()
+        .or_else(|| std::env::var("KAGE_IDEMPOTENCY_KEY").ok())
+        .filter(|k| !k.is_empty())
+    {
+        client::set_idempotency_key(k);
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -230,7 +244,11 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
         }
         Cmd::External(words) => {
             let (words, g) = domain::globals(words)?;
+            if let Some(k) = g.idempotency_key.filter(|k| !k.is_empty()) {
+                client::set_idempotency_key(k);
+            }
             let fmt = if g.json {
+                output::set_strict_ndjson();
                 Fmt::Json
             } else if g.text {
                 Fmt::Text
@@ -255,9 +273,9 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
         Cmd::Fp(args) => legacy(fp::run(args).await),
         Cmd::Ref(args) => verbs::reference(fmt, args),
         Cmd::Skill(cmd) => skill::run(fmt, cmd),
-        Cmd::Mcp => {
+        Cmd::Mcp(args) => {
             let data = client::resolve_data(data_flag.as_deref())?;
-            mcp::serve(data).await
+            mcp::serve(data, args).await
         }
         Cmd::Link(cmd) => {
             let data = client::resolve_data(data_flag.as_deref())?;
@@ -285,7 +303,7 @@ fn read_only_ok(cmd: &Cmd) -> bool {
         | Cmd::Exec(_)
         | Cmd::Watch(_)
         | Cmd::Ref(_)
-        | Cmd::Mcp => true,
+        | Cmd::Mcp(_) => true,
         Cmd::Session(s) => matches!(s, SessionCmd::Info | SessionCmd::Ls),
         Cmd::Scope(s) => matches!(
             s,

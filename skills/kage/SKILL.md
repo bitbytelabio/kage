@@ -73,12 +73,15 @@ Long work goes to jobs: `kage job start script --source @FILE`.
 | WebSocket | `kage ws ls` (live), `kage ws send ID '{"op":1}' [--to client] [--binary]`, `ws close ID`; hold with `icpt on --websocket` |
 | sequencer | `kage job start sequencer --from ID --cookie SID [--count 1000]`; `kage seq analyze --job N` or `--host H --cookie SID` or `--tokens @t.txt` |
 | network | `kage net show`, `net verify true`, `net ca add ca.pem`, `net cert add '*.api.t' c.pem --key k.pem`, `net pass add '*.apple.com' [--only]`, `net route add '*.corp' socks5h://h:1080\|direct`, `net invisible true`; `kaged --reverse 127.0.0.1:9443=https://t.com`, `kaged --dns 127.0.0.1:5353` (DNS queries recorded as `QUERY dns://name/?type=A`) |
-| personas | `kage persona set bob --headers 'Cookie: sid=…'`, `kage persona login alice --from LOGIN_ID --body @tpl` |
-| intruder job | `kage job start intruder --from ID --marker VALUE --payloads @list.txt` (or `--example NAME`); `kage job wait N --timeout 50` (exit 5 = still running); `kage job rows N --sort anomaly` |
-| active checks | `kage job start scan --checks checks/ --host H` (scripts define `fn check(ex)` returning issue maps) |
+| personas | `kage persona set bob --headers 'Cookie: sid=…'`, `kage persona login alice --from LOGIN_ID --body @tpl`; multi-step: `kage call persona.set '{"key":"a","steps":[{"from":GET_ID,"capture":[{"name":"csrf","from":{"kind":"body_regex","pattern":"csrf\" value=\"([^\"]+)"}}]},{"from":POST_ID,"body":"csrf={{var:csrf}}&u=a"}],"logged_out":{"body":"Sign in"}}'` (sends as `a` re-login once when a response matches) |
+| intruder job | `kage job start intruder --from ID --marker VALUE --payloads @list.txt` (or `--example NAME`); several positions: `--markers '["u","p"]' --attack sniper\|battering_ram\|pitchfork\|cluster_bomb --sets '[["a","b"],"num:1..999:1:4"]'` (generators num/date/chars/null/list/file), `--process '["prefix:x","encode:url","hash:sha256"]'`, `--grep`/`--extract` regexes → `extra`; `kage job wait N --timeout 50` (exit 5 = still running); `kage job rows N --sort anomaly [--after CURSOR]`; `kage job restart N` |
+| active checks | `kage job start scan --from ID --host H` runs the built-in checks (`--builtin sqli,xss,ssti,traversal,cmdi,xxe,redirect,ssrf,crlf`); own checks: `--checks dir/` (`fn check(ex)` over `scan.points(ex.id)` / `scan.probe(ex.id, point, payload)`, returning issue maps with `cwe`, `remediation`); OAST hits on probes are filed automatically |
+| crawl | `kage job start crawl --url https://t.com/ [--max-pages 500 --max-depth 5] [--browser PROFILE] [--persona P]` (scope-bounded; pages recorded as origin `spider`) |
+| import / export | `kage import spec api.yaml\|schema.graphql\|svc.wsdl --base-url U`, `kage import har f.har`, `kage export har out.har --host H`, `kage export snippet ID --format curl\|python\|http` |
+| API tools | `kage call graphql.introspect '{"url":U,"import":true}'`, `graphql.query`, `graphql.fingerprint`, `grpc.ls`, `grpc.call` (recorded, gated, paced) |
 | script job | `kage job start script --source @long.rhai`; `kage job cancel N` |
 | authz matrix | `kage authz matrix --from ID1,ID2 --personas alice,bob` (or `--accounts`); verdicts denied/same/public/differs |
-| findings | `kage issue ls [--severity medium]`, `issue show N`, `issue add TITLE --severity high --exchange ID`, `issue set N --state confirmed` |
+| findings | `kage issue ls [--severity medium]`, `issue show N`, `issue add TITLE --severity high --exchange ID [--cwe 79]`, `issue set N --state confirmed`; `kage issue report --format sarif\|json\|md\|html --out F` |
 | out-of-band | `kage oast new [--label L]`, `kage oast poll [PROBE] --wait 30`; `{{oast}}` in any sent request |
 | mail | `kage mail new [--provider fumi\|oast] [--account A]`, `kage mail wait BOX --subject RE --timeout 50`, `kage mail read MSG` |
 | accounts | `kage account new alice --target t.com --gen-password 24`, `account show alice`, `account totp alice` |
@@ -87,7 +90,8 @@ Long work goes to jobs: `kage job start script --source @FILE`.
 | browser | `kage browser new alice --account alice`, `open alice URL`, `eval alice JS`, `shot alice`, `cookies alice`, `set cookies alice '[…]'`, `cdp alice Method '{…}'` |
 | captcha | `kage captcha detect ID` (or `--profile P`), `kage captcha solve --type turnstile --sitekey K --url U` (or `--profile P --inject`), `kage captcha usage` |
 | sharing | `kage pack export x.kpack --hosts H --issues --accounts alice [--include-secrets --passphrase @f]`, `kage pack import x.kpack` |
-| scope | `kage scope add '*.t.com'`, `kage scope add https://t.com/logout --exclude`, `kage scope check URL` |
+| scope | `kage scope add '*.t.com'`, `kage scope add https://t.com/logout --exclude`, `kage scope check URL`; `kage scope enforce true` refuses sends outside the scope and to private/metadata addresses (exit 4, code scope_blocked) |
+| safety | `kage --idempotency-key K …` (retry-safe sends/mutations), `kage session set budget.requests=N` (counts children too, survives restarts), `kage audit ls [--fn http.] [--errors]` |
 | settings | `kage config show`, `kage config set pacer.rps 5` (sends/host/s) |
 | events | `kage watch --lines` (omp service below) |
 
@@ -100,7 +104,7 @@ Vault values print masked (`‹password len=16 sha256:1a2b3c›`); `account reve
 
 ```
 bash name="kage-watch" command="kage watch --lines" ready={log:"^KAGE-READY"}
-     notify="^KAGE-EVENT (held|tap|oast|mail|job-done|issue|captcha|passkey|scope-hidden) "
+     notify="^KAGE-EVENT (held|tap|oast|mail|job-progress|job-done|issue|captcha|passkey|scope-hidden) "
 ```
 
 Each persisted line ends in `seq=N`; `kage watch --since N` resumes after a restart.
@@ -134,7 +138,12 @@ Each persisted line ends in `seq=N`; `kage watch --since N` resumes after a rest
   `job show N`: effective bits, FIPS 140-2 results, rating; fewer than 100 samples is indicative only.
 - **mTLS / pinned / thick clients**: `net cert add`, `net pass add` for pinned hosts,
   `net invisible true` for non-proxy-aware clients, `kaged --reverse LISTEN=URL` for a fixed backend.
-- **Findings**: the live passive scan files findings as traffic arrives; triage with `issue set`.
+- **Findings**: the live passive scan files findings as traffic arrives; triage with `issue set`;
+  hand over with `kage issue report --format sarif --out kage.sarif` (CWE tags, remediation).
+- **Coverage first**: `kage import spec openapi.json --base-url U` and/or `kage job start crawl --url U`,
+  then `kage job start scan --host H` over everything recorded.
+- **MCP**: `kage mcp` exposes typed tools (`--tools core\|all\|history,http`), `kage://issues`, `kage://ex/{id}`
+  resources, watch events as log notifications, and asks the user before sends (`--approve`).
 - **Passkeys in a browser**: profiles linked to an account carry its ES256 passkeys in a virtual
   authenticator; registrations and counters sync back to the vault. Negative tests:
   `kage browser webauthn P --bad-uv` / `--bogus-signature`, then `--reset`.

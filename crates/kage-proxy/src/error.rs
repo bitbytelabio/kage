@@ -272,7 +272,9 @@ pub enum SpecError {
     TooLarge { limit: usize },
     #[error("malformed JSON or YAML: {0}")]
     Malformed(String),
-    #[error("not an OpenAPI 3, Swagger 2 or Postman v2.1 document")]
+    #[error(
+        "not an OpenAPI 3, Swagger 2, Postman v2.1, GraphQL (SDL or introspection) or WSDL document"
+    )]
     UnknownFormat,
     #[error("no absolute http(s) base URL: set base_url")]
     NoBaseUrl,

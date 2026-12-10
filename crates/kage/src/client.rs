@@ -354,15 +354,34 @@ async fn spawn_daemon(paths: &DaemonPaths) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// The idempotency key every call of this invocation carries (`--idempotency-key`).
+static IDEMPOTENCY_KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub(crate) fn set_idempotency_key(k: String) {
+    let _ = IDEMPOTENCY_KEY.set(k);
+}
+
 impl Conn {
     /// Calls a registry function with JSON arguments.
     pub(crate) async fn call(&mut self, func: &str, args: Value) -> Result<Value, RpcError> {
+        let key = IDEMPOTENCY_KEY.get().cloned().unwrap_or_default();
+        self.call_idempotent(func, args, key).await
+    }
+
+    /// [`Conn::call`] with an explicit idempotency key (empty: none).
+    pub(crate) async fn call_idempotent(
+        &mut self,
+        func: &str,
+        args: Value,
+        idempotency_key: String,
+    ) -> Result<Value, RpcError> {
         let resp = self
             .api
             .call(CallReq {
                 session: self.session.clone(),
                 r#fn: func.to_owned(),
                 args_json: args.to_string(),
+                idempotency_key,
             })
             .await
             .map_err(|s| RpcError::from_status(&s))?

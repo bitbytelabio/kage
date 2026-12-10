@@ -828,6 +828,27 @@ fn normalized_origin(url: &str) -> Option<String> {
     Some(format!("{scheme}://{host_disp}:{port}"))
 }
 
+/// Helpers prepended to every built-in active check.
+pub const ACTIVE_PRELUDE: &str = include_str!("../scripts/active/prelude.rhai");
+
+/// The built-in active checks run by `job start scan --builtin`: each defines
+/// `fn check(ex)` over `scan.points` / `scan.probe` and returns issue maps with a CWE and a
+/// remediation. Blind cases send `{{oast}}` payloads; their out-of-band hits are filed by the
+/// daemon when they arrive.
+pub const ACTIVE_CHECKS: &[(&str, &str)] = &[
+    ("sqli", include_str!("../scripts/active/sqli.rhai")),
+    ("xss", include_str!("../scripts/active/xss.rhai")),
+    ("ssti", include_str!("../scripts/active/ssti.rhai")),
+    (
+        "traversal",
+        include_str!("../scripts/active/traversal.rhai"),
+    ),
+    ("cmdi", include_str!("../scripts/active/cmdi.rhai")),
+    ("xxe", include_str!("../scripts/active/xxe.rhai")),
+    ("redirect", include_str!("../scripts/active/redirect.rhai")),
+    ("ssrf", include_str!("../scripts/active/ssrf.rhai")),
+    ("crlf", include_str!("../scripts/active/crlf.rhai")),
+];
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;

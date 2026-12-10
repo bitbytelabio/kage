@@ -79,12 +79,15 @@ fn endpoint_of(u: &url::Url) -> String {
     )
 }
 
-fn sniper_script(concurrency: i64) -> String {
+/// Separates the payloads of one request in the `combos` wordlist.
+const COMBO_SEP: char = '\x1f';
+
+fn marker_script(concurrency: i64) -> String {
     format!(
         r#"fn queue_requests(target, wordlists) {{
     let engine = request_engine(#{{endpoint: target.endpoint, concurrent_connections: {concurrency}, engine: "threaded"}});
-    for w in wordlists.payloads {{
-        engine.queue(target.req, w);
+    for w in wordlists.combos {{
+        engine.queue(target.req, w.split("\x1f"));
     }}
 }}
 fn handle_response(req, interesting) {{
@@ -92,6 +95,46 @@ fn handle_response(req, interesting) {{
 }}
 "#
     )
+}
+
+/// Intruder rows hold the response as Latin-1 text: back to bytes, then read as UTF-8 so
+/// patterns with non-ASCII characters match.
+fn latin1_to_utf8(s: &str) -> String {
+    let bytes: Vec<u8> = s
+        .chars()
+        .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The `extra` of an intruder row: which `grep` patterns match the response and what each
+/// `extract` pattern captures (group 1, else the whole match); empty when neither is set.
+fn grep_extract(response: &str, grep: &[regex::Regex], extract: &[regex::Regex]) -> String {
+    if grep.is_empty() && extract.is_empty() {
+        return String::new();
+    }
+    let mut v = json!({});
+    if !grep.is_empty() {
+        let hits: Vec<&str> = grep
+            .iter()
+            .filter(|r| r.is_match(response))
+            .map(regex::Regex::as_str)
+            .collect();
+        v["grep"] = json!(hits);
+    }
+    if !extract.is_empty() {
+        let got: Vec<String> = extract
+            .iter()
+            .map(|r| {
+                r.captures(response)
+                    .and_then(|c| c.get(1).or_else(|| c.get(0)))
+                    .map(|m| m.as_str().chars().take(200).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
+        v["extract"] = json!(got);
+    }
+    v.to_string()
 }
 
 /// Records an Intruder row as an exchange of the session (origin `intruder`).
@@ -142,36 +185,111 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
     let draft = build_draft(cx, a)?;
     let (mut request, endpoint) = raw_request(&draft)?;
     let payloads: Vec<String> = a.strings("payloads");
+    let max = a.i64_or("max_requests", DEFAULT_MAX_REQUESTS)?.max(1);
+    let mut combos: Vec<String> = Vec::new();
+    let mut attack = String::new();
     let script = match (a.str("script"), a.str("example")) {
         (Some(s), _) => s,
         (None, Some(name)) => kage_intruder::example(&name)
             .map_err(CallError::usage)?
             .to_owned(),
         (None, None) => {
-            let marker = a.str("marker").ok_or_else(|| {
-                CallError::usage("pass --marker TEXT (the value in the request to replace with each payload), --script or --example")
-            })?;
-            if !request.contains(&marker) {
-                return Err(CallError::usage(format!(
-                    "marker {marker:?} is not in the request"
-                )));
-            }
-            if payloads.is_empty() {
+            let mut markers: Vec<String> = a.str("marker").into_iter().collect();
+            markers.extend(a.strings("markers"));
+            if markers.is_empty() {
                 return Err(CallError::usage(
-                    "pass --payloads (an array, or @file with one payload per line)",
+                    "pass --marker TEXT (the value in the request to replace with each payload; --markers for several positions), --script or --example",
                 ));
             }
-            request = request.replace(&marker, "%s");
-            sniper_script(a.i64_or("concurrency", 5)?.clamp(1, 64))
+            // Positions in request order: (offset, marker index).
+            let mut at: Vec<(usize, usize)> = Vec::with_capacity(markers.len());
+            for (i, m) in markers.iter().enumerate() {
+                let off = request
+                    .find(m.as_str())
+                    .filter(|_| !m.is_empty())
+                    .ok_or_else(|| {
+                        CallError::usage(format!("marker {m:?} is not in the request"))
+                    })?;
+                at.push((off, i));
+            }
+            at.sort_unstable();
+            if at
+                .windows(2)
+                .any(|w| w[0].0 + markers[w[0].1].len() > w[1].0)
+            {
+                return Err(CallError::usage("markers overlap in the request"));
+            }
+            for &(off, i) in at.iter().rev() {
+                request.replace_range(off..off + markers[i].len(), "%s");
+            }
+            let mut sets: Vec<Vec<String>> = match a.get("sets") {
+                Some(Value::Array(s)) => s
+                    .iter()
+                    .map(super::payloads::set_of)
+                    .collect::<Result<_, _>>()?,
+                Some(_) => return Err(CallError::usage("sets is an array of payload sets")),
+                None if payloads.is_empty() => {
+                    return Err(CallError::usage(
+                        "pass --payloads (an array, or @file with one payload per line) or --sets",
+                    ));
+                }
+                None => vec![payloads.clone()],
+            };
+            let rules = super::payloads::rules(&a.strings("process"))?;
+            if !rules.is_empty() {
+                for s in &mut sets {
+                    for p in s.iter_mut() {
+                        *p = super::payloads::process(p, &rules);
+                    }
+                }
+            }
+            // Sets follow the markers as given; tuples follow the request order.
+            let originals: Vec<String> = at.iter().map(|&(_, i)| markers[i].clone()).collect();
+            attack = a.str_or("attack", "sniper").to_ascii_lowercase();
+            if sets.len() > 1 {
+                if sets.len() != markers.len() {
+                    return Err(CallError::usage(format!(
+                        "{} markers need 1 or {} payload sets, got {}",
+                        markers.len(),
+                        markers.len(),
+                        sets.len()
+                    )));
+                }
+                let by_marker = std::mem::take(&mut sets);
+                sets = at.iter().map(|&(_, i)| by_marker[i].clone()).collect();
+            }
+            let tuples = super::payloads::combos(
+                &attack,
+                &originals,
+                &sets,
+                usize::try_from(max)
+                    .unwrap_or(usize::MAX)
+                    .min(super::payloads::MAX_COMBOS),
+            )?;
+            for t in tuples {
+                if t.iter().any(|p| p.contains(['\n', '\r', COMBO_SEP])) {
+                    return Err(CallError::usage("payloads cannot contain CR, LF or \\x1f"));
+                }
+                combos.push(t.join(&COMBO_SEP.to_string()));
+            }
+            marker_script(a.i64_or("concurrency", 5)?.clamp(1, 64))
         }
     };
-    let max = a.i64_or("max_requests", DEFAULT_MAX_REQUESTS)?.max(1);
-    let planned = if payloads.is_empty() {
-        0
-    } else {
-        (payloads.len() as i64).min(max)
+    let planned = match (combos.len(), payloads.len()) {
+        (0, 0) => 0,
+        (0, n) | (n, _) => (n as i64).min(max),
     };
-    let spec = json!({"from": draft.parent, "endpoint": endpoint, "payloads": payloads.len(), "max_requests": max});
+    let grep: Vec<regex::Regex> = a
+        .strings("grep")
+        .iter()
+        .map(|g| regex::Regex::new(g).map_err(|e| CallError::usage(format!("grep {g:?}: {e}"))))
+        .collect::<Result<_, _>>()?;
+    let extract: Vec<regex::Regex> = a
+        .strings("extract")
+        .iter()
+        .map(|g| regex::Regex::new(g).map_err(|e| CallError::usage(format!("extract {g:?}: {e}"))))
+        .collect::<Result<_, _>>()?;
+    let spec = json!({"from": draft.parent, "endpoint": endpoint, "attack": attack, "requests": combos.len(), "max_requests": max});
     let (id, live) = cx.d.jobs.create(
         &cx.d.state,
         "intruder",
@@ -192,6 +310,11 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         let d = Arc::clone(&d);
         Arc::new(move |row: &TableRow| {
             let x = record_row(&d, &tag, &parent, row);
+            let extra = grep_extract(
+                &latin1_to_utf8(row.response.as_deref().unwrap_or_default()),
+                &grep,
+                &extract,
+            );
             jobs::add_row(
                 &d.state,
                 id,
@@ -205,7 +328,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                     ttfb_us: row.ttfb_us,
                     error: row.error.clone().unwrap_or_default(),
                     exchange: x,
-                    extra: String::new(),
+                    extra,
                 },
             );
         })
@@ -246,8 +369,15 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         on_table_add: Some(sink),
         check_request: Some(check),
         cancel: live.cancel.clone(),
-        extra_wordlists: vec![("payloads".to_owned(), Arc::from(payloads.join("\n")))],
+        extra_wordlists: vec![
+            ("payloads".to_owned(), Arc::from(payloads.join("\n"))),
+            (
+                "combos".to_owned(),
+                Arc::from(combos.iter().map(|c| format!("{c}\n")).collect::<String>()),
+            ),
+        ],
         tls_policy: Some((*cx.d.traffic.upstream_tls()).clone()),
+        scope_gate: crate::egress::EgressGate::for_session(cx),
         ..RunConfig::default()
     };
     let rt = tokio::runtime::Handle::current();
@@ -315,6 +445,10 @@ fn check_scripts(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallErr
     if let Some(src) = a.str("source") {
         return Ok(vec![("inline".to_owned(), src)]);
     }
+    let builtin = a.strings("builtin");
+    if !builtin.is_empty() || a.str("checks").is_none() {
+        return builtin_checks(&builtin);
+    }
     let p = a
         .req_str("checks")
         .map_err(|e| e.with_hint("--checks FILE.rhai|DIR (scripts defining fn check(ex))"))?;
@@ -359,6 +493,30 @@ fn check_scripts(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallErr
             read(&path)?,
         )])
     }
+}
+
+/// The built-in active checks named in `names` (`all` or empty: every one), with the prelude.
+fn builtin_checks(names: &[String]) -> Result<Vec<(String, String)>, CallError> {
+    let all = names.is_empty() || names.iter().any(|n| n == "all");
+    for n in names.iter().filter(|n| *n != "all") {
+        if !kage_scan::ACTIVE_CHECKS.iter().any(|(c, _)| c == n) {
+            let known: Vec<&str> = kage_scan::ACTIVE_CHECKS.iter().map(|(c, _)| *c).collect();
+            return Err(CallError::usage(format!(
+                "unknown built-in check {n:?}; checks: {}",
+                known.join(", ")
+            )));
+        }
+    }
+    Ok(kage_scan::ACTIVE_CHECKS
+        .iter()
+        .filter(|(c, _)| all || names.iter().any(|n| n == c))
+        .map(|(c, src)| {
+            (
+                (*c).to_owned(),
+                format!("{}\n{src}", kage_scan::ACTIVE_PRELUDE),
+            )
+        })
+        .collect())
 }
 
 fn exec_opts(live: &Live) -> ExecOptions {
@@ -422,6 +580,16 @@ fn issue_of(v: &Value, check: &str, ex: &kage_proxy::ExchangeMeta, session: &str
         detail: s("detail"),
         session: session.to_owned(),
         dedup: format!("active|{rule}|{}|{}|{title}", ex.method, ex.url_template),
+        cwe: match v.get("cwe") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|c| c.to_string().trim_matches('"').to_owned())
+                .collect::<Vec<_>>()
+                .join(","),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => s("cwe"),
+        },
+        remediation: s("remediation"),
         rule,
         title,
     }
@@ -716,6 +884,8 @@ fn start_authz(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                         detail: "The response as this identity matches the recorded owner's response (similarity ≥ 0.85). Confirm the data really belongs to the owner before reporting.".to_owned(),
                         session: cx2.s.id.clone(),
                         dedup: format!("authz|{ident}|{}|{}", meta.method, meta.url_template),
+                        cwe: "639,285".to_owned(),
+                        remediation: "Check on the server, for every object access, that the authenticated principal owns or may act on that object; do not rely on unguessable identifiers.".to_owned(),
                     };
                     if let Ok(Some(iid)) = d.traffic.issue_add(&issue) {
                         bypasses += 1;
@@ -770,8 +940,8 @@ async fn wait(cx: &Cx, id: i64, secs: u64) -> Result<Value, CallError> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.start", Effect::Sends)
-            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active Rhai checks `fn check(ex)` returning issue maps {title, severity, evidence, detail}; --checks FILE|DIR on --from IDs or --host), script (--source, no op/time budget; prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
-            .arg("kind", "string", "intruder, scan, script, authz or sequencer")
+            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active checks on --from IDs or --host: the built-in SQLi, XSS, SSTI, traversal, command injection, XXE, open redirect, SSRF and CRLF checks by default (--builtin to pick), or your Rhai `fn check(ex)` scripts (--checks FILE|DIR, --source) returning issue maps {title, severity, confidence, evidence, detail, cwe, remediation}; blind payloads use {{oast}} and their hits are filed when they arrive), crawl (a breadth-first spider from --url/--from over the scope, or the seeds' hosts without one: links, GET forms, script paths, robots.txt and sitemap.xml; pages recorded as origin spider; --browser PROFILE reads links from the live DOM and captures XHR; --max-pages, --max-depth), script (--source, no op/time budget; prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
+            .arg("kind", "string", "intruder, scan, crawl, script, authz or sequencer")
             .returns("map")
             .opts(&[
                 ("from", "string", "exchange id(s), comma-separated"),
@@ -780,17 +950,24 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("limit", "int", "with host: exchanges (default 100)"),
                 ("marker", "string", "intruder: request text replaced by each payload"),
                 ("payloads", "array", "intruder: payloads (@file: one per line)"),
+                ("markers", "array", "intruder: several positions (texts in the request, each replaced at its first occurrence)"),
+                ("attack", "string", "intruder: sniper (default; each position in turn), battering_ram (same payload everywhere), pitchfork (set i at position i, in step), cluster_bomb (every combination)"),
+                ("sets", "array", "intruder: one payload set per marker (in --markers order): an array, or a generator num:FROM..TO[:STEP[:WIDTH]], date:FROM..TO[:FORMAT[:STEP_DAYS]], null:N, chars:SET:LEN, list:a,b, file:PATH"),
+                ("process", "array", "intruder: payload processing in order: prefix:X, suffix:X, replace:A=>B, encode:url|urlall|base64|base64url|hex|html, hash:md5|sha1|sha256, upper, lower, reverse"),
+                ("grep", "array", "intruder: regexes flagged per row (extra.grep)"),
+                ("extract", "array", "intruder: regexes captured per row (extra.extract, group 1)"),
                 ("script", "string", "intruder: Turbo Intruder Rhai script"),
                 ("example", "string", "intruder: bundled example script name"),
                 ("concurrency", "int", "intruder: connections (default 5)"),
                 ("max_requests", "int", "intruder: request cap (default 10000)"),
                 ("rps", "float", "requests per second per host (default pacer.rps)"),
-                ("url", "string", "intruder: target URL instead of --from"),
+                ("url", "string", "intruder: target URL instead of --from; crawl: seed URL(s), comma-separated"),
                 ("method", "string", "intruder: method"),
                 ("body", "string", "intruder: body"),
                 ("set_header", "array", "intruder: `Name: value` headers to set"),
                 ("raw", "string", "intruder: raw HTTP/1 request (with --url as endpoint)"),
                 ("checks", "path", "scan: .rhai file or directory"),
+                ("builtin", "array", "scan: built-in checks (all, sqli, xss, ssti, traversal, cmdi, xxe, redirect, ssrf, crlf); the default without --checks/--source"),
                 ("source", "string", "script: Rhai source; scan: one inline check"),
                 ("personas", "array", "authz: persona keys"),
                 ("accounts", "array", "authz: accounts (their linked persona)"),
@@ -801,72 +978,40 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("pointer", "string", "sequencer: token = this JSON pointer in the body"),
                 ("regex", "string", "sequencer: token = group 1 of this regex"),
                 ("persona", "string", "sequencer: send as this persona"),
+                ("base_input", "string", "intruder: target.base_input of the script"),
+                ("max_pages", "int", "crawl: pages fetched (default 200)"),
+                ("max_depth", "int", "crawl: link depth from the seeds (default 5)"),
+                ("browser", "string", "crawl: load pages in this browser profile (DOM links, XHR captured) instead of fetching them"),
                 ("label", "string", "label"),
             ]),
         |cx: Cx, v| async move {
-            let a = Args::new("job.start", &v);
-            let kind = a.req_str("kind")?;
-            match kind.as_str() {
-                "intruder" => {
-                    let cx2 = cx.clone();
-                    let v2 = v.clone();
-                    // Drafts read the store: build on the blocking pool, start from the runtime.
-                    let draft = tokio::task::spawn_blocking(move || build_draft(&cx2, &Args::new("job.start", &v2)))
-                        .await
-                        .map_err(|e| CallError::runtime(e.to_string()))??;
-                    let mut v3 = v.clone();
-                    v3["req"] = json!({"method": draft.method, "url": draft.url, "headers": draft.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(), "body": draft.body, "parent": draft.parent});
-                    if let Some(raw) = draft.raw {
-                        v3["req"]["raw"] = json!(raw);
-                    }
-                    if let Some(m) = v3.as_object_mut() {
-                        for k in ["from", "method", "body", "set_header", "del_header", "path", "url"] {
-                            m.remove(k);
-                        }
-                    }
-                    start_intruder(&cx, &Args::new("job.start", &v3))
-                }
-                "scan" => {
-                    let cx2 = cx.clone();
-                    let v2 = v.clone();
-                    let (ids, checks) = tokio::task::spawn_blocking(move || -> Result<_, CallError> {
-                        let a = Args::new("job.start", &v2);
-                        Ok((targets(&cx2, &a)?, check_scripts(&cx2, &a)?))
-                    })
-                    .await
-                    .map_err(|e| CallError::runtime(e.to_string()))??;
-                    start_scan(&cx, &a, ids, checks)
-                }
-                "script" => start_script(&cx, &a),
-                "sequencer" => {
-                    let cx2 = cx.clone();
-                    // Drafts read the store: build on the blocking pool.
-                    tokio::task::spawn_blocking(move || super::seq::start_job(&cx2, &v))
-                        .await
-                        .map_err(|e| CallError::runtime(e.to_string()))?
-                }
-                "authz" => {
-                    let cx2 = cx.clone();
-                    let v2 = v.clone();
-                    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Vec<String>), CallError> {
-                        let a = Args::new("job.start", &v2);
-                        Ok((targets(&cx2, &a)?, identities(&cx2, &a)?))
-                    })
-                    .await
-                    .map_err(|e| CallError::runtime(e.to_string()))??;
-                    let mut v3 = v.clone();
-                    v3["ids"] = json!(res.0);
-                    v3["personas"] = json!(res.1);
-                    v3["no_unauth"] = json!(true);
-                    if let Some(m) = v3.as_object_mut() {
-                        m.remove("from");
-                        m.remove("host");
-                        m.remove("accounts");
-                    }
-                    start_authz_resolved(&cx, &v3)
-                }
-                o => Err(CallError::usage(format!("job kind must be intruder, scan, script, authz or sequencer, got {o:?}"))),
+            let out = start_kind(&cx, v.clone()).await?;
+            if let Some(id) = out["job"].as_str().and_then(|h| h.rsplit('/').next()).and_then(|n| n.parse().ok()) {
+                jobs::set_args(&cx.d.state, id, &v);
             }
+            Ok(out)
+        },
+    );
+    r.register(
+        FnDesc::new("job.restart", Effect::Sends)
+            .doc("Starts a job again with the arguments it was started with (a new job: rows start over). Use it after a daemon restart marked a job interrupted, or to repeat a run.")
+            .arg("job", "string", "job id or handle")
+            .returns("map")
+            .opts(&[("label", "string", "label of the new job (default: the old one's)")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("job.restart", &v);
+            let id = job_id(&a.req_str("job")?)?;
+            let mut args = jobs::args(&cx.d.state, id)?
+                .ok_or_else(|| CallError::not_found(format!("job {id} has no recorded arguments (started before kage could restart jobs)")))?;
+            if let Some(l) = a.str("label") {
+                args["label"] = json!(l);
+            }
+            let mut out = start_kind(&cx, args.clone()).await?;
+            if let Some(n) = out["job"].as_str().and_then(|h| h.rsplit('/').next()).and_then(|n| n.parse().ok()) {
+                jobs::set_args(&cx.d.state, n, &args);
+            }
+            out["restarted"] = json!(format!("kage://job/{id}"));
+            Ok(out)
         },
     );
     r.register(
@@ -879,6 +1024,106 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             Ok(json!({"items": jobs::list(&cx.d.state, usize::try_from(a.i64_or("limit", 20)?.clamp(1, 500)).unwrap_or(20))?}))
         },
     );
+    register_more(r);
+}
+
+/// Starts a job of `v.kind` (the body of `job.start`).
+async fn start_kind(cx: &Cx, v: Value) -> Result<Value, CallError> {
+    {
+        {
+            let a = Args::new("job.start", &v);
+            let kind = a.req_str("kind")?;
+            match kind.as_str() {
+                "intruder" => {
+                    let cx2 = cx.clone();
+                    let v2 = v.clone();
+                    // Drafts read the store: build on the blocking pool, start from the runtime.
+                    let draft = tokio::task::spawn_blocking(move || {
+                        build_draft(&cx2, &Args::new("job.start", &v2))
+                    })
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))??;
+                    crate::egress::check(cx, &draft.url).await?;
+                    let mut v3 = v.clone();
+                    v3["req"] = json!({"method": draft.method, "url": draft.url, "headers": draft.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(), "body": draft.body, "parent": draft.parent});
+                    if let Some(raw) = draft.raw {
+                        v3["req"]["raw"] = json!(raw);
+                    }
+                    if let Some(m) = v3.as_object_mut() {
+                        for k in [
+                            "from",
+                            "method",
+                            "body",
+                            "set_header",
+                            "del_header",
+                            "path",
+                            "url",
+                        ] {
+                            m.remove(k);
+                        }
+                    }
+                    start_intruder(cx, &Args::new("job.start", &v3))
+                }
+                "scan" => {
+                    let cx2 = cx.clone();
+                    let v2 = v.clone();
+                    let (ids, checks) =
+                        tokio::task::spawn_blocking(move || -> Result<_, CallError> {
+                            let a = Args::new("job.start", &v2);
+                            Ok((targets(&cx2, &a)?, check_scripts(&cx2, &a)?))
+                        })
+                        .await
+                        .map_err(|e| CallError::runtime(e.to_string()))??;
+                    start_scan(cx, &a, ids, checks)
+                }
+                "script" => start_script(cx, &a),
+                "crawl" => {
+                    let cx2 = cx.clone();
+                    let v2 = v.clone();
+                    tokio::task::spawn_blocking(move || {
+                        super::crawl::start_crawl(&cx2, &Args::new("job.start", &v2))
+                    })
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))?
+                }
+                "sequencer" => {
+                    let cx2 = cx.clone();
+                    // Drafts read the store: build on the blocking pool.
+                    tokio::task::spawn_blocking(move || super::seq::start_job(&cx2, &v))
+                        .await
+                        .map_err(|e| CallError::runtime(e.to_string()))?
+                }
+                "authz" => {
+                    let cx2 = cx.clone();
+                    let v2 = v.clone();
+                    let res = tokio::task::spawn_blocking(
+                        move || -> Result<(Vec<String>, Vec<String>), CallError> {
+                            let a = Args::new("job.start", &v2);
+                            Ok((targets(&cx2, &a)?, identities(&cx2, &a)?))
+                        },
+                    )
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))??;
+                    let mut v3 = v.clone();
+                    v3["ids"] = json!(res.0);
+                    v3["personas"] = json!(res.1);
+                    v3["no_unauth"] = json!(true);
+                    if let Some(m) = v3.as_object_mut() {
+                        m.remove("from");
+                        m.remove("host");
+                        m.remove("accounts");
+                    }
+                    start_authz_resolved(cx, &v3)
+                }
+                o => Err(CallError::usage(format!(
+                    "job kind must be intruder, scan, crawl, script, authz or sequencer, got {o:?}"
+                ))),
+            }
+        }
+    }
+}
+
+fn register_more(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.show", Effect::Reads)
             .doc("A job: state, progress, error, result, row and anomaly counts and its top 5 anomalies.")
@@ -905,6 +1150,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("sort", "string", "n (default), anomaly, status, len, time"),
                 ("limit", "int", "rows (default 50)"),
                 ("offset", "int", "skip rows"),
+                ("after", "int", "cursor: rows after the row with this n in this order (meta.next of the previous page; stable while a job adds rows)"),
                 ("status", "int", "only this status"),
                 ("min_anomaly", "float", "only rows scoring at least this"),
             ]),
@@ -919,7 +1165,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if let Some(m) = a.get("min_anomaly").and_then(Value::as_f64) {
                 r.retain(|x| x.anomaly >= m);
             }
-            match a.str_or("sort", "n").as_str() {
+            let sort = a.str_or("sort", "n");
+            let by_n = sort == "n";
+            match sort.as_str() {
                 "anomaly" => r.sort_by(|x, y| y.anomaly.total_cmp(&x.anomaly).then(x.n.cmp(&y.n))),
                 "status" => r.sort_by_key(|x| (x.row.status, x.n)),
                 "len" | "length" => r.sort_by_key(|x| (std::cmp::Reverse(x.row.length), x.n)),
@@ -930,9 +1178,20 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let offset = usize::try_from(a.i64_or("offset", 0)?.max(0)).unwrap_or(0);
             let limit = usize::try_from(a.i64_or("limit", 50)?.clamp(1, 5000)).unwrap_or(50);
             let matched = r.len();
-            let items: Vec<Value> = r.iter().skip(offset).take(limit).map(jobs::ranked_json).collect();
+            let start = match a.i64("after")? {
+                // By n the cursor is a key (rows filtered away do not matter); other orders resume
+                // after the cursor row.
+                Some(n) if by_n => r.iter().position(|x| x.n > n).unwrap_or(matched),
+                Some(n) => r.iter().position(|x| x.n == n).map_or(matched, |p| p + 1),
+                None => offset,
+            };
+            let items: Vec<Value> = r.iter().skip(start).take(limit).map(jobs::ranked_json).collect();
             let shown = items.len();
-            Ok(json!({"items": items, "meta": {"total": total, "matched": matched, "offset": offset, "shown": shown}}))
+            let mut meta = json!({"total": total, "matched": matched, "offset": start, "shown": shown});
+            if start + shown < matched && let Some(last) = r.get(start + shown - 1) {
+                meta["next"] = json!(last.n);
+            }
+            Ok(json!({"items": items, "meta": meta}))
         },
     );
     r.register(

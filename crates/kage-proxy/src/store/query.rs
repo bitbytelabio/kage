@@ -279,7 +279,10 @@ impl Traffic {
             );
         }
         if f.exclude_probes {
-            add("origin NOT IN ('intruder','authz','sequencer')", Vec::new());
+            add(
+                "origin NOT IN ('intruder','authz','sequencer','scanner')",
+                Vec::new(),
+            );
         }
         if f.resp_min >= 0 {
             add("resp_len>=?", vec![Box::new(f.resp_min)]);
@@ -531,7 +534,7 @@ impl Traffic {
             return Ok(SiteMap::default());
         }
         let mut sql = String::from(
-            "SELECT host,url_template,method,status,ts,url FROM exchanges WHERE origin NOT IN ('intruder','authz','sequencer')",
+            "SELECT host,url_template,method,status,ts,url FROM exchanges WHERE origin NOT IN ('intruder','authz','sequencer','scanner')",
         );
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         let h = q.host.trim();

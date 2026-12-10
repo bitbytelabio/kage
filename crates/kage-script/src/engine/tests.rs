@@ -11,7 +11,7 @@ fn registry() -> Arc<Registry<Arc<AtomicUsize>>> {
         FnDesc::new("history.ls", Effect::Reads)
             .doc("List recorded exchanges, newest first.")
             .returns("Page")
-            .opts(&[("host", "string", "host substring")]),
+            .opts(&[("host", "string", "host substring"), ("limit", "int", "rows")]),
         |_, _| async { Ok(json!({"items": [{"id": "1-a", "m": "GET", "url": "https://a.t/api/me", "s": 200}], "meta": {"total": 1}})) },
     );
     r.register(

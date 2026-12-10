@@ -81,6 +81,7 @@ fn scope_view_hides_and_counts() {
         include: vec!["*.target.com".into()],
         exclude: vec!["https://app.target.com/logout".into()],
         locked: false,
+        enforce: false,
     })
     .unwrap();
     tr.set_scope(Some(rules)).unwrap();

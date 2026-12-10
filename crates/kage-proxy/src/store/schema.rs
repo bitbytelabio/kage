@@ -173,10 +173,12 @@ pub(super) fn init_index(db: &SqlitePool) -> Result<(bool, bool), DbError> {
     if let Err(err) = conn.exec_batch(FTS_SCHEMA) {
         warn!(err = %err, "[traffic] full-text index unavailable; body search will be disabled");
         conn.exec_batch(super::agent::AGENT_SCHEMA)?;
+        super::agent::ensure_issue_columns(&conn)?;
         return Ok((false, inc_vac));
     }
     conn.exec_batch(FTS_PENDING_SCHEMA)?;
     conn.exec_batch(super::agent::AGENT_SCHEMA)?;
+    super::agent::ensure_issue_columns(&conn)?;
     Ok((true, inc_vac))
 }
 

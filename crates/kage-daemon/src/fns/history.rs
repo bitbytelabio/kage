@@ -60,7 +60,7 @@ fn scope_of(cx: &Cx, a: &Args<'_>) -> Result<ScopeFilter, CallError> {
     }
 }
 
-fn page_query(cx: &Cx, a: &Args<'_>) -> Result<PageQuery, CallError> {
+pub(super) fn page_query(cx: &Cx, a: &Args<'_>) -> Result<PageQuery, CallError> {
     Ok(PageQuery {
         host: a.str_or("host", ""),
         method: a.str_or("method", ""),
@@ -147,6 +147,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("limit", "int", "rows per page (default 20, max 500)"),
                 ("cursor", "string", "meta.next of the previous page"),
                 ("scope", "string", "in (default view), out or all"),
+                ("exclude_probes", "bool", "hide intruder, authz, sequencer and scanner probes"),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {

@@ -4,16 +4,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use kage_api::grpc::frame;
 use kage_api::grpc::reflection::{Reflector, reflection_symbol};
 use kage_api::grpc::schema::{self, DescriptorPool};
-use kage_api::grpc::{Wire, call, normalize_path, status_name};
+use kage_api::grpc::{Wire, call_json, normalize_path, status_name};
 use kage_api::http::{ClientConfig, Connection};
-use kage_api::protobuf;
 use serde_json::{Value, json};
 
 const MAX_LISTED_SERVICES: usize = 20;
@@ -240,64 +239,26 @@ async fn exec(args: GrpcArgs) -> Result<Value, String> {
             };
             let value: Value = serde_json::from_str(json.as_deref().unwrap_or("{}"))
                 .map_err(|e| format!("--json is not JSON: {e}"))?;
-            let items = match value {
-                Value::Array(v) => v,
-                other => vec![other],
-            };
-            let methods = match &schema {
-                Some(s) => {
-                    let m = schema::method(&s.pool, &path)?;
-                    Some((
-                        m.input().full_name().to_owned(),
-                        m.output().full_name().to_owned(),
-                    ))
-                }
-                None => None,
-            };
-            let mut messages = Vec::with_capacity(items.len());
-            for item in &items {
-                messages.push(match (&schema, &methods) {
-                    (Some(s), Some((input, _))) => schema::encode_json(&s.pool, input, item)?,
-                    _ => protobuf::encode(item)?,
-                });
-            }
-            let started = Instant::now();
-            let res = call(
+            let done = call_json(
                 &mut t.conn,
                 &t.endpoint,
                 t.wire,
                 &path,
                 &t.metadata,
-                &messages,
                 t.timeout,
+                schema.as_ref().map(|s| &s.pool),
+                &value,
             )
             .await?;
-            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let typed = match (&schema, &methods) {
-                (Some(s), Some((_, output))) => Some((&s.pool, output.as_str())),
-                _ => None,
-            };
-            let decoded: Vec<Value> = res
-                .messages
-                .iter()
-                .map(|m| schema::message_json(typed, m))
-                .collect();
-            Ok(json!({
+            let mut out = json!({
                 "action": "call",
                 "endpoint": t.endpoint,
-                "path": path,
-                "transport": t.wire.name(),
                 "schema": schema.as_ref().map_or("raw", |s| s.source),
-                "http_status": res.http_status,
-                "grpc_status": res.grpc_status,
-                "grpc_status_name": res.grpc_status.map(status_name),
-                "grpc_message": res.grpc_message,
-                "headers": res.headers,
-                "trailers": res.trailers,
-                "messages": decoded,
-                "decode_error": res.decode_error,
-                "duration_ms": duration_ms,
-            }))
+            });
+            if let (Some(o), Value::Object(v)) = (out.as_object_mut(), done.view) {
+                o.extend(v);
+            }
+            Ok(out)
         }
         (GrpcCmd::List | GrpcCmd::Call { .. }, None) => {
             unreachable!("list and call always connect")
