@@ -1,9 +1,9 @@
-//! Per-flow handling of tunnel traffic: TCP through the transparent MITM path, QUIC through
-//! the HTTP/3 MITM path, other UDP relayed, DNS to the tunnel address forwarded.
+//! Per-flow handling of netstack traffic: TCP through the transparent MITM path, QUIC through
+//! the HTTP/3 MITM path, other UDP relayed, DNS to the service address forwarded.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
@@ -16,8 +16,7 @@ use netstack_smoltcp::udp::{ReadHalf, UdpMsg};
 use tokio::sync::{mpsc, watch};
 use tracing::error;
 
-use super::tunnel::WireGuardServer;
-use super::{WIREGUARD_TUNNEL_ADDR, lock, onboard};
+use super::{StackHost, onboard};
 use crate::listener::quic_reverse::{flow_resolver, relay_opaque};
 use crate::listener::raw_tcp::RawTcpCapture;
 use crate::listener::socks5::{
@@ -33,13 +32,14 @@ const DNS_IDLE: Duration = Duration::from_secs(10);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const SWEEP_EVERY: Duration = Duration::from_secs(5);
 
-/// The CONNECT header that tags a peer's exchanges with its name.
-fn tag_headers(name: &str) -> Headers {
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The CONNECT header that tags a flow's exchanges: `tag` is `user:tag` Basic credentials.
+fn tag_headers(tag: &str) -> Headers {
     let mut h = Headers::new();
-    h.set(
-        "Proxy-Authorization",
-        format!("Basic {}", STANDARD.encode(format!("wireguard:{name}"))),
-    );
+    h.set("Proxy-Authorization", format!("Basic {}", STANDARD.encode(tag)));
     h
 }
 
@@ -55,27 +55,28 @@ fn host_local_dst(dst: SocketAddrV4) -> bool {
         || ip.is_multicast()
 }
 
-impl WireGuardServer {
-    /// Dials `authority` for a peer; `stop` (the peer's, which a server close also sets) ends
-    /// a pending dial.
-    async fn dial(&self, authority: &str, stop: watch::Receiver<bool>) -> Option<BoxConn> {
-        let dial_fn = self.cfg.dial_context.clone().unwrap_or_else(direct_dialer);
-        dial_governed(
-            self.pacer.as_ref(),
-            &dial_fn,
-            DEFAULT_SOCKS5_PACE_TIMEOUT,
-            DEFAULT_SOCKS5_DIAL_TIMEOUT,
-            stop,
-            authority,
-        )
-        .await
-    }
+/// Dials `authority` for a flow; `stop` (its owner's) ends a pending dial.
+async fn dial(
+    host: &dyn StackHost,
+    authority: &str,
+    stop: watch::Receiver<bool>,
+) -> Option<BoxConn> {
+    let dial_fn = host.dial_context().unwrap_or_else(direct_dialer);
+    dial_governed(
+        host.pacer().as_ref(),
+        &dial_fn,
+        DEFAULT_SOCKS5_PACE_TIMEOUT,
+        DEFAULT_SOCKS5_DIAL_TIMEOUT,
+        stop,
+        authority,
+    )
+    .await
 }
 
-/// One TCP connection a device opened: the CA page on the tunnel address, anything else
+/// One TCP connection a device opened: the CA page on the service address, anything else
 /// dialed and served like a transparent-proxy connection.
 pub(super) async fn handle_tcp(
-    srv: Arc<WireGuardServer>,
+    host: Arc<dyn StackHost>,
     stream: TcpStream,
     src: SocketAddr,
     dst: SocketAddr,
@@ -83,14 +84,14 @@ pub(super) async fn handle_tcp(
     let (SocketAddr::V4(src4), SocketAddr::V4(dst4)) = (src, dst) else {
         return;
     };
-    let Some(peer) = srv.peers().by_ip.get(src4.ip()).cloned() else {
+    let Some(owner) = host.owner(src4) else {
         return;
     };
-    let Ok(_permit) = Arc::clone(&srv.sem).try_acquire_owned() else {
+    let Ok(_permit) = Arc::clone(host.sem()).try_acquire_owned() else {
         return;
     };
-    if *dst4.ip() == WIREGUARD_TUNNEL_ADDR {
-        let ca_path = match srv.t.upgrade() {
+    if host.service_addr() == Some(*dst4.ip()) {
+        let ca_path = match host.traffic().upgrade() {
             Some(t) if dst4.port() == 80 => t.ca_cert_path(),
             _ => return,
         };
@@ -102,26 +103,26 @@ pub(super) async fn handle_tcp(
     }
 
     let authority = dst4.to_string();
-    let Some(upstream) = srv.dial(&authority, peer.stop.subscribe()).await else {
+    let Some(upstream) = dial(host.as_ref(), &authority, owner.stop.clone()).await else {
         return;
     };
     let started_at = SystemTime::now();
     let relay = Relay {
         max_bytes: DEFAULT_SOCKS5_MAX_BYTES_PER_DIR,
         idle: DEFAULT_SOCKS5_IDLE_TIMEOUT,
-        stops: [peer.stop.subscribe(), peer.stop.subscribe()],
+        stops: [owner.stop.clone(), owner.stop.clone()],
     };
-    let proxy = mitm_proxy(&srv.t, srv.cfg.mitm);
+    let proxy = mitm_proxy(host.traffic(), host.mitm());
     let redial: kage_engine::TunnelDialFn = {
-        let srv = Arc::clone(&srv);
-        let peer = Arc::clone(&peer);
+        let host = Arc::clone(&host);
+        let stop = owner.stop.clone();
         let authority = authority.clone();
         Arc::new(move || {
-            let srv = Arc::clone(&srv);
-            let stop = peer.stop.subscribe();
+            let host = Arc::clone(&host);
+            let stop = stop.clone();
             let target = authority.clone();
             Box::pin(async move {
-                srv.dial(&target, stop)
+                dial(host.as_ref(), &target, stop)
                     .await
                     .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
                     .ok_or_else(|| {
@@ -136,7 +137,7 @@ pub(super) async fn handle_tcp(
         client: stream,
         remote: src,
         authority: authority.clone(),
-        connect_headers: tag_headers(&peer.name),
+        connect_headers: tag_headers(&owner.tag),
         upstream,
         redial,
     };
@@ -145,7 +146,7 @@ pub(super) async fn handle_tcp(
     };
     let ended_at = SystemTime::now();
 
-    if let Some(t) = srv.t.upgrade()
+    if let Some(t) = host.traffic().upgrade()
         && let Err(err) = t.record_raw_tcp_stream(
             RawTcpCapture {
                 host: dst4.ip().to_string(),
@@ -162,7 +163,7 @@ pub(super) async fn handle_tcp(
             DEFAULT_SOCKS5_PREVIEW_BYTES,
         )
     {
-        error!(target = %authority, err = %err, "[traffic/wireguard] failed to record raw TCP stream");
+        error!(target = %authority, err = %err, "[traffic/netstack] failed to record raw TCP stream");
     }
 }
 
@@ -180,17 +181,17 @@ struct Flow {
 type FlowKey = (SocketAddrV4, SocketAddrV4);
 type Flows = Arc<Mutex<HashMap<FlowKey, Flow>>>;
 
-/// Groups the devices' UDP datagrams into `(device, destination)` flows: DNS to the tunnel
+/// Groups the devices' UDP datagrams into `(device, destination)` flows: DNS to the service
 /// address goes to the upstream resolver, QUIC through the MITM proxy (with `mitm`), anything
 /// else is relayed. Replies go to `reply_tx` as (payload, reply source, device address).
 pub(super) async fn serve_udp(
-    srv: Arc<WireGuardServer>,
+    host: Arc<dyn StackHost>,
     mut read: ReadHalf,
     reply_tx: mpsc::Sender<UdpMsg>,
 ) {
     let flows: Flows = Arc::new(Mutex::new(HashMap::new()));
     let mut next_id: u64 = 0;
-    let mut stop = srv.stop_tx.subscribe();
+    let mut stop = host.stop();
     let mut sweep = tokio::time::interval(SWEEP_EVERY);
     loop {
         let (payload, src, dst) = tokio::select! {
@@ -222,18 +223,18 @@ pub(super) async fn serve_udp(
         if map.len() >= MAX_FLOWS {
             continue;
         }
-        let dns = *dst.ip() == WIREGUARD_TUNNEL_ADDR;
+        let dns = host.service_addr() == Some(*dst.ip());
         if (dns && dst.port() != 53) || (!dns && host_local_dst(dst)) {
             continue;
         }
-        let Some(t) = srv.t.upgrade() else { return };
-        let Some(peer) = srv.peers().by_ip.get(src.ip()).cloned() else {
+        let Some(t) = host.traffic().upgrade() else { return };
+        let Some(owner) = host.owner(src) else {
             continue;
         };
         next_id += 1;
         let id = next_id;
         let idle = if dns { DNS_IDLE } else { UDP_IDLE };
-        let quic = !dns && srv.cfg.mitm && d.len() >= 1200 && d[0] & 0x80 != 0;
+        let quic = !dns && host.mitm() && d.len() >= 1200 && d[0] & 0x80 != 0;
         let (tx, rx) = mpsc::channel(FLOW_QUEUE_CAP);
         let _ = tx.try_send(d);
         map.insert(
@@ -260,10 +261,11 @@ pub(super) async fn serve_udp(
             })
         };
         let flows = Arc::clone(&flows);
-        let dns_upstream = srv.cfg.dns_upstream;
-        let resolve = flow_resolver(srv.cfg.dial_context_udp.as_ref(), &t.proxy, dst);
+        let dns_upstream = host.dns_upstream();
+        let resolve = flow_resolver(host.dial_context_udp().as_ref(), &t.proxy, dst);
         let proxy = quic.then(|| Arc::clone(&t.proxy));
-        let mut peer_stop = peer.stop.subscribe();
+        let tag = owner.tag;
+        let mut peer_stop = owner.stop;
         let flow = async move {
             if dns {
                 if let Some(up) = dns_upstream {
@@ -277,7 +279,7 @@ pub(super) async fn serve_udp(
                                 SocketAddr::V4(src),
                                 SocketAddr::V4(dst),
                                 dst.to_string(),
-                                tag_headers(&peer.name),
+                                tag_headers(&tag),
                                 Arc::clone(&resolve),
                                 QuicClientIo {
                                     rx,
@@ -301,7 +303,7 @@ pub(super) async fn serve_udp(
         tokio::spawn(async move {
             tokio::select! {
                 () = flow => {}
-                // A removed peer's flows end with it.
+                // A removed owner's flows end with it.
                 () = wait_stop(&mut peer_stop) => {}
             }
             let mut map = lock(&flows);

@@ -172,6 +172,7 @@ pub(crate) fn structured_view(
     data: &[u8],
     complete: bool,
     schema: Option<(&DescriptorPool, &str)>,
+    encoding: Option<&str>,
 ) -> Option<(&'static str, String)> {
     let mime = ct
         .split(';')
@@ -185,7 +186,7 @@ pub(crate) fn structured_view(
         } else {
             data.to_vec()
         };
-        let (msgs, trailers) = kage_api::grpc::frame::decode_frames_partial(&framed).ok()?;
+        let (msgs, trailers) = kage_api::grpc::frame::decode_frames_partial(&framed, encoding).ok()?;
         if msgs.is_empty() && trailers.is_empty() {
             return None;
         }
@@ -215,6 +216,27 @@ pub(crate) fn structured_view(
             rd.is_empty().then(|| ("msgpack", pretty(&msgpack_json(v))))
         }
         _ => None,
+    }
+}
+
+/// The first `name` header value of a raw header block (its start line skipped).
+fn head_header(head: &str, name: &str) -> Option<String> {
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+    })
+}
+
+/// The message coding header of a gRPC (`grpc-encoding`) or Connect
+/// (`connect-content-encoding`) body, from its side's raw header block.
+fn message_encoding(head: &str, ct: &str) -> Option<String> {
+    let mime = ct.trim_start().to_ascii_lowercase();
+    if mime.starts_with("application/grpc") {
+        head_header(head, "grpc-encoding")
+    } else if mime.starts_with("application/connect") {
+        head_header(head, "connect-content-encoding")
+    } else {
+        None
     }
 }
 
@@ -591,7 +613,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         let complete = body.offset == 0 && body.data.len() as u64 == body.total;
                         let type_name = pool.as_ref().and_then(|p| schema_type(p, &parts.meta.url, &body.content_type, side, message.as_deref()));
                         let schema = pool.as_ref().zip(type_name.as_deref());
-                        if let Some((name, text)) = structured_view(&body.content_type, &body.data, complete, schema) {
+                        let encoding = message_encoding(&head, &body.content_type);
+                        if let Some((name, text)) = structured_view(&body.content_type, &body.data, complete, schema, encoding.as_deref()) {
                             let text = format!("[view: {name}]\n{text}");
                             let pv = PartView {
                                 head,
@@ -922,17 +945,33 @@ mod tests {
         let msg = [0x0a, 0x02, b'h', b'i'];
         let body = kage_api::grpc::frame::encode_frames(&[msg.to_vec()]);
         let (name, text) =
-            structured_view("application/grpc", &body, true, None).expect("a gRPC view");
+            structured_view("application/grpc", &body, true, None, None).expect("a gRPC view");
         assert_eq!(name, "grpc");
         assert!(text.contains("// message 0"), "{text}");
         assert!(text.contains("\"hi\""), "{text}");
     }
 
     #[test]
+    fn grpc_gzip_frames_render_their_messages() {
+        use kage_api::grpc::frame::{Compression, encode_frames_with};
+        let msg = [0x0a, 0x02, b'h', b'i'];
+        let body = encode_frames_with(&[msg.to_vec()], Compression::Gzip).expect("gzip frame");
+        let head = "HTTP/2 200\r\ncontent-type: application/grpc\r\nGRPC-Encoding: gzip\r\n";
+        let encoding = message_encoding(head, "application/grpc");
+        assert_eq!(encoding.as_deref(), Some("gzip"));
+        let (name, text) =
+            structured_view("application/grpc", &body, true, None, encoding.as_deref())
+                .expect("a gRPC view");
+        assert_eq!(name, "grpc");
+        assert!(text.contains("\"hi\""), "{text}");
+        assert!(structured_view("application/grpc", &body, true, None, None).is_none());
+    }
+
+    #[test]
     fn msgpack_map_renders_as_json() {
         let body = [0x81, 0xa1, b'a', 0x01];
         let (name, text) =
-            structured_view("application/msgpack", &body, true, None).expect("a msgpack view");
+            structured_view("application/msgpack", &body, true, None, None).expect("a msgpack view");
         assert_eq!(name, "msgpack");
         assert!(text.contains("\"a\": 1"), "{text}");
     }
@@ -940,8 +979,8 @@ mod tests {
     #[test]
     fn undecodable_or_partial_bodies_have_no_view() {
         // An array of two holding one element.
-        assert!(structured_view("application/msgpack", &[0x92, 0x01], true, None).is_none());
-        assert!(structured_view("application/msgpack", &[0x81, 0xa1], false, None).is_none());
-        assert!(structured_view("text/html", b"<p>", true, None).is_none());
+        assert!(structured_view("application/msgpack", &[0x92, 0x01], true, None, None).is_none());
+        assert!(structured_view("application/msgpack", &[0x81, 0xa1], false, None, None).is_none());
+        assert!(structured_view("text/html", b"<p>", true, None, None).is_none());
     }
 }

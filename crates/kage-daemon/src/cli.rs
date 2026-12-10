@@ -54,8 +54,9 @@ struct ListenerArgs {
     /// Enable SOCKS5 UDP ASSOCIATE (needs --socks5).
     #[arg(long, requires = "socks5")]
     socks5_udp: bool,
-    /// Also listen for transparently redirected TCP (`SO_ORIGINAL_DST`) on this address.
-    #[cfg(target_os = "linux")]
+    /// Also listen for transparently redirected TCP on this address (Linux `SO_ORIGINAL_DST`,
+    /// macOS pf `rdr`; root on macOS).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[arg(long)]
     transparent: Option<String>,
     /// Also listen for TPROXY-redirected UDP on this address.
@@ -72,6 +73,15 @@ struct ListenerArgs {
     /// HTTP/2, all sent to URL (`http://` or `https://host[:port]`) with Host rewritten.
     #[arg(long, value_name = "LISTEN=URL")]
     reverse: Vec<String>,
+    /// TCP reverse listener `LISTEN=HOST:PORT` (repeatable): every connection goes to HOST:PORT
+    /// through the MITM proxy (TLS and HTTP recorded as exchanges, other bytes as raw streams).
+    #[arg(long, value_name = "LISTEN=HOST:PORT")]
+    tcp_reverse: Vec<String>,
+    /// TUN mode `NAME[=ADDR/PREFIX]` (root; default 10.0.86.1/24; macOS names are utunN or
+    /// empty): traffic the OS routes into the device is recorded.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[arg(long, value_name = "NAME[=CIDR]")]
+    tun: Option<String>,
     /// DNS mode: a forwarding resolver on this UDP+TCP address recording every query
     /// (`LISTEN` or `LISTEN=UPSTREAM`, default upstream: the system resolver).
     #[arg(long, value_name = "LISTEN[=UPSTREAM]")]
@@ -108,13 +118,16 @@ pub fn main() -> ExitCode {
             upstream: l.upstream,
             socks5: l.socks5,
             socks5_udp: l.socks5_udp,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             transparent: l.transparent,
             #[cfg(target_os = "linux")]
             transparent_udp: l.transparent_udp,
             upstream_h3: l.upstream_h3,
             quic_reverse: l.quic_reverse,
             reverse: l.reverse,
+            tcp_reverse: l.tcp_reverse,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tun: l.tun,
             dns: l.dns,
             wireguard: l.wireguard,
             wireguard_endpoint: l.wireguard_endpoint,

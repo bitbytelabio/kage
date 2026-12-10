@@ -383,6 +383,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.set", Effect::Mutates)
+            .idempotent()
             .doc("Changes account fields; `password` replaces the stored password.")
             .arg("name", "string", "account name")
             .returns("map")
@@ -426,6 +427,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Deletes an account with its secrets, OTP seeds and passkeys.")
             .arg("name", "string", "account name")
             .returns("map"),
@@ -527,6 +530,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.otp_set", Effect::Mutates)
+            .idempotent()
             .doc("Edits OTP parameters directly: counter (rollback included), period, digits, algorithm, t0, kind, secret.")
             .arg("name", "string", "account name")
             .returns("map")
@@ -597,6 +601,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("secret.set", Effect::Mutates)
+            .idempotent()
             .doc("Stores a secret (token, cookie, api_key, tool key such as 2captcha.api_key / fumi.token / oast.token, …), vault-wide or on an account.")
             .arg("label", "string", "label")
             .arg("value", "string", "value")
@@ -653,6 +658,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("secret.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Deletes a secret.")
             .arg("label", "string", "label")
             .returns("map")
@@ -723,6 +730,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("vault.seal", Effect::Mutates)
+            .idempotent()
             .doc("Turns on AES-256-GCM sealing of secrets, OTP seeds and passkey keys. The key comes from KAGE_VAULT_KEY or a new _vault/vault.key (0600). Protects backups and disk theft only.")
             .returns("map"),
         |cx: Cx, _v| {
@@ -735,12 +743,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("vault.unseal", Effect::Mutates)
+            .idempotent()
             .doc("Turns sealing off (values stored in plaintext again).")
             .returns("map"),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
                 cx.d.vault.unseal().map_err(vault_err)?;
                 let _ = cx.d.vault.audit(&cx.s.id, "unseal", "vault", false);
+                // PKCS#11 PINs in the vault may be readable now.
+                let _ = super::net::apply(&cx.d);
                 Ok(json!({"sealed": false}))
             })
         },
@@ -936,6 +947,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("passkey.set", Effect::Mutates)
+            .idempotent()
             .doc("Edits stored passkey state: sign_count (N or none), be, bs, key (PKCS#8 base64/hex), user_handle, cred_id, aaguid, rp, user_name, discoverable.")
             .arg("passkey", "string", "passkey id or handle")
             .returns("map")
@@ -1060,6 +1072,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("passkey.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Deletes a passkey.")
             .arg("passkey", "string", "passkey id or handle")
             .returns("map"),

@@ -17,7 +17,7 @@ use crate::daemon::{Cx, Daemon};
 use crate::state::db_err;
 use crate::util::now;
 
-fn browser_err(e: kage_browser::Error) -> CallError {
+pub(crate) fn browser_err(e: kage_browser::Error) -> CallError {
     let hint = match &e {
         kage_browser::Error::Engine(m) if m.contains("install") || m.contains("download") => {
             "kage browser engine install"
@@ -85,7 +85,7 @@ fn valid_name(n: &str) -> Result<(), CallError> {
     Ok(())
 }
 
-fn running(d: &Daemon, name: &str) -> Option<Arc<Running>> {
+pub(crate) fn running(d: &Daemon, name: &str) -> Option<Arc<Running>> {
     d.browsers
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -335,7 +335,7 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
 }
 
 /// Starts a profile (no-op when it runs).
-async fn start(
+pub(crate) async fn start(
     cx: &Cx,
     name: &str,
     headed: Option<bool>,
@@ -552,6 +552,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.start", Effect::Mutates)
+            .idempotent()
             .doc("Starts a profile (headless unless created headed or `headed`), through the capture proxy, QUIC off, WebRTC blocked, Kage CA trusted through the OS store (NSS on Linux, installed automatically unless `kage ca untrust`; the login Keychain on macOS after `kage ca trust --keychain`), else by SPKI flag; `trust` says which. Pages get a virtual authenticator with the account's passkeys.")
             .arg("name", "string", "profile name")
             .returns("map")
@@ -580,6 +581,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.stop", Effect::Mutates)
+            .idempotent()
             .doc("Stops a running profile (its state stays on disk).")
             .arg("name", "string", "profile name")
             .returns("map"),
@@ -602,6 +604,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Stops and deletes a profile with all its browser state.")
             .arg("name", "string", "profile name")
             .returns("map"),
@@ -699,6 +703,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.set_cookies", Effect::Mutates)
+            .idempotent()
             .doc("Sets cookies in the profile (starting it if needed): an array of CDP CookieParam {name, value, domain|url, path, secure, httpOnly, sameSite, expires}.")
             .arg("name", "string", "profile name")
             .arg("cookies", "array", "cookies to set")
@@ -731,11 +736,20 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .arg("method", "string", "CDP method, e.g. Network.getAllCookies")
             .opt_arg("params", "map", "parameters")
             .returns("any")
-            .opts(&[("page", "bool", "send on the driven page's session")]),
+            .opts(&[
+                ("page", "bool", "send on the driven page's session"),
+                ("recording", "bool", "send on the profile's recording page (browser.record_start)"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.cdp", &v);
-            let (_, r) = need(&cx, &a).await?;
-            let sid = if a.bool("page")? { Some(r.page().await.map_err(browser_err)?) } else { None };
+            let (name, r) = need(&cx, &a).await?;
+            let sid = if a.bool("recording")? {
+                Some(super::browser_login::recording_session(&cx.d, &name).ok_or_else(|| CallError::not_found(format!("profile {name} is not recording")))?)
+            } else if a.bool("page")? {
+                Some(r.page().await.map_err(browser_err)?)
+            } else {
+                None
+            };
             let params = a.get("params").cloned().unwrap_or(json!({}));
             r.call(sid.as_deref(), &a.req_str("method")?, params).await.map_err(browser_err)
         },

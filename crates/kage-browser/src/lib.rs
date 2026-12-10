@@ -313,9 +313,15 @@ impl Running {
     /// Navigates the driven page and waits for its load event (≤ `wait`).
     pub async fn goto(&self, url: &str, wait: Duration) -> Result<Value> {
         let sid = self.page().await?;
+        self.goto_session(&sid, url, wait).await
+    }
+
+    /// Navigates the page of session `sid` (attached, `Page` enabled) and waits for its load
+    /// event (≤ `wait`).
+    pub async fn goto_session(&self, sid: &str, url: &str, wait: Duration) -> Result<Value> {
         let mut ev = self.cdp.subscribe();
         let nav = self
-            .call(Some(&sid), "Page.navigate", json!({"url": url}))
+            .call(Some(sid), "Page.navigate", json!({"url": url}))
             .await?;
         if let Some(e) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
             return Err(Error::Page(format!("navigate {url}: {e}")));
@@ -325,14 +331,14 @@ impl Running {
                 match ev.recv().await {
                     Ok(e)
                         if e.method == "Page.loadEventFired"
-                            && e.session_id.as_deref() == Some(sid.as_str()) =>
+                            && e.session_id.as_deref() == Some(sid) =>
                     {
                         return true;
                     }
                     Ok(_) => {}
                     // A busy page overflowed the event buffer, maybe past the load event: ask.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let state = self.eval("document.readyState").await.ok();
+                        let state = self.eval_session(sid, "document.readyState").await.ok();
                         if state.as_ref().and_then(Value::as_str) == Some("complete") {
                             return true;
                         }
@@ -343,16 +349,21 @@ impl Running {
         })
         .await
         .unwrap_or(false);
-        let href = self.eval("location.href").await.unwrap_or(Value::Null);
-        let title = self.eval("document.title").await.unwrap_or(Value::Null);
+        let href = self.eval_session(sid, "location.href").await.unwrap_or(Value::Null);
+        let title = self.eval_session(sid, "document.title").await.unwrap_or(Value::Null);
         Ok(json!({"url": href, "title": title, "loaded": loaded, "frame": nav["frameId"]}))
     }
 
     /// Evaluates JS in the driven page (promises awaited, value returned by value).
     pub async fn eval(&self, js: &str) -> Result<Value> {
         let sid = self.page().await?;
+        self.eval_session(&sid, js).await
+    }
+
+    /// Evaluates JS in the page of session `sid` (promises awaited, value by value).
+    pub async fn eval_session(&self, sid: &str, js: &str) -> Result<Value> {
         let r = self
-            .call(Some(&sid), "Runtime.evaluate", json!({"expression": js, "returnByValue": true, "awaitPromise": true, "userGesture": true}))
+            .call(Some(sid), "Runtime.evaluate", json!({"expression": js, "returnByValue": true, "awaitPromise": true, "userGesture": true}))
             .await?;
         if let Some(ex) = r.get("exceptionDetails") {
             let text = ex["exception"]["description"]

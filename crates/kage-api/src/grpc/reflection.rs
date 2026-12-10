@@ -129,6 +129,7 @@ impl Reflector {
                 &self.metadata,
                 std::slice::from_ref(&body),
                 self.timeout,
+                super::frame::Compression::Identity,
             )
             .await?;
             let outcome = match res.grpc_status {

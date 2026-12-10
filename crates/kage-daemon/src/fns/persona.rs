@@ -8,7 +8,8 @@ use std::time::Duration;
 use kage_proxy::{MacroExpand, MacroGate, ReplayMode, Resolve};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_session::{
-    Extraction, Indicator, MacroStep, Persona, PersonaState, RefreshMacro, SessionCookie,
+    BrowserLogin, Extraction, Indicator, MacroStep, Persona, PersonaState, RefreshMacro,
+    SessionCookie,
 };
 use kage_view::redact_value;
 use serde_json::{Value, json};
@@ -171,7 +172,8 @@ fn summary(d: &Daemon, key: &str, reveal: bool) -> Value {
         "headers": state.headers.iter().map(|(k, v)| json!([k, show(v)])).collect::<Vec<_>>(),
         "cookies": state.cookies.iter().map(|c| json!({"name": c.name, "value": show(&c.value), "domain": c.domain, "path": c.path})).collect::<Vec<_>>(),
         "refresh": mac.as_ref().map(|m| &m.exchange_id),
-        "refresh_steps": mac.as_ref().map_or(0, |m| m.steps.len().max(1)),
+        "refresh_steps": mac.as_ref().filter(|m| m.browser.is_none()).map_or(0, |m| m.steps.len().max(1)),
+        "browser_login": mac.as_ref().and_then(|m| m.browser.as_ref()).map(|b| json!({"profile": b.profile, "steps": b.steps.len(), "success_url": b.success_url})),
         "logged_in": mac.as_ref().and_then(|m| m.logged_in.clone()),
         "logged_out": mac.as_ref().and_then(|m| m.logged_out.clone()),
     })
@@ -246,6 +248,22 @@ fn indicator_arg(a: &Args<'_>, key: &str) -> Result<Option<Indicator>, CallError
 /// The refresh macro of `persona.set`: `refresh_from` (+ `extract`), or `steps`, with the
 /// logged-in/out indicators.
 fn macro_arg(a: &Args<'_>) -> Result<Option<RefreshMacro>, CallError> {
+    if let Some(raw) = a.get("browser_login") {
+        if a.get("steps").is_some() || a.get("refresh_from").is_some() {
+            return Err(CallError::usage(
+                "browser_login replaces refresh_from and steps; give one of them",
+            ));
+        }
+        let login: BrowserLogin = serde_json::from_value(raw.clone())
+            .map_err(|e| CallError::usage(format!("browser_login: {e}")))?;
+        login.validate().map_err(|e| CallError::usage(format!("browser_login: {e}")))?;
+        return Ok(Some(RefreshMacro {
+            browser: Some(login),
+            logged_in: indicator_arg(a, "logged_in")?,
+            logged_out: indicator_arg(a, "logged_out")?,
+            ..RefreshMacro::default()
+        }));
+    }
     let mut steps = Vec::new();
     if let Some(Value::Array(items)) = a.get("steps") {
         for (i, s) in items.iter().enumerate() {
@@ -288,12 +306,14 @@ fn macro_arg(a: &Args<'_>) -> Result<Option<RefreshMacro>, CallError> {
         steps,
         logged_in: indicator_arg(a, "logged_in")?,
         logged_out: indicator_arg(a, "logged_out")?,
+        browser: None,
     }))
 }
 
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("persona.set", Effect::Mutates)
+            .idempotent()
             .doc("Creates or replaces a persona: headers, cookies, a refresh macro (one recorded login exchange plus extraction rules, or `steps`: a multi-step login with the jar carried between steps and {{var:NAME}} captures) and what triggers it: statuses (`refresh_on`) and logged-in/out indicators. Sends as the persona refresh it once and retry when a response shows it logged out. `tag` makes traffic of that source tag teach the persona (cookies, Authorization).")
             .arg("key", "string", "persona name")
             .returns("map")
@@ -308,6 +328,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("logged_in", "map", "indicator {status?, body?, header?, url_contains?}: a covered response NOT matching it means logged out"),
                 ("logged_out", "map", "indicator {status?, body?, header?, url_contains?}: a response matching it means logged out"),
                 ("tag", "string", "learn from this source tag's traffic"),
+                ("browser_login", "map", "browser login macro {profile, steps:[{action: goto|click|fill|select|check|press|wait_for|wait_url|sleep, …}], success_url, success_selector, cookie_domains, storage:[{origin, area, key, pointer, header, template}]}; replaces HTTP refresh steps"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("persona.set", &v);
@@ -361,6 +382,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("persona.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Deletes a persona.")
             .arg("key", "string", "persona name")
             .returns("map"),
@@ -395,8 +418,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         &key,
                         Some(macro_gate(&cx)),
                         Some(macro_expand(&cx)),
+                        Some(super::browser_login::macro_browser(&cx)),
                         None,
-                        Some(tokio::time::Instant::now() + Duration::from_secs(60)),
+                        Some(tokio::time::Instant::now() + Duration::from_secs(120)),
                     )
                     .await
                     .map_err(|e| CallError::runtime(format!("refresh: {e}")))?;
@@ -492,6 +516,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 steps: vec![MacroStep { exchange_id: from_id, body: a.str("body"), set_headers, ..MacroStep::default() }],
                 logged_in: prev_mac.and_then(|m| m.logged_in.clone()),
                 logged_out: prev_mac.and_then(|m| m.logged_out.clone()),
+                browser: None,
             };
             let refresh_on = prev.map(|p| p.refresh_on).unwrap_or_default();
             let (current, generation) = sessions.snapshot(&key).unwrap_or_default();
@@ -518,4 +543,28 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             Ok(out)
         },
     );
+}
+
+/// Makes `login` persona `key`'s refresh macro (creating the persona), keeping its indicators
+/// and refresh statuses.
+pub(crate) fn set_browser_login(d: &Daemon, key: &str, login: BrowserLogin) -> Result<(), CallError> {
+    let prev = stored(d, key);
+    let prev_mac = prev.as_ref().and_then(|p| p.refresh.as_ref());
+    let refresh = RefreshMacro {
+        browser: Some(login),
+        logged_in: prev_mac.and_then(|m| m.logged_in.clone()),
+        logged_out: prev_mac.and_then(|m| m.logged_out.clone()),
+        ..RefreshMacro::default()
+    };
+    let refresh_on = prev.map(|p| p.refresh_on).unwrap_or_default();
+    let sessions = d.traffic.sessions();
+    let (state, generation) = sessions.snapshot(key).unwrap_or_default();
+    sessions.upsert(Persona {
+        key: key.to_owned(),
+        state,
+        refresh: Some(refresh.clone()),
+        refresh_on_status: refresh_on.clone(),
+        generation,
+    });
+    save(d, key, Some(refresh), refresh_on)
 }

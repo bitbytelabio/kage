@@ -1,0 +1,518 @@
+//! The browser side of a crawl: one page in a fresh context of the profile whose requests are
+//! intercepted (scope, budget, pool, pace and the persona's headers applied before they leave),
+//! and the state model of the SPA crawl (`spa`): a page state is its path plus its visible
+//! interactive elements; actions are clicks and form submissions.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kage_browser::Running;
+use kage_script::CallError;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use url::Url;
+
+use super::browser::{browser_err, start};
+use super::browser_login::BrowserCtx;
+use crate::daemon::Cx;
+
+/// Page load wait.
+const LOAD_WAIT: Duration = Duration::from_secs(30);
+/// Network quiet that ends a settle.
+const QUIET: Duration = Duration::from_millis(500);
+/// Longest settle.
+const SETTLE_CAP: Duration = Duration::from_secs(5);
+/// Endpoints kept per action row.
+const MAX_ENDPOINTS: usize = 20;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the crawl follows a URL (its scope).
+pub(super) type Allowed = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
+
+/// One action of a page state: a click on `sel`, or filling and submitting form `sel`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ActionRef {
+    pub sel: String,
+    pub text: String,
+    /// `click` or `form`.
+    pub kind: String,
+    /// A form's method (lowercase); empty for clicks.
+    #[serde(default)]
+    pub method: String,
+}
+
+/// What a page shows: the state key, its links and its actions.
+#[derive(Debug, Default)]
+pub(super) struct PageState {
+    pub url: String,
+    pub key: String,
+    pub links: Vec<Url>,
+    pub actions: Vec<ActionRef>,
+}
+
+/// SPA crawl work.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum Work {
+    Page {
+        url: String,
+        depth: usize,
+    },
+    /// Loads `state_url`, replays `replay`, then takes `action`.
+    Action {
+        state_url: String,
+        replay: Vec<ActionRef>,
+        action: ActionRef,
+        depth: usize,
+    },
+}
+
+/// The SPA frontier, saved in the crawl cursor.
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct SpaFrontier {
+    pub work: Vec<Work>,
+    /// State keys already expanded.
+    pub states: Vec<String>,
+    /// `state key + selector` of queued actions.
+    #[serde(default)]
+    pub queued: Vec<String>,
+}
+
+/// Reads the page state: links (like the static collector), visible enabled interactive
+/// elements with unique selectors, and forms.
+const STATE_JS: &str = r#"(() => {
+  const q = (v) => '"' + String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+  const unique = (s) => { try { return document.querySelectorAll(s).length === 1; } catch (e) { return false; } };
+  const volatile = /\d{3,}|[0-9a-f]{8,}/i;
+  const sel = (el) => {
+    const tag = el.tagName.toLowerCase();
+    if (el.id && !volatile.test(el.id) && unique('#' + CSS.escape(el.id))) return '#' + CSS.escape(el.id);
+    const name = el.getAttribute('name');
+    if (name && unique(tag + '[name=' + q(name) + ']')) return tag + '[name=' + q(name) + ']';
+    for (const a of ['data-testid', 'data-test', 'data-qa', 'aria-label']) {
+      const v = el.getAttribute(a);
+      if (v && unique('[' + a + '=' + q(v) + ']')) return '[' + a + '=' + q(v) + ']';
+    }
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 8) {
+      if (cur === document.body) { parts.unshift('body'); break; }
+      if (cur !== el && cur.id && !volatile.test(cur.id) && unique('#' + CSS.escape(cur.id))) { parts.unshift('#' + CSS.escape(cur.id)); break; }
+      let n = 1, sib = cur;
+      while ((sib = sib.previousElementSibling)) if (sib.tagName === cur.tagName) n++;
+      parts.unshift(cur.tagName.toLowerCase() + ':nth-of-type(' + n + ')');
+      cur = cur.parentElement;
+    }
+    return parts.join(' > ');
+  };
+  const visible = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !el.disabled; };
+  const text = (el) => (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+  const links = new Set();
+  for (const a of document.querySelectorAll('a[href], area[href], iframe[src], frame[src]')) {
+    try { const u = new URL(a.href || a.src, location.href); if (u.protocol.startsWith('http')) { u.hash = ''; links.add(u.href); } } catch (e) {}
+  }
+  const sig = [];
+  const actions = [];
+  const seen = new Set();
+  for (const el of document.querySelectorAll('button, [role=button], a, input[type=submit], input[type=button], [onclick], summary')) {
+    if (!visible(el) || el.closest('form') && (el.type === 'submit' || el.tagName === 'BUTTON' && (el.type || 'submit') === 'submit')) continue;
+    const href = el.tagName === 'A' ? (el.getAttribute('href') || '') : '';
+    sig.push([el.tagName.toLowerCase(), el.getAttribute('role') || '', text(el), href].join('|'));
+    // Links that navigate are links; anchors without one (or to a fragment) act.
+    if (el.tagName === 'A' && href && !href.startsWith('#') && !href.startsWith('javascript:')) continue;
+    const s = sel(el);
+    if (seen.has(s)) continue;
+    seen.add(s);
+    actions.push({sel: s, text: text(el), kind: 'click', method: ''});
+  }
+  for (const f of document.querySelectorAll('form')) {
+    if (!visible(f)) continue;
+    const submit = f.querySelector('[type=submit], button:not([type]), button[type=submit]');
+    const method = (f.getAttribute('method') || 'get').toLowerCase();
+    sig.push(['form', method, f.getAttribute('action') || '', Array.from(f.elements).map((e) => e.name).join(',')].join('|'));
+    actions.push({sel: sel(f), text: submit ? text(submit) : (f.getAttribute('action') || 'form'), kind: 'form', method});
+  }
+  sig.sort();
+  return {url: location.href, sig: location.pathname + '\n' + sig.join('\n'), links: Array.from(links), actions};
+})()"#;
+
+/// Fills a form's fields by type and submits it.
+const SUBMIT_JS: &str = r#"(f) => {
+  for (const el of f.elements) {
+    const t = (el.type || '').toLowerCase();
+    if (!el.name || ['submit', 'button', 'image', 'reset', 'file', 'hidden'].includes(t) || el.disabled) continue;
+    const set = (v) => { const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value'); if (d && d.set) d.set.call(el, v); else el.value = v; el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); };
+    if (t === 'checkbox' || t === 'radio') { if (!el.checked) el.click(); continue; }
+    if (el.tagName === 'SELECT') { const o = Array.from(el.options).find((o) => o.value); if (o) set(o.value); continue; }
+    if (el.value) continue;
+    set({email: 'kage@example.com', password: 'Kage-Test-1!', number: '1', tel: '5555555555', url: 'https://example.com', date: '2024-01-01'}[t] || 'test');
+  }
+  const s = f.querySelector('[type=submit], button:not([type]), button[type=submit]');
+  if (s) s.click(); else if (f.requestSubmit) f.requestSubmit(); else f.submit();
+}"#;
+
+#[derive(Default)]
+struct Shared {
+    /// The main document's last status.
+    main_status: Option<u16>,
+    /// Why the main document was refused (scope, budget).
+    main_error: Option<String>,
+    /// `METHOD url` of XHR/fetch requests since the last take.
+    requests: Vec<String>,
+    /// XHR/fetch requests in flight.
+    inflight: HashSet<String>,
+    last_change: Option<Instant>,
+}
+
+/// A crawl's browser page.
+pub(super) struct CrawlPage {
+    run: Arc<Running>,
+    ctx: BrowserCtx,
+    shared: Arc<Mutex<Shared>>,
+    guard: JoinHandle<()>,
+}
+
+impl CrawlPage {
+    pub(super) async fn open(
+        cx: &Cx,
+        profile: &str,
+        allowed: Allowed,
+        rps: Option<f64>,
+        persona: Option<String>,
+    ) -> Result<Self, CallError> {
+        let run = start(cx, profile, None, false, false).await?;
+        let ctx = BrowserCtx::open(&run).await?;
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let guard = spawn_guard(cx, &run, &ctx, allowed, rps, persona, &shared);
+        let enable = async {
+            run.call(Some(&ctx.sid), "Network.enable", json!({})).await?;
+            run.call(
+                Some(&ctx.sid),
+                "Fetch.enable",
+                json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
+            )
+            .await
+        };
+        if let Err(e) = enable.await {
+            guard.abort();
+            ctx.close(&run).await;
+            return Err(browser_err(e));
+        }
+        Ok(Self {
+            run,
+            ctx,
+            shared,
+            guard,
+        })
+    }
+
+    pub(super) async fn close(self) {
+        let _ = self
+            .run
+            .call(Some(&self.ctx.sid), "Fetch.disable", json!({}))
+            .await;
+        self.guard.abort();
+        self.ctx.close(&self.run).await;
+    }
+
+    /// Waits until no XHR/fetch has been in flight for 500 ms (≤ 5 s).
+    async fn settle(&self) {
+        let cap = Instant::now() + SETTLE_CAP;
+        loop {
+            let quiet = {
+                let s = lock(&self.shared);
+                s.inflight.is_empty()
+                    && s.last_change.is_none_or(|t| t.elapsed() >= QUIET)
+            };
+            if quiet || Instant::now() >= cap {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Navigates to `url` and settles; the final URL, main-document status and title.
+    pub(super) async fn load(&self, url: &str) -> Result<(String, u16, String), String> {
+        {
+            let mut s = lock(&self.shared);
+            s.main_status = None;
+            s.main_error = None;
+            s.requests.clear();
+        }
+        let nav = self
+            .run
+            .goto_session(&self.ctx.sid, url, LOAD_WAIT)
+            .await;
+        if let Some(e) = lock(&self.shared).main_error.take() {
+            return Err(e);
+        }
+        let nav = nav.map_err(|e| e.to_string())?;
+        self.settle().await;
+        let status = lock(&self.shared).main_status.unwrap_or(0);
+        Ok((
+            nav["url"].as_str().unwrap_or(url).to_owned(),
+            status,
+            nav["title"].as_str().unwrap_or_default().to_owned(),
+        ))
+    }
+
+    /// The page's state.
+    pub(super) async fn snapshot(&self) -> Result<PageState, String> {
+        let v = self
+            .ctx
+            .eval(&self.run, STATE_JS)
+            .await
+            .map_err(|e| e.message)?;
+        let sig = v["sig"].as_str().unwrap_or_default();
+        let key = hex::encode(Sha256::digest(sig.as_bytes()))[..16].to_owned();
+        Ok(PageState {
+            url: v["url"].as_str().unwrap_or_default().to_owned(),
+            key,
+            links: v["links"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().and_then(|s| Url::parse(s).ok()))
+                .collect(),
+            actions: serde_json::from_value(v["actions"].clone()).unwrap_or_default(),
+        })
+    }
+
+    /// Takes `a` (a click, or a filled form's submission), then settles.
+    pub(super) async fn act(&self, a: &ActionRef) -> Result<(), String> {
+        let sel = serde_json::to_string(&a.sel).unwrap_or_default();
+        let body = if a.kind == "form" {
+            format!("({SUBMIT_JS})(el)")
+        } else {
+            "el.scrollIntoView({block: 'center'}); el.click()".to_owned()
+        };
+        let expr = format!(
+            "(() => {{ const el = document.querySelector({sel}); if (!el) return false; {body}; return true; }})()"
+        );
+        match self.ctx.eval(&self.run, &expr).await {
+            Ok(Value::Bool(true)) => {}
+            Ok(_) => return Err(format!("{} is gone", a.sel)),
+            Err(e) => return Err(e.message),
+        }
+        // A navigation or a fetch may start a moment after the event.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        self.settle().await;
+        Ok(())
+    }
+
+    /// The XHR/fetch requests since the last take (`METHOD url`, deduplicated, ≤ 20).
+    pub(super) fn take_requests(&self) -> Vec<String> {
+        let mut s = lock(&self.shared);
+        let mut out: Vec<String> = Vec::new();
+        for r in s.requests.drain(..) {
+            if out.len() < MAX_ENDPOINTS && !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// Evaluates `js` in the page.
+    pub(super) async fn eval(&self, js: &str) -> Result<Value, String> {
+        self.ctx.eval(&self.run, js).await.map_err(|e| e.message)
+    }
+
+    /// The main document's status of the last load or action (0: none seen).
+    pub(super) fn main_status(&self) -> u16 {
+        lock(&self.shared).main_status.unwrap_or(0)
+    }
+}
+
+const PACED: &[&str] = &["Document", "XHR", "Fetch", "EventSource"];
+
+/// Handles the page's network events: paused requests (scope, budget, pool, pace, persona),
+/// XHR/fetch bookkeeping and main-document statuses.
+fn spawn_guard(
+    cx: &Cx,
+    run: &Arc<Running>,
+    ctx: &BrowserCtx,
+    allowed: Allowed,
+    rps: Option<f64>,
+    persona: Option<String>,
+    shared: &Arc<Mutex<Shared>>,
+) -> JoinHandle<()> {
+    let mut events = run.cdp.subscribe();
+    let (cx, run, sid, main_frame, shared) = (
+        cx.clone(),
+        Arc::clone(run),
+        ctx.sid.clone(),
+        ctx.target.clone(),
+        Arc::clone(shared),
+    );
+    tokio::spawn(async move {
+        loop {
+            let e = match events.recv().await {
+                Ok(e) => e,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            };
+            if e.session_id.as_deref() != Some(sid.as_str()) {
+                continue;
+            }
+            let p = &e.params;
+            match e.method.as_str() {
+                "Fetch.requestPaused" => {
+                    tokio::spawn(paused(
+                        cx.clone(),
+                        Arc::clone(&run),
+                        sid.clone(),
+                        main_frame.clone(),
+                        Arc::clone(&allowed),
+                        rps,
+                        persona.clone(),
+                        Arc::clone(&shared),
+                        p.clone(),
+                    ));
+                }
+                "Network.requestWillBeSent" if matches!(p["type"].as_str(), Some("XHR" | "Fetch")) => {
+                    let mut s = lock(&shared);
+                    s.requests.push(format!(
+                        "{} {}",
+                        p["request"]["method"].as_str().unwrap_or("GET"),
+                        p["request"]["url"].as_str().unwrap_or_default()
+                    ));
+                    s.inflight.insert(p["requestId"].as_str().unwrap_or_default().to_owned());
+                    s.last_change = Some(Instant::now());
+                }
+                "Network.loadingFinished" | "Network.loadingFailed" => {
+                    let mut s = lock(&shared);
+                    if s.inflight.remove(p["requestId"].as_str().unwrap_or_default()) {
+                        s.last_change = Some(Instant::now());
+                    }
+                }
+                "Network.responseReceived" => {
+                    let kind = p["type"].as_str().unwrap_or_default();
+                    let status = p["response"]["status"]
+                        .as_u64()
+                        .and_then(|s| u16::try_from(s).ok())
+                        .unwrap_or(0);
+                    if kind == "Document" && p["frameId"].as_str() == Some(main_frame.as_str()) {
+                        lock(&shared).main_status = Some(status);
+                    }
+                    let Ok(url) = Url::parse(p["response"]["url"].as_str().unwrap_or_default()) else {
+                        continue;
+                    };
+                    if !matches!(kind, "Document" | "XHR" | "Fetch") || !allowed(&url) {
+                        continue;
+                    }
+                    let host = url.host_str().unwrap_or_default().to_owned();
+                    let retry_after = p["response"]["headers"].as_object().and_then(|h| {
+                        h.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                            .and_then(|(_, v)| v.as_str().map(str::to_owned))
+                    });
+                    let pool_name = cx.job.as_ref().map_or("default", |j| j.pool.as_str());
+                    if let Ok(pool) = cx.d.pools.get(pool_name)
+                        && let Some((wait, strikes)) = pool.observe(&host, status, retry_after.as_deref())
+                    {
+                        crate::pools::backoff_event(&cx.d, &cx.s.id, &pool.name, &host, status, wait, strikes);
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Decides one paused request.
+#[allow(clippy::too_many_arguments)]
+async fn paused(
+    cx: Cx,
+    run: Arc<Running>,
+    sid: String,
+    main_frame: String,
+    allowed: Allowed,
+    rps: Option<f64>,
+    persona: Option<String>,
+    shared: Arc<Mutex<Shared>>,
+    p: Value,
+) {
+    let id = p["requestId"].as_str().unwrap_or_default().to_owned();
+    let raw_url = p["request"]["url"].as_str().unwrap_or_default().to_owned();
+    let kind = p["resourceType"].as_str().unwrap_or_default();
+    let main = kind == "Document" && p["frameId"].as_str() == Some(main_frame.as_str());
+    let fail = |why: String| {
+        let run = Arc::clone(&run);
+        let (sid, id, shared) = (sid.clone(), id.clone(), Arc::clone(&shared));
+        async move {
+            if main {
+                lock(&shared).main_error = Some(why);
+            }
+            let _ = run
+                .call(Some(&sid), "Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"}))
+                .await;
+        }
+    };
+    let pass = |headers: Option<Vec<(String, String)>>| {
+        let run = Arc::clone(&run);
+        let (sid, id) = (sid.clone(), id.clone());
+        async move {
+            let mut params = json!({"requestId": id});
+            if let Some(h) = headers {
+                params["headers"] = h
+                    .into_iter()
+                    .map(|(name, value)| json!({"name": name, "value": value}))
+                    .collect();
+            }
+            let _ = run.call(Some(&sid), "Fetch.continueRequest", params).await;
+        }
+    };
+    let Ok(url) = Url::parse(&raw_url) else {
+        return pass(None).await;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return pass(None).await;
+    }
+    if crate::egress::EgressGate::for_session(&cx).is_some()
+        && let Err(e) = crate::egress::check(&cx, url.as_str()).await
+    {
+        return fail(e.message).await;
+    }
+    if !(allowed(&url) && PACED.contains(&kind)) {
+        return pass(None).await;
+    }
+    if let Some(j) = &cx.job
+        && let Err(e) = j.gate().await
+    {
+        return fail(e.message).await;
+    }
+    if let Err(e) = super::http::spend(&cx, 1) {
+        return fail(e.message).await;
+    }
+    let host = url.host_str().unwrap_or_default().to_owned();
+    let pool_name = cx.job.as_ref().map_or("default", |j| j.pool.as_str());
+    match cx.d.pools.get(pool_name) {
+        Ok(pool) => match pool.acquire(&host, cx.job.as_deref()).await {
+            Ok(permit) => drop(permit),
+            Err(e) => return fail(e.message).await,
+        },
+        Err(e) => return fail(e.message).await,
+    }
+    let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
+    cx.d.pacer.acquire(&host, rps).await;
+    let Some(key) = persona else {
+        return pass(None).await;
+    };
+    let mut headers: Vec<(String, String)> = p["request"]["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
+        .collect();
+    if cx.d.traffic.sessions().apply_headers(&key, &url, &mut headers) {
+        pass(Some(headers)).await;
+    } else {
+        pass(None).await;
+    }
+}

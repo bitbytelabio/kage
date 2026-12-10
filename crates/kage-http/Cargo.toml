@@ -5,9 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
-description = "HTTP/1 header-name canonicalization shared by kage crates"
+description = "HTTP header-name canonicalization and HPACK encoding shared by kage crates"
 
 [dependencies]
+
+[dev-dependencies]
+loona-hpack = { workspace = true }
 
 [lints]
 workspace = true

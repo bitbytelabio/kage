@@ -53,7 +53,7 @@ pub struct ListenerOptions {
     pub upstream: Option<String>,
     pub socks5: Option<String>,
     pub socks5_udp: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub transparent: Option<String>,
     #[cfg(target_os = "linux")]
     pub transparent_udp: Option<String>,
@@ -61,6 +61,11 @@ pub struct ListenerOptions {
     pub quic_reverse: Option<String>,
     /// `LISTEN=URL` reverse HTTP(S) listeners.
     pub reverse: Vec<String>,
+    /// `LISTEN=HOST:PORT` TCP reverse listeners.
+    pub tcp_reverse: Vec<String>,
+    /// `NAME[=CIDR]` TUN mode.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub tun: Option<String>,
     /// `LISTEN[=UPSTREAM]` DNS mode.
     pub dns: Option<String>,
     pub wireguard: Option<String>,
@@ -77,6 +82,8 @@ pub(crate) struct Cx {
     pub exec: bool,
     /// The persona a job sends as (active scan), used when a call names none.
     pub persona: Option<Arc<str>>,
+    /// The job this call runs for: its requests wait while it is paused.
+    pub job: Option<Arc<crate::jobs::JobCtl>>,
 }
 
 /// Everything `kaged` owns.
@@ -112,11 +119,17 @@ pub struct Daemon {
     pub(crate) taps: crate::fns::tap::Taps,
     pub(crate) jobs: crate::jobs::Jobs,
     pub(crate) pacer: crate::pacer::Pacer,
+    /// Resource pools (`[pools]`), synced from kage.toml.
+    pub(crate) pools: crate::pools::Pools,
     pub(crate) passive: crate::fns::issues::Passive,
     /// The browser engine (created on first use) and the running profiles.
     pub(crate) browser: tokio::sync::OnceCell<kage_browser::Engine>,
     pub(crate) browsers:
         std::sync::Mutex<std::collections::HashMap<String, Arc<kage_browser::Running>>>,
+    /// Login recordings in progress, by profile (`browser.record_*`).
+    pub(crate) recordings: std::sync::Mutex<
+        std::collections::HashMap<String, crate::fns::browser_login::Recording>,
+    >,
     /// The bound `--control-tcp` address.
     pub(crate) control: std::sync::Mutex<Option<std::net::SocketAddr>>,
     /// Vault values to mask in outputs, refreshed every 2 s.
@@ -232,7 +245,7 @@ impl Daemon {
         if execs > 0 {
             out.push(format!("exec {execs} running"));
         }
-        for j in self.jobs.running() {
+        for j in self.jobs.active() {
             out.push(format!("job kage://job/{j} running"));
         }
         for (name, r) in self
@@ -254,6 +267,8 @@ impl Daemon {
             && self.traffic.intercept().held_len() == 0
             && self.execs.load(Ordering::Relaxed) == 0
             && self.jobs.running().is_empty()
+            // A paused job waits for job.resume, even across restarts.
+            && self.state.count("SELECT COUNT(*) FROM jobs WHERE state='paused'") == 0
             && self
                 .browsers
                 .lock()
@@ -324,6 +339,17 @@ impl Daemon {
     }
 }
 
+/// The pf rules that send this Mac's web traffic (and, on `en0`, other devices') to the
+/// transparent listener `bound`; kaged's own connections are exempt by uid.
+#[cfg(target_os = "macos")]
+fn pf_hint(bound: &str) -> String {
+    let port = bound.rsplit(':').next().unwrap_or(bound);
+    let uid = nix::unistd::geteuid();
+    format!(
+        "pf (macOS): load the redirect, then enable pf:\n  sudo pfctl -a com.apple/kage -f - <<'EOF'\n  rdr pass on lo0 inet proto tcp from any to any port {{80, 443}} -> 127.0.0.1 port {port}\n  pass out route-to (lo0 127.0.0.1) inet proto tcp from any to any port {{80, 443}} user != {uid} keep state\n  EOF\n  sudo pfctl -E\nother devices through this Mac: rdr pass on en0 inet proto tcp to any port {{80, 443}} -> 127.0.0.1 port {port}"
+    )
+}
+
 fn start_err(what: &str, e: impl std::fmt::Display) -> RpcError {
     RpcError::new("start", format!("{what}: {e}"), exit::RUNTIME)
 }
@@ -344,7 +370,7 @@ async fn start_listeners(tr: &Arc<Traffic>, l: &ListenerOptions) -> Result<(), R
             .map_err(|e| start_err("socks5", e))?;
         eprintln!("socks5 listening on {bound}");
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(addr) = &l.transparent {
         let bound = tr
             .start_transparent_tcp(kage_proxy::TransparentTcpConfig {
@@ -354,6 +380,8 @@ async fn start_listeners(tr: &Arc<Traffic>, l: &ListenerOptions) -> Result<(), R
             .await
             .map_err(|e| start_err("transparent", e))?;
         eprintln!("transparent TCP listening on {bound}");
+        #[cfg(target_os = "macos")]
+        eprintln!("{}", pf_hint(&bound));
     }
     #[cfg(target_os = "linux")]
     if let Some(addr) = &l.transparent_udp {
@@ -388,6 +416,42 @@ async fn start_listeners(tr: &Arc<Traffic>, l: &ListenerOptions) -> Result<(), R
             .await
             .map_err(|e| start_err("reverse", e))?;
         eprintln!("reverse listening on {bound} → {url}");
+    }
+    for spec in &l.tcp_reverse {
+        let (listen, target) = spec.split_once('=').ok_or_else(|| {
+            RpcError::new("usage", "--tcp-reverse takes LISTEN=HOST:PORT", exit::USAGE)
+        })?;
+        let bound = tr
+            .start_tcp_reverse(kage_proxy::TcpReverseConfig {
+                listen: listen.to_owned(),
+                target: target.to_owned(),
+            })
+            .await
+            .map_err(|e| start_err("tcp reverse", e))?;
+        eprintln!("TCP reverse listening on {bound} → {target}");
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(spec) = &l.tun {
+        let (name, cidr) = spec.split_once('=').unwrap_or((spec.as_str(), ""));
+        let mut cfg = kage_proxy::TunConfig {
+            name: name.to_owned(),
+            ..kage_proxy::TunConfig::default()
+        };
+        if !cidr.is_empty() {
+            cidr.clone_into(&mut cfg.cidr);
+        }
+        let cidr = cfg.cidr.clone();
+        let dev = tr.start_tun(cfg).await.map_err(|e| start_err("tun", e))?;
+        eprintln!("TUN {dev} up ({cidr})");
+        let euid = nix::unistd::geteuid();
+        #[cfg(target_os = "linux")]
+        eprintln!(
+            "route a user's traffic: sudo ip route add default dev {dev} table 25447 && sudo ip rule add uidrange UID-UID lookup 25447 (never kaged's uid {euid})"
+        );
+        #[cfg(target_os = "macos")]
+        eprintln!(
+            "route a range: sudo route -n add -net <CIDR> -interface {dev} (kaged's own connections to it would loop; kaged runs as uid {euid})"
+        );
     }
     if let Some(spec) = &l.dns {
         let (listen, upstream) = match spec.split_once('=') {
@@ -536,9 +600,11 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         taps: crate::fns::tap::Taps::default(),
         jobs: crate::jobs::Jobs::default(),
         pacer: crate::pacer::Pacer::default(),
+        pools: crate::pools::Pools::default(),
         passive,
         browser: tokio::sync::OnceCell::new(),
         browsers: std::sync::Mutex::new(std::collections::HashMap::new()),
+        recordings: crate::fns::browser_login::recordings(),
         control: std::sync::Mutex::new(None),
         idem_inflight: std::sync::Mutex::default(),
         masks: std::sync::Mutex::new((
@@ -549,6 +615,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     for w in passive_warnings {
         warn!("[kaged] passive scan: {w}");
     }
+    d.pools.sync(&d.config.get().pools);
     crate::fns::persona::restore(&d);
     crate::fns::icpt::install_hooks(&d);
     if let Err(e) = crate::fns::net::apply(&d) {

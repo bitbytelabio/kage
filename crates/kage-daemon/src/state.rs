@@ -66,10 +66,10 @@ CREATE TABLE IF NOT EXISTS profiles (
 );
 CREATE TABLE IF NOT EXISTS jobs (
   id       INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind     TEXT NOT NULL,                  -- intruder, scan, script, authz
+  kind     TEXT NOT NULL,                  -- intruder, scan, crawl, script, authz, sequencer
   session  TEXT NOT NULL DEFAULT '',
   label    TEXT NOT NULL DEFAULT '',
-  state    TEXT NOT NULL,                  -- running, done, partial, failed, cancelled, interrupted
+  state    TEXT NOT NULL,                  -- running, paused, done, partial, failed, cancelled, interrupted
   planned  INTEGER NOT NULL DEFAULT 0,
   done     INTEGER NOT NULL DEFAULT 0,
   created  INTEGER NOT NULL,
@@ -188,6 +188,13 @@ impl StateDb {
         if !has_args {
             conn.execute_batch("ALTER TABLE jobs ADD COLUMN args TEXT NOT NULL DEFAULT ''")?;
         }
+        let has_cursor: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='cursor'")?
+            .exists([])?;
+        if !has_cursor {
+            conn.execute_batch("ALTER TABLE jobs ADD COLUMN cursor TEXT NOT NULL DEFAULT ''")?;
+        }
+        // Running jobs died with the last daemon; paused ones stay paused (job.resume).
         conn.execute("UPDATE jobs SET state='interrupted', finished=strftime('%s','now') WHERE state='running'", [])?;
         Ok(Self {
             conn: Mutex::new(conn),

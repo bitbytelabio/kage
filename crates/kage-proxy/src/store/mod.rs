@@ -111,6 +111,11 @@ pub struct Traffic {
     pub(crate) snaps: Arc<SnapTable>,
     pub(crate) socks: Mutex<Option<Arc<Socks5Server>>>,
     pub(crate) transparent: Mutex<Option<Arc<TransparentServer>>>,
+    pub(crate) tcp_reverse: Mutex<Vec<Arc<crate::listener::tcp_reverse::TcpReverseServer>>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) tun: Mutex<Option<Arc<crate::listener::tun::TunServer>>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) local: crate::listener::local::LocalServers,
     pub(crate) quic_reverse: Mutex<Option<Arc<crate::listener::quic_reverse::QuicReverseServer>>>,
     pub(crate) transparent_udp:
         Mutex<Option<Arc<crate::listener::transparent_udp::TransparentUdpServer>>>,
@@ -253,6 +258,11 @@ impl Traffic {
             snaps: Arc::clone(&snaps),
             socks: Mutex::new(None),
             transparent: Mutex::new(None),
+            tcp_reverse: Mutex::new(Vec::new()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tun: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            local: Mutex::new(HashMap::new()),
             quic_reverse: Mutex::new(None),
             transparent_udp: Mutex::new(None),
             wireguard: Mutex::new(None),
@@ -437,6 +447,22 @@ impl Traffic {
             .take()
         {
             tsrv.close();
+        }
+        for srv in self
+            .tcp_reverse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            srv.close();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(tun) = self.tun.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            tun.close();
+        }
+        #[cfg(target_os = "linux")]
+        for (_, srv) in self.local.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+            srv.close();
         }
         if let Some(q) = self
             .quic_reverse

@@ -18,6 +18,8 @@ mod error;
 mod fingerprint;
 mod flow;
 mod forward;
+mod h2c;
+mod pkcs11;
 mod quic;
 mod reverse;
 mod sse;
@@ -53,6 +55,7 @@ pub use flow::{
     WebSocketData, WebSocketMessage, WsInject,
 };
 pub use quic::{QUIC_HELLO_TIMEOUT, QuicClientIo, QuicOutcome, QuicResolveFn};
+pub use pkcs11::{Pkcs11Spec, load_pkcs11_key};
 pub use reverse::ReverseTarget;
 pub use sse::{MAX_SSE_BUFFER, SseParser, parse_sse_event};
 pub use upstream::{

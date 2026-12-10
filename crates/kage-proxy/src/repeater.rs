@@ -171,6 +171,18 @@ pub type MacroGate = Arc<dyn Fn(&str, &str) -> Result<kage_wire::Resolve, String
 /// header values at send time. Runs on a blocking thread (vault reads).
 pub type MacroExpand = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
+/// Runs a persona's browser login (kaged drives the browser): the login and the refresh
+/// deadline in, the cookies and headers it yields out.
+pub type MacroBrowser = Arc<
+    dyn Fn(
+            kage_session::BrowserLogin,
+            Option<tokio::time::Instant>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<kage_session::BrowserHarvest, String>> + Send>,
+        > + Send
+        + Sync,
+>;
+
 #[derive(Clone, Default)]
 pub struct ReplayRequest {
     pub method: String,
@@ -197,6 +209,8 @@ pub struct ReplayRequest {
     pub macro_gate: Option<MacroGate>,
     /// Placeholder expansion of the persona's login macro steps.
     pub macro_expand: Option<MacroExpand>,
+    /// Runner of the persona's browser login, when its macro is one.
+    pub macro_browser: Option<MacroBrowser>,
     /// Browser profile id (`kage_engine::browser_profiles`): fingerprint and auto modes send
     /// with its fingerprint instead of the parent exchange's.
     pub profile: Option<String>,
@@ -346,6 +360,7 @@ impl Traffic {
                 &key,
                 Some(gate),
                 base.macro_expand.clone(),
+                base.macro_browser.clone(),
                 Some(generation),
                 deadline,
             )
@@ -418,6 +433,7 @@ impl Traffic {
         key: &str,
         gate: Option<MacroGate>,
         expand: Option<MacroExpand>,
+        browser: Option<MacroBrowser>,
         seen_generation: Option<u64>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<u64, ReplayError> {
@@ -440,6 +456,17 @@ impl Traffic {
             .ok_or_else(|| persona_err("no refresh macro".to_owned()))?;
         self.sessions
             .refresh(key, seen, |state| async move {
+                if let Some(login) = mac.browser.clone() {
+                    let run = browser.ok_or_else(|| {
+                        "persona logs in with a browser; refresh it through kaged".to_owned()
+                    })?;
+                    let harvest = run(login, deadline).await?;
+                    let mut next = state;
+                    if next.merge_harvest(harvest) == 0 {
+                        return Err("browser login yielded no new cookies or headers".to_owned());
+                    }
+                    return Ok(next);
+                }
                 // A macro without steps replays its one recorded request: the same loop, so
                 // its Set-Cookie is learned too.
                 let steps: std::borrow::Cow<'_, [kage_session::MacroStep]> = if mac.steps.is_empty()
@@ -1473,7 +1500,7 @@ impl Traffic {
             !stacked
                 && matches!(
                     single.as_deref(),
-                    Some("gzip" | "x-gzip" | "deflate" | "br")
+                    Some("gzip" | "x-gzip" | "deflate" | "br" | "zstd")
                 )
         };
         let exchange = crate::RawExchange {

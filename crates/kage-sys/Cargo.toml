@@ -1,0 +1,22 @@
+[package]
+name = "kage-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "The few OS calls kage needs that take unsafe code (macOS pf state lookup)"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { workspace = true, features = ["ioctl"] }
+
+# The workspace denies unsafe code; this crate is where the documented exceptions live.
+[lints.rust]
+unsafe_code = "allow"
+unused_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"

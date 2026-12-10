@@ -141,9 +141,9 @@ pub fn index_body(header: &Headers, body: &[u8]) -> Option<String> {
 }
 
 /// A streaming decoder undoing one `Content-Encoding` coding (`gzip`, `x-gzip`, `deflate`
-/// (zlib), `br`, `zstd`) over `src`; gives `src` back for anything else (stacked codings
+/// (zlib or raw), `br`, `zstd`) over `src`; gives `src` back for anything else (stacked codings
 /// included).
-pub(crate) fn decoding_reader(
+pub fn decoding_reader(
     coding: &str,
     src: Box<dyn Read + Send>,
 ) -> Result<Box<dyn Read + Send>, Box<dyn Read + Send>> {
@@ -153,7 +153,21 @@ pub(crate) fn decoding_reader(
     }
     match coding.as_str() {
         "gzip" | "x-gzip" => Ok(Box::new(MultiGzDecoder::new(src))),
-        "deflate" => Ok(Box::new(ZlibDecoder::new(src))),
+        "deflate" => {
+            // "deflate" is zlib (RFC 9110), but servers also send raw deflate: peek the zlib header.
+            let mut src = std::io::BufReader::new(src);
+            let zlib = match std::io::BufRead::fill_buf(&mut src) {
+                Ok([b0, b1, ..]) => {
+                    b0 & 0x0f == 8 && ((u16::from(*b0) << 8) | u16::from(*b1)) % 31 == 0
+                }
+                _ => true,
+            };
+            if zlib {
+                Ok(Box::new(ZlibDecoder::new(src)))
+            } else {
+                Ok(Box::new(DeflateDecoder::new(src)))
+            }
+        }
         "br" => Ok(Box::new(BrotliDecoder::new(src, 4096))),
         "zstd" => match zstd::stream::Decoder::new(src) {
             Ok(mut d) => match d.window_log_max(ZSTD_WINDOW_LOG_MAX) {

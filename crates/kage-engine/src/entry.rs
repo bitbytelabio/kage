@@ -818,7 +818,27 @@ async fn resolves_to_proxy(host: &str, local: Option<SocketAddr>) -> bool {
     }
 }
 
-async fn serve_entry_http(
+/// Serves one request of the main port. Boxed: an h2c upgrade serves its HTTP/2 streams with this
+/// same function.
+fn serve_entry_http(
+    core: Arc<ProxyCore>,
+    conn_ctx: Arc<ConnContext>,
+    transport: UpstreamTransport,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
+    local: Option<SocketAddr>,
+    req: Request<Incoming>,
+) -> Pin<Box<dyn std::future::Future<Output = Response<HttpBody>> + Send>> {
+    Box::pin(serve_entry_request(
+        core,
+        conn_ctx,
+        transport,
+        disconnect_guard,
+        local,
+        req,
+    ))
+}
+
+async fn serve_entry_request(
     core: Arc<ProxyCore>,
     conn_ctx: Arc<ConnContext>,
     transport: UpstreamTransport,
@@ -828,6 +848,27 @@ async fn serve_entry_http(
 ) -> Response<HttpBody> {
     if req.method() == Method::CONNECT {
         return handle_connect(core, conn_ctx, disconnect_guard, req).await;
+    }
+
+    // `Upgrade: h2c` on a proxied (absolute-form) or invisible request: the rest of the
+    // connection is HTTP/2, this request its stream 1.
+    let absolute = req.uri().scheme().is_some() && req.uri().authority().is_some();
+    if (absolute || core.invisible.load(Ordering::Relaxed))
+        && let Some(settings) = crate::h2c::wants_upgrade(&req)
+        && let Some(block) = crate::h2c::stream1_block(&req)
+    {
+        let service = service_fn(move |r: Request<Incoming>| -> crate::h2c::ResponseFuture {
+            let (core, ctx, transport, guard) = (
+                Arc::clone(&core),
+                Arc::clone(&conn_ctx),
+                transport.clone(),
+                Arc::clone(&disconnect_guard),
+            );
+            Box::pin(async move {
+                Ok(serve_entry_http(core, ctx, transport, guard, local, r).await)
+            })
+        });
+        return crate::h2c::upgrade(req, settings, block, service);
     }
 
     // An origin-form request: a non-proxy client in invisible mode goes to its `Host`; a direct

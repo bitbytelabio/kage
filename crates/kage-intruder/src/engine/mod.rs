@@ -18,7 +18,7 @@ use rhai::{Dynamic, FnPtr, Map};
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::{Notify, OnceCell, watch};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
@@ -348,6 +348,13 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 
 pub(crate) type BoxIo = Box<dyn Io>;
 
+/// What a run gives its engines: the pause flag and the response observer.
+#[derive(Clone, Default)]
+pub(crate) struct RunHooks {
+    pub(crate) pause: Option<watch::Receiver<bool>>,
+    pub(crate) on_response: Option<crate::script::OnResponse>,
+}
+
 pub(crate) struct EngineCore {
     pub(crate) cfg: EngineConfig,
     tls: Option<Arc<ClientConfig>>,
@@ -376,6 +383,9 @@ pub(crate) struct EngineCore {
     resolve: Option<Resolve>,
     /// What `resolve` answered for the endpoint; asked once per engine.
     addrs: OnceCell<Result<Vec<SocketAddr>, String>>,
+    /// While `true`, workers take no new job (a paused run).
+    pause: Option<watch::Receiver<bool>>,
+    on_response: Option<crate::script::OnResponse>,
 }
 
 impl EngineCore {
@@ -386,6 +396,7 @@ impl EngineCore {
         log: Log,
         resolve: Option<Resolve>,
         tls_policy: Option<&kage_engine::UpstreamTlsPolicy>,
+        hooks: RunHooks,
     ) -> Result<EngineCore, String> {
         let target = cfg.endpoint.target();
         let quic_crypto = match (cfg.endpoint.scheme, cfg.kind) {
@@ -449,7 +460,29 @@ impl EngineCore {
             log,
             resolve,
             addrs: OnceCell::new(),
+            pause: hooks.pause,
+            on_response: hooks.on_response,
         })
+    }
+
+    /// Shows a response head to the run's `on_response` observer.
+    pub(crate) fn responded(&self, head: &[u8]) {
+        if let Some(cb) = &self.on_response {
+            cb(&self.cfg.endpoint.host, head);
+        }
+    }
+
+    /// The next job to send, once the run is not paused; `None` when cancelled.
+    pub(crate) async fn next_job(&self) -> Option<Job> {
+        if let Some(p) = &self.pause {
+            let mut p = p.clone();
+            tokio::select! {
+                // A dropped sender cannot pause any more: go on.
+                _ = p.wait_for(|paused| !*paused) => {}
+                () = self.cancel.cancelled() => return None,
+            }
+        }
+        self.queue.next_job(&self.cancel).await
     }
 
     pub(crate) fn state(&self) -> u8 {
@@ -530,6 +563,7 @@ impl EngineCore {
             rec.ttfb_us = signed_us(sent, resp.header_end_at);
             rec.ttlb_us = signed_us(sent, resp.body_end_at);
             rec.arrival_us = self.us_since_start(resp.header_end_at);
+            self.responded(&resp.head);
             let mut response = resp.head;
             response.extend_from_slice(&resp.body);
             rec.set_response(Some(response));

@@ -667,6 +667,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("rewrite.set", Effect::Mutates)
+            .idempotent()
             .doc("Edits a rule: enable/disable it, change its priority, name or note, or replace it whole with --rule JSON.")
             .arg("id", "int", "rule id")
             .returns("map")
@@ -706,6 +707,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("rewrite.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Deletes a rule (its past trace lines stay).")
             .arg("id", "int", "rule id")
             .returns("map"),
@@ -845,6 +848,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("hook.set", Effect::Mutates)
+            .idempotent()
             .doc("Edits a hook: enable/disable, priority, name, note, matchers or source (a new source bumps its version).")
             .arg("id", "int", "hook id")
             .returns("map")
@@ -870,6 +874,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("hook.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Deletes a hook.")
             .arg("id", "int", "hook id")
             .returns("map"),

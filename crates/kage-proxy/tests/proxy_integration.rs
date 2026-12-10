@@ -24,7 +24,8 @@ use kage_proxy::{
     InterceptError, InterceptItem, InterceptPhase, InvalidReplay, MAX_REPLAY_BODY, PaceGuard,
     Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter, ReplayError,
     ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, SiteMapQuery, SnippetFormat, Socks5Config,
-    Socks5UdpError, SpecImportOptions, SqlitePool, Traffic, TrafficOptions, TransparentTcpConfig,
+    Socks5UdpError, SpecImportOptions, SqlitePool, TcpReverseConfig, Traffic, TrafficOptions,
+    TransparentTcpConfig,
     TransparentTcpError, Udp4ResolverFn, build_socks5_udp_packet, compile_hooks, decode_body,
     dry_run_hook, index_body, is_self_redirect, parse_original_dst_ipv4, parse_socks5_udp_header,
     validate_hook_def, validate_proxy_url,
@@ -1023,8 +1024,8 @@ async fn socks5_tcp_udp_and_transparent_tcp_relay() {
     let tmp = TempDir::new("socks5-transparent");
     let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
 
-    // On non-Linux, start_transparent_tcp without custom orig_dst returns TransparentTcpNotLinux
-    #[cfg(not(target_os = "linux"))]
+    // Outside Linux and macOS, start_transparent_tcp without a custom orig_dst is refused.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let err = tr
             .start_transparent_tcp(TransparentTcpConfig {
@@ -1032,10 +1033,10 @@ async fn socks5_tcp_udp_and_transparent_tcp_relay() {
                 ..TransparentTcpConfig::default()
             })
             .await
-            .expect_err("non-Linux must reject default transparent TCP");
+            .expect_err("an unsupported OS rejects default transparent TCP");
         assert!(matches!(
             err,
-            kage_proxy::Error::TransparentTcp(TransparentTcpError::NotLinux)
+            kage_proxy::Error::TransparentTcp(TransparentTcpError::Unsupported)
         ));
     }
 
@@ -4472,7 +4473,7 @@ async fn persona_macros_learn_cookies_expand_and_decode() {
         }),
         ..Persona::default()
     });
-    tr.refresh_persona("one", Some(Arc::clone(&gate)), None, None, None)
+    tr.refresh_persona("one", Some(Arc::clone(&gate)), None, None, None, None)
         .await
         .expect("one-step refresh");
     let state = tr.sessions().snapshot("one").expect("persona").0;
@@ -4498,7 +4499,7 @@ async fn persona_macros_learn_cookies_expand_and_decode() {
         }),
         ..Persona::default()
     });
-    tr.refresh_persona("tpl", Some(Arc::clone(&gate)), Some(expand), None, None)
+    tr.refresh_persona("tpl", Some(Arc::clone(&gate)), Some(expand), None, None, None)
         .await
         .expect("templated refresh");
     assert!(
@@ -4542,13 +4543,73 @@ async fn persona_macros_learn_cookies_expand_and_decode() {
         }),
         ..Persona::default()
     });
-    tr.refresh_persona("json", Some(gate), None, None, None)
+    tr.refresh_persona("json", Some(Arc::clone(&gate)), None, None, None, None)
         .await
         .expect("json refresh");
     let state = tr.sessions().snapshot("json").expect("persona").0;
     assert_eq!(
         state.headers,
         [("Authorization".to_owned(), "Bearer Z".to_owned())]
+    );
+
+    // A browser login runs through the hook: its cookie and header land in the persona,
+    // replacing same-named ones; without a hook the refresh fails.
+    let login = kage_session::BrowserLogin {
+        profile: "p1".into(),
+        steps: vec![kage_session::BrowserStep::Goto {
+            url: format!("http://{addr}/login"),
+        }],
+        ..kage_session::BrowserLogin::default()
+    };
+    tr.sessions().upsert(Persona {
+        key: "web".into(),
+        state: kage_session::PersonaState {
+            headers: vec![("X-Csrf".into(), "old".into())],
+            cookies: Vec::new(),
+        },
+        refresh: Some(RefreshMacro {
+            browser: Some(login.clone()),
+            ..RefreshMacro::default()
+        }),
+        ..Persona::default()
+    });
+    let err = tr
+        .refresh_persona("web", Some(Arc::clone(&gate)), None, None, None, None)
+        .await
+        .expect_err("no browser hook");
+    assert!(err.to_string().contains("browser"), "{err}");
+    let seen_login: Arc<std::sync::Mutex<Option<kage_session::BrowserLogin>>> = Arc::default();
+    let seen2 = Arc::clone(&seen_login);
+    let hook: kage_proxy::MacroBrowser = Arc::new(move |l, _deadline| {
+        *seen2.lock().expect("seen") = Some(l);
+        Box::pin(async {
+            Ok(kage_session::BrowserHarvest {
+                cookies: vec![kage_session::SessionCookie {
+                    name: "sid".into(),
+                    value: "browser".into(),
+                    domain: "127.0.0.1".into(),
+                    host_only: true,
+                    path: "/".into(),
+                    secure: false,
+                    expires: None,
+                }],
+                headers: vec![("X-Csrf".into(), "new".into())],
+            })
+        })
+    });
+    tr.refresh_persona("web", Some(gate), None, Some(hook), None, None)
+        .await
+        .expect("browser refresh");
+    assert_eq!(seen_login.lock().expect("seen").as_ref(), Some(&login));
+    let state = tr.sessions().snapshot("web").expect("persona").0;
+    assert_eq!(state.headers, [("X-Csrf".to_owned(), "new".to_owned())]);
+    assert_eq!(
+        state
+            .cookies
+            .iter()
+            .map(|c| (c.name.as_str(), c.value.as_str()))
+            .collect::<Vec<_>>(),
+        [("sid", "browser")]
     );
     server.abort();
     proxy_task.abort();
@@ -4680,4 +4741,108 @@ async fn socks5_udp_slow_resolve_does_not_hold_up_other_datagrams() {
     echo_task.abort();
     tr.close().expect("close");
     let _ = proxy_task.await;
+}
+
+#[tokio::test]
+async fn tcp_reverse_relays_raw_and_records_http() {
+    let tmp = TempDir::new("tcp-reverse");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    assert!(
+        tr.start_tcp_reverse(TcpReverseConfig {
+            listen: "127.0.0.1:0".to_owned(),
+            target: "no-port".to_owned(),
+        })
+        .await
+        .is_err(),
+        "the target needs a port"
+    );
+
+    // A raw echo origin: the stream is relayed and recorded with the target.
+    let echo_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+    let echo_addr = echo_ln.local_addr().expect("echo addr");
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_ln.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+    let raw_addr = tr
+        .start_tcp_reverse(TcpReverseConfig {
+            listen: "127.0.0.1:0".to_owned(),
+            target: echo_addr.to_string(),
+        })
+        .await
+        .expect("start raw tcp reverse");
+    let mut c = TcpStream::connect(&raw_addr).await.expect("connect");
+    c.write_all(b"reverse-ping").await.expect("write");
+    let mut buf = [0u8; 32];
+    let n = timeout(TEST_TIMEOUT, c.read(&mut buf))
+        .await
+        .expect("read timeout")
+        .expect("read");
+    assert_eq!(&buf[..n], b"reverse-ping");
+    drop(c);
+
+    // A plain HTTP origin: the request is recorded as an exchange.
+    let http_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+    let http_addr = http_ln.local_addr().expect("http addr");
+    let http_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = http_ln.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            });
+        }
+    });
+    let http_rev = tr
+        .start_tcp_reverse(TcpReverseConfig {
+            listen: "127.0.0.1:0".to_owned(),
+            target: http_addr.to_string(),
+        })
+        .await
+        .expect("start http tcp reverse");
+    let mut c = TcpStream::connect(&http_rev).await.expect("connect http");
+    c.write_all(format!("GET /via-reverse HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .expect("write request");
+    let mut resp = Vec::new();
+    timeout(TEST_TIMEOUT, c.read_to_end(&mut resp))
+        .await
+        .expect("response timeout")
+        .expect("read response");
+    let resp = String::from_utf8_lossy(&resp);
+    assert!(resp.starts_with("HTTP/1.1 200") && resp.ends_with("ok"), "{resp}");
+
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    loop {
+        tr.flush();
+        let (raw, _) = tr
+            .list_raw_tcp_streams(&RawTcpFilter::default())
+            .expect("list raw");
+        let (rows, _) = tr.page(&PageQuery::default(), 0, 10).expect("page");
+        let raw_ok = raw.iter().any(|r| {
+            r.c2s_preview == b"reverse-ping" && r.port == i32::from(echo_addr.port())
+        });
+        let http_ok = rows.iter().any(|r| r.url.ends_with("/via-reverse") && r.tag == "tcp-reverse");
+        if raw_ok && http_ok {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "raw {raw:?} exchanges {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tr.close().expect("close");
+    echo_task.abort();
+    http_task.abort();
 }

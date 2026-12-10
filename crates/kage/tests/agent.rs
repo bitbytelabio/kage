@@ -494,7 +494,7 @@ fn mcp_adapter_speaks_the_ida_shape() {
         serde_json::from_str(&line).unwrap()
     };
     let init = ask(
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "kage");
     let tools = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
@@ -814,7 +814,7 @@ fn mcp_asks_before_sending() {
     writeln!(
         stdin,
         "{}",
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})
     )
     .unwrap();
     read(&mut out);
@@ -838,7 +838,7 @@ fn mcp_asks_before_sending() {
     let mut child = spawn("auto");
     let mut stdin = child.stdin.take().unwrap();
     let mut out = BufReader::new(child.stdout.take().unwrap());
-    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {"elicitation": {}}}})).unwrap();
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {"elicitation": {}}, "clientInfo": {"name": "t", "version": "1"}}})).unwrap();
     read(&mut out);
     for (id, action, error) in [(2, "decline", true), (3, "accept", false)] {
         writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "exec", "arguments": {"code": "6 * 7"}}})).unwrap();
@@ -868,7 +868,7 @@ fn mcp_asks_before_sending() {
     writeln!(
         stdin,
         "{}",
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})
     )
     .unwrap();
     read(&mut out);
@@ -900,5 +900,77 @@ fn mcp_asks_before_sending() {
     );
     drop(stdin);
     let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn mcp_2026_needs_no_handshake_and_approves_by_mrtr() {
+    let p = Project::new("mcp-2026");
+    let mut child = p
+        .cmd("t", None)
+        .args(["mcp", "--approve", "auto", "--no-events"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |v: Value| -> Value {
+        writeln!(stdin, "{v}").unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+    });
+    // No initialize: the first request carries its metadata and is gated by an
+    // input_required round trip instead of a server request.
+    let first = ask(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "_meta": meta, "name": "exec", "arguments": {"code": "6 * 7"}}}));
+    let r = &first["result"];
+    assert_eq!(r["resultType"], "input_required", "{first}");
+    assert_eq!(r["inputRequests"]["approval"]["method"], "elicitation/create", "{first}");
+    let state = r["requestState"].as_str().expect("requestState").to_owned();
+    let declined = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "_meta": meta, "name": "exec", "arguments": {"code": "6 * 7"}, "requestState": state,
+        "inputResponses": {"approval": {"action": "decline"}}}}));
+    assert_eq!(declined["result"]["isError"], true, "{declined}");
+    // A used prompt cannot be replayed: the next try is asked again.
+    let again = ask(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "_meta": meta, "name": "exec", "arguments": {"code": "6 * 7"}}}));
+    let state = again["result"]["requestState"].as_str().expect("asked again").to_owned();
+    let done = ask(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+        "_meta": meta, "name": "exec", "arguments": {"code": "6 * 7"}, "requestState": state,
+        "inputResponses": {"approval": {"action": "accept", "content": {"approve": true}}}}}));
+    assert_eq!(done["result"]["content"][0]["text"], "42", "{done}");
+
+    let disc = ask(json!({"jsonrpc": "2.0", "id": 5, "method": "server/discover", "params": {"_meta": meta}}));
+    assert!(
+        disc["result"]["supportedVersions"]
+            .as_array()
+            .is_some_and(|v| v.contains(&json!("2026-07-28"))),
+        "{disc}"
+    );
+    let tools = ask(json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {"_meta": meta}}));
+    assert!(tools["result"]["ttlMs"].as_u64().is_some(), "{tools}");
+    let send = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "http_send")
+        .expect("http_send");
+    assert_eq!(send["annotations"]["openWorldHint"], true, "{send}");
+    assert_eq!(send["annotations"]["readOnlyHint"], false, "{send}");
+    let events = ask(json!({"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {
+        "_meta": meta, "uri": "kage://events"}}));
+    let body: Value = serde_json::from_str(
+        events["result"]["contents"][0]["text"].as_str().expect("text"),
+    )
+    .expect("JSON");
+    assert!(body["events"].is_array() && body["next"].is_i64(), "{body}");
+    drop(stdin);
     let _ = child.wait();
 }

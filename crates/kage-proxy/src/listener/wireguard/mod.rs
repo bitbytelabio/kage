@@ -6,9 +6,7 @@
 //! other UDP is relayed, and DNS sent to [`WIREGUARD_TUNNEL_ADDR`] is forwarded to the
 //! upstream resolver. Every flow carries its peer's name as the exchange tag.
 
-mod flows;
 mod keys;
-mod onboard;
 mod tunnel;
 
 use std::collections::HashMap;

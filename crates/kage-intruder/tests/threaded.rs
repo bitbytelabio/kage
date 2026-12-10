@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kage_intruder::{
-    CancellationToken, CheckRequest, Error, Limits, LogSink, OpenFile, Resolve, RunConfig,
-    RunOutcome, RunPersona, run,
+    CancellationToken, CheckRequest, Error, Limits, LogSink, OnResponse, OpenFile, Resolve,
+    RunConfig, RunOutcome, RunPersona, run,
 };
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -991,4 +991,39 @@ async fn unopened_gate_and_pipeline_gate_and_large_learn_bucket_are_safe() {
     .unwrap();
     assert_eq!(out.script_error, None);
     assert_eq!(out.rows.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_response_sees_every_completion() {
+    let srv = serve(Opts {
+        odd_404: true,
+        ..Opts::default()
+    })
+    .await;
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let s2 = Arc::clone(&seen);
+    let hook: OnResponse = Arc::new(move |host: &str, head: &[u8]| {
+        let line = String::from_utf8_lossy(head)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        s2.lock().unwrap().push((host.to_owned(), line));
+    });
+    let out = run_with(
+        include_str!("../scripts/numbers.rhai"),
+        srv.endpoint("http"),
+        RunConfig {
+            on_response: Some(hook),
+            ..RunConfig::default()
+        },
+    )
+    .await
+    .expect("run");
+    assert_eq!(out.rows.len(), 10);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 10, "one observation per response: {seen:?}");
+    assert!(seen.iter().all(|(h, _)| h == "127.0.0.1"), "{seen:?}");
+    let not_found = seen.iter().filter(|(_, l)| l.contains(" 404")).count();
+    assert_eq!(not_found, 5, "{seen:?}");
 }

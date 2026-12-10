@@ -103,6 +103,7 @@ pub async fn call_json(
     timeout: Duration,
     pool: Option<&schema::DescriptorPool>,
     request: &serde_json::Value,
+    compression: frame::Compression,
 ) -> Result<JsonCall, String> {
     let path = normalize_path(path)?;
     let items: Vec<&serde_json::Value> = match request {
@@ -128,7 +129,17 @@ pub async fn call_json(
         });
     }
     let started = std::time::Instant::now();
-    let res = call(conn, endpoint, wire, &path, metadata, &messages, timeout).await?;
+    let res = call(
+        conn,
+        endpoint,
+        wire,
+        &path,
+        metadata,
+        &messages,
+        timeout,
+        compression,
+    )
+    .await?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let typed = types.as_ref().map(|(p, _, output)| (*p, output.as_str()));
     let decoded: Vec<serde_json::Value> = res
@@ -153,16 +164,18 @@ pub async fn call_json(
 }
 
 /// Decodes a captured body: gRPC frames (data and gRPC-Web trailers) when they cover the whole
-/// input, else one bare message. `typed` is a schema and message type for a typed decode.
+/// input, else one bare message. `typed` is a schema and message type for a typed decode;
+/// `encoding` is the body's `grpc-encoding`, for compressed frames.
 pub fn decode_body(
     raw: &[u8],
     bare: bool,
     typed: Option<(&schema::DescriptorPool, &str)>,
+    encoding: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     use serde_json::json;
     let framed = !bare && frame::is_framed(raw);
     let (messages, trailer_pairs) = if framed {
-        frame::decode_frames(raw)?
+        frame::decode_frames(raw, encoding)?
     } else {
         (vec![raw.to_vec()], Vec::new())
     };
@@ -253,7 +266,9 @@ fn header(k: &str, v: impl Into<String>) -> (String, String) {
     (k.to_owned(), v.into())
 }
 
-/// Calls `path` with `messages` (protobuf bytes) and collects the response.
+/// Calls `path` with `messages` (protobuf bytes), compressed with `compression`, and collects
+/// the response; compressed replies decode whatever their coding.
+#[allow(clippy::too_many_arguments)]
 pub async fn call(
     conn: &mut Connection,
     base_url: &str,
@@ -262,7 +277,9 @@ pub async fn call(
     metadata: &[(String, String)],
     messages: &[Vec<u8>],
     timeout: Duration,
+    compression: frame::Compression,
 ) -> Result<CallResult, String> {
+    let compressed = compression != frame::Compression::Identity;
     let path = normalize_path(path)?;
     for (k, _) in metadata {
         let lower = k.to_ascii_lowercase();
@@ -278,7 +295,7 @@ pub async fn call(
                 header("te", "trailers"),
                 header("grpc-timeout", format!("{secs}S")),
             ],
-            frame::encode_frames(messages),
+            frame::encode_frames_with(messages, compression)?,
         ),
         Wire::GrpcWeb => (
             vec![
@@ -286,7 +303,7 @@ pub async fn call(
                 header("accept", "application/grpc-web+proto"),
                 header("x-grpc-web", "1"),
             ],
-            frame::encode_frames(messages),
+            frame::encode_frames_with(messages, compression)?,
         ),
         Wire::GrpcWebText => (
             vec![
@@ -294,22 +311,34 @@ pub async fn call(
                 header("accept", "application/grpc-web-text"),
                 header("x-grpc-web", "1"),
             ],
-            frame::text_encode(&frame::encode_frames(messages)).into_bytes(),
+            frame::text_encode(&frame::encode_frames_with(messages, compression)?).into_bytes(),
         ),
         Wire::Connect => {
             if messages.len() > 1 {
                 return Err("connect transport supports unary calls only".into());
             }
-            (
-                vec![
-                    header("content-type", "application/proto"),
-                    header("connect-protocol-version", "1"),
-                    header("connect-timeout-ms", (secs * 1000).to_string()),
-                ],
-                messages.first().cloned().unwrap_or_default(),
-            )
+            let mut h = vec![
+                header("content-type", "application/proto"),
+                header("connect-protocol-version", "1"),
+                header("connect-timeout-ms", (secs * 1000).to_string()),
+                header("accept-encoding", "gzip, deflate, zstd"),
+            ];
+            let msg = messages.first().cloned().unwrap_or_default();
+            let body = if compressed {
+                h.push(header("content-encoding", compression.name()));
+                compression.compress(&msg)?
+            } else {
+                msg
+            };
+            (h, body)
         }
     };
+    if wire != Wire::Connect {
+        headers.push(header("grpc-accept-encoding", frame::ACCEPT_ENCODING));
+        if compressed {
+            headers.push(header("grpc-encoding", compression.name()));
+        }
+    }
     // Avoid duplicating protocol-owned headers when caller metadata specifies them.
     for (k, v) in metadata {
         headers.retain(|(existing, _)| {
@@ -322,6 +351,8 @@ pub async fn call(
                         | "x-grpc-web"
                         | "connect-protocol-version"
                         | "connect-timeout-ms"
+                        | "grpc-accept-encoding"
+                        | "grpc-encoding"
                 ))
         });
         headers.push((k.clone(), v.clone()));
@@ -349,11 +380,26 @@ pub async fn call(
         .to_ascii_lowercase();
     match wire {
         Wire::Connect => {
+            let coding = first(&out.headers, "content-encoding")
+                .and_then(frame::Compression::parse)
+                .filter(|c| *c != frame::Compression::Identity);
+            let plain = match coding {
+                Some(c) => match c.decompress(&body, MAX_CALL_BODY) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        out.decode_error = Some(e);
+                        Vec::new()
+                    }
+                },
+                None => body.clone(),
+            };
             if resp.status == 200 {
                 out.grpc_status = Some(0);
-                out.messages.push(body.clone());
+                if out.decode_error.is_none() {
+                    out.messages.push(plain);
+                }
             } else {
-                let err: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+                let err: Option<serde_json::Value> = serde_json::from_slice(&plain).ok();
                 let code = err
                     .as_ref()
                     .and_then(|e| e.get("code"))
@@ -377,11 +423,12 @@ pub async fn call(
             } else {
                 Ok(body.clone())
             };
+            let encoding = first(&out.headers, "grpc-encoding");
             let decoded = raw.and_then(|b| {
                 if out.truncated {
-                    frame::decode_frames_partial(&b)
+                    frame::decode_frames_partial(&b, encoding)
                 } else {
-                    frame::decode_frames(&b)
+                    frame::decode_frames(&b, encoding)
                 }
             });
             match decoded {

@@ -71,6 +71,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("scope.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Removes a rule.")
             .arg("rule", "string", "the rule, as listed by scope.show")
             .returns("map")
@@ -79,6 +81,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("scope.enforce", Effect::Mutates)
+            .idempotent()
             .doc("Turns agent egress enforcement on or off for the project (scope.toml `enforce`): sends, jobs and macros to out-of-scope targets, or to names resolving to non-public addresses the scope does not include (cloud metadata, loopback, private ranges), are refused with error[scope_blocked] (exit 4). The capture proxy stays transparent (docs/decisions.md DR-1): proxied client traffic is never gated; agent entry points into it (browser.open, icpt.fwd URL edits, rewrite map_remote targets, ws.send) are checked. A session may override it with `session set scope.enforce=on|off`.")
             .arg("on", "bool", "enforce")
             .returns("map"),

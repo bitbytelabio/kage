@@ -1,4 +1,5 @@
-//! Opt-in Linux `SO_ORIGINAL_DST` transparent TCP inbound listener (IPv4 only, zero `unsafe`).
+//! Opt-in transparent TCP inbound listener (IPv4 only): the original destination comes from
+//! `SO_ORIGINAL_DST` on Linux and from pf's redirect state (`DIOCNATLOOK`, kage-sys) on macOS.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,9 +29,9 @@ pub(crate) const AF_INET: u16 = 2;
 const LINUX_AF_INET6: u16 = 10;
 pub(crate) const SOCKADDR_IN_SIZE: usize = 16;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const TRANSPARENT_TCP_SUPPORTED: bool = true;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const TRANSPARENT_TCP_SUPPORTED: bool = false;
 
 pub type OrigDstFn =
@@ -171,9 +172,33 @@ fn original_dst_ipv4(conn: &TcpStream) -> Result<(Ipv4Addr, i32), TransparentTcp
     Ok((ip, port))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn original_dst_ipv4(conn: &TcpStream) -> Result<(Ipv4Addr, i32), TransparentTcpError> {
+    let v4 = |a: SocketAddr| match a {
+        SocketAddr::V4(v4) => Ok(v4),
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map(|ip| std::net::SocketAddrV4::new(ip, v6.port()))
+            .ok_or(TransparentTcpError::Ipv6Unsupported),
+    };
+    let io = |source| TransparentTcpError::Natlook { source };
+    let client = v4(conn.peer_addr().map_err(io)?)?;
+    let local = v4(conn.local_addr().map_err(io)?)?;
+    let orig = kage_sys::pf::natlook(client, local).map_err(io)?;
+    let port = i32::from(orig.port());
+    if !(1..=65535).contains(&port) {
+        return Err(TransparentTcpError::InvalidPort { port });
+    }
+    if orig.ip().is_unspecified() {
+        return Err(TransparentTcpError::InvalidAddress { ip: *orig.ip() });
+    }
+    Ok((*orig.ip(), port))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn original_dst_ipv4(_conn: &TcpStream) -> Result<(Ipv4Addr, i32), TransparentTcpError> {
-    Err(TransparentTcpError::NotLinux)
+    Err(TransparentTcpError::Unsupported)
 }
 
 pub(crate) struct TransparentServer {
@@ -216,15 +241,14 @@ impl TransparentServer {
 }
 
 impl Traffic {
-    /// Binds and starts the opt-in Linux transparent TCP inbound listener.
-    /// On non-Linux OSes returns [`TransparentTcpError::NotLinux`] unless a test
-    /// `orig_dst` hook is supplied.
+    /// Binds and starts the opt-in transparent TCP inbound listener. Outside Linux and macOS
+    /// returns [`TransparentTcpError::Unsupported`] unless a test `orig_dst` hook is supplied.
     pub async fn start_transparent_tcp(
         self: &Arc<Self>,
         cfg: TransparentTcpConfig,
     ) -> Result<String> {
         if !TRANSPARENT_TCP_SUPPORTED && cfg.orig_dst.is_none() {
-            return Err(TransparentTcpError::NotLinux.into());
+            return Err(TransparentTcpError::Unsupported.into());
         }
         let cfg = cfg.with_defaults();
         let Some((host, _port)) = split_host_port_strict(&cfg.addr) else {

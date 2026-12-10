@@ -437,10 +437,20 @@ pub fn decode_body_capped(head: &[u8], body: Vec<u8>, cap: usize) -> (Vec<u8>, b
     }
 }
 
-fn read_capped(reader: impl Read, cap: usize) -> Option<(Vec<u8>, bool)> {
+fn read_capped(mut reader: impl Read, cap: usize) -> Option<(Vec<u8>, bool)> {
     let mut out = Vec::new();
-    let take_limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
-    reader.take(take_limit).read_to_end(&mut out).ok()?;
+    let mut buf = [0u8; 8192];
+    while out.len() <= cap {
+        let want = buf.len().min(cap + 1 - out.len());
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // A body cut short (a capped raw read) still yields the prefix it decoded.
+            Err(_) if !out.is_empty() => return Some((out, true)),
+            Err(_) => return None,
+        }
+    }
     let truncated = out.len() > cap;
     if truncated {
         out.truncate(cap);

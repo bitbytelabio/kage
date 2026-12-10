@@ -99,6 +99,9 @@ pub struct RefreshMacro {
     /// A response to the indicator's scope NOT matching this shows the persona is logged out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logged_in: Option<Indicator>,
+    /// A login driven in a browser instead of replayed requests (`steps`/`exchange_id` unused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<BrowserLogin>,
 }
 
 /// One request of a multi-step login macro.
@@ -117,6 +120,165 @@ pub struct MacroStep {
     pub capture: Vec<Capture>,
     /// Values written into the persona from this step's response.
     pub extract: Vec<Extraction>,
+}
+
+/// Longest wait a browser login step may set.
+const MAX_BROWSER_WAIT_MS: u64 = 120_000;
+
+/// A login driven in a browser profile: steps from a page load to a logged-in page, then the
+/// cookies and storage values the persona sends afterwards.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserLogin {
+    /// Browser profile (`browser.set`) the login runs in.
+    pub profile: String,
+    pub steps: Vec<BrowserStep>,
+    /// The final URL must contain this (empty: not checked).
+    pub success_url: String,
+    /// This selector must match on the final page (empty: not checked).
+    pub success_selector: String,
+    /// Cookie domains harvested (empty: the hosts of the `goto` steps and their parents).
+    pub cookie_domains: Vec<String>,
+    /// Web storage values sent as headers.
+    pub storage: Vec<StorageExtraction>,
+}
+
+/// One browser login step. Values may hold `{{acct:…}}`, `{{secret:…}}` placeholders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BrowserStep {
+    Goto {
+        url: String,
+    },
+    Click {
+        selector: String,
+    },
+    Fill {
+        selector: String,
+        value: String,
+    },
+    Select {
+        selector: String,
+        value: String,
+    },
+    Check {
+        selector: String,
+        #[serde(default = "yes")]
+        checked: bool,
+    },
+    /// `Enter`, `Tab` or `Escape`.
+    Press {
+        key: String,
+    },
+    WaitFor {
+        selector: String,
+        #[serde(default)]
+        timeout_ms: u64,
+    },
+    WaitUrl {
+        contains: String,
+        #[serde(default)]
+        timeout_ms: u64,
+    },
+    Sleep {
+        ms: u64,
+    },
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A web storage value of the logged-in page sent as a header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageExtraction {
+    /// The page origin the value is read on (`https://app.example`).
+    pub origin: String,
+    /// `local` or `session`.
+    pub area: String,
+    pub key: String,
+    /// JSON pointer into the stored JSON (empty: the whole value).
+    pub pointer: String,
+    pub header: String,
+    /// `{}` is replaced by the value (`Bearer {}`).
+    pub template: String,
+}
+
+impl Default for StorageExtraction {
+    fn default() -> Self {
+        Self {
+            origin: String::new(),
+            area: "local".to_owned(),
+            key: String::new(),
+            pointer: String::new(),
+            header: String::new(),
+            template: "{}".to_owned(),
+        }
+    }
+}
+
+/// What a browser login yields for the persona.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserHarvest {
+    pub cookies: Vec<SessionCookie>,
+    pub headers: Vec<(String, String)>,
+}
+
+impl BrowserLogin {
+    /// Checks the login can run: a profile, 1..=200 steps starting with `goto`, waits of at
+    /// most 120 s, storage templates holding `{}`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.profile.trim().is_empty() {
+            return Err("browser login needs a profile".to_owned());
+        }
+        if self.steps.is_empty() || self.steps.len() > 200 {
+            return Err("browser login needs 1 to 200 steps".to_owned());
+        }
+        if !matches!(self.steps[0], BrowserStep::Goto { .. }) {
+            return Err("a browser login starts with a goto step".to_owned());
+        }
+        for (i, s) in self.steps.iter().enumerate() {
+            let wait = match s {
+                BrowserStep::WaitFor { timeout_ms, .. } | BrowserStep::WaitUrl { timeout_ms, .. } => *timeout_ms,
+                BrowserStep::Sleep { ms } => *ms,
+                BrowserStep::Press { key } if !matches!(key.as_str(), "Enter" | "Tab" | "Escape") => {
+                    return Err(format!("step {}: press takes Enter, Tab or Escape", i + 1));
+                }
+                _ => 0,
+            };
+            if wait > MAX_BROWSER_WAIT_MS {
+                return Err(format!("step {}: waits at most {MAX_BROWSER_WAIT_MS} ms", i + 1));
+            }
+        }
+        for s in &self.storage {
+            if s.header.trim().is_empty() || s.key.is_empty() {
+                return Err("storage extractions need a key and a header".to_owned());
+            }
+            if !matches!(s.area.as_str(), "local" | "session") {
+                return Err(format!("storage area {:?} is local or session", s.area));
+            }
+            if !s.template.contains("{}") {
+                return Err(format!("storage template {:?} must contain {{}}", s.template));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PersonaState {
+    /// Takes a browser login's cookies (replacing same name, domain and path) and headers
+    /// (replacing same name); how many changed.
+    pub fn merge_harvest(&mut self, h: BrowserHarvest) -> usize {
+        let mut changed = 0;
+        for c in h.cookies {
+            changed += usize::from(put_cookie(&mut self.cookies, c));
+        }
+        for (n, v) in &h.headers {
+            changed += usize::from(set_header(&mut self.headers, n, v));
+        }
+        changed
+    }
 }
 
 /// A variable captured from a macro step's response.
@@ -1376,5 +1538,47 @@ mod tests {
         let out = reg.apply_raw_h1("k", "https", raw).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Cookie: sid=v2\r\n"), "{text}");
+    }
+
+    #[test]
+    fn browser_login_serde_and_validate() {
+        let raw = serde_json::json!({
+            "profile": "p1",
+            "steps": [
+                {"action": "goto", "url": "https://t.test/login"},
+                {"action": "fill", "selector": "#u", "value": "{{acct:alice.username}}"},
+                {"action": "check", "selector": "#keep"},
+                {"action": "press", "key": "Enter"},
+                {"action": "wait_url", "contains": "/home", "timeout_ms": 5000}
+            ],
+            "success_url": "/home",
+            "storage": [{"origin": "https://t.test", "key": "auth", "pointer": "/token", "header": "Authorization", "template": "Bearer {}"}]
+        });
+        let login: BrowserLogin = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            login.steps[2],
+            BrowserStep::Check {
+                selector: "#keep".into(),
+                checked: true
+            }
+        );
+        assert_eq!(login.storage[0].area, "local");
+        login.validate().unwrap();
+        let back: BrowserLogin =
+            serde_json::from_value(serde_json::to_value(&login).unwrap()).unwrap();
+        assert_eq!(back, login);
+
+        let mut bad = login.clone();
+        bad.steps.remove(0);
+        assert!(bad.validate().unwrap_err().contains("goto"));
+        let mut bad = login.clone();
+        bad.steps.push(BrowserStep::Sleep { ms: 120_001 });
+        assert!(bad.validate().is_err());
+        let mut bad = login.clone();
+        bad.storage[0].template = "Bearer".into();
+        assert!(bad.validate().is_err());
+        let mut bad = login;
+        bad.steps.push(BrowserStep::Press { key: "F5".into() });
+        assert!(bad.validate().is_err());
     }
 }

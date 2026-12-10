@@ -4,10 +4,12 @@ mod active;
 mod api;
 pub(crate) mod audit;
 pub(crate) mod browser;
+pub(crate) mod browser_login;
 pub(crate) mod captcha;
 mod codec;
 mod config;
 mod crawl;
+mod crawl_browser;
 pub(crate) mod expand;
 pub(crate) mod history;
 pub(crate) mod http;
@@ -20,6 +22,7 @@ pub(crate) mod oast;
 pub(crate) mod pack;
 mod payloads;
 pub(crate) mod persona;
+mod pool;
 mod porting;
 mod report;
 pub(crate) mod rewrite;
@@ -52,6 +55,7 @@ pub(crate) fn build() -> Registry<Cx> {
     jobs::register(&mut r);
     issues::register(&mut r);
     browser::register(&mut r);
+    browser_login::register(&mut r);
     captcha::register(&mut r);
     pack::register(&mut r);
     seq::register(&mut r);
@@ -64,6 +68,7 @@ pub(crate) fn build() -> Registry<Cx> {
     ws::register(&mut r);
     tap::register(&mut r);
     net::register(&mut r);
+    pool::register(&mut r);
     r
 }
 

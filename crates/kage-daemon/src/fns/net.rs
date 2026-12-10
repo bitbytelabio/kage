@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kage_proxy::{
-    ClientCertRule, UpstreamRoute, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
+    ClientCertRule, Pkcs11Spec, UpstreamRoute, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
+    load_pkcs11_key,
 };
 use kage_scope::{ScopeFile, ScopeRules};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use serde_json::{Value, json};
 
-use crate::config::{ClientCertConfig, NetConfig, RouteConfig};
+use crate::config::{ClientCertConfig, NetConfig, Pkcs11Config, RouteConfig};
 use crate::daemon::{Cx, Daemon};
 
 fn path_of(d: &Daemon, p: &str) -> PathBuf {
@@ -51,8 +52,55 @@ fn host_matcher(rule: &str) -> Result<HostMatcher, CallError> {
     Ok(Arc::new(move |target: &str| rules.target_in(target)))
 }
 
-/// Builds the upstream TLS policy of `n` (reading every file).
-fn tls_policy(d: &Daemon, n: &NetConfig) -> Result<UpstreamTlsPolicy, CallError> {
+/// The label inside a `{{secret:LABEL}}` placeholder.
+fn secret_label(v: &str) -> Option<&str> {
+    v.trim()
+        .strip_prefix("{{secret:")
+        .and_then(|r| r.strip_suffix("}}"))
+        .filter(|l| !l.is_empty())
+}
+
+/// `v`, or the vault secret its `{{secret:LABEL}}` placeholder names.
+fn expand_secret(d: &Daemon, v: &str) -> Result<String, CallError> {
+    let Some(label) = secret_label(v) else {
+        return Ok(v.to_owned());
+    };
+    match d.vault.resolve("secret", label) {
+        Some(Ok(r)) => Ok(r.value),
+        Some(Err(e)) => Err(CallError::usage(format!("secret {label}: {e}"))),
+        None => Err(CallError::usage(format!("secret {label} cannot be resolved"))),
+    }
+}
+
+/// The PKCS#11 key of rule `c` (PIN from the vault, optional PEM chain in `cert`).
+fn pkcs11_key(
+    d: &Daemon,
+    c: &ClientCertConfig,
+    p: &Pkcs11Config,
+) -> Result<Arc<rustls::sign::CertifiedKey>, CallError> {
+    let pin = if p.pin.is_empty() {
+        None
+    } else {
+        Some(expand_secret(d, &p.pin)?)
+    };
+    let chain = if c.cert.is_empty() {
+        None
+    } else {
+        Some(read(d, &c.cert, "client certificate")?)
+    };
+    let spec = Pkcs11Spec {
+        module: PathBuf::from(&p.module),
+        token: p.token.clone(),
+        key: p.key.clone(),
+        pin,
+    };
+    load_pkcs11_key(&spec, chain.as_deref())
+        .map_err(|e| CallError::usage(format!("client certificate for {}: {e}", c.host)))
+}
+
+/// Builds the upstream TLS policy of `n` (reading every file). Not `strict`: a PKCS#11 rule
+/// that cannot load (token absent, vault sealed) is skipped with a `net-warning` event.
+fn tls_policy(d: &Daemon, n: &NetConfig, strict: bool) -> Result<UpstreamTlsPolicy, CallError> {
     let mut roots = Vec::new();
     for p in &n.ca_certs {
         roots.extend(
@@ -62,14 +110,31 @@ fn tls_policy(d: &Daemon, n: &NetConfig) -> Result<UpstreamTlsPolicy, CallError>
     }
     let mut certs = Vec::new();
     for c in &n.client_certs {
-        let cert = read(d, &c.cert, "client certificate")?;
-        let key = if c.key.is_empty() {
-            None
+        let key = if let Some(p) = &c.pkcs11 {
+            match pkcs11_key(d, c, p) {
+                Ok(k) => k,
+                Err(e) if !strict => {
+                    d.events.emit(
+                        "net-warning",
+                        "",
+                        &format!("client certificate for {} skipped: {}", c.host, e.message),
+                        json!({"host": c.host, "error": e.message}),
+                    );
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         } else {
-            Some(read(d, &c.key, "client key")?)
+            let cert = read(d, &c.cert, "client certificate")?;
+            let key = if c.key.is_empty() {
+                None
+            } else {
+                Some(read(d, &c.key, "client key")?)
+            };
+            load_client_cert(&cert, key.as_deref()).map_err(|e| {
+                CallError::usage(format!("client certificate for {}: {e}", c.host))
+            })?
         };
-        let key = load_client_cert(&cert, key.as_deref())
-            .map_err(|e| CallError::usage(format!("client certificate for {}: {e}", c.host)))?;
         certs.push(ClientCertRule {
             rule: c.host.clone(),
             matches: host_matcher(&c.host)?,
@@ -89,9 +154,10 @@ fn routes(n: &NetConfig) -> Vec<UpstreamRoute> {
         .collect()
 }
 
-/// Applies `n` to the proxy; nothing changes when any part is invalid.
-fn apply_net(d: &Daemon, n: &NetConfig) -> Result<(), CallError> {
-    let policy = tls_policy(d, n)?;
+/// Applies `n` to the proxy; nothing changes when any part is invalid (see [`tls_policy`] for
+/// `strict`).
+fn apply_net(d: &Daemon, n: &NetConfig, strict: bool) -> Result<(), CallError> {
+    let policy = tls_policy(d, n, strict)?;
     let usage = |e: kage_proxy::Error| CallError::usage(e.to_string());
     // Validate both lists before touching the proxy.
     d.traffic.set_upstream_routes(&routes(n)).map_err(usage)?;
@@ -103,9 +169,10 @@ fn apply_net(d: &Daemon, n: &NetConfig) -> Result<(), CallError> {
     Ok(())
 }
 
-/// Applies the project's `[net]` settings (at start and after `config.set net.*`).
+/// Applies the project's `[net]` settings (at start, after `config.set net.*` and after
+/// `vault.unseal`); a PKCS#11 key that cannot load is skipped with a warning.
 pub(crate) fn apply(d: &Daemon) -> Result<(), CallError> {
-    apply_net(d, &d.config.raw().net)
+    apply_net(d, &d.config.raw().net, false)
 }
 
 /// Validates and applies an edit of `[net]`, then saves it.
@@ -115,7 +182,7 @@ fn edit(
 ) -> Result<Value, CallError> {
     let mut next = cx.d.config.raw().net;
     f(&mut next)?;
-    apply_net(&cx.d, &next)?;
+    apply_net(&cx.d, &next, true)?;
     let saved = cx.d.config.update(|c| {
         c.net = next;
         Ok(())
@@ -128,7 +195,14 @@ fn show(d: &Daemon, n: &NetConfig) -> Value {
         "verify_upstream": n.verify_upstream,
         "invisible": n.invisible,
         "ca_certs": n.ca_certs,
-        "client_certs": n.client_certs.iter().map(|c| json!({"host": c.host, "cert": c.cert, "key": c.key})).collect::<Vec<_>>(),
+        "client_certs": n.client_certs.iter().map(|c| {
+            let mut v = json!({"host": c.host, "cert": c.cert, "key": c.key});
+            // Never the PIN.
+            if let Some(p) = &c.pkcs11 {
+                v["pkcs11"] = json!({"module": p.module, "token": p.token, "key": p.key});
+            }
+            v
+        }).collect::<Vec<_>>(),
         "passthrough": n.passthrough,
         "intercept_only": n.intercept_only,
         "routes": n.routes.iter().map(|r| json!({"host": r.host, "proxy": r.proxy})).collect::<Vec<_>>(),
@@ -152,11 +226,187 @@ fn remove(list: &mut Vec<String>, v: &str, what: &str) -> Result<(), CallError> 
     Ok(())
 }
 
+/// Where PEMs converted from PKCS#12 live (relative to the data directory).
+const IMPORTED: &str = "_kaged/certs/";
+
+/// The PEM chain (leaf first) and PKCS#8 key of a PKCS#12 file.
+fn p12_to_pem(bytes: &[u8], password: &str) -> Result<Vec<u8>, CallError> {
+    use p12_keystore::{KeyStore, Pkcs12ImportPolicy};
+    let ks = KeyStore::from_pkcs12(bytes, password, Pkcs12ImportPolicy::Strict).map_err(|e| {
+        CallError::usage(format!("PKCS#12 file: {e}")).with_hint(
+            "a wrong password, or a legacy RC2-40 file: re-export with: openssl pkcs12 -export -keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256",
+        )
+    })?;
+    let (_, chain) = ks.private_key_chain().ok_or_else(|| {
+        CallError::usage("no private key with its certificate in the PKCS#12 file")
+    })?;
+    if chain.certs().is_empty() {
+        return Err(CallError::usage(
+            "no private key with its certificate in the PKCS#12 file",
+        ));
+    }
+    let mut blocks: Vec<pem::Pem> = chain
+        .certs()
+        .iter()
+        .map(|c| pem::Pem::new("CERTIFICATE", c.as_der().to_vec()))
+        .collect();
+    blocks.push(pem::Pem::new("PRIVATE KEY", chain.key().as_der().to_vec()));
+    Ok(pem::encode_many(&blocks).into_bytes())
+}
+
+/// The rule `net.cert_add` stores: PKCS#11 when `pkcs11_module` is set; PKCS#12 for a .p12/.pfx
+/// file, a `password`, or a file without PEM blocks (converted once into `_kaged/certs/`);
+/// else PEM.
+fn client_cert(cx: &Cx, a: &Args<'_>, host: &str) -> Result<ClientCertConfig, CallError> {
+    if let Some(module) = a.str("pkcs11_module") {
+        let key = a.str("pkcs11_key").ok_or_else(|| {
+            CallError::usage("pkcs11_key (the key's label on the token) is required with pkcs11_module")
+        })?;
+        let pin = a.str_or("pkcs11_pin", "");
+        if !pin.is_empty() && secret_label(&pin).is_none() {
+            return Err(CallError::usage("pkcs11_pin must be a {{secret:NAME}} placeholder")
+                .with_hint("store the PIN first: kage secret set NAME PIN"));
+        }
+        return Ok(ClientCertConfig {
+            host: host.to_owned(),
+            cert: a.str_or("cert", ""),
+            key: String::new(),
+            pkcs11: Some(Pkcs11Config {
+                module,
+                token: a.str_or("pkcs11_token", ""),
+                key,
+                pin,
+            }),
+        });
+    }
+    let cert = a
+        .req_str("cert")
+        .map_err(|e| e.with_hint("a PEM or PKCS#12 file, or pkcs11_module + pkcs11_key"))?;
+    let lower = cert.to_ascii_lowercase();
+    let password = a.str("password");
+    let p12 = lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || password.is_some()
+        || std::fs::read(path_of(&cx.d, &cert))
+            .is_ok_and(|b| !b.windows(10).any(|w| w == b"-----BEGIN"));
+    if !p12 {
+        return Ok(ClientCertConfig {
+            host: host.to_owned(),
+            cert,
+            key: a.str_or("key", ""),
+            pkcs11: None,
+        });
+    }
+    let (_, bytes) = crate::confine::read_confined(&cx.d, &cert, 1 << 20, "PKCS#12 file")?;
+    let password = expand_secret(&cx.d, &password.unwrap_or_default())?;
+    let pem = p12_to_pem(&bytes, &password)?;
+    let digest = {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(&bytes))
+    };
+    let safe: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let rel = format!("{IMPORTED}{safe}-{}.pem", &digest[..8]);
+    kage_rpc::paths::create_dir_0700(&path_of(&cx.d, IMPORTED))
+        .map_err(|e| CallError::runtime(format!("create {IMPORTED}: {e}")))?;
+    kage_rpc::paths::write_atomic_0600(&path_of(&cx.d, &rel), &pem)
+        .map_err(|e| CallError::runtime(format!("write {rel}: {e}")))?;
+    Ok(ClientCertConfig {
+        host: host.to_owned(),
+        cert: rel,
+        key: String::new(),
+        pkcs11: None,
+    })
+}
+
 fn validate_rule(rule: &str) -> Result<(), CallError> {
     ScopeRules::validate(rule).map_err(|e| CallError::usage(e.to_string()))
 }
 
+/// Why `kage run` cannot capture here.
+#[cfg(not(target_os = "linux"))]
+const LOCAL_UNSUPPORTED: &str = "local-process capture needs Linux (user + network namespaces); on macOS use kaged --tun or --transparent";
+
+/// Opens a `kage run` capture: a Unix socket the command's namespace relays its packets to.
+#[cfg(target_os = "linux")]
+async fn local_open(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
+    let mut nonce = [0u8; 4];
+    getrandom::fill(&mut nonce).map_err(|e| CallError::runtime(e.to_string()))?;
+    let socket = PathBuf::from(format!(
+        "{}.local-{}",
+        cx.d.paths.socket.display(),
+        hex::encode(nonce)
+    ));
+    let tag = a.str("tag").unwrap_or_else(|| cx.s.tag.clone());
+    let id = cx
+        .d
+        .traffic
+        .start_local(kage_proxy::LocalConfig {
+            socket: socket.clone(),
+            tag,
+            dns_upstream: kage_proxy::system_dns_upstream(),
+        })
+        .await
+        .map_err(|e| CallError::runtime(e.to_string()))?;
+    Ok(json!({
+        "id": id,
+        "socket": socket,
+        "address": kage_proxy::LOCAL_ADDRESS,
+        "gateway": kage_proxy::LOCAL_GATEWAY.to_string(),
+        "ca": cx.d.traffic.ca_cert_path(),
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn local_open(_cx: &Cx, _a: &Args<'_>) -> Result<Value, CallError> {
+    Err(CallError::usage(LOCAL_UNSUPPORTED))
+}
+
+#[cfg(target_os = "linux")]
+fn local_close(cx: &Cx, id: u64) -> bool {
+    cx.d.traffic.stop_local(id)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn local_close(_cx: &Cx, _id: u64) -> bool {
+    false
+}
+
 pub(super) fn register(r: &mut Registry<Cx>) {
+    r.register(
+        FnDesc::new("net.local_open", Effect::Mutates)
+            .doc("Opens a local-process capture for `kage run` (Linux): a Unix socket that the command's own user + network namespace relays its IP packets to; its traffic is recorded with the session tag. Returns the socket, the namespace address and gateway, and the CA certificate to trust.")
+            .returns("map")
+            .opts(&[("tag", "string", "exchange tag (default: the session's)")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("net.local_open", &v);
+            local_open(&cx, &a).await
+        },
+    );
+    r.register(
+        FnDesc::new("net.local_close", Effect::Mutates)
+            .destructive()
+            .idempotent()
+            .doc("Ends a local-process capture (kage run does it when the command exits).")
+            .arg("id", "int", "capture id from net.local_open")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            let a = Args::new("net.local_close", &v);
+            let id = a
+                .i64("id")?
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(|| CallError::usage("id is a capture id"))?;
+            Ok(json!({"id": id, "closed": local_close(&cx, id)}))
+        },
+    );
     r.register(
         FnDesc::new("net.show", Effect::Reads)
             .doc("The capture proxy's network settings: upstream verification and extra CAs, client certificates (mTLS) per host, passthrough and intercept-only host lists, per-host upstream proxies, invisible mode.")
@@ -165,6 +415,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("net.verify", Effect::Mutates)
+            .idempotent()
             .doc("Turns upstream certificate verification on or off (system roots plus net.ca_add bundles). Off by default: kage MITMs test targets with any certificate.")
             .arg("on", "bool", "verify upstream certificates")
             .returns("map"),
@@ -179,6 +430,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("net.invisible", Effect::Mutates)
+            .idempotent()
             .doc("Turns invisible proxying on the main proxy port on or off: clients that are not proxy-aware (redirected by DNS, a hosts file or a firewall) send origin-form HTTP, routed by its Host, or TLS, intercepted for its SNI (port 443).")
             .arg("on", "bool", "invisible mode")
             .returns("map"),
@@ -193,6 +445,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("net.ca_add", Effect::Mutates)
+            .idempotent()
             .doc("Trusts an extra CA bundle (PEM file) when verifying upstream certificates.")
             .arg(
                 "path",
@@ -211,6 +464,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("net.ca_rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Stops trusting an extra CA bundle.")
             .arg("path", "string", "as added")
             .returns("map"),
@@ -222,49 +477,69 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("net.cert_add", Effect::Mutates)
-            .doc("Presents a client certificate (mTLS) to upstream hosts matching a rule (exact host, *.suffix, CIDR, with optional :port). PEM chain plus key (PKCS#8, PKCS#1 or SEC1), in one file or two; convert PKCS#12 with `openssl pkcs12 -in c.p12 -nodes -out c.pem`. Such hosts use rustls instead of the mirrored browser TLS fingerprint. A later rule for the same host replaces it.")
+            .idempotent()
+            .doc("Presents a client certificate (mTLS) to upstream hosts matching a rule (exact host, *.suffix, CIDR, with optional :port). PEM chain plus key (PKCS#8, PKCS#1 or SEC1), in one file or two; PKCS#12 files are converted once (password not kept); PKCS#11 keys sign on the token (pkcs11_module, pkcs11_key, pkcs11_pin as {{secret:NAME}}). Such hosts use rustls instead of the mirrored browser TLS fingerprint. A later rule for the same host replaces it.")
             .arg("host", "string", "host rule")
-            .arg("cert", "string", "PEM certificate chain file")
+            .opt_arg("cert", "string", "PEM chain, PKCS#12 (.p12/.pfx) file, or with pkcs11_*: an optional PEM chain")
             .returns("map")
-            .opts(&[("key", "string", "PEM key file when not in cert")]),
+            .opts(&[
+                ("key", "string", "PEM key file when not in cert"),
+                ("password", "string", "PKCS#12 password, or {{secret:NAME}}"),
+                ("pkcs11_module", "string", "PKCS#11 module (.so/.dylib) holding the key"),
+                ("pkcs11_token", "string", "PKCS#11 token label (default: the first holding the key)"),
+                ("pkcs11_key", "string", "label of the private key (and its certificate) on the token"),
+                ("pkcs11_pin", "string", "token user PIN as {{secret:NAME}}"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("net.cert_add", &v);
             let host = a.req_str("host")?;
             validate_rule(&host)?;
-            let c = ClientCertConfig {
-                host: host.clone(),
-                cert: a.req_str("cert")?,
-                key: a.str_or("key", ""),
-            };
-            edit(&cx, |n| {
+            let c = client_cert(&cx, &a, &host)?;
+            let new_cert = c.cert.clone();
+            let mut replaced = Vec::new();
+            let out = edit(&cx, |n| {
+                replaced = n.client_certs.iter().filter(|x| x.host == host).map(|x| x.cert.clone()).collect();
                 n.client_certs.retain(|x| x.host != host);
                 n.client_certs.push(c);
                 Ok(())
-            })
+            })?;
+            for cert in replaced.iter().filter(|c| c.starts_with(IMPORTED) && **c != new_cert) {
+                let _ = std::fs::remove_file(path_of(&cx.d, cert));
+            }
+            Ok(out)
         },
     );
     r.register(
         FnDesc::new("net.cert_rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Removes the client certificate of a host rule.")
             .arg("host", "string", "host rule as added")
             .returns("map"),
         |cx: Cx, v| async move {
             let a = Args::new("net.cert_rm", &v);
             let host = a.req_str("host")?;
-            edit(&cx, |n| {
-                let before = n.client_certs.len();
+            let mut removed = Vec::new();
+            let out = edit(&cx, |n| {
+                removed = n.client_certs.iter().filter(|x| x.host == host).map(|x| x.cert.clone()).collect();
                 n.client_certs.retain(|x| x.host != host);
-                if n.client_certs.len() == before {
+                if removed.is_empty() {
                     return Err(CallError::not_found(format!(
                         "no client certificate for {host:?}"
                     )));
                 }
                 Ok(())
-            })
+            })?;
+            // A PEM converted from PKCS#12 belongs to its rule.
+            for cert in removed.iter().filter(|c| c.starts_with(IMPORTED)) {
+                let _ = std::fs::remove_file(path_of(&cx.d, cert));
+            }
+            Ok(out)
         },
     );
     r.register(
         FnDesc::new("net.pass_add", Effect::Mutates)
+            .idempotent()
             .doc("Never MITMs hosts matching a rule: their CONNECT/SOCKS tunnels are relayed as is and not recorded (pinned or noisy hosts). With only=true the rule joins the intercept-only list instead: once that list is set, every other host is passed through.")
             .arg("rule", "string", "host rule (exact, *.suffix, CIDR, optional :port)")
             .returns("map")
@@ -282,6 +557,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("net.pass_rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Removes a passthrough (or, with only=true, intercept-only) rule.")
             .arg("rule", "string", "rule as added")
             .returns("map")
@@ -301,6 +578,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("net.route_add", Effect::Mutates)
+            .idempotent()
             .doc("Sends hosts matching a rule through an upstream proxy (http, https, socks5, socks5h, socks4, socks4a URL with optional user:pass) or `direct`, overriding the global --upstream. Rules are tried in order; a rule for the same host is replaced.")
             .arg("host", "string", "host rule")
             .arg("proxy", "string", "proxy URL or direct")
@@ -326,6 +604,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("net.route_rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Removes the upstream route of a host rule.")
             .arg("host", "string", "host rule as added")
             .returns("map"),
@@ -346,7 +626,30 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
 #[cfg(test)]
 mod tests {
-    use super::host_matcher;
+    use super::{host_matcher, p12_to_pem, secret_label};
+
+    #[test]
+    fn p12_imports_to_pem_and_matches() {
+        use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
+        let ck = rcgen::generate_simple_self_signed(vec!["mtls.test".to_owned()]).expect("cert");
+        let chain = PrivateKeyChain::new(
+            "k1",
+            PrivateKey::from_der(&ck.signing_key.serialize_der()).expect("PKCS#8"),
+            [Certificate::from_der(ck.cert.der()).expect("DER")],
+        );
+        let mut ks = KeyStore::new();
+        ks.add_entry("client", KeyStoreEntry::PrivateKeyChain(chain));
+        let p12 = ks.writer("pw").write().expect("PKCS#12");
+        let pem = p12_to_pem(&p12, "pw").expect("import");
+        let text = String::from_utf8_lossy(&pem);
+        assert!(text.starts_with("-----BEGIN CERTIFICATE-----"), "leaf first: {text}");
+        assert!(text.contains("-----BEGIN PRIVATE KEY-----"));
+        kage_proxy::load_client_cert(&pem, None).expect("the PEM loads and its key matches");
+        let wrong = p12_to_pem(&p12, "nope").expect_err("a wrong password");
+        assert_eq!(wrong.code, "usage", "{}", wrong.message);
+        assert_eq!(secret_label("{{secret:pin}}"), Some("pin"));
+        assert_eq!(secret_label("1234"), None);
+    }
 
     #[test]
     fn ipv6_host_port_rules_match_their_targets() {

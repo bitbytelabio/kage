@@ -23,11 +23,11 @@ mod ws_replay;
 
 pub use capture::external::{ExternalExchange, RawExchange};
 pub use capture::stream::{StreamMessage, StreamMessagePage, stream_tool_preview};
-pub use encoding::{decode_body, index_body};
+pub use encoding::{decode_body, decoding_reader, index_body};
 pub use error::{
     BoxError, CleanupError, Error, HarError, HookError, InvalidReplay, ProxyUrlError,
     RawCaptureError, RecordError, RecordStep, ReplayError, ReplayFailure, Result, SnippetError,
-    SpecError, TransparentTcpError, TransparentUdpError, WireGuardError,
+    SpecError, TcpReverseError, TransparentTcpError, TransparentUdpError, WireGuardError,
 };
 pub use export::archive::{ArchiveExchange, ArchiveSnapshot};
 pub use export::har::{
@@ -47,7 +47,8 @@ pub use intercept::{
     InterceptItem, InterceptPhase, InterceptSource, item_url,
 };
 pub use kage_engine::{
-    ClientCertRule, UpstreamH3, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
+    ClientCertRule, Pkcs11Spec, UpstreamH3, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
+    load_pkcs11_key,
 };
 pub use kage_wire::Resolve;
 pub use listener::dns::DnsConfig;
@@ -62,6 +63,11 @@ pub use listener::socks5::{
     DEFAULT_SOCKS5_UDP_MAX_DATAGRAMS, OnRecordTcpFn, OnRecordUdpFn, Socks5Config,
 };
 pub use listener::socks5_udp::{Socks5UdpError, build_socks5_udp_packet, parse_socks5_udp_header};
+#[cfg(target_os = "linux")]
+pub use listener::local::{LOCAL_ADDRESS, LOCAL_GATEWAY, LocalConfig};
+pub use listener::tcp_reverse::TcpReverseConfig;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use listener::tun::TunConfig;
 pub use listener::transparent::{
     DEFAULT_TRANSPARENT_TCP_ADDR, OrigDstFn, TransparentTcpConfig, is_self_redirect,
     parse_original_dst_ipv4,
@@ -79,7 +85,7 @@ pub use net::{
 pub use net_rules::UpstreamRoute;
 pub use pace::{NoopPacer, PACE_WAIT_MAX, PaceGuard, Pacer};
 pub use repeater::{
-    FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroExpand,
+    FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroBrowser, MacroExpand,
     MacroGate, REPLAY_NONCE_HEADER, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest,
     ReplayResult,
 };

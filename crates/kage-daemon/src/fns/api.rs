@@ -4,10 +4,12 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use kage_api::graphql::{GqlTransport, Operation, build_request, send};
 use kage_api::grpc::reflection::{Reflector, reflection_symbol};
+use kage_api::grpc::frame::Compression;
 use kage_api::grpc::schema::DescriptorPool;
 use kage_api::grpc::{Wire, call_json, normalize_path};
 use kage_api::http::{ClientConfig, Connection, HttpRequest, HttpResponse, Transport, Version};
@@ -149,6 +151,39 @@ fn wire_of(a: &Args<'_>) -> Result<Wire, CallError> {
     Wire::from_str(&a.str_or("wire", "grpc")).map_err(CallError::usage)
 }
 
+/// A slot in the caller's resource pool (its job's, else `default`) and the host's pace, for
+/// gRPC calls to `endpoint`; returns the pool and host to report the answer to.
+async fn admit(
+    cx: &Cx,
+    endpoint: &str,
+) -> Result<(Arc<crate::pools::Pool>, String, crate::pools::Permit), CallError> {
+    let host = url::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    let pool = cx
+        .d
+        .pools
+        .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
+    let permit = pool.acquire(&host, cx.job.as_deref()).await?;
+    if !host.is_empty() {
+        let rps = cx.d.config.get().pacer.rps.unwrap_or(10.0);
+        cx.d.pacer.acquire(&host, rps).await;
+    }
+    Ok((pool, host, permit))
+}
+
+/// The `encoding` option: a gRPC message coding (`gzip`, `deflate`, `zstd`), `None` when absent.
+fn encoding_of(a: &Args<'_>) -> Result<Option<Compression>, CallError> {
+    a.str("encoding")
+        .map(|e| {
+            Compression::parse(&e).ok_or_else(|| {
+                CallError::usage(format!("unknown encoding {e} (gzip, deflate, zstd)"))
+            })
+        })
+        .transpose()
+}
+
 pub(super) fn register(r: &mut Registry<Cx>) {
     let common: &[(&str, &str, &str)] = &[
         ("headers", "array", "`Name: value` request headers"),
@@ -269,6 +304,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let wire = wire_of(&a)?;
             let metadata = header_pairs(&a)?;
             spend(&cx, 1)?;
+            let _slot = admit(&cx, &endpoint).await?;
             let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
             let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout_of(&a)?);
             let names = refl
@@ -306,6 +342,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             "schema instead of reflection: FileDescriptorSet or base64 FileDescriptorProto lines",
         ),
         ("raw", "bool", "schema-less: JSON keyed by field number"),
+        (
+            "encoding",
+            "string",
+            "compress request messages: gzip, deflate or zstd (grpc-encoding); compressed replies always decode",
+        ),
     ];
     call_opts.extend_from_slice(grpc_common);
     r.register(
@@ -322,9 +363,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let path = normalize_path(&a.req_str("method")?).map_err(CallError::usage)?;
             let wire = wire_of(&a)?;
             let metadata = header_pairs(&a)?;
+            let compression = encoding_of(&a)?.unwrap_or(Compression::Identity);
             let timeout = timeout_of(&a)?;
             let message = a.get("message").filter(|m| !m.is_null()).cloned().unwrap_or_else(|| json!({}));
             spend(&cx, 1)?;
+            let (rpool, host, _slot) = admit(&cx, &endpoint).await?;
             let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
             let pool = match (a.bool("raw")?, a.str("descriptor_set")) {
                 (true, _) => None,
@@ -338,14 +381,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     )
                 }
             };
-            if let Ok(u) = url::Url::parse(&endpoint) {
-                let rps = cx.d.config.get().pacer.rps.unwrap_or(10.0);
-                cx.d.pacer.acquire(u.host_str().unwrap_or_default(), rps).await;
-            }
-            let done = call_json(&mut conn, &endpoint, wire, &path, &metadata, timeout, pool.as_ref(), &message)
+            let done = call_json(&mut conn, &endpoint, wire, &path, &metadata, timeout, pool.as_ref(), &message, compression)
                 .await
                 .map_err(CallError::runtime)?;
             let res = &done.result;
+            if let Some((wait, strikes)) = rpool.observe(&host, res.http_status, kage_api::grpc::first(&res.headers, "retry-after")) {
+                crate::pools::backoff_event(&cx.d, &cx.s.id, &rpool.name, &host, res.http_status, wait, strikes);
+            }
             let mut response_headers = res.headers.clone();
             response_headers.extend(res.trailers.iter().cloned());
             let d = cx.d.clone();
@@ -398,6 +440,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     let wire = wire_of(&a)?;
                     let metadata = header_pairs(&a)?;
                     spend(&cx, 1)?;
+                    let _slot = admit(&cx, &endpoint).await?;
                     let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
                     let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout_of(&a)?);
                     let pool = refl
@@ -426,6 +469,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("descriptor_set", "path", "schema file (inside the project)"),
                 ("message_type", "string", "message type for a typed decode, e.g. acme.v1.Order"),
                 ("bare", "bool", "one bare message even when it looks framed"),
+                ("encoding", "string", "the body's grpc-encoding: gzip, deflate or zstd"),
             ]),
         |cx: Cx, v| async move {
             use base64::Engine as _;
@@ -450,7 +494,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             };
             let message_type = a.str("message_type");
             let typed = pool.as_ref().zip(message_type.as_deref());
-            kage_api::grpc::decode_body(&raw, a.bool("bare")?, typed).map_err(CallError::usage)
+            let encoding = encoding_of(&a)?.map(Compression::name);
+            kage_api::grpc::decode_body(&raw, a.bool("bare")?, typed, encoding).map_err(CallError::usage)
         },
     );
     let mut recover_opts = vec![

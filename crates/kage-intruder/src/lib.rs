@@ -116,6 +116,7 @@ pub use record::TableRow;
 pub use scope::{gated_resolve, gated_resolve_for, gated_resolve_udp};
 pub use script::insertion::{InsertionPoint, insert_payload, insertion_points};
 pub use script::{
-    CheckRequest, Limits, OpenFile, Resolve, RunConfig, RunOutcome, RunPersona, TableSink, run,
+    CheckRequest, Limits, OnResponse, OpenFile, Resolve, RunConfig, RunOutcome, RunPersona,
+    TableSink, run,
 };
 pub use tokio_util::sync::CancellationToken;

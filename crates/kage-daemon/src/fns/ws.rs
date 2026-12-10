@@ -81,6 +81,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("ws.close", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Closes a live WebSocket on both sides (close code 1000).")
             .arg("id", "string", "the WebSocket's exchange id or handle")
             .returns("map"),

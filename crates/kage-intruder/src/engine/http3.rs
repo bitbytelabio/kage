@@ -135,7 +135,7 @@ async fn run(core: Arc<EngineCore>) {
     let mut failures: u32 = 0;
     let per_conn = core.cfg.requests_per_connection;
     loop {
-        let Some(job) = core.queue.next_job(&core.cancel).await else {
+        let Some(job) = core.next_job().await else {
             return;
         };
         let (sender, conn_id) = match open(&core).await {
@@ -159,7 +159,7 @@ async fn run(core: Arc<EngineCore>) {
             }
             let job = match held.take() {
                 Some(job) => job,
-                None => match core.queue.next_job(&core.cancel).await {
+                None => match core.next_job().await {
                     Some(job) => job,
                     None => return,
                 },

@@ -1,0 +1,188 @@
+//! TCP reverse listener: every connection to `listen` goes to one fixed `host:port` through
+//! the MITM proxy (TLS and HTTP/1 recorded as exchanges, anything else as a raw stream), the
+//! way a transparent connection goes to its original destination.
+
+use std::sync::{Arc, Weak};
+use std::time::{Duration, SystemTime};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use kage_engine::Headers;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, watch};
+use tracing::error;
+
+use crate::error::{Result, TcpReverseError};
+use crate::listener::raw_tcp::RawTcpCapture;
+use crate::listener::socks5::{
+    DEFAULT_SOCKS5_DIAL_TIMEOUT, DEFAULT_SOCKS5_IDLE_TIMEOUT, DEFAULT_SOCKS5_MAX_BYTES_PER_DIR,
+    DEFAULT_SOCKS5_MAX_CONCURRENT, DEFAULT_SOCKS5_PACE_TIMEOUT, DEFAULT_SOCKS5_PREVIEW_BYTES,
+    Relay, Tunnel, mitm_proxy, normalize_bind_addr, tunnel_or_relay, wait_stop,
+};
+use crate::listener::transparent::dial_governed;
+use crate::net::{ConnIo, direct_dialer};
+use crate::pace::Pacer;
+use crate::store::{Traffic, split_host_port_strict};
+
+/// Where a TCP reverse listener listens and the one target it forwards to.
+#[derive(Debug, Clone)]
+pub struct TcpReverseConfig {
+    pub listen: String,
+    /// `host:port`.
+    pub target: String,
+}
+
+pub(crate) struct TcpReverseServer {
+    t: Weak<Traffic>,
+    pacer: Arc<dyn Pacer>,
+    cfg: TcpReverseConfig,
+    sem: Arc<Semaphore>,
+    stop_tx: watch::Sender<bool>,
+}
+
+impl TcpReverseServer {
+    pub(crate) fn close(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+
+    async fn dial(&self) -> Option<crate::net::BoxConn> {
+        dial_governed(
+            self.pacer.as_ref(),
+            &direct_dialer(),
+            DEFAULT_SOCKS5_PACE_TIMEOUT,
+            DEFAULT_SOCKS5_DIAL_TIMEOUT,
+            self.stop_tx.subscribe(),
+            &self.cfg.target,
+        )
+        .await
+    }
+}
+
+impl Traffic {
+    /// Binds a TCP reverse listener on `cfg.listen` forwarding to `cfg.target`; returns the
+    /// bound address.
+    pub async fn start_tcp_reverse(self: &Arc<Self>, cfg: TcpReverseConfig) -> Result<String> {
+        if split_host_port_strict(&cfg.target).is_none() {
+            return Err(TcpReverseError::InvalidTarget { target: cfg.target }.into());
+        }
+        let listener = TcpListener::bind(normalize_bind_addr(&cfg.listen))
+            .await
+            .map_err(|source| TcpReverseError::Listen {
+                addr: cfg.listen.clone(),
+                source,
+            })?;
+        let bound_addr = listener.local_addr()?;
+        let (stop_tx, _) = watch::channel(false);
+        let srv = Arc::new(TcpReverseServer {
+            t: Arc::downgrade(self),
+            pacer: Arc::clone(&self.pacer),
+            cfg,
+            sem: Arc::new(Semaphore::new(DEFAULT_SOCKS5_MAX_CONCURRENT)),
+            stop_tx,
+        });
+        self.tcp_reverse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&srv));
+        tokio::spawn(serve(srv, listener));
+        Ok(bound_addr.to_string())
+    }
+}
+
+async fn serve(srv: Arc<TcpReverseServer>, listener: TcpListener) {
+    let mut stop_rx = srv.stop_tx.subscribe();
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_stop(&mut stop_rx) => return,
+            res = listener.accept() => match res {
+                Ok((stream, _)) => {
+                    let srv = Arc::clone(&srv);
+                    tokio::spawn(async move { handle(srv, stream).await });
+                }
+                Err(err) => {
+                    if *stop_rx.borrow() {
+                        return;
+                    }
+                    error!(err = %err, "[traffic/tcp-reverse] accept error");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+        }
+    }
+}
+
+async fn handle(srv: Arc<TcpReverseServer>, client: TcpStream) {
+    let Ok(_permit) = Arc::clone(&srv.sem).try_acquire_owned() else {
+        return;
+    };
+    let Ok(remote) = client.peer_addr() else {
+        return;
+    };
+    let Some(upstream) = srv.dial().await else {
+        return;
+    };
+    let started_at = SystemTime::now();
+    let target = srv.cfg.target.clone();
+    let relay = Relay {
+        max_bytes: DEFAULT_SOCKS5_MAX_BYTES_PER_DIR,
+        idle: DEFAULT_SOCKS5_IDLE_TIMEOUT,
+        stops: [srv.stop_tx.subscribe(), srv.stop_tx.subscribe()],
+    };
+    let redial: kage_engine::TunnelDialFn = {
+        let srv = Arc::clone(&srv);
+        Arc::new(move || {
+            let srv = Arc::clone(&srv);
+            Box::pin(async move {
+                let target = srv.cfg.target.clone();
+                srv.dial()
+                    .await
+                    .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
+                    .ok_or_else(|| {
+                        kage_engine::ProxyError::UpstreamDial(format!(
+                            "tunnel re-dial to {target} failed"
+                        ))
+                    })
+            })
+        })
+    };
+    // Exchanges of this listener carry the `tcp-reverse` tag.
+    let mut connect_headers = Headers::new();
+    connect_headers.set(
+        "Proxy-Authorization",
+        format!("Basic {}", STANDARD.encode("tcp-reverse:tcp-reverse")),
+    );
+    let tunnel = Tunnel {
+        client,
+        remote,
+        authority: target.clone(),
+        connect_headers,
+        upstream,
+        redial,
+    };
+    let Some((c2s, s2c)) = tunnel_or_relay(mitm_proxy(&srv.t, true), tunnel, relay).await else {
+        return;
+    };
+    let Some((host, port)) = split_host_port_strict(&target) else {
+        return;
+    };
+    if let Some(t) = srv.t.upgrade()
+        && let Err(err) = t.record_raw_tcp_stream(
+            RawTcpCapture {
+                host: host.trim_matches(|c| c == '[' || c == ']').to_owned(),
+                port: port.parse().unwrap_or(0),
+                started_at: Some(started_at),
+                ended_at: Some(SystemTime::now()),
+                c2s_bytes: c2s.total,
+                s2c_bytes: s2c.total,
+                c2s_data: c2s.buf,
+                s2c_data: s2c.buf,
+                truncated: c2s.truncated || s2c.truncated,
+                paced: false,
+            },
+            DEFAULT_SOCKS5_PREVIEW_BYTES,
+        )
+    {
+        error!(target = %target, err = %err, "[traffic/tcp-reverse] failed to record raw TCP stream");
+    }
+}

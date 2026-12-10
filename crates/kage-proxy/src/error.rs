@@ -141,6 +141,12 @@ pub enum Error {
     #[error(transparent)]
     TransparentTcp(#[from] TransparentTcpError),
     #[error(transparent)]
+    TcpReverse(#[from] TcpReverseError),
+    #[error("TUN: {0}")]
+    Tun(String),
+    #[error("local capture: {0}")]
+    Local(String),
+    #[error(transparent)]
     TransparentUdp(#[from] TransparentUdpError),
     #[error(transparent)]
     WireGuard(#[from] WireGuardError),
@@ -468,12 +474,25 @@ pub enum TransparentUdpError {
     AlreadyRunning,
 }
 
+/// TCP reverse listener failure.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TcpReverseError {
+    #[error("TCP reverse target {target:?} must be host:port")]
+    InvalidTarget { target: String },
+    #[error("listen TCP reverse on {addr}: {source}")]
+    Listen { addr: String, source: io::Error },
+}
+
 /// Transparent TCP inbound failure.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransparentTcpError {
-    #[error("transparent TCP inbound (SO_ORIGINAL_DST) is only supported on Linux")]
-    NotLinux,
+    #[error("transparent TCP needs Linux or macOS")]
+    Unsupported,
+    #[cfg(target_os = "macos")]
+    #[error("pf state lookup: {source}")]
+    Natlook { source: io::Error },
     #[error("transparent TCP inbound currently supports IPv4 only; IPv6 is not covered")]
     Ipv6Unsupported,
     #[error("short SO_ORIGINAL_DST buffer: got {len} bytes, want {SOCKADDR_IN_SIZE}")]

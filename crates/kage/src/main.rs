@@ -7,6 +7,7 @@ mod domain;
 #[cfg(feature = "browser-fingerprint")]
 mod fp;
 mod links;
+mod local;
 mod mcp;
 mod oast;
 mod output;
@@ -122,6 +123,12 @@ pub(crate) enum Cmd {
     /// 1 findings ≥ fail_on or a failed job, 2 bad plan, 4 daemon/refused, 8 deadline.
     #[command(subcommand)]
     Plan(plan::PlanCmd),
+    /// Run a command with all its traffic captured (Linux: its own user + network namespace
+    /// routed through kaged). Exits with the command's code.
+    Run(local::RunArgs),
+    /// The namespace side of `kage run` (internal).
+    #[command(name = "__netns-run", hide = true)]
+    NetnsRun(local::NetnsArgs),
     /// Registry verbs: kage <group> <verb> [ARGS] [--opt V] (see `kage <group> --help`).
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -161,6 +168,10 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
+    // Before any runtime thread exists: unshare(CLONE_NEWUSER) refuses a multithreaded process.
+    if let Cmd::NetnsRun(a) = &cli.cmd {
+        return ExitCode::from(local::netns_main(a));
+    }
     let fmt = Fmt::pick(cli.json, cli.text);
     if let Some(k) = cli
         .idempotency_key
@@ -243,6 +254,8 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
             links::run(fmt, &data, cmd)
         }
         Cmd::Proxy(args) => verbs::proxy(data_flag.as_deref(), args),
+        Cmd::Run(args) => local::run(data_flag.as_deref(), cli.session.as_deref(), args).await,
+        Cmd::NetnsRun(_) => unreachable!("handled before the runtime starts"),
         Cmd::Plan(cmd) => {
             let data = client::resolve_data(data_flag.as_deref())?;
             let key = client::session_key(cli.session.as_deref());

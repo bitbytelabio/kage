@@ -1,0 +1,229 @@
+//! Local-process capture (`kage run`, Linux): the command runs in its own user and network
+//! namespace whose only route is a TUN device; `kage` relays that device's IP packets over a
+//! Unix socket into this listener's netstack. Packets are framed with a 2-byte big-endian
+//! length.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::error::{Error, Result};
+use crate::listener::netstack::{self, FlowOwner, StackHost};
+use crate::listener::socks5::{DEFAULT_SOCKS5_MAX_CONCURRENT, wait_stop};
+use crate::net::{DialFn, Udp4ResolverFn};
+use crate::pace::Pacer;
+use crate::store::Traffic;
+
+/// The namespace's gateway: DNS to it is forwarded, `http://` to it serves the CA page.
+pub const LOCAL_GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 85, 1);
+/// The address of the namespace's TUN device.
+pub const LOCAL_ADDRESS: &str = "10.0.85.2/24";
+const LOCAL_MTU: usize = 1500;
+/// How long the socket waits for `kage run` to connect.
+const CONNECT_WAIT: Duration = Duration::from_secs(30);
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One `kage run` capture: its socket, the session tag its exchanges carry, and where DNS goes.
+#[derive(Debug, Clone)]
+pub struct LocalConfig {
+    pub socket: PathBuf,
+    pub tag: String,
+    pub dns_upstream: SocketAddr,
+}
+
+pub(crate) struct LocalServer {
+    t: Weak<Traffic>,
+    pacer: Arc<dyn Pacer>,
+    sem: Arc<Semaphore>,
+    stop_tx: watch::Sender<bool>,
+    cfg: LocalConfig,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl LocalServer {
+    pub(crate) fn close(&self) {
+        let _ = self.stop_tx.send(true);
+        for t in self
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            t.abort();
+        }
+        let _ = std::fs::remove_file(&self.cfg.socket);
+    }
+}
+
+impl StackHost for LocalServer {
+    fn traffic(&self) -> &Weak<Traffic> {
+        &self.t
+    }
+
+    fn pacer(&self) -> &Arc<dyn Pacer> {
+        &self.pacer
+    }
+
+    fn sem(&self) -> &Arc<Semaphore> {
+        &self.sem
+    }
+
+    fn stop(&self) -> watch::Receiver<bool> {
+        self.stop_tx.subscribe()
+    }
+
+    fn mitm(&self) -> bool {
+        true
+    }
+
+    fn dial_context(&self) -> Option<DialFn> {
+        None
+    }
+
+    fn dial_context_udp(&self) -> Option<Udp4ResolverFn> {
+        None
+    }
+
+    fn service_addr(&self) -> Option<Ipv4Addr> {
+        Some(LOCAL_GATEWAY)
+    }
+
+    fn dns_upstream(&self) -> Option<SocketAddr> {
+        Some(self.cfg.dns_upstream)
+    }
+
+    fn owner(&self, _src: SocketAddrV4) -> Option<FlowOwner> {
+        Some(FlowOwner {
+            tag: format!("local:{}", self.cfg.tag),
+            stop: self.stop_tx.subscribe(),
+        })
+    }
+}
+
+impl Traffic {
+    /// Listens on `cfg.socket` (0600) for one `kage run` connection and serves its packets;
+    /// returns the capture's id. It ends when the connection does (or none comes in 30 s).
+    pub async fn start_local(self: &Arc<Self>, cfg: LocalConfig) -> Result<u64> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let io = |what: &str, e: std::io::Error| Error::Local(format!("{what}: {e}"));
+        let _ = std::fs::remove_file(&cfg.socket);
+        let listener = UnixListener::bind(&cfg.socket).map_err(|e| io("bind", e))?;
+        std::fs::set_permissions(&cfg.socket, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| io("chmod", e))?;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (stop_tx, _) = watch::channel(false);
+        let srv = Arc::new(LocalServer {
+            t: Arc::downgrade(self),
+            pacer: Arc::clone(&self.pacer),
+            sem: Arc::new(Semaphore::new(DEFAULT_SOCKS5_MAX_CONCURRENT)),
+            stop_tx,
+            cfg,
+            tasks: Mutex::new(Vec::new()),
+        });
+        let stack = netstack::spawn(Arc::clone(&srv) as Arc<dyn StackHost>, LOCAL_MTU)
+            .map_err(|e| io("netstack", e))?;
+        let mut tasks = stack.tasks;
+        tasks.push(tokio::spawn(relay(
+            Arc::downgrade(self),
+            id,
+            Arc::clone(&srv),
+            listener,
+            stack.ingress,
+            stack.egress,
+        )));
+        *srv.tasks.lock().unwrap_or_else(|e| e.into_inner()) = tasks;
+        self.local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, srv);
+        Ok(id)
+    }
+
+    /// Ends capture `id`; `false` when it is not running.
+    pub fn stop_local(&self, id: u64) -> bool {
+        let srv = self
+            .local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        srv.map(|s| s.close()).is_some()
+    }
+}
+
+/// Serves the one connection: framed packets both ways until either side ends.
+async fn relay(
+    t: Weak<Traffic>,
+    id: u64,
+    srv: Arc<LocalServer>,
+    listener: UnixListener,
+    ingress: mpsc::Sender<Vec<u8>>,
+    mut egress: mpsc::Receiver<Vec<u8>>,
+) {
+    let mut stop = srv.stop_tx.subscribe();
+    let conn = tokio::select! {
+        () = wait_stop(&mut stop) => None,
+        r = tokio::time::timeout(CONNECT_WAIT, listener.accept()) => r.ok().and_then(Result::ok),
+    };
+    if let Some((conn, _)) = conn {
+        let (mut rd, mut wr) = conn.into_split();
+        let read = async {
+            let mut len = [0u8; 2];
+            loop {
+                if rd.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let mut p = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                if rd.read_exact(&mut p).await.is_err() {
+                    return;
+                }
+                let _ = ingress.try_send(p);
+            }
+        };
+        let write = async {
+            while let Some(p) = egress.recv().await {
+                let Ok(len) = u16::try_from(p.len()) else {
+                    continue;
+                };
+                let mut frame = Vec::with_capacity(p.len() + 2);
+                frame.extend_from_slice(&len.to_be_bytes());
+                frame.extend_from_slice(&p);
+                if wr.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = read => {}
+            () = write => {}
+            () = wait_stop(&mut stop) => {}
+        }
+    }
+    if let Some(t) = t.upgrade() {
+        t.local.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    }
+    // Ends the stack's tasks (this one included) and removes the socket.
+    let _ = std::fs::remove_file(&srv.cfg.socket);
+    let _ = srv.stop_tx.send(true);
+    let tasks: Vec<JoinHandle<()>> = srv
+        .tasks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect();
+    drop(srv);
+    for task in tasks {
+        task.abort();
+    }
+}
+
+/// The `Traffic` slot of running captures, by id.
+pub(crate) type LocalServers = Mutex<HashMap<u64, Arc<LocalServer>>>;

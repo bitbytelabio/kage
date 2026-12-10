@@ -445,6 +445,9 @@ pub(crate) async fn send_draft(
                 macro_expand: persona
                     .is_some()
                     .then(|| super::persona::macro_expand(&cx2)),
+                macro_browser: persona
+                    .is_some()
+                    .then(|| super::browser_login::macro_browser(&cx2)),
                 persona,
                 parent_id: d.parent.clone(),
                 tag: cx2.s.tag.clone(),
@@ -477,12 +480,24 @@ pub(crate) async fn send_draft(
             req.mode = ReplayMode::Auto;
         }
     }
+    // A paused job spends nothing until it resumes.
+    if let Some(j) = &cx.job {
+        j.gate().await?;
+    }
     spend(cx, 1)?;
-    if let Ok(u) = url::Url::parse(&url) {
+    let host = url::Url::parse(&url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    // The pool (shared concurrency, spacing, 429/503 back-off), then the per-host pace.
+    let pool = cx
+        .d
+        .pools
+        .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
+    let _permit = pool.acquire(&host, cx.job.as_deref()).await?;
+    if !host.is_empty() {
         let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
-        cx.d.pacer
-            .acquire(u.host_str().unwrap_or_default(), rps)
-            .await;
+        cx.d.pacer.acquire(&host, rps).await;
     }
     let deadline = tokio::time::Instant::now() + timeout;
     let res =
@@ -490,6 +505,26 @@ pub(crate) async fn send_draft(
             .replay(req, Some(deadline))
             .await
             .map_err(|e| CallError::runtime(format!("send: {e}")))?;
+    let retry_after = res
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("retry-after"))
+        .map(|h| h.value.as_str());
+    if let Some((wait, strikes)) = pool.observe(
+        &host,
+        u16::try_from(res.status).unwrap_or(0),
+        retry_after,
+    ) {
+        crate::pools::backoff_event(
+            &cx.d,
+            &cx.s.id,
+            &pool.name,
+            &host,
+            u16::try_from(res.status).unwrap_or(0),
+            wait,
+            strikes,
+        );
+    }
     Ok((res, probes, url))
 }
 

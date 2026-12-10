@@ -37,6 +37,10 @@ pub use kage_wire::Resolve;
 /// after payload substitution; an error fails that `queue` call.
 pub type CheckRequest = Arc<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync>;
 
+/// Sees every response as it arrives: the engine endpoint's host and the response head (status
+/// line and headers), e.g. to back off a host that answers 429.
+pub type OnResponse = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
+
 /// The identity a run sends as (a FUJIN task persona).
 pub trait RunPersona: Send + Sync {
     /// Rewrites each request as it is queued or sent, after payload substitution and before
@@ -82,6 +86,11 @@ pub struct RunConfig {
     pub limits: Limits,
     /// Cancelling it cancels every engine and stops the script.
     pub cancel: CancellationToken,
+    /// While it reads `true`, engines take no new request from their queues (requests in
+    /// flight finish): a paused run.
+    pub pause: Option<tokio::sync::watch::Receiver<bool>>,
+    /// `None` lets responses pass unobserved.
+    pub on_response: Option<OnResponse>,
     /// Wordlists added to the bundled ones as `wordlists.<name>`, iterated line by line like
     /// them. A name must match `[a-z][a-z0-9_]*` and differ from every bundled wordlist and from
     /// `observed_words`, `clipboard`, `bruteforce`; otherwise `run` fails with `Error::Wordlist`.
@@ -157,6 +166,8 @@ pub(crate) struct RunShared {
     persona: Option<Arc<dyn RunPersona>>,
     limits: Limits,
     cancel: CancellationToken,
+    pause: Option<tokio::sync::watch::Receiver<bool>>,
+    on_response: Option<OnResponse>,
 }
 
 impl RunShared {
@@ -234,6 +245,8 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         persona: config.persona,
         limits: config.limits,
         cancel: config.cancel,
+        pause: config.pause,
+        on_response: config.on_response,
     });
     let target = TargetHandle {
         req: latin1_decode(&request).into(),

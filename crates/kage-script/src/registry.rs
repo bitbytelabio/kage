@@ -53,6 +53,10 @@ pub struct FnDesc {
     pub effect: Effect,
     /// Option keys a flattened options map accepts, `name: type — doc`.
     pub options: Vec<(&'static str, &'static str, &'static str)>,
+    /// May delete or overwrite state (MCP `destructiveHint`).
+    pub destructive: bool,
+    /// Repeating the call with the same arguments has no further effect (MCP `idempotentHint`).
+    pub idempotent: bool,
 }
 
 impl FnDesc {
@@ -63,9 +67,25 @@ impl FnDesc {
             returns: "map",
             doc: "",
             example: "",
+            idempotent: effect == Effect::Reads,
             effect,
             options: Vec::new(),
+            destructive: false,
         }
+    }
+
+    /// Marks the function as deleting or overwriting state.
+    #[must_use]
+    pub fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
+    }
+
+    /// Marks the function as safe to repeat with the same arguments.
+    #[must_use]
+    pub fn idempotent(mut self) -> Self {
+        self.idempotent = true;
+        self
     }
 
     #[must_use]

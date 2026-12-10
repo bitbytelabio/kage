@@ -13,7 +13,8 @@ use tokio_rustls::TlsConnector;
 use crate::endpoint::Endpoint;
 use crate::frame::{self, Frame};
 use crate::http1::{ReadError, ResponseReader, decode_body_capped, read_response, split_message};
-use crate::{Resolve, WireError, hpack};
+use crate::{Resolve, WireError};
+use kage_http::hpack;
 
 /// Our HTTP/2 receive window (stream and connection).
 const H2_WINDOW: u32 = 1 << 30;
@@ -764,6 +765,23 @@ mod tests {
             (vec![b'a'; 1000], true)
         );
         assert!(raw_cap(1000) >= 4000);
+    }
+
+    #[test]
+    fn a_truncated_compressed_body_decodes_its_prefix() {
+        let text: Vec<u8> = (0..)
+            .flat_map(|i: u32| format!("line {i} of a long text body {}\n", i * 7919).into_bytes())
+            .take(256 << 10)
+            .collect();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&text).unwrap();
+        let mut raw = gz.finish().unwrap();
+        raw.truncate(4096);
+        let head = b"HTTP/2 200\r\ncontent-encoding: gzip\r\n\r\n";
+        let (body, truncated) = crate::http1::decode_body_capped(head, raw, 1 << 20);
+        assert!(truncated);
+        assert!(!body.is_empty());
+        assert!(text.starts_with(&body), "decoded bytes are a plain prefix");
     }
 
     #[test]

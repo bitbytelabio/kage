@@ -44,7 +44,7 @@ pub(crate) async fn worker(core: Arc<EngineCore>) {
 async fn run(core: Arc<EngineCore>) {
     let mut failures: u32 = 0;
     loop {
-        let Some(job) = core.queue.next_job(&core.cancel).await else {
+        let Some(job) = core.next_job().await else {
             return;
         };
         let io = match core.connect().await {
@@ -70,7 +70,7 @@ async fn run(core: Arc<EngineCore>) {
         loop {
             let first = match held.take() {
                 Some(job) => job,
-                None => match core.queue.next_job(&core.cancel).await {
+                None => match core.next_job().await {
                     Some(job) => job,
                     None => return,
                 },

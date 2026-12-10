@@ -570,6 +570,10 @@ async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
     if cx.s.ro {
         return Ok(());
     }
+    // `all` is the fumi catch-all (sink forwards), not a `mail_boxes` row.
+    if id == "all" {
+        return fetch_fumi(&cx.d).await.map(drop);
+    }
     let provider: String =
         cx.d.state
             .conn()

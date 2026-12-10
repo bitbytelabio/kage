@@ -51,6 +51,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("session.set", Effect::Mutates)
+            .idempotent()
             .doc("Sets a session setting: scope (in|all), vault.reveal (never|always), captcha.max_solves, budget.requests, browser.max_running. An empty value clears it.")
             .arg("key", "string", "setting name")
             .arg("value", "string", "new value; empty clears")

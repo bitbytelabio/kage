@@ -369,6 +369,8 @@ fn register_policy(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("scan.filter_rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Removes the alert filter at `index` (see scan.filter_ls).")
             .arg("index", "int", "filter index")
             .returns("map"),
@@ -516,6 +518,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("issue.set", Effect::Mutates)
+            .idempotent()
             .doc("Triage: sets state (new, confirmed, false_positive, fixed, reported), severity and/or a note.")
             .arg("id", "string", "issue id or handle")
             .returns("map")

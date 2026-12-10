@@ -300,6 +300,7 @@ impl Kage for Service {
                         s: Arc::clone(&s),
                         exec: false,
                         persona: None,
+                        job: None,
                     },
                     &r.r#fn,
                     args,
@@ -391,6 +392,7 @@ impl Kage for Service {
                 s: Arc::clone(&s),
                 exec: true,
                 persona: None,
+                job: None,
             };
             let res = d.engine.exec(st, cx, &r.source, &opts, print);
             drop(state);
@@ -459,9 +461,9 @@ impl Kage for Service {
                 ts: e.ts,
             };
             let mut last = r.since_seq.max(0);
-            // Replay persisted events after `since_seq` (all of them when it is 0? no: only
-            // when asked; a fresh watcher starts live).
-            if r.since_seq > 0 {
+            // Replay persisted events after `since_seq` (every kept one when it is negative); 0 starts
+            // live.
+            if r.since_seq != 0 {
                 loop {
                     let d2 = Arc::clone(&d);
                     let after = last;

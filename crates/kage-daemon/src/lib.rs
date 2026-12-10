@@ -20,6 +20,7 @@ mod jobs;
 mod lifecycle;
 mod oast;
 mod pacer;
+mod pools;
 mod scope;
 mod service;
 mod sessions;

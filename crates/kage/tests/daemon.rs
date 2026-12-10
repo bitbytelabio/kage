@@ -294,3 +294,4 @@ fn watch_resumes_after_respawn() {
     );
     assert!(!seen.iter().any(|l| l.contains("first")), "{seen:?}");
 }
+

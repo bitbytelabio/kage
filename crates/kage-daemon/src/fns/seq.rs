@@ -181,7 +181,11 @@ pub(crate) fn report_json(tokens: &[String], full: bool) -> Value {
 }
 
 /// Starts a `sequencer` job: replays `--from` `count` times and keeps each response's token.
-pub(crate) fn start_job(cx: &Cx, v: &Value) -> Result<Value, CallError> {
+pub(crate) fn start_job(
+    cx: &Cx,
+    v: &Value,
+    resume: Option<crate::jobs::Resume>,
+) -> Result<Value, CallError> {
     let a = Args::new("job.start", v);
     let ex = Extract::from_args(&a)?;
     let draft = build_draft(cx, &a)?;
@@ -189,16 +193,24 @@ pub(crate) fn start_job(cx: &Cx, v: &Value) -> Result<Value, CallError> {
     let workers = usize::try_from(a.i64_or("concurrency", 4)?.clamp(1, 32)).unwrap_or(4);
     let persona = a.str("persona");
     let rate = Some(super::jobs::rps(cx, &a)?);
-    let (id, live) = cx.d.jobs.create(
-        &cx.d.state,
-        "sequencer",
-        &cx.s.id,
-        &a.str_or("label", ""),
-        count,
-        &json!({"from": draft.parent, "url": draft.url, "count": count}),
-    )?;
-    let next = Arc::new(AtomicUsize::new(0));
-    let cx0 = cx.clone();
+    let job = crate::jobs::Resume::or_new(resume, || {
+        cx.d.jobs.create(
+            &cx.d.state,
+            "sequencer",
+            &cx.s.id,
+            &a.str_or("label", ""),
+            count,
+            &json!({"from": draft.parent, "url": draft.url, "count": count}),
+            &super::jobs::pool_of(cx, &a)?,
+        )
+    })?;
+    let (id, live) = (job.id, job.live);
+    // A resumed job collects only the samples it still lacks.
+    let next = Arc::new(AtomicUsize::new(
+        usize::try_from(job.done_count).unwrap_or(0),
+    ));
+    let mut cx0 = cx.clone();
+    cx0.job = Some(Arc::clone(&live.ctl));
     tokio::spawn(async move {
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..workers {

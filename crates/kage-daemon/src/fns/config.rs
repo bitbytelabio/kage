@@ -17,6 +17,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("config.set", Effect::Mutates)
+            .idempotent()
             .doc("Sets one project setting in kage.toml. Tokens and API keys go in the vault instead (secret.set oast.token|fumi.token|2captcha.api_key).")
             .arg("key", "string", "section.key")
             .arg("value", "string", "value")

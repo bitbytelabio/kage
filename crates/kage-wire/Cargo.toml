@@ -9,6 +9,7 @@ license = "AGPL-3.0-only"
 description = "Byte-faithful HTTP/1.1, HTTP/2 and HTTP/3 wire client: dial, TLS, verbatim send, response reading"
 
 [dependencies]
+kage-http = { workspace = true }
 brotli-decompressor = { workspace = true }
 flate2 = { workspace = true }
 kage-engine = { workspace = true }

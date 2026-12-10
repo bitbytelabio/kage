@@ -1,0 +1,575 @@
+//! The tools: the generic six and one typed tool per selected registry function.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use kage_rpc::RpcError;
+use kage_rpc::v1::{ExecReq, OpenSessionReq, SessionRef, exec_event};
+use kage_script::{Effect, FnDesc};
+use rmcp::RoleServer;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CreateTaskResult,
+    JsonObject, Tool, ToolAnnotations,
+};
+use rmcp::service::RequestContext;
+use serde_json::{Value, json};
+use tokio_stream::StreamExt as _;
+
+use super::approve::{self, Gate};
+use super::{Inner, KageMcp};
+use crate::client::connect;
+
+/// Namespaces (and bare functions) typed by default.
+pub(super) const CORE: &[&str] = &[
+    "history", "http", "issue", "job", "scan", "scope", "oast", "export", "import", "audit", "ws",
+    "icpt", "diff", "codec",
+];
+
+/// Names of the generic tools, in `tools/list` order; a typed tool never shadows one.
+pub(super) const GENERIC: &[&str] = &[
+    "session_open",
+    "session_list",
+    "session_close",
+    "exec",
+    "ref",
+    "call",
+];
+
+/// Tools whose call starts a job: answered with an MCP task when the client supports them.
+const JOB_TOOLS: &[&str] = &["job_start", "job_restart", "job_resume"];
+
+fn object(v: Value) -> Arc<JsonObject> {
+    match v {
+        Value::Object(m) => Arc::new(m),
+        _ => Arc::new(JsonObject::new()),
+    }
+}
+
+fn schema(props: Value, req: &[&str]) -> Arc<JsonObject> {
+    object(json!({"type": "object", "properties": props, "required": req}))
+}
+
+fn generic(
+    name: &'static str,
+    title: &str,
+    description: &'static str,
+    input: Arc<JsonObject>,
+    hints: ToolAnnotations,
+) -> Tool {
+    Tool::new_with_raw(name, Some(Cow::Borrowed(description)), input)
+        .with_title(title)
+        .with_annotations(hints)
+}
+
+fn generic_tools() -> Vec<Tool> {
+    let hints = ToolAnnotations::with_title;
+    vec![
+        generic(
+            "session_open",
+            "Open session",
+            "Open a kage session (a lease with its own traffic tag, scope view and persistent exec state). Returns its handle; pass it as `session` to other tools.",
+            schema(
+                json!({"name": {"type": "string"}, "parent": {"type": "string", "description": "parent session handle"}, "ro": {"type": "boolean", "description": "read-only session"}}),
+                &[],
+            ),
+            hints("Open session")
+                .read_only(false)
+                .destructive(false)
+                .idempotent(false)
+                .open_world(false),
+        ),
+        generic(
+            "session_list",
+            "List sessions",
+            "Live sessions.",
+            schema(json!({}), &[]),
+            hints("List sessions").read_only(true).idempotent(true),
+        ),
+        generic(
+            "session_close",
+            "Close session",
+            "Close a session (held intercept items are forwarded, exec state dropped).",
+            schema(json!({"session": {"type": "string"}}), &["session"]),
+            hints("Close session")
+                .read_only(false)
+                .destructive(true)
+                .idempotent(true)
+                .open_world(false),
+        ),
+        generic(
+            "exec",
+            "Run Rhai",
+            "Run Rhai against kage's domain API (history, http.send, job, oast, mail, account, passkey, browser, issue…). Variables and fns persist per session. Use `ref` to find functions.",
+            schema(
+                json!({"code": {"type": "string"}, "session": {"type": "string"}, "timeout": {"type": "integer", "description": "seconds, ≤ 120"}, "max_ops": {"type": "integer"}}),
+                &["code"],
+            ),
+            hints("Run Rhai")
+                .read_only(false)
+                .destructive(true)
+                .idempotent(false)
+                .open_world(true),
+        ),
+        generic(
+            "ref",
+            "API reference",
+            "Search the API reference (functions, types, examples) by intent, e.g. \"send as persona\"; `dump` returns the whole api.md.",
+            schema(
+                json!({"query": {"type": "string"}, "dump": {"type": "boolean"}, "limit": {"type": "integer"}}),
+                &[],
+            ),
+            hints("API reference").read_only(true).idempotent(true),
+        ),
+        generic(
+            "call",
+            "Call a function",
+            "Call one registry function by name with JSON arguments (as `kage call`).",
+            schema(
+                json!({"func": {"type": "string"}, "args": {"type": "object"}, "session": {"type": "string"}, "idempotency_key": {"type": "string", "description": "retry-safe: a repeat with the same key and arguments returns the first result"}}),
+                &["func"],
+            ),
+            hints("Call a function")
+                .read_only(false)
+                .destructive(true)
+                .idempotent(false)
+                .open_world(true),
+        ),
+    ]
+}
+
+/// The typed tools selected by `--tools`.
+pub(super) fn typed_tools(sel: &str) -> HashMap<String, &'static FnDesc> {
+    let want: Vec<&str> = match sel.trim() {
+        "none" | "" => return HashMap::new(),
+        "core" => CORE.to_vec(),
+        "all" => Vec::new(),
+        s => s
+            .split(',')
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .collect(),
+    };
+    kage_daemon::functions()
+        .iter()
+        .filter(|d| {
+            let ns = d.name.split('.').next().unwrap_or_default();
+            want.is_empty() || want.contains(&ns)
+        })
+        .map(|d| (d.name.replace('.', "_"), d))
+        .filter(|(n, _)| !GENERIC.contains(&n.as_str()))
+        .collect()
+}
+
+/// The tool of registry function `d`: its JSON Schema with `session` and `idempotency_key`,
+/// and annotations from its effect and flags.
+pub(super) fn typed_tool(name: &str, d: &FnDesc) -> Tool {
+    let mut input = d.json_schema();
+    // A function with its own `session` argument (audit.ls) keeps it; the client's session
+    // is then the default one.
+    if !d.declares("session") {
+        input["properties"]["session"] =
+            json!({"type": "string", "description": "session handle (default: this MCP client's)"});
+    }
+    if d.effect != Effect::Reads {
+        input["properties"]["idempotency_key"] = json!({"type": "string", "description": "retry-safe: a repeat with the same key and arguments returns the first result"});
+    }
+    let mut description: String = d.doc.chars().take(1000).collect();
+    description.push_str(&format!(" [{}: {}]", d.name, d.effect.as_str()));
+    let reads = d.effect == Effect::Reads;
+    let mut hints = ToolAnnotations::with_title(d.name.clone())
+        .read_only(reads)
+        .idempotent(d.idempotent)
+        .open_world(d.effect == Effect::Sends);
+    if !reads {
+        hints = hints.destructive(d.destructive);
+    }
+    Tool::new_with_raw(name.to_owned(), Some(Cow::Owned(description)), object(input))
+        .with_title(d.name.clone())
+        .with_annotations(hints)
+}
+
+/// Every tool in `tools/list` order: the generic six, then the typed ones by name.
+pub(super) fn tool_list(typed: &HashMap<String, &'static FnDesc>) -> Vec<Tool> {
+    let mut tools = generic_tools();
+    let mut names: Vec<(&String, &&FnDesc)> = typed.iter().collect();
+    names.sort_by(|a, b| a.0.cmp(b.0));
+    tools.extend(names.into_iter().map(|(n, d)| typed_tool(n, d)));
+    tools
+}
+
+fn text(t: impl Into<String>, error: bool) -> CallToolResult {
+    let content = vec![ContentBlock::text(t)];
+    if error {
+        CallToolResult::error(content)
+    } else {
+        CallToolResult::success(content)
+    }
+}
+
+/// A function's result: pretty JSON text, and the value itself when it is an object.
+fn value(v: Value) -> CallToolResult {
+    let mut r = text(serde_json::to_string_pretty(&v).unwrap_or_default(), false);
+    if v.is_object() {
+        r.structured_content = Some(v);
+    }
+    r
+}
+
+fn err_text(e: &RpcError) -> CallToolResult {
+    let mut t = format!("error[{}] (exit {}): {}", e.code, e.exit, e.message);
+    if !e.hint.is_empty() {
+        t.push_str(&format!("\nhint: {}", e.hint));
+    }
+    text(t, true)
+}
+
+/// Calls `func` over a fresh connection as `session`.
+pub(super) async fn call_fn(
+    sh: &Inner,
+    session: String,
+    func: &str,
+    args: Value,
+    idem: Option<&str>,
+) -> Result<Value, RpcError> {
+    let mut c = connect(&sh.data, session, true).await?;
+    c.call_idempotent(func, args, idem.unwrap_or_default().to_owned())
+        .await
+}
+
+/// Text shown in an approval prompt: whole up to 4000 characters, else cut with a note of
+/// how much is hidden.
+pub(super) fn clip(s: &str) -> String {
+    const SHOWN: usize = 4000;
+    let total = s.chars().count();
+    if total <= SHOWN {
+        return s.to_owned();
+    }
+    let head: String = s.chars().take(SHOWN).collect();
+    format!("{head}\n… ({} more characters not shown)", total - SHOWN)
+}
+
+/// `func` with its arguments, for an approval prompt.
+fn call_summary(func: &str, args: &Value) -> String {
+    clip(&format!(
+        "{func} {}",
+        serde_json::to_string_pretty(args).unwrap_or_default()
+    ))
+}
+
+fn effect_of(func: &str) -> Option<Effect> {
+    kage_daemon::functions()
+        .iter()
+        .find(|d| d.name == func)
+        .map(|d| d.effect)
+}
+
+/// A typed tool's call: the session it runs as, the function's arguments (without `session`
+/// unless the function declares it, and without `idempotency_key`) and the key.
+fn typed_call(sh: &Inner, d: &FnDesc, a: &Value) -> (String, Value, Option<String>) {
+    let own_session = d.declares("session");
+    let session = match a["session"].as_str() {
+        Some(s) if !own_session => s.to_owned(),
+        _ => sh.key.clone(),
+    };
+    let mut args = if a.is_object() { a.clone() } else { json!({}) };
+    let idem = args.as_object_mut().and_then(|m| {
+        if !own_session {
+            m.remove("session");
+        }
+        m.remove("idempotency_key")
+            .and_then(|k| k.as_str().map(str::to_owned))
+    });
+    (session, args, idem)
+}
+
+/// What a call needs approved: its prompt text and effect; `None` for tools that only read.
+fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect)> {
+    if let Some(d) = sh.typed.get(name) {
+        let (_, args, _) = typed_call(sh, d, a);
+        return Some((call_summary(&d.name, &args), d.effect));
+    }
+    match name {
+        "call" => {
+            let func = a["func"].as_str().unwrap_or_default();
+            let args = if a["args"].is_object() {
+                a["args"].clone()
+            } else {
+                json!({})
+            };
+            // A function this build does not know (a newer daemon) counts as sending.
+            Some((
+                call_summary(func, &args),
+                effect_of(func).unwrap_or(Effect::Sends),
+            ))
+        }
+        // A script may do anything its session may: it counts as sending.
+        "exec" => Some((
+            format!(
+                "this script:\n{}",
+                clip(a["code"].as_str().unwrap_or_default())
+            ),
+            Effect::Sends,
+        )),
+        _ => None,
+    }
+}
+
+/// `tools/call`: the approval gate, the call, and a task for a started job.
+pub(super) async fn call(
+    s: &KageMcp,
+    request: CallToolRequestParams,
+    ctx: &RequestContext<RoleServer>,
+) -> CallToolResponse {
+    let sh = &s.0;
+    let name = request.name.to_string();
+    let a = Value::Object(request.arguments.clone().unwrap_or_default());
+    if let Some((what, effect)) = approval_of(sh, &name, &a) {
+        match approve::gate(sh, &request, ctx, &what, effect).await {
+            Gate::Go => {}
+            Gate::Refuse(why) => return text(why, true).into(),
+            Gate::Ask(r) => return CallToolResponse::InputRequired(r),
+        }
+    }
+    let result = run(sh, &name, &a, ctx).await;
+    let result = match result {
+        Ok(r) => r,
+        Err(e) => return err_text(&e).into(),
+    };
+    if JOB_TOOLS.contains(&name.as_str())
+        && result.is_error != Some(true)
+        && ctx.client_capabilities().is_some_and(|c| c.supports_tasks())
+        && let Some(id) = result
+            .structured_content
+            .as_ref()
+            .and_then(|v| v["job"].as_str())
+            .and_then(|h| h.rsplit('/').next())
+            .and_then(|n| n.parse::<i64>().ok())
+    {
+        return CallToolResponse::Task(CreateTaskResult::new(super::tasks::started(id)));
+    }
+    result.into()
+}
+
+/// Runs tool `name`; `Err` is a kage error shown as the tool's error text.
+async fn run(
+    sh: &Inner,
+    name: &str,
+    a: &Value,
+    ctx: &RequestContext<RoleServer>,
+) -> Result<CallToolResult, RpcError> {
+    let session = a["session"]
+        .as_str()
+        .map_or_else(|| sh.key.clone(), str::to_owned);
+    if let Some(d) = sh.typed.get(name) {
+        let (session, args, idem) = typed_call(sh, d, a);
+        return Ok(value(
+            call_fn(sh, session, &d.name, args, idem.as_deref()).await?,
+        ));
+    }
+    match name {
+        "ref" => {
+            if a["dump"].as_bool() == Some(true) {
+                return Ok(text(kage_daemon::api_dump(), false));
+            }
+            let q = a["query"].as_str().unwrap_or_default();
+            if q.is_empty() {
+                return Ok(text(
+                    "pass `query` (what you want to do) or `dump: true`",
+                    true,
+                ));
+            }
+            let limit = a["limit"]
+                .as_u64()
+                .map_or(20, |n| usize::try_from(n).unwrap_or(20));
+            Ok(text(kage_daemon::reference(q, limit), false))
+        }
+        "session_open" => {
+            let mut c = connect(&sh.data, session.clone(), true).await?;
+            let name = a["name"].as_str().unwrap_or_default().to_owned();
+            let parent = a["parent"].as_str().unwrap_or_default().to_owned();
+            let ro = a["ro"].as_bool().unwrap_or(false) || crate::client::read_only();
+            let explicit = !name.is_empty() || !parent.is_empty() || ro;
+            let s = c
+                .open_session(OpenSessionReq {
+                    key: if explicit { String::new() } else { session },
+                    parent,
+                    name,
+                    ro,
+                    reuse: !explicit,
+                    ..OpenSessionReq::default()
+                })
+                .await?;
+            Ok(text(
+                json!({"session": s.handle, "tag": s.tag, "scope": s.scope}).to_string(),
+                false,
+            ))
+        }
+        "session_list" => {
+            let mut c = connect(&sh.data, session, true).await?;
+            Ok(text(
+                c.call("session.ls", json!({})).await?.to_string(),
+                false,
+            ))
+        }
+        "session_close" => {
+            if crate::client::read_only() {
+                return Ok(text(
+                    "sessions of a linked project cannot be closed from here",
+                    true,
+                ));
+            }
+            let mut c = connect(&sh.data, session.clone(), true).await?;
+            let r = c
+                .api
+                .close_session(SessionRef { session })
+                .await
+                .map_err(|s| RpcError::from_status(&s))?
+                .into_inner();
+            Ok(text(json!({"closed": r.closed}).to_string(), !r.closed))
+        }
+        "call" => {
+            let func = a["func"].as_str().unwrap_or_default();
+            let args = if a["args"].is_object() {
+                a["args"].clone()
+            } else {
+                json!({})
+            };
+            let v = call_fn(sh, session, func, args, a["idempotency_key"].as_str()).await?;
+            Ok(value(v))
+        }
+        "exec" => {
+            let code = a["code"].as_str().unwrap_or_default().to_owned();
+            tokio::select! {
+                r = exec(sh, session, code, a) => r,
+                () = ctx.ct.cancelled() => Ok(text("cancelled", true)),
+            }
+        }
+        other => Ok(text(format!("unknown tool {other}"), true)),
+    }
+}
+
+async fn exec(
+    sh: &Inner,
+    session: String,
+    code: String,
+    a: &Value,
+) -> Result<CallToolResult, RpcError> {
+    let mut c = connect(&sh.data, session, true).await?;
+    let mut stream = c
+        .api
+        .exec(ExecReq {
+            // The connection's session: read-only when serving a linked project.
+            session: c.session.clone(),
+            source: code,
+            max_ops: a["max_ops"].as_u64().unwrap_or(0),
+            timeout_secs: a["timeout"]
+                .as_u64()
+                .and_then(|t| u32::try_from(t).ok())
+                .unwrap_or(0),
+            reset: false,
+        })
+        .await
+        .map_err(|s| RpcError::from_status(&s))?
+        .into_inner();
+    let mut out = String::new();
+    while let Some(ev) = stream.next().await {
+        match ev.map_err(|s| RpcError::from_status(&s))?.ev {
+            Some(exec_event::Ev::Print(l)) => {
+                out.push_str(&l);
+                out.push('\n');
+            }
+            Some(exec_event::Ev::ResultJson(j)) => {
+                out.push_str(&j);
+                return Ok(text(out, false));
+            }
+            Some(exec_event::Ev::Error(e)) => {
+                out.push_str(&format!(
+                    "error[{}] (exit {}): {}",
+                    e.code, e.exit, e.message
+                ));
+                if !e.hint.is_empty() {
+                    out.push_str(&format!("\nhint: {}", e.hint));
+                }
+                return Ok(text(out, true));
+            }
+            None => {}
+        }
+    }
+    Ok(text(out + "exec stream ended without a result", true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hints(t: &Tool) -> &ToolAnnotations {
+        t.annotations.as_ref().expect("annotations")
+    }
+
+    fn schema_of(t: &Tool) -> Value {
+        Value::Object((*t.input_schema).clone())
+    }
+
+    #[test]
+    fn a_function_keeps_its_own_session_argument() {
+        let d = kage_daemon::functions()
+            .iter()
+            .find(|d| d.name == "audit.ls")
+            .expect("audit.ls");
+        let schema = schema_of(&typed_tool("audit_ls", d));
+        let desc = schema["properties"]["session"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(desc.contains("session id, or all"), "{desc}");
+    }
+
+    #[test]
+    fn typed_tools_follow_the_selection_and_keep_schemas() {
+        let core = typed_tools("core");
+        assert!(core.contains_key("history_ls") && core.contains_key("scan_probe"));
+        assert!(!core.contains_key("vault_reveal"));
+        assert!(typed_tools("none").is_empty());
+        let vault = typed_tools("vault");
+        assert!(vault.keys().all(|k| k.starts_with("vault_")) && !vault.is_empty());
+        let t = typed_tool("history_ls", core["history_ls"]);
+        assert_eq!(hints(&t).read_only_hint, Some(true));
+        let s = schema_of(&t);
+        assert!(s["properties"]["host"].is_object() && s["properties"]["session"].is_object());
+        let p = typed_tool("scan_probe", core["scan_probe"]);
+        assert_eq!(hints(&p).open_world_hint, Some(true));
+        assert!(schema_of(&p)["properties"]["idempotency_key"].is_object());
+        assert!(typed_tools("all").len() > core.len());
+        assert!(
+            !typed_tools("all").contains_key("call"),
+            "generic names win"
+        );
+    }
+
+    #[test]
+    fn tools_carry_annotations() {
+        let all = typed_tools("all");
+        let list = tool_list(&all);
+        let names: Vec<&str> = list.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(names[..6], *GENERIC, "generic tools come first, in order");
+        let mut typed = names[6..].to_vec();
+        typed.sort_unstable();
+        assert_eq!(typed, names[6..], "typed tools sorted by name");
+        let find = |n: &str| list.iter().find(|t| t.name == n).expect(n);
+        let h = hints(find("history_ls"));
+        assert_eq!((h.read_only_hint, h.destructive_hint), (Some(true), None));
+        let rm = hints(find("persona_rm"));
+        assert_eq!(
+            (rm.read_only_hint, rm.destructive_hint, rm.idempotent_hint),
+            (Some(false), Some(true), Some(true))
+        );
+        let send = hints(find("http_send"));
+        assert_eq!(
+            (send.read_only_hint, send.open_world_hint, send.destructive_hint),
+            (Some(false), Some(true), Some(false))
+        );
+        let close = hints(find("session_close"));
+        assert_eq!(close.destructive_hint, Some(true));
+        assert_eq!(find("history_ls").title.as_deref(), Some("history.ls"));
+    }
+}

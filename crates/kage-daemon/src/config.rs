@@ -53,6 +53,36 @@ pub(crate) struct PacerConfig {
     pub rps: Option<f64>,
 }
 
+/// A shared resource pool (`[pools.NAME]`): concurrency, start spacing and 429/503 back-off
+/// shared by every job and send that uses it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct PoolConfig {
+    /// Requests in flight at once.
+    pub max_concurrent: u32,
+    /// Spacing between request starts, plus up to `jitter_ms` at random.
+    pub delay_ms: u64,
+    pub jitter_ms: u64,
+    /// Back off a host that answers a `backoff_on` status (Retry-After, else exponential).
+    pub backoff: bool,
+    pub backoff_on: Vec<u16>,
+    /// Longest back-off and per-host spacing.
+    pub max_backoff_secs: u64,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 32,
+            delay_ms: 0,
+            jitter_ms: 0,
+            backoff: true,
+            backoff_on: vec![429, 503],
+            max_backoff_secs: 60,
+        }
+    }
+}
+
 /// A client certificate presented to upstream hosts matching `host`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -63,6 +93,23 @@ pub(crate) struct ClientCertConfig {
     pub cert: String,
     /// PEM private key; empty when it is in `cert`.
     pub key: String,
+    /// The key is on a PKCS#11 token (`cert` is then an optional PEM chain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pkcs11: Option<Pkcs11Config>,
+}
+
+/// A private key on a PKCS#11 token.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct Pkcs11Config {
+    /// The PKCS#11 module (`.so` / `.dylib`).
+    pub module: String,
+    /// Token label; empty: the first token holding the key.
+    pub token: String,
+    /// Label of the private key (and of its certificate on the token).
+    pub key: String,
+    /// Empty, or a `{{secret:NAME}}` placeholder resolved through the vault.
+    pub pin: String,
 }
 
 /// An upstream proxy for hosts matching `host`.
@@ -135,6 +182,8 @@ pub(crate) struct Config {
     pub pacer: PacerConfig,
     pub net: NetConfig,
     pub scan: ScanConfig,
+    /// Resource pools by name; `default` always exists.
+    pub pools: std::collections::BTreeMap<String, PoolConfig>,
 }
 
 fn env(k: &str) -> Option<String> {
@@ -191,6 +240,7 @@ impl Config {
         if c.scan.threshold.is_empty() {
             c.scan.threshold = "tentative".to_owned();
         }
+        c.pools.entry("default".to_owned()).or_default();
         c
     }
 }
