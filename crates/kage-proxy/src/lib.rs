@@ -41,8 +41,8 @@ pub use export::spec::{
     SpecImportResult, spec_targets,
 };
 pub use intercept::{
-    Intercept, InterceptConfig, InterceptEdit, InterceptError, InterceptItem, InterceptPhase,
-    InterceptSource,
+    HoldFilter, HoldHook, Intercept, InterceptConfig, InterceptEdit, InterceptError, InterceptItem,
+    InterceptPhase, InterceptSource,
 };
 pub use kage_engine::UpstreamH3;
 pub use kage_wire::Resolve;
@@ -85,8 +85,10 @@ pub use store::cleanup::HostDeleteStage;
 pub use store::evidence::{EvidenceExchange, ProbeResponse, ScanView};
 pub use store::sqlite_pool::{DbError, PooledConn, SqlitePool, TextBytes, TxGuard};
 pub use store::{
-    ExchangeEvent, ExchangeMeta, HostCount, PageQuery, REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL,
-    REWRITE_FILTER_REWRITTEN, SiteMap, SiteMapNode, SiteMapQuery, Traffic, TrafficOptions,
+    BlobLocation, BodyRead, BodySide, ExchangeEvent, ExchangeMeta, ExchangeParts, HostCount,
+    IssueQuery, IssueRow, ListPage, NewHost, NewIssue, PageQuery, REWRITE_FILTER_ALL,
+    REWRITE_FILTER_ORIGINAL, REWRITE_FILTER_REWRITTEN, ScopeAuditRow, ScopeFilter, SiteMap,
+    SiteMapNode, SiteMapQuery, StoredEvent, Traffic, TrafficOptions, severity_rank,
     validate_proxy_url,
 };
 pub use store::{MAX_BLOB_READ, clip_bytes, is_binary_body, truncate_utf8};

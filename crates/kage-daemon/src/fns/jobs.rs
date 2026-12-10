@@ -1,0 +1,1010 @@
+//! `job.*` and `authz.matrix`: background Intruder attacks, active Rhai checks, script jobs
+//! and the authorization matrix. Start returns a handle at once; rows stream into
+//! `state.sqlite` and `job.wait` blocks ≤ 55 s (then `{pending: true}`, CLI exit 5).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
+
+use kage_intruder::{RunConfig, TableRow, TableSink};
+use kage_proxy::{NewIssue, RawExchange, ReplayMode};
+use kage_script::engine::ExecOptions;
+use kage_script::{Args, CallError, Effect, FnDesc, Registry};
+use kage_view::{Handle, Kind};
+use serde_json::{Value, json};
+
+use super::http::{Draft, SendOpts, build_draft, diff_ids, send_draft};
+use crate::daemon::{Cx, Daemon};
+use crate::jobs::{self, ANOMALY_AT, Live, Row};
+
+/// FUJIN's authz verdict threshold: a response this similar to the owner's is the same data.
+pub(crate) const BYPASS_FROM: f64 = 0.85;
+/// Default request cap of an Intruder job.
+const DEFAULT_MAX_REQUESTS: i64 = 10_000;
+
+fn job_id(raw: &str) -> Result<i64, CallError> {
+    let h = Handle::id_of(raw, Kind::Job).map_err(|e| CallError::usage(e.to_string()))?;
+    h.id.parse()
+        .map_err(|_| CallError::usage(format!("bad job id {raw:?}")))
+}
+
+fn rps(cx: &Cx, a: &Args<'_>) -> f64 {
+    a.get("rps")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0))
+}
+
+/// The raw HTTP/1.1 request and `scheme://host:port` endpoint of a draft.
+pub(crate) fn raw_request(d: &Draft) -> Result<(String, String), CallError> {
+    if let Some(raw) = &d.raw {
+        let u =
+            url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("endpoint url: {e}")))?;
+        return Ok((raw.clone(), endpoint_of(&u)));
+    }
+    let u = url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("url: {e}")))?;
+    let mut target = u.path().to_owned();
+    if let Some(q) = u.query() {
+        target.push('?');
+        target.push_str(q);
+    }
+    let host = match u.port() {
+        Some(p) => format!("{}:{p}", u.host_str().unwrap_or_default()),
+        None => u.host_str().unwrap_or_default().to_owned(),
+    };
+    let mut s = format!("{} {target} HTTP/1.1\r\nHost: {host}\r\n", d.method);
+    let mut has_len = false;
+    for (k, v) in &d.headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            has_len = true;
+        }
+        if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("transfer-encoding") {
+            continue;
+        }
+        s.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_len && !d.body.is_empty() {
+        s.push_str(&format!("Content-Length: {}\r\n", d.body.len()));
+    }
+    s.push_str("\r\n");
+    s.push_str(&d.body);
+    Ok((s, endpoint_of(&u)))
+}
+
+fn endpoint_of(u: &url::Url) -> String {
+    format!(
+        "{}://{}:{}",
+        u.scheme(),
+        u.host_str().unwrap_or_default(),
+        u.port_or_known_default().unwrap_or(443)
+    )
+}
+
+fn sniper_script(concurrency: i64) -> String {
+    format!(
+        r#"fn queue_requests(target, wordlists) {{
+    let engine = request_engine(#{{endpoint: target.endpoint, concurrent_connections: {concurrency}, engine: "threaded"}});
+    for w in wordlists.payloads {{
+        engine.queue(target.req, w);
+    }}
+}}
+fn handle_response(req, interesting) {{
+    table.add(req);
+}}
+"#
+    )
+}
+
+/// Records an Intruder row as an exchange of the session (origin `intruder`).
+fn record_row(d: &Daemon, tag: &str, parent: &str, row: &TableRow) -> String {
+    let Some(ex) = row.to_external() else {
+        return String::new();
+    };
+    d.traffic
+        .record_raw(RawExchange {
+            method: ex.method,
+            url: ex.url,
+            status: ex.status,
+            request_headers: ex.request_headers.into_iter().collect(),
+            request_body: ex.request_body.into_bytes(),
+            response_headers: ex.response_headers.into_iter().collect(),
+            response_body: ex.response_body.into_bytes(),
+            origin: kage_proxy::origin::INTRUDER.to_owned(),
+            tag: tag.to_owned(),
+            parent_id: parent.to_owned(),
+            ..RawExchange::default()
+        })
+        .unwrap_or_default()
+}
+
+/// Ends a job with a `job` event summarising its rows.
+fn finish(d: &Daemon, id: i64, session: &str, state: &str, error: &str, result: Value) {
+    d.jobs.finish(&d.state, id, state, error, &result);
+    let (rows, anomalies) = jobs::ranked(&d.state, id).map_or((0, 0), |r| {
+        (
+            r.len(),
+            r.iter().filter(|x| x.anomaly >= ANOMALY_AT).count(),
+        )
+    });
+    let err = if error.is_empty() {
+        String::new()
+    } else {
+        format!(" error={:?}", error.chars().take(120).collect::<String>())
+    };
+    d.events.emit(
+        "job-done",
+        session,
+        &format!("kage://job/{id} {state} rows={rows} anomalies={anomalies}{err} (kage job rows {id} --sort anomaly)"),
+        json!({"job": id, "state": state, "rows": rows, "anomalies": anomalies, "error": error}),
+    );
+}
+
+fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
+    let draft = build_draft(cx, a)?;
+    let (mut request, endpoint) = raw_request(&draft)?;
+    let payloads: Vec<String> = a.strings("payloads");
+    let script = match (a.str("script"), a.str("example")) {
+        (Some(s), _) => s,
+        (None, Some(name)) => kage_intruder::example(&name)
+            .map_err(CallError::usage)?
+            .to_owned(),
+        (None, None) => {
+            let marker = a.str("marker").ok_or_else(|| {
+                CallError::usage("pass --marker TEXT (the value in the request to replace with each payload), --script or --example")
+            })?;
+            if !request.contains(&marker) {
+                return Err(CallError::usage(format!(
+                    "marker {marker:?} is not in the request"
+                )));
+            }
+            if payloads.is_empty() {
+                return Err(CallError::usage(
+                    "pass --payloads (an array, or @file with one payload per line)",
+                ));
+            }
+            request = request.replace(&marker, "%s");
+            sniper_script(a.i64_or("concurrency", 5)?.clamp(1, 64))
+        }
+    };
+    let max = a.i64_or("max_requests", DEFAULT_MAX_REQUESTS)?.max(1);
+    let planned = if payloads.is_empty() {
+        0
+    } else {
+        (payloads.len() as i64).min(max)
+    };
+    let spec = json!({"from": draft.parent, "endpoint": endpoint, "payloads": payloads.len(), "max_requests": max});
+    let (id, live) = cx.d.jobs.create(
+        &cx.d.state,
+        "intruder",
+        &cx.s.id,
+        &a.str_or("label", ""),
+        planned,
+        &spec,
+    )?;
+    let d = Arc::clone(&cx.d);
+    let tag = cx.s.tag.clone();
+    let session = cx.s.id.clone();
+    let parent = draft.parent.clone();
+    let rate = rps(cx, a);
+    let sent = Arc::new(AtomicI64::new(0));
+    // Why the run was stopped early (request cap or budget).
+    let capped: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let sink: TableSink = {
+        let d = Arc::clone(&d);
+        Arc::new(move |row: &TableRow| {
+            let x = record_row(&d, &tag, &parent, row);
+            jobs::add_row(
+                &d.state,
+                id,
+                &Row {
+                    words: row.words.join("/"),
+                    label: row.label.clone(),
+                    status: row.status,
+                    length: row.length,
+                    wc: row.word_count,
+                    lc: row.line_count,
+                    ttfb_us: row.ttfb_us,
+                    error: row.error.clone().unwrap_or_default(),
+                    exchange: x,
+                    extra: String::new(),
+                },
+            );
+        })
+    };
+    let check = {
+        let d = Arc::clone(&d);
+        let cancel = live.cancel.clone();
+        let (sent, capped) = (Arc::clone(&sent), Arc::clone(&capped));
+        let cx3 = cx.clone();
+        Arc::new(move |host: &str, _req: &[u8]| -> Result<(), String> {
+            if sent.fetch_add(1, Ordering::Relaxed) >= max {
+                let why = format!("stopped at max_requests {max}");
+                capped
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert(why.clone());
+                cancel.cancel();
+                return Err(why);
+            }
+            // The session's request budget (budget.requests) covers job requests too.
+            if let Err(e) = super::http::spend(&cx3, 1) {
+                capped
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert(format!("stopped: {}", e.message));
+                cancel.cancel();
+                return Err(e.message);
+            }
+            d.pacer.acquire_blocking(host, rate);
+            Ok(())
+        })
+    };
+    let cfg = RunConfig {
+        script,
+        request: request.into_bytes(),
+        endpoint,
+        base_input: a.str_or("base_input", ""),
+        on_table_add: Some(sink),
+        check_request: Some(check),
+        cancel: live.cancel.clone(),
+        extra_wordlists: vec![("payloads".to_owned(), Arc::from(payloads.join("\n")))],
+        ..RunConfig::default()
+    };
+    let rt = tokio::runtime::Handle::current();
+    let cancel = live.cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let out = kage_intruder::run(cfg, rt);
+        let n = sent.load(Ordering::Relaxed).min(max);
+        let stopped = capped.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (state, err) = match out {
+            _ if stopped.is_some() => ("done", stopped.unwrap_or_default()),
+            _ if cancel.is_cancelled() => ("cancelled", String::new()),
+            Ok(o) => match o.script_error {
+                Some(e) => ("failed", e.to_string()),
+                None => ("done", String::new()),
+            },
+            Err(e) => ("failed", e.to_string()),
+        };
+        finish(&d, id, &session, state, &err, json!({"sent": n}));
+    });
+    Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
+}
+
+/// Exchange ids a job targets: `ids`/`from` (comma lists) or recent in-scope exchanges of `host`.
+fn targets(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
+    let mut ids: Vec<String> = a.strings("ids");
+    if let Some(f) = a.str("from") {
+        ids.extend(
+            f.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    let mut out = Vec::new();
+    for i in ids {
+        out.push(
+            Handle::id_of(&i, Kind::Exchange)
+                .map_err(|e| CallError::usage(e.to_string()))?
+                .id,
+        );
+    }
+    if let Some(host) = a.str("host") {
+        let q = kage_proxy::PageQuery {
+            hosts: vec![host],
+            ..kage_proxy::PageQuery::default()
+        };
+        let limit = usize::try_from(a.i64_or("limit", 100)?.clamp(1, 1000)).unwrap_or(100);
+        let page =
+            cx.d.traffic
+                .list(&q, None, limit)
+                .map_err(crate::util::proxy_err)?;
+        out.extend(page.rows.into_iter().map(|m| m.id));
+    }
+    if out.is_empty() {
+        return Err(CallError::usage(
+            "pass exchanges: --from ID[,ID…], --ids [...] or --host H",
+        ));
+    }
+    out.dedup();
+    Ok(out)
+}
+
+/// Check scripts: `checks` names a .rhai file or a directory of them (relative to the project).
+fn check_scripts(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallError> {
+    if let Some(src) = a.str("source") {
+        return Ok(vec![("inline".to_owned(), src)]);
+    }
+    let p = a
+        .req_str("checks")
+        .map_err(|e| e.with_hint("--checks FILE.rhai|DIR (scripts defining fn check(ex))"))?;
+    let mut path = std::path::PathBuf::from(&p);
+    if path.is_relative() {
+        path =
+            cx.d.paths
+                .data
+                .parent()
+                .unwrap_or(&cx.d.paths.data)
+                .join(path);
+    }
+    let read = |f: &std::path::Path| {
+        std::fs::read_to_string(f).map_err(|e| CallError::usage(format!("{}: {e}", f.display())))
+    };
+    if path.is_dir() {
+        let mut files: Vec<_> = std::fs::read_dir(&path)
+            .map_err(|e| CallError::usage(format!("{}: {e}", path.display())))?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|f| f.extension().is_some_and(|x| x == "rhai"))
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .map(|f| {
+                Ok((
+                    f.file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    read(&f)?,
+                ))
+            })
+            .collect()
+    } else {
+        Ok(vec![(
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            read(&path)?,
+        )])
+    }
+}
+
+fn exec_opts(live: &Live) -> ExecOptions {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f2 = Arc::clone(&flag);
+    let c = live.cancel.clone();
+    let mut done = live.done.clone();
+    // Ends with the job either way (no task left waiting on a finished job).
+    tokio::spawn(async move {
+        tokio::select! {
+            () = c.cancelled() => f2.store(true, Ordering::Relaxed),
+            _ = done.wait_for(|d| *d) => {}
+        }
+    });
+    ExecOptions {
+        max_ops: 0,
+        timeout: None,
+        cancel: flag,
+    }
+}
+
+fn issue_of(v: &Value, check: &str, ex: &kage_proxy::ExchangeMeta, session: &str) -> NewIssue {
+    let s = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let title = if s("title").is_empty() {
+        format!("{check} finding")
+    } else {
+        s("title")
+    };
+    let rule = if s("rule").is_empty() {
+        check.to_owned()
+    } else {
+        s("rule")
+    };
+    NewIssue {
+        source: "active".to_owned(),
+        severity: if s("severity").is_empty() {
+            "medium".to_owned()
+        } else {
+            s("severity").to_ascii_lowercase()
+        },
+        confidence: s("confidence"),
+        host: ex.host.clone(),
+        url: if s("url").is_empty() {
+            ex.url.clone()
+        } else {
+            s("url")
+        },
+        exchange: if s("exchange").is_empty() {
+            ex.id.clone()
+        } else {
+            Handle::id_of(&s("exchange"), Kind::Exchange)
+                .map(|h| h.id)
+                .unwrap_or_default()
+        },
+        evidence: s("evidence"),
+        detail: s("detail"),
+        session: session.to_owned(),
+        dedup: format!("active|{rule}|{}|{}|{title}", ex.method, ex.url_template),
+        rule,
+        title,
+    }
+}
+
+fn start_scan(
+    cx: &Cx,
+    a: &Args<'_>,
+    ids: Vec<String>,
+    checks: Vec<(String, String)>,
+) -> Result<Value, CallError> {
+    let planned = (ids.len() * checks.len()) as i64;
+    let spec =
+        json!({"targets": ids.len(), "checks": checks.iter().map(|(n, _)| n).collect::<Vec<_>>()});
+    let (id, live) = cx.d.jobs.create(
+        &cx.d.state,
+        "scan",
+        &cx.s.id,
+        &a.str_or("label", ""),
+        planned,
+        &spec,
+    )?;
+    let opts = exec_opts(&live);
+    let cx2 = cx.clone();
+    tokio::task::spawn_blocking(move || {
+        let d = Arc::clone(&cx2.d);
+        let mut filed = 0;
+        let mut last_err = String::new();
+        'outer: for (name, src) in &checks {
+            for ex_id in &ids {
+                if live.cancel.is_cancelled() {
+                    break 'outer;
+                }
+                let Ok(meta) = d.traffic.meta(ex_id) else {
+                    continue;
+                };
+                let driver = format!(
+                    "{src}\n;let __r = check(history.get({ex_id:?})); if type_of(__r) == \"map\" {{ [__r] }} else if type_of(__r) == \"array\" {{ __r }} else {{ [] }}"
+                );
+                let mut state = kage_script::engine::SessionState::default();
+                let res = d
+                    .engine
+                    .exec(&mut state, cx2.clone(), &driver, &opts, Arc::new(|_| {}));
+                let (n_issues, err) = match res {
+                    Ok(Value::Array(found)) => {
+                        let mut n = 0;
+                        for f in &found {
+                            if let Ok(Some(iid)) =
+                                d.traffic.issue_add(&issue_of(f, name, &meta, &cx2.s.id))
+                            {
+                                n += 1;
+                                super::issues::announce(&d, iid);
+                            }
+                        }
+                        (n, String::new())
+                    }
+                    Ok(_) => (0, String::new()),
+                    Err(e) => (0, e.message),
+                };
+                filed += n_issues;
+                if !err.is_empty() {
+                    last_err.clone_from(&err);
+                }
+                jobs::add_row(
+                    &d.state,
+                    id,
+                    &Row {
+                        words: format!("{name} {ex_id}"),
+                        status: meta.status.into(),
+                        exchange: ex_id.clone(),
+                        error: err,
+                        extra: json!({"issues": n_issues}).to_string(),
+                        ..Row::default()
+                    },
+                );
+            }
+        }
+        let state = if live.cancel.is_cancelled() {
+            "cancelled"
+        } else {
+            "done"
+        };
+        finish(
+            &d,
+            id,
+            &cx2.s.id,
+            state,
+            &last_err,
+            json!({"issues": filed}),
+        );
+    });
+    Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
+}
+
+fn start_script(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
+    let src = a
+        .req_str("source")
+        .map_err(|e| e.with_hint("kage job start script --source @file.rhai"))?;
+    let (id, live) = cx.d.jobs.create(
+        &cx.d.state,
+        "script",
+        &cx.s.id,
+        &a.str_or("label", ""),
+        0,
+        &json!({"bytes": src.len()}),
+    )?;
+    let opts = exec_opts(&live);
+    let cx2 = cx.clone();
+    tokio::task::spawn_blocking(move || {
+        let d = Arc::clone(&cx2.d);
+        let prints = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let p2 = Arc::clone(&prints);
+        let print = Arc::new(move |line: String| {
+            let mut p = p2.lock().unwrap_or_else(|e| e.into_inner());
+            if p.len() < 1000 {
+                p.push(line);
+            }
+        });
+        let mut state = kage_script::engine::SessionState::default();
+        let res = d.engine.exec(&mut state, cx2.clone(), &src, &opts, print);
+        let prints = std::mem::take(&mut *prints.lock().unwrap_or_else(|e| e.into_inner()));
+        match res {
+            Ok(v) => finish(
+                &d,
+                id,
+                &cx2.s.id,
+                "done",
+                "",
+                json!({"value": v, "prints": prints}),
+            ),
+            Err(e) if e.exit == 8 => finish(
+                &d,
+                id,
+                &cx2.s.id,
+                "cancelled",
+                "",
+                json!({"prints": prints}),
+            ),
+            Err(e) => finish(
+                &d,
+                id,
+                &cx2.s.id,
+                "failed",
+                &e.message,
+                json!({"prints": prints, "hint": e.hint}),
+            ),
+        }
+    });
+    Ok(json!({"job": format!("kage://job/{id}"), "state": "running"}))
+}
+
+/// An authz identity: a persona key, or `none` (credentials stripped).
+fn identities(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
+    let mut out: Vec<String> = a.strings("personas");
+    for acc in a.strings("accounts") {
+        let p =
+            cx.d.vault
+                .account_get(&acc)
+                .map_err(super::vault::vault_err)?
+                .persona;
+        out.push(if p.is_empty() { acc } else { p });
+    }
+    if !a.bool("no_unauth")? && !out.iter().any(|p| p == "none") {
+        out.insert(0, "none".to_owned());
+    }
+    if out.len() < 2
+        && out.first().is_some_and(|p| p == "none")
+        && a.strings("personas").is_empty()
+        && a.strings("accounts").is_empty()
+    {
+        return Err(CallError::usage(
+            "pass --personas P1,P2 and/or --accounts A,B (\"none\" = unauthenticated is added)",
+        ));
+    }
+    Ok(out)
+}
+
+const CRED_HEADERS: &[&str] = &[
+    "cookie",
+    "authorization",
+    "x-api-key",
+    "x-auth-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+];
+
+fn start_authz(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
+    let ids = targets(cx, a)?;
+    let who = identities(cx, a)?;
+    let planned = (ids.len() * who.len()) as i64;
+    let (id, live) = cx.d.jobs.create(
+        &cx.d.state,
+        "authz",
+        &cx.s.id,
+        &a.str_or("label", ""),
+        planned,
+        &json!({"targets": ids.len(), "identities": who}),
+    )?;
+    let cx2 = cx.clone();
+    let rate = rps(cx, a);
+    tokio::spawn(async move {
+        let d = Arc::clone(&cx2.d);
+        let mut bypasses = 0;
+        'outer: for ex_id in &ids {
+            let Ok(meta) = d.traffic.meta(ex_id) else {
+                continue;
+            };
+            let draft = {
+                let cx3 = cx2.clone();
+                let v = json!({"from": ex_id});
+                tokio::task::spawn_blocking(move || build_draft(&cx3, &Args::new("authz", &v)))
+                    .await
+            };
+            let Ok(Ok(base)) = draft else { continue };
+            let had_creds = base
+                .headers
+                .iter()
+                .any(|(k, _)| CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
+            let mut none_same = false;
+            for ident in &who {
+                if live.cancel.is_cancelled() {
+                    break 'outer;
+                }
+                let mut dr = base.clone();
+                // Credentials of the recorded identity never leak into another identity's probe.
+                dr.headers
+                    .retain(|(k, _)| !CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
+                let persona = (ident != "none").then(|| ident.clone());
+                let res = send_draft(
+                    &cx2,
+                    dr,
+                    SendOpts {
+                        persona,
+                        mode: ReplayMode::Proxy,
+                        http: None,
+                        hooks: false,
+                        origin: kage_proxy::origin::AUTHZ.to_owned(),
+                        timeout: Duration::from_secs(30),
+                        rps: Some(rate),
+                    },
+                )
+                .await;
+                let (status, x, sim, err) = match res {
+                    Ok((r, _, _)) => {
+                        let cx3 = cx2.clone();
+                        let (a2, b2) = (ex_id.clone(), r.exchange_id.clone());
+                        let sim = tokio::task::spawn_blocking(move || diff_ids(&cx3, &a2, &b2))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .and_then(|v| v.get("similarity").and_then(Value::as_f64))
+                            .unwrap_or(0.0);
+                        (i64::from(r.status), r.exchange_id, sim, String::new())
+                    }
+                    Err(e) => (0, String::new(), 0.0, e.message),
+                };
+                let same = (200..300).contains(&status) && sim >= BYPASS_FROM;
+                let verdict = match status {
+                    401 | 403 => "denied",
+                    0 => "error",
+                    _ if same && ident == "none" => {
+                        none_same = true;
+                        if had_creds { "unauth-same" } else { "public" }
+                    }
+                    _ if same && none_same => "public",
+                    _ if same => "same",
+                    _ => "differs",
+                };
+                let finding = matches!(verdict, "same" | "unauth-same") && had_creds;
+                if finding {
+                    let title = if ident == "none" {
+                        format!(
+                            "Unauthenticated access: {} {}",
+                            meta.method, meta.url_template
+                        )
+                    } else {
+                        format!(
+                            "Authorization bypass: {ident} reads {} {}",
+                            meta.method, meta.url_template
+                        )
+                    };
+                    let issue = NewIssue {
+                        source: "authz".to_owned(),
+                        rule: "authz-matrix".to_owned(),
+                        severity: "high".to_owned(),
+                        confidence: "tentative".to_owned(),
+                        title,
+                        host: meta.host.clone(),
+                        url: meta.url.clone(),
+                        exchange: x.clone(),
+                        evidence: format!("similarity {sim:.3} to {} (owner), status {status}", Handle::exchange(ex_id)),
+                        detail: "The response as this identity matches the recorded owner's response (similarity ≥ 0.85). Confirm the data really belongs to the owner before reporting.".to_owned(),
+                        session: cx2.s.id.clone(),
+                        dedup: format!("authz|{ident}|{}|{}", meta.method, meta.url_template),
+                    };
+                    if let Ok(Some(iid)) = d.traffic.issue_add(&issue) {
+                        bypasses += 1;
+                        super::issues::announce(&d, iid);
+                    }
+                }
+                let d2 = Arc::clone(&d);
+                let row = Row {
+                    words: format!("{ex_id} as {ident}"),
+                    label: verdict.to_owned(),
+                    status,
+                    error: err,
+                    exchange: x,
+                    extra: json!({"identity": ident, "owner": ex_id, "similarity": (sim * 1000.0).round() / 1000.0, "verdict": verdict}).to_string(),
+                    ..Row::default()
+                };
+                let _ =
+                    tokio::task::spawn_blocking(move || jobs::add_row(&d2.state, id, &row)).await;
+            }
+        }
+        let state = if live.cancel.is_cancelled() {
+            "cancelled"
+        } else {
+            "done"
+        };
+        let d2 = Arc::clone(&d);
+        let sid = cx2.s.id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            finish(&d2, id, &sid, state, "", json!({"findings": bypasses}))
+        })
+        .await;
+    });
+    Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
+}
+
+/// Waits ≤ `secs` for a job; `{pending: true}` when it is still running.
+async fn wait(cx: &Cx, id: i64, secs: u64) -> Result<Value, CallError> {
+    if let Some(mut live) = cx.d.jobs.live(id) {
+        let _ = tokio::time::timeout(Duration::from_secs(secs), live.done.wait_for(|d| *d)).await;
+    }
+    let mut v =
+        jobs::get(&cx.d.state, id)?.ok_or_else(|| CallError::not_found(format!("no job {id}")))?;
+    if v["state"] == "running" {
+        v["pending"] = json!(true);
+    } else if let Ok(r) = jobs::ranked(&cx.d.state, id) {
+        v["rows"] = json!(r.len());
+        v["anomalies"] = json!(r.iter().filter(|x| x.anomaly >= ANOMALY_AT).count());
+    }
+    Ok(v)
+}
+
+pub(super) fn register(r: &mut Registry<Cx>) {
+    r.register(
+        FnDesc::new("job.start", Effect::Sends)
+            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active Rhai checks `fn check(ex)` returning issue maps {title, severity, evidence, detail}; --checks FILE|DIR on --from IDs or --host), script (--source, no op/time budget; prints kept), authz (the authorization matrix; see authz.matrix). Ends with a `job-done` event.")
+            .arg("kind", "string", "intruder, scan, script or authz")
+            .returns("map")
+            .opts(&[
+                ("from", "string", "exchange id(s), comma-separated"),
+                ("ids", "array", "exchange ids"),
+                ("host", "string", "scan/authz: recent exchanges of this host"),
+                ("limit", "int", "with host: exchanges (default 100)"),
+                ("marker", "string", "intruder: request text replaced by each payload"),
+                ("payloads", "array", "intruder: payloads (@file: one per line)"),
+                ("script", "string", "intruder: Turbo Intruder Rhai script"),
+                ("example", "string", "intruder: bundled example script name"),
+                ("concurrency", "int", "intruder: connections (default 5)"),
+                ("max_requests", "int", "intruder: request cap (default 10000)"),
+                ("rps", "float", "requests per second per host (default pacer.rps)"),
+                ("url", "string", "intruder: target URL instead of --from"),
+                ("method", "string", "intruder: method"),
+                ("body", "string", "intruder: body"),
+                ("set_header", "array", "intruder: `Name: value` headers to set"),
+                ("raw", "string", "intruder: raw HTTP/1 request (with --url as endpoint)"),
+                ("checks", "path", "scan: .rhai file or directory"),
+                ("source", "string", "script: Rhai source; scan: one inline check"),
+                ("personas", "array", "authz: persona keys"),
+                ("accounts", "array", "authz: accounts (their linked persona)"),
+                ("no_unauth", "bool", "authz: skip the unauthenticated column"),
+                ("label", "string", "label"),
+            ]),
+        |cx: Cx, v| async move {
+            let a = Args::new("job.start", &v);
+            let kind = a.req_str("kind")?;
+            match kind.as_str() {
+                "intruder" => {
+                    let cx2 = cx.clone();
+                    let v2 = v.clone();
+                    // Drafts read the store: build on the blocking pool, start from the runtime.
+                    let draft = tokio::task::spawn_blocking(move || build_draft(&cx2, &Args::new("job.start", &v2)))
+                        .await
+                        .map_err(|e| CallError::runtime(e.to_string()))??;
+                    let mut v3 = v.clone();
+                    v3["req"] = json!({"method": draft.method, "url": draft.url, "headers": draft.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(), "body": draft.body, "parent": draft.parent});
+                    if let Some(raw) = draft.raw {
+                        v3["req"]["raw"] = json!(raw);
+                    }
+                    if let Some(m) = v3.as_object_mut() {
+                        for k in ["from", "method", "body", "set_header", "del_header", "path", "url"] {
+                            m.remove(k);
+                        }
+                    }
+                    start_intruder(&cx, &Args::new("job.start", &v3))
+                }
+                "scan" => {
+                    let cx2 = cx.clone();
+                    let v2 = v.clone();
+                    let (ids, checks) = tokio::task::spawn_blocking(move || -> Result<_, CallError> {
+                        let a = Args::new("job.start", &v2);
+                        Ok((targets(&cx2, &a)?, check_scripts(&cx2, &a)?))
+                    })
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))??;
+                    start_scan(&cx, &a, ids, checks)
+                }
+                "script" => start_script(&cx, &a),
+                "authz" => {
+                    let cx2 = cx.clone();
+                    let v2 = v.clone();
+                    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Vec<String>), CallError> {
+                        let a = Args::new("job.start", &v2);
+                        Ok((targets(&cx2, &a)?, identities(&cx2, &a)?))
+                    })
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))??;
+                    let mut v3 = v.clone();
+                    v3["ids"] = json!(res.0);
+                    v3["personas"] = json!(res.1);
+                    v3["no_unauth"] = json!(true);
+                    if let Some(m) = v3.as_object_mut() {
+                        m.remove("from");
+                        m.remove("host");
+                        m.remove("accounts");
+                    }
+                    start_authz_resolved(&cx, &v3)
+                }
+                o => Err(CallError::usage(format!("job kind must be intruder, scan, script or authz, got {o:?}"))),
+            }
+        },
+    );
+    r.register(
+        FnDesc::new("job.ls", Effect::Reads)
+            .doc("Jobs, newest first.")
+            .returns("map")
+            .opts(&[("limit", "int", "rows (default 20)")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("job.ls", &v);
+            Ok(json!({"items": jobs::list(&cx.d.state, usize::try_from(a.i64_or("limit", 20)?.clamp(1, 500)).unwrap_or(20))?}))
+        },
+    );
+    r.register(
+        FnDesc::new("job.show", Effect::Reads)
+            .doc("A job: state, progress, error, result, row and anomaly counts and its top 5 anomalies.")
+            .arg("job", "string", "job id or kage://job/ handle")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            let a = Args::new("job.show", &v);
+            let id = job_id(&a.req_str("job")?)?;
+            let mut out = jobs::get(&cx.d.state, id)?.ok_or_else(|| CallError::not_found(format!("no job {id}")))?;
+            let mut r = jobs::ranked(&cx.d.state, id)?;
+            out["rows"] = json!(r.len());
+            out["anomalies"] = json!(r.iter().filter(|x| x.anomaly >= ANOMALY_AT).count());
+            r.sort_by(|x, y| y.anomaly.total_cmp(&x.anomaly));
+            out["top"] = Value::Array(r.iter().take(5).filter(|x| x.anomaly > 0.0).map(jobs::ranked_json).collect());
+            Ok(out)
+        },
+    );
+    r.register(
+        FnDesc::new("job.rows", Effect::Reads)
+            .doc("A job's result rows without bodies (payload words, status, length, word count, time, anomaly score, recorded exchange `x`). Sort by anomaly to see outliers first.")
+            .arg("job", "string", "job id or handle")
+            .returns("map")
+            .opts(&[
+                ("sort", "string", "n (default), anomaly, status, len, time"),
+                ("limit", "int", "rows (default 50)"),
+                ("offset", "int", "skip rows"),
+                ("status", "int", "only this status"),
+                ("min_anomaly", "float", "only rows scoring at least this"),
+            ]),
+        |cx: Cx, v| async move {
+            let a = Args::new("job.rows", &v);
+            let id = job_id(&a.req_str("job")?)?;
+            let mut r = jobs::ranked(&cx.d.state, id)?;
+            let total = r.len();
+            if let Some(s) = a.i64("status")? {
+                r.retain(|x| x.row.status == s);
+            }
+            if let Some(m) = a.get("min_anomaly").and_then(Value::as_f64) {
+                r.retain(|x| x.anomaly >= m);
+            }
+            match a.str_or("sort", "n").as_str() {
+                "anomaly" => r.sort_by(|x, y| y.anomaly.total_cmp(&x.anomaly).then(x.n.cmp(&y.n))),
+                "status" => r.sort_by_key(|x| (x.row.status, x.n)),
+                "len" | "length" => r.sort_by_key(|x| (std::cmp::Reverse(x.row.length), x.n)),
+                "time" => r.sort_by_key(|x| (std::cmp::Reverse(x.row.ttfb_us), x.n)),
+                "n" => {}
+                o => return Err(CallError::usage(format!("sort must be n, anomaly, status, len or time, got {o:?}"))),
+            }
+            let offset = usize::try_from(a.i64_or("offset", 0)?.max(0)).unwrap_or(0);
+            let limit = usize::try_from(a.i64_or("limit", 50)?.clamp(1, 5000)).unwrap_or(50);
+            let matched = r.len();
+            let items: Vec<Value> = r.iter().skip(offset).take(limit).map(jobs::ranked_json).collect();
+            let shown = items.len();
+            Ok(json!({"items": items, "meta": {"total": total, "matched": matched, "offset": offset, "shown": shown}}))
+        },
+    );
+    r.register(
+        FnDesc::new("job.wait", Effect::Reads)
+            .doc("Waits up to `timeout` seconds (≤ 55, default 50) for a job to end; still running → {pending: true} (CLI exit 5: wait again).")
+            .arg("job", "string", "job id or handle")
+            .returns("map")
+            .opts(&[("timeout", "int", "seconds (default 50)")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("job.wait", &v);
+            let id = job_id(&a.req_str("job")?)?;
+            let secs = u64::try_from(a.i64_or("timeout", 50)?.clamp(0, 55)).unwrap_or(50);
+            wait(&cx, id, secs).await
+        },
+    );
+    r.register(
+        FnDesc::new("job.cancel", Effect::Mutates)
+            .doc("Cancels a running job (rows so far are kept).")
+            .arg("job", "string", "job id or handle")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            let a = Args::new("job.cancel", &v);
+            let id = job_id(&a.req_str("job")?)?;
+            let live =
+                cx.d.jobs
+                    .live(id)
+                    .ok_or_else(|| CallError::not_found(format!("job {id} is not running")))?;
+            live.cancel.cancel();
+            wait(&cx, id, 10).await
+        },
+    );
+    r.register(
+        FnDesc::new("authz.matrix", Effect::Sends)
+            .doc("The authorization matrix: replays each exchange as every identity (personas, accounts' personas, and `none` = credentials stripped) and compares each response with the recorded owner's. Verdicts: denied (401/403), same (2xx and similarity ≥ 0.85: a likely bypass, filed as an issue), unauth-same, public (anonymous gets it too), differs, error. Runs as a job; waits up to `wait` seconds for it.")
+            .returns("map")
+            .opts(&[
+                ("from", "string", "owner exchange id(s), comma-separated"),
+                ("ids", "array", "owner exchange ids"),
+                ("host", "string", "recent exchanges of this host"),
+                ("limit", "int", "with host: exchanges (default 100)"),
+                ("personas", "array", "persona keys"),
+                ("accounts", "array", "accounts (their linked persona, else a persona of the same name)"),
+                ("no_unauth", "bool", "skip the unauthenticated column"),
+                ("rps", "float", "requests per second per host"),
+                ("wait", "int", "seconds to wait for the result (default 50, ≤ 55)"),
+            ]),
+        |cx: Cx, v| async move {
+            let a = Args::new("authz.matrix", &v);
+            let secs = u64::try_from(a.i64_or("wait", 50)?.clamp(0, 55)).unwrap_or(50);
+            let cx2 = cx.clone();
+            let v2 = v.clone();
+            let (ids, who) = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Vec<String>), CallError> {
+                let a = Args::new("authz.matrix", &v2);
+                Ok((targets(&cx2, &a)?, identities(&cx2, &a)?))
+            })
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))??;
+            let mut v3 = v.clone();
+            v3["ids"] = json!(ids);
+            v3["personas"] = json!(who);
+            v3["no_unauth"] = json!(true);
+            if let Some(m) = v3.as_object_mut() {
+                m.remove("from");
+                m.remove("host");
+                m.remove("accounts");
+            }
+            let started = start_authz_resolved(&cx, &v3)?;
+            let id = job_id(started["job"].as_str().unwrap_or_default())?;
+            let mut out = wait(&cx, id, secs).await?;
+            if out.get("pending").is_none() {
+                let rows = jobs::ranked(&cx.d.state, id)?;
+                out["matrix"] = rows
+                    .iter()
+                    .map(|r| {
+                        let mut e: Value = serde_json::from_str(&r.row.extra).unwrap_or_else(|_| json!({}));
+                        e["status"] = json!(r.row.status);
+                        e["x"] = json!(r.row.exchange);
+                        e
+                    })
+                    .collect();
+            }
+            Ok(out)
+        },
+    );
+}
+
+fn start_authz_resolved(cx: &Cx, v: &Value) -> Result<Value, CallError> {
+    start_authz(cx, &Args::new("job.start", v))
+}

@@ -1,0 +1,167 @@
+// Versioned kaged API. Domain growth goes through `Call` and the function registry, not new
+// RPCs.
+syntax = "proto3";
+
+package kage.v1;
+
+service Kage {
+  rpc OpenSession(OpenSessionReq) returns (Session);
+  rpc CloseSession(SessionRef) returns (CloseResp);
+  rpc ListSessions(Empty) returns (SessionList);
+  // Registry function + JSON args → JSON result.
+  rpc Call(CallReq) returns (CallResp);
+  // Rhai source → print | result | error.
+  rpc Exec(ExecReq) returns (stream ExecEvent);
+  rpc Ref(RefReq) returns (RefResp);
+  // Persisted events from `since_seq` on, then live ones.
+  rpc Watch(WatchReq) returns (stream Event);
+  // Plaintext range of a stored body in chunks of at most 1 MiB.
+  rpc ReadBlob(BlobReq) returns (stream Chunk);
+  rpc Status(Empty) returns (StatusResp);
+}
+
+message Empty {}
+
+message OpenSessionReq {
+  // Attribution key: `omp:<PI_SESSION_ID>`, `tty:<ppid>`, a handle, or a user-chosen key.
+  string key = 1;
+  // Parent session handle; the child inherits its scope view and personas.
+  string parent = 2;
+  string name = 3;
+  // Scope view: "in" (default) or "all".
+  string scope = 4;
+  // Read-only session: only `reads` functions may run.
+  bool ro = 5;
+  // Return the live session of `key` when there is one instead of opening a second.
+  bool reuse = 6;
+}
+
+message Session {
+  string handle = 1;
+  string id = 2;
+  string tag = 3;
+  string key = 4;
+  string name = 5;
+  string parent = 6;
+  string scope = 7;
+  int64 created_at = 8;
+  int64 expires_at = 9;
+  bool ro = 10;
+  // Whether this call opened the session.
+  bool created = 11;
+  map<string, string> settings = 12;
+}
+
+message SessionRef {
+  // Handle, id or key.
+  string session = 1;
+}
+
+message CloseResp {
+  bool closed = 1;
+}
+
+message SessionList {
+  repeated Session sessions = 1;
+}
+
+message CallReq {
+  string session = 1;
+  string fn = 2;
+  string args_json = 3;
+}
+
+message CallResp {
+  string result_json = 1;
+}
+
+message ExecReq {
+  string session = 1;
+  string source = 2;
+  // 0 = default.
+  uint64 max_ops = 3;
+  // 0 = default.
+  uint32 timeout_secs = 4;
+  bool reset = 5;
+}
+
+message ExecEvent {
+  oneof ev {
+    string print = 1;
+    string result_json = 2;
+    KageError error = 3;
+  }
+}
+
+message KageError {
+  string code = 1;
+  string message = 2;
+  string hint = 3;
+  uint32 exit = 4;
+}
+
+message RefReq {
+  string query = 1;
+  uint32 limit = 2;
+  bool dump = 3;
+}
+
+message RefResp {
+  string text = 1;
+}
+
+message WatchReq {
+  string session = 1;
+  int64 since_seq = 2;
+  repeated string types = 3;
+  // "in" (default) or "all".
+  string scope = 4;
+  // Add coalesced exchange `batch` lines (at most one per 10 s).
+  bool exchanges = 5;
+}
+
+message Event {
+  int64 seq = 1;
+  string kind = 2;
+  // `KAGE-EVENT <kind> …` line.
+  string line = 3;
+  string json = 4;
+  int64 ts = 5;
+}
+
+message BlobReq {
+  // Exchange id or handle.
+  string exchange = 1;
+  // "req" or "resp".
+  string part = 2;
+  // Undo the response Content-Encoding.
+  bool decoded = 3;
+  uint64 offset = 4;
+  // 0 = to the end.
+  uint64 len = 5;
+  // Return a `BlobRef` (same-host fast path) instead of the bytes when the body is spilled.
+  bool want_ref = 6;
+}
+
+message Chunk {
+  bytes data = 1;
+  uint64 offset = 2;
+  uint64 total = 3;
+  BlobRef ref = 4;
+}
+
+// Same-host fast path: the client opens the compressed file itself, decompresses, skips to
+// `offset` and content-decodes. This saves one socket copy; it is not zero-copy.
+message BlobRef {
+  string path = 1;
+  string compression = 2;
+  string content_encoding = 3;
+  uint64 offset = 4;
+  uint64 len = 5;
+  uint64 plaintext_size = 6;
+  bytes sha256 = 7;
+}
+
+message StatusResp {
+  string json = 1;
+}

@@ -1,0 +1,672 @@
+//! `browser.*`: ShardX browser profiles routed through the capture proxy with their own source
+//! tag (`profile-<name>`), Kage's CA trusted by SPKI, and a WebAuthn virtual authenticator
+//! synced with the vault passkeys of the profile's account.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kage_browser::webauthn::{self, VaultSync, VirtualCredential};
+use kage_browser::{Engine, Running, StartOptions};
+use kage_script::{Args, CallError, Effect, FnDesc, Registry};
+use kage_vault::passkey::{Alg, NewPasskey};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+
+use crate::daemon::{Cx, Daemon};
+use crate::state::db_err;
+use crate::util::now;
+
+fn browser_err(e: kage_browser::Error) -> CallError {
+    let hint = match &e {
+        kage_browser::Error::Engine(m) if m.contains("install") || m.contains("download") => {
+            "kage browser engine install"
+        }
+        kage_browser::Error::Transport(_) => "the browser exited: kage browser start NAME",
+        _ => "",
+    };
+    CallError::runtime(e.to_string()).with_hint(hint)
+}
+
+/// The project's engine (created on first use).
+async fn engine(d: &Daemon) -> Result<&Engine, CallError> {
+    d.browser
+        .get_or_try_init(|| async {
+            Engine::new(
+                d.paths.data.join("_browser").join("profiles"),
+                &d.config.get().browser.engine,
+            )
+            .map_err(browser_err)
+        })
+        .await
+}
+
+#[derive(Debug, Clone)]
+struct Profile {
+    name: String,
+    shardx_id: String,
+    account: String,
+    tag: String,
+    headless: bool,
+    template: String,
+    created: i64,
+}
+
+fn profile(d: &Daemon, name: &str) -> Result<Profile, CallError> {
+    d.state
+        .conn()
+        .query_row("SELECT name,shardx_id,account,tag,headless,template,created FROM profiles WHERE name=?", params![name], |r| {
+            Ok(Profile {
+                name: r.get(0)?,
+                shardx_id: r.get(1)?,
+                account: r.get(2)?,
+                tag: r.get(3)?,
+                headless: r.get::<_, i64>(4)? != 0,
+                template: r.get(5)?,
+                created: r.get(6)?,
+            })
+        })
+        .optional()
+        .map_err(db_err)?
+        .ok_or_else(|| CallError::not_found(format!("no browser profile {name:?}")).with_hint("kage browser ls / kage browser new NAME"))
+}
+
+fn valid_name(n: &str) -> Result<(), CallError> {
+    if n.is_empty()
+        || n.len() > 64
+        || !n
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(CallError::usage(
+            "profile names use letters, digits, - _ . (≤ 64)",
+        ));
+    }
+    Ok(())
+}
+
+fn running(d: &Daemon, name: &str) -> Option<Arc<Running>> {
+    d.browsers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .cloned()
+        .filter(|r| r.alive())
+}
+
+/// Vault passkeys of an account the virtual authenticator can carry (ES256 only).
+fn account_creds(d: &Daemon, account: &str) -> Vec<VirtualCredential> {
+    if account.is_empty() {
+        return Vec::new();
+    }
+    d.vault
+        .passkey_ls(Some(account), None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.alg == Alg::Es256.cose())
+        .map(|p| VirtualCredential {
+            credential_id: p.credential_id,
+            rp_id: p.rp_id,
+            user_handle: p.user_handle,
+            user_name: p.user_name,
+            private_key_pkcs8: p.private_key_pkcs8,
+            sign_count: p.sign_count.unwrap_or(0),
+            resident: p.discoverable,
+            be: p.be,
+            bs: p.bs,
+        })
+        .collect()
+}
+
+/// Writes an authenticator event back to the vault.
+fn sync_vault(d: &Daemon, account: &str, profile: &str, s: VaultSync) {
+    match s {
+        VaultSync::Added(c) => {
+            if account.is_empty()
+                || matches!(d.vault.passkey_by_credential(&c.credential_id), Ok(Some(_)))
+            {
+                return;
+            }
+            let r = d.vault.passkey_new(&NewPasskey {
+                account: account.to_owned(),
+                rp_id: c.rp_id.clone(),
+                alg: Alg::Es256,
+                credential_id: c.credential_id,
+                user_handle: c.user_handle,
+                user_name: c.user_name,
+                sign_count: Some(c.sign_count),
+                private_key_pkcs8: Some(c.private_key_pkcs8),
+                discoverable: c.resident,
+                be: c.be,
+                bs: c.bs,
+                origin: "browser".to_owned(),
+                ..NewPasskey::default()
+            });
+            if let Ok(p) = r {
+                d.events.emit(
+                    "passkey",
+                    "",
+                    &format!("kage://acct/{account}/passkey/{} registered in browser profile {profile} rp={}", p.id, p.rp_id),
+                    json!({"account": account, "passkey": p.id, "rp": p.rp_id, "profile": profile}),
+                );
+            }
+        }
+        VaultSync::Counter {
+            credential_id,
+            sign_count,
+        } => {
+            if let Ok(Some(mut p)) = d.vault.passkey_by_credential(&credential_id)
+                && p.sign_count.is_some_and(|c| c < sign_count)
+            {
+                p.sign_count = Some(sign_count);
+                p.last_used = Some(now());
+                let _ = d.vault.passkey_update(&p);
+            }
+        }
+        VaultSync::Deleted { .. } => {}
+    }
+}
+
+/// Arms every page target (existing and new) with a virtual authenticator carrying the
+/// account's passkeys, and syncs authenticator events back to the vault.
+fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) {
+    let (d, name, account, run) = (
+        Arc::clone(d),
+        name.to_owned(),
+        account.to_owned(),
+        Arc::clone(run),
+    );
+    tokio::spawn(async move {
+        let mut ev = run.cdp.subscribe();
+        let mut armed: HashSet<String> = HashSet::new();
+        let arm = |target: String, armed: &mut HashSet<String>| {
+            let fresh = armed.insert(target.clone());
+            let (d, run, account) = (Arc::clone(&d), Arc::clone(&run), account.clone());
+            async move {
+                if !fresh {
+                    return;
+                }
+                let Ok(sid) = run.attach(&target).await else {
+                    return;
+                };
+                let d2 = Arc::clone(&d);
+                let acc = account.clone();
+                let creds = tokio::task::spawn_blocking(move || account_creds(&d2, &acc))
+                    .await
+                    .unwrap_or_default();
+                if let Err(e) = webauthn::install(&run, &sid, &creds).await {
+                    tracing::debug!("webauthn on {target}: {e}");
+                }
+                let _ = run
+                    .call(Some(&sid), "Runtime.runIfWaitingForDebugger", json!({}))
+                    .await;
+            }
+        };
+        let _ = run
+            .call(None, "Target.setDiscoverTargets", json!({"discover": true}))
+            .await;
+        if let Ok(pages) = run.pages().await {
+            for (t, _) in pages {
+                arm(t, &mut armed).await;
+            }
+        }
+        loop {
+            let e = match ev.recv().await {
+                Ok(e) => e,
+                // A slow arm() let events pile up: skip them, the browser still runs.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if e.method == "Target.targetCreated" && e.params["targetInfo"]["type"] == "page" {
+                let t = e.params["targetInfo"]["targetId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                arm(t, &mut armed).await;
+            } else if let Some(s) = webauthn::sync_of(&e) {
+                let (d2, acc, n) = (Arc::clone(&d), account.clone(), name.clone());
+                let _ = tokio::task::spawn_blocking(move || sync_vault(&d2, &acc, &n, s)).await;
+            }
+        }
+        // Forget it only if the map still holds this browser (a restart may have replaced it).
+        let ours = {
+            let mut m = d.browsers.lock().unwrap_or_else(|e| e.into_inner());
+            let same = m.get(&name).is_some_and(|r| Arc::ptr_eq(r, &run));
+            if same {
+                m.remove(&name);
+            }
+            same
+        };
+        if ours {
+            d.events.emit(
+                "browser",
+                "",
+                &format!("profile {name} exited"),
+                json!({"profile": name, "state": "exited"}),
+            );
+        }
+    });
+}
+
+/// Starts a profile (no-op when it runs).
+async fn start(
+    cx: &Cx,
+    name: &str,
+    headed: Option<bool>,
+    geo_auto: bool,
+    widevine: bool,
+) -> Result<Arc<Running>, CallError> {
+    if let Some(r) = running(&cx.d, name) {
+        return Ok(r);
+    }
+    let p = profile(&cx.d, name)?;
+    // Each profile is a whole browser (~200-300 MB): a session may cap how many run.
+    if let Some(max) =
+        cx.s.setting("browser.max_running")
+            .and_then(|v| v.parse::<usize>().ok())
+    {
+        let live =
+            cx.d.browsers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .filter(|r| r.alive())
+                .count();
+        if live >= max {
+            return Err(CallError::budget(format!(
+                "{live} browser profiles run (browser.max_running={max})"
+            ))
+            .with_hint("kage browser stop NAME, or kage session set browser.max_running=N"));
+        }
+    }
+    let eng = engine(&cx.d).await?;
+    let addr = cx.d.traffic.proxy_addr();
+    let addr = addr.trim_start_matches("http://");
+    let ca = std::fs::read_to_string(cx.d.traffic.ca_cert_path()).ok();
+    let run = eng
+        .start(
+            &p.shardx_id,
+            StartOptions {
+                proxy: Some(format!("http://k:{}@{addr}", p.tag)),
+                headless: headed.map_or(p.headless, |h| !h),
+                ca_pem: ca,
+                geo_auto,
+                widevine,
+                extra_args: Vec::new(),
+            },
+        )
+        .await
+        .map_err(browser_err)?;
+    let run = Arc::new(run);
+    cx.d.browsers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(name.to_owned(), Arc::clone(&run));
+    spawn_bridge(&cx.d, name, &p.account, &run);
+    cx.d.events.emit(
+        "browser",
+        &cx.s.id,
+        &format!("profile {name} started pid={} tag={}", run.pid, p.tag),
+        json!({"profile": name, "state": "running", "pid": run.pid}),
+    );
+    Ok(run)
+}
+
+/// A running profile, for reads (never starts one).
+fn need_running(cx: &Cx, a: &Args<'_>) -> Result<(String, Arc<Running>), CallError> {
+    let name = a.req_str("name")?;
+    let r = running(&cx.d, &name).ok_or_else(|| {
+        CallError::not_found(format!("browser profile {name} is not running"))
+            .with_hint(format!("kage browser start {name}"))
+    })?;
+    Ok((name, r))
+}
+
+async fn need(cx: &Cx, a: &Args<'_>) -> Result<(String, Arc<Running>), CallError> {
+    let name = a.req_str("name")?;
+    let r = start(cx, &name, None, false, false).await?;
+    Ok((name, r))
+}
+
+/// Stops every running profile (daemon shutdown).
+pub(crate) async fn stop_all(d: &Daemon) {
+    let all: Vec<Arc<Running>> = d
+        .browsers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .map(|(_, r)| r)
+        .collect();
+    for r in all {
+        let _ = r.stop().await;
+    }
+}
+
+/// The HTML of a running profile's page (captcha detection).
+pub(crate) async fn page_html(cx: &Cx, name: &str) -> Result<(String, String), CallError> {
+    let r = running(&cx.d, name)
+        .ok_or_else(|| CallError::not_found(format!("browser profile {name} is not running")))?;
+    let html = r.html().await.map_err(browser_err)?;
+    let url = r
+        .eval("location.href")
+        .await
+        .map_err(browser_err)?
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    Ok((html, url))
+}
+
+pub(super) fn register(r: &mut Registry<Cx>) {
+    r.register(
+        FnDesc::new("browser.new", Effect::Mutates)
+            .doc("Creates a browser profile (a ShardX fingerprint from `template`, random when unset). Its traffic goes through the capture proxy tagged `profile-<name>` (kage ls --tag profile-<name>); linked to an account, its virtual authenticator carries the account's passkeys.")
+            .arg("name", "string", "profile name")
+            .returns("map")
+            .opts(&[("account", "string", "account to link"), ("template", "string", "fingerprint template id (kage browser templates)"), ("headed", "bool", "show a window by default")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.new", &v);
+            let name = a.req_str("name")?;
+            valid_name(&name)?;
+            if profile(&cx.d, &name).is_ok() {
+                return Err(CallError::new("exists", format!("profile {name} exists"), 2));
+            }
+            let template = a.str("template");
+            let id = engine(&cx.d).await?.create(template.as_deref()).await.map_err(browser_err)?;
+            let account = a.str_or("account", "");
+            let tag = format!("profile-{name}");
+            cx.d.state
+                .conn()
+                .execute(
+                    "INSERT INTO profiles(name,shardx_id,account,tag,headless,template,created) VALUES(?,?,?,?,?,?,?)",
+                    params![name, id, account, tag, i64::from(!a.bool("headed")?), template.unwrap_or_default(), now()],
+                )
+                .map_err(db_err)?;
+            if !account.is_empty() {
+                let vault = Arc::clone(&cx.d.vault);
+                let (acc, n) = (account.clone(), name.clone());
+                tokio::task::spawn_blocking(move || vault.account_set(&acc, &kage_vault::AccountPatch { browser_profile: Some(n), ..kage_vault::AccountPatch::default() }))
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))?
+                    .map_err(super::vault::vault_err)?;
+            }
+            Ok(json!({"name": name, "h": format!("kage://profile/{name}"), "tag": tag, "account": account, "shardx_id": id}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.profile", Effect::Reads)
+            .doc("A handle on a browser profile for scripts: p.start(), p.open(url), p.js(code), p.cookies(), p.set_cookies(arr), p.storage(origin), p.screenshot(), p.cdp(method, params), p.stop().")
+            .arg("name", "string", "profile name")
+            .returns("Profile")
+            .example(r#"let p = browser.profile("alice"); p.open("https://t.com/login"); p.js("document.title")"#),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.profile", &v);
+            let p = profile(&cx.d, &a.req_str("name")?)?;
+            Ok(json!({"name": p.name, "account": p.account, "tag": p.tag}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.ls", Effect::Reads).doc("Browser profiles and whether each runs.").returns("map"),
+        |cx: Cx, _v| async move {
+            let rows: Vec<Profile> = {
+                let c = cx.d.state.conn();
+                let mut st = c.prepare("SELECT name,shardx_id,account,tag,headless,template,created FROM profiles ORDER BY name").map_err(db_err)?;
+                st.query_map([], |r| {
+                    Ok(Profile {
+                        name: r.get(0)?,
+                        shardx_id: r.get(1)?,
+                        account: r.get(2)?,
+                        tag: r.get(3)?,
+                        headless: r.get::<_, i64>(4)? != 0,
+                        template: r.get(5)?,
+                        created: r.get(6)?,
+                    })
+                })
+                .map_err(db_err)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(db_err)?
+            };
+            let items: Vec<Value> = rows
+                .iter()
+                .map(|p| {
+                    let run = running(&cx.d, &p.name);
+                    json!({"name": p.name, "state": if run.is_some() { "running" } else { "stopped" }, "pid": run.map(|r| r.pid), "account": p.account, "tag": p.tag, "headless": p.headless, "template": p.template, "created": p.created})
+                })
+                .collect();
+            Ok(json!({"items": items}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.start", Effect::Mutates)
+            .doc("Starts a profile (headless unless created headed or `headed`), through the capture proxy, QUIC off, WebRTC blocked, Kage CA trusted. Pages get a virtual authenticator with the account's passkeys.")
+            .arg("name", "string", "profile name")
+            .returns("map")
+            .opts(&[("headed", "bool", "show a window"), ("geo_auto", "bool", "resolve \"auto\" timezone/locale by a direct geo lookup"), ("widevine", "bool", "add the cached Widevine CDM")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.start", &v);
+            let name = a.req_str("name")?;
+            let headed = a.get("headed").map(|_| a.bool("headed")).transpose()?;
+            let r = start(&cx, &name, headed, a.bool("geo_auto")?, a.bool("widevine")?).await?;
+            Ok(json!({"name": name, "state": "running", "pid": r.pid}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.stop", Effect::Mutates)
+            .doc("Stops a running profile (its state stays on disk).")
+            .arg("name", "string", "profile name")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.stop", &v);
+            let name = a.req_str("name")?;
+            let r =
+                cx.d.browsers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&name);
+            match r {
+                Some(r) => {
+                    r.stop().await.map_err(browser_err)?;
+                    Ok(json!({"name": name, "state": "stopped"}))
+                }
+                None => Ok(json!({"name": name, "state": "stopped", "note": "was not running"})),
+            }
+        },
+    );
+    r.register(
+        FnDesc::new("browser.rm", Effect::Mutates)
+            .doc("Stops and deletes a profile with all its browser state.")
+            .arg("name", "string", "profile name")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.rm", &v);
+            let name = a.req_str("name")?;
+            let p = profile(&cx.d, &name)?;
+            let r =
+                cx.d.browsers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&name);
+            if let Some(r) = r {
+                r.stop().await.map_err(browser_err)?;
+            }
+            engine(&cx.d)
+                .await?
+                .delete(&p.shardx_id)
+                .map_err(browser_err)?;
+            cx.d.state
+                .conn()
+                .execute("DELETE FROM profiles WHERE name=?", params![name])
+                .map_err(db_err)?;
+            Ok(json!({"removed": name}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.open", Effect::Sends)
+            .doc("Navigates the profile's page (starting the profile if needed) and waits for its load event; returns the final URL and title. The traffic is recorded with tag profile-<name>.")
+            .arg("name", "string", "profile name")
+            .arg("url", "string", "URL")
+            .returns("map")
+            .opts(&[("wait", "int", "seconds to wait for load (default 30)")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.open", &v);
+            let (_, r) = need(&cx, &a).await?;
+            let wait = Duration::from_secs(u64::try_from(a.i64_or("wait", 30)?.clamp(1, 120)).unwrap_or(30));
+            r.goto(&a.req_str("url")?, wait).await.map_err(browser_err)
+        },
+    );
+    r.register(
+        FnDesc::new("browser.eval", Effect::Sends)
+            .doc("Evaluates JavaScript in the profile's page (promises awaited) and returns the value.")
+            .arg("name", "string", "profile name")
+            .arg("js", "string", "expression")
+            .returns("any"),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.eval", &v);
+            let (_, r) = need(&cx, &a).await?;
+            let out = r.eval(&a.req_str("js")?).await.map_err(browser_err)?;
+            Ok(json!({"value": out}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.shot", Effect::Reads)
+            .doc("A PNG screenshot of the profile's page, written under <data>/_browser/shots/ (path returned; view it with an image reader).")
+            .arg("name", "string", "profile name")
+            .returns("map")
+            .opts(&[("full", "bool", "the full page, not the viewport")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.shot", &v);
+            let (name, r) = need_running(&cx, &a)?;
+            let png = r.screenshot(a.bool("full")?).await.map_err(browser_err)?;
+            let dir = cx.d.paths.data.join("_browser").join("shots");
+            std::fs::create_dir_all(&dir).map_err(|e| CallError::runtime(e.to_string()))?;
+            let path = dir.join(format!("{name}-{}.png", crate::util::now_millis()));
+            std::fs::write(&path, &png).map_err(|e| CallError::runtime(e.to_string()))?;
+            Ok(json!({"path": path, "bytes": png.len()}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.cookies", Effect::Reads)
+            .doc("The running profile's cookies (all origins, or of a domain).")
+            .arg("name", "string", "profile name")
+            .returns("map")
+            .opts(&[("domain", "string", "only cookies of this domain (suffix)")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.cookies", &v);
+            let (_, r) = need_running(&cx, &a)?;
+            let mut all = r.cookies().await.map_err(browser_err)?;
+            if let (Some(dom), Some(arr)) = (a.str("domain"), all.as_array_mut()) {
+                let dom = dom.trim_start_matches('.').to_ascii_lowercase();
+                arr.retain(|c| {
+                    c["domain"].as_str().is_some_and(|d| {
+                        d.trim_start_matches('.')
+                            .to_ascii_lowercase()
+                            .ends_with(&dom)
+                    })
+                });
+            }
+            Ok(json!({"items": all}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.set_cookies", Effect::Mutates)
+            .doc("Sets cookies in the profile (starting it if needed): an array of CDP CookieParam {name, value, domain|url, path, secure, httpOnly, sameSite, expires}.")
+            .arg("name", "string", "profile name")
+            .arg("cookies", "array", "cookies to set")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.set_cookies", &v);
+            let (_, r) = need(&cx, &a).await?;
+            let c = a.get("cookies").cloned().unwrap_or(json!([]));
+            let n = c.as_array().map_or(0, Vec::len);
+            r.set_cookies(c).await.map_err(browser_err)?;
+            Ok(json!({"set": n}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.storage", Effect::Reads)
+            .doc("localStorage and sessionStorage of an origin in the profile's page.")
+            .arg("name", "string", "profile name")
+            .arg("origin", "string", "https://… origin")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.storage", &v);
+            let (_, r) = need_running(&cx, &a)?;
+            r.storage(&a.req_str("origin")?).await.map_err(browser_err)
+        },
+    );
+    r.register(
+        FnDesc::new("browser.cdp", Effect::Sends)
+            .doc("Raw CDP passthrough: browser-level, or on the driven page with `page` (ShardX's Motion.* domain included).")
+            .arg("name", "string", "profile name")
+            .arg("method", "string", "CDP method, e.g. Network.getAllCookies")
+            .opt_arg("params", "map", "parameters")
+            .returns("any")
+            .opts(&[("page", "bool", "send on the driven page's session")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.cdp", &v);
+            let (_, r) = need(&cx, &a).await?;
+            let sid = if a.bool("page")? { Some(r.page().await.map_err(browser_err)?) } else { None };
+            let params = a.get("params").cloned().unwrap_or(json!({}));
+            r.call(sid.as_deref(), &a.req_str("method")?, params).await.map_err(browser_err)
+        },
+    );
+    r.register(
+        FnDesc::new("browser.webauthn", Effect::Mutates)
+            .doc("Bends the profile page's virtual authenticator for negative tests: bad user presence/verification flags or a bogus signature on the next ceremonies; `reset` clears them.")
+            .arg("name", "string", "profile name")
+            .returns("map")
+            .opts(&[("bad_up", "bool", "UP flag off"), ("bad_uv", "bool", "UV flag off"), ("bogus_signature", "bool", "invalid signature"), ("reset", "bool", "clear the overrides")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.webauthn", &v);
+            let (_, r) = need(&cx, &a).await?;
+            let sid = r.page().await.map_err(browser_err)?;
+            // The bridge arms pages asynchronously after attach: give it a moment.
+            let mut auth = None;
+            for _ in 0..20 {
+                auth = r.authenticator(&sid).await;
+                if auth.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let auth = auth.ok_or_else(|| CallError::runtime("the page has no virtual authenticator yet").with_hint("retry in a second"))?;
+            let reset = a.bool("reset")?;
+            let bits = json!({
+                "authenticatorId": auth,
+                "isBadUP": !reset && a.bool("bad_up")?,
+                "isBadUV": !reset && a.bool("bad_uv")?,
+                "isBogusSignature": !reset && a.bool("bogus_signature")?,
+            });
+            r.call(Some(&sid), "WebAuthn.setResponseOverrideBits", bits.clone()).await.map_err(browser_err)?;
+            Ok(bits)
+        },
+    );
+    r.register(
+        FnDesc::new("browser.templates", Effect::Reads)
+            .doc("Fingerprint templates of the engine's library, optionally by navigator.platform substring (Win32, MacIntel, Linux, iPhone…).")
+            .returns("map")
+            .opts(&[("platform", "string", "platform substring")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.templates", &v);
+            let t = engine(&cx.d).await?.templates(a.str("platform").as_deref()).await.map_err(browser_err)?;
+            Ok(json!({"items": t.iter().map(|t| json!({"template": t})).collect::<Vec<_>>(), "meta": {"total": t.len()}}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.engine_check", Effect::Reads)
+            .doc("The browser engine: provider, installed version and binary, this SDK's version, and what the CDN offers (sync_needed: the fork must sync upstream before fresh installs).")
+            .returns("map"),
+        |cx: Cx, _v| async move { serde_json::to_value(engine(&cx.d).await?.info(true).await.map_err(browser_err)?).map_err(|e| CallError::runtime(e.to_string())) },
+    );
+    r.register(
+        FnDesc::new("browser.engine_install", Effect::Mutates)
+            .doc("Installs (or with `force`, reinstalls) the browser engine into the per-user cache; `widevine` also fetches the Widevine CDM, directly.")
+            .returns("map")
+            .opts(&[("force", "bool", "reinstall"), ("widevine", "bool", "fetch the Widevine CDM")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.engine_install", &v);
+            let info = engine(&cx.d).await?.install(a.bool("force")?, a.bool("widevine")?).await.map_err(browser_err)?;
+            serde_json::to_value(info).map_err(|e| CallError::runtime(e.to_string()))
+        },
+    );
+}

@@ -1,0 +1,672 @@
+//! The daemon state and its run loop.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use kage_proxy::{CancellationToken, Socks5Config, Traffic, TrafficOptions};
+use kage_rpc::paths::{DaemonPaths, Record};
+use kage_rpc::{RpcError, exit};
+use kage_script::Registry;
+use kage_script::engine::Engine;
+use serde_json::json;
+use tokio::net::UnixListener;
+use tokio_stream::StreamExt as _;
+use tokio_stream::wrappers::UnixListenerStream;
+use tracing::{info, warn};
+
+use crate::events::EventBus;
+use crate::lifecycle;
+use crate::scope::ScopeMgr;
+use crate::service::Service;
+use crate::sessions::{OpenReq, Session, Sessions};
+use crate::util::now;
+
+/// How `kaged` runs.
+pub struct DaemonOptions {
+    pub data: PathBuf,
+    /// Spawned by `kage`; exits when idle.
+    pub managed: bool,
+    pub idle_exit: Duration,
+    pub lease_ttl: Duration,
+    pub listeners: ListenerOptions,
+    /// `--control-tcp`: also serve the API on this loopback address (gRPC-Web + bearer token).
+    pub control_tcp: Option<std::net::SocketAddr>,
+    /// Browser origins allowed to call the control port.
+    pub control_origins: Vec<String>,
+}
+
+/// When HTTP/1 and HTTP/2 client requests go upstream over HTTP/3.
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+pub enum UpstreamH3Opt {
+    #[default]
+    Off,
+    AltSvc,
+    Force,
+}
+
+/// Listener flags (the same as the old `kage proxy`).
+#[derive(Default)]
+pub struct ListenerOptions {
+    pub listen: Option<String>,
+    pub upstream: Option<String>,
+    pub socks5: Option<String>,
+    pub socks5_udp: bool,
+    #[cfg(target_os = "linux")]
+    pub transparent: Option<String>,
+    #[cfg(target_os = "linux")]
+    pub transparent_udp: Option<String>,
+    pub upstream_h3: UpstreamH3Opt,
+    pub quic_reverse: Option<String>,
+    pub wireguard: Option<String>,
+    pub wireguard_endpoint: Option<String>,
+}
+
+/// Call context of registry functions: the daemon, the calling session and whether the call
+/// comes from a script (whose `Secret` values never print) or from `Call` (whose results
+/// print, so vault values stay masked unless revealed).
+#[derive(Clone)]
+pub(crate) struct Cx {
+    pub d: Arc<Daemon>,
+    pub s: Arc<Session>,
+    pub exec: bool,
+}
+
+/// Everything `kaged` owns.
+pub struct Daemon {
+    pub(crate) traffic: Arc<Traffic>,
+    pub(crate) paths: DaemonPaths,
+    pub(crate) managed: bool,
+    pub(crate) started_at: i64,
+    pub(crate) sessions: Sessions,
+    pub(crate) events: EventBus,
+    pub(crate) scope: ScopeMgr,
+    pub(crate) engine: Engine<Cx>,
+    /// Unix second of the last proxied exchange.
+    pub(crate) last_traffic: AtomicI64,
+    /// Execs in flight.
+    pub(crate) execs: AtomicUsize,
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) idle_exit: Duration,
+    /// Spilled exec outputs (`kage://out/<n>`).
+    pub(crate) out_seq: AtomicI64,
+    /// The protocol advertised in `Hello` (`KAGED_PROTOCOL_OVERRIDE` exercises clients' skew
+    /// policy in tests; the served API does not change).
+    pub(crate) protocol: u32,
+    pub(crate) vault: Arc<kage_vault::Vault>,
+    pub(crate) state: Arc<crate::state::StateDb>,
+    pub(crate) config: Arc<crate::config::ConfigFile>,
+    pub(crate) oast: crate::oast::Oast,
+    /// Per-session intercept configs; their union is installed on the proxy.
+    pub(crate) icpt: std::sync::Mutex<std::collections::BTreeMap<String, crate::fns::icpt::Owner>>,
+    pub(crate) jobs: crate::jobs::Jobs,
+    pub(crate) pacer: crate::pacer::Pacer,
+    pub(crate) passive: crate::fns::issues::Passive,
+    /// The browser engine (created on first use) and the running profiles.
+    pub(crate) browser: tokio::sync::OnceCell<kage_browser::Engine>,
+    pub(crate) browsers:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<kage_browser::Running>>>,
+    /// The bound `--control-tcp` address.
+    pub(crate) control: std::sync::Mutex<Option<std::net::SocketAddr>>,
+    /// Vault values to mask in outputs, refreshed every 2 s.
+    pub(crate) masks: std::sync::Mutex<(std::time::Instant, MaskTable)>,
+}
+
+/// `(plaintext, mask)` pairs, longest plaintext first.
+pub(crate) type MaskTable = Arc<Vec<(String, String)>>;
+
+impl Daemon {
+    pub(crate) fn registry(&self) -> &Arc<Registry<Cx>> {
+        self.engine.registry()
+    }
+
+    /// The live session `r` names, or one opened implicitly with key `r`.
+    pub(crate) fn session_for(&self, r: &str) -> Result<Arc<Session>, RpcError> {
+        if r.trim().is_empty() {
+            return Err(RpcError::new("usage", "no session", exit::USAGE)
+                .with_hint("pass --session, set KAGE_SESSION, or run under omp (PI_SESSION_ID)"));
+        }
+        let (s, created) = self
+            .sessions
+            .open(OpenReq {
+                key: r.trim().to_owned(),
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .map_err(|e| RpcError::new("usage", e, exit::USAGE))?;
+        if created {
+            self.events.emit(
+                "session",
+                &s.id,
+                &format!("{} opened key={} tag={}", s.handle(), s.key, s.tag),
+                json!({"handle": s.handle(), "tag": s.tag}),
+            );
+        }
+        Ok(s)
+    }
+
+    /// Lines naming the work that keeps the daemon busy.
+    pub(crate) fn active_work(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .sessions
+            .live()
+            .iter()
+            .map(|s| format!("lease {} key={}", s.handle(), s.key))
+            .collect();
+        let held = self.traffic.intercept().held_len();
+        if held > 0 {
+            out.push(format!("intercept {held} held item(s)"));
+        }
+        let execs = self.execs.load(Ordering::Relaxed);
+        if execs > 0 {
+            out.push(format!("exec {execs} running"));
+        }
+        for j in self.jobs.running() {
+            out.push(format!("job kage://job/{j} running"));
+        }
+        for (name, r) in self
+            .browsers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            if r.alive() {
+                out.push(format!("browser profile {name} running pid={}", r.pid));
+            }
+        }
+        out
+    }
+
+    /// Whether a managed daemon may exit.
+    fn idle(&self) -> bool {
+        self.sessions.live().is_empty()
+            && self.traffic.intercept().held_len() == 0
+            && self.execs.load(Ordering::Relaxed) == 0
+            && self.jobs.running().is_empty()
+            && self
+                .browsers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .all(|r| !r.alive())
+            && now() - self.last_traffic.load(Ordering::Relaxed) >= self.idle_exit.as_secs() as i64
+    }
+
+    /// `text` with every vault value (and every value `s` sent through a placeholder)
+    /// replaced by its mask, unless the session reveals (`vault.reveal=always`).
+    pub(crate) fn mask_output(&self, s: &Session, text: &str) -> String {
+        if s.reveal_always() {
+            return text.to_owned();
+        }
+        let table = {
+            let mut g = self.masks.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0.elapsed() > Duration::from_secs(2) {
+                // The vault is small; a short-lived cache keeps every output cheap.
+                g.1 = Arc::new(self.vault.mask_table(6).unwrap_or_default());
+                g.0 = std::time::Instant::now();
+            }
+            Arc::clone(&g.1)
+        };
+        let mut out = text.to_owned();
+        for (plain, masked) in table.iter() {
+            if out.contains(plain.as_str()) {
+                out = out.replace(plain.as_str(), masked);
+            }
+        }
+        s.mask(&out)
+    }
+
+    pub(crate) fn hello(&self) -> kage_rpc::v0::HelloResp {
+        kage_rpc::v0::HelloResp {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol: self.protocol,
+            pid: std::process::id(),
+            mode: if self.managed { "managed" } else { "user" }.to_owned(),
+            data_dir: self.paths.data.display().to_string(),
+            proxy_addr: self.traffic.proxy_addr(),
+            active_work: self.active_work(),
+            started_at: self.started_at,
+            ca_cert: self.traffic.ca_cert_path().display().to_string(),
+        }
+    }
+
+    /// Closes a session: its held items are forwarded and its Rhai state dropped.
+    pub(crate) fn close_session(&self, s: &Session) {
+        crate::fns::icpt::forget(self, &s.id);
+        let ic = self.traffic.intercept();
+        for item in ic.items().into_iter().filter(|i| i.tag == s.tag) {
+            let _ = ic.forward(item.id, None);
+        }
+    }
+}
+
+fn start_err(what: &str, e: impl std::fmt::Display) -> RpcError {
+    RpcError::new("start", format!("{what}: {e}"), exit::RUNTIME)
+}
+
+async fn start_listeners(tr: &Arc<Traffic>, l: &ListenerOptions) -> Result<(), RpcError> {
+    if let Some(up) = &l.upstream {
+        tr.set_upstream_proxy(up)
+            .map_err(|e| start_err("upstream", e))?;
+    }
+    if let Some(addr) = &l.socks5 {
+        let bound = tr
+            .start_socks5(Socks5Config {
+                addr: addr.clone(),
+                enable_udp: l.socks5_udp,
+                ..Socks5Config::default()
+            })
+            .await
+            .map_err(|e| start_err("socks5", e))?;
+        eprintln!("socks5 listening on {bound}");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(addr) = &l.transparent {
+        let bound = tr
+            .start_transparent_tcp(kage_proxy::TransparentTcpConfig {
+                addr: addr.clone(),
+                ..kage_proxy::TransparentTcpConfig::default()
+            })
+            .await
+            .map_err(|e| start_err("transparent", e))?;
+        eprintln!("transparent TCP listening on {bound}");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(addr) = &l.transparent_udp {
+        let bound = tr
+            .start_transparent_udp(kage_proxy::TransparentUdpConfig {
+                addr: addr.clone(),
+                ..kage_proxy::TransparentUdpConfig::default()
+            })
+            .await
+            .map_err(|e| start_err("transparent udp", e))?;
+        eprintln!("transparent UDP listening on {bound}");
+    }
+    if let Some(spec) = &l.quic_reverse {
+        let (listen, url) = spec.split_once('=').ok_or_else(|| {
+            RpcError::new("usage", "--quic-reverse takes LISTEN=URL", exit::USAGE)
+        })?;
+        let bound = tr
+            .start_quic_reverse(kage_proxy::QuicReverseConfig {
+                listen: listen.to_owned(),
+                target: url.to_owned(),
+            })
+            .await
+            .map_err(|e| start_err("quic reverse", e))?;
+        eprintln!("QUIC reverse listening on {bound} → {url}");
+    }
+    if let Some(addr) = &l.wireguard {
+        let bound = tr
+            .start_wireguard(kage_proxy::WireGuardConfig {
+                addr: addr.clone(),
+                ..kage_proxy::WireGuardConfig::default()
+            })
+            .await
+            .map_err(|e| start_err("wireguard", e))?;
+        let status = tr
+            .wireguard_status()
+            .map_err(|e| start_err("wireguard", e))?;
+        if status.peers.is_empty() {
+            tr.add_wireguard_peer("device-1")
+                .map_err(|e| start_err("wireguard", e))?;
+        }
+        eprintln!("WireGuard listening on {bound}");
+        let endpoint = wireguard_endpoint(l.wireguard_endpoint.as_deref(), &bound);
+        let rule = "-".repeat(60);
+        for peer in tr
+            .wireguard_status()
+            .map_err(|e| start_err("wireguard", e))?
+            .peers
+        {
+            let name = &peer.peer.name;
+            eprintln!("{rule}\nWireGuard peer {name}:\n");
+            eprint!(
+                "{}",
+                tr.wireguard_client_config(name, &endpoint)
+                    .map_err(|e| start_err("wireguard", e))?
+            );
+            eprintln!("{rule}");
+        }
+    }
+    Ok(())
+}
+
+/// The `Endpoint` of the printed WireGuard configs: `flag` with the bound port added when it
+/// names none, else the bound address itself.
+pub(crate) fn wireguard_endpoint(flag: Option<&str>, bound: &str) -> String {
+    let Some(host) = flag.map(str::trim).filter(|h| !h.is_empty()) else {
+        return bound.to_owned();
+    };
+    let port = bound.rsplit_once(':').map_or("51820", |(_, p)| p);
+    if host.parse::<std::net::SocketAddr>().is_ok() {
+        return host.to_owned();
+    }
+    if let Ok(v6) = host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>() {
+        return format!("[{v6}]:{port}");
+    }
+    match host.rsplit_once(':') {
+        Some((_, p)) if p.parse::<u16>().is_ok() => host.to_owned(),
+        _ => format!("{host}:{port}"),
+    }
+}
+
+/// Runs `kaged` until shutdown (signal, `Shutdown` RPC, or idle exit when managed).
+pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
+    let data = lifecycle::canonical_data(&opts.data)?;
+    let paths = DaemonPaths::new(&data);
+    paths
+        .ensure_dirs()
+        .map_err(|e| start_err("create registry dirs", e))?;
+    let _lock = lifecycle::acquire(&paths)?;
+    let std_listener = lifecycle::bind_proxy(&paths, opts.listeners.listen.as_deref())?;
+    let local = std_listener
+        .local_addr()
+        .map_err(|e| start_err("proxy address", e))?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| start_err("proxy listener", e))?;
+    let listener = tokio::net::TcpListener::from_std(std_listener)
+        .map_err(|e| start_err("proxy listener", e))?;
+
+    let mut topts = TrafficOptions::new(local.to_string());
+    topts.upstream_h3 = match opts.listeners.upstream_h3 {
+        UpstreamH3Opt::Off => kage_engine::UpstreamH3::Off,
+        UpstreamH3Opt::AltSvc => kage_engine::UpstreamH3::AltSvc,
+        UpstreamH3Opt::Force => kage_engine::UpstreamH3::Force,
+    };
+    let traffic = Traffic::open(&data, topts).map_err(|e| start_err("open store", e))?;
+    start_listeners(&traffic, &opts.listeners).await?;
+
+    let scope = ScopeMgr::load(data.join("scope.toml"), Arc::clone(&traffic));
+    let events = EventBus::new(Arc::clone(&traffic));
+    let sessions = Sessions::load(paths.dir.join("sessions.json"), opts.lease_ttl);
+    let registry = Arc::new(crate::fns::build());
+    let vault = Arc::new(
+        kage_vault::Vault::open(&data.join("_vault")).map_err(|e| start_err("open vault", e))?,
+    );
+    let state = Arc::new(
+        crate::state::StateDb::open(&paths.dir.join("state.sqlite"))
+            .map_err(|e| start_err("open state", e))?,
+    );
+    let config = Arc::new(crate::config::ConfigFile::load(data.join("kage.toml")));
+    let oast = crate::oast::Oast::new(Arc::clone(&state), Arc::clone(&config));
+    let (passive, passive_warnings) = crate::fns::issues::Passive::load(&data);
+    let engine = Engine::new(registry, tokio::runtime::Handle::current());
+    let shutdown = CancellationToken::new();
+    let d = Arc::new(Daemon {
+        traffic: Arc::clone(&traffic),
+        paths: paths.clone(),
+        managed: opts.managed,
+        started_at: now(),
+        sessions,
+        events,
+        scope,
+        engine,
+        last_traffic: AtomicI64::new(now()),
+        execs: AtomicUsize::new(0),
+        shutdown: shutdown.clone(),
+        idle_exit: opts.idle_exit,
+        out_seq: AtomicI64::new(0),
+        protocol: std::env::var("KAGED_PROTOCOL_OVERRIDE")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(kage_rpc::PROTOCOL),
+        vault,
+        state,
+        config,
+        oast,
+        icpt: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        jobs: crate::jobs::Jobs::default(),
+        pacer: crate::pacer::Pacer::default(),
+        passive,
+        browser: tokio::sync::OnceCell::new(),
+        browsers: std::sync::Mutex::new(std::collections::HashMap::new()),
+        control: std::sync::Mutex::new(None),
+        masks: std::sync::Mutex::new((
+            std::time::Instant::now() - Duration::from_secs(60),
+            Arc::new(Vec::new()),
+        )),
+    });
+    for w in passive_warnings {
+        warn!("[kaged] passive scan: {w}");
+    }
+    crate::fns::persona::restore(&d);
+    crate::fns::icpt::install_hooks(&d);
+
+    // The capture proxy.
+    let serve = Arc::clone(&traffic);
+    let proxy_task = tokio::spawn(async move {
+        if let Err(e) = serve.serve_listener(listener).await {
+            warn!(err = %e, "[kaged] proxy stopped");
+        }
+    });
+    tokio::spawn(pump(Arc::clone(&d)));
+    tokio::spawn(housekeeping(Arc::clone(&d)));
+    tokio::spawn(assist_loop(Arc::clone(&d)));
+    tokio::spawn(signals(shutdown.clone()));
+
+    // The control socket: same user only.
+    let _ = std::fs::remove_file(&paths.socket);
+    let uds = UnixListener::bind(&paths.socket).map_err(|e| start_err("bind control socket", e))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600));
+    }
+    let uid = kage_rpc::uds::current_uid();
+    let incoming = UnixListenerStream::new(uds).filter(move |c| match c {
+        Ok(s) => s.peer_cred().is_ok_and(|cred| cred.uid() == uid),
+        Err(_) => true,
+    });
+
+    let rec = Record {
+        pid: std::process::id(),
+        socket: paths.socket.clone(),
+        proxy_addr: traffic.proxy_addr(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol: kage_rpc::PROTOCOL,
+        managed: opts.managed,
+        started_at: d.started_at,
+        data_dir: data.clone(),
+    };
+    lifecycle::publish(&paths, &rec).map_err(|e| start_err("publish registry record", e))?;
+    info!(data = %data.display(), proxy = %rec.proxy_addr, "[kaged] ready");
+    eprintln!(
+        "KAGED-READY pid={} proxy={} data={}",
+        rec.pid,
+        rec.proxy_addr,
+        data.display()
+    );
+
+    if let Some(addr) = opts.control_tcp {
+        let token = crate::control::token(&paths.dir).map_err(|e| start_err("control token", e))?;
+        let bound =
+            crate::control::serve(Arc::clone(&d), addr, opts.control_origins.clone(), token)
+                .await
+                .map_err(|e| start_err("control listener", e))?;
+        *d.control.lock().unwrap_or_else(|e| e.into_inner()) = Some(bound);
+        eprintln!(
+            "KAGED-CONTROL addr={bound} token-file={}",
+            paths.dir.join("control.token").display()
+        );
+    }
+
+    let svc = Service::new(Arc::clone(&d));
+    let res = tonic::transport::Server::builder()
+        .add_service(kage_rpc::v0::bootstrap_server::BootstrapServer::new(
+            svc.clone(),
+        ))
+        .add_service(
+            kage_rpc::v1::kage_server::KageServer::new(svc)
+                .max_decoding_message_size(64 << 20)
+                .max_encoding_message_size(64 << 20),
+        )
+        .serve_with_incoming_shutdown(incoming, shutdown.clone().cancelled_owned());
+    tokio::pin!(res);
+    // Graceful shutdown waits for clients to hang up; long-lived ones (watchers, idle
+    // channels) get two seconds.
+    let grace = async {
+        shutdown.cancelled().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    let res = tokio::select! {
+        r = &mut res => r,
+        () = grace => Ok(()),
+    };
+
+    // Background work ends with the daemon: jobs are cancelled, browsers closed (they hold
+    // their profile locks until they exit).
+    d.jobs.cancel_all();
+    let _ = tokio::time::timeout(Duration::from_secs(10), crate::fns::browser::stop_all(&d)).await;
+    crate::fns::persona::persist_dirty(&d);
+    lifecycle::unpublish(&paths);
+    d.sessions.save();
+    proxy_task.abort();
+    let _ = traffic.close();
+    res.map_err(|e| start_err("serve", e))
+}
+
+async fn signals(shutdown: CancellationToken) {
+    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+            shutdown.cancel();
+            return;
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    shutdown.cancel();
+}
+
+/// Exchange events: lease renewal by tag, idle tracking, coalesced batch lines and scope
+/// first sights.
+async fn pump(d: Arc<Daemon>) {
+    let mut rx = d.traffic.subscribe();
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut batch_hosts: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut batch_n: u64 = 0;
+    let mut last_batch = now();
+    let mut dirty = false;
+    let mut to_scan: Vec<String> = Vec::new();
+    loop {
+        tokio::select! {
+            () = d.shutdown.cancelled() => return,
+            ev = rx.recv() => match ev {
+                Ok(ev) => {
+                    d.last_traffic.store(now(), Ordering::Relaxed);
+                    if !ev.tag.is_empty() {
+                        d.sessions.touch_tag(&ev.tag);
+                    }
+                    if to_scan.len() < 5000 && ev.origin != kage_proxy::origin::INTRUDER && ev.origin != kage_proxy::origin::AUTHZ {
+                        to_scan.push(ev.id.clone());
+                    }
+                    *batch_hosts.entry(ev.host).or_default() += 1;
+                    batch_n += 1;
+                    dirty = true;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    batch_n += n;
+                    dirty = true;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            },
+            _ = tick.tick() => {
+                crate::fns::issues::passive_step(&d, std::mem::take(&mut to_scan)).await;
+                if dirty {
+                    dirty = false;
+                    let d2 = Arc::clone(&d);
+                    let fresh = tokio::task::spawn_blocking(move || d2.traffic.scope_sync()).await;
+                    if let Ok(Ok(hosts)) = fresh {
+                        for h in hosts.into_iter().filter(|h| !h.in_scope) {
+                            d.events.emit(
+                                "scope-hidden",
+                                "",
+                                &format!("host={} (first sight; kage scope add {} to show)", h.host, h.host),
+                                json!({"host": h.host, "scope": "out"}),
+                            );
+                        }
+                    }
+                }
+                if batch_n > 0 && now() - last_batch >= 10 {
+                    let mut top: Vec<(String, u64)> = std::mem::take(&mut batch_hosts).into_iter().collect();
+                    top.sort_by_key(|x| std::cmp::Reverse(x.1));
+                    let hosts: Vec<String> = top.iter().take(5).map(|(h, n)| format!("{h}({n})")).collect();
+                    d.events.batch(
+                        &format!("n={batch_n} hosts={}", hosts.join(",")),
+                        json!({"n": batch_n, "hosts": top.into_iter().take(5).collect::<Vec<_>>()}),
+                    );
+                    batch_n = 0;
+                    last_batch = now();
+                }
+            }
+        }
+    }
+}
+
+/// Background work outside traffic: OAST polling while probes are live, fumi pulls while
+/// fumi mailboxes exist, and persona jar persistence.
+async fn assist_loop(d: Arc<Daemon>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut n: u64 = 0;
+    loop {
+        tokio::select! {
+            () = d.shutdown.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        n += 1;
+        let poll = d.config.get().oast.poll_secs.max(1);
+        if n.is_multiple_of(poll) && d.oast.active().await {
+            let d2 = Arc::clone(&d);
+            let live = tokio::task::spawn_blocking(move || d2.oast.live_probes())
+                .await
+                .unwrap_or(false);
+            if live && let Err(e) = crate::fns::oast::poll_and_emit(&d).await {
+                tracing::debug!("oast poll: {e}");
+            }
+        }
+        if n.is_multiple_of(30) {
+            let d2 = Arc::clone(&d);
+            let fumi = tokio::task::spawn_blocking(move || {
+                d2.state
+                    .count("SELECT COUNT(*) FROM mail_boxes WHERE provider='fumi'")
+                    > 0
+            })
+            .await
+            .unwrap_or(false);
+            if fumi && let Err(e) = crate::fns::mail::fetch_fumi(&d).await {
+                tracing::debug!("fumi pull: {e}");
+            }
+        }
+        if n.is_multiple_of(5) {
+            let d2 = Arc::clone(&d);
+            let _ =
+                tokio::task::spawn_blocking(move || crate::fns::persona::persist_dirty(&d2)).await;
+        }
+    }
+}
+
+/// Reaps expired leases and stops an idle managed daemon.
+async fn housekeeping(d: Arc<Daemon>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            () = d.shutdown.cancelled() => return,
+            _ = tick.tick() => {
+                for s in d.sessions.reap() {
+                    d.close_session(&s);
+                    d.events.emit("session", &s.id, &format!("{} expired", s.handle()), json!({"handle": s.handle()}));
+                }
+                if d.managed && d.idle() {
+                    info!("[kaged] idle; exiting");
+                    d.events.emit("daemon-exit", "", "idle", json!({"reason": "idle"}));
+                    d.shutdown.cancel();
+                    return;
+                }
+            }
+        }
+    }
+}

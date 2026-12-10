@@ -33,6 +33,8 @@ pub(crate) struct RecordMeta {
     pub tag: String,
     pub parent_id: String,
     pub fp: Option<StoredFp>,
+    /// Nonce of a proxy-mode replay; recording reports the exchange id under it.
+    pub replay_nonce: String,
 }
 
 impl Default for RecordMeta {
@@ -42,6 +44,7 @@ impl Default for RecordMeta {
             tag: String::new(),
             parent_id: String::new(),
             fp: None,
+            replay_nonce: String::new(),
         }
     }
 }
@@ -165,8 +168,12 @@ impl Traffic {
         let req_index = index_body(&rq.header, &rq.body);
         let resp_index = index_body(&rs.header, &rs.body);
         let ts = unix_now();
+        let id = self.new_exchange_id(ts);
+        if !meta.replay_nonce.is_empty() {
+            crate::repeater::note_replay_id(&meta.replay_nonce, &id);
+        }
         let job = WriteJob {
-            id: self.new_exchange_id(ts),
+            id,
             ts,
             rq,
             rs,

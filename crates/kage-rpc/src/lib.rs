@@ -1,0 +1,36 @@
+//! The `kaged` wire protocol, shared by the daemon and every client:
+//!
+//! - [`v0`]: the frozen `Bootstrap` service (`Hello`, `Shutdown`); any `kage` can talk to any
+//!   `kaged` through it.
+//! - [`v1`]: the versioned `Kage` API (sessions, `Call`, `Exec`, `Ref`, `Watch`, `ReadBlob`).
+//! - [`paths`]: the per-data-directory registry layout (`_kaged/`), socket paths and the
+//!   per-user daemon index.
+//! - [`uds`]: the Unix-socket channel.
+//! - [`RpcError`]: kage error codes, hints and exit codes carried in gRPC metadata.
+
+#![forbid(unsafe_code)]
+
+pub mod paths;
+pub mod uds;
+
+mod error;
+
+pub use error::{RpcError, exit};
+
+/// The frozen bootstrap service.
+#[allow(unreachable_pub, clippy::all, missing_docs)]
+pub mod v0 {
+    tonic::include_proto!("kage.v0");
+}
+
+/// The versioned API.
+#[allow(unreachable_pub, clippy::all, missing_docs)]
+pub mod v1 {
+    tonic::include_proto!("kage.v1");
+}
+
+/// Protocol version of [`v1`]; a client and daemon with different values do not talk `v1`.
+pub const PROTOCOL: u32 = 1;
+
+/// Largest `ReadBlob` chunk.
+pub const MAX_CHUNK: usize = 1 << 20;

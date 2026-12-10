@@ -1,0 +1,263 @@
+//! End-to-end checks of `kage` with `kaged`: spawn and attach, sessions, persisted proxy
+//! port, protocol skew, paging, scope hiding and event resume.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::*;
+use serde_json::Value;
+
+#[test]
+fn spawn_attach_sessions_and_port() {
+    let p = Project::new("spawn");
+    // A bare `kage ls` spawns kaged and opens the session implicitly.
+    let rows = lines(&p.ok("omp-a", &["ls"]));
+    assert_eq!(rows.last().unwrap()["meta"]["total"], 0);
+    let info = p.json("omp-a", &["session", "info"]);
+    assert_eq!(info["key"], "omp:omp-a");
+    let pid = p.pid();
+    let status = p.json("x", &["daemon", "status"]);
+    assert_eq!(status["mode"], "managed");
+
+    // A subdirectory finds the same project and daemon.
+    let deeper = p.root.join("proj/sub/deeper");
+    let out = p
+        .cmd("omp-b", Some(&deeper))
+        .args(["daemon", "status"])
+        .output()
+        .unwrap();
+    let st: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(st["pid"].as_u64(), Some(pid));
+
+    // Two omp sessions share it.
+    p.ok("omp-b", &["ls"]);
+    let sessions = lines(&p.ok("omp-b", &["session", "ls"]));
+    let keys: Vec<&str> = sessions.iter().filter_map(|s| s["key"].as_str()).collect();
+    assert!(
+        keys.contains(&"omp:omp-a") && keys.contains(&"omp:omp-b"),
+        "{keys:?}"
+    );
+
+    // A respawned kaged keeps its proxy port (and the session keeps its tag).
+    let proxy = p.proxy();
+    let tag = info["tag"].as_str().unwrap().to_owned();
+    p.stop();
+    p.ok("omp-a", &["ls"]);
+    assert_ne!(p.pid(), pid);
+    assert_eq!(p.proxy(), proxy);
+    assert_eq!(p.json("omp-a", &["session", "info"])["tag"], tag);
+}
+
+#[test]
+fn user_run_daemon_is_attached_not_replaced() {
+    let p = Project::new("userrun");
+    let mut child: Child = Command::new(kaged())
+        .arg("--data")
+        .arg(&p.data)
+        .env("XDG_RUNTIME_DIR", p.root.join("run"))
+        .env("XDG_STATE_HOME", p.root.join("state"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.starts_with("KAGED-READY") {
+        line.clear();
+        assert!(err.read_line(&mut line).unwrap() > 0, "kaged exited");
+    }
+    let st = p.json("u", &["daemon", "status"]);
+    assert_eq!(st["mode"], "user");
+    assert_eq!(st["pid"].as_u64(), Some(u64::from(child.id())));
+    // A second daemon (or `kage proxy`) refuses with exit 4.
+    let out = p.kage("u", &["proxy"]);
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    p.stop();
+    let _ = child.wait();
+}
+
+#[test]
+fn protocol_skew_never_kills_other_sessions_work() {
+    let p = Project::new("skew");
+    let mut child = Command::new(kaged())
+        .arg("--data")
+        .arg(&p.data)
+        .arg("--managed")
+        .env("KAGED_PROTOCOL_OVERRIDE", "999")
+        .env("XDG_RUNTIME_DIR", p.root.join("run"))
+        .env("XDG_STATE_HOME", p.root.join("state"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.starts_with("KAGED-READY") {
+        line.clear();
+        assert!(err.read_line(&mut line).unwrap() > 0, "kaged exited");
+    }
+    // Another session holds a lease on the mismatched daemon.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let sock = kage_rpc::paths::DaemonPaths::new(&p.data);
+    let rec = kage_rpc::paths::Record::read(&sock.record).unwrap();
+    let mut api = rt.block_on(async {
+        kage_rpc::v1::kage_client::KageClient::new(
+            kage_rpc::uds::connect(&rec.socket).await.unwrap(),
+        )
+    });
+    rt.block_on(api.open_session(kage_rpc::v1::OpenSessionReq {
+        key: "other:job".into(),
+        reuse: true,
+        ..Default::default()
+    }))
+    .unwrap();
+    let out = p.kage("mine", &["ls"]);
+    assert_eq!(out.status.code(), Some(4));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("key=other:job"), "{stderr}");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the busy daemon was killed"
+    );
+
+    // Once the other session is gone, the idle mismatched daemon is replaced.
+    rt.block_on(api.close_session(kage_rpc::v1::SessionRef {
+        session: "other:job".into(),
+    }))
+    .unwrap();
+    p.ok("mine", &["ls"]);
+    let _ = child.wait();
+    assert_ne!(p.pid(), u64::from(child.id()));
+}
+
+#[test]
+fn paging_scope_hidden_and_big_bodies() {
+    let p = Project::new("views");
+    let small = http_server(b"hello".to_vec());
+    let big_body: Vec<u8> = (0..5_000_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let big = http_server(big_body);
+    p.ok("v", &["ls"]);
+    let tag = p.json("v", &["session", "info"])["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let proxy = p.proxy();
+    for i in 0..12 {
+        curl(&proxy, &tag, &format!("http://127.0.0.1:{small}/item/{i}"));
+    }
+    curl(&proxy, "human", &format!("http://localhost:{small}/other"));
+
+    // Keyset pages by tag, stable while new traffic arrives.
+    let p1 = lines(&p.ok(
+        "v",
+        &["ls", "--tag", &tag, "--limit", "5", "--since", "10m"],
+    ));
+    let next = p1.last().unwrap()["meta"]["next"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for i in 0..3 {
+        curl(&proxy, &tag, &format!("http://127.0.0.1:{small}/late/{i}"));
+    }
+    let p2 = lines(&p.ok(
+        "v",
+        &["ls", "--tag", &tag, "--limit", "5", "--cursor", &next],
+    ));
+    let ids1: Vec<&str> = p1.iter().filter_map(|r| r["id"].as_str()).collect();
+    let ids2: Vec<&str> = p2.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(ids2.len(), 5);
+    assert!(ids2.iter().all(|i| !ids1.contains(i)));
+    assert!(
+        p2.iter()
+            .filter_map(|r| r["url"].as_str())
+            .all(|u| u.contains("/item/"))
+    );
+
+    // The scope view hides and counts.
+    p.ok("v", &["scope", "add", "localhost"]);
+    let rows = lines(&p.ok("v", &["ls", "--limit", "50"]));
+    let meta = &rows.last().unwrap()["meta"];
+    assert_eq!(meta["total"], 1);
+    assert_eq!(meta["hidden"], 15);
+    assert_eq!(meta["hidden_hosts"][0], "127.0.0.1");
+    // Fetching by id is never hidden.
+    let hidden_id = ids1[0];
+    let view = p.ok("v", &["show", hidden_id]);
+    assert!(view.contains("scope=out"), "{view}");
+
+    // A 5 MB body shows in ≤ 5 KB.
+    curl(&proxy, &tag, &format!("http://127.0.0.1:{big}/big"));
+    let rows = lines(&p.ok("v", &["ls", "--path", "/big", "--scope", "all"]));
+    let id = rows[0]["id"].as_str().unwrap().to_owned();
+    let t = Instant::now();
+    let view = p.ok("v", &["show", &id]);
+    eprintln!("show 5 MB: {:?}", t.elapsed());
+    assert!(view.len() <= 5 * 1024, "{}", view.len());
+    assert!(view.contains("next: --part resp --range 2048:"));
+    // The raw body streams back intact.
+    let out = p
+        .cmd("v", None)
+        .args(["show", &id, "--raw", "--range", "4999990:"])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout.len(), 10);
+}
+
+#[test]
+fn watch_resumes_after_respawn() {
+    let p = Project::new("watch");
+    let a = p.json(
+        "w",
+        &["call", "session.emit", r#"{"kind":"note","text":"first"}"#],
+    )["seq"]
+        .as_i64()
+        .unwrap();
+    p.stop();
+    // Any verb respawns kaged; the sequence continues.
+    let b = p.json(
+        "w",
+        &["call", "session.emit", r#"{"kind":"note","text":"second"}"#],
+    )["seq"]
+        .as_i64()
+        .unwrap();
+    assert!(b > a);
+    let mut child = p
+        .cmd("w", None)
+        .args(["watch", "--lines", "--since", &a.to_string()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut seen = Vec::new();
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        if out.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        seen.push(line.clone());
+        if line.contains("second") {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut rest = String::new();
+    let _ = out.read_to_string(&mut rest);
+    assert!(seen[0].starts_with("KAGE-READY"), "{seen:?}");
+    assert!(
+        seen.iter().any(|l| l.starts_with("KAGE-EVENT note second")
+            && l.trim_end().ends_with(&format!("seq={b}"))),
+        "{seen:?}"
+    );
+    assert!(!seen.iter().any(|l| l.contains("first")), "{seen:?}");
+}

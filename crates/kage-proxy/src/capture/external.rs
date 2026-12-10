@@ -138,6 +138,7 @@ impl Traffic {
             tag: e.tag,
             parent_id: e.parent_id,
             fp,
+            replay_nonce: String::new(),
         };
 
         if let Err(err) = self.insert_exchange(

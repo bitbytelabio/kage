@@ -1,0 +1,41 @@
+// FROZEN forever: any `kage` can talk to any `kaged` through this service. Never change,
+// renumber or remove a field; the versioned API is `kage.v1.Kage`.
+syntax = "proto3";
+
+package kage.v0;
+
+service Bootstrap {
+  // Versions, protocol, pid, mode, data dir, proxy address and the active-work summary.
+  rpc Hello(HelloReq) returns (HelloResp);
+  // Refused (with the active-work list) unless the daemon is idle or `force` is set.
+  rpc Shutdown(ShutdownReq) returns (ShutdownResp);
+}
+
+message HelloReq {
+  string client_version = 1;
+  uint32 protocol = 2;
+}
+
+message HelloResp {
+  string version = 1;
+  uint32 protocol = 2;
+  uint32 pid = 3;
+  // "managed" (spawned by `kage`, exits when idle) or "user" (run by the user).
+  string mode = 4;
+  string data_dir = 5;
+  string proxy_addr = 6;
+  // Human-readable lines naming work that keeps the daemon busy (leases, jobs, held items…).
+  repeated string active_work = 7;
+  int64 started_at = 8;
+  string ca_cert = 9;
+}
+
+message ShutdownReq {
+  bool force = 1;
+  string reason = 2;
+}
+
+message ShutdownResp {
+  bool accepted = 1;
+  repeated string active_work = 2;
+}

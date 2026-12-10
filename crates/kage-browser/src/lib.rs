@@ -1,0 +1,412 @@
+//! Browser profiles for Kage on [`kage_shardx`]: launch a saved ShardX profile through Kage's
+//! capture proxy (its own source tag, Kage CA trusted by SPKI, QUIC off, WebRTC blocked), then
+//! drive it over CDP: pages, JS, screenshots, cookies, DOM storage, raw CDP, and a WebAuthn
+//! virtual authenticator whose credentials sync with the vault (see [`webauthn`]).
+
+#![forbid(unsafe_code)]
+
+pub mod cdp;
+pub mod forward;
+pub mod trust;
+pub mod webauthn;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kage_shardx::{BrowserSession, EngineInfo, LaunchOptions, ShardX, ShardXOptions, WebRtcMode};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+pub use cdp::{CdpClient, CdpEvent};
+
+/// Browser errors.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Engine(String),
+    #[error("CDP transport: {0}")]
+    Transport(String),
+    #[error("CDP error {code}: {message}")]
+    Cdp { code: i64, message: String },
+    #[error("timed out: {0}")]
+    Timeout(String),
+    #[error("{0}")]
+    Page(String),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+fn engine_err(e: anyhow::Error) -> Error {
+    Error::Engine(format!("{e:#}"))
+}
+
+/// Default CDP call timeout.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The engine and the profiles of one project.
+pub struct Engine {
+    sdk: ShardX,
+    provider: String,
+}
+
+/// How a profile starts.
+#[derive(Debug, Clone, Default)]
+pub struct StartOptions {
+    /// `http://k:profile-<name>@127.0.0.1:<port>`: credentials go up front through a
+    /// [`forward::TagForwarder`] (Chromium only answers 407s, Kage never sends one).
+    pub proxy: Option<String>,
+    pub headless: bool,
+    /// Kage's CA (PEM): trusted by SPKI, scoped to this browser.
+    pub ca_pem: Option<String>,
+    /// Look up `"auto"` geo fields directly instead of using the host's.
+    pub geo_auto: bool,
+    /// Put the cached Widevine CDM in the profile.
+    pub widevine: bool,
+    pub extra_args: Vec<String>,
+}
+
+impl Engine {
+    /// Profiles live under `profiles_dir`; the engine cache is per user.
+    pub fn new(profiles_dir: PathBuf, provider: &str) -> Result<Self> {
+        let sdk = ShardX::new(ShardXOptions {
+            profiles_dir: Some(profiles_dir),
+            ..ShardXOptions::default()
+        })
+        .map_err(engine_err)?;
+        Ok(Self {
+            sdk,
+            provider: provider.to_owned(),
+        })
+    }
+
+    fn provider(&self) -> Result<Box<dyn kage_shardx::EngineProvider>> {
+        kage_shardx::provider(&self.provider, Arc::clone(&self.sdk.runtime)).map_err(engine_err)
+    }
+
+    /// The engine's state; `remote` also asks the CDN (sync check).
+    pub async fn info(&self, remote: bool) -> Result<EngineInfo> {
+        self.provider()?.resolve(remote).await.map_err(engine_err)
+    }
+
+    /// Installs the engine (and, with `widevine`, the CDM into the shared cache).
+    pub async fn install(&self, force: bool, widevine: bool) -> Result<EngineInfo> {
+        self.provider()?.install(force).await.map_err(engine_err)?;
+        if widevine {
+            self.sdk.install_widevine().await.map_err(engine_err)?;
+        }
+        self.info(false).await
+    }
+
+    /// Fingerprint templates, optionally by `navigator.platform` substring.
+    pub async fn templates(&self, platform: Option<&str>) -> Result<Vec<String>> {
+        self.sdk.list_profiles(platform).await.map_err(engine_err)
+    }
+
+    /// A new saved profile from `template` (random when None); returns its ShardX id.
+    pub async fn create(&self, template: Option<&str>) -> Result<String> {
+        Ok(self
+            .sdk
+            .create_profile(template)
+            .await
+            .map_err(engine_err)?
+            .id)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<()> {
+        self.sdk.delete_profile(id).map_err(engine_err)
+    }
+
+    /// Launches a saved profile and connects CDP.
+    pub async fn start(&self, id: &str, o: StartOptions) -> Result<Running> {
+        let profile = self.sdk.open_profile(id).map_err(engine_err)?;
+        if self.sdk.profile_in_use(id) {
+            return Err(Error::Engine(format!(
+                "profile {id} is held by another running browser (an engine left over from a crashed kaged?); quit it first"
+            )));
+        }
+        let mut forwarder = None;
+        let mut proxy = o.proxy.clone();
+        if let Some(url) = &o.proxy {
+            let p = kage_shardx::parse_proxy(url).map_err(engine_err)?;
+            if !p.username.is_empty() || !p.password.is_empty() {
+                let up = tokio::net::lookup_host((p.host.as_str(), p.port))
+                    .await
+                    .map_err(|e| Error::Engine(format!("proxy {}: {e}", p.host)))?
+                    .next()
+                    .ok_or_else(|| Error::Engine(format!("proxy {} has no address", p.host)))?;
+                let f = forward::TagForwarder::start(up, &p.username, &p.password).await?;
+                proxy = Some(format!("http://{}", f.addr));
+                forwarder = Some(f);
+            }
+        }
+        let mut extra = o.extra_args.clone();
+        // The capture proxy is loopback: keep loopback direct (CDP, local test servers stay
+        // reachable) and never let the engine bypass the proxy otherwise.
+        extra.push("--proxy-bypass-list=<-loopback>".to_owned());
+        if let Some(pem) = &o.ca_pem {
+            extra.push(trust::spki_flag(pem)?);
+        }
+        let mut session = self
+            .sdk
+            .launch_cdp(
+                profile,
+                LaunchOptions {
+                    proxy,
+                    headless: o.headless,
+                    // CDP over a pipe: no debugging port other local processes could drive.
+                    cdp_pipe: cfg!(unix),
+                    quic: Some(false),
+                    webrtc: Some(WebRtcMode::Block),
+                    geo_auto: o.geo_auto,
+                    widevine: o.widevine,
+                    extra_args: extra,
+                    ..LaunchOptions::default()
+                },
+            )
+            .await
+            .map_err(engine_err)?;
+        #[cfg(unix)]
+        let cdp = {
+            let p = session
+                .take_cdp_pipe()
+                .ok_or_else(|| Error::Engine("the engine exposed no CDP pipe".into()))?;
+            Arc::new(CdpClient::from_pipe(p.to_browser, p.from_browser)?)
+        };
+        #[cfg(not(unix))]
+        let cdp = {
+            let ws = session
+                .cdp_url
+                .clone()
+                .ok_or_else(|| Error::Engine("the engine exposed no CDP endpoint".into()))?;
+            Arc::new(CdpClient::connect(&ws, Duration::from_secs(15)).await?)
+        };
+        Ok(Running {
+            _forwarder: forwarder,
+            pid: session.pid,
+            session: Mutex::new(Some(session)),
+            cdp,
+            page: Mutex::new(None),
+            sessions: Mutex::new(HashMap::new()),
+            authenticators: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
+/// A started profile.
+pub struct Running {
+    /// Lives as long as the browser.
+    _forwarder: Option<forward::TagForwarder>,
+    pub pid: u32,
+    session: Mutex<Option<BrowserSession>>,
+    pub cdp: Arc<CdpClient>,
+    /// The page target driven by `goto`/`eval`/`shot` and its flattened session.
+    page: Mutex<Option<(String, String)>>,
+    /// target id → session id of attached pages.
+    sessions: Mutex<HashMap<String, String>>,
+    /// session id → virtual authenticator id.
+    authenticators: Mutex<HashMap<String, String>>,
+}
+
+impl Running {
+    /// A raw CDP call (browser-level when `session` is None).
+    pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        self.cdp.call(session, method, params, CALL_TIMEOUT).await
+    }
+
+    /// Attaches to a target (flattened) once; returns its session id.
+    pub async fn attach(&self, target: &str) -> Result<String> {
+        // Held across the attach: concurrent callers share one session per target.
+        let mut sessions = self.sessions.lock().await;
+        if let Some(s) = sessions.get(target) {
+            return Ok(s.clone());
+        }
+        let r = self
+            .call(
+                None,
+                "Target.attachToTarget",
+                json!({"targetId": target, "flatten": true}),
+            )
+            .await?;
+        let sid = r["sessionId"]
+            .as_str()
+            .ok_or_else(|| Error::Page("attachToTarget returned no sessionId".into()))?
+            .to_owned();
+        sessions.insert(target.to_owned(), sid.clone());
+        Ok(sid)
+    }
+
+    /// Page targets: `(target id, url)`.
+    pub async fn pages(&self) -> Result<Vec<(String, String)>> {
+        let r = self.call(None, "Target.getTargets", json!({})).await?;
+        Ok(r["targetInfos"]
+            .as_array()
+            .map(|ts| {
+                ts.iter()
+                    .filter(|t| t["type"] == "page")
+                    .map(|t| {
+                        (
+                            t["targetId"].as_str().unwrap_or_default().to_owned(),
+                            t["url"].as_str().unwrap_or_default().to_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// The driven page's session (the first page, or a new one).
+    pub async fn page(&self) -> Result<String> {
+        let mut g = self.page.lock().await;
+        if let Some((_, s)) = &*g {
+            return Ok(s.clone());
+        }
+        let target = match self.pages().await?.into_iter().next() {
+            Some((t, _)) => t,
+            None => self
+                .call(None, "Target.createTarget", json!({"url": "about:blank"}))
+                .await?["targetId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        let sid = self.attach(&target).await?;
+        self.call(Some(&sid), "Page.enable", json!({})).await?;
+        self.call(Some(&sid), "Runtime.enable", json!({})).await?;
+        *g = Some((target, sid.clone()));
+        Ok(sid)
+    }
+
+    /// Navigates the driven page and waits for its load event (≤ `wait`).
+    pub async fn goto(&self, url: &str, wait: Duration) -> Result<Value> {
+        let sid = self.page().await?;
+        let mut ev = self.cdp.subscribe();
+        let nav = self
+            .call(Some(&sid), "Page.navigate", json!({"url": url}))
+            .await?;
+        if let Some(e) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
+            return Err(Error::Page(format!("navigate {url}: {e}")));
+        }
+        let loaded = tokio::time::timeout(wait, async {
+            while let Ok(e) = ev.recv().await {
+                if e.method == "Page.loadEventFired"
+                    && e.session_id.as_deref() == Some(sid.as_str())
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        let href = self.eval("location.href").await.unwrap_or(Value::Null);
+        let title = self.eval("document.title").await.unwrap_or(Value::Null);
+        Ok(json!({"url": href, "title": title, "loaded": loaded, "frame": nav["frameId"]}))
+    }
+
+    /// Evaluates JS in the driven page (promises awaited, value returned by value).
+    pub async fn eval(&self, js: &str) -> Result<Value> {
+        let sid = self.page().await?;
+        let r = self
+            .call(Some(&sid), "Runtime.evaluate", json!({"expression": js, "returnByValue": true, "awaitPromise": true, "userGesture": true}))
+            .await?;
+        if let Some(ex) = r.get("exceptionDetails") {
+            let text = ex["exception"]["description"]
+                .as_str()
+                .or_else(|| ex["text"].as_str())
+                .unwrap_or("exception");
+            return Err(Error::Page(format!("JS: {text}")));
+        }
+        Ok(r["result"]["value"].clone())
+    }
+
+    /// A PNG screenshot of the driven page.
+    pub async fn screenshot(&self, full_page: bool) -> Result<Vec<u8>> {
+        use base64::Engine as _;
+        let sid = self.page().await?;
+        let r = self
+            .call(
+                Some(&sid),
+                "Page.captureScreenshot",
+                json!({"format": "png", "captureBeyondViewport": full_page}),
+            )
+            .await?;
+        base64::engine::general_purpose::STANDARD
+            .decode(r["data"].as_str().unwrap_or_default())
+            .map_err(|e| Error::Page(format!("screenshot data: {e}")))
+    }
+
+    /// All cookies of the browser (CDP `Storage.getCookies`).
+    pub async fn cookies(&self) -> Result<Value> {
+        Ok(self.call(None, "Storage.getCookies", json!({})).await?["cookies"].clone())
+    }
+
+    /// Sets cookies (CDP `Network.CookieParam` objects).
+    pub async fn set_cookies(&self, cookies: Value) -> Result<()> {
+        self.call(None, "Storage.setCookies", json!({"cookies": cookies}))
+            .await
+            .map(drop)
+    }
+
+    /// `localStorage` and `sessionStorage` items of `origin` (from the driven page's frames).
+    pub async fn storage(&self, origin: &str) -> Result<Value> {
+        let sid = self.page().await?;
+        self.call(Some(&sid), "DOMStorage.enable", json!({}))
+            .await?;
+        let mut out = serde_json::Map::new();
+        for (k, local) in [("local", true), ("session", false)] {
+            let r = self
+                .call(
+                    Some(&sid),
+                    "DOMStorage.getDOMStorageItems",
+                    json!({"storageId": {"securityOrigin": origin, "isLocalStorage": local}}),
+                )
+                .await?;
+            let items: serde_json::Map<String, Value> = r["entries"]
+                .as_array()
+                .map(|es| {
+                    es.iter()
+                        .filter_map(|e| Some((e[0].as_str()?.to_owned(), e[1].clone())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.insert(k.to_owned(), Value::Object(items));
+        }
+        Ok(Value::Object(out))
+    }
+
+    /// The driven page's HTML.
+    pub async fn html(&self) -> Result<String> {
+        Ok(self
+            .eval("document.documentElement.outerHTML")
+            .await?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    /// Closes the browser (Browser.close, then signals) and waits for it to release the profile.
+    pub async fn stop(&self) -> Result<()> {
+        // Over a pipe the launcher cannot send Browser.close itself: ask, then close.
+        let _ = self
+            .cdp
+            .call(None, "Browser.close", json!({}), Duration::from_secs(2))
+            .await;
+        self.cdp.close();
+        if let Some(mut s) = self.session.lock().await.take() {
+            s.stop().await.map_err(engine_err)?;
+        }
+        Ok(())
+    }
+
+    /// The virtual authenticator of a page session ([`webauthn::install`]).
+    pub async fn authenticator(&self, session: &str) -> Option<String> {
+        self.authenticators.lock().await.get(session).cloned()
+    }
+
+    /// Whether the engine is still connected.
+    pub fn alive(&self) -> bool {
+        !self.cdp.is_closed()
+    }
+}

@@ -130,3 +130,26 @@ pub fn index_body(header: &Headers, body: &[u8]) -> Option<String> {
     }
     Some(String::from_utf8_lossy(&dec).into_owned())
 }
+
+/// A streaming decoder undoing one `Content-Encoding` coding (`gzip`, `x-gzip`, `deflate`
+/// (zlib), `br`, `zstd`) over `src`; gives `src` back for anything else (stacked codings
+/// included).
+pub(crate) fn decoding_reader(
+    coding: &str,
+    src: Box<dyn Read + Send>,
+) -> Result<Box<dyn Read + Send>, Box<dyn Read + Send>> {
+    let coding = coding.trim().to_ascii_lowercase();
+    if coding.contains(',') {
+        return Err(src);
+    }
+    match coding.as_str() {
+        "gzip" | "x-gzip" => Ok(Box::new(MultiGzDecoder::new(src))),
+        "deflate" => Ok(Box::new(ZlibDecoder::new(src))),
+        "br" => Ok(Box::new(BrotliDecoder::new(src, 4096))),
+        "zstd" => match zstd::stream::Decoder::new(src) {
+            Ok(d) => Ok(Box::new(d)),
+            Err(_) => Err(Box::new(std::io::empty())),
+        },
+        _ => Err(src),
+    }
+}

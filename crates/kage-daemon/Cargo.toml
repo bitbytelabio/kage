@@ -1,0 +1,59 @@
+[package]
+name = "kage-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "kaged: the kage daemon owning the capture proxy, store, sessions, events, function registry and Rhai exec, served over gRPC on a Unix socket"
+
+[[bin]]
+name = "kaged"
+path = "src/main.rs"
+
+[features]
+browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fingerprint"]
+
+[dependencies]
+clap = { workspace = true, features = ["env"] }
+getrandom = { workspace = true }
+hex = { workspace = true }
+kage-oast = { workspace = true }
+kage-intruder = { workspace = true, features = ["proxy"] }
+kage-scan = { workspace = true }
+kage-assist = { workspace = true }
+kage-browser = { workspace = true }
+zip = { workspace = true }
+tonic-web = { workspace = true }
+tower-http = { workspace = true, features = ["cors"] }
+http = { workspace = true }
+kage-session = { workspace = true }
+url = { workspace = true }
+kage-vault = { workspace = true, features = ["store"] }
+kage-diff = { workspace = true }
+rusqlite = { workspace = true, features = ["bundled"] }
+base64 = { workspace = true }
+kage-engine = { workspace = true }
+kage-proxy = { workspace = true }
+kage-rpc = { workspace = true }
+kage-scope = { workspace = true }
+kage-script = { workspace = true, features = ["engine"] }
+kage-view = { workspace = true }
+nix = { workspace = true, features = ["signal", "process"] }
+regex = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "net", "sync", "fs"] }
+tokio-stream = { workspace = true, features = ["net", "sync"] }
+tonic = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+kage-rpc = { workspace = true }
+kage-oast = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true

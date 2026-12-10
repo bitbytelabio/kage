@@ -127,7 +127,30 @@ async fn records_into_history() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let out = kage(&["--data".as_ref(), data.as_os_str(), "history".as_ref()]).await;
+    // `history` reads through kaged (spawned on demand, stopped afterwards).
+    let status = std::process::Command::new(env!("CARGO"))
+        .args(["build", "-q", "-p", "kage-daemon", "--bin", "kaged"])
+        .status()
+        .expect("cargo build kaged");
+    assert!(status.success(), "building kaged failed");
+    let kaged = PathBuf::from(env!("CARGO_BIN_EXE_kage")).with_file_name("kaged");
+    let daemon = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_kage"));
+        c.env("KAGED", &kaged)
+            .env("XDG_RUNTIME_DIR", dir.join("run"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("PI_SESSION_ID", "intruder-test")
+            .arg("--data")
+            .arg(&data)
+            .args(args)
+            .kill_on_drop(true);
+        c
+    };
+    let out = daemon(&["history", "--scope", "all"])
+        .output()
+        .await
+        .expect("run kage");
+    let _ = daemon(&["daemon", "stop", "--force"]).output().await;
     assert!(
         out.status.success(),
         "{}",
@@ -137,6 +160,7 @@ async fn records_into_history() {
     let rows: Vec<serde_json::Value> = stdout
         .lines()
         .map(|l| serde_json::from_str(l).expect("JSON line"))
+        .filter(|v: &serde_json::Value| v.get("meta").is_none())
         .collect();
     assert_eq!(rows.len(), 10, "{stdout}");
     let _ = std::fs::remove_dir_all(&dir);

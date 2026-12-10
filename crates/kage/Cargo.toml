@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
-description = "kage proxy CLI: MITM recording proxy, SOCKS5/transparent listeners, history and HAR"
+description = "kage: the agent CLI over kaged (sessions, traffic views, exec, events) plus standalone proxy tools"
 
 [[bin]]
 name = "kage"
@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [features]
 # Upstream connections mirror the client's TLS/HTTP-2 fingerprint (see kage-engine).
-browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fingerprint", "dep:sha2", "dep:x509-parser", "dep:tokio-util", "dep:http", "dep:bytes"]
+browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fingerprint", "kage-daemon/browser-fingerprint", "dep:sha2", "dep:x509-parser", "dep:tokio-util", "dep:http", "dep:bytes"]
 
 [dependencies]
 base64 = { workspace = true }
@@ -30,12 +30,24 @@ bytes = { workspace = true, optional = true }
 kage-proxy = { workspace = true }
 kage-intruder = { workspace = true, features = ["proxy"] }
 kage-oast = { workspace = true }
+kage-daemon = { workspace = true }
+kage-script = { workspace = true }
+kage-rpc = { workspace = true }
+kage-view = { workspace = true }
+tonic = { workspace = true }
+tokio-stream = { workspace = true }
+zstd = { workspace = true }
+flate2 = { workspace = true }
+brotli-decompressor = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "net"] }
+toml = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-std", "io-util"] }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 kage-oast = { workspace = true, features = ["mock"] }
+kage-rpc = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time", "net", "io-util"] }
 
 [lints]

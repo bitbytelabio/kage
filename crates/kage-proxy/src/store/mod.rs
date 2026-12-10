@@ -1,6 +1,7 @@
 //! Traffic store: the `Traffic` subsystem handle, its lifecycle, passthrough tracking and
 //! address helpers.
 
+pub(crate) mod agent;
 pub(crate) mod cleanup;
 pub(crate) mod evidence;
 pub(crate) mod fts_queue;
@@ -12,6 +13,10 @@ mod views;
 mod write;
 mod writer;
 
+pub use agent::{
+    BlobLocation, BodyRead, BodySide, ExchangeParts, IssueQuery, IssueRow, ListPage, NewHost,
+    NewIssue, ScopeAuditRow, StoredEvent, severity_rank,
+};
 pub(crate) use perms::{
     create_dir_0700, enforce_mode_0600, enforce_mode_0700, tighten_blob_perms, write_file_0600,
 };
@@ -24,8 +29,8 @@ pub(crate) use schema::{
     RECLAIM_MERGE_PAGES, RECLAIM_MERGE_STEPS,
 };
 pub use views::{
-    ExchangeEvent, ExchangeMeta, HostCount, PageQuery, SiteMap, SiteMapNode, SiteMapQuery,
-    clip_bytes, is_binary_body, truncate_utf8,
+    ExchangeEvent, ExchangeMeta, HostCount, PageQuery, ScopeFilter, SiteMap, SiteMapNode,
+    SiteMapQuery, clip_bytes, is_binary_body, truncate_utf8,
 };
 pub(crate) use views::{
     RequestView, ResponseView, binary_tag, flow_request_view, flow_response_view, header_lines,
@@ -115,6 +120,8 @@ pub struct Traffic {
     pub(crate) events: tokio::sync::broadcast::Sender<ExchangeEvent>,
     pub(crate) writer: WriteQueue,
     pub(crate) sessions: Arc<kage_session::Registry>,
+    /// The scope view (`set_scope`); `None` hides nothing.
+    pub(crate) scope: ArcSwapOption<agent::ScopeState>,
 }
 
 /// Options of [`Traffic::open`].
@@ -241,6 +248,7 @@ impl Traffic {
             events,
             writer,
             sessions: Arc::new(kage_session::Registry::new()),
+            scope: ArcSwapOption::empty(),
         });
         traffic.writer.start(Arc::downgrade(&traffic), write_rx);
 

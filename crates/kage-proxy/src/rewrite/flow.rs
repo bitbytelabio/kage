@@ -693,15 +693,20 @@ impl Sink {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key_of(flow));
-        let (origin, parent_id) = match replay {
-            Some(info) => (info.origin, info.parent_id),
-            None => (crate::origin::PROXY.to_owned(), String::new()),
+        let (origin, parent_id, replay_nonce) = match replay {
+            Some(info) => (info.origin, info.parent_id, info.nonce),
+            None => (
+                crate::origin::PROXY.to_owned(),
+                String::new(),
+                String::new(),
+            ),
         };
         RecordMeta {
             origin,
             tag: self.conn_tag(flow),
             parent_id,
             fp: flow_fingerprint(flow),
+            replay_nonce,
         }
     }
 

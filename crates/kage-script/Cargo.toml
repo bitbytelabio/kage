@@ -1,0 +1,30 @@
+[package]
+name = "kage-script"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "kage's function registry (names, parameters, docs, effects, JSON handlers) and, behind the `engine` feature, the Rhai exec engine with persistent sessions, budgets and the `ref` index"
+
+[features]
+default = []
+# The Rhai engine, its bindings over the registry and the `ref` documentation index.
+engine = ["dep:rhai", "dep:kage-hook", "dep:tokio", "dep:regex", "dep:url", "dep:form_urlencoded", "dep:base64"]
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+rhai = { workspace = true, optional = true, features = ["std", "sync", "serde", "no_module", "no_time", "metadata", "internals"] }
+kage-hook = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "time"] }
+regex = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+form_urlencoded = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

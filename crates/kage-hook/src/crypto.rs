@@ -155,13 +155,6 @@ pub(crate) fn hmac_dyn<M: Mac + KeyInit>(
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
-fn hmac_raw<M: Mac + KeyInit>(key: &[u8], data: &[u8]) -> Vec<u8> {
-    // HMAC accepts keys of any length, so this never fails.
-    let mut mac = <M as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
-}
-
 fn bytes(value: &Dynamic, func: &str) -> Fallible<Vec<u8>> {
     with_bytes(value, func, <[u8]>::to_vec)
 }
@@ -560,24 +553,16 @@ fn totp(secret_b32: &str, opts: &Map) -> Fallible<String> {
     };
     let key = base32_decode_with(&data_encoding::BASE32, secret_b32, "totp")
         .map_err(|_| "totp: secret is not valid base32")?;
-    let counter = (time / period.unsigned_abs()).to_be_bytes();
-    let h = match algorithm.as_str() {
-        "SHA1" => hmac_raw::<Hmac<Sha1>>(&key, &counter),
-        "SHA256" => hmac_raw::<Hmac<Sha256>>(&key, &counter),
-        "SHA512" => hmac_raw::<Hmac<Sha512>>(&key, &counter),
-        other => {
-            return Err(
-                format!("totp: unsupported algorithm {other} (SHA1, SHA256, SHA512)").into(),
-            );
-        }
-    };
-    let o = usize::from(h[h.len() - 1] & 0x0f);
-    let bin = u32::from_be_bytes([h[o] & 0x7f, h[o + 1], h[o + 2], h[o + 3]]);
+    let alg = kage_vault::otp::Algorithm::parse(&algorithm)
+        .ok_or_else(|| format!("totp: unsupported algorithm {algorithm} (SHA1, SHA256, SHA512)"))?;
     let digits = u32::try_from(digits).unwrap_or(6);
-    Ok(format!(
-        "{:0width$}",
-        bin % 10u32.pow(digits),
-        width = digits as usize
+    Ok(kage_vault::otp::totp(
+        alg,
+        &key,
+        i64::try_from(time).unwrap_or(i64::MAX),
+        period.unsigned_abs(),
+        0,
+        digits,
     ))
 }
 

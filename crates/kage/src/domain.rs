@@ -1,0 +1,615 @@
+//! Registry-driven verbs: `kage <group> <sub> [ARGS] [--opt V]` calls `<group>.<sub>` with
+//! positionals bound in parameter order and `--opt` values typed from the function's
+//! descriptor (`kage account otp add alice --uri …` → `account.otp_add`). Help comes from the
+//! same descriptors, so the CLI and `kage ref` never disagree.
+
+use std::io::Read as _;
+use std::path::Path;
+
+use kage_rpc::{RpcError, exit};
+use kage_script::FnDesc;
+use serde_json::{Map, Value};
+
+use crate::client::connect;
+use crate::output::{self, Fmt};
+
+/// Verb aliases that do not follow `<group>.<sub>`.
+const ALIASES: &[(&str, &str)] = &[
+    ("account.show", "account.get"),
+    ("secret.show", "secret.get"),
+    ("authz.run", "authz.matrix"),
+    ("captcha.balance", "captcha.usage"),
+];
+
+fn usage(msg: impl Into<String>) -> RpcError {
+    RpcError::new("usage", msg, exit::USAGE)
+}
+
+fn descs() -> &'static [FnDesc] {
+    kage_daemon::functions()
+}
+
+fn find(name: &str) -> Option<&'static FnDesc> {
+    let name = ALIASES
+        .iter()
+        .find(|(a, _)| *a == name)
+        .map_or(name, |(_, f)| f);
+    descs().iter().find(|d| d.name == name)
+}
+
+/// The registry groups that have verbs (`account`, `mail`, …).
+pub(crate) fn groups() -> Vec<&'static str> {
+    let mut g: Vec<&str> = descs()
+        .iter()
+        .filter_map(|d| d.name.split_once('.').map(|(g, _)| g))
+        .collect();
+    g.sort_unstable();
+    g.dedup();
+    g
+}
+
+fn group_help(group: &str) -> String {
+    let mut s = format!(
+        "kage {group} <verb> [ARGS] [--option VALUE]   (= kage call {group}.<verb> '{{…}}')\n\n"
+    );
+    let mut fs: Vec<&FnDesc> = descs()
+        .iter()
+        .filter(|d| d.name.starts_with(&format!("{group}.")))
+        .collect();
+    fs.sort_by(|a, b| a.name.cmp(&b.name));
+    for d in fs {
+        let verb = d.name[group.len() + 1..].replace('_', " ");
+        let first = d.doc.split(". ").next().unwrap_or(d.doc);
+        s.push_str(&format!("  {verb:<16} {}\n", first.trim_end_matches('.')));
+    }
+    s.push_str(&format!(
+        "\nkage {group} <verb> --help for arguments; kage ref <words> to search all functions.\n"
+    ));
+    s
+}
+
+fn fn_help(d: &FnDesc, verb: &str) -> String {
+    let mut s = format!("kage {verb}");
+    for p in d.params.iter().filter(|p| !p.flatten) {
+        s.push_str(&if p.required {
+            format!(" <{}>", p.name)
+        } else {
+            format!(" [{}]", p.name)
+        });
+    }
+    s.push_str(&format!("\n\n{}\n", d.doc));
+    let pos: Vec<_> = d.params.iter().filter(|p| !p.flatten).collect();
+    if !pos.is_empty() {
+        s.push_str("\nArguments:\n");
+        for p in pos {
+            s.push_str(&format!("  {:<18} {} {}\n", p.name, p.ty, p.doc));
+        }
+    }
+    if !d.options.is_empty() {
+        s.push_str("\nOptions:\n");
+        for (k, ty, doc) in &d.options {
+            s.push_str(&format!("  --{:<16} {ty} {doc}\n", k.replace('_', "-")));
+        }
+    }
+    s.push_str(
+        "\nValues: @FILE reads a file, @- stdin; JSON is accepted for map/array arguments.\n",
+    );
+    if !d.example.is_empty() {
+        s.push_str(&format!("\nExample (Rhai): {}\n", d.example));
+    }
+    s
+}
+
+fn read_at(v: &str) -> Result<String, RpcError> {
+    let Some(path) = v.strip_prefix('@') else {
+        return Ok(v.to_owned());
+    };
+    if path == "-" {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| RpcError::new("io", format!("read stdin: {e}"), exit::RUNTIME))?;
+        return Ok(s);
+    }
+    std::fs::read_to_string(path).map_err(|e| usage(format!("read {path}: {e}")))
+}
+
+/// Types a CLI string by the parameter type.
+fn coerce(name: &str, ty: &str, raw: &str) -> Result<Value, RpcError> {
+    let ty = ty.to_ascii_lowercase();
+    Ok(match ty.as_str() {
+        "int" | "i64" | "integer" => Value::from(
+            raw.parse::<i64>()
+                .map_err(|_| usage(format!("--{name} wants an integer, got {raw:?}")))?,
+        ),
+        "float" | "f64" | "number" => Value::from(
+            raw.parse::<f64>()
+                .map_err(|_| usage(format!("--{name} wants a number, got {raw:?}")))?,
+        ),
+        "bool" => match raw {
+            "" | "1" | "true" | "yes" | "on" => Value::Bool(true),
+            "0" | "false" | "no" | "off" => Value::Bool(false),
+            _ => return Err(usage(format!("--{name} wants true or false, got {raw:?}"))),
+        },
+        // Paths are read by kaged, whose working directory is not ours: make them absolute.
+        "path" => {
+            let p = std::path::Path::new(raw);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map_err(|e| usage(e.to_string()))?
+                    .join(p)
+            };
+            Value::String(abs.display().to_string())
+        }
+        // A file name (made absolute when it exists here) or the value itself.
+        "file_or_text" => {
+            let p = std::path::Path::new(raw);
+            match std::fs::canonicalize(p) {
+                Ok(abs) if p.is_file() => Value::String(abs.display().to_string()),
+                _ => Value::String(raw.to_owned()),
+            }
+        }
+        "array" => {
+            let text = read_at(raw)?;
+            if text.trim_start().starts_with('[') {
+                serde_json::from_str(&text).map_err(|e| usage(format!("--{name}: {e}")))?
+            } else if raw.starts_with('@') {
+                Value::from(
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+            } else if text.contains(": ") || text.contains([' ', ';']) {
+                // A header line or a cookie string is one item; repeat the flag for more.
+                Value::from(vec![text])
+            } else {
+                Value::from(
+                    text.split(',')
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+            }
+        }
+        _ => {
+            let text = read_at(raw)?;
+            let t = text.trim_start();
+            if ty != "string" && (t.starts_with('{') || t.starts_with('[')) {
+                serde_json::from_str(t).map_err(|e| usage(format!("--{name}: {e}")))?
+            } else {
+                Value::String(text)
+            }
+        }
+    })
+}
+
+/// Binds CLI words (after the verb) to a call's argument object.
+pub(crate) fn bind(d: &FnDesc, words: &[String]) -> Result<Value, RpcError> {
+    let ty_of = |k: &str| -> Option<&'static str> {
+        d.params
+            .iter()
+            .filter(|p| !p.flatten)
+            .find(|p| p.name == k)
+            .map(|p| p.ty)
+            .or_else(|| {
+                d.options
+                    .iter()
+                    .find(|(o, _, _)| *o == k)
+                    .map(|(_, t, _)| *t)
+            })
+    };
+    let mut out = Map::new();
+    let mut positional = d.params.iter().filter(|p| !p.flatten);
+    let mut i = 0;
+    while i < words.len() {
+        let w = &words[i];
+        if let Some(flag) = w.strip_prefix("--").filter(|f| !f.is_empty()) {
+            let (name, inline) = match flag.split_once('=') {
+                Some((n, v)) => (n.replace('-', "_"), Some(v.to_owned())),
+                None => (flag.replace('-', "_"), None),
+            };
+            let (name, negated) = match name.strip_prefix("no_") {
+                Some(n) if ty_of(n) == Some("bool") => (n.to_owned(), true),
+                _ => (name, false),
+            };
+            let Some(ty) = ty_of(&name) else {
+                let known: Vec<String> = d
+                    .options
+                    .iter()
+                    .map(|(k, _, _)| k.replace('_', "-"))
+                    .collect();
+                let hint = kage_script::registry::suggest(
+                    &name.replace('_', "-"),
+                    known.iter().map(String::as_str),
+                )
+                .map(|s| format!("did you mean --{s}?"))
+                .unwrap_or_default();
+                return Err(usage(format!(
+                    "{} has no option --{}",
+                    d.name,
+                    name.replace('_', "-")
+                ))
+                .with_hint(hint));
+            };
+            let raw = if negated {
+                "false".to_owned()
+            } else if let Some(v) = inline {
+                v
+            } else if ty == "bool"
+                && words
+                    .get(i + 1)
+                    .is_none_or(|n| !matches!(n.as_str(), "true" | "false" | "0" | "1"))
+            {
+                String::new()
+            } else {
+                i += 1;
+                words
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| usage(format!("--{} needs a value", name.replace('_', "-"))))?
+            };
+            let v = coerce(&name, ty, &raw)?;
+            // A repeated array option accumulates.
+            match (out.get_mut(&name), ty) {
+                (Some(Value::Array(a)), "array") => {
+                    a.extend(v.as_array().cloned().unwrap_or_default())
+                }
+                _ => {
+                    out.insert(name, v);
+                }
+            }
+        } else {
+            let p = positional
+                .by_ref()
+                .find(|p| !out.contains_key(p.name))
+                .ok_or_else(|| usage(format!("{} takes no more arguments (got {w:?})", d.name)))?;
+            out.insert(p.name.to_owned(), coerce(p.name, p.ty, w)?);
+        }
+        i += 1;
+    }
+    if let Some(p) = d
+        .params
+        .iter()
+        .find(|p| p.required && !p.flatten && !out.contains_key(p.name))
+    {
+        return Err(usage(format!("missing <{}> ({})", p.name, p.doc))
+            .with_hint(format!("kage {} --help", d.name.replace('.', " "))));
+    }
+    Ok(Value::Object(out))
+}
+
+/// Prints a call result: pages as rows, `{pending: true}` as exit 5.
+pub(crate) fn print(fmt: Fmt, v: &Value) -> u8 {
+    if let Some(items) = v.get("items").and_then(Value::as_array) {
+        let mut cols: Vec<String> = Vec::new();
+        for it in items.iter().take(20) {
+            if let Some(o) = it.as_object() {
+                for (k, val) in o {
+                    if cols.len() < 7
+                        && !cols.contains(k)
+                        && !val.is_object()
+                        && !(val.is_array() && val.to_string().len() > 60)
+                    {
+                        cols.push(k.clone());
+                    }
+                }
+            }
+        }
+        let heads: Vec<String> = cols.iter().map(|c| c.to_ascii_uppercase()).collect();
+        let pairs: Vec<(&str, &str)> = cols
+            .iter()
+            .map(String::as_str)
+            .zip(heads.iter().map(String::as_str))
+            .collect();
+        output::page(fmt, v, &pairs);
+    } else if fmt == Fmt::Text
+        && let Some(t) = v.get("text").and_then(Value::as_str)
+        && v.as_object().is_some_and(|o| o.len() <= 2)
+    {
+        output::text(t);
+    } else {
+        output::value(fmt, v);
+    }
+    if v.get("pending").and_then(Value::as_bool) == Some(true) {
+        exit::PENDING
+    } else {
+        exit::OK
+    }
+}
+
+/// Resolves `words` (`[group, sub…, args…]`) to a function and its bound arguments; `Ok(None)`
+/// means help was printed.
+pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value)>, RpcError> {
+    let group = words[0].as_str();
+    // Top-level verbs: `kage send [ID] …` = http.send (positional = --from), `kage diff A B`.
+    if let Some(func) = match group {
+        "send" => Some("http.send"),
+        "diff" => Some("diff"),
+        _ => None,
+    } {
+        let d = find(func).ok_or_else(|| usage(format!("{func} is not registered")))?;
+        let rest = &words[1..];
+        if rest.iter().any(|a| a == "--help" || a == "-h") {
+            output::text(&fn_help(d, group));
+            return Ok(None);
+        }
+        if func == "http.send" {
+            let mut rest = rest.to_vec();
+            // The first word that is neither an option nor an option's value is the exchange.
+            let mut i = 0;
+            while i < rest.len() {
+                let w = &rest[i];
+                if let Some(flag) = w.strip_prefix("--") {
+                    let name = flag
+                        .split_once('=')
+                        .map_or(flag, |(n, _)| n)
+                        .replace('-', "_");
+                    let takes_value = !flag.contains('=')
+                        && d.options
+                            .iter()
+                            .find(|(k, _, _)| *k == name)
+                            .is_some_and(|(_, t, _)| *t != "bool");
+                    i += if takes_value { 2 } else { 1 };
+                    continue;
+                }
+                let id = rest.remove(i);
+                rest.extend(["--from".to_owned(), id]);
+                break;
+            }
+            return Ok(Some((d, bind(d, &rest)?)));
+        }
+        return Ok(Some((d, bind(d, rest)?)));
+    }
+    if !groups().contains(&group) {
+        let gs = groups();
+        let hint = kage_script::registry::suggest(group, gs.iter().copied())
+            .map(|s| format!("did you mean `kage {s}`?"))
+            .unwrap_or_else(|| "kage --help".to_owned());
+        return Err(usage(format!("unknown verb {group:?}")).with_hint(hint));
+    }
+    let rest = &words[1..];
+    if rest.is_empty() || matches!(rest[0].as_str(), "--help" | "-h" | "help") {
+        output::text(&group_help(group));
+        return Ok(None);
+    }
+    // Longest match: `otp add` → `.otp_add` before `.otp`.
+    let subs: Vec<&String> = rest
+        .iter()
+        .take_while(|w| !w.starts_with('-'))
+        .take(3)
+        .collect();
+    for n in (1..=subs.len()).rev() {
+        let name = format!(
+            "{group}.{}",
+            subs[..n]
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("_")
+        );
+        if let Some(d) = find(&name) {
+            let args = &rest[n..];
+            if args.iter().any(|a| a == "--help" || a == "-h") {
+                output::text(&fn_help(
+                    d,
+                    &format!(
+                        "{group} {}",
+                        subs[..n]
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                ));
+                return Ok(None);
+            }
+            return Ok(Some((d, bind(d, args)?)));
+        }
+    }
+    let verbs: Vec<String> = descs()
+        .iter()
+        .filter_map(|d| {
+            d.name
+                .strip_prefix(&format!("{group}."))
+                .map(|v| v.replace('_', " "))
+        })
+        .collect();
+    let hint = kage_script::registry::suggest(&rest[0], verbs.iter().map(String::as_str))
+        .map_or_else(
+            || format!("kage {group} --help"),
+            |s| format!("did you mean `kage {group} {s}`?"),
+        );
+    Err(usage(format!("unknown verb `{group} {}`", rest[0])).with_hint(hint))
+}
+
+/// Global flags written after an external verb (`kage account ls --json`).
+#[derive(Default)]
+pub(crate) struct Globals {
+    pub(crate) json: bool,
+    pub(crate) text: bool,
+    pub(crate) data: Option<std::path::PathBuf>,
+    pub(crate) session: Option<String>,
+}
+
+/// Splits global flags out of an external verb's words.
+pub(crate) fn globals(words: Vec<String>) -> Result<(Vec<String>, Globals), RpcError> {
+    let mut g = Globals::default();
+    let mut out = Vec::with_capacity(words.len());
+    let mut it = words.into_iter();
+    while let Some(w) = it.next() {
+        match w.as_str() {
+            "--json" => g.json = true,
+            "--text" => g.text = true,
+            "--data" => {
+                g.data = Some(
+                    it.next()
+                        .ok_or_else(|| usage("--data needs a value"))?
+                        .into(),
+                )
+            }
+            "--session" => {
+                g.session = Some(it.next().ok_or_else(|| usage("--session needs a value"))?)
+            }
+            _ => {
+                if let Some(v) = w.strip_prefix("--data=") {
+                    g.data = Some(v.into());
+                } else if let Some(v) = w.strip_prefix("--session=") {
+                    g.session = Some(v.to_owned());
+                } else {
+                    out.push(w);
+                }
+            }
+        }
+    }
+    Ok((out, g))
+}
+
+/// `kage account share NAME --to LINK [--include-secrets --passphrase P]`: a one-account pack
+/// from this project imported into the linked one (never a shared store).
+async fn share(fmt: Fmt, data: &Path, key: String, words: &[String]) -> Result<u8, RpcError> {
+    let mut name = None;
+    let (mut to, mut secrets, mut pass) = (None, false, None);
+    let mut it = words.iter();
+    while let Some(w) = it.next() {
+        match w.as_str() {
+            "--to" => to = it.next().cloned(),
+            "--include-secrets" => secrets = true,
+            "--passphrase" => {
+                pass = Some(
+                    read_at(
+                        it.next()
+                            .ok_or_else(|| usage("--passphrase needs a value"))?,
+                    )?
+                    .trim_end_matches('\n')
+                    .to_owned(),
+                )
+            }
+            "--help" | "-h" => {
+                output::text(
+                    "kage account share NAME --to LINK [--include-secrets --passphrase P|@file|@-]\n\nCopies one account into a linked project (kage link add) as a one-off pack.\n",
+                );
+                return Ok(exit::OK);
+            }
+            other if name.is_none() && !other.starts_with("--") => name = Some(other.to_owned()),
+            other => return Err(usage(format!("unexpected {other:?}"))),
+        }
+    }
+    let name = name.ok_or_else(|| usage("kage account share NAME --to LINK"))?;
+    let to = to.ok_or_else(|| usage("--to LINK (kage link ls)"))?;
+    let target = crate::links::resolve(data, &to)?;
+    let mut c = connect(data, key.clone(), true).await?;
+    // In the project's 0700 daemon dir, never a shared temp dir.
+    let dir = c.paths.dir.join("tmp");
+    kage_rpc::paths::create_dir_0700(&dir)
+        .map_err(|e| RpcError::new("io", e.to_string(), exit::RUNTIME))?;
+    let tmp = dir.join(format!(
+        "share-{}-{}.kpack",
+        std::process::id(),
+        crate::client::rand_suffix()
+    ));
+    let mut args = serde_json::json!({"out": tmp, "accounts": [name], "include_secrets": secrets});
+    if let Some(p) = &pass {
+        args["passphrase"] = Value::String(p.clone());
+    }
+    c.call("pack.export", args).await?;
+    let mut other = connect(&target, key, true).await;
+    let res = match other.as_mut() {
+        Ok(o) => {
+            let mut args = serde_json::json!({"file": tmp});
+            if let Some(p) = &pass {
+                args["passphrase"] = Value::String(p.clone());
+            }
+            o.call("pack.import", args).await
+        }
+        Err(e) => Err(e.clone()),
+    };
+    let _ = std::fs::remove_file(&tmp);
+    let v = res?;
+    Ok(print(
+        fmt,
+        &serde_json::json!({"shared": name, "to": to, "result": v}),
+    ))
+}
+
+/// Runs `kage <group> <verb> …`.
+pub(crate) async fn run(
+    fmt: Fmt,
+    data: &Path,
+    key: String,
+    words: Vec<String>,
+) -> Result<u8, RpcError> {
+    if words.len() >= 2 && words[0] == "account" && words[1] == "share" {
+        return share(fmt, data, key, &words[2..]).await;
+    }
+    let Some((d, args)) = resolve(&words)? else {
+        return Ok(exit::OK);
+    };
+    let mut c = connect(data, key, true).await?;
+    let v = c.call(&d.name, args).await?;
+    Ok(print(fmt, &v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn binds_positionals_options_and_types() {
+        let (d, v) = resolve(&w(
+            "account otp add alice --secret JBSWY3DPEHPK3PXP --digits 8",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(d.name, "account.otp_add");
+        assert_eq!(v["name"], "alice");
+        assert_eq!(v["digits"], 8);
+        let (d, v) = resolve(&w("account show bob")).unwrap().unwrap();
+        assert_eq!(
+            (d.name.as_str(), v["name"].as_str()),
+            ("account.get", Some("bob"))
+        );
+        let (_, v) = resolve(&w("secret get api --reveal")).unwrap().unwrap();
+        assert_eq!(v["reveal"], true);
+        let e = resolve(&w("account new")).unwrap_err();
+        assert_eq!(e.exit, exit::USAGE);
+        let e = resolve(&w("account nw x")).unwrap_err();
+        assert!(e.hint.contains("account new"), "{}", e.hint);
+        let e = resolve(&w("account new x --rolee admin")).unwrap_err();
+        assert!(e.hint.contains("--role"), "{}", e.hint);
+
+        // The exchange of `send` is found after options and their values.
+        for words in [
+            "send --persona alice X1",
+            "send --hooks X1",
+            "send X1 --persona alice",
+            "send --timeout=5 X1",
+        ] {
+            let (d, v) = resolve(&w(words)).unwrap().unwrap();
+            assert_eq!(
+                (d.name.as_str(), v["from"].as_str()),
+                ("http.send", Some("X1")),
+                "{words}"
+            );
+            assert!(v.get("req").is_none(), "{words}");
+        }
+        // Handle lists split on commas; header lines stay whole.
+        let (_, v) = resolve(&w("job start authz --ids kage://ex/A,kage://ex/B"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["ids"], serde_json::json!(["kage://ex/A", "kage://ex/B"]));
+        let (_, v) =
+            resolve(&["persona", "set", "p", "--headers", "Cookie: a=b, c=d"].map(str::to_owned))
+                .unwrap()
+                .unwrap();
+        assert_eq!(v["headers"], serde_json::json!(["Cookie: a=b, c=d"]));
+    }
+}

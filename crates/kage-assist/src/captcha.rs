@@ -1,0 +1,519 @@
+//! 2Captcha API v2: the client, widget detection in HTML, and task objects.
+
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+/// Why a task produced no solution. The API key never appears here.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SolveError {
+    #[error("2Captcha {code}: {description}")]
+    Api { code: String, description: String },
+    #[error("2Captcha request failed: {0}")]
+    Http(String),
+    #[error("2Captcha did not solve the task within {0:?}")]
+    Timeout(Duration),
+    #[error("{0}")]
+    Unsupported(String),
+}
+
+/// A solved task: its id (for reports), its `solution` and the reported cost.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Solved {
+    pub task_id: u64,
+    pub solution: Value,
+    pub cost: String,
+}
+
+/// A 2Captcha API v2 client.
+#[derive(Debug, Clone)]
+pub struct TwoCaptcha {
+    key: String,
+    base: String,
+    http: reqwest::Client,
+    /// Wait between two `getTaskResult` calls.
+    pub poll: Duration,
+    /// Longest wait for one task.
+    pub deadline: Duration,
+}
+
+impl TwoCaptcha {
+    /// A client of `base` (`https://api.2captcha.com`).
+    pub fn new(key: &str, base: &str) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap_or_default();
+        Self {
+            key: key.trim().to_owned(),
+            base: base.trim_end_matches('/').to_owned(),
+            http,
+            poll: Duration::from_secs(5),
+            deadline: Duration::from_secs(180),
+        }
+    }
+
+    async fn call(&self, method: &str, body: Value) -> Result<Value, SolveError> {
+        let resp = self
+            .http
+            .post(format!("{}/{method}", self.base))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| SolveError::Http(e.without_url().to_string()))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| SolveError::Http(e.without_url().to_string()))?;
+        if text.len() > 1 << 20 {
+            return Err(SolveError::Http("response exceeded 1 MiB".to_owned()));
+        }
+        let reply: Value = serde_json::from_str(&text)
+            .map_err(|e| SolveError::Http(format!("response JSON: {e}")))?;
+        if reply.get("errorId").and_then(Value::as_i64).unwrap_or(0) != 0 {
+            let f = |k: &str, d: &str| reply.get(k).and_then(Value::as_str).unwrap_or(d).to_owned();
+            return Err(SolveError::Api {
+                code: f("errorCode", "ERROR_UNKNOWN"),
+                description: f("errorDescription", ""),
+            });
+        }
+        Ok(reply)
+    }
+
+    /// Submits `task` and polls until its solution is ready.
+    pub async fn solve(&self, task: Value) -> Result<Solved, SolveError> {
+        if self.key.is_empty() {
+            return Err(SolveError::Api {
+                code: "ERROR_KEY_NOT_SET".to_owned(),
+                description: "no 2Captcha API key".to_owned(),
+            });
+        }
+        let started = Instant::now();
+        let created = self
+            .call("createTask", json!({"clientKey": self.key, "task": task}))
+            .await?;
+        let task_id = created
+            .get("taskId")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| SolveError::Http("createTask returned no taskId".to_owned()))?;
+        loop {
+            tokio::time::sleep(self.poll).await;
+            let res = self
+                .call(
+                    "getTaskResult",
+                    json!({"clientKey": self.key, "taskId": task_id}),
+                )
+                .await?;
+            if res.get("status").and_then(Value::as_str) == Some("ready") {
+                return Ok(Solved {
+                    task_id,
+                    solution: res.get("solution").cloned().unwrap_or(Value::Null),
+                    cost: res
+                        .get("cost")
+                        .map(|c| c.as_str().map_or_else(|| c.to_string(), str::to_owned))
+                        .unwrap_or_default(),
+                });
+            }
+            if started.elapsed() > self.deadline {
+                return Err(SolveError::Timeout(self.deadline));
+            }
+        }
+    }
+
+    /// Reports whether the site accepted the answer of `task_id`.
+    pub async fn report(&self, task_id: u64, correct: bool) -> Result<(), SolveError> {
+        let method = if correct {
+            "reportCorrect"
+        } else {
+            "reportIncorrect"
+        };
+        self.call(method, json!({"clientKey": self.key, "taskId": task_id}))
+            .await
+            .map(drop)
+    }
+
+    /// The account balance.
+    pub async fn balance(&self) -> Result<f64, SolveError> {
+        let v = self
+            .call("getBalance", json!({"clientKey": self.key}))
+            .await?;
+        Ok(v.get("balance").and_then(Value::as_f64).unwrap_or(0.0))
+    }
+}
+
+/// A captcha widget found in a page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Widget {
+    /// `recaptcha`, `recaptcha-v3`, `turnstile`, `funcaptcha`, `geetest`, `mtcaptcha`,
+    /// `friendly`, `yandex`, `hcaptcha`.
+    pub kind: String,
+    pub sitekey: String,
+    #[serde(default)]
+    pub enterprise: bool,
+    #[serde(default)]
+    pub invisible: bool,
+    /// reCAPTCHA v3 / Turnstile action.
+    #[serde(default)]
+    pub action: String,
+    /// FunCaptcha API subdomain.
+    #[serde(default)]
+    pub api_host: String,
+}
+
+struct Pattern {
+    kind: &'static str,
+    re: Regex,
+}
+
+static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
+    let p = |kind, re: &str| Pattern {
+        kind,
+        re: Regex::new(re).expect("valid literal regex"),
+    };
+    vec![
+        p(
+            "turnstile",
+            r#"(?is)class=["'][^"']*cf-turnstile[^"']*["'][^>]*?data-sitekey=["']([0-9A-Za-z_-]+)["']"#,
+        ),
+        p(
+            "turnstile",
+            r#"(?is)data-sitekey=["']([0-9A-Za-z_-]+)["'][^>]*?class=["'][^"']*cf-turnstile"#,
+        ),
+        p(
+            "turnstile",
+            r#"(?is)turnstile\.render\([^)]*?sitekey["']?\s*:\s*["']([0-9A-Za-z_-]+)["']"#,
+        ),
+        p(
+            "hcaptcha",
+            r#"(?is)class=["'][^"']*h-captcha[^"']*["'][^>]*?data-sitekey=["']([0-9a-f-]{36})["']"#,
+        ),
+        p(
+            "recaptcha",
+            r#"(?is)class=["'][^"']*g-recaptcha[^"']*["'][^>]*?data-sitekey=["']([0-9A-Za-z_-]{40})["']"#,
+        ),
+        p(
+            "recaptcha",
+            r#"(?is)data-sitekey=["']([0-9A-Za-z_-]{40})["'][^>]*?class=["'][^"']*g-recaptcha"#,
+        ),
+        p(
+            "recaptcha-v3",
+            r#"(?i)recaptcha/(?:api|enterprise)\.js\?[^"'\s>]*render=([0-9A-Za-z_-]{40})"#,
+        ),
+        p(
+            "recaptcha-v3",
+            r#"(?i)grecaptcha(?:\.enterprise)?\.execute\(\s*["']([0-9A-Za-z_-]{40})["']"#,
+        ),
+        p("funcaptcha", r#"(?i)data-pkey=["']([0-9A-F-]{36})["']"#),
+        p(
+            "funcaptcha",
+            r#"(?i)arkoselabs\.com/v2/([0-9A-F-]{36})/api\.js"#,
+        ),
+        p(
+            "geetest",
+            r#"(?is)(?:captchaId|captcha_id)["']?\s*[:=]\s*["']([0-9a-f]{32})["']"#,
+        ),
+        p(
+            "mtcaptcha",
+            r#"(?is)["']?sitekey["']?\s*:\s*["'](MTPublic-[0-9A-Za-z]+)["']"#,
+        ),
+        p(
+            "friendly",
+            r#"(?is)class=["'][^"']*frc-captcha[^"']*["'][^>]*?data-sitekey=["']([0-9A-Z]+)["']"#,
+        ),
+        p(
+            "yandex",
+            r#"(?is)class=["'][^"']*smart-captcha[^"']*["'][^>]*?data-sitekey=["']([0-9A-Za-z_-]+)["']"#,
+        ),
+    ]
+});
+
+static RC_ENTERPRISE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)recaptcha/enterprise\.js").expect("valid literal regex"));
+static RC_INVISIBLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)data-size=["']invisible["']"#).expect("valid literal regex")
+});
+static DATA_ACTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)data-action=["']([^"']+)["']"#).expect("valid literal regex")
+});
+static ARKOSE_HOST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)https?://([a-z0-9.-]*arkoselabs\.com)").expect("valid literal regex")
+});
+
+/// Captcha widgets in an HTML document (distinct by kind and sitekey).
+pub fn detect(html: &str) -> Vec<Widget> {
+    let mut out: Vec<Widget> = Vec::new();
+    for p in PATTERNS.iter() {
+        for c in p.re.captures_iter(html) {
+            let key = c[1].to_owned();
+            if out.iter().any(|w| w.sitekey == key) {
+                continue;
+            }
+            let mut w = Widget {
+                kind: p.kind.to_owned(),
+                sitekey: key,
+                ..Widget::default()
+            };
+            if w.kind.starts_with("recaptcha") {
+                w.enterprise = RC_ENTERPRISE.is_match(html);
+                w.invisible = RC_INVISIBLE.is_match(html);
+            }
+            if matches!(w.kind.as_str(), "turnstile" | "recaptcha" | "recaptcha-v3")
+                && let Some(a) = DATA_ACTION.captures(html)
+            {
+                w.action = a[1].to_owned();
+            }
+            if w.kind == "funcaptcha"
+                && let Some(h) = ARKOSE_HOST.captures(html)
+            {
+                w.api_host = h[1].to_owned();
+            }
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// The proxyless 2Captcha task of a token widget on `url`.
+pub fn token_task(w: &Widget, url: &str, user_agent: &str) -> Result<Value, SolveError> {
+    let mut t = Map::new();
+    t.insert("websiteURL".to_owned(), json!(url));
+    let mut ua = false;
+    let ty = match w.kind.as_str() {
+        "recaptcha" => {
+            t.insert("websiteKey".to_owned(), json!(w.sitekey));
+            t.insert("isInvisible".to_owned(), json!(w.invisible));
+            ua = true;
+            if w.enterprise {
+                if !w.action.is_empty() {
+                    t.insert("pageAction".to_owned(), json!(w.action));
+                }
+                "RecaptchaV2EnterpriseTaskProxyless"
+            } else {
+                "RecaptchaV2TaskProxyless"
+            }
+        }
+        "recaptcha-v3" => {
+            t.insert("websiteKey".to_owned(), json!(w.sitekey));
+            t.insert(
+                "pageAction".to_owned(),
+                json!(if w.action.is_empty() {
+                    "verify"
+                } else {
+                    &w.action
+                }),
+            );
+            t.insert("minScore".to_owned(), json!(0.7));
+            if w.enterprise {
+                t.insert("isEnterprise".to_owned(), json!(true));
+            }
+            "RecaptchaV3TaskProxyless"
+        }
+        "turnstile" => {
+            t.insert("websiteKey".to_owned(), json!(w.sitekey));
+            if !w.action.is_empty() {
+                t.insert("action".to_owned(), json!(w.action));
+            }
+            "TurnstileTaskProxyless"
+        }
+        "funcaptcha" => {
+            t.insert("websitePublicKey".to_owned(), json!(w.sitekey));
+            if !w.api_host.is_empty() {
+                t.insert("funcaptchaApiJSSubdomain".to_owned(), json!(w.api_host));
+            }
+            ua = true;
+            "FunCaptchaTaskProxyless"
+        }
+        "geetest" => {
+            t.insert("version".to_owned(), json!(4));
+            t.insert(
+                "initParameters".to_owned(),
+                json!({"captcha_id": w.sitekey}),
+            );
+            ua = true;
+            "GeeTestTaskProxyless"
+        }
+        "mtcaptcha" => {
+            t.insert("websiteKey".to_owned(), json!(w.sitekey));
+            "MtCaptchaTaskProxyless"
+        }
+        "friendly" => {
+            t.insert("websiteKey".to_owned(), json!(w.sitekey));
+            "FriendlyCaptchaTaskProxyless"
+        }
+        "yandex" => {
+            t.insert("websiteKey".to_owned(), json!(w.sitekey));
+            ua = true;
+            "YandexSmartCaptchaTaskProxyless"
+        }
+        "hcaptcha" => {
+            return Err(SolveError::Unsupported(
+                "2Captcha does not solve hCaptcha".to_owned(),
+            ));
+        }
+        other => {
+            return Err(SolveError::Unsupported(format!(
+                "unknown captcha type {other}"
+            )));
+        }
+    };
+    if ua && !user_agent.is_empty() {
+        t.insert("userAgent".to_owned(), json!(user_agent));
+    }
+    t.insert("type".to_owned(), json!(ty));
+    Ok(Value::Object(t))
+}
+
+/// Image task kinds.
+pub const IMAGE_KINDS: &[&str] = &[
+    "normal",
+    "text",
+    "grid",
+    "coordinates",
+    "rotate",
+    "boundingbox",
+    "drawaround",
+    "audio",
+];
+
+/// The 2Captcha task of an image (or audio) captcha. `body` is base64; `extra` carries
+/// `comment`/`question`, `instructions`, `numeric`, `lang`…
+pub fn image_task(kind: &str, body: &str, extra: &Map<String, Value>) -> Result<Value, SolveError> {
+    let need = |k: &str| -> Result<(), SolveError> {
+        if extra
+            .get(k)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(SolveError::Unsupported(format!(
+                "{kind} captchas need `{k}`"
+            )));
+        }
+        Ok(())
+    };
+    let mut t = extra.clone();
+    let ty = match kind {
+        "normal" => "ImageToTextTask",
+        "text" => {
+            need("comment")?;
+            "TextCaptchaTask"
+        }
+        "grid" => {
+            need("comment")?;
+            "GridTask"
+        }
+        "coordinates" => "CoordinatesTask",
+        "rotate" => "RotateTask",
+        "boundingbox" => {
+            need("comment")?;
+            "BoundingBoxTask"
+        }
+        "drawaround" => {
+            need("comment")?;
+            "DrawAroundTask"
+        }
+        "audio" => {
+            t.entry("lang".to_owned()).or_insert(json!("en"));
+            "AudioTask"
+        }
+        other => {
+            return Err(SolveError::Unsupported(format!(
+                "image kind must be one of {IMAGE_KINDS:?}, got {other}"
+            )));
+        }
+    };
+    t.insert("type".to_owned(), json!(ty));
+    if kind != "text" {
+        t.insert("body".to_owned(), json!(body));
+    }
+    Ok(Value::Object(t))
+}
+
+/// The token in a solution (`token`, `gRecaptchaResponse`, …).
+pub fn solution_token(solution: &Value) -> Option<String> {
+    ["token", "gRecaptchaResponse", "captcha_output", "text"]
+        .iter()
+        .find_map(|k| solution.get(*k).and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_widgets() {
+        let html = r#"<div class="cf-turnstile" data-sitekey="0x4AAAAAAABkMYinukE8nzY" data-action="login"></div>
+            <div class="g-recaptcha" data-sitekey="6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI"></div>
+            <script src="https://client-api.arkoselabs.com/v2/11111111-2222-3333-4444-555555555555/api.js"></script>
+            <div class="h-captcha" data-sitekey="10000000-ffff-ffff-ffff-000000000001"></div>"#;
+        let w = detect(html);
+        let kinds: Vec<&str> = w.iter().map(|w| w.kind.as_str()).collect();
+        assert_eq!(kinds, ["turnstile", "hcaptcha", "recaptcha", "funcaptcha"]);
+        assert_eq!(w[0].action, "login");
+        assert_eq!(w[3].api_host, "client-api.arkoselabs.com");
+        let t = token_task(&w[0], "https://t.com/login", "UA").unwrap();
+        assert_eq!(t["type"], "TurnstileTaskProxyless");
+        assert_eq!(t["websiteKey"], "0x4AAAAAAABkMYinukE8nzY");
+        assert!(token_task(&w[1], "u", "").is_err());
+        assert_eq!(token_task(&w[3], "u", "UA").unwrap()["userAgent"], "UA");
+    }
+
+    #[test]
+    fn image_tasks_check_inputs() {
+        let none = Map::new();
+        assert_eq!(
+            image_task("normal", "AAAA", &none).unwrap()["type"],
+            "ImageToTextTask"
+        );
+        assert!(image_task("grid", "AAAA", &none).is_err());
+        assert!(image_task("nope", "AAAA", &none).is_err());
+        assert_eq!(
+            solution_token(&json!({"gRecaptchaResponse": "x"})).as_deref(),
+            Some("x")
+        );
+    }
+
+    #[tokio::test]
+    async fn solves_against_a_fake_api() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut polls = 0;
+            loop {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = c.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if req.starts_with("POST /createTask") {
+                    r#"{"errorId":0,"taskId":7}"#.to_owned()
+                } else {
+                    polls += 1;
+                    if polls < 2 {
+                        r#"{"errorId":0,"status":"processing"}"#.to_owned()
+                    } else {
+                        r#"{"errorId":0,"status":"ready","solution":{"token":"T"},"cost":"0.00145"}"#.to_owned()
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                c.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let mut c = TwoCaptcha::new("k", &format!("http://{addr}"));
+        c.poll = Duration::from_millis(5);
+        let s = c
+            .solve(json!({"type": "TurnstileTaskProxyless"}))
+            .await
+            .unwrap();
+        assert_eq!((s.task_id, s.cost.as_str()), (7, "0.00145"));
+        assert_eq!(solution_token(&s.solution).as_deref(), Some("T"));
+    }
+}

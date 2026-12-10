@@ -8,10 +8,11 @@ use kage_engine::Headers;
 use regex::bytes::Regex;
 use rusqlite::{ToSql, params};
 
+use super::agent::IN_SCOPE_SQL;
 use super::schema::{MAX_INDEX_BODY, MIN_TRIGRAM};
 use super::views::{
-    ExchangeMeta, HostCount, PageQuery, SiteMap, SiteMapNode, SiteMapQuery, assemble_raw,
-    is_binary_body, scan_exchange_meta,
+    ExchangeMeta, HostCount, PageQuery, ScopeFilter, SiteMap, SiteMapNode, SiteMapQuery,
+    assemble_raw, is_binary_body, scan_exchange_meta,
 };
 use super::{Traffic, join_host_port, normalize_search_host};
 use crate::encoding::decode_body;
@@ -285,6 +286,19 @@ impl Traffic {
         }
         if f.resp_max >= 0 {
             add("resp_len<=?", vec![Box::new(f.resp_max)]);
+        }
+        if !f.tag.is_empty() {
+            add("tag=?", vec![Box::new(f.tag.clone())]);
+        }
+        if f.since > 0 {
+            add("ts>=?", vec![Box::new(f.since)]);
+        }
+        if self.scope_active() {
+            match f.scope {
+                ScopeFilter::All => {}
+                ScopeFilter::In => add(IN_SCOPE_SQL, Vec::new()),
+                ScopeFilter::Out => add(&format!("NOT {IN_SCOPE_SQL}"), Vec::new()),
+            }
         }
         let s = f.query.trim();
         if !s.is_empty() {

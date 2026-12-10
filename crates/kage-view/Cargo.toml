@@ -1,0 +1,19 @@
+[package]
+name = "kage-view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Agent views of captured traffic: clipping, grep, ranges, line wrapping, untrusted fences, header redaction, secret masks and the kage:// handle grammar"
+
+[dependencies]
+regex = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

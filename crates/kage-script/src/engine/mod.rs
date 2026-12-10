@@ -1,0 +1,434 @@
+//! The Rhai exec engine over the registry.
+//!
+//! - Globals are namespace objects reserved through `on_var` (scripts cannot shadow them):
+//!   `history.ls(#{…})` calls the registry function `history.ls`.
+//! - Per-session state persists across execs: the variable `Scope` and a functions-only AST,
+//!   so a `fn` defined in one exec is callable in the next while earlier statements never
+//!   re-run.
+//! - Budgets: operations, a wall-clock deadline checked every 64 operations, string, array,
+//!   map, call-depth and variable limits; `eval` is disabled. A tripped budget is kept outside
+//!   Rhai so a script cannot catch and swallow it.
+//! - Registry handlers are async; execs run on a blocking thread that `block_on`s them.
+
+mod convert;
+mod refdoc;
+mod types;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use rhai::{AST, Dynamic, EvalAltResult, Scope};
+use serde_json::Value;
+
+pub use refdoc::{RefEntry, RefIndex};
+pub use types::{Exchange, Message, Namespace, Profile, Request, Secret};
+
+use crate::registry::{CallError, Registry, suggest};
+use convert::{Mode, to_json, wrap_ret};
+use types::{Caller, rhai_err};
+
+/// Default operation budget of one exec.
+pub const DEFAULT_MAX_OPS: u64 = 1_000_000;
+/// Largest `--max-ops`.
+pub const MAX_OPS_CEILING: u64 = 50_000_000;
+/// Default wall-clock budget of one exec.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest `--timeout`.
+pub const TIMEOUT_CEILING: Duration = Duration::from_secs(120);
+/// Variables a session scope may hold.
+pub const MAX_VARIABLES: usize = 1024;
+
+const DEADLINE_CHECK_INTERVAL: u64 = 64;
+
+/// Persistent per-session Rhai state.
+pub struct SessionState {
+    scope: Scope<'static>,
+    lib: AST,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            scope: Scope::new(),
+            lib: AST::empty(),
+        }
+    }
+}
+
+impl SessionState {
+    /// Names of the persisted variables.
+    pub fn variables(&self) -> Vec<String> {
+        self.scope.iter().map(|(n, _, _)| n.to_owned()).collect()
+    }
+
+    /// Names of the persisted functions.
+    pub fn functions(&self) -> Vec<String> {
+        self.lib
+            .iter_functions()
+            .map(|f| f.name.to_owned())
+            .collect()
+    }
+}
+
+/// Limits of one exec.
+#[derive(Clone)]
+pub struct ExecOptions {
+    /// `0` = unlimited (background jobs).
+    pub max_ops: u64,
+    /// `None` = no deadline (background jobs).
+    pub timeout: Option<Duration>,
+    /// Cancels the run at the next operation.
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Default for ExecOptions {
+    fn default() -> Self {
+        Self {
+            max_ops: DEFAULT_MAX_OPS,
+            timeout: Some(DEFAULT_TIMEOUT),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// Where `print` and `debug` output goes.
+pub type PrintFn = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+enum Tripped {
+    Deadline(Duration),
+    Cancelled,
+    /// A handler reported an exhausted budget (exit 7).
+    Budget(CallError),
+}
+
+/// The exec engine over a registry with call context `C`.
+pub struct Engine<C> {
+    registry: Arc<Registry<C>>,
+    rt: tokio::runtime::Handle,
+    index: OnceLock<RefIndex>,
+}
+
+impl<C: Clone + Send + Sync + 'static> Engine<C> {
+    pub fn new(registry: Arc<Registry<C>>, rt: tokio::runtime::Handle) -> Self {
+        Self {
+            registry,
+            rt,
+            index: OnceLock::new(),
+        }
+    }
+
+    pub fn registry(&self) -> &Arc<Registry<C>> {
+        &self.registry
+    }
+
+    /// Namespaces (`history`, `http`, …) and their methods.
+    fn namespaces(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for d in self.registry.descs() {
+            if let Some((ns, m)) = d.name.split_once('.') {
+                out.entry(ns.to_owned()).or_default().insert(m.to_owned());
+            }
+        }
+        out
+    }
+
+    fn caller(&self, cx: C, tripped: Arc<Mutex<Option<Tripped>>>) -> Caller {
+        let reg = Arc::clone(&self.registry);
+        let rt = self.rt.clone();
+        Arc::new(move |name: &str, args: Value| {
+            let res = rt.block_on(reg.call(cx.clone(), name, args));
+            if let Err(e) = &res
+                && e.exit == 7
+            {
+                tripped
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_or_insert(Tripped::Budget(e.clone()));
+            }
+            res
+        })
+    }
+
+    /// A Rhai engine with the stdlib, kage's types and the registry bound for one run.
+    fn build(
+        &self,
+        caller: &Caller,
+        opts: &ExecOptions,
+        tripped: Arc<Mutex<Option<Tripped>>>,
+        print: PrintFn,
+    ) -> rhai::Engine {
+        let mut engine = rhai::Engine::new();
+        engine
+            .set_max_operations(opts.max_ops)
+            .set_max_call_levels(64)
+            .set_max_expr_depths(128, 64)
+            .set_max_string_size(16 << 20)
+            .set_max_array_size(65_536)
+            .set_max_map_size(16_384)
+            .set_max_variables(MAX_VARIABLES)
+            .disable_symbol("eval");
+        let p = Arc::clone(&print);
+        engine.on_print(move |s| p(s.to_owned()));
+        engine.on_debug(move |s, _, _| print(s.to_owned()));
+        let deadline = opts.timeout.map(|t| (Instant::now() + t, t));
+        let cancel = Arc::clone(&opts.cancel);
+        let tr = Arc::clone(&tripped);
+        engine.on_progress(move |ops| {
+            if cancel.load(Ordering::Relaxed) {
+                tr.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_or_insert(Tripped::Cancelled);
+                return Some("cancelled".into());
+            }
+            if tr.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                return Some("budget".into());
+            }
+            if ops % DEADLINE_CHECK_INTERVAL == 0
+                && let Some((at, t)) = deadline
+                && Instant::now() >= at
+            {
+                tr.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_or_insert(Tripped::Deadline(t));
+                return Some("deadline".into());
+            }
+            None
+        });
+        kage_hook::register_stdlib(&mut engine);
+        types::register(&mut engine, caller);
+
+        let namespaces = self.namespaces();
+        let reserved: BTreeSet<String> = namespaces.keys().cloned().collect();
+        #[allow(deprecated)] // volatile upstream, not deprecated: how reserved globals resolve
+        engine.on_var(move |name, _, _| {
+            Ok(reserved
+                .contains(name)
+                .then(|| Dynamic::from(Namespace(name.into()))))
+        });
+
+        // One raw method per method name and arity: `ls(Namespace, …)` dispatches to
+        // `<namespace>.ls`.
+        let mut arity: BTreeMap<String, usize> = BTreeMap::new();
+        let mut bare: BTreeMap<String, usize> = BTreeMap::new();
+        for d in self.registry.descs() {
+            match d.name.split_once('.') {
+                Some((_, m)) => {
+                    let a = arity.entry(m.to_owned()).or_default();
+                    *a = (*a).max(d.params.len());
+                }
+                None => {
+                    bare.insert(d.name.clone(), d.params.len());
+                }
+            }
+        }
+        let method_names: Vec<String> = self.registry.descs().map(|d| d.name.clone()).collect();
+        for (method, max) in arity {
+            for n in 0..=max {
+                let mut types = vec![std::any::TypeId::of::<Namespace>()];
+                types.extend(std::iter::repeat_n(std::any::TypeId::of::<Dynamic>(), n));
+                let reg = Arc::clone(&self.registry);
+                let c = Arc::clone(caller);
+                let m = method.clone();
+                let names = method_names.clone();
+                engine.register_raw_fn(&method, types, move |_ctx, args| {
+                    let ns = args[0].clone().cast::<Namespace>();
+                    let full = format!("{}.{m}", ns.0);
+                    let Some(desc) = reg.get(&full) else {
+                        let mut e = CallError::not_found(format!("unknown function {full}"));
+                        e.code = "unknown_function".to_owned();
+                        if let Some(s) = suggest(&full, names.iter().map(String::as_str)) {
+                            e = e.with_hint(format!("did you mean `{s}`?"));
+                        }
+                        return Err(rhai_err(e));
+                    };
+                    let values = args[1..].iter().map(|a| to_json(a, Mode::Arg)).collect();
+                    let obj = desc.bind_positional(values).map_err(rhai_err)?;
+                    let out = c(&full, obj).map_err(rhai_err)?;
+                    Ok(wrap_ret(desc.returns, out))
+                });
+            }
+        }
+        for (name, max) in bare {
+            for n in 0..=max {
+                let types = vec![std::any::TypeId::of::<Dynamic>(); n];
+                let reg = Arc::clone(&self.registry);
+                let c = Arc::clone(caller);
+                let fname = name.clone();
+                engine.register_raw_fn(&name, types, move |_ctx, args| {
+                    let desc = reg
+                        .get(&fname)
+                        .ok_or_else(|| rhai_err(CallError::not_found(fname.clone())))?;
+                    let values = args.iter().map(|a| to_json(a, Mode::Arg)).collect();
+                    let obj = desc.bind_positional(values).map_err(rhai_err)?;
+                    let out = c(&fname, obj).map_err(rhai_err)?;
+                    Ok(wrap_ret(desc.returns, out))
+                });
+            }
+        }
+        engine
+    }
+
+    /// Runs `src` in `state` (a session's persistent scope and functions) and returns the
+    /// script's last value as JSON (secrets masked). Call from a blocking thread.
+    pub fn exec(
+        &self,
+        state: &mut SessionState,
+        cx: C,
+        src: &str,
+        opts: &ExecOptions,
+        print: PrintFn,
+    ) -> Result<Value, CallError> {
+        let tripped = Arc::new(Mutex::new(None));
+        let caller = self.caller(cx, Arc::clone(&tripped));
+        let engine = self.build(&caller, opts, Arc::clone(&tripped), print);
+        let ast = engine.compile_with_scope(&state.scope, src).map_err(|e| {
+            CallError::new("script_compile", format!("compile: {e}"), 6)
+                .with_hint("fix the syntax; `kage ref <topic>` shows signatures")
+        })?;
+        let run = state.lib.merge(&ast);
+        let res = engine.eval_ast_with_scope::<Dynamic>(&mut state.scope, &run);
+        if let Some(t) = tripped.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            return Err(match t {
+                Tripped::Deadline(d) => CallError::budget(format!(
+                    "exec deadline of {}s reached",
+                    d.as_secs()
+                ))
+                .with_hint(
+                    "raise --timeout (≤ 120 s) or run it as a job: kage job start script FILE",
+                ),
+                Tripped::Cancelled => CallError::new("cancelled", "exec cancelled", 8),
+                Tripped::Budget(e) => e,
+            });
+        }
+        match res {
+            Ok(v) => {
+                state.lib.combine(ast.clone_functions_only());
+                Ok(to_json(&v, Mode::Output))
+            }
+            Err(e) => Err(self.script_error(*e, &engine)),
+        }
+    }
+
+    fn script_error(&self, e: EvalAltResult, _engine: &rhai::Engine) -> CallError {
+        match e {
+            EvalAltResult::ErrorTooManyOperations(_) => CallError::budget(
+                "operation limit reached",
+            )
+            .with_hint(format!(
+                "raise --max-ops (≤ {MAX_OPS_CEILING}) or loop over less data (prefer map lookups)"
+            )),
+            EvalAltResult::ErrorInFunctionCall(_, _, inner, _) => {
+                self.script_error(*inner, _engine)
+            }
+            EvalAltResult::ErrorRuntime(v, pos) if v.is_map() => {
+                let m = convert::to_json(&v, Mode::Output);
+                let get = |k: &str| {
+                    m.get(k)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let exit = m
+                    .get("exit")
+                    .and_then(Value::as_u64)
+                    .map_or(6, |x| u8::try_from(x).unwrap_or(6));
+                let mut ce = CallError::new(
+                    if get("code").is_empty() {
+                        "script_error".to_owned()
+                    } else {
+                        get("code")
+                    },
+                    if get("message").is_empty() {
+                        m.to_string()
+                    } else {
+                        format!("{} ({pos})", get("message"))
+                    },
+                    exit,
+                );
+                ce.hint = get("hint");
+                ce
+            }
+            EvalAltResult::ErrorVariableNotFound(name, pos) => {
+                let ns = self.namespaces();
+                let mut ce = CallError::new(
+                    "script_error",
+                    format!("variable not found: {name} ({pos})"),
+                    6,
+                );
+                if let Some(s) = suggest(&name, ns.keys().map(String::as_str)) {
+                    ce = ce.with_hint(format!("did you mean `{s}`?"));
+                }
+                ce
+            }
+            EvalAltResult::ErrorFunctionNotFound(sig, pos) => {
+                let name = sig.split([' ', '(']).next().unwrap_or(&sig).to_owned();
+                let names: Vec<String> = self.registry.descs().map(|d| d.name.clone()).collect();
+                let mut ce = CallError::new(
+                    "script_error",
+                    format!("function not found: {sig} ({pos})"),
+                    6,
+                );
+                if let Some(s) = suggest(&name, names.iter().map(String::as_str)) {
+                    ce = ce.with_hint(format!("did you mean `{s}`? (kage ref {s})"));
+                } else {
+                    ce = ce.with_hint("check the signature with `kage ref <name>`");
+                }
+                ce
+            }
+            other => CallError::new("script_error", other.to_string(), 6),
+        }
+    }
+
+    /// The `ref` index (built on first use).
+    pub fn index(&self) -> &RefIndex {
+        self.index.get_or_init(|| {
+            let mut engine = rhai::Engine::new();
+            kage_hook::register_stdlib(&mut engine);
+            let stdlib = stdlib_signatures(&engine);
+            RefIndex::build(self.registry.descs(), stdlib)
+        })
+    }
+
+    /// `kage ref <query>`.
+    pub fn reference(&self, query: &str, limit: usize) -> String {
+        self.index().search(query, limit)
+    }
+
+    /// `kage ref --dump`: `api.md`.
+    pub fn dump(&self) -> String {
+        self.index().dump()
+    }
+
+    /// `.d.rhai` definitions of everything a script can call (`kage ref --defs`).
+    pub fn definitions(&self) -> String {
+        let tripped = Arc::new(Mutex::new(None));
+        let caller: Caller =
+            Arc::new(|_: &str, _: Value| Err(CallError::runtime("definitions only")));
+        let engine = self.build(&caller, &ExecOptions::default(), tripped, Arc::new(|_| {}));
+        engine
+            .definitions()
+            .include_standard_packages(false)
+            .single_file()
+    }
+}
+
+/// `(name, signature)` of every function the stdlib registers.
+fn stdlib_signatures(engine: &rhai::Engine) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = engine
+        .gen_fn_signatures(false)
+        .into_iter()
+        .map(|sig| {
+            let name = sig.split('(').next().unwrap_or(&sig).trim().to_owned();
+            (name, sig)
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests;

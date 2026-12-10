@@ -1,0 +1,730 @@
+//! kage's Rhai types: namespaces (`history`, `http`, …), `Exchange`, `Message`, `Request`
+//! and the masked `Secret`.
+
+use std::sync::Arc;
+
+use rhai::{Array, Dynamic, Engine, EvalAltResult, INT, ImmutableString, Map as RMap, Position};
+use serde_json::{Map, Value, json};
+
+use super::convert::{Mode, from_json, to_json};
+use crate::registry::CallError;
+
+/// Calls a registry function by dotted name with an argument object.
+pub(crate) type Caller = Arc<dyn Fn(&str, Value) -> Result<Value, CallError> + Send + Sync>;
+
+pub(crate) type RResult<T> = Result<T, Box<EvalAltResult>>;
+
+/// A function error as a Rhai runtime error carrying `#{code, message, hint, exit}`.
+pub(crate) fn rhai_err(e: CallError) -> Box<EvalAltResult> {
+    let mut m = RMap::new();
+    m.insert("code".into(), e.code.into());
+    m.insert("message".into(), e.message.into());
+    m.insert("hint".into(), e.hint.into());
+    m.insert("exit".into(), INT::from(e.exit).into());
+    Box::new(EvalAltResult::ErrorRuntime(
+        Dynamic::from_map(m),
+        Position::NONE,
+    ))
+}
+
+fn usage(msg: impl Into<String>) -> Box<EvalAltResult> {
+    rhai_err(CallError::usage(msg))
+}
+
+/// A global namespace object (`history`, `http`, `scope`, …); methods dispatch to
+/// `<namespace>.<method>` in the registry.
+#[derive(Debug, Clone)]
+pub struct Namespace(pub ImmutableString);
+
+/// A recorded exchange (metadata; bodies load on demand).
+#[derive(Debug, Clone)]
+pub struct Exchange(pub Map<String, Value>);
+
+/// One side of an exchange.
+#[derive(Debug, Clone)]
+pub struct Message(pub Map<String, Value>);
+
+/// An editable request (`ex.to_req()`), sent with `http.send`.
+#[derive(Debug, Clone, Default)]
+pub struct Request {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    /// The exchange it derives from.
+    pub parent: String,
+}
+
+/// A vault value: shown masked, sent in plaintext when passed to a function.
+#[derive(Clone)]
+pub struct Secret {
+    pub masked: String,
+    pub value: String,
+    /// Vault reference (`acct:alice.password`, `secret:<label>`); empty for derived values.
+    pub reference: String,
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.masked)
+    }
+}
+
+impl Secret {
+    pub(crate) fn from_json(m: &Map<String, Value>) -> Self {
+        let s = |k: &str| {
+            m.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Self {
+            masked: s("masked"),
+            value: s("value"),
+            reference: s("ref"),
+        }
+    }
+}
+
+fn s_of(m: &Map<String, Value>, keys: &[&str]) -> String {
+    for k in keys {
+        match m.get(*k) {
+            Some(Value::String(s)) => return s.clone(),
+            Some(Value::Number(n)) => return n.to_string(),
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+fn i_of(m: &Map<String, Value>, keys: &[&str]) -> INT {
+    for k in keys {
+        if let Some(v) = m.get(*k) {
+            if let Some(i) = v.as_i64() {
+                return i;
+            }
+            if let Some(i) = v.as_str().and_then(|s| s.parse().ok()) {
+                return i;
+            }
+        }
+    }
+    0
+}
+
+impl Exchange {
+    pub(crate) fn id(&self) -> String {
+        s_of(&self.0, &["id"])
+    }
+}
+
+impl Request {
+    pub(crate) fn from_json(m: &Map<String, Value>) -> Self {
+        let headers = match m.get("headers") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|h| match h {
+                    Value::Array(kv) if kv.len() == 2 => Some((
+                        kv[0].as_str().unwrap_or_default().to_owned(),
+                        kv[1].as_str().unwrap_or_default().to_owned(),
+                    )),
+                    Value::Object(o) => Some((s_of(o, &["name"]), s_of(o, &["value"]))),
+                    _ => None,
+                })
+                .collect(),
+            Some(Value::Object(o)) => o
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Self {
+            method: s_of(m, &["method"]).to_uppercase(),
+            url: s_of(m, &["url"]),
+            headers,
+            body: s_of(m, &["body"]),
+            parent: s_of(m, &["parent", "parent_id"]),
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "method": self.method,
+            "url": self.url,
+            "headers": self.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+            "body": self.body,
+            "parent": self.parent,
+        })
+    }
+
+    fn set_header(&mut self, name: &str, value: &str) {
+        let mut done = false;
+        self.headers.retain_mut(|(k, v)| {
+            if !k.eq_ignore_ascii_case(name) {
+                return true;
+            }
+            if done {
+                return false;
+            }
+            done = true;
+            *v = value.to_owned();
+            true
+        });
+        if !done {
+            self.headers.push((name.to_owned(), value.to_owned()));
+        }
+    }
+
+    fn header(&self, name: &str) -> String {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    fn parsed(&self) -> RResult<url::Url> {
+        url::Url::parse(&self.url).map_err(|e| usage(format!("request url {:?}: {e}", self.url)))
+    }
+
+    fn set_path(&mut self, p: &str) -> RResult<()> {
+        let mut u = self.parsed()?;
+        match p.split_once('?') {
+            Some((path, q)) => {
+                u.set_path(path);
+                u.set_query(Some(q));
+            }
+            None => u.set_path(p),
+        }
+        self.url = u.to_string();
+        Ok(())
+    }
+
+    fn query_edit(&mut self, k: &str, v: Option<&str>) -> RResult<()> {
+        let mut u = self.parsed()?;
+        let mut pairs: Vec<(String, String)> = u
+            .query_pairs()
+            .map(|(a, b)| (a.into_owned(), b.into_owned()))
+            .filter(|(a, _)| a != k)
+            .collect();
+        if let Some(v) = v {
+            pairs.push((k.to_owned(), v.to_owned()));
+        }
+        if pairs.is_empty() {
+            u.set_query(None);
+        } else {
+            u.query_pairs_mut().clear().extend_pairs(pairs);
+        }
+        self.url = u.to_string();
+        Ok(())
+    }
+
+    fn form_set(&mut self, k: &str, v: &str) {
+        let mut pairs: Vec<(String, String)> = form_urlencoded::parse(self.body.as_bytes())
+            .map(|(a, b)| (a.into_owned(), b.into_owned()))
+            .filter(|(a, _)| a != k)
+            .collect();
+        pairs.push((k.to_owned(), v.to_owned()));
+        self.body = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish();
+        if self.header("content-type").is_empty() {
+            self.set_header("Content-Type", "application/x-www-form-urlencoded");
+        }
+    }
+
+    fn json_set(&mut self, path: &str, v: Value) -> RResult<()> {
+        let mut doc: Value = if self.body.trim().is_empty() {
+            Value::Object(Map::new())
+        } else {
+            serde_json::from_str(&self.body)
+                .map_err(|e| usage(format!("json_set: body is not JSON: {e}")))?
+        };
+        let mut cur = &mut doc;
+        let segs: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+        for (i, seg) in segs.iter().enumerate() {
+            let last = i + 1 == segs.len();
+            cur = match cur {
+                Value::Array(a) => {
+                    let idx: usize = seg
+                        .parse()
+                        .map_err(|_| usage(format!("json_set: {seg:?} is not an index")))?;
+                    if idx >= a.len() {
+                        return Err(usage(format!("json_set: index {idx} out of range")));
+                    }
+                    &mut a[idx]
+                }
+                Value::Object(o) => o
+                    .entry((*seg).to_owned())
+                    .or_insert(Value::Object(Map::new())),
+                other => {
+                    *other = Value::Object(Map::new());
+                    match other {
+                        Value::Object(o) => o
+                            .entry((*seg).to_owned())
+                            .or_insert(Value::Object(Map::new())),
+                        _ => unreachable!("just assigned an object"),
+                    }
+                }
+            };
+            if last {
+                *cur = v.clone();
+            }
+        }
+        if segs.is_empty() {
+            doc = v;
+        }
+        self.body = doc.to_string();
+        if self.header("content-type").is_empty() {
+            self.set_header("Content-Type", "application/json");
+        }
+        Ok(())
+    }
+
+    fn raw(&self) -> String {
+        let (target, host) = match url::Url::parse(&self.url) {
+            Ok(u) => {
+                let mut t = u.path().to_owned();
+                if let Some(q) = u.query() {
+                    t.push('?');
+                    t.push_str(q);
+                }
+                (t, u.host_str().unwrap_or_default().to_owned())
+            }
+            Err(_) => (self.url.clone(), String::new()),
+        };
+        let mut out = format!("{} {target} HTTP/1.1\r\n", self.method);
+        if self.header("host").is_empty() && !host.is_empty() {
+            out.push_str(&format!("Host: {host}\r\n"));
+        }
+        for (k, v) in &self.headers {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str("\r\n");
+        out.push_str(&self.body);
+        out
+    }
+}
+
+fn json_path(v: &Value, path: &str) -> Value {
+    let mut cur = v;
+    for seg in path.split('.').filter(|s| !s.is_empty()) {
+        cur = match cur {
+            Value::Object(o) => match o.get(seg) {
+                Some(x) => x,
+                None => return Value::Null,
+            },
+            Value::Array(a) => match seg.parse::<usize>().ok().and_then(|i| a.get(i)) {
+                Some(x) => x,
+                None => return Value::Null,
+            },
+            _ => return Value::Null,
+        };
+    }
+    cur.clone()
+}
+
+fn grep(text: &str, re: &str, ctx: INT) -> RResult<String> {
+    let re = regex::Regex::new(re).map_err(|e| usage(format!("grep: {e}")))?;
+    let ctx = usize::try_from(ctx.max(0)).unwrap_or(0);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut keep = vec![false; lines.len()];
+    let mut hit = vec![false; lines.len()];
+    for (i, l) in lines.iter().enumerate() {
+        if re.is_match(l) {
+            hit[i] = true;
+            for k in keep
+                .iter_mut()
+                .take((i + ctx + 1).min(lines.len()))
+                .skip(i.saturating_sub(ctx))
+            {
+                *k = true;
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut prev: Option<usize> = None;
+    for (i, l) in lines.iter().enumerate() {
+        if !keep[i] {
+            continue;
+        }
+        if prev.is_some_and(|p| p + 1 != i) {
+            out.push_str("--\n");
+        }
+        out.push_str(&format!("{}{}{l}\n", i + 1, if hit[i] { ':' } else { '-' }));
+        prev = Some(i);
+    }
+    Ok(out)
+}
+
+/// Registers the types and their methods; `caller` reaches registry functions.
+/// A browser profile handle (`browser.profile(name)`); its methods call `browser.*`.
+#[derive(Debug, Clone)]
+pub struct Profile(pub String);
+
+pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
+    // Profile: thin methods over the browser.* registry functions.
+    engine.register_type_with_name::<Profile>("Profile");
+    engine.register_get("name", |p: &mut Profile| p.0.clone());
+    engine.register_fn("to_string", |p: &mut Profile| {
+        format!("kage://profile/{}", p.0)
+    });
+    engine.register_fn("to_debug", |p: &mut Profile| format!("Profile({})", p.0));
+    let call = |c: &Caller, f: &str, args: Value| -> RResult<Dynamic> {
+        c(f, args).map(from_json).map_err(rhai_err)
+    };
+    let c = Arc::clone(caller);
+    engine.register_fn("start", move |p: &mut Profile| {
+        call(&c, "browser.start", json!({"name": p.0}))
+    });
+    let c = Arc::clone(caller);
+    engine.register_fn("stop", move |p: &mut Profile| {
+        call(&c, "browser.stop", json!({"name": p.0}))
+    });
+    let c = Arc::clone(caller);
+    engine.register_fn("open", move |p: &mut Profile, url: &str| {
+        call(&c, "browser.open", json!({"name": p.0, "url": url}))
+    });
+    let c = Arc::clone(caller);
+    engine.register_fn("js", move |p: &mut Profile, js: &str| -> RResult<Dynamic> {
+        let v = c("browser.eval", json!({"name": p.0, "js": js})).map_err(rhai_err)?;
+        Ok(from_json(v.get("value").cloned().unwrap_or(Value::Null)))
+    });
+    let c = Arc::clone(caller);
+    engine.register_fn("cookies", move |p: &mut Profile| -> RResult<Dynamic> {
+        let v = c("browser.cookies", json!({"name": p.0})).map_err(rhai_err)?;
+        Ok(from_json(v.get("items").cloned().unwrap_or(Value::Null)))
+    });
+    let c = Arc::clone(caller);
+    engine.register_fn("set_cookies", move |p: &mut Profile, v: Array| {
+        let arr = Value::Array(v.iter().map(|d| to_json(d, Mode::Arg)).collect());
+        call(
+            &c,
+            "browser.set_cookies",
+            json!({"name": p.0, "cookies": arr}),
+        )
+    });
+    let c = Arc::clone(caller);
+    engine.register_fn("storage", move |p: &mut Profile, origin: &str| {
+        call(
+            &c,
+            "browser.storage",
+            json!({"name": p.0, "origin": origin}),
+        )
+    });
+    let c = Arc::clone(caller);
+    engine.register_fn("screenshot", move |p: &mut Profile| {
+        call(&c, "browser.shot", json!({"name": p.0}))
+    });
+    let c = Arc::clone(caller);
+    engine.register_fn("cdp", move |p: &mut Profile, method: &str, params: RMap| {
+        let params = to_json(&Dynamic::from_map(params), Mode::Arg);
+        call(
+            &c,
+            "browser.cdp",
+            json!({"name": p.0, "method": method, "params": params, "page": true}),
+        )
+    });
+
+    engine.register_type_with_name::<Namespace>("Namespace");
+    engine.register_fn("to_string", |n: &mut Namespace| n.0.to_string());
+    engine.register_fn("to_debug", |n: &mut Namespace| n.0.to_string());
+
+    // Exchange
+    engine.register_type_with_name::<Exchange>("Exchange");
+    engine.register_get("id", |e: &mut Exchange| e.id());
+    engine.register_get("url", |e: &mut Exchange| s_of(&e.0, &["url"]));
+    engine.register_get("method", |e: &mut Exchange| s_of(&e.0, &["method", "m"]));
+    engine.register_get("status", |e: &mut Exchange| i_of(&e.0, &["status", "s"]));
+    engine.register_get("len", |e: &mut Exchange| i_of(&e.0, &["len", "resp_len"]));
+    engine.register_get("tag", |e: &mut Exchange| s_of(&e.0, &["tag"]));
+    engine.register_get("parent", |e: &mut Exchange| {
+        s_of(&e.0, &["parent", "parent_id"])
+    });
+    engine.register_get("ts", |e: &mut Exchange| i_of(&e.0, &["ts", "t"]));
+    engine.register_get("ct", |e: &mut Exchange| s_of(&e.0, &["ct", "content_type"]));
+    engine.register_get("origin", |e: &mut Exchange| s_of(&e.0, &["origin", "o"]));
+    engine.register_get("host", |e: &mut Exchange| {
+        let h = s_of(&e.0, &["host"]);
+        if !h.is_empty() {
+            return h;
+        }
+        url::Url::parse(&s_of(&e.0, &["url"]))
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_default()
+    });
+    engine.register_get("handle", |e: &mut Exchange| format!("kage://ex/{}", e.id()));
+    engine.register_indexer_get(|e: &mut Exchange, k: &str| {
+        from_json(e.0.get(k).cloned().unwrap_or(Value::Null))
+    });
+    engine.register_fn("to_map", |e: &mut Exchange| {
+        from_json(Value::Object(e.0.clone()))
+    });
+    engine.register_fn("to_string", |e: &mut Exchange| {
+        format!(
+            "kage://ex/{} {} {} {}",
+            e.id(),
+            s_of(&e.0, &["method", "m"]),
+            s_of(&e.0, &["url"]),
+            i_of(&e.0, &["status", "s"])
+        )
+    });
+    engine.register_fn("to_debug", |e: &mut Exchange| {
+        format!("Exchange({})", e.id())
+    });
+    for part in ["req", "resp"] {
+        let c = Arc::clone(caller);
+        engine.register_get(part, move |e: &mut Exchange| -> RResult<Message> {
+            let v = c("history.message", json!({"id": e.id(), "part": part})).map_err(rhai_err)?;
+            match v {
+                Value::Object(m) => Ok(Message(m)),
+                _ => Err(usage("history.message returned no message")),
+            }
+        });
+    }
+    let c = Arc::clone(caller);
+    engine.register_fn("to_req", move |e: &mut Exchange| -> RResult<Request> {
+        match c("history.request", json!({"id": e.id()})).map_err(rhai_err)? {
+            Value::Object(m) => Ok(Request::from_json(&m)),
+            _ => Err(usage("history.request returned no request")),
+        }
+    });
+
+    // Message
+    engine.register_type_with_name::<Message>("Message");
+    engine.register_get("head", |m: &mut Message| s_of(&m.0, &["head"]));
+    engine.register_get("status", |m: &mut Message| i_of(&m.0, &["status"]));
+    engine.register_get("body", |m: &mut Message| s_of(&m.0, &["body"]));
+    engine.register_get("body_total", |m: &mut Message| i_of(&m.0, &["body_total"]));
+    engine.register_get("headers", |m: &mut Message| {
+        from_json(
+            m.0.get("headers")
+                .cloned()
+                .unwrap_or(Value::Array(Vec::new())),
+        )
+    });
+    engine.register_fn("header", |m: &mut Message, name: &str| -> String {
+        if let Some(Value::Array(hs)) = m.0.get("headers") {
+            for h in hs {
+                if let Value::Array(kv) = h
+                    && kv.len() == 2
+                    && kv[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case(name))
+                {
+                    return kv[1].as_str().unwrap_or_default().to_owned();
+                }
+            }
+        }
+        String::new()
+    });
+    engine.register_fn("body_text", |m: &mut Message| s_of(&m.0, &["body"]));
+    let c = Arc::clone(caller);
+    engine.register_fn(
+        "body_text",
+        move |m: &mut Message, range: &str| -> RResult<String> {
+            let v = c(
+                "history.body",
+                json!({"id": s_of(&m.0, &["id"]), "part": s_of(&m.0, &["part"]), "range": range}),
+            )
+            .map_err(rhai_err)?;
+            Ok(v.get("data")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned())
+        },
+    );
+    engine.register_fn("grep", |m: &mut Message, re: &str| {
+        grep(
+            &format!("{}\n\n{}", s_of(&m.0, &["head"]), s_of(&m.0, &["body"])),
+            re,
+            0,
+        )
+    });
+    engine.register_fn("grep", |m: &mut Message, re: &str, ctx: INT| {
+        grep(
+            &format!("{}\n\n{}", s_of(&m.0, &["head"]), s_of(&m.0, &["body"])),
+            re,
+            ctx,
+        )
+    });
+    engine.register_fn("json", |m: &mut Message| -> RResult<Dynamic> {
+        let v: Value = serde_json::from_str(&s_of(&m.0, &["body"]))
+            .map_err(|e| usage(format!("json: body is not JSON: {e}")))?;
+        Ok(from_json(v))
+    });
+    engine.register_fn("json", |m: &mut Message, path: &str| -> RResult<Dynamic> {
+        let v: Value = serde_json::from_str(&s_of(&m.0, &["body"]))
+            .map_err(|e| usage(format!("json: body is not JSON: {e}")))?;
+        Ok(from_json(json_path(&v, path)))
+    });
+    engine.register_fn("to_map", |m: &mut Message| {
+        from_json(Value::Object(m.0.clone()))
+    });
+    engine.register_fn("to_string", |m: &mut Message| s_of(&m.0, &["head"]));
+
+    // Request
+    engine.register_type_with_name::<Request>("Request");
+    engine.register_fn("request", |method: &str, url: &str| Request {
+        method: method.to_uppercase(),
+        url: url.to_owned(),
+        ..Request::default()
+    });
+    engine.register_fn("request", |m: RMap| {
+        Request::from_json(&super::convert::map_to_json(&m, Mode::Arg))
+    });
+    engine.register_get("method", |r: &mut Request| r.method.clone());
+    engine.register_get("url", |r: &mut Request| r.url.clone());
+    engine.register_get("body", |r: &mut Request| r.body.clone());
+    engine.register_get("parent", |r: &mut Request| r.parent.clone());
+    engine.register_get("headers", |r: &mut Request| {
+        Dynamic::from_array(
+            r.headers
+                .iter()
+                .map(|(k, v)| Dynamic::from_array(vec![k.clone().into(), v.clone().into()]))
+                .collect::<Array>(),
+        )
+    });
+    engine.register_fn("header", |r: &mut Request, n: &str| r.header(n));
+    engine.register_fn("set_header", |r: &mut Request, n: &str, v: Dynamic| {
+        r.set_header(n, &value_text(&v));
+        r.clone()
+    });
+    engine.register_fn("add_header", |r: &mut Request, n: &str, v: Dynamic| {
+        r.headers.push((n.to_owned(), value_text(&v)));
+        r.clone()
+    });
+    engine.register_fn("del_header", |r: &mut Request, n: &str| {
+        r.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(n));
+        r.clone()
+    });
+    engine.register_fn("method", |r: &mut Request, m: &str| {
+        r.method = m.to_uppercase();
+        r.clone()
+    });
+    engine.register_fn("url", |r: &mut Request, u: &str| {
+        r.url = u.to_owned();
+        r.clone()
+    });
+    engine.register_fn("path", |r: &mut Request, p: &str| -> RResult<Request> {
+        r.set_path(p)?;
+        Ok(r.clone())
+    });
+    engine.register_fn(
+        "query_set",
+        |r: &mut Request, k: &str, v: Dynamic| -> RResult<Request> {
+            r.query_edit(k, Some(&value_text(&v)))?;
+            Ok(r.clone())
+        },
+    );
+    engine.register_fn(
+        "query_del",
+        |r: &mut Request, k: &str| -> RResult<Request> {
+            r.query_edit(k, None)?;
+            Ok(r.clone())
+        },
+    );
+    engine.register_fn("form_set", |r: &mut Request, k: &str, v: Dynamic| {
+        r.form_set(k, &value_text(&v));
+        r.clone()
+    });
+    engine.register_fn(
+        "json_set",
+        |r: &mut Request, path: &str, v: Dynamic| -> RResult<Request> {
+            r.json_set(path, to_json(&v, Mode::Arg))?;
+            Ok(r.clone())
+        },
+    );
+    engine.register_fn("body", |r: &mut Request, b: Dynamic| {
+        r.body = value_text(&b);
+        r.clone()
+    });
+    engine.register_fn("raw", |r: &mut Request| r.raw());
+    engine.register_fn("to_map", |r: &mut Request| from_json(r.to_json()));
+    engine.register_fn("to_string", |r: &mut Request| {
+        format!("{} {}", r.method, r.url)
+    });
+
+    // Secret
+    engine.register_type_with_name::<Secret>("Secret");
+    engine.register_fn("to_string", |s: &mut Secret| s.masked.clone());
+    engine.register_fn("to_debug", |s: &mut Secret| s.masked.clone());
+    engine.register_fn("len", |s: &mut Secret| {
+        INT::try_from(s.value.len()).unwrap_or(INT::MAX)
+    });
+    engine.register_fn("+", |a: &str, s: Secret| Secret {
+        masked: format!("{a}{}", s.masked),
+        value: format!("{a}{}", s.value),
+        reference: String::new(),
+    });
+    engine.register_fn("+", |s: Secret, b: &str| Secret {
+        masked: format!("{}{b}", s.masked),
+        value: format!("{}{b}", s.value),
+        reference: String::new(),
+    });
+    let c = Arc::clone(caller);
+    engine.register_fn("reveal", move |s: &mut Secret| -> RResult<String> {
+        if s.reference.is_empty() {
+            return Err(usage(
+                "reveal: a derived secret has no vault reference; reveal its parts",
+            ));
+        }
+        let v = c("vault.reveal", json!({"ref": s.reference})).map_err(rhai_err)?;
+        Ok(v.get("value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned())
+    });
+}
+
+/// Text of a header/body value: secrets in plaintext (they are being sent).
+fn value_text(v: &Dynamic) -> String {
+    match to_json(v, Mode::Arg) {
+        Value::String(s) => s,
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_edits() {
+        let mut r = Request {
+            method: "GET".into(),
+            url: "https://a.t/api/me?x=1".into(),
+            ..Request::default()
+        };
+        r.set_path("/api/users/7").unwrap();
+        assert_eq!(r.url, "https://a.t/api/users/7?x=1");
+        r.query_edit("y", Some("2")).unwrap();
+        r.query_edit("x", None).unwrap();
+        assert_eq!(r.url, "https://a.t/api/users/7?y=2");
+        r.json_set("user.role", json!("admin")).unwrap();
+        assert_eq!(r.body, r#"{"user":{"role":"admin"}}"#);
+        assert_eq!(r.header("content-type"), "application/json");
+        r.set_header("X-A", "1");
+        r.set_header("x-a", "2");
+        assert_eq!(
+            r.headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("x-a"))
+                .count(),
+            1
+        );
+        assert!(
+            r.raw()
+                .starts_with("GET /api/users/7?y=2 HTTP/1.1\r\nHost: a.t\r\n")
+        );
+    }
+
+    #[test]
+    fn grep_with_context() {
+        assert_eq!(grep("a\nb\nc", "b", 1).unwrap(), "1-a\n2:b\n3-c\n");
+    }
+}

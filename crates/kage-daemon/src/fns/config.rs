@@ -1,0 +1,30 @@
+//! `config.*`: per-project settings in `<data>/kage.toml`.
+
+use kage_script::{Args, Effect, FnDesc, Registry};
+use serde_json::json;
+
+use crate::config::KEYS;
+use crate::daemon::Cx;
+
+pub(super) fn register(r: &mut Registry<Cx>) {
+    r.register(
+        FnDesc::new("config.show", Effect::Reads)
+            .doc("Project settings (kage.toml) with environment overrides applied: oast.server, oast.allow_public, oast.poll_secs, fumi.url, fumi.domain, browser.engine, browser.widevine, captcha.api.")
+            .returns("map"),
+        |cx: Cx, _v| async move {
+            Ok(json!({"effective": cx.d.config.get(), "file": cx.d.config.raw(), "path": cx.d.paths.data.join("kage.toml"), "keys": KEYS}))
+        },
+    );
+    r.register(
+        FnDesc::new("config.set", Effect::Mutates)
+            .doc("Sets one project setting in kage.toml. Tokens and API keys go in the vault instead (secret.set oast.token|fumi.token|2captcha.api_key).")
+            .arg("key", "string", "section.key")
+            .arg("value", "string", "value")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            let a = Args::new("config.set", &v);
+            cx.d.config.set(&a.req_str("key")?, &a.str_or("value", ""))?;
+            Ok(json!({"effective": cx.d.config.get()}))
+        },
+    );
+}

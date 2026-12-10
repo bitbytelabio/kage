@@ -18,6 +18,7 @@ sha1 = { workspace = true }
 base64 = { workspace = true }
 form_urlencoded = { workspace = true }
 kage-http = { workspace = true }
+kage-vault = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 regex = { workspace = true }

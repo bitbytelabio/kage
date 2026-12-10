@@ -1,0 +1,136 @@
+//! The `kaged` command line.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::Parser;
+
+use crate::daemon::{DaemonOptions, ListenerOptions, UpstreamH3Opt};
+use crate::util::parse_duration;
+
+#[derive(Parser)]
+#[command(
+    name = "kaged",
+    version,
+    about = "kage daemon: capture proxy, store, sessions, events and exec for one project data directory"
+)]
+struct Args {
+    /// Project data directory (index, blobs, CA, vault, registry).
+    #[arg(long, env = "KAGE_DATA")]
+    data: PathBuf,
+    /// Spawned by `kage`: exit when idle (no leases, jobs, held items, profiles or traffic).
+    #[arg(long)]
+    managed: bool,
+    /// Idle window of a managed daemon (`15m`, `90s`, `2h`).
+    #[arg(long, default_value = "15m", value_parser = parse_duration)]
+    idle_exit: Duration,
+    /// Sliding lease TTL of sessions.
+    #[arg(long, default_value = "2h", value_parser = parse_duration)]
+    lease_ttl: Duration,
+    /// Also serve the API on this loopback TCP address for a browser UI (gRPC-Web or gRPC;
+    /// bearer token in `_kaged/control.token`).
+    #[arg(long, value_name = "127.0.0.1:PORT")]
+    control_tcp: Option<std::net::SocketAddr>,
+    /// A browser origin allowed to call --control-tcp (repeatable), e.g. http://localhost:5173.
+    #[arg(long, value_name = "ORIGIN", requires = "control_tcp")]
+    control_origin: Vec<String>,
+    #[command(flatten)]
+    listeners: ListenerArgs,
+}
+
+#[derive(clap::Args)]
+struct ListenerArgs {
+    /// Listen address of the HTTP(S) proxy. Persisted in `_kaged/proxy.addr` and reused by
+    /// every later start; default `127.0.0.1:8080`, else a free port.
+    #[arg(long)]
+    listen: Option<String>,
+    /// Upstream proxy URL the recorded traffic is forwarded through.
+    #[arg(long)]
+    upstream: Option<String>,
+    /// Also listen for SOCKS5 CONNECT on this address.
+    #[arg(long)]
+    socks5: Option<String>,
+    /// Enable SOCKS5 UDP ASSOCIATE (needs --socks5).
+    #[arg(long, requires = "socks5")]
+    socks5_udp: bool,
+    /// Also listen for transparently redirected TCP (`SO_ORIGINAL_DST`) on this address.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    transparent: Option<String>,
+    /// Also listen for TPROXY-redirected UDP on this address.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "ADDR")]
+    transparent_udp: Option<String>,
+    /// Send HTTP/1 and HTTP/2 clients' requests upstream over HTTP/3.
+    #[arg(long, value_enum, default_value_t = UpstreamH3Opt::Off)]
+    upstream_h3: UpstreamH3Opt,
+    /// Reverse QUIC listener: `LISTEN=URL`.
+    #[arg(long, value_name = "LISTEN=URL")]
+    quic_reverse: Option<String>,
+    /// Also listen for WireGuard clients on this UDP address.
+    #[arg(long, value_name = "ADDR")]
+    wireguard: Option<String>,
+    /// Host[:port] devices dial for --wireguard (default: the bound address).
+    #[arg(long, requires = "wireguard")]
+    wireguard_endpoint: Option<String>,
+}
+
+/// Runs `kaged` and returns its exit code (`4` when another daemon holds the data directory
+/// or the persisted proxy port is taken).
+pub fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("KAGED_LOG")
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let args = Args::parse();
+    let l = args.listeners;
+    let opts = DaemonOptions {
+        data: args.data,
+        managed: args.managed,
+        idle_exit: args.idle_exit,
+        lease_ttl: args.lease_ttl,
+        control_tcp: args.control_tcp,
+        control_origins: args.control_origin,
+        listeners: ListenerOptions {
+            listen: l.listen,
+            upstream: l.upstream,
+            socks5: l.socks5,
+            socks5_udp: l.socks5_udp,
+            #[cfg(target_os = "linux")]
+            transparent: l.transparent,
+            #[cfg(target_os = "linux")]
+            transparent_udp: l.transparent_udp,
+            upstream_h3: l.upstream_h3,
+            quic_reverse: l.quic_reverse,
+            wireguard: l.wireguard,
+            wireguard_endpoint: l.wireguard_endpoint,
+        },
+    };
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("kaged: start runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let res = rt.block_on(crate::daemon::run(opts));
+    // Blocking work still in flight (an exec, a body read) must not keep the process alive.
+    rt.shutdown_timeout(Duration::from_secs(1));
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("kaged: error[{}]: {}", err.code, err.message);
+            if !err.hint.is_empty() {
+                eprintln!("kaged: hint: {}", err.hint);
+            }
+            ExitCode::from(err.exit)
+        }
+    }
+}

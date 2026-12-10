@@ -1,0 +1,580 @@
+//! The gRPC services: the frozen `kage.v0.Bootstrap` and the versioned `kage.v1.Kage`.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use kage_proxy::BodySide;
+use kage_rpc::v0::{HelloReq, HelloResp, ShutdownReq, ShutdownResp, bootstrap_server::Bootstrap};
+use kage_rpc::v1::{
+    BlobRef, BlobReq, CallReq, CallResp, Chunk, CloseResp, Empty, Event, ExecEvent, ExecReq,
+    KageError, OpenSessionReq, RefReq, RefResp, Session as RpcSession, SessionList, SessionRef,
+    StatusResp, WatchReq, exec_event, kage_server::Kage,
+};
+use kage_rpc::{MAX_CHUNK, RpcError, exit};
+use kage_script::engine::{
+    DEFAULT_MAX_OPS, DEFAULT_TIMEOUT, ExecOptions, MAX_OPS_CEILING, TIMEOUT_CEILING,
+};
+use kage_script::{CallError, Effect};
+use kage_view::{Handle, Kind};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_stream::Stream;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status};
+
+use crate::daemon::{Cx, Daemon};
+use crate::events::BusEvent;
+use crate::sessions::OpenReq;
+use crate::util::now;
+
+/// Exec results above this many bytes are spilled to `kage://out/<n>`.
+const MAX_EXEC_RESULT: usize = 16 * 1024;
+
+type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+#[derive(Clone)]
+pub(crate) struct Service {
+    d: Arc<Daemon>,
+}
+
+impl Service {
+    pub(crate) fn new(d: Arc<Daemon>) -> Self {
+        Self { d }
+    }
+}
+
+pub(crate) fn call_status(e: CallError) -> Status {
+    RpcError {
+        code: e.code,
+        message: e.message,
+        hint: e.hint,
+        exit: e.exit,
+    }
+    .to_status()
+}
+
+fn kage_error(e: CallError) -> KageError {
+    KageError {
+        code: e.code,
+        message: e.message,
+        hint: e.hint,
+        exit: u32::from(e.exit),
+    }
+}
+
+/// Stores a large exec result and returns its stand-in.
+fn spill(d: &Daemon, v: &Value) -> Value {
+    let text = serde_json::to_string_pretty(v).unwrap_or_default();
+    if text.len() <= MAX_EXEC_RESULT {
+        return v.clone();
+    }
+    let n = (now() * 1000) + d.out_seq.fetch_add(1, Ordering::Relaxed) % 1000;
+    let dir = d.paths.dir.join("out");
+    let _ = kage_rpc::paths::create_dir_0700(&dir);
+    let _ = kage_rpc::paths::write_atomic_0600(&dir.join(format!("{n}.json")), text.as_bytes());
+    let preview: String = text.chars().take(2048).collect();
+    json!({
+        "truncated": true,
+        "out": Handle::new(Kind::Output, n.to_string()).to_string(),
+        "bytes": text.len(),
+        "preview": preview,
+        "hint": format!("kage show kage://out/{n} --range 2048:"),
+    })
+}
+
+#[tonic::async_trait]
+impl Bootstrap for Service {
+    async fn hello(&self, _r: Request<HelloReq>) -> Result<Response<HelloResp>, Status> {
+        Ok(Response::new(self.d.hello()))
+    }
+
+    async fn shutdown(&self, r: Request<ShutdownReq>) -> Result<Response<ShutdownResp>, Status> {
+        let r = r.into_inner();
+        let work = self.d.active_work();
+        if !r.force && !work.is_empty() {
+            return Ok(Response::new(ShutdownResp {
+                accepted: false,
+                active_work: work,
+            }));
+        }
+        self.d.events.emit(
+            "daemon-exit",
+            "",
+            &format!(
+                "shutdown reason={}",
+                if r.reason.is_empty() {
+                    "request"
+                } else {
+                    &r.reason
+                }
+            ),
+            json!({"reason": r.reason}),
+        );
+        let token = self.d.shutdown.clone();
+        tokio::spawn(async move {
+            // Let this response reach the client first.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            token.cancel();
+        });
+        Ok(Response::new(ShutdownResp {
+            accepted: true,
+            active_work: work,
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl Kage for Service {
+    async fn open_session(
+        &self,
+        r: Request<OpenSessionReq>,
+    ) -> Result<Response<RpcSession>, Status> {
+        let r = r.into_inner();
+        let (s, created) = self
+            .d
+            .sessions
+            .open(OpenReq {
+                key: r.key,
+                parent: r.parent,
+                name: r.name,
+                scope: r.scope,
+                ro: r.ro,
+                reuse: r.reuse,
+            })
+            .map_err(|e| RpcError::new("usage", e, exit::USAGE).to_status())?;
+        if created {
+            self.d.events.emit(
+                "session",
+                &s.id,
+                &format!("{} opened key={} tag={}", s.handle(), s.key, s.tag),
+                json!({"handle": s.handle(), "tag": s.tag, "parent": s.parent}),
+            );
+        }
+        Ok(Response::new(s.to_rpc(created)))
+    }
+
+    async fn close_session(&self, r: Request<SessionRef>) -> Result<Response<CloseResp>, Status> {
+        let r = r.into_inner();
+        let closed = match self.d.sessions.close(&r.session) {
+            Some(s) => {
+                self.d.close_session(&s);
+                self.d.events.emit(
+                    "session",
+                    &s.id,
+                    &format!("{} closed", s.handle()),
+                    json!({"handle": s.handle()}),
+                );
+                true
+            }
+            None => false,
+        };
+        Ok(Response::new(CloseResp { closed }))
+    }
+
+    async fn list_sessions(&self, _r: Request<Empty>) -> Result<Response<SessionList>, Status> {
+        Ok(Response::new(SessionList {
+            sessions: self
+                .d
+                .sessions
+                .live()
+                .iter()
+                .map(|s| s.to_rpc(false))
+                .collect(),
+        }))
+    }
+
+    async fn call(&self, r: Request<CallReq>) -> Result<Response<CallResp>, Status> {
+        /// Functions whose purpose is to return vault plaintext (audited where they run).
+        const REVEALS: &[&str] = &[
+            "account.reveal",
+            "vault.reveal",
+            "passkey.export",
+            "pack.export",
+        ];
+        let r = r.into_inner();
+        let s = self.d.session_for(&r.session).map_err(|e| e.to_status())?;
+        self.d.sessions.touch(&s);
+        let (desc, handler) = self.d.registry().handler(&r.r#fn).map_err(call_status)?;
+        if s.ro && desc.effect != Effect::Reads {
+            return Err(call_status(CallError::new(
+                "read_only",
+                format!("{} {} in a read-only session", r.r#fn, desc.effect.as_str()),
+                exit::DAEMON,
+            )));
+        }
+        let args: Value = if r.args_json.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&r.args_json).map_err(|e| {
+                call_status(CallError::usage(format!("arguments are not JSON: {e}")))
+            })?
+        };
+        if !args.is_object() {
+            return Err(call_status(CallError::usage(
+                "arguments must be a JSON object",
+            )));
+        }
+        let reveals = REVEALS.contains(&r.r#fn.as_str())
+            || args.get("reveal") == Some(&json!(true))
+            || args.get("include_secrets") == Some(&json!(true));
+        // Secrets leave a linked (read-only) project only in an encrypted pack made there.
+        if s.ro && reveals {
+            return Err(call_status(CallError::new(
+                "read_only",
+                format!(
+                    "{} reveals vault values: not in a read-only session",
+                    r.r#fn
+                ),
+                exit::DAEMON,
+            )));
+        }
+        let out = handler(
+            Cx {
+                d: Arc::clone(&self.d),
+                s: Arc::clone(&s),
+                exec: false,
+            },
+            args,
+        )
+        .await
+        .map_err(call_status)?;
+        let text = out.to_string();
+        Ok(Response::new(CallResp {
+            result_json: if reveals {
+                text
+            } else {
+                self.d.mask_output(&s, &text)
+            },
+        }))
+    }
+
+    type ExecStream = BoxStream<ExecEvent>;
+
+    async fn exec(&self, r: Request<ExecReq>) -> Result<Response<Self::ExecStream>, Status> {
+        let r = r.into_inner();
+        let s = self.d.session_for(&r.session).map_err(|e| e.to_status())?;
+        self.d.sessions.touch(&s);
+        if s.ro {
+            return Err(call_status(CallError::new(
+                "read_only",
+                "exec in a read-only session",
+                exit::DAEMON,
+            )));
+        }
+        let max_ops = match r.max_ops {
+            0 => DEFAULT_MAX_OPS,
+            n => n.min(MAX_OPS_CEILING),
+        };
+        let timeout = match r.timeout_secs {
+            0 => DEFAULT_TIMEOUT,
+            n => Duration::from_secs(u64::from(n)).min(TIMEOUT_CEILING),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = ExecOptions {
+            max_ops,
+            timeout: Some(timeout),
+            cancel: Arc::clone(&cancel),
+        };
+        let (tx, rx) = mpsc::channel::<Result<ExecEvent, Status>>(256);
+        let d = Arc::clone(&self.d);
+        let watch_tx = tx.clone();
+        let cancel_on_drop = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            watch_tx.closed().await;
+            cancel_on_drop.store(true, Ordering::Relaxed);
+        });
+        d.execs.fetch_add(1, Ordering::Relaxed);
+        tokio::task::spawn_blocking(move || {
+            let mut state = s.script.blocking_lock();
+            if r.reset || state.is_none() {
+                *state = Some(kage_script::engine::SessionState::default());
+            }
+            let st = state.as_mut().expect("just initialised");
+            let ptx = tx.clone();
+            let (pd, ps) = (Arc::clone(&d), Arc::clone(&s));
+            // Printed text never carries vault values (Secret objects print masked already).
+            let print = Arc::new(move |line: String| {
+                let _ = ptx.blocking_send(Ok(ExecEvent {
+                    ev: Some(exec_event::Ev::Print(pd.mask_output(&ps, &line))),
+                }));
+            });
+            let cx = Cx {
+                d: Arc::clone(&d),
+                s: Arc::clone(&s),
+                exec: true,
+            };
+            let res = d.engine.exec(st, cx, &r.source, &opts, print);
+            drop(state);
+            d.execs.fetch_sub(1, Ordering::Relaxed);
+            d.sessions.touch(&s);
+            let ev = match res {
+                Ok(v) => {
+                    let masked = d.mask_output(&s, &v.to_string());
+                    let v = serde_json::from_str(&masked).unwrap_or(v);
+                    exec_event::Ev::ResultJson(spill(&d, &v).to_string())
+                }
+                Err(e) => exec_event::Ev::Error(kage_error(e)),
+            };
+            let _ = tx.blocking_send(Ok(ExecEvent { ev: Some(ev) }));
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn r#ref(&self, r: Request<RefReq>) -> Result<Response<RefResp>, Status> {
+        let r = r.into_inner();
+        let d = Arc::clone(&self.d);
+        let text = tokio::task::spawn_blocking(move || {
+            if r.dump {
+                d.engine.dump()
+            } else {
+                d.engine
+                    .reference(&r.query, if r.limit == 0 { 20 } else { r.limit as usize })
+            }
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(RefResp { text }))
+    }
+
+    type WatchStream = BoxStream<Event>;
+
+    async fn watch(&self, r: Request<WatchReq>) -> Result<Response<Self::WatchStream>, Status> {
+        let r = r.into_inner();
+        let scope_all = match r.scope.as_str() {
+            "all" => true,
+            "" => {
+                if r.session.is_empty() {
+                    false
+                } else {
+                    self.d
+                        .sessions
+                        .resolve(&r.session)
+                        .is_some_and(|s| s.scope_view() == kage_proxy::ScopeFilter::All)
+                }
+            }
+            _ => false,
+        };
+        // Subscribe before replaying so nothing falls in between.
+        let mut live = self.d.events.subscribe();
+        let (tx, rx) = mpsc::channel::<Result<Event, Status>>(512);
+        let d = Arc::clone(&self.d);
+        tokio::spawn(async move {
+            let to_rpc = |e: &BusEvent| Event {
+                seq: e.seq,
+                kind: e.kind.clone(),
+                line: if e.seq > 0 {
+                    format!("{} seq={}", e.line, e.seq)
+                } else {
+                    e.line.clone()
+                },
+                json: e.json.clone(),
+                ts: e.ts,
+            };
+            let mut last = r.since_seq.max(0);
+            // Replay persisted events after `since_seq` (all of them when it is 0? no: only
+            // when asked; a fresh watcher starts live).
+            if r.since_seq > 0 {
+                loop {
+                    let d2 = Arc::clone(&d);
+                    let after = last;
+                    let batch =
+                        tokio::task::spawn_blocking(move || d2.traffic.events_after(after, 500))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for e in batch {
+                        last = e.seq;
+                        let be = BusEvent::from_stored(e);
+                        if be.wanted(&r.types, scope_all, r.exchanges)
+                            && tx.send(Ok(to_rpc(&be))).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            loop {
+                tokio::select! {
+                    () = d.shutdown.cancelled() => return,
+                    () = tx.closed() => return,
+                    ev = live.recv() => match ev {
+                        Ok(e) => {
+                            if e.seq > 0 && e.seq <= last {
+                                continue;
+                            }
+                            if e.seq > 0 {
+                                last = e.seq;
+                            }
+                            if e.wanted(&r.types, scope_all, r.exchanges) && tx.send(Ok(to_rpc(&e))).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Catch up from the store.
+                            let d2 = Arc::clone(&d);
+                            let after = last;
+                            let batch = tokio::task::spawn_blocking(move || d2.traffic.events_after(after, 4096))
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .unwrap_or_default();
+                            for e in batch {
+                                last = e.seq;
+                                let be = BusEvent::from_stored(e);
+                                if be.wanted(&r.types, scope_all, r.exchanges) && tx.send(Ok(to_rpc(&be))).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    type ReadBlobStream = BoxStream<Chunk>;
+
+    async fn read_blob(
+        &self,
+        r: Request<BlobReq>,
+    ) -> Result<Response<Self::ReadBlobStream>, Status> {
+        let r = r.into_inner();
+        let h = Handle::id_of(&r.exchange, Kind::Exchange)
+            .map_err(|e| call_status(CallError::usage(e.to_string())))?;
+        let side = if r.part.is_empty() {
+            h.sub
+                .first()
+                .and_then(|p| BodySide::parse(p))
+                .unwrap_or(BodySide::Resp)
+        } else {
+            BodySide::parse(&r.part)
+                .ok_or_else(|| call_status(CallError::usage("part must be req or resp")))?
+        };
+        let (offset, len) = match (r.offset, r.len, h.range) {
+            (0, 0, Some(range)) => range,
+            (o, l, _) => (o, l),
+        };
+        let d = Arc::clone(&self.d);
+        let id = h.id.clone();
+        let (tx, rx) = mpsc::channel::<Result<Chunk, Status>>(8);
+        if r.want_ref {
+            let loc = d
+                .traffic
+                .blob_location(&id, side)
+                .map_err(|e| call_status(crate::util::proxy_err(e)))?;
+            if let Some(loc) = loc {
+                let sha = hex_to_bytes(&loc.hash);
+                let _ = tx
+                    .send(Ok(Chunk {
+                        data: Vec::new(),
+                        offset,
+                        total: loc.plaintext_size,
+                        r#ref: Some(BlobRef {
+                            path: loc.path.display().to_string(),
+                            compression: loc.compression.to_owned(),
+                            content_encoding: if r.decoded {
+                                loc.content_encoding
+                            } else {
+                                String::new()
+                            },
+                            offset,
+                            len,
+                            plaintext_size: loc.plaintext_size,
+                            sha256: sha,
+                        }),
+                    }))
+                    .await;
+                return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let (mut reader, meta) = match d.traffic.body_reader(&id, side, r.decoded) {
+                Ok(x) => x,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(call_status(crate::util::proxy_err(e))));
+                    return;
+                }
+            };
+            if let Err(e) = std::io::copy(&mut reader.by_ref().take(offset), &mut std::io::sink()) {
+                let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
+                return;
+            }
+            let mut remaining = if len == 0 { u64::MAX } else { len };
+            let mut pos = offset;
+            let total = if meta.decoded { 0 } else { meta.total };
+            let mut buf = vec![0u8; MAX_CHUNK];
+            while remaining > 0 {
+                let want = usize::try_from(remaining.min(MAX_CHUNK as u64)).unwrap_or(MAX_CHUNK);
+                let mut filled = 0;
+                while filled < want {
+                    match reader.read(&mut buf[filled..want]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                if filled == 0 {
+                    break;
+                }
+                if tx
+                    .blocking_send(Ok(Chunk {
+                        data: buf[..filled].to_vec(),
+                        offset: pos,
+                        total,
+                        r#ref: None,
+                    }))
+                    .is_err()
+                {
+                    return;
+                }
+                pos += filled as u64;
+                remaining = remaining.saturating_sub(filled as u64);
+                if filled < want {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn status(&self, _r: Request<Empty>) -> Result<Response<StatusResp>, Status> {
+        let d = &self.d;
+        let file = d.scope.file();
+        let v = json!({
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": kage_rpc::PROTOCOL,
+            "mode": if d.managed { "managed" } else { "user" },
+            "data": d.paths.data,
+            "proxy": d.traffic.proxy_addr(),
+            "ca": d.traffic.ca_cert_path(),
+            "socket": d.paths.socket,
+            "control": d.control.lock().unwrap_or_else(|e| e.into_inner()).map(|a| a.to_string()),
+            "uptime_s": now() - d.started_at,
+            "idle_exit_s": d.idle_exit.as_secs(),
+            "sessions": d.sessions.live().len(),
+            "active_work": d.active_work(),
+            "scope": {"include": file.include, "exclude": file.exclude, "locked": file.locked, "epoch": d.scope.epoch()},
+            "events_seq": d.traffic.last_event_seq().unwrap_or(0),
+        });
+        Ok(Response::new(StatusResp {
+            json: v.to_string(),
+        }))
+    }
+}
+
+fn hex_to_bytes(h: &str) -> Vec<u8> {
+    (0..h.len() / 2)
+        .filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok())
+        .collect()
+}

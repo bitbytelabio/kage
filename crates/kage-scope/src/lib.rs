@@ -8,6 +8,7 @@ mod addr;
 mod gate;
 mod reserved;
 mod resolve;
+mod rules;
 mod target;
 
 pub use addr::{
@@ -21,6 +22,7 @@ pub use resolve::{
     DnsError, LookupError, RESOLVE_CACHE_TTL, RESOLVE_TIMEOUT, Resolution, ResolveCache, Resolver,
     SystemResolver, resolve_route, subset,
 };
+pub use rules::{HostVerdict, RuleError, ScopeCheck, ScopeFile, ScopeRules};
 pub use target::{
     TARGET_CIDR, TARGET_DOMAIN, TARGET_IP, Target, format_netip_addr, normalize_host,
     normalize_target, parse_ipv4_forms, parse_netip_addr, parse_netip_prefix_masked, unmap_ip,

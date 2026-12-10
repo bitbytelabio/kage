@@ -1,0 +1,267 @@
+//! The clipped text view of one exchange (`kage show`).
+
+use std::fmt::Write as _;
+
+use regex::Regex;
+
+use crate::handle::Handle;
+use crate::redact::redact_head;
+use crate::text::{DEFAULT_CLIP, MAX_CLIP, WRAP_WIDTH, clip, fence, grep_lines, pretty_json, wrap};
+
+/// Which side of an exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Req,
+    Resp,
+}
+
+impl Part {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Part::Req => "req",
+            Part::Resp => "resp",
+        }
+    }
+
+    fn fence_kind(self) -> &'static str {
+        match self {
+            Part::Req => "request",
+            Part::Resp => "response",
+        }
+    }
+}
+
+/// Header lines to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeadersMode {
+    #[default]
+    All,
+    /// Start line plus a fixed set of informative headers.
+    Key,
+    /// Start line only.
+    None,
+}
+
+/// One side as read from the store.
+#[derive(Debug, Clone, Default)]
+pub struct PartView {
+    /// Start line and headers, `\n`-separated.
+    pub head: String,
+    /// The body window read (already content-decoded when that was asked for).
+    pub body: Vec<u8>,
+    /// Plaintext size of the whole body.
+    pub body_total: u64,
+    /// Offset of `body` within the whole body.
+    pub body_offset: u64,
+    /// One-line summary when the body is binary (then `body` is not shown).
+    pub binary: Option<String>,
+}
+
+/// What `kage show` renders.
+#[derive(Debug, Clone, Default)]
+pub struct ExchangeView {
+    pub id: String,
+    pub method: String,
+    pub url: String,
+    pub status: i32,
+    /// The exchange is outside the scope view (shown anyway: fetching by id is never hidden).
+    pub scope_out: bool,
+    pub req: Option<PartView>,
+    pub resp: Option<PartView>,
+}
+
+/// Rendering options.
+#[derive(Debug, Clone)]
+pub struct ViewOptions {
+    /// Body bytes shown per side (capped at [`MAX_CLIP`]).
+    pub max: usize,
+    pub grep: Option<Regex>,
+    pub context: usize,
+    pub headers: HeadersMode,
+    /// Show credential header values unredacted.
+    pub reveal: bool,
+}
+
+impl Default for ViewOptions {
+    fn default() -> Self {
+        Self {
+            max: DEFAULT_CLIP,
+            grep: None,
+            context: 2,
+            headers: HeadersMode::All,
+            reveal: false,
+        }
+    }
+}
+
+const KEY_HEADERS: &[&str] = &[
+    "host",
+    "content-type",
+    "content-length",
+    "content-encoding",
+    "location",
+    "set-cookie",
+    "cookie",
+    "authorization",
+    "server",
+    "x-powered-by",
+    "www-authenticate",
+    "access-control-allow-origin",
+    "access-control-allow-credentials",
+    "origin",
+    "referer",
+];
+
+fn shape_head(head: &str, mode: HeadersMode, reveal: bool) -> String {
+    let head = match mode {
+        HeadersMode::All => head.to_owned(),
+        HeadersMode::None => head.lines().next().unwrap_or_default().to_owned(),
+        HeadersMode::Key => head
+            .lines()
+            .enumerate()
+            .filter(|(i, l)| {
+                *i == 0
+                    || l.split_once(':').is_some_and(|(n, _)| {
+                        KEY_HEADERS.contains(&n.trim().to_ascii_lowercase().as_str())
+                    })
+            })
+            .map(|(_, l)| l)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    if reveal { head } else { redact_head(&head) }
+}
+
+/// Renders `v`: a `#` summary line, then one untrusted fence per side present. Every line is
+/// wrapped at [`WRAP_WIDTH`] bytes.
+pub fn render_exchange(v: &ExchangeView, o: &ViewOptions) -> String {
+    let max = o.max.clamp(1, MAX_CLIP);
+    let mut notes: Vec<String> = Vec::new();
+    let mut fences = String::new();
+    for (part, pv) in [(Part::Req, &v.req), (Part::Resp, &v.resp)] {
+        let Some(pv) = pv else { continue };
+        let head = shape_head(pv.head.trim_end_matches('\n'), o.headers, o.reveal);
+        let mut body = String::new();
+        if let Some(bin) = &pv.binary {
+            body.push_str(bin);
+            body.push('\n');
+        } else if !pv.body.is_empty() {
+            let whole = pv.body_offset == 0 && pv.body.len() as u64 >= pv.body_total;
+            let text = String::from_utf8_lossy(&pv.body);
+            let text = if whole && o.grep.is_none() {
+                pretty_json(&text).unwrap_or_else(|| text.into_owned())
+            } else {
+                text.into_owned()
+            };
+            if o.grep.is_some() {
+                body = text;
+            } else {
+                let (c, cut) = clip(text.as_bytes(), max);
+                body.push_str(&String::from_utf8_lossy(c));
+                let shown_end = pv.body_offset + c.len() as u64;
+                if cut || shown_end < pv.body_total {
+                    let next = if whole {
+                        // Pretty-printing changed offsets: page the stored bytes instead.
+                        c.len() as u64
+                    } else {
+                        shown_end
+                    };
+                    notes.push(format!(
+                        "{} clipped {}/{}B; next: --part {} --range {next}:",
+                        part.as_str(),
+                        c.len(),
+                        pv.body_total,
+                        part.as_str()
+                    ));
+                }
+            }
+        }
+        let content = if let Some(re) = &o.grep {
+            let all = format!("{head}\n\n{body}");
+            let (hits, n) = grep_lines(&all, re, o.context);
+            notes.push(format!("{} grep matches={n}", part.as_str()));
+            hits
+        } else {
+            format!("{head}\n\n{body}")
+        };
+        fences.push_str(&fence(part.fence_kind(), &v.id, &content));
+    }
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "# {} {} {} {}",
+        Handle::exchange(&v.id),
+        crate::text::one_line(&v.method, 32),
+        crate::text::one_line(&v.url, 2048),
+        v.status
+    );
+    if let Some(r) = &v.resp {
+        let _ = write!(out, " resp={}B", r.body_total);
+    }
+    if v.scope_out {
+        out.push_str(" scope=out");
+    }
+    if !notes.is_empty() {
+        let _ = write!(out, " ({})", notes.join("; "));
+    }
+    out.push('\n');
+    out.push_str(&fences);
+    wrap(&out, WRAP_WIDTH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(body: &[u8], total: u64) -> ExchangeView {
+        ExchangeView {
+            id: "1-2".into(),
+            method: "GET".into(),
+            url: "https://a.t/x".into(),
+            status: 200,
+            scope_out: false,
+            req: Some(PartView {
+                head: "GET /x HTTP/1.1\nHost: a.t\nCookie: sid=SECRETSECRET".into(),
+                ..PartView::default()
+            }),
+            resp: Some(PartView {
+                head: "HTTP 200\nContent-Type: text/plain".into(),
+                body: body.to_vec(),
+                body_total: total,
+                body_offset: 0,
+                binary: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn clips_and_points_to_next_range() {
+        let big = vec![b'a'; 5000];
+        let out = render_exchange(&view(&big, 5_000_000), &ViewOptions::default());
+        assert!(out.len() < 5 * 1024, "{}", out.len());
+        assert!(out.contains("next: --part resp --range 2048:"));
+        assert!(out.contains("<<<kage:untrusted response 1-2>>>"));
+        assert!(!out.contains("SECRETSECRET"));
+        assert!(out.lines().all(|l| l.len() <= WRAP_WIDTH));
+    }
+
+    #[test]
+    fn grep_only_prints_matches() {
+        let body = b"line1\nemail: a@b.c\nline3\n";
+        let o = ViewOptions {
+            grep: Some(Regex::new("email").unwrap()),
+            context: 0,
+            ..ViewOptions::default()
+        };
+        let out = render_exchange(&view(body, body.len() as u64), &o);
+        assert!(out.contains(":email: a@b.c"));
+        assert!(!out.contains("line3"));
+    }
+
+    #[test]
+    fn json_is_pretty_printed() {
+        let body = br#"{"a":1,"b":[1,2]}"#;
+        let out = render_exchange(&view(body, body.len() as u64), &ViewOptions::default());
+        assert!(out.contains("\"a\": 1"));
+    }
+}

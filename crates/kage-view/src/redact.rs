@@ -1,0 +1,86 @@
+//! Credential redaction in views and the masked form of vault secrets.
+
+use sha2::{Digest, Sha256};
+
+/// Leading characters of a redacted value that stay visible (as kage-scan's `SECRET_SHOWN`).
+pub const SECRET_SHOWN: usize = 6;
+
+/// Header names whose values are redacted.
+fn is_credential_header(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+            | "x-amz-security-token"
+    ) || n.ends_with("-api-key")
+        || n.ends_with("-token")
+}
+
+/// The first [`SECRET_SHOWN`] characters of `v` followed by `…` (whole when short).
+pub fn redact_value(v: &str) -> String {
+    let mut it = v.char_indices();
+    match it.nth(SECRET_SHOWN) {
+        Some((i, _)) => format!("{}…", &v[..i]),
+        None => v.to_owned(),
+    }
+}
+
+/// Redacts credential header values in an HTTP head (`Name: value` lines); other lines pass.
+pub fn redact_head(head: &str) -> String {
+    let mut out = String::with_capacity(head.len());
+    for (i, line) in head.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        match line.split_once(':') {
+            Some((name, value)) if i > 0 && is_credential_header(name) => {
+                out.push_str(name);
+                out.push_str(": ");
+                out.push_str(&redact_value(value.trim()));
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// `‹kind len=N sha256:xxxxxx›`: a secret's length and digest prefix, never its value.
+pub fn mask_secret(kind: &str, value: &[u8]) -> String {
+    let d = Sha256::digest(value);
+    format!(
+        "‹{kind} len={} sha256:{}›",
+        value.len(),
+        &hex::encode(d)[..6]
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_credential_headers_only() {
+        let head = "GET / HTTP/1.1\nHost: a.t\nCookie: sid=AbC123secret\nX-Trace: 1\nAuthorization: Bearer eyJhbGciOi";
+        let r = redact_head(head);
+        assert!(r.contains("Cookie: sid=Ab…"));
+        assert!(r.contains("Authorization: Bearer…"));
+        assert!(r.contains("X-Trace: 1"));
+        assert!(!r.contains("secret"));
+    }
+
+    #[test]
+    fn mask_hides_value() {
+        let m = mask_secret("password", b"hunter2");
+        assert!(m.starts_with("‹password len=7 sha256:"));
+        assert!(!m.contains("hunter2"));
+    }
+}

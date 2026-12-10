@@ -1,0 +1,903 @@
+//! Agent-facing store additions: the scope view tables, keyset pages with hidden counts,
+//! exchange part and body-window reads, and the persisted event log.
+//!
+//! The scope view never gates traffic: it only decides what list views show. Host verdicts
+//! are materialised in `scope_hosts`; exchanges of hosts that port, scheme or path rules
+//! touch get a per-exchange verdict in `scope_ex`. Both are filled lazily from a `rowid`
+//! watermark ([`Traffic::scope_sync`]), so every insert path (proxy, replay, import) is
+//! covered without hooks.
+
+use std::collections::HashMap;
+use std::io::{self, Cursor, Read};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use kage_scope::{HostVerdict, ScopeRules};
+use rusqlite::{ToSql, params};
+use serde::Serialize;
+
+use super::query::REWRITTEN_EXISTS_SQL;
+use super::views::{ExchangeMeta, PageQuery, ScopeFilter, is_binary_body, scan_exchange_meta};
+use super::{Traffic, unix_now};
+use crate::encoding::decoding_reader;
+use crate::error::{Error, Result};
+use crate::store::sqlite_pool::{DbError, row_bytes, row_opt_string, row_string};
+
+pub(crate) const AGENT_SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS scope_hosts (
+  host    TEXT PRIMARY KEY,
+  verdict INTEGER NOT NULL            -- 1 in, 0 out, 2 mixed (see scope_ex)
+);
+CREATE TABLE IF NOT EXISTS scope_ex (
+  id      TEXT PRIMARY KEY,
+  verdict INTEGER NOT NULL            -- 1 in, 0 out
+);
+-- Hosts ever seen, so a first sight is announced once across restarts.
+CREATE TABLE IF NOT EXISTS hosts_seen (
+  host     TEXT PRIMARY KEY,
+  first_ts INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+  seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts      INTEGER NOT NULL,
+  kind    TEXT NOT NULL,
+  session TEXT NOT NULL DEFAULT '',
+  line    TEXT NOT NULL,
+  json    TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS scope_audit (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts      INTEGER NOT NULL,
+  session TEXT NOT NULL DEFAULT '',
+  action  TEXT NOT NULL,
+  rule    TEXT NOT NULL DEFAULT '',
+  epoch   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ex_tag_ts ON exchanges(tag, ts);
+-- Findings: passive (kage-scan), active (Rhai checks), authz matrix, or filed by an agent.
+CREATE TABLE IF NOT EXISTS issues (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts         INTEGER NOT NULL,
+  updated    INTEGER NOT NULL,
+  source     TEXT NOT NULL,              -- passive, active, authz, agent, import
+  rule       TEXT NOT NULL DEFAULT '',
+  severity   TEXT NOT NULL,              -- info, low, medium, high, critical
+  confidence TEXT NOT NULL DEFAULT 'tentative',
+  title      TEXT NOT NULL,
+  host       TEXT NOT NULL DEFAULT '',
+  url        TEXT NOT NULL DEFAULT '',
+  exchange   TEXT NOT NULL DEFAULT '',
+  evidence   TEXT NOT NULL DEFAULT '',
+  detail     TEXT NOT NULL DEFAULT '',
+  state      TEXT NOT NULL DEFAULT 'new', -- new, confirmed, false_positive, fixed, reported
+  note       TEXT NOT NULL DEFAULT '',
+  session    TEXT NOT NULL DEFAULT '',
+  dedup      TEXT NOT NULL UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_issues_host ON issues(host, severity);
+";
+
+/// SQL predicate: the exchange row is in the scope view.
+pub(crate) const IN_SCOPE_SQL: &str = "(host IN (SELECT host FROM scope_hosts WHERE verdict=1) OR id IN (SELECT id FROM scope_ex WHERE verdict=1))";
+
+const META_COLS: &str =
+    "id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id";
+
+/// Exchange rows the scope catch-up processes per step.
+const SYNC_BATCH: i64 = 5000;
+/// Hosts named in a page's `hidden_hosts`.
+const HIDDEN_HOSTS: i64 = 5;
+/// Decoded bodies are measured up to this size.
+const MAX_DECODED_TOTAL: u64 = 512 << 20;
+
+/// A scope edit: `(ts, session, action, rule, epoch)`.
+pub type ScopeAuditRow = (i64, String, String, String, i64);
+
+/// The installed scope view.
+pub(crate) struct ScopeState {
+    pub rules: ScopeRules,
+    pub epoch: i64,
+    synced_rowid: AtomicI64,
+    /// Whether first sights are announced (false during the initial rebuild).
+    announce: std::sync::atomic::AtomicBool,
+    verdicts: Mutex<HashMap<String, HostVerdict>>,
+    sync_lock: Mutex<()>,
+}
+
+/// A host recorded for the first time (see [`Traffic::scope_sync`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NewHost {
+    pub host: String,
+    pub in_scope: bool,
+}
+
+/// One page of [`Traffic::list`].
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ListPage {
+    pub rows: Vec<ExchangeMeta>,
+    /// Rows matching the query (including the scope filter).
+    pub total: i64,
+    /// Rows the scope filter hid (matching every other filter).
+    pub hidden: i64,
+    /// The hosts with the most hidden rows (at most 5).
+    pub hidden_hosts: Vec<String>,
+    /// Cursor of the next page; `None` on the last page.
+    pub next: Option<String>,
+    /// `unset` (no include rules: nothing hidden), `in`, `out` or `all`.
+    pub scope: &'static str,
+}
+
+/// Which side of an exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BodySide {
+    Req,
+    Resp,
+}
+
+impl BodySide {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "req" | "request" => Some(Self::Req),
+            "resp" | "response" => Some(Self::Resp),
+            _ => None,
+        }
+    }
+}
+
+/// Heads and body locations of one exchange.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ExchangeParts {
+    pub meta: ExchangeMeta,
+    pub req_head: String,
+    pub resp_head: String,
+    pub req_len: i64,
+    pub resp_len: i64,
+    /// SHA-256 of the spilled request body; `None` when stored inline.
+    pub req_blob: Option<String>,
+    pub resp_blob: Option<String>,
+}
+
+/// A window of one body.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BodyRead {
+    #[serde(skip)]
+    pub data: Vec<u8>,
+    pub offset: u64,
+    /// Size of the whole body (decoded size when `decoded`).
+    pub total: u64,
+    /// The `Content-Encoding` was undone.
+    pub decoded: bool,
+    pub content_type: String,
+    pub content_encoding: String,
+    pub binary: bool,
+}
+
+/// Where a spilled body lives on disk (the same-host `BlobRef` fast path).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlobLocation {
+    pub path: PathBuf,
+    /// `zstd` or `none`.
+    pub compression: &'static str,
+    pub hash: String,
+    pub content_encoding: String,
+    pub plaintext_size: u64,
+}
+
+/// A persisted event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoredEvent {
+    pub seq: i64,
+    pub ts: i64,
+    pub kind: String,
+    pub session: String,
+    pub line: String,
+    pub json: String,
+}
+
+/// Header value from an HTTP head (`Name: value` lines after the start line).
+pub(crate) fn head_header(head: &str, name: &str) -> String {
+    head.lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .find(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn parse_cursor(c: &str) -> Result<(i64, String)> {
+    let bad = || Error::InvalidCursor {
+        cursor: c.to_owned(),
+    };
+    let (ts, id) = c.split_once(':').ok_or_else(bad)?;
+    Ok((ts.parse().map_err(|_| bad())?, id.to_owned()))
+}
+
+impl Traffic {
+    /// Installs (or clears) the scope view and rebuilds its tables. Returns the new epoch.
+    pub fn set_scope(&self, rules: Option<ScopeRules>) -> Result<i64> {
+        let epoch = self
+            .scope
+            .load()
+            .as_ref()
+            .map_or(0, |s| s.epoch)
+            .saturating_add(1);
+        {
+            let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+            self.db
+                .conn()?
+                .exec_batch("DELETE FROM scope_hosts; DELETE FROM scope_ex;")?;
+        }
+        match rules {
+            Some(rules) => {
+                let st = std::sync::Arc::new(ScopeState {
+                    rules,
+                    epoch,
+                    synced_rowid: AtomicI64::new(0),
+                    announce: std::sync::atomic::AtomicBool::new(false),
+                    verdicts: Mutex::new(HashMap::new()),
+                    sync_lock: Mutex::new(()),
+                });
+                self.scope.store(Some(std::sync::Arc::clone(&st)));
+                self.scope_sync()?;
+                st.announce.store(true, Ordering::Relaxed);
+            }
+            None => self.scope.store(None),
+        }
+        Ok(epoch)
+    }
+
+    /// The installed scope rules and epoch.
+    pub fn scope(&self) -> Option<(ScopeRules, i64)> {
+        self.scope
+            .load()
+            .as_ref()
+            .map(|s| (s.rules.clone(), s.epoch))
+    }
+
+    /// The scope view filters (rules with at least one include).
+    pub(crate) fn scope_active(&self) -> bool {
+        self.scope
+            .load()
+            .as_ref()
+            .is_some_and(|s| s.rules.has_includes())
+    }
+
+    /// Brings `scope_hosts`/`scope_ex` up to date with every exchange recorded since the last
+    /// call and returns the hosts seen for the first time (empty during a rebuild).
+    pub fn scope_sync(&self) -> Result<Vec<NewHost>> {
+        let Some(st) = self.scope.load_full() else {
+            return Ok(Vec::new());
+        };
+        let _one = st.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut new_hosts = Vec::new();
+        loop {
+            let from = st.synced_rowid.load(Ordering::Relaxed);
+            let rows: Vec<(i64, String, String, String)> = self.db.with_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT rowid,id,host,url FROM exchanges WHERE rowid>? ORDER BY rowid LIMIT ?",
+                )?;
+                let mut rs = stmt.query(params![from, SYNC_BATCH])?;
+                let mut out = Vec::new();
+                while let Some(r) = rs.next()? {
+                    out.push((
+                        r.get(0)?,
+                        row_string(r, 1)?,
+                        row_string(r, 2)?,
+                        row_string(r, 3)?,
+                    ));
+                }
+                Ok(out)
+            })?;
+            let Some(last) = rows.last().map(|r| r.0) else {
+                break;
+            };
+            let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tx = self.db.begin()?;
+            let now = unix_now();
+            let mut verdicts = st.verdicts.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, id, host, url) in &rows {
+                let v = match verdicts.get(host) {
+                    Some(v) => *v,
+                    None => {
+                        let v = st.rules.host_verdict(host);
+                        tx.exec(
+                            "INSERT OR REPLACE INTO scope_hosts(host,verdict) VALUES(?,?)",
+                            params![host, v.code()],
+                        )?;
+                        let fresh = tx.exec(
+                            "INSERT OR IGNORE INTO hosts_seen(host,first_ts) VALUES(?,?)",
+                            params![host, now],
+                        )? > 0;
+                        if fresh && st.announce.load(Ordering::Relaxed) {
+                            new_hosts.push(NewHost {
+                                host: host.clone(),
+                                in_scope: v == HostVerdict::In,
+                            });
+                        }
+                        verdicts.insert(host.clone(), v);
+                        v
+                    }
+                };
+                if v == HostVerdict::Mixed {
+                    let inside = st.rules.url_in(url);
+                    if !inside
+                        && st.announce.load(Ordering::Relaxed)
+                        && let Some(nh) = new_hosts.iter_mut().find(|n| &n.host == host)
+                    {
+                        nh.in_scope = false;
+                    }
+                    tx.exec(
+                        "INSERT OR REPLACE INTO scope_ex(id,verdict) VALUES(?,?)",
+                        params![id, i64::from(inside)],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            st.synced_rowid.store(last, Ordering::Relaxed);
+            if (rows.len() as i64) < SYNC_BATCH {
+                break;
+            }
+        }
+        Ok(new_hosts)
+    }
+
+    /// One keyset page of exchange metadata, newest first, plus totals and the scope view's
+    /// hidden count. `cursor` is a previous page's `next`; new traffic never shifts later pages.
+    pub fn list(&self, q: &PageQuery, cursor: Option<&str>, limit: usize) -> Result<ListPage> {
+        self.flush();
+        self.scope_sync()?;
+        let limit = limit.clamp(1, 500);
+        let active = self.scope_active();
+        let (where_clause, args) = self.page_where(q);
+        let refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
+        let total: i64 = self.db.query_row(
+            &format!("SELECT COUNT(*) FROM exchanges{where_clause}"),
+            refs.as_slice(),
+            |r| r.get(0),
+        )?;
+
+        let mut page = ListPage {
+            total,
+            scope: if active { q.scope.as_str() } else { "unset" },
+            ..ListPage::default()
+        };
+        if active && q.scope == ScopeFilter::In {
+            let all = PageQuery {
+                scope: ScopeFilter::All,
+                ..q.clone()
+            };
+            let (w, a) = self.page_where(&all);
+            let joiner = if w.is_empty() { " WHERE " } else { " AND " };
+            let hidden_where = format!("{w}{joiner}NOT {IN_SCOPE_SQL}");
+            let arefs: Vec<&dyn ToSql> = a.iter().map(Box::as_ref).collect();
+            page.hidden = self.db.query_row(
+                &format!("SELECT COUNT(*) FROM exchanges{hidden_where}"),
+                arefs.as_slice(),
+                |r| r.get(0),
+            )?;
+            if page.hidden > 0 {
+                page.hidden_hosts = self.db.with_conn(|c| {
+                    let mut stmt = c.prepare(&format!(
+                        "SELECT host, COUNT(*) AS n FROM exchanges{hidden_where} GROUP BY host ORDER BY n DESC, host LIMIT {HIDDEN_HOSTS}"
+                    ))?;
+                    let mut rs = stmt.query(arefs.as_slice())?;
+                    let mut out = Vec::new();
+                    while let Some(r) = rs.next()? {
+                        out.push(row_string(r, 0)?);
+                    }
+                    Ok(out)
+                })?;
+            }
+        }
+
+        let mut sql =
+            format!("SELECT {META_COLS},{REWRITTEN_EXISTS_SQL} FROM exchanges{where_clause}");
+        let mut qargs: Vec<Box<dyn ToSql>> = args;
+        if let Some(c) = cursor.filter(|c| !c.is_empty()) {
+            let (ts, id) = parse_cursor(c)?;
+            sql.push_str(if where_clause.is_empty() {
+                " WHERE "
+            } else {
+                " AND "
+            });
+            sql.push_str("(ts<? OR (ts=? AND id<?))");
+            qargs.push(Box::new(ts));
+            qargs.push(Box::new(ts));
+            qargs.push(Box::new(id));
+        }
+        sql.push_str(" ORDER BY ts DESC, id DESC LIMIT ?");
+        qargs.push(Box::new(limit as i64 + 1));
+        let qrefs: Vec<&dyn ToSql> = qargs.iter().map(Box::as_ref).collect();
+        let mut rows = self.db.with_conn(|c| {
+            let mut stmt = c.prepare(&sql)?;
+            let mut rs = stmt.query(qrefs.as_slice())?;
+            let mut out = Vec::new();
+            while let Some(r) = rs.next()? {
+                out.push(scan_exchange_meta(r, true)?);
+            }
+            Ok(out)
+        })?;
+        if rows.len() > limit {
+            rows.truncate(limit);
+            page.next = rows.last().map(|m| format!("{}:{}", m.ts, m.id));
+        }
+        page.rows = rows;
+        Ok(page)
+    }
+
+    /// Whether exchange `id` is in the scope view (`None` while the scope is unset).
+    pub fn exchange_in_scope(&self, id: &str) -> Result<Option<bool>> {
+        if !self.scope_active() {
+            return Ok(None);
+        }
+        self.scope_sync()?;
+        let n: i64 = self.db.query_row(
+            &format!("SELECT COUNT(*) FROM exchanges WHERE id=? AND {IN_SCOPE_SQL}"),
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok(Some(n > 0))
+    }
+
+    /// Heads and body locations of exchange `id`.
+    pub fn exchange_parts(&self, id: &str) -> Result<ExchangeParts> {
+        let meta = self.meta(id)?;
+        let res = self.db.query_row(
+            "SELECT b.req_head,b.req_blob,b.resp_head,b.resp_blob,e.req_len,e.resp_len FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?",
+            params![id],
+            |r| {
+                Ok((
+                    row_string(r, 0)?,
+                    row_opt_string(r, 1)?,
+                    row_string(r, 2)?,
+                    row_opt_string(r, 3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            },
+        );
+        match res {
+            Ok((req_head, req_blob, resp_head, resp_blob, req_len, resp_len)) => {
+                Ok(ExchangeParts {
+                    meta,
+                    req_head,
+                    resp_head,
+                    req_len,
+                    resp_len,
+                    req_blob: req_blob.filter(|h| !h.is_empty()),
+                    resp_blob: resp_blob.filter(|h| !h.is_empty()),
+                })
+            }
+            Err(DbError::NoRows) => Err(Error::NoBodyRecord { id: id.to_owned() }),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn body_source(&self, id: &str, side: BodySide) -> Result<(String, Box<dyn Read + Send>, u64)> {
+        let (hcol, bcol, blcol) = match side {
+            BodySide::Req => ("req_head", "req_body", "req_blob"),
+            BodySide::Resp => ("resp_head", "resp_body", "resp_blob"),
+        };
+        let (head, inline, blob) = self
+            .db
+            .query_row(
+                &format!("SELECT {hcol},{bcol},{blcol} FROM exchange_bodies WHERE id=?"),
+                params![id],
+                |r| Ok((row_string(r, 0)?, row_bytes(r, 1)?, row_opt_string(r, 2)?)),
+            )
+            .map_err(|e| match e {
+                DbError::NoRows => Error::NoBodyRecord { id: id.to_owned() },
+                e => e.into(),
+            })?;
+        match blob.filter(|h| !h.is_empty()) {
+            Some(hash) => {
+                let (r, size) = self.open_blob(&hash)?;
+                Ok((head, r, u64::try_from(size).unwrap_or(0)))
+            }
+            None => {
+                let n = inline.len() as u64;
+                Ok((head, Box::new(Cursor::new(inline)), n))
+            }
+        }
+    }
+
+    /// A streaming reader over one whole body, content-decoded when `decode` is set and the
+    /// coding is supported. The returned [`BodyRead`] has no data; its `total` is the stored
+    /// plaintext size (the decoded size is unknown until read).
+    pub fn body_reader(
+        &self,
+        id: &str,
+        side: BodySide,
+        decode: bool,
+    ) -> Result<(Box<dyn Read + Send>, BodyRead)> {
+        self.flush();
+        let (head, src, stored) = self.body_source(id, side)?;
+        let content_type = head_header(&head, "Content-Type");
+        let content_encoding = head_header(&head, "Content-Encoding");
+        let (reader, decoded): (Box<dyn Read + Send>, bool) = if decode
+            && !content_encoding.is_empty()
+            && !content_encoding.eq_ignore_ascii_case("identity")
+        {
+            match decoding_reader(&content_encoding, src) {
+                Ok(r) => (r, true),
+                Err(src) => (src, false),
+            }
+        } else {
+            (src, false)
+        };
+        Ok((
+            reader,
+            BodyRead {
+                data: Vec::new(),
+                offset: 0,
+                total: stored,
+                decoded,
+                content_type,
+                content_encoding,
+                binary: false,
+            },
+        ))
+    }
+
+    /// Reads `len` bytes (`0` = to the end) of one body from plaintext offset `offset`,
+    /// undoing a single supported `Content-Encoding` when `decode` is set.
+    pub fn read_body(
+        &self,
+        id: &str,
+        side: BodySide,
+        decode: bool,
+        offset: u64,
+        len: u64,
+    ) -> Result<BodyRead> {
+        let (mut reader, meta) = self.body_reader(id, side, decode)?;
+        let BodyRead {
+            decoded,
+            total: stored,
+            content_type,
+            content_encoding,
+            ..
+        } = meta;
+        io::copy(&mut reader.by_ref().take(offset), &mut io::sink())?;
+        let mut data = Vec::new();
+        if len == 0 {
+            reader
+                .by_ref()
+                .take(MAX_DECODED_TOTAL)
+                .read_to_end(&mut data)
+                .or_else(|e| if decoded { Ok(0) } else { Err(e) })?;
+        } else {
+            reader
+                .by_ref()
+                .take(len)
+                .read_to_end(&mut data)
+                .or_else(|e| if decoded { Ok(0) } else { Err(e) })?;
+        }
+        let total = if decoded {
+            let rest = io::copy(&mut reader.take(MAX_DECODED_TOTAL), &mut io::sink()).unwrap_or(0);
+            offset + data.len() as u64 + rest
+        } else {
+            stored
+        };
+        let binary = is_binary_body(&content_type, &data[..data.len().min(512)]);
+        Ok(BodyRead {
+            data,
+            offset,
+            total,
+            decoded,
+            content_type,
+            content_encoding,
+            binary,
+        })
+    }
+
+    /// Where the spilled body of `id`'s `side` lives, `None` when it is stored inline.
+    pub fn blob_location(&self, id: &str, side: BodySide) -> Result<Option<BlobLocation>> {
+        let parts = self.exchange_parts(id)?;
+        let (hash, head) = match side {
+            BodySide::Req => (parts.req_blob, parts.req_head),
+            BodySide::Resp => (parts.resp_blob, parts.resp_head),
+        };
+        let Some(hash) = hash else { return Ok(None) };
+        let bucket = self.dir.join("_blobs").join("sha256").join(&hash[..2]);
+        let zst = bucket.join(format!("{hash}.zst"));
+        let (path, compression) = if zst.is_file() {
+            (zst, "zstd")
+        } else {
+            let bin = bucket.join(format!("{hash}.bin"));
+            if bin.is_file() {
+                (bin, "none")
+            } else {
+                (bucket.join(&hash[2..4]).join(format!("{hash}.bin")), "none")
+            }
+        };
+        let (_, size) = self.open_blob(&hash)?;
+        Ok(Some(BlobLocation {
+            path,
+            compression,
+            content_encoding: head_header(&head, "Content-Encoding"),
+            hash,
+            plaintext_size: u64::try_from(size).unwrap_or(0),
+        }))
+    }
+
+    /// Appends an event and returns its sequence number.
+    pub fn append_event(&self, kind: &str, session: &str, line: &str, json: &str) -> Result<i64> {
+        let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.db.conn()?;
+        conn.exec(
+            "INSERT INTO events(ts,kind,session,line,json) VALUES(?,?,?,?,?)",
+            params![unix_now(), kind, session, line, json],
+        )?;
+        Ok(conn.conn_ref().last_insert_rowid())
+    }
+
+    /// Events with `seq > after`, oldest first.
+    pub fn events_after(&self, after: i64, limit: usize) -> Result<Vec<StoredEvent>> {
+        self.db
+            .with_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT seq,ts,kind,session,line,json FROM events WHERE seq>? ORDER BY seq LIMIT ?",
+                )?;
+                let mut rs = stmt.query(params![after, limit as i64])?;
+                let mut out = Vec::new();
+                while let Some(r) = rs.next()? {
+                    out.push(StoredEvent {
+                        seq: r.get(0)?,
+                        ts: r.get(1)?,
+                        kind: row_string(r, 2)?,
+                        session: row_string(r, 3)?,
+                        line: row_string(r, 4)?,
+                        json: row_string(r, 5)?,
+                    });
+                }
+                Ok(out)
+            })
+            .map_err(Error::from)
+    }
+
+    /// The newest event sequence number (`0` when none).
+    pub fn last_event_seq(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?)
+    }
+
+    /// Records a scope edit.
+    pub fn append_scope_audit(
+        &self,
+        session: &str,
+        action: &str,
+        rule: &str,
+        epoch: i64,
+    ) -> Result<()> {
+        let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        self.db.exec(
+            "INSERT INTO scope_audit(ts,session,action,rule,epoch) VALUES(?,?,?,?,?)",
+            params![unix_now(), session, action, rule, epoch],
+        )?;
+        Ok(())
+    }
+
+    /// The newest scope edits, newest first: `(ts, session, action, rule, epoch)`.
+    pub fn scope_audit(&self, limit: usize) -> Result<Vec<ScopeAuditRow>> {
+        self.db
+            .with_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT ts,session,action,rule,epoch FROM scope_audit ORDER BY id DESC LIMIT ?",
+                )?;
+                let mut rs = stmt.query(params![limit as i64])?;
+                let mut out = Vec::new();
+                while let Some(r) = rs.next()? {
+                    out.push((
+                        r.get(0)?,
+                        row_string(r, 1)?,
+                        row_string(r, 2)?,
+                        row_string(r, 3)?,
+                        r.get(4)?,
+                    ));
+                }
+                Ok(out)
+            })
+            .map_err(Error::from)
+    }
+}
+
+/// A finding to file (see [`Traffic::issue_add`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct NewIssue {
+    pub source: String,
+    pub rule: String,
+    pub severity: String,
+    pub confidence: String,
+    pub title: String,
+    pub host: String,
+    pub url: String,
+    pub exchange: String,
+    pub evidence: String,
+    pub detail: String,
+    pub session: String,
+    /// Same key = same finding (re-filing updates nothing). Empty: rule + host + title.
+    pub dedup: String,
+}
+
+/// A stored finding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct IssueRow {
+    pub id: i64,
+    pub ts: i64,
+    pub updated: i64,
+    pub source: String,
+    pub rule: String,
+    pub severity: String,
+    pub confidence: String,
+    pub title: String,
+    pub host: String,
+    pub url: String,
+    pub exchange: String,
+    pub evidence: String,
+    pub detail: String,
+    pub state: String,
+    pub note: String,
+    pub session: String,
+}
+
+/// Filters of [`Traffic::issues`].
+#[derive(Debug, Clone, Default)]
+pub struct IssueQuery {
+    pub host: Option<String>,
+    /// At least this severity.
+    pub min_severity: Option<String>,
+    pub state: Option<String>,
+    pub source: Option<String>,
+    /// Only hosts in the scope view.
+    pub in_scope: bool,
+    /// Issues with `id > after`.
+    pub after: i64,
+    pub limit: usize,
+}
+
+/// Severity rank (unknown = info).
+pub fn severity_rank(s: &str) -> i64 {
+    match s.to_ascii_lowercase().as_str() {
+        "critical" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+const ISSUE_COLS: &str = "id,ts,updated,source,rule,severity,confidence,title,host,url,exchange,evidence,detail,state,note,session";
+const SEVERITY_RANK_SQL: &str = "(CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)";
+
+fn issue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IssueRow> {
+    Ok(IssueRow {
+        id: r.get(0)?,
+        ts: r.get(1)?,
+        updated: r.get(2)?,
+        source: r.get(3)?,
+        rule: r.get(4)?,
+        severity: r.get(5)?,
+        confidence: r.get(6)?,
+        title: r.get(7)?,
+        host: r.get(8)?,
+        url: r.get(9)?,
+        exchange: r.get(10)?,
+        evidence: r.get(11)?,
+        detail: r.get(12)?,
+        state: r.get(13)?,
+        note: r.get(14)?,
+        session: r.get(15)?,
+    })
+}
+
+impl Traffic {
+    /// Files a finding; `None` when its dedup key is already filed.
+    pub fn issue_add(&self, i: &NewIssue) -> Result<Option<i64>> {
+        let dedup = if i.dedup.is_empty() {
+            format!("{}|{}|{}", i.rule, i.host, i.title)
+        } else {
+            i.dedup.clone()
+        };
+        let now = unix_now();
+        let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.db.conn()?;
+        let n = conn.exec(
+            "INSERT OR IGNORE INTO issues(ts,updated,source,rule,severity,confidence,title,host,url,exchange,evidence,detail,session,dedup) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                now,
+                now,
+                i.source,
+                i.rule,
+                if i.severity.is_empty() { "info" } else { &i.severity },
+                if i.confidence.is_empty() { "tentative" } else { &i.confidence },
+                i.title,
+                i.host,
+                i.url,
+                i.exchange,
+                i.evidence,
+                i.detail,
+                i.session,
+                dedup
+            ],
+        )?;
+        Ok((n > 0).then(|| conn.conn_ref().last_insert_rowid()))
+    }
+
+    /// Findings, highest severity first, then newest.
+    pub fn issues(&self, q: &IssueQuery) -> Result<Vec<IssueRow>> {
+        let mut sql = format!("SELECT {ISSUE_COLS} FROM issues WHERE id>?1");
+        if q.host.is_some() {
+            sql.push_str(" AND host=?2");
+        }
+        if q.min_severity.is_some() {
+            sql.push_str(&format!(" AND {SEVERITY_RANK_SQL}>=?3"));
+        }
+        if q.state.is_some() {
+            sql.push_str(" AND state=?4");
+        }
+        if q.source.is_some() {
+            sql.push_str(" AND source=?5");
+        }
+        if q.in_scope && self.scope_active() {
+            sql.push_str(
+                " AND (host='' OR host IN (SELECT host FROM scope_hosts WHERE verdict IN (1,2)))",
+            );
+        }
+        sql.push_str(&format!(
+            " ORDER BY {SEVERITY_RANK_SQL} DESC, id DESC LIMIT ?6"
+        ));
+        let limit = if q.limit == 0 { 50 } else { q.limit } as i64;
+        let min = q.min_severity.as_deref().map_or(0, severity_rank);
+        self.db
+            .with_conn(|c| {
+                let mut stmt = c.prepare(&sql)?;
+                let mut out = Vec::new();
+                let mut rs = stmt.query(params![
+                    q.after,
+                    q.host.clone().unwrap_or_default(),
+                    min,
+                    q.state.clone().unwrap_or_default(),
+                    q.source.clone().unwrap_or_default(),
+                    limit
+                ])?;
+                while let Some(r) = rs.next()? {
+                    out.push(issue_row(r)?);
+                }
+                Ok(out)
+            })
+            .map_err(Into::into)
+    }
+
+    /// One finding.
+    pub fn issue(&self, id: i64) -> Result<Option<IssueRow>> {
+        self.db
+            .with_conn(|c| {
+                let mut stmt = c.prepare(&format!("SELECT {ISSUE_COLS} FROM issues WHERE id=?"))?;
+                let mut rs = stmt.query(params![id])?;
+                Ok(match rs.next()? {
+                    Some(r) => Some(issue_row(r)?),
+                    None => None,
+                })
+            })
+            .map_err(Into::into)
+    }
+
+    /// Triage: sets state, severity and/or note; returns whether the finding exists.
+    pub fn issue_set(
+        &self,
+        id: i64,
+        state: Option<&str>,
+        severity: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<bool> {
+        let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let n = self.db.exec(
+            "UPDATE issues SET state=COALESCE(?2,state), severity=COALESCE(?3,severity), note=COALESCE(?4,note), updated=?5 WHERE id=?1",
+            params![id, state, severity, note, unix_now()],
+        )?;
+        Ok(n > 0)
+    }
+}

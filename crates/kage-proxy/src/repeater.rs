@@ -39,6 +39,8 @@ pub(crate) struct NonceInfo {
     pub origin: String,
     /// `exchanges.parent_id` of the recorded exchange.
     pub parent_id: String,
+    /// The nonce itself: recording reports the exchange id under it (see [`take_replay_id`]).
+    pub nonce: String,
 }
 
 pub(crate) fn register_replay_nonce(info: NonceInfo) -> Result<String, ReplayError> {
@@ -48,8 +50,36 @@ pub(crate) fn register_replay_nonce(info: NonceInfo) -> Result<String, ReplayErr
     REPLAY_NONCES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(nonce.clone(), info);
+        .insert(
+            nonce.clone(),
+            NonceInfo {
+                nonce: nonce.clone(),
+                ..info
+            },
+        );
     Ok(nonce)
+}
+
+/// Exchange ids of recorded proxy-mode replays, by nonce (taken once by the replay).
+static REPLAY_IDS: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Recording assigned `id` to the replay of `nonce`.
+pub(crate) fn note_replay_id(nonce: &str, id: &str) {
+    let mut m = REPLAY_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    // Replays that never collect their id (errors, timeouts) must not grow the map forever.
+    if m.len() >= 4096 {
+        m.clear();
+    }
+    m.insert(nonce.to_owned(), id.to_owned());
+}
+
+/// The exchange id recorded for `nonce`, once.
+pub(crate) fn take_replay_id(nonce: &str) -> Option<String> {
+    REPLAY_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(nonce)
 }
 
 pub(crate) fn delete_replay_nonce(nonce: &str) {
@@ -445,6 +475,23 @@ impl Traffic {
             .map_err(|e| persona_err(e.to_string()))
     }
 
+    /// The id the proxy recorded a proxy-mode replay under: recording runs on the proxy's
+    /// response path, so it is normally there when the body has been read; it is waited for
+    /// briefly otherwise. Empty when the replay was not recorded.
+    async fn recorded_replay_id(&self, nonce: &str) -> String {
+        if nonce.is_empty() {
+            return String::new();
+        }
+        for _ in 0..200 {
+            if let Some(id) = take_replay_id(nonce) {
+                self.flush();
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        String::new()
+    }
+
     async fn replay_once(
         self: &Arc<Self>,
         req: ReplayRequest,
@@ -573,6 +620,7 @@ impl Traffic {
         let http_method = Method::from_bytes(method.as_bytes()).map_err(|_| invalid_method())?;
 
         let mut _nonce_guard = NonceGuard(None);
+        let mut sent_nonce = String::new();
         if self.replay_recorded(scheme, &target_host) {
             let origin = if req.origin.is_empty() {
                 crate::origin::REPEATER.to_owned()
@@ -583,11 +631,13 @@ impl Traffic {
                 bypass_rules: !req.apply_rules,
                 origin,
                 parent_id: req.parent_id.clone(),
+                nonce: String::new(),
             })?;
             let value = HeaderValue::from_str(&nonce)
                 .map_err(|source| ReplayError::NonceHeader { source })?;
             // REPLAY_NONCE_HEADER, lowercased as `HeaderName` requires.
             header.insert(HeaderName::from_static("x-kage-replay-nonce"), value);
+            sent_nonce.clone_from(&nonce);
             _nonce_guard = NonceGuard(Some(nonce));
         }
 
@@ -648,6 +698,7 @@ impl Traffic {
             truncated = true;
         }
         let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let exchange_id = self.recorded_replay_id(&sent_nonce).await;
         let status = resp.status();
         let raw = format!(
             "{:?} {} {}\n{}\n{}",
@@ -665,7 +716,7 @@ impl Traffic {
             truncated,
             recorded: self.replay_recorded(scheme, &target_host),
             body: data,
-            exchange_id: String::new(),
+            exchange_id,
             mode_used: ReplayMode::Proxy,
             http_version: if resp.version() == reqwest::Version::HTTP_2 {
                 ReplayHttp::Http2

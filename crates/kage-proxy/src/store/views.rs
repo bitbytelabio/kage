@@ -148,6 +148,46 @@ pub struct PageQuery {
     pub resp_max: i64,
     pub sort: String,
     pub order: String,
+    /// Exact source tag; empty matches every tag.
+    pub tag: String,
+    /// Only exchanges recorded at or after this unix second; `0` matches all.
+    pub since: i64,
+    /// Scope view filter (see [`Traffic::set_scope`](crate::Traffic::set_scope)); ignored
+    /// while the scope has no include rules.
+    pub scope: ScopeFilter,
+}
+
+/// Which side of the scope view a query keeps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScopeFilter {
+    /// Everything (no filter).
+    #[default]
+    All,
+    /// In-scope exchanges only.
+    In,
+    /// Out-of-scope exchanges only.
+    Out,
+}
+
+impl ScopeFilter {
+    /// Parses `in`, `out` or `all`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "in" => Some(Self::In),
+            "out" => Some(Self::Out),
+            "all" | "" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::In => "in",
+            Self::Out => "out",
+        }
+    }
 }
 
 impl Default for PageQuery {
@@ -171,6 +211,9 @@ impl Default for PageQuery {
             resp_max: -1,
             sort: String::new(),
             order: String::new(),
+            tag: String::new(),
+            since: 0,
+            scope: ScopeFilter::All,
         }
     }
 }

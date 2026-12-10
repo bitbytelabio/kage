@@ -24,6 +24,13 @@ pub(crate) struct IntruderArgs {
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
+impl IntruderArgs {
+    /// Whether the run records into the capture store (and so needs `--data`).
+    pub(crate) fn records(&self) -> bool {
+        self.record
+    }
+}
+
 pub(crate) async fn run(data: &Path, args: IntruderArgs) -> CliResult {
     let mut positionals = args.args.into_iter();
     let script = match &args.example {

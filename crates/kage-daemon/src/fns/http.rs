@@ -1,0 +1,663 @@
+//! `http.*` and `diff`: the Repeater with response fingerprints, diffs, placeholders, scope
+//! warnings and request budgets.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use kage_proxy::{
+    BodySide, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, ReplayResult, WsReplayMessage,
+    WsReplayRequest,
+};
+use kage_script::{Args, CallError, Effect, FnDesc, Registry};
+use serde_json::{Map, Value, json};
+
+use super::blocking;
+use super::expand::{Probes, expand_text, oast_probes};
+use super::history::ex_id;
+use crate::daemon::Cx;
+use crate::util::proxy_err;
+
+/// Response body bytes compared by `diff` and fingerprinted.
+const DIFF_BODY: u64 = 1 << 20;
+
+/// A request being built.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Draft {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub parent: String,
+    pub raw: Option<String>,
+}
+
+impl Draft {
+    fn from_json(v: &Value) -> Self {
+        let s = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let headers = match v.get("headers") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|h| match h {
+                    Value::Array(kv) if kv.len() == 2 => Some((
+                        kv[0].as_str().unwrap_or_default().to_owned(),
+                        kv[1]
+                            .as_str()
+                            .map_or_else(|| kv[1].to_string(), str::to_owned),
+                    )),
+                    Value::String(line) => line
+                        .split_once(':')
+                        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())),
+                    _ => None,
+                })
+                .collect(),
+            Some(Value::Object(o)) => o
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Self {
+            method: s("method").to_uppercase(),
+            url: s("url"),
+            headers,
+            body: s("body"),
+            parent: s("parent"),
+            raw: v.get("raw").and_then(Value::as_str).map(str::to_owned),
+        }
+    }
+
+    fn set_header(&mut self, name: &str, value: &str) {
+        self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        self.headers.push((name.to_owned(), value.to_owned()));
+    }
+}
+
+/// Header lines `"Name: value"` from an array or one string.
+fn header_list(a: &Args<'_>, k: &str) -> Vec<(String, String)> {
+    match a.get(k) {
+        Some(Value::Object(o)) => o
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                )
+            })
+            .collect(),
+        _ => a
+            .strings(k)
+            .iter()
+            .filter_map(|l| {
+                l.split_once(':')
+                    .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
+            })
+            .collect(),
+    }
+}
+
+/// `http.send(#{from: id, path: "/x"})`: a first-argument map that is not a request (no
+/// `url`/`raw`) carries options.
+fn flatten_req_opts(mut v: Value) -> Value {
+    let is_opts = v
+        .get("req")
+        .and_then(Value::as_object)
+        .is_some_and(|r| !r.contains_key("url") && !r.contains_key("raw"));
+    if is_opts
+        && let Some(Value::Object(r)) = v.as_object_mut().and_then(|m| m.remove("req"))
+        && let Some(m) = v.as_object_mut()
+    {
+        for (k, val) in r {
+            m.entry(k).or_insert(val);
+        }
+    }
+    v
+}
+
+/// Builds the draft from `req`, `from` (+ patches) or `url`.
+pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
+    let mut d = if let Some(r) = a.get("req") {
+        Draft::from_json(r)
+    } else if a.get("from").is_some() {
+        let h = ex_id(a, "from")?;
+        let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
+        let body =
+            cx.d.traffic
+                .read_body(&h.id, BodySide::Req, false, 0, 0)
+                .map_err(proxy_err)?;
+        let headers = parts
+            .req_head
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .filter(|(k, _)| {
+                !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("proxy-connection")
+            })
+            .collect();
+        Draft {
+            method: parts.meta.method,
+            url: parts.meta.url,
+            headers,
+            body: String::from_utf8_lossy(&body.data).into_owned(),
+            parent: h.id,
+            raw: None,
+        }
+    } else {
+        Draft {
+            method: a.str_or("method", "GET").to_uppercase(),
+            url: a
+                .req_str("url")
+                .map_err(|e| e.with_hint("pass req, from or url"))?,
+            ..Draft::default()
+        }
+    };
+    if let Some(m) = a.str("method") {
+        d.method = m.to_uppercase();
+    }
+    if let Some(u) = a.str("url") {
+        d.url = u;
+    }
+    if let Some(p) = a.str("path") {
+        let mut u = url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("url: {e}")))?;
+        match p.split_once('?') {
+            Some((path, q)) => {
+                u.set_path(path);
+                u.set_query(Some(q));
+            }
+            None => u.set_path(&p),
+        }
+        d.url = u.to_string();
+    }
+    for (k, v) in header_list(a, "set_header") {
+        d.set_header(&k, &v);
+    }
+    for k in a.strings("del_header") {
+        d.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&k));
+    }
+    if let Some(b) = a.get("body") {
+        d.body = b.as_str().map_or_else(|| b.to_string(), str::to_owned);
+    }
+    if let Some(r) = a.str("raw") {
+        d.raw = Some(r);
+    }
+    if d.url.is_empty() {
+        return Err(CallError::usage("the request has no URL"));
+    }
+    Ok(d)
+}
+
+fn title_of(body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    let Some(a) = lower.find("<title") else {
+        return String::new();
+    };
+    let Some(open_end) = lower[a..].find('>') else {
+        return String::new();
+    };
+    let start = a + open_end + 1;
+    let Some(len) = lower[start..].find("</title") else {
+        return String::new();
+    };
+    body[start..start + len]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect()
+}
+
+const NOTABLE: &[&str] = &[
+    "server",
+    "x-powered-by",
+    "www-authenticate",
+    "access-control-allow-origin",
+    "access-control-allow-credentials",
+    "content-security-policy",
+    "x-frame-options",
+];
+
+/// The response fingerprint: title, redirect, cookie names, word count, notable headers.
+pub(crate) fn fingerprint(headers: &[(String, String)], body: &[u8]) -> Value {
+    let text = String::from_utf8_lossy(body);
+    let mut cookies: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, v)| v.split('=').next().map(|n| n.trim().to_owned()))
+        .collect();
+    cookies.dedup();
+    let notable: Map<String, Value> = headers
+        .iter()
+        .filter(|(k, _)| NOTABLE.contains(&k.to_ascii_lowercase().as_str()))
+        .map(|(k, v)| {
+            (
+                k.to_ascii_lowercase(),
+                json!(v.chars().take(120).collect::<String>()),
+            )
+        })
+        .collect();
+    let mut fp = json!({"words": text.split_whitespace().count()});
+    let title = title_of(&text);
+    if !title.is_empty() {
+        fp["title"] = json!(title);
+    }
+    if let Some((_, loc)) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+    {
+        fp["redirect"] = json!(loc);
+    }
+    if !cookies.is_empty() {
+        fp["set_cookies"] = json!(cookies);
+    }
+    if !notable.is_empty() {
+        fp["headers"] = Value::Object(notable);
+    }
+    fp
+}
+
+/// Decoded body, status and content type of a recorded response.
+fn response_of(cx: &Cx, id: &str) -> Result<(u16, String, Vec<u8>), CallError> {
+    let meta = cx.d.traffic.meta(id).map_err(proxy_err)?;
+    let b =
+        cx.d.traffic
+            .read_body(id, BodySide::Resp, true, 0, DIFF_BODY)
+            .map_err(proxy_err)?;
+    Ok((
+        u16::try_from(meta.status).unwrap_or(0),
+        meta.content_type,
+        b.data,
+    ))
+}
+
+/// `kage_diff::compare` of two recorded responses.
+pub(crate) fn diff_ids(cx: &Cx, a: &str, b: &str) -> Result<Value, CallError> {
+    let (sa, ca, ba) = response_of(cx, a)?;
+    let (sb, cb, bb) = response_of(cx, b)?;
+    let r = kage_diff::compare(
+        &kage_diff::Resp {
+            status: sa,
+            content_type: &ca,
+            body: &ba,
+        },
+        &kage_diff::Resp {
+            status: sb,
+            content_type: &cb,
+            body: &bb,
+        },
+    );
+    let mut v = serde_json::to_value(&r).unwrap_or_default();
+    v["similarity"] = json!((r.similarity * 1000.0).round() / 1000.0);
+    Ok(v)
+}
+
+/// Checks and counts the session's request budget (`budget.requests`).
+pub(crate) fn spend(cx: &Cx, n: i64) -> Result<(), CallError> {
+    if let Some(cap) =
+        cx.s.setting("budget.requests")
+            .and_then(|v| v.parse::<i64>().ok())
+    {
+        let sent = cx.s.sent.load(Ordering::Relaxed);
+        if sent + n > cap {
+            return Err(
+                CallError::budget(format!("request budget exhausted ({sent}/{cap})"))
+                    .with_hint("raise it: kage session set budget.requests=N (empty = no cap)"),
+            );
+        }
+    }
+    cx.s.sent.fetch_add(n, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Warns (and emits `scope-out`) when `url` is outside an active scope; never blocks.
+pub(crate) fn scope_note(cx: &Cx, url: &str, id: &str) -> Option<&'static str> {
+    let rules = cx.d.scope.rules();
+    if !rules.has_includes() || rules.url_in(url) {
+        return rules.has_includes().then_some("in");
+    }
+    cx.d.events.emit(
+        "scope-out",
+        &cx.s.id,
+        &format!(
+            "{} sent out of scope by {} (recorded {})",
+            url,
+            cx.s.handle(),
+            kage_view::Handle::exchange(id)
+        ),
+        json!({"url": url, "exchange": id, "scope": "out"}),
+    );
+    Some("out")
+}
+
+/// How [`send_draft`] sends.
+pub(crate) struct SendOpts {
+    pub(crate) persona: Option<String>,
+    pub(crate) mode: ReplayMode,
+    pub(crate) http: Option<ReplayHttp>,
+    /// Applies the project's hook rules.
+    pub(crate) hooks: bool,
+    /// Recorded origin (empty = repeater).
+    pub(crate) origin: String,
+    pub(crate) timeout: Duration,
+    /// Sends per second per host (None: config `pacer.rps`).
+    pub(crate) rps: Option<f64>,
+}
+
+/// Sends a draft as the session (placeholders expanded, budget spent) and returns the
+/// replay result and the expansion's probes.
+pub(crate) async fn send_draft(
+    cx: &Cx,
+    d: Draft,
+    o: SendOpts,
+) -> Result<(ReplayResult, Probes, String), CallError> {
+    let SendOpts {
+        persona,
+        mode,
+        http,
+        hooks,
+        origin,
+        timeout,
+        rps,
+    } = o;
+    let mut texts: Vec<&str> = vec![&d.url, &d.body];
+    texts.extend(d.headers.iter().map(|(_, v)| v.as_str()));
+    if let Some(r) = &d.raw {
+        texts.push(r);
+    }
+    let probes = oast_probes(cx, &texts).await?;
+    spend(cx, 1)?;
+    let cx2 = cx.clone();
+    let probes2 = probes.clone();
+    let (req, secrets) = tokio::task::spawn_blocking(move || -> Result<_, CallError> {
+        let mut secrets = Vec::new();
+        let mut ex = |t: &str| -> Result<String, CallError> {
+            let e = expand_text(&cx2, t, &probes2)?;
+            secrets.extend(e.secrets);
+            Ok(e.text)
+        };
+        let url = ex(&d.url)?;
+        let body = ex(&d.body)?;
+        let mut headers = Vec::with_capacity(d.headers.len());
+        for (k, v) in &d.headers {
+            headers.push(ReplayHeader {
+                name: k.clone(),
+                value: ex(v)?,
+            });
+        }
+        let raw = match &d.raw {
+            Some(r) => Some(
+                ex(r)?
+                    .replace("\r\n", "\n")
+                    .replace('\n', "\r\n")
+                    .into_bytes(),
+            ),
+            None => None,
+        };
+        let mode = if raw.is_some() && mode == ReplayMode::Proxy {
+            ReplayMode::Raw
+        } else {
+            mode
+        };
+        Ok((
+            ReplayRequest {
+                method: d.method.clone(),
+                url,
+                headers,
+                body: body.into_bytes(),
+                apply_rules: hooks,
+                mode,
+                http_version: http,
+                raw,
+                persona,
+                parent_id: d.parent.clone(),
+                tag: cx2.s.tag.clone(),
+                origin,
+                ..ReplayRequest::default()
+            },
+            secrets,
+        ))
+    })
+    .await
+    .map_err(|e| CallError::runtime(e.to_string()))??;
+    cx.s.remember_secrets(&secrets);
+    let url = req.url.clone();
+    if let Ok(u) = url::Url::parse(&url) {
+        let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
+        cx.d.pacer
+            .acquire(u.host_str().unwrap_or_default(), rps)
+            .await;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let res =
+        cx.d.traffic
+            .replay(req, Some(deadline))
+            .await
+            .map_err(|e| CallError::runtime(format!("send: {e}")))?;
+    Ok((res, probes, url))
+}
+
+fn mode_of(a: &Args<'_>) -> Result<ReplayMode, CallError> {
+    Ok(match a.str_or("mode", "proxy").as_str() {
+        "proxy" => ReplayMode::Proxy,
+        "auto" => ReplayMode::Auto,
+        "raw" => ReplayMode::Raw,
+        "fingerprint" => ReplayMode::Fingerprint,
+        o => {
+            return Err(CallError::usage(format!(
+                "mode must be proxy, auto, raw or fingerprint, got {o:?}"
+            )));
+        }
+    })
+}
+
+fn http_of(a: &Args<'_>) -> Result<Option<ReplayHttp>, CallError> {
+    Ok(match a.str("http").as_deref() {
+        None => None,
+        Some("1.1" | "1") => Some(ReplayHttp::Http1),
+        Some("2") => Some(ReplayHttp::Http2),
+        Some("3") => Some(ReplayHttp::Http3),
+        Some(o) => {
+            return Err(CallError::usage(format!(
+                "http must be 1.1, 2 or 3, got {o:?}"
+            )));
+        }
+    })
+}
+
+pub(super) fn register(r: &mut Registry<Cx>) {
+    r.register(
+        FnDesc::new("http.send", Effect::Sends)
+            .doc("Repeater: send a request as this session (recorded with origin=repeater, the session tag and the parent link) and return the new exchange with a response fingerprint (title, redirect, cookie names, words, notable headers), a diff against `diff` (or the parent) and the OAST probes its {{oast}} placeholders created. Placeholders {{acct:NAME.FIELD}}, {{secret:LABEL}}, {{oast[:label]}}, {{mail:BOX}} expand at send time; vault values are masked in later views. Out-of-scope targets are sent and warned about (scope-out event). Send as a persona to apply its headers and cookie jar.")
+            .opt_arg("req", "Request", "the request (Exchange.to_req(), request(...), or a map)")
+            .returns("Exchange")
+            .example(r#"http.send(base.to_req().path("/api/users/2"), #{persona: "alice", diff: base.id})"#)
+            .opts(&[
+                ("from", "string", "exchange id/handle to start from (instead of req)"),
+                ("url", "string", "target URL (replaces the request's)"),
+                ("method", "string", "method"),
+                ("path", "string", "replace the URL path (and query with ?)"),
+                ("set_header", "array", "header lines `Name: value` to set"),
+                ("del_header", "array", "header names to remove"),
+                ("body", "string", "body"),
+                ("raw", "string", "a verbatim HTTP/1 request (raw mode)"),
+                ("persona", "string", "send as this persona"),
+                ("mode", "string", "proxy (default), auto, raw, fingerprint"),
+                ("http", "string", "1.1, 2 or 3 (direct modes)"),
+                ("hooks", "bool", "apply rewrite rules and tamper hooks (proxy mode)"),
+                ("diff", "string", "exchange to diff the response against (default: the parent)"),
+                ("timeout", "int", "seconds (default 30)"),
+            ]),
+        |cx: Cx, v| async move {
+            let v = flatten_req_opts(v);
+            let a = Args::new("http.send", &v);
+            let draft = {
+                let cx2 = cx.clone();
+                let v2 = v.clone();
+                blocking(cx2, move |cx| {
+                    let a = Args::new("http.send", &v2);
+                    let d = build_draft(&cx, &a)?;
+                    Ok(json!({"method": d.method, "url": d.url, "headers": d.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(), "body": d.body, "parent": d.parent, "raw": d.raw}))
+                })
+                .await?
+            };
+            let d = Draft::from_json(&draft);
+            let parent = d.parent.clone();
+            let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
+            let (res, probes, url) = send_draft(&cx, d, SendOpts { persona: a.str("persona"), mode: mode_of(&a)?, http: http_of(&a)?, hooks: a.bool("hooks")?, origin: String::new(), timeout, rps: None }).await?;
+            let diff_base = a.str("diff").or_else(|| (!parent.is_empty()).then(|| parent.clone()));
+            let headers: Vec<(String, String)> = res.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect();
+            let id = res.exchange_id.clone();
+            let mut out = json!({
+                "id": id,
+                "url": url,
+                "s": res.status,
+                "len": res.body.len(),
+                "ms": res.duration_ms,
+                "mode": res.mode_used.as_str(),
+                "fp": fingerprint(&headers, &res.body),
+            });
+            if res.truncated {
+                out["truncated"] = json!(true);
+            }
+            if !parent.is_empty() {
+                out["parent"] = json!(parent);
+            }
+            if !probes.made.is_empty() {
+                out["oast"] = json!(probes.made.iter().map(|(_, n, d)| json!({"probe": format!("kage://oast/{n}"), "domain": d})).collect::<Vec<_>>());
+            }
+            let cx2 = cx.clone();
+            let (scope, diff) = blocking(cx2, move |cx| {
+                let scope = scope_note(&cx, &url, &id);
+                let diff = match (&diff_base, id.is_empty()) {
+                    (Some(base), false) => diff_ids(&cx, &ex_id(&Args::new("diff", &json!({"id": base})), "id")?.id, &id).ok(),
+                    _ => None,
+                };
+                Ok(json!({"scope": scope, "diff": diff}))
+            })
+            .await?
+            .as_object()
+            .map(|o| (o.get("scope").cloned(), o.get("diff").cloned()))
+            .unwrap_or_default();
+            if let Some(s) = scope.filter(|s| !s.is_null()) {
+                if s == "out" {
+                    out["warning"] = json!("target is out of scope (sent and recorded anyway)");
+                }
+                out["scope"] = s;
+            }
+            if let Some(d) = diff.filter(|d| !d.is_null()) {
+                out["sim"] = d["similarity"].clone();
+                out["diff"] = d;
+            }
+            if id_empty(&out) {
+                out["note"] = json!("not recorded (tunneled host); the response is not in history");
+            }
+            let masked = cx.s.mask(&out.to_string());
+            Ok(serde_json::from_str(&masked).unwrap_or(out))
+        },
+    );
+
+    r.register(
+        FnDesc::new("diff", Effect::Reads)
+            .doc("Compares two recorded responses: similarity (0..1, masked Jaccard), body kind, status equality and changed JSON paths.")
+            .arg("a", "any", "exchange id, handle or Exchange")
+            .arg("b", "any", "exchange id, handle or Exchange")
+            .returns("map"),
+        |cx: Cx, v| {
+            blocking(cx, move |cx| {
+                let id = |k: &str| -> Result<String, CallError> {
+                    let raw = match v.get(k) {
+                        Some(Value::Object(o)) => o.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                        Some(Value::String(s)) => s.clone(),
+                        _ => String::new(),
+                    };
+                    Ok(ex_id(&Args::new("diff", &json!({"id": raw})), "id")?.id)
+                };
+                diff_ids(&cx, &id("a")?, &id("b")?)
+            })
+        },
+    );
+
+    r.register(
+        FnDesc::new("http.ws", Effect::Sends)
+            .doc("WebSocket repeater: connect (handshake headers from `from` or given), send messages in order, collect replies until idle, record the conversation. At most 200 sent and 500 received messages; each shown clipped to 512 bytes.")
+            .arg("url", "string", "ws:// or wss:// (or http(s)://) URL")
+            .returns("map")
+            .opts(&[
+                ("messages", "array", "strings (text frames) to send"),
+                ("set_header", "array", "handshake header lines"),
+                ("from", "string", "exchange whose request headers seed the handshake"),
+                ("idle_ms", "int", "stop after this much silence"),
+            ]),
+        |cx: Cx, v| async move {
+            let a = Args::new("http.ws", &v);
+            let url = a.req_str("url")?;
+            let mut headers: Vec<ReplayHeader> = Vec::new();
+            let mut parent = String::new();
+            if a.get("from").is_some() {
+                let h = ex_id(&a, "from")?;
+                parent.clone_from(&h.id);
+                let d = Arc::clone(&cx.d);
+                let parts = tokio::task::spawn_blocking(move || d.traffic.exchange_parts(&h.id))
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))?
+                    .map_err(proxy_err)?;
+                for (k, v) in parts.req_head.lines().skip(1).filter_map(|l| l.split_once(':')) {
+                    let k = k.trim();
+                    if ["origin", "cookie", "authorization", "sec-websocket-protocol", "user-agent"].contains(&k.to_ascii_lowercase().as_str()) {
+                        headers.push(ReplayHeader { name: k.to_owned(), value: v.trim().to_owned() });
+                    }
+                }
+            }
+            for (k, v) in header_list(&a, "set_header") {
+                headers.retain(|h| !h.name.eq_ignore_ascii_case(&k));
+                headers.push(ReplayHeader { name: k, value: v });
+            }
+            let messages: Vec<WsReplayMessage> = a
+                .strings("messages")
+                .into_iter()
+                .take(kage_proxy::MAX_WS_REPLAY_MESSAGES)
+                .map(|m| WsReplayMessage { data: m.into_bytes(), binary: false, delay_ms: 0 })
+                .collect();
+            spend(&cx, 1)?;
+            let res = cx
+                .d
+                .traffic
+                .replay_ws(
+                    WsReplayRequest {
+                        url,
+                        headers,
+                        messages,
+                        idle_ms: u64::try_from(a.i64_or("idle_ms", 0)?.max(0)).unwrap_or(0),
+                        parent_id: parent,
+                        tag: cx.s.tag.clone(),
+                        ..WsReplayRequest::default()
+                    },
+                    Some(tokio::time::Instant::now() + Duration::from_secs(60)),
+                )
+                .await
+                .map_err(|e| CallError::runtime(format!("ws: {e}")))?;
+            let msgs: Vec<Value> = res
+                .messages
+                .iter()
+                .take(100)
+                .map(|m| json!({"dir": m.direction, "text": kage_proxy::stream_tool_preview(m).chars().take(512).collect::<String>()}))
+                .collect();
+            Ok(json!({"id": res.exchange_id, "s": res.status, "sent": res.sent, "received": res.received, "closed": res.closed, "close_code": res.close_code, "ms": res.duration_ms, "messages": msgs}))
+        },
+    );
+}
+
+fn id_empty(v: &Value) -> bool {
+    v["id"].as_str().is_none_or(str::is_empty)
+}

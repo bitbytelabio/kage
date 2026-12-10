@@ -1,0 +1,721 @@
+//! End-to-end checks of the agent surface on a real kaged: exec state and budgets, the vault
+//! with send-time templating and masking, Repeater diffs and OAST correlation, jobs, issues and
+//! the authz matrix, packs/links/read-only projects, the MCP adapter, the control port, captcha
+//! and fumi mail.
+
+mod common;
+
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::*;
+use serde_json::{Value, json};
+
+fn code(p: &Project, args: &[&str]) -> i32 {
+    p.kage("t", args).status.code().unwrap_or(-1)
+}
+
+/// Polls `f` until it returns Some (≤ `secs`).
+fn eventually<T>(secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(Instant::now() < end, "timed out");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn exec_state_reference_and_budgets() {
+    let p = Project::new("exec");
+    p.ok("t", &["exec", "-e", "fn dbl(x) { x * 2 } let base = 21;"]);
+    assert_eq!(
+        p.ok("t", &["exec", "-e", "dbl(base)"]).trim(),
+        "42",
+        "fns and variables persist per session"
+    );
+    assert_ne!(
+        code(&p, &["--session", "other", "exec", "-e", "dbl(1)"]),
+        0,
+        "and only in that session"
+    );
+    let r = p.ok("t", &["ref", "send", "as", "persona"]);
+    assert!(
+        r.lines().next().unwrap_or_default().contains("http.send"),
+        "{r}"
+    );
+    let out = p.kage("t", &["exec", "-e", "loop { }", "--timeout", "5"]);
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "an endless loop is a budget exit: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = p.kage("t", &["call", "history.lss"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("history.ls"),
+        "did-you-mean"
+    );
+    let out = p.kage("t", &["account", "nw", "x"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("account new"));
+}
+
+#[test]
+fn vault_templates_expand_at_send_time_and_stay_masked() {
+    let p = Project::new("vault");
+    let app = Target::start(|_| (200, "text/plain", "ok".into()));
+    let a = p.json(
+        "t",
+        &[
+            "account",
+            "new",
+            "alice",
+            "--password",
+            "hunter2-secret",
+            "--role",
+            "admin",
+        ],
+    );
+    assert!(!a.to_string().contains("hunter2"), "{a}");
+    p.ok(
+        "t",
+        &[
+            "account",
+            "otp",
+            "add",
+            "alice",
+            "--secret",
+            "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            "--digits",
+            "8",
+        ],
+    );
+    // RFC 6238 appendix B, SHA-1, T = 59.
+    assert_eq!(
+        p.json("t", &["account", "totp", "alice", "--at", "59"])["code"],
+        "94287082"
+    );
+
+    let sent = p.json(
+        "t",
+        &[
+            "send",
+            "--url",
+            &app.url("/login"),
+            "--set-header",
+            "X-Pw: {{acct:alice.password}}",
+            "--set-header",
+            "X-Otp: {{acct:alice.totp}}",
+        ],
+    );
+    let id = sent["id"].as_str().unwrap().to_owned();
+    let now_code = p.json("t", &["account", "totp", "alice"])["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let prev_code = p.json("t", &["account", "totp", "alice", "--window", "-1"])["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let req = app.requests().pop().unwrap();
+    assert_eq!(req.header("x-pw"), Some("hunter2-secret"));
+    let otp = req.header("x-otp").unwrap().to_owned();
+    assert!(
+        otp == now_code || otp == prev_code,
+        "{otp} vs {now_code}/{prev_code}"
+    );
+
+    let shown = p.ok("t", &["show", &id, "--part", "req"]);
+    assert!(
+        !shown.contains("hunter2-secret") && shown.contains("‹password"),
+        "{shown}"
+    );
+    let revealed = p.json("t", &["account", "reveal", "alice", "password"]);
+    assert_eq!(revealed["value"], "hunter2-secret");
+    let audit = p.ok("t", &["vault", "audit"]);
+    assert!(audit.contains("reveal"), "{audit}");
+}
+
+#[test]
+fn repeater_diffs_and_correlates_oast_hits() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mock = rt
+        .block_on(kage_oast::mock::MockServer::start(None))
+        .unwrap();
+    let p = Project::new("oast");
+    let n = Arc::new(Mutex::new(0));
+    let n2 = Arc::clone(&n);
+    let app = Target::start(move |_| {
+        let mut g = n2.lock().unwrap();
+        *g += 1;
+        (
+            200,
+            "text/html",
+            format!("<title>Item</title> view number {}", *g),
+        )
+    });
+    p.ok("t", &["config", "set", "oast.server", &mock.url()]);
+    let first = p.json("t", &["send", "--url", &app.url("/item")]);
+    let base = first["id"].as_str().unwrap().to_owned();
+    let second = p.json(
+        "t",
+        &["send", &base, "--set-header", "X-Cb: http://{{oast}}/x"],
+    );
+    assert_eq!(second["fp"]["title"], "Item");
+    assert!(
+        second["diff"]["similarity"]
+            .as_f64()
+            .is_some_and(|x| x > 0.5),
+        "{second}"
+    );
+    let probe = second["oast"][0].clone();
+    let domain = probe["domain"].as_str().unwrap().to_owned();
+    let cb = app.requests().pop().unwrap();
+    assert_eq!(
+        cb.header("x-cb"),
+        Some(format!("http://{domain}/x").as_str())
+    );
+
+    let unique = domain.split('.').next().unwrap();
+    assert!(
+        mock.push_interaction(unique, "dns", "A? x"),
+        "mock knows the session"
+    );
+    let hits = lines(&p.ok("t", &["oast", "poll", "--wait", "10"]));
+    assert_eq!(
+        hits[0]["exchange"],
+        format!("kage://ex/{}", second["id"].as_str().unwrap()),
+        "the hit names the exchange that carried the nonce: {hits:?}"
+    );
+    assert_eq!(hits[0]["protocol"], "dns");
+    assert_eq!(code(&p, &["oast", "poll", "--wait", "1"]), 0);
+    drop(mock);
+}
+
+#[test]
+fn jobs_issues_and_the_authz_matrix() {
+    let p = Project::new("jobs");
+    // /item/1 needs a cookie but never checks whose it is; /n/<k> exists for k ≤ 3.
+    let app = Target::start(|r| {
+        let path = r.line.split(' ').nth(1).unwrap_or_default().to_owned();
+        if path.starts_with("/item/") {
+            return match r.header("cookie") {
+                Some(_) => (
+                    200,
+                    "application/json",
+                    r#"{"id":1,"owner":"alice","card":"4111"}"#.into(),
+                ),
+                None => (401, "text/plain", "login".into()),
+            };
+        }
+        match path.trim_start_matches("/n/").parse::<u32>() {
+            Ok(k) if k <= 3 => (200, "text/plain", format!("entry {k}")),
+            _ => (
+                404,
+                "text/html",
+                "<h1>not found</h1><p>nothing at this address, try another one</p>".into(),
+            ),
+        }
+    });
+
+    let base = p.json("t", &["send", "--url", &app.url("/n/1")])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let job = p.json(
+        "t",
+        &[
+            "job",
+            "start",
+            "intruder",
+            "--from",
+            &base,
+            "--marker",
+            "/n/1",
+            "--payloads",
+            "/n/1,/n/2,/n/3,/n/9,/n/x",
+        ],
+    );
+    let id = job["job"].as_str().unwrap().to_owned();
+    let done = p.json("t", &["job", "wait", &id, "--timeout", "30"]);
+    assert_eq!(done["state"], "done", "{done}");
+    let rows = lines(&p.ok(
+        "t",
+        &["job", "rows", &id, "--sort", "anomaly", "--limit", "2"],
+    ));
+    assert_eq!(rows[0]["status"], 404, "{rows:?}");
+    assert!(rows[0]["anomaly"].as_f64().unwrap() >= 1.0);
+
+    // A slow script job: wait says pending (exit 5), cancel stops it.
+    let slow = p.json(
+        "t",
+        &[
+            "job",
+            "start",
+            "script",
+            "--source",
+            "let x = 0; while x < 200000000 { x += 1; } x",
+        ],
+    );
+    let sid = slow["job"].as_str().unwrap().to_owned();
+    assert_eq!(code(&p, &["job", "wait", &sid, "--timeout", "0"]), 5);
+    assert_eq!(p.json("t", &["job", "cancel", &sid])["state"], "cancelled");
+
+    // Live passive scan: the Server banner is a finding.
+    let passive = eventually(15, || {
+        let v = lines(&p.ok("t", &["issue", "ls", "--source", "passive"]));
+        v.iter()
+            .any(|i| {
+                i["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("TestApp/1.2.3"))
+            })
+            .then_some(v)
+    });
+    let iss = passive
+        .iter()
+        .find(|i| i["title"].as_str().is_some_and(|t| t.contains("TestApp")))
+        .unwrap()["h"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        p.json("t", &["issue", "set", &iss, "--state", "confirmed"])["state"],
+        "confirmed"
+    );
+
+    // Authz: bob's cookie reads alice's item.
+    let owner = p.json(
+        "t",
+        &[
+            "send",
+            "--url",
+            &app.url("/item/1"),
+            "--set-header",
+            "Cookie: sid=alice",
+        ],
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    p.ok(
+        "t",
+        &["persona", "set", "bob", "--headers", "Cookie: sid=bob"],
+    );
+    let m = p.json(
+        "t",
+        &["authz", "matrix", "--from", &owner, "--personas", "bob"],
+    );
+    let verdict = |who: &str| {
+        m["matrix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["identity"] == who)
+            .unwrap()["verdict"]
+            .clone()
+    };
+    assert_eq!(verdict("none"), "denied", "{m}");
+    assert_eq!(verdict("bob"), "same", "{m}");
+    let authz = lines(&p.ok("t", &["issue", "ls", "--source", "authz"]));
+    assert!(
+        authz
+            .iter()
+            .any(|i| i["sev"] == "high" && i["title"].as_str().unwrap_or_default().contains("bob")),
+        "{authz:?}"
+    );
+    let bob_req = app
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|r| r.header("cookie") == Some("sid=bob"));
+    assert!(bob_req.is_some(), "bob's probe carried only bob's cookie");
+}
+
+#[test]
+fn packs_links_share_and_read_only_projects() {
+    let a = Project::new("packa");
+    let b = Project::new("packb");
+    let app = Target::start(|_| (200, "text/plain", "hello".into()));
+    a.ok("t", &["send", "--url", &app.url("/a")]);
+    a.ok(
+        "t",
+        &["account", "new", "carol", "--password", "pw-carol-1"],
+    );
+    let pass = a.root.join("pass.txt");
+    std::fs::write(&pass, "correct horse").unwrap();
+    let pack = a.root.join("x.kpack");
+    let at = format!("@{}", pass.display());
+    a.ok(
+        "t",
+        &[
+            "pack",
+            "export",
+            pack.to_str().unwrap(),
+            "--hosts",
+            "127.0.0.1",
+            "--accounts",
+            "carol",
+            "--include-secrets",
+            "--passphrase",
+            &at,
+        ],
+    );
+    assert_ne!(
+        code(
+            &b,
+            &[
+                "pack",
+                "import",
+                pack.to_str().unwrap(),
+                "--passphrase",
+                "wrong"
+            ]
+        ),
+        0,
+        "a wrong passphrase imports nothing secret"
+    );
+    let r = b.json(
+        "t",
+        &[
+            "pack",
+            "import",
+            pack.to_str().unwrap(),
+            "--passphrase",
+            &at,
+        ],
+    );
+    assert_eq!(r["exchanges"], 1, "{r}");
+    assert_eq!(
+        b.json("t", &["account", "reveal", "carol", "password"])["value"],
+        "pw-carol-1"
+    );
+
+    a.ok("t", &["link", "add", b.data.to_str().unwrap(), "--as", "b"]);
+    let rows = lines(&a.ok("t", &["--project", "b", "ls", "--scope", "all"]));
+    assert_eq!(rows.last().unwrap()["meta"]["total"], 1);
+    assert_eq!(
+        code(&a, &["--project", "b", "account", "new", "zed"]),
+        4,
+        "linked projects are read-only"
+    );
+    assert_eq!(
+        code(
+            &a,
+            &["--project", "b", "account", "reveal", "carol", "password"]
+        ),
+        4,
+        "no plaintext across links"
+    );
+    assert_eq!(
+        code(&a, &["--project", "b", "daemon", "stop"]),
+        4,
+        "no daemon control across links"
+    );
+    a.ok("t", &["account", "new", "dave", "--password", "pw-dave"]);
+    a.ok(
+        "t",
+        &[
+            "account",
+            "share",
+            "dave",
+            "--to",
+            "b",
+            "--include-secrets",
+            "--passphrase",
+            &at,
+        ],
+    );
+    assert_eq!(
+        b.json("t", &["account", "reveal", "dave", "password"])["value"],
+        "pw-dave"
+    );
+}
+
+#[test]
+fn mcp_adapter_speaks_the_ida_shape() {
+    let p = Project::new("mcp");
+    let mut child = p
+        .cmd("t", None)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |v: Value| -> Value {
+        writeln!(stdin, "{v}").unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let init = ask(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "kage");
+    let tools = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "session_open",
+            "session_list",
+            "session_close",
+            "exec",
+            "ref",
+            "call"
+        ]
+    );
+    let r = ask(
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "exec", "arguments": {"code": "fn sq(x) { x * x } sq(7)"}}}),
+    );
+    assert_eq!(r["result"]["content"][0]["text"], "49");
+    let r = ask(
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "exec", "arguments": {"code": "sq(9)"}}}),
+    );
+    assert_eq!(r["result"]["content"][0]["text"], "81");
+    let r = ask(
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "exec", "arguments": {"code": "nope("}}}),
+    );
+    assert_eq!(r["result"]["isError"], true);
+    drop(stdin);
+    let _ = child.wait();
+}
+
+#[test]
+fn control_port_needs_the_token() {
+    let p = Project::new("ctl");
+    let mut child = Command::new(kaged())
+        .args([
+            "--data",
+            p.data.to_str().unwrap(),
+            "--control-tcp",
+            "127.0.0.1:0",
+        ])
+        .env("XDG_RUNTIME_DIR", p.root.join("run"))
+        .env("XDG_STATE_HOME", p.root.join("state"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let addr = loop {
+        let mut l = String::new();
+        assert!(err.read_line(&mut l).unwrap() > 0, "kaged exited");
+        if let Some(rest) = l.strip_prefix("KAGED-CONTROL addr=") {
+            break rest.split_whitespace().next().unwrap().to_owned();
+        }
+    };
+    let token = std::fs::read_to_string(p.data.join("_kaged/control.token")).unwrap();
+    let call = |auth: Option<&str>| -> String {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        let auth = auth
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        write!(s, "POST /kage.v1.Kage/Status HTTP/1.1\r\nHost: x\r\nContent-Type: application/grpc-web+proto\r\n{auth}Content-Length: 5\r\nConnection: close\r\n\r\n").unwrap();
+        s.write_all(&[0, 0, 0, 0, 0]).unwrap();
+        let mut b = Vec::new();
+        let _ = s.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
+    };
+    assert!(call(None).to_ascii_lowercase().contains("grpc-status: 16"));
+    let ok = call(Some(token.trim()));
+    assert!(
+        ok.contains("\"control\"") && ok.contains("grpc-status:0"),
+        "{ok}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn captcha_and_fumi_mail_against_fakes() {
+    let p = Project::new("assist");
+    let address = Arc::new(Mutex::new(String::new()));
+    let a2 = Arc::clone(&address);
+    let fake = Target::start(move |r| {
+        let path = r.line.split(' ').nth(1).unwrap_or_default();
+        let body = match path {
+            "/createTask" => json!({"errorId": 0, "taskId": 42}),
+            "/getTaskResult" => {
+                json!({"errorId": 0, "status": "ready", "solution": {"token": "TOKEN-1"}, "cost": "0.00145"})
+            }
+            "/v1/health" => json!({"ok": true, "service": "fumi", "pending": 1}),
+            p if p.starts_with("/v1/messages") => {
+                json!({"messages": [{"id": 5, "flow": "catchall", "envelope_to": *a2.lock().unwrap(), "from_addr": "no-reply@app.test", "subject": "Verify your account", "text_body": "Your code is 482913 https://app.test/v?t=1", "otps": ["482913"], "links": []}], "next_cursor": 5, "has_more": false})
+            }
+            _ => json!({"errorId": 1, "errorCode": "ERROR_UNKNOWN"}),
+        };
+        (200, "application/json", body.to_string())
+    });
+    p.ok("t", &["config", "set", "captcha.api", &fake.url("")]);
+    p.ok(
+        "t",
+        &[
+            "secret",
+            "set",
+            "2captcha.api_key",
+            "k2-secret",
+            "--kind",
+            "api_key",
+        ],
+    );
+    let s = p.json(
+        "t",
+        &[
+            "captcha",
+            "solve",
+            "--type",
+            "turnstile",
+            "--sitekey",
+            "0x4AAA",
+            "--url",
+            "https://app.test/",
+        ],
+    );
+    assert_eq!(
+        (s["token"].as_str(), s["today"].as_i64()),
+        (Some("TOKEN-1"), Some(1)),
+        "{s}"
+    );
+    p.ok("t", &["session", "set", "captcha.max_solves=1"]);
+    assert_eq!(
+        code(
+            &p,
+            &[
+                "captcha",
+                "solve",
+                "--type",
+                "turnstile",
+                "--sitekey",
+                "0x4AAA",
+                "--url",
+                "https://app.test/"
+            ]
+        ),
+        7,
+        "the session's captcha budget is spent"
+    );
+    let create = fake
+        .requests()
+        .into_iter()
+        .find(|r| r.line.contains("/createTask"));
+    assert!(create.is_some());
+
+    p.ok("t", &["config", "set", "fumi.url", &fake.url("")]);
+    p.ok("t", &["config", "set", "fumi.domain", "mail.test"]);
+    p.ok(
+        "t",
+        &["secret", "set", "fumi.token", "fumi-tok", "--kind", "tool"],
+    );
+    let b = p.json("t", &["mail", "new", "--provider", "fumi"]);
+    *address.lock().unwrap() = b["address"].as_str().unwrap().to_owned();
+    let m = p.json(
+        "t",
+        &[
+            "mail",
+            "wait",
+            b["box"].as_str().unwrap(),
+            "--subject",
+            "verify",
+            "--timeout",
+            "10",
+        ],
+    );
+    assert_eq!(m["codes"], json!(["482913"]), "{m}");
+    let again = b["box"].as_str().unwrap().to_owned();
+    assert_eq!(
+        code(&p, &["mail", "wait", &again, "--timeout", "1"]),
+        5,
+        "a wait returns each message once"
+    );
+    let reqs = fake.requests();
+    assert!(
+        reqs.iter()
+            .filter(|r| r.line.contains("/v1/"))
+            .all(|r| r.header("authorization") == Some("Bearer fumi-tok")
+                && !r.line.starts_with("DELETE"))
+    );
+}
+
+#[test]
+fn intercept_holds_the_sessions_traffic_and_forwards_edits() {
+    let p = Project::new("icpt");
+    let app = Target::start(|r| {
+        (
+            200,
+            "text/plain",
+            format!("seen {}", r.header("x-edit").unwrap_or("-")),
+        )
+    });
+    let tag = p.json("t", &["session", "info"])["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    p.ok("t", &["icpt", "on", "--scope", "all", "--timeout", "60"]);
+    let proxy = p.proxy().replace("http://", &format!("http://k:{tag}@"));
+    let curl = Command::new("curl")
+        .args(["-s", "-x", &proxy, &app.url("/held")])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let item = eventually(15, || {
+        let rows = lines(&p.ok("t", &["icpt", "ls"]));
+        rows.iter()
+            .find(|r| r["url"].as_str().is_some_and(|u| u.ends_with("/held")))
+            .cloned()
+    });
+    assert!(app.requests().is_empty(), "held, not sent");
+    let id = item["h"]
+        .as_str()
+        .or(item["id"].as_str())
+        .unwrap()
+        .to_owned();
+    p.ok(
+        "t",
+        &[
+            "icpt",
+            "fwd",
+            &id,
+            "--headers",
+            r#"[["Host","x"],["X-Edit","yes"]]"#,
+        ],
+    );
+    let out = curl.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "seen yes");
+    p.ok("t", &["icpt", "off"]);
+
+    // A persona's headers ride on sends made as it.
+    p.ok(
+        "t",
+        &[
+            "persona",
+            "set",
+            "eve",
+            "--headers",
+            "Authorization: Bearer eve-token",
+        ],
+    );
+    p.ok(
+        "t",
+        &["send", "--url", &app.url("/as-eve"), "--persona", "eve"],
+    );
+    let last = app.requests().pop().unwrap();
+    assert_eq!(last.header("authorization"), Some("Bearer eve-token"));
+    let shown = p.json("t", &["persona", "show", "eve"]);
+    assert!(
+        !shown.to_string().contains("eve-token"),
+        "persona values are masked: {shown}"
+    );
+}

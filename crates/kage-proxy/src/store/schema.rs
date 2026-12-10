@@ -172,9 +172,11 @@ pub(super) fn init_index(db: &SqlitePool) -> Result<(bool, bool), DbError> {
     ensure_exchanges_meta_columns(&conn)?;
     if let Err(err) = conn.exec_batch(FTS_SCHEMA) {
         warn!(err = %err, "[traffic] full-text index unavailable; body search will be disabled");
+        conn.exec_batch(super::agent::AGENT_SCHEMA)?;
         return Ok((false, inc_vac));
     }
     conn.exec_batch(FTS_PENDING_SCHEMA)?;
+    conn.exec_batch(super::agent::AGENT_SCHEMA)?;
     Ok((true, inc_vac))
 }
 

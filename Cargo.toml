@@ -24,6 +24,17 @@ kage-api = { path = "crates/kage-api" }
 kage-wire = { path = "crates/kage-wire" }
 kage-session = { path = "crates/kage-session" }
 kage-quic = { path = "crates/kage-quic" }
+kage-rpc = { path = "crates/kage-rpc" }
+kage-view = { path = "crates/kage-view" }
+kage-script = { path = "crates/kage-script" }
+kage-daemon = { path = "crates/kage-daemon" }
+kage-diff = { path = "crates/kage-diff" }
+kage-scan = { path = "crates/kage-scan" }
+kage-assist = { path = "crates/kage-assist" }
+kage-shardx = { path = "crates/kage-shardx" }
+kage-browser = { path = "crates/kage-browser" }
+# Without `store` only the OTP algorithms build (kage-hook uses them).
+kage-vault = { path = "crates/kage-vault", default-features = false }
 
 # third-party
 aes = "0.9"
@@ -51,9 +62,9 @@ http-body-util = "0.1"
 hyper = "1.13"
 h2 = "0.4"
 hyper-util = "0.1"
-etherparse = "0.16"
+etherparse = "0.21"
 idna = "1.1"
-infer = "0.19"
+infer = "0.22"
 loona-hpack = "0.4.3"
 nix = { version = "0.32", default-features = false }
 netstack-smoltcp = "0.2.5"
@@ -92,6 +103,34 @@ prost-reflect = { version = "0.16", features = ["serde"] }
 tonic = "0.14"
 tonic-reflection = "0.14"
 tonic-web = "0.14"
+tonic-prost = "0.14"
+# Pure-Rust protobuf compiler feeding tonic-prost-build: builds need no `protoc`.
+tonic-prost-build = "0.14"
+protox = "0.10"
+tokio-stream = "0.1"
+tower = "0.5"
+tower-http = { version = "0.6", default-features = false }
+toml = "1"
+# QR enrolment of OTP seeds (kage-vault).
+rqrr = "0.11"
+image = { version = "0.25", default-features = false }
+# CBOR / COSE for the software passkey authenticator (kage-vault).
+ciborium = "0.2"
+coset = "0.4"
+# Test-only: QR encoder and the WebAuthn RP verifier used as an oracle.
+qrcode = { version = "0.15", default-features = false, features = ["image"] }
+webauthn-rs-core = "0.6"
+# kage-shardx (forked ShardX launcher): engine download, archives, OS calls.
+anyhow = "1"
+dirs = "7"
+rand = "0.10"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+libc = "0.2"
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+# Passphrase-encrypted secret parts of .kpack files (kage-vault).
+age = "0.13"
+# RFC 5322 / MIME parsing of received mail (kage-assist).
+mail-parser = "1.0"
 # BoringSSL client for the browser-fingerprint upstream (kage-engine feature). Git pin: crates.io
 # btls 0.5.6 lacks the Chrome 152+ knobs (trust_anchors, sigalg GREASE, ML-DSA sigalgs).
 btls = { git = "https://github.com/0x676e67/btls", rev = "8879c026b548c25441f83ff58b39d7e22ba1b5b1" }

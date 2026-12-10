@@ -324,7 +324,12 @@ impl SelfSignCa {
         }
 
         let leaf = params.signed_by(self.issuer.key(), &self.issuer)?;
-        let ck = CertifiedKey::new(vec![leaf.der().clone()], Arc::clone(&self.signing_key));
+        // The root rides along so clients that pin it by SPKI (Chromium's
+        // `--ignore-certificate-errors-spki-list`) see it in the presented chain.
+        let ck = CertifiedKey::new(
+            vec![leaf.der().clone(), self.root_cert_der.clone()],
+            Arc::clone(&self.signing_key),
+        );
         Ok((Arc::new(ck), not_after))
     }
 

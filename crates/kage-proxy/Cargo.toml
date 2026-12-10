@@ -62,6 +62,7 @@ zstd = { workspace = true }
 nix = { workspace = true, features = ["net", "socket", "uio"] }
 
 [dev-dependencies]
+kage-scope = { workspace = true }
 etherparse = { workspace = true }
 kage-quic = { workspace = true, features = ["testing"] }
 

@@ -1,0 +1,54 @@
+//! The registry: every domain function `kaged` serves through `Call`, `exec` and `ref`.
+
+pub(crate) mod browser;
+pub(crate) mod captcha;
+mod config;
+pub(crate) mod expand;
+pub(crate) mod history;
+pub(crate) mod http;
+pub(crate) mod icpt;
+pub(crate) mod issues;
+pub(crate) mod jobs;
+pub(crate) mod mail;
+pub(crate) mod oast;
+pub(crate) mod pack;
+pub(crate) mod persona;
+mod scope;
+mod session;
+pub(crate) mod vault;
+
+use kage_script::{CallError, Registry};
+use serde_json::Value;
+
+use crate::daemon::Cx;
+
+/// Builds the full registry.
+pub(crate) fn build() -> Registry<Cx> {
+    let mut r = Registry::new();
+    history::register(&mut r);
+    scope::register(&mut r);
+    session::register(&mut r);
+    config::register(&mut r);
+    http::register(&mut r);
+    icpt::register(&mut r);
+    persona::register(&mut r);
+    vault::register(&mut r);
+    oast::register(&mut r);
+    mail::register(&mut r);
+    jobs::register(&mut r);
+    issues::register(&mut r);
+    browser::register(&mut r);
+    captcha::register(&mut r);
+    pack::register(&mut r);
+    r
+}
+
+/// Runs a blocking (store) handler on the blocking pool.
+pub(crate) async fn blocking<F>(cx: Cx, f: F) -> Result<Value, CallError>
+where
+    F: FnOnce(Cx) -> Result<Value, CallError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || f(cx))
+        .await
+        .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))?
+}

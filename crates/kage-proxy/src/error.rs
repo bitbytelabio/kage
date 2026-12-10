@@ -63,6 +63,8 @@ pub enum Error {
     BodySearchTooShort { len: usize },
     #[error(r#"direction must be "c2s", "s2c" or empty"#)]
     BadStreamDirection,
+    #[error("invalid cursor {cursor:?} (pass a previous page's `next`)")]
+    InvalidCursor { cursor: String },
 
     #[error("invalid legacy path {rel:?}")]
     InvalidLegacyPath { rel: String },

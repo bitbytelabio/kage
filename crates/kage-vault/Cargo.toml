@@ -1,0 +1,44 @@
+[package]
+name = "kage-vault"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "kage's account vault for security testing: identities, secrets, HOTP/TOTP, a bendable software passkey authenticator, masking, audit and placeholders"
+
+[features]
+default = ["store"]
+# The SQLite vault, QR enrolment and the passkey authenticator. Without it only the OTP
+# algorithms are built (kage-hook's `totp` uses them).
+store = ["dep:regex", "dep:rusqlite", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:getrandom", "dep:kage-view", "dep:rqrr", "dep:image", "dep:percent-encoding", "dep:aws-lc-rs", "dep:ciborium", "dep:coset", "dep:base64", "dep:hex", "dep:age"]
+
+[dependencies]
+age = { workspace = true, optional = true }
+data-encoding = { workspace = true }
+hmac = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+rusqlite = { workspace = true, optional = true, features = ["bundled"] }
+regex = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["derive"] }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+kage-view = { workspace = true, optional = true }
+rqrr = { workspace = true, optional = true }
+image = { workspace = true, optional = true, features = ["png", "jpeg"] }
+percent-encoding = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true }
+ciborium = { workspace = true, optional = true }
+coset = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+
+[dev-dependencies]
+url = { workspace = true }
+qrcode = { workspace = true }
+webauthn-rs-core = { workspace = true }
+
+[lints]
+workspace = true

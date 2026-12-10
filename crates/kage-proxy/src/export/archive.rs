@@ -129,14 +129,60 @@ impl Traffic {
         }
 
         let placeholders = vec!["?"; unique.len()].join(",");
-        let sql = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id\nFROM exchanges WHERE lower(host) IN ({placeholders}) ORDER BY ts,id"
-        );
         let args: Vec<&dyn ToSql> = unique.iter().map(|h| h as &dyn ToSql).collect();
+        self.export_matching(&format!("lower(host) IN ({placeholders})"), &args, dir)
+    }
 
+    /// Writes a snapshot of exchanges by id (unknown ids are skipped) to `dir`.
+    pub fn export_ids(&self, ids: &[String], dir: &Path) -> Result<i64> {
+        self.flush();
+        create_dir_0700(&dir.join("blobs"))?;
+        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = 0;
+        // SQLite caps bound parameters: export in chunks merged into one snapshot.
+        let mut all: Vec<ArchiveExchange> = Vec::new();
+        let mut blobs: Vec<String> = Vec::new();
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let args: Vec<&dyn ToSql> = chunk.iter().map(|h| h as &dyn ToSql).collect();
+            let tmp = dir.join(".chunk");
+            create_dir_0700(&tmp.join("blobs"))?;
+            out += self.export_matching(&format!("id IN ({placeholders})"), &args, &tmp)?;
+            let raw = std::fs::read(tmp.join("traffic.json")).map_err(Error::Io)?;
+            let snap: ArchiveSnapshot =
+                serde_json::from_slice(&raw).map_err(Error::DecodeArchive)?;
+            all.extend(snap.exchanges.unwrap_or_default());
+            for b in snap.blobs.unwrap_or_default() {
+                std::fs::rename(
+                    tmp.join("blobs").join(format!("{b}.bin")),
+                    dir.join("blobs").join(format!("{b}.bin")),
+                )
+                .map_err(Error::Io)?;
+                blobs.push(b);
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+        blobs.sort();
+        blobs.dedup();
+        let snapshot = ArchiveSnapshot {
+            version: ARCHIVE_VERSION_V2,
+            exchanges: (!all.is_empty()).then_some(all),
+            blobs: (!blobs.is_empty()).then_some(blobs),
+        };
+        let raw = serde_json::to_vec(&snapshot).map_err(Error::EncodeArchive)?;
+        write_file_0600(&dir.join("traffic.json"), &raw)?;
+        Ok(out)
+    }
+
+    /// The snapshot of the exchanges matching `cond` (a `WHERE` predicate over `exchanges`).
+    /// The caller holds the writer lock.
+    fn export_matching(&self, cond: &str, args: &[&dyn ToSql], dir: &Path) -> Result<i64> {
+        let sql = format!(
+            "SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id\nFROM exchanges WHERE {cond} ORDER BY ts,id"
+        );
         let base_rows = self.db.with_conn(|c| {
             let mut stmt = c.prepare(&sql)?;
-            let mut rows = stmt.query(args.as_slice())?;
+            let mut rows = stmt.query(args)?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 out.push((

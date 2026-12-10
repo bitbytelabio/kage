@@ -1,0 +1,28 @@
+[package]
+name = "kage-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Kage browser profiles on kage-shardx: launch through the capture proxy with CA trust, a CDP client, cookies/storage and a WebAuthn virtual-authenticator bridge"
+
+[dependencies]
+anyhow = { workspace = true }
+base64 = { workspace = true }
+futures-util = { workspace = true, features = ["sink"] }
+kage-shardx = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { workspace = true, features = ["connect"] }
+x509-parser = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
+
+[lints]
+workspace = true

@@ -16,6 +16,10 @@ Kage brings a recording MITM proxy, traffic history, HAR tools, out-of-band inte
 | **Intruder** | Run Turbo Intruder-style request scripts written in Rhai, including HTTP/2, HTTP/3 and gated (single-packet) requests. |
 | **gRPC** | List, describe and call gRPC, gRPC-Web and Connect services through server reflection, a descriptor set or schema-less protobuf; decode captured gRPC bodies. |
 | **GraphQL** | Introspect (with bypass variants), fingerprint the engine, and recover the schema from field suggestions when introspection is off. |
+| **Agent CLI** | `kage` verbs and `kage exec` (Rhai) against a per-project daemon, `kaged`: paged NDJSON views, Repeater with diffs, intercept, personas, background jobs (Intruder, active checks, scripts, authz matrix), live passive scan and issues, events. Built for coding agents; see [`skills/kage/SKILL.md`](skills/kage/SKILL.md). |
+| **Vault** | Test accounts with roles, secrets, HOTP/TOTP/Steam OTP, recovery codes and a software passkey authenticator with raw access; masked output, audited reveals, `{{acct:…}}` placeholders, optional sealing. |
+| **Browser profiles** | ShardX anti-detect Chrome profiles routed through the proxy with their own source tag, driven over CDP, with a WebAuthn authenticator synced to the vault. |
+| **Assist** | 2Captcha solving with widget detection, test mailboxes (fumi or Interactsh SMTP) with code and link extraction. |
 | **Libraries** | Embed capture, HTTP, MITM, rewriting, hooks, scope, OAST, intruder and API client components independently. |
 
 ## Get started
@@ -23,11 +27,11 @@ Kage brings a recording MITM proxy, traffic history, HAR tools, out-of-band inte
 Build the CLI from the repository with the Rust toolchain specified in `rust-toolchain.toml`:
 
 ```sh
-cargo build --release -p kage
+cargo build --release -p kage -p kage-daemon
 ./target/release/kage --help
 ```
 
-Start the proxy (by default it listens on `127.0.0.1:8080`):
+`kage` talks to `kaged`, one daemon per project data directory, which it starts on demand (keep both binaries side by side, or set `KAGED`). Any verb spawns it; to run it in the foreground with listener options instead (by default the proxy listens on `127.0.0.1:8080`, then the port is kept for the project):
 
 ```sh
 ./target/release/kage proxy
@@ -41,14 +45,16 @@ Configure your client to use that address as its HTTP proxy. To inspect HTTPS, r
 
 Trust this CA only in a dedicated testing environment. Stop the proxy with `Ctrl-C` and remove trust when it is no longer needed.
 
-Kage stores its index, blobs and CA in `./kage-data` by default. Select another directory with the global `--data` option.
+Kage stores its index, blobs, CA, vault and daemon state in the nearest `kage-data/` above the working directory (else `./kage-data`). Select another directory with `--data` or `KAGE_DATA`.
 
 ## Work with traffic
 
 ```sh
-# List recorded exchanges as JSON lines; the total is printed to stderr.
-kage history
-kage history --host example.com --method GET --page 1 --size 20
+# NDJSON rows, then a {"meta": {"total", "hidden", "next"}} line; pass meta.next as --cursor.
+kage ls
+kage ls --host example.com --method GET --status 2xx --limit 20
+kage show 1796880000-0000002a --part resp --grep token
+kage send 1796880000-0000002a --set-header 'X-Test: 1' --diff 1796880000-0000002a
 
 # Export or import HAR 1.2.
 kage har export --out traffic.har
@@ -59,6 +65,19 @@ kage har import traffic.har
 kage proxy --socks5 127.0.0.1:1080
 kage proxy --upstream http://127.0.0.1:8888
 ```
+
+## Agent CLI
+
+```sh
+eval "$(kage env)"                      # proxy with this session's tag, CA trust for curl/python/node
+kage ref "send as persona"              # search the API; kage ref --dump prints all of it
+kage exec -e 'history.ls(#{host: "t.com", limit: 5}).items'
+kage job start intruder --from ID --marker 1 --payloads @ids.txt && kage job wait 1
+kage account new alice --gen-password 24 --mailbox new --profile new
+kage watch --lines                      # KAGE-EVENT lines: held, oast, mail, job-done, issue…
+```
+
+Every verb is a registry function (`kage call FUNC '{json}'`, `kage <group> --help`). Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon unavailable or refused, 5 still running, 6 script error, 7 budget, 8 cancelled, 9 vault sealed. `kage mcp` serves the same API as an MCP server over stdio; `kaged --control-tcp 127.0.0.1:P` serves it as gRPC-Web with a bearer token for a browser UI. Projects share data through `kage pack` files and read-only links (`kage link add`, `kage --project NAME`).
 
 ## HTTP/3 and QUIC
 
@@ -111,7 +130,7 @@ kage graphql https://api.example.com/graphql recover --wordlist words.txt
 
 Both print JSON; an error prints `{"error": ...}` and exits with status 1. Recovery sends only documents that fail validation, so no resolver runs.
 
-For the examples above, add `./target/release/` before `kage` or put the binary on your `PATH`. Run `kage proxy --help`, `kage oast --help`, `kage intruder --help`, `kage grpc --help` or `kage graphql --help` for the available options.
+For the examples above, add `./target/release/` before `kage` or put the binary on your `PATH`. Run `kage proxy --help`, `kage oast listen --help`, `kage intruder --help`, `kage grpc --help` or `kage graphql --help` for the available options.
 
 ## Browser fingerprint
 
@@ -136,7 +155,15 @@ Building the feature needs CMake, a C++17 compiler and libclang (BoringSSL and i
 
 | Crate | Responsibility |
 | --- | --- |
-| [`kage`](crates/kage) | Standalone CLI |
+| [`kage`](crates/kage) | CLI client of `kaged`, plus standalone tools |
+| [`kage-daemon`](crates/kage-daemon) | `kaged`: sessions, events, function registry, exec, jobs, scan, browser and vault services |
+| [`kage-rpc`](crates/kage-rpc) | gRPC protocol over a Unix socket, daemon discovery and exit codes |
+| [`kage-script`](crates/kage-script) | Function registry and the Rhai exec engine with budgets and `ref` |
+| [`kage-view`](crates/kage-view) | Clipping, fencing, redaction and `kage://` handles |
+| [`kage-vault`](crates/kage-vault) | Accounts, secrets, OTP, passkey authenticator, packs and imports |
+| [`kage-assist`](crates/kage-assist) | 2Captcha client and widget detection, mail parsing, fumi client |
+| [`kage-shardx`](crates/kage-shardx) | Fork of the ShardX browser launcher (see its `UPSTREAM.md`) |
+| [`kage-browser`](crates/kage-browser) | Browser profiles: CDP client, CA trust, cookies/storage, WebAuthn bridge |
 | [`kage-proxy`](crates/kage-proxy) | Proxy listeners, HTTP history store, intercept, rewrite, Repeater and HAR |
 | [`kage-http`](crates/kage-http) | HTTP primitives |
 | [`kage-quic`](crates/kage-quic) | QUIC packet protection and Initial parsing, HTTP/3 and QPACK |

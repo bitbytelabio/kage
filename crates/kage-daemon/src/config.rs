@@ -1,0 +1,194 @@
+//! `<data>/kage.toml`: per-project daemon settings (OAST server, fumi, browser engine…).
+//! Environment variables override the file; secrets (tokens, API keys) live in the vault.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use kage_script::CallError;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct OastConfig {
+    /// Interactsh server (host or http(s) URL); also `KAGE_OAST_SERVER` / `INTERACTSH_SERVER`.
+    pub server: String,
+    /// Allow a public (third-party) Interactsh server.
+    pub allow_public: bool,
+    /// Seconds between polls while probes are live (default 5).
+    pub poll_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct FumiConfig {
+    /// Pull API base URL; also `KAGE_FUMI_URL`.
+    pub url: String,
+    /// Catch-all domain Kage mints addresses under (`k-<random>@<domain>`).
+    pub domain: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct BrowserConfig {
+    /// Engine provider (`shardx-cdn`).
+    pub engine: String,
+    /// Fetch Widevine at engine install time.
+    pub widevine: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct CaptchaConfig {
+    /// 2Captcha-compatible API base (default `https://api.2captcha.com`).
+    pub api: String,
+    /// Solves allowed per UTC day across the project (default 50; budget exit 7 beyond).
+    pub cap: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub(crate) struct PacerConfig {
+    /// Agent sends per second per host (Repeater, jobs, authz, checks); unset = 10, 0 = unpaced.
+    pub rps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub(crate) struct Config {
+    pub oast: OastConfig,
+    pub fumi: FumiConfig,
+    pub browser: BrowserConfig,
+    pub captcha: CaptchaConfig,
+    pub pacer: PacerConfig,
+}
+
+fn env(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.trim().is_empty())
+}
+
+impl Config {
+    /// With environment overrides applied.
+    pub(crate) fn effective(&self) -> Self {
+        let mut c = self.clone();
+        if let Some(v) = env("KAGE_OAST_SERVER").or_else(|| env("INTERACTSH_SERVER")) {
+            c.oast.server = v;
+        }
+        if let Some(v) = env("KAGE_FUMI_URL") {
+            c.fumi.url = v;
+        }
+        if let Some(v) = env("KAGE_FUMI_DOMAIN") {
+            c.fumi.domain = v;
+        }
+        if let Some(v) = env("KAGE_CAPTCHA_API") {
+            c.captcha.api = v;
+        }
+        if c.oast.poll_secs == 0 {
+            c.oast.poll_secs = 5;
+        }
+        if c.fumi.url.is_empty() {
+            c.fumi.url = "https://fumi.bitbytelab.dev".to_owned();
+        }
+        if c.fumi.domain.is_empty() {
+            c.fumi.domain = "bitbytelab.dev".to_owned();
+        }
+        if c.browser.engine.is_empty() {
+            c.browser.engine = "shardx-cdn".to_owned();
+        }
+        if c.captcha.cap == 0 {
+            c.captcha.cap = 50;
+        }
+        if c.pacer.rps.is_none() {
+            c.pacer.rps = Some(10.0);
+        }
+        if c.captcha.api.is_empty() {
+            c.captcha.api = "https://api.2captcha.com".to_owned();
+        }
+        c
+    }
+}
+
+pub(crate) struct ConfigFile {
+    path: PathBuf,
+    cfg: Mutex<Config>,
+}
+
+/// Settable keys: `section.key`.
+pub(crate) const KEYS: &[&str] = &[
+    "oast.server",
+    "oast.allow_public",
+    "oast.poll_secs",
+    "fumi.url",
+    "fumi.domain",
+    "browser.engine",
+    "browser.widevine",
+    "captcha.api",
+    "captcha.cap",
+    "pacer.rps",
+];
+
+impl ConfigFile {
+    pub(crate) fn load(path: PathBuf) -> Self {
+        let cfg = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| toml::from_str(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            cfg: Mutex::new(cfg),
+        }
+    }
+
+    /// The settings with environment overrides.
+    pub(crate) fn get(&self) -> Config {
+        self.cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .effective()
+    }
+
+    /// The file's own settings.
+    pub(crate) fn raw(&self) -> Config {
+        self.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn set(&self, key: &str, value: &str) -> Result<(), CallError> {
+        let mut c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
+        let b = |v: &str| match v {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" | "" => Ok(false),
+            _ => Err(CallError::usage(format!("{key} must be true or false"))),
+        };
+        match key {
+            "oast.server" => c.oast.server = value.to_owned(),
+            "oast.allow_public" => c.oast.allow_public = b(value)?,
+            "oast.poll_secs" => {
+                c.oast.poll_secs = value
+                    .parse()
+                    .map_err(|_| CallError::usage("poll_secs must be an integer"))?
+            }
+            "fumi.url" => c.fumi.url = value.to_owned(),
+            "fumi.domain" => c.fumi.domain = value.to_owned(),
+            "browser.engine" => c.browser.engine = value.to_owned(),
+            "browser.widevine" => c.browser.widevine = b(value)?,
+            "captcha.api" => c.captcha.api = value.to_owned(),
+            "captcha.cap" => {
+                c.captcha.cap = value
+                    .parse()
+                    .map_err(|_| CallError::usage("captcha.cap must be an integer"))?
+            }
+            "pacer.rps" => {
+                c.pacer.rps =
+                    Some(value.parse().map_err(|_| {
+                        CallError::usage("pacer.rps must be a number (0 = unpaced)")
+                    })?)
+            }
+            _ => {
+                return Err(CallError::usage(format!("unknown config key {key:?}"))
+                    .with_hint(format!("keys: {}", KEYS.join(", "))));
+            }
+        }
+        let raw = toml::to_string_pretty(&*c).map_err(|e| CallError::runtime(e.to_string()))?;
+        kage_rpc::paths::write_atomic_0600(&self.path, raw.as_bytes())
+            .map_err(|e| CallError::runtime(format!("write kage.toml: {e}")))
+    }
+}

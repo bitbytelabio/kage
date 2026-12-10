@@ -290,7 +290,17 @@ impl State {
 pub struct Intercept {
     state: Mutex<State>,
     tags: TagMap,
+    /// Called with every newly held item (outside the state lock).
+    on_hold: Mutex<Option<HoldHook>>,
+    /// Further narrows what selected sources hold: `(tag, url) -> hold?`.
+    filter: Mutex<Option<HoldFilter>>,
 }
+
+/// Decides per flow whether a selected source's flow is held: `(tag, url) -> hold?`.
+pub type HoldFilter = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// Notified of every newly held item (see [`Intercept::set_on_hold`]).
+pub type HoldHook = Arc<dyn Fn(&InterceptItem) + Send + Sync>;
 
 impl Intercept {
     pub(crate) fn new(tags: TagMap) -> Self {
@@ -302,6 +312,8 @@ impl Intercept {
                 seen: HashMap::new(),
             }),
             tags,
+            on_hold: Mutex::new(None),
+            filter: Mutex::new(None),
         }
     }
 
@@ -329,6 +341,17 @@ impl Intercept {
                 let _ = h.tx.send(Decision::Forward(None));
             }
         }
+    }
+
+    /// Installs (or clears) the hook told about every newly held item.
+    pub fn set_on_hold(&self, hook: Option<HoldHook>) {
+        *self.on_hold.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Installs (or clears) a per-flow filter on top of the source selection (e.g. hold only
+    /// in-scope URLs).
+    pub fn set_hold_filter(&self, filter: Option<HoldFilter>) {
+        *self.filter.lock().unwrap_or_else(|e| e.into_inner()) = filter;
     }
 
     /// How many items are held (without copying them).
@@ -425,6 +448,16 @@ impl Intercept {
                 return Verdict::Forward;
             }
         }
+        let filter = self
+            .filter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = filter
+            && !f(&tag, &flow.request.url.to_string())
+        {
+            return Verdict::Forward;
+        }
         // The operator edits plaintext; a flow forwarded unchanged gets its encoded body back.
         let mut encoded: Option<Encoded> = None;
         if phase == InterceptPhase::Response
@@ -452,7 +485,17 @@ impl Intercept {
             st.next_id += 1;
             let timeout_secs = st.cfg.timeout_secs;
             let item = new_item(id, tag, phase, flow, timeout_secs);
+            let notify = item.clone();
             st.held.insert(id, Held { item, tx });
+            drop(st);
+            let hook = self
+                .on_hold
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(h) = hook {
+                h(&notify);
+            }
             (id, timeout_secs)
         };
         // Removes the item when the flow is abandoned (client disconnect) or times out.

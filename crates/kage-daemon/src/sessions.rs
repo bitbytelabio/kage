@@ -1,0 +1,450 @@
+//! Sessions: sliding leases with a traffic tag, a scope view, settings and (with exec) Rhai
+//! state. Persisted in `_kaged/sessions.json` so a respawned daemon keeps ids and tags.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kage_view::{Handle, Kind};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::util::{now, rand_hex};
+
+/// Session settings an agent may change (`kage session set k=v`).
+pub(crate) const SETTINGS: &[(&str, &str)] = &[
+    (
+        "scope",
+        "list views: `in` (default) hides out-of-scope traffic, `all` shows it",
+    ),
+    (
+        "vault.reveal",
+        "`never` (default) or `always`: vault values unmasked in output",
+    ),
+    (
+        "captcha.max_solves",
+        "cap on 2Captcha solves for this session; empty = no cap",
+    ),
+    (
+        "browser.max_running",
+        "cap on browser profiles running at once when this session starts one; empty = no cap",
+    ),
+    (
+        "budget.requests",
+        "cap on requests sent by send/exec/jobs for this session; empty = no cap",
+    ),
+    (
+        "browser.max_running",
+        "cap on concurrently running browser profiles; empty = no cap",
+    ),
+];
+
+pub(crate) struct Session {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub parent: String,
+    pub tag: String,
+    pub ro: bool,
+    pub created_at: i64,
+    expires_at: AtomicI64,
+    pub settings: Mutex<BTreeMap<String, String>>,
+    /// Requests sent on behalf of this session (request budget).
+    pub sent: AtomicI64,
+    /// Persistent Rhai state of `kage exec`.
+    pub script: tokio::sync::Mutex<Option<kage_script::engine::SessionState>>,
+    /// Vault values this session sent through placeholders: `(value, masked)`, masked in its
+    /// views.
+    pub masked: Mutex<Vec<(String, String)>>,
+}
+
+impl Session {
+    pub(crate) fn handle(&self) -> String {
+        Handle::new(Kind::Session, &self.id).to_string()
+    }
+
+    pub(crate) fn expires_at(&self) -> i64 {
+        self.expires_at.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn setting(&self, k: &str) -> Option<String> {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(k)
+            .cloned()
+            .filter(|v| !v.is_empty())
+    }
+
+    /// The session's scope view (`in` unless set to `all`).
+    pub(crate) fn scope_view(&self) -> kage_proxy::ScopeFilter {
+        self.setting("scope")
+            .and_then(|s| kage_proxy::ScopeFilter::parse(&s))
+            .unwrap_or(kage_proxy::ScopeFilter::In)
+    }
+
+    pub(crate) fn to_rpc(&self, created: bool) -> kage_rpc::v1::Session {
+        kage_rpc::v1::Session {
+            handle: self.handle(),
+            id: self.id.clone(),
+            tag: self.tag.clone(),
+            key: self.key.clone(),
+            name: self.name.clone(),
+            parent: if self.parent.is_empty() {
+                String::new()
+            } else {
+                Handle::new(Kind::Session, &self.parent).to_string()
+            },
+            scope: self.scope_view().as_str().to_owned(),
+            created_at: self.created_at,
+            expires_at: self.expires_at(),
+            ro: self.ro,
+            created,
+            settings: self
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
+    fn persisted(&self) -> Persisted {
+        Persisted {
+            id: self.id.clone(),
+            key: self.key.clone(),
+            name: self.name.clone(),
+            parent: self.parent.clone(),
+            tag: self.tag.clone(),
+            ro: self.ro,
+            created_at: self.created_at,
+            expires_at: self.expires_at(),
+            settings: self
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
+    }
+
+    fn from_persisted(p: Persisted) -> Self {
+        Self {
+            id: p.id,
+            key: p.key,
+            name: p.name,
+            parent: p.parent,
+            tag: p.tag,
+            ro: p.ro,
+            created_at: p.created_at,
+            expires_at: AtomicI64::new(p.expires_at),
+            settings: Mutex::new(p.settings),
+            sent: AtomicI64::new(0),
+            script: tokio::sync::Mutex::new(None),
+            masked: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Remembers sent vault values for masking (at most 256, the longest first wins).
+    pub(crate) fn remember_secrets(&self, pairs: &[(String, String)]) {
+        let mut m = self.masked.lock().unwrap_or_else(|e| e.into_inner());
+        for (v, masked) in pairs {
+            if v.len() >= 4 && !m.iter().any(|(x, _)| x == v) {
+                m.push((v.clone(), masked.clone()));
+            }
+        }
+        m.sort_by_key(|x| std::cmp::Reverse(x.0.len()));
+        m.truncate(256);
+    }
+
+    /// `text` with every remembered secret replaced by its mask.
+    pub(crate) fn mask(&self, text: &str) -> String {
+        let m = self.masked.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = text.to_owned();
+        for (v, masked) in m.iter() {
+            if out.contains(v.as_str()) {
+                out = out.replace(v.as_str(), masked);
+            }
+        }
+        out
+    }
+
+    /// Whether vault values print unmasked (`vault.reveal=always`).
+    pub(crate) fn reveal_always(&self) -> bool {
+        self.setting("vault.reveal").as_deref() == Some("always")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Persisted {
+    id: String,
+    key: String,
+    name: String,
+    parent: String,
+    tag: String,
+    ro: bool,
+    created_at: i64,
+    expires_at: i64,
+    settings: BTreeMap<String, String>,
+}
+
+/// What `OpenSession` asks for.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct OpenReq {
+    pub key: String,
+    pub parent: String,
+    pub name: String,
+    pub scope: String,
+    pub ro: bool,
+    /// Return the live session of `key` instead of opening another.
+    pub reuse: bool,
+}
+
+pub(crate) struct Sessions {
+    map: Mutex<HashMap<String, Arc<Session>>>,
+    ttl: Duration,
+    file: PathBuf,
+}
+
+fn key_id(key: &str) -> String {
+    if let Ok(h) = Handle::id_of(key, Kind::Session)
+        && key.starts_with("kage://")
+    {
+        return h.id;
+    }
+    hex::encode(&Sha256::digest(key.as_bytes())[..4])
+}
+
+impl Sessions {
+    /// Loads the unexpired sessions of `file`.
+    pub(crate) fn load(file: PathBuf, ttl: Duration) -> Self {
+        let now = now();
+        let map = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<Persisted>>(&b).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.expires_at > now)
+            .map(|p| (p.id.clone(), Arc::new(Session::from_persisted(p))))
+            .collect();
+        Self {
+            map: Mutex::new(map),
+            ttl,
+            file,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Session>>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn save(&self) {
+        let list: Vec<Persisted> = self.lock().values().map(|s| s.persisted()).collect();
+        if let Ok(raw) = serde_json::to_vec(&list) {
+            let _ = kage_rpc::paths::write_atomic_0600(&self.file, &raw);
+        }
+    }
+
+    /// Finds a live session by handle, id or key.
+    pub(crate) fn resolve(&self, r: &str) -> Option<Arc<Session>> {
+        let r = r.trim();
+        if r.is_empty() {
+            return None;
+        }
+        let map = self.lock();
+        let id = Handle::id_of(r, Kind::Session)
+            .map(|h| h.id)
+            .unwrap_or_default();
+        if let Some(s) = map.get(&id) {
+            return Some(Arc::clone(s));
+        }
+        map.values().find(|s| s.key == r).cloned()
+    }
+
+    /// Opens a session; with `reuse`, returns the live session `key` names instead.
+    pub(crate) fn open(&self, req: OpenReq) -> Result<(Arc<Session>, bool), String> {
+        if req.reuse
+            && let Some(s) = self.resolve(&req.key)
+        {
+            self.touch(&s);
+            return Ok((s, false));
+        }
+        let parent = if req.parent.trim().is_empty() {
+            None
+        } else {
+            Some(
+                self.resolve(&req.parent)
+                    .ok_or_else(|| format!("parent session {} not found", req.parent))?,
+            )
+        };
+        let mut settings = parent
+            .as_ref()
+            .map(|p| p.settings.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_default();
+        if !req.scope.is_empty() {
+            if kage_proxy::ScopeFilter::parse(&req.scope).is_none() {
+                return Err(format!("invalid scope view {:?} (in|all)", req.scope));
+            }
+            settings.insert("scope".to_owned(), req.scope.clone());
+        }
+        let mut map = self.lock();
+        let (id, key) = match &parent {
+            None if !req.key.is_empty() => {
+                let mut id = key_id(&req.key);
+                if map.get(&id).is_some_and(|s| s.key != req.key) {
+                    id = rand_hex(4);
+                }
+                (id, req.key.clone())
+            }
+            _ => {
+                let id = rand_hex(4);
+                let key = if req.key.is_empty() {
+                    format!("kage://s/{id}")
+                } else {
+                    req.key.clone()
+                };
+                (id, key)
+            }
+        };
+        let now = now();
+        let s = Arc::new(Session {
+            tag: format!("agent-{id}"),
+            id: id.clone(),
+            key,
+            name: req.name,
+            parent: parent.map(|p| p.id.clone()).unwrap_or_default(),
+            ro: req.ro,
+            created_at: now,
+            expires_at: AtomicI64::new(now + self.ttl.as_secs() as i64),
+            settings: Mutex::new(settings),
+            sent: AtomicI64::new(0),
+            script: tokio::sync::Mutex::new(None),
+            masked: Mutex::new(Vec::new()),
+        });
+        map.insert(id, Arc::clone(&s));
+        drop(map);
+        self.save();
+        Ok((s, true))
+    }
+
+    /// Renews `s`'s lease.
+    pub(crate) fn touch(&self, s: &Session) {
+        s.expires_at
+            .store(now() + self.ttl.as_secs() as i64, Ordering::Relaxed);
+    }
+
+    /// Renews the lease of the session whose traffic tag is `tag` (proxied traffic).
+    pub(crate) fn touch_tag(&self, tag: &str) -> bool {
+        let Some(id) = tag.strip_prefix("agent-") else {
+            return false;
+        };
+        let s = self.lock().get(id).cloned();
+        match s {
+            Some(s) => {
+                self.touch(&s);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn close(&self, r: &str) -> Option<Arc<Session>> {
+        let s = self.resolve(r)?;
+        self.lock().remove(&s.id);
+        self.save();
+        Some(s)
+    }
+
+    /// Live sessions, oldest first.
+    pub(crate) fn live(&self) -> Vec<Arc<Session>> {
+        let now = now();
+        let mut v: Vec<_> = self
+            .lock()
+            .values()
+            .filter(|s| s.expires_at() > now)
+            .cloned()
+            .collect();
+        v.sort_by_key(|s| s.created_at);
+        v
+    }
+
+    /// Removes and returns expired sessions.
+    pub(crate) fn reap(&self) -> Vec<Arc<Session>> {
+        let now = now();
+        let mut map = self.lock();
+        let dead: Vec<String> = map
+            .values()
+            .filter(|s| s.expires_at() <= now)
+            .map(|s| s.id.clone())
+            .collect();
+        let out: Vec<_> = dead.iter().filter_map(|id| map.remove(id)).collect();
+        drop(map);
+        if !out.is_empty() {
+            self.save();
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("kaged-sess-{}-{}", std::process::id(), rand_hex(3)));
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("sessions.json")
+    }
+
+    #[test]
+    fn key_reuse_children_and_persistence() {
+        let f = tmp();
+        let ss = Sessions::load(f.clone(), Duration::from_secs(60));
+        let (a, created) = ss
+            .open(OpenReq {
+                key: "omp:123".into(),
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .unwrap();
+        assert!(created);
+        let (a2, created) = ss
+            .open(OpenReq {
+                key: "omp:123".into(),
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(a.id, a2.id);
+        assert_eq!(a.tag, format!("agent-{}", a.id));
+        let (c, _) = ss
+            .open(OpenReq {
+                parent: a.handle(),
+                scope: "all".into(),
+                ..OpenReq::default()
+            })
+            .unwrap();
+        assert_ne!(c.id, a.id);
+        assert_eq!(c.parent, a.id);
+        assert_eq!(c.scope_view(), kage_proxy::ScopeFilter::All);
+        // A reloaded registry keeps ids and tags.
+        let ss2 = Sessions::load(f, Duration::from_secs(60));
+        assert_eq!(ss2.resolve("omp:123").unwrap().tag, a.tag);
+        assert!(ss2.resolve(&c.handle()).is_some());
+        assert!(ss2.touch_tag(&c.tag));
+        // A handle whose session expired reopens with the same id.
+        let (h, created) = ss2
+            .open(OpenReq {
+                key: "kage://s/beef0001".into(),
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .unwrap();
+        assert!(created);
+        assert_eq!(h.id, "beef0001");
+    }
+}

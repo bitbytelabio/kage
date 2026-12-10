@@ -1,0 +1,22 @@
+//! Agent views of captured traffic, shared by the `kage` CLI, `kaged` and embedders.
+//!
+//! - [`text`]: clipping, `--grep` with context, `--range`, hard wrapping below omp's column
+//!   cap, untrusted fences and JSON pretty-printing.
+//! - [`redact`]: credential header redaction and the masked form of vault secrets.
+//! - [`handle`]: the `kage://` handle grammar.
+//! - [`exchange`]: the clipped text view of one exchange.
+
+#![forbid(unsafe_code)]
+
+pub mod exchange;
+pub mod handle;
+pub mod redact;
+pub mod text;
+
+pub use exchange::{ExchangeView, HeadersMode, Part, PartView, ViewOptions, render_exchange};
+pub use handle::{Handle, HandleError, Kind};
+pub use redact::{SECRET_SHOWN, mask_secret, redact_head, redact_value};
+pub use text::{
+    DEFAULT_CLIP, MAX_CLIP, WRAP_WIDTH, clip, fence, grep_lines, one_line, parse_range,
+    pretty_json, wrap,
+};

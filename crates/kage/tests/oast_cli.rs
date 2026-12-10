@@ -1,4 +1,4 @@
-//! `kage oast` connection policy and end-to-end polling against the mock server.
+//! `kage oast listen` (the standalone listener) connection policy and end-to-end polling against the mock server.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -9,7 +9,7 @@ use tokio::process::Command;
 
 fn kage() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kage"));
-    cmd.arg("oast")
+    cmd.args(["oast", "listen"])
         .env_remove("INTERACTSH_SERVER")
         .env_remove("INTERACTSH_TOKEN")
         .env_remove("HTTP_PROXY")
