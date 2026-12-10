@@ -91,8 +91,9 @@ fn os_release() -> String {
 
 #[cfg(target_os = "linux")]
 fn os_release() -> String {
-    // SAFETY: uname fills the struct it is given.
+    // SAFETY: utsname is plain C data, for which all-zero bytes are a valid value.
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: uname fills the struct it is given.
     if unsafe { libc::uname(&mut u) } != 0 {
         return "6.0.0".into();
     }

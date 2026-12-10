@@ -46,6 +46,12 @@ pub struct HostSpec {
     pub binary_subpath: Vec<String>,
 }
 
+// Only the hosts ShardX ships for (`host_spec`) build these: elsewhere they would be dead code.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+))]
 fn arc(key: &str, label: &str) -> Archive {
     Archive {
         key: key.into(),
@@ -53,11 +59,18 @@ fn arc(key: &str, label: &str) -> Archive {
     }
 }
 
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+))]
+fn p(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| s.to_string()).collect()
+}
+
 /// Archives + layout for the current host; errors on unsupported platforms.
 #[allow(clippy::needless_return)]
 pub fn host_spec() -> Result<HostSpec> {
-    let p = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         return Ok(HostSpec {

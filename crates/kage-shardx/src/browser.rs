@@ -453,6 +453,8 @@ impl Browser {
             // std drops the supplementary groups too when we are root and set none.
             cmd.uid(who.uid).gid(who.gid);
             #[cfg(target_os = "linux")]
+            // SAFETY: the closure runs between fork and exec and only makes one
+            // async-signal-safe syscall (prctl); it touches no shared state and allocates nothing.
             unsafe {
                 cmd.pre_exec(|| {
                     if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
