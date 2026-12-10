@@ -61,7 +61,8 @@ impl Stored {
     }
 }
 
-/// Stores a message (deduplicated by `ext_id`) and emits a `mail` event; returns its id when new.
+/// Stores a message (deduplicated by `ext_id`) and emits a `mail` event; returns its id when
+/// new, `None` when already stored, and the error when the insert failed.
 #[allow(clippy::too_many_arguments)]
 fn store(
     d: &Daemon,
@@ -75,7 +76,7 @@ fn store(
     links: &[String],
     raw: &str,
     flow: &str,
-) -> Option<i64> {
+) -> rusqlite::Result<Option<i64>> {
     // Header fields are target data printed outside fences: one line each.
     let (from, to, subject) = (
         kage_view::one_line(from, 300),
@@ -88,10 +89,9 @@ fn store(
         .execute(
             "INSERT OR IGNORE INTO mail_messages(box,ext_id,from_addr,to_addr,subject,text,codes,links,raw,flow,ts) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             params![box_id, ext_id, from, to, subject, text, serde_json::to_string(codes).unwrap_or_default(), serde_json::to_string(links).unwrap_or_default(), raw, flow, now()],
-        )
-        .ok()?;
+        )?;
     if n == 0 {
-        return None;
+        return Ok(None);
     }
     let id = c.last_insert_rowid();
     let session: String = c
@@ -108,7 +108,7 @@ fn store(
         &format!("{} from={} subject={:?} codes={} links={}", Handle::new(Kind::Mail, format!("{box_id}/{id}")), from, subject.chars().take(80).collect::<String>(), codes.len(), links.len()),
         json!({"box": box_id, "id": id, "from": from, "subject": subject, "codes": codes, "links": links.len()}),
     );
-    Some(id)
+    Ok(Some(id))
 }
 
 /// Routes an Interactsh SMTP hit on a mail probe into its mailbox.
@@ -137,7 +137,7 @@ pub(crate) fn ingest_oast_hit(d: &Daemon, h: &Hit) {
     } else {
         m.from.clone()
     };
-    store(
+    if let Err(e) = store(
         d,
         &box_id,
         &format!("oast:{}", h.id),
@@ -149,10 +149,12 @@ pub(crate) fn ingest_oast_hit(d: &Daemon, h: &Hit) {
         &m.links,
         raw,
         "smtp",
-    );
+    ) {
+        tracing::warn!("mail store: {e}");
+    }
 }
 
-fn store_fumi(d: &Daemon, m: &FumiMessage) {
+fn store_fumi(d: &Daemon, m: &FumiMessage) -> Result<(), CallError> {
     let to = m.envelope_to.to_ascii_lowercase();
     let box_id: String = d
         .state
@@ -196,7 +198,26 @@ fn store_fumi(d: &Daemon, m: &FumiMessage) {
         &links,
         "",
         &m.flow,
-    );
+    )
+    .map(drop)
+    .map_err(db_err)
+}
+
+/// Stores `msgs` in id order and stops at the first failure. Returns how many were stored, the
+/// highest id stored (the only safe ack point: acking moves a cursor) and the error, if any.
+fn store_batch(
+    mut msgs: Vec<FumiMessage>,
+    mut save: impl FnMut(&FumiMessage) -> Result<(), CallError>,
+) -> (usize, Option<i64>, Option<CallError>) {
+    msgs.sort_by_key(|m| m.id);
+    let mut last = None;
+    for (i, m) in msgs.iter().enumerate() {
+        if let Err(e) = save(m) {
+            return (i, last, Some(e));
+        }
+        last = Some(m.id);
+    }
+    (msgs.len(), last, None)
 }
 
 /// Pulls new fumi mail once. Read-only (own cursor, never DELETE) unless the server reports
@@ -233,17 +254,16 @@ pub(crate) async fn fetch_fumi(d: &Arc<Daemon>) -> Result<(usize, bool), CallErr
             .list(if v2 { None } else { Some(cursor) }, 100, None, None)
             .await
             .map_err(|e| CallError::runtime(e.to_string()))?;
+        let more = page.has_more;
         let d2 = Arc::clone(d);
-        let msgs = page.messages.clone();
-        tokio::task::spawn_blocking(move || {
-            for m in &msgs {
-                store_fumi(&d2, m);
-            }
+        // Only mail durably in `mail_messages` is acked: fumi never returns acked mail.
+        let (stored, last, err) = tokio::task::spawn_blocking(move || {
+            store_batch(page.messages, |m| store_fumi(&d2, m))
         })
         .await
         .map_err(|e| CallError::runtime(e.to_string()))?;
-        n += page.messages.len();
-        if let Some(last) = page.messages.iter().map(|m| m.id).max() {
+        n += stored;
+        if let Some(last) = last {
             cursor = cursor.max(last);
             d.state.kv_set("fumi.cursor", &cursor.to_string())?;
             if v2 {
@@ -252,7 +272,10 @@ pub(crate) async fn fetch_fumi(d: &Arc<Daemon>) -> Result<(usize, bool), CallErr
                     .map_err(|e| CallError::runtime(e.to_string()))?;
             }
         }
-        if !page.has_more {
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if !more {
             break;
         }
     }
@@ -539,7 +562,7 @@ async fn poll_imported(cx: &Cx, id: &str) -> Result<(), CallError> {
             } else {
                 m.from.clone()
             };
-            store(
+            if let Err(e) = store(
                 &d,
                 &id,
                 &format!(
@@ -557,7 +580,9 @@ async fn poll_imported(cx: &Cx, id: &str) -> Result<(), CallError> {
                 &m.links,
                 &i.raw_request,
                 "smtp",
-            );
+            ) {
+                tracing::warn!("mail store: {e}");
+            }
         }
     })
     .await
@@ -591,5 +616,39 @@ async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
         poll_imported(cx, id).await
     } else {
         super::oast::poll_and_emit(&cx.d).await.map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msgs(ids: &[i64]) -> Vec<FumiMessage> {
+        ids.iter()
+            .map(|&id| FumiMessage {
+                id,
+                ..FumiMessage::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_store_is_not_acked() {
+        let mut seen = Vec::new();
+        let (stored, last, err) = store_batch(msgs(&[7, 5, 6]), |m| {
+            seen.push(m.id);
+            if m.id == 6 {
+                Err(CallError::runtime("disk full"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!((stored, last), (1, Some(5)));
+        assert!(err.is_some());
+        assert_eq!(seen, [5, 6]);
+
+        let (stored, last, err) = store_batch(msgs(&[7, 5, 6]), |_| Ok(()));
+        assert_eq!((stored, last), (3, Some(7)));
+        assert!(err.is_none());
     }
 }
