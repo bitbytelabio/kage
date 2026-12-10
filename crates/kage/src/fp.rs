@@ -160,6 +160,16 @@ async fn send(profile: &str, http: &str, insecure: bool, url: &str) -> CliResult
     if addrs.is_empty() {
         return Err(format!("DNS resolution returned no addresses for {host}").into());
     }
+    let policy = if insecure {
+        kage_engine::UpstreamTlsPolicy::insecure()
+    } else {
+        kage_engine::UpstreamTlsPolicy::new(true, Vec::new(), Vec::new())
+    };
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     let req = http::Request::get(uri.clone())
         .header(http::header::USER_AGENT, &ua)
         .header(http::header::ACCEPT, "*/*")
@@ -169,9 +179,10 @@ async fn send(profile: &str, http: &str, insecure: bool, url: &str) -> CliResult
             &fp,
             addrs,
             &host,
+            &target,
             req,
             MAX_BODY,
-            insecure,
+            &policy,
             remaining(),
         )
         .await?;
@@ -185,7 +196,7 @@ async fn send(profile: &str, http: &str, insecure: bool, url: &str) -> CliResult
         .map_err(|_| "TCP connect timed out")??;
     let (io, alpn) = tokio::time::timeout(
         remaining(),
-        kage_engine::connect_fingerprinted_tls(Box::new(tcp), &fp, &host, insecure),
+        kage_engine::connect_fingerprinted_tls(Box::new(tcp), &fp, &host, &policy),
     )
     .await
     .map_err(|_| "TLS handshake timed out")??;

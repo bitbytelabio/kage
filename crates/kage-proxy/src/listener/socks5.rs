@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
-use tracing::error;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tracing::{debug, error};
 
 use crate::error::{Error, Result};
 use base64::Engine as _;
@@ -24,7 +24,8 @@ use crate::net::{
     system_udp4_resolver,
 };
 use crate::pace::{GovernedDialError, PACE_WAIT_MAX, Pacer, addr_host_key, governed_dial};
-use crate::store::{BLOB_PREVIEW, Traffic, is_loopback_addr, join_host_port};
+use crate::store::{BLOB_PREVIEW, Traffic, is_loopback_addr};
+use kage_scope::join_host_port;
 
 pub const DEFAULT_SOCKS5_ADDR: &str = "127.0.0.1:1080";
 pub const DEFAULT_SOCKS5_MAX_CONCURRENT: usize = 64;
@@ -38,6 +39,8 @@ pub const DEFAULT_SOCKS5_UDP_MAX_DATAGRAMS: usize = 1000;
 pub const DEFAULT_SOCKS5_UDP_MAX_BYTES: i64 = 4 * 1024 * 1024;
 pub const DEFAULT_SOCKS5_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE: usize = 65535;
+/// Connections still in the SOCKS5 handshake at once; more are closed at accept.
+const MAX_PENDING_SOCKS5_HANDSHAKES: usize = 256;
 pub(crate) const SOCKS5_VERSION: u8 = 0x05;
 pub(crate) const SOCKS5_AUTH_NONE: u8 = 0x00;
 pub(crate) const SOCKS5_AUTH_USER_PASS: u8 = 0x02;
@@ -184,6 +187,8 @@ pub(crate) struct Socks5Server {
     pub(crate) cfg: Socks5Config,
     pub(crate) bound_addr: SocketAddr,
     pub(crate) sem: Arc<Semaphore>,
+    /// Bounds connections still negotiating (auth and request).
+    pub(crate) hs_sem: Arc<Semaphore>,
     pub(crate) stop_tx: watch::Sender<bool>,
     pub(crate) stopped: AtomicBool,
 }
@@ -240,6 +245,7 @@ impl Traffic {
             sem: Arc::new(Semaphore::new(
                 cfg.max_concurrent.min(Semaphore::MAX_PERMITS),
             )),
+            hs_sem: Arc::new(Semaphore::new(MAX_PENDING_SOCKS5_HANDSHAKES)),
             stop_tx,
             stopped: AtomicBool::new(false),
             cfg,
@@ -303,19 +309,33 @@ async fn serve_socks5(srv: Arc<Socks5Server>, listener: TcpListener) {
                         continue;
                     }
                 };
+                let Ok(hs_permit) = Arc::clone(&srv.hs_sem).try_acquire_owned() else {
+                    debug!(%remote, "[traffic/socks5] too many pending handshakes, closed");
+                    continue;
+                };
                 let srv_conn = Arc::clone(&srv);
                 tokio::spawn(async move {
-                    handle_socks5_conn(srv_conn, stream, remote).await;
+                    handle_socks5_conn(srv_conn, stream, remote, hs_permit).await;
                 });
             }
         }
     }
 }
 
-async fn handle_socks5_conn(srv: Arc<Socks5Server>, mut client: TcpStream, remote: SocketAddr) {
-    let hs_timeout = srv.cfg.handshake_timeout;
-    let auth_res = tokio::time::timeout(
-        hs_timeout,
+/// `hs_permit` is held until the request is read: one deadline covers auth and request.
+async fn handle_socks5_conn(
+    srv: Arc<Socks5Server>,
+    mut client: TcpStream,
+    remote: SocketAddr,
+    hs_permit: OwnedSemaphorePermit,
+) {
+    let now = tokio::time::Instant::now();
+    // A huge timeout means "no limit" rather than an overflow.
+    let hs_deadline = now
+        .checked_add(srv.cfg.handshake_timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(365 * 86_400));
+    let auth_res = tokio::time::timeout_at(
+        hs_deadline,
         negotiate_auth(&mut client, remote, srv.pacer.pace_user()),
     )
     .await;
@@ -327,11 +347,12 @@ async fn handle_socks5_conn(srv: Arc<Socks5Server>, mut client: TcpStream, remot
         return;
     };
 
-    let req_res = tokio::time::timeout(
-        hs_timeout,
+    let req_res = tokio::time::timeout_at(
+        hs_deadline,
         read_socks5_request(&mut client, srv.cfg.enable_udp),
     )
     .await;
+    drop(hs_permit);
     let Ok((cmd, atyp, host, port, rep)) = req_res else {
         return;
     };

@@ -123,7 +123,7 @@ fn from_history(cx: &Cx, a: &Args<'_>, ex: &Extract) -> Result<(Vec<String>, usi
             Vec::new()
         } else {
             cx.d.traffic
-                .read_body(id, BodySide::Resp, true, 0, 0)
+                .read_body(id, BodySide::Resp, true, 0, 1 << 20)
                 .map(|b| b.data)
                 .unwrap_or_default()
         };
@@ -188,7 +188,7 @@ pub(crate) fn start_job(cx: &Cx, v: &Value) -> Result<Value, CallError> {
     let count = a.i64_or("count", DEFAULT_COUNT)?.clamp(1, MAX_COUNT);
     let workers = usize::try_from(a.i64_or("concurrency", 4)?.clamp(1, 32)).unwrap_or(4);
     let persona = a.str("persona");
-    let rate = a.get("rps").and_then(Value::as_f64);
+    let rate = Some(super::jobs::rps(cx, &a)?);
     let (id, live) = cx.d.jobs.create(
         &cx.d.state,
         "sequencer",

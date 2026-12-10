@@ -43,7 +43,7 @@ pub use export::spec::{
     SpecImportResult, spec_targets,
 };
 pub use intercept::{
-    HoldCtx, HoldFilter, HoldHook, Intercept, InterceptConfig, InterceptEdit, InterceptError,
+    Hold, HoldCtx, HoldFilter, HoldHook, Intercept, InterceptConfig, InterceptEdit, InterceptError,
     InterceptItem, InterceptPhase, InterceptSource, item_url,
 };
 pub use kage_engine::{
@@ -79,8 +79,9 @@ pub use net::{
 pub use net_rules::UpstreamRoute;
 pub use pace::{NoopPacer, PACE_WAIT_MAX, PaceGuard, Pacer};
 pub use repeater::{
-    FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroGate,
-    REPLAY_NONCE_HEADER, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, ReplayResult,
+    FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroExpand,
+    MacroGate, REPLAY_NONCE_HEADER, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest,
+    ReplayResult,
 };
 pub use rewrite::flow::{RewriteStats, RewriteTraceRow, SnapTable};
 pub use rewrite::hooks::{

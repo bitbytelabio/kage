@@ -47,10 +47,7 @@ impl HostList {
 
     /// Whether `target` (`host:port`, `host`, or an absolute URL) matches.
     pub(crate) fn matches(&self, target: &str) -> bool {
-        if target.contains("://") {
-            return self.rules.url_in(target);
-        }
-        self.rules.url_in(&format!("https://{target}/"))
+        self.rules.target_in(target)
     }
 }
 
@@ -135,6 +132,23 @@ impl Traffic {
         Ok(())
     }
 
+    /// The upstream proxy for a direct send to `target` (`host:port` or a URL): the first
+    /// matching route (`direct`: none), else the global upstream.
+    pub fn upstream_for(&self, target: &str) -> Option<url::Url> {
+        if let Some(route) = self
+            .net
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .route(target)
+        {
+            return route;
+        }
+        self.upstream
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Replaces the upstream TLS policy (verification, extra CAs, client certificates).
     pub fn set_upstream_tls(&self, policy: kage_engine::UpstreamTlsPolicy) {
         self.proxy.set_upstream_tls(policy);
@@ -202,6 +216,22 @@ mod tests {
     }
 
     #[test]
+    fn rules_keep_scheme_ports_and_ipv6_targets() {
+        let n = NetRules {
+            passthrough: list(&["http://foo.test"]),
+            ..NetRules::default()
+        };
+        assert!(!n.mitm_allowed("foo.test:80"));
+        assert!(n.mitm_allowed("foo.test:443"));
+        let n = NetRules {
+            passthrough: list(&["::1"]),
+            ..NetRules::default()
+        };
+        assert!(!n.mitm_allowed("[::1]:443"));
+        assert!(n.mitm_allowed("[::2]:443"));
+    }
+
+    #[test]
     fn routes_first_match_and_direct() {
         let n = NetRules {
             routes: vec![
@@ -225,5 +255,24 @@ mod tests {
             Some("socks5h")
         );
         assert_eq!(n.route("example.com:80"), None);
+    }
+
+    #[test]
+    fn passthrough_replays_are_not_recorded() {
+        let dir = std::env::temp_dir().join(format!("kage-netrules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        tr.set_tls_passthrough(&["pass.test".to_owned()], &[])
+            .expect("rules");
+        // No nonce is registered (or waited for) for a tunneled host.
+        assert!(!tr.replay_recorded("https", "pass.test:443"));
+        assert!(tr.replay_recorded("https", "other.test:443"));
+        assert!(
+            tr.replay_recorded("http", "pass.test:80"),
+            "plain http is always seen"
+        );
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

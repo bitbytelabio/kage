@@ -509,25 +509,19 @@ impl Vault {
             .clone()
             .unwrap_or_else(|| Sha256::digest(p.rp_id.as_bytes()).to_vec());
         let flags = c.flags.unwrap_or_else(|| default_flags(p));
-        let (count, stored) = match (p.sign_count, c.counter.unwrap_or(Counter::Add(1))) {
-            (None, Counter::Set(n)) => (n, Some(n)),
-            (None, _) => (0, None),
-            (Some(n), Counter::Add(k)) => (n.saturating_add(k), Some(n.saturating_add(k))),
-            (Some(n), Counter::Keep) => (n, Some(n)),
-            (Some(_), Counter::Set(n)) => (n, Some(n)),
-        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        // The stored counter moves first, atomically: two signs never share a count, and a
+        // stale `p` cannot roll it back. A counterless credential signs with 0.
+        let count = self
+            .passkey_count(p.id, c.counter.unwrap_or(Counter::Add(1)), now)?
+            .unwrap_or(0);
         let ad = auth_data(&rp_hash, flags, count, None, None);
         let mut msg = ad.clone();
         msg.extend_from_slice(&Sha256::digest(cd.as_bytes()));
         let sig = sign_raw(alg, &p.private_key_pkcs8, &msg)?;
-        let mut updated = p.clone();
-        updated.sign_count = stored;
-        updated.last_used = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64),
-        );
-        let updated = self.passkey_update(&updated)?;
+        let updated = self.passkey_get(p.id)?;
         let uh = c
             .user_handle
             .clone()

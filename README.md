@@ -68,10 +68,9 @@ kage ls --host example.com --method GET --status 2xx --limit 20
 kage show 1796880000-0000002a --part resp --grep token
 kage send 1796880000-0000002a --set-header 'X-Test: 1' --diff 1796880000-0000002a
 
-# Export or import HAR 1.2 (standalone, or through the daemon with every history filter).
-kage har export --out traffic.har
-kage har import traffic.har
+# Export or import HAR 1.2 (every history filter applies to the export).
 kage export har example.har --host example.com --status 2xx
+kage import har traffic.har
 kage export snippet 1796880000-0000002a --format python
 
 # API descriptions become request-only exchanges, ready for repeater, intruder and scans.
@@ -162,26 +161,24 @@ Run kage under another uid than `<uid>`, or its own upstream datagrams are diver
 
 ```sh
 # gRPC: list services through reflection, print a method's proto, call it.
-kage grpc https://api.example.com list
-kage grpc https://api.example.com describe acme.v1.Orders/GetOrder
-kage grpc https://api.example.com call acme.v1.Orders/GetOrder --json '{"orderId": "2"}'
+kage grpc ls https://api.example.com
+kage grpc describe acme.v1.Orders/GetOrder --endpoint https://api.example.com
+kage grpc call https://api.example.com acme.v1.Orders/GetOrder --message '{"orderId": "2"}'
 # Without reflection: schema-less JSON keyed by field number, here over gRPC-Web.
-kage grpc https://api.example.com --wire grpc-web call acme.v1.Orders/GetOrder --raw --json '{"1": "2"}'
+kage grpc call https://api.example.com acme.v1.Orders/GetOrder --wire grpc-web --raw --message '{"1": "2"}'
+# Decode a captured body, typed with a descriptor set from the project.
+kage grpc decode --base64 AAAAAAQKAmhp --descriptor-set api.pb --message-type acme.v1.Order
 
-# GraphQL: introspection, engine fingerprint, schema recovery from field suggestions.
-kage graphql https://api.example.com/graphql introspect
-kage graphql https://api.example.com/graphql fingerprint
-kage graphql https://api.example.com/graphql recover --wordlist words.txt
+# GraphQL: introspection (--import adds every operation to history), engine fingerprint,
+# schema recovery from field suggestions.
+kage graphql introspect https://api.example.com/graphql --import
+kage graphql fingerprint https://api.example.com/graphql
+kage graphql recover https://api.example.com/graphql --wordlist words.txt
 ```
 
-Both print JSON; an error prints `{"error": ...}` and exits with status 1. Recovery sends only documents that fail validation, so no resolver runs. These standalone tools bypass the daemon; the registry functions `graphql.query`, `graphql.introspect` (with `import`), `graphql.fingerprint`, `grpc.ls` and `grpc.call` send through it instead, so scope enforcement, the pacer and the request budget apply and the traffic is recorded (origin `api`):
+Every request goes through kaged as the session: scope enforcement, the pacer and the request budget apply and the traffic is recorded (origin `api`). Recovery sends only documents that fail validation, so no resolver runs. Schema files and wordlists are read from inside the project.
 
-```sh
-kage call graphql.introspect '{"url": "https://api.example.com/graphql", "import": true}'
-kage call grpc.call '{"endpoint": "https://api.example.com", "method": "acme.v1.Orders/GetOrder", "message": {"orderId": "2"}}'
-```
-
-For the examples above, add `./target/release/` before `kage` or put the binary on your `PATH`. Run `kage proxy --help`, `kage oast listen --help`, `kage intruder --help`, `kage grpc --help` or `kage graphql --help` for the available options.
+For the examples above, add `./target/release/` before `kage` or put the binary on your `PATH`. Run `kage proxy --help`, `kage oast listen --help`, `kage grpc --help` or `kage graphql --help` for the available options.
 
 ## Browser fingerprint
 

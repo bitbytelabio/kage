@@ -163,18 +163,13 @@ impl Session {
     /// `text` with every remembered secret replaced by its mask.
     pub(crate) fn mask(&self, text: &str) -> String {
         let m = self.masked.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = text.to_owned();
-        for (v, masked) in m.iter() {
-            if out.contains(v.as_str()) {
-                out = out.replace(v.as_str(), masked);
-            }
-        }
-        out
+        crate::daemon::mask_text(text, &m)
     }
 
-    /// Whether vault values print unmasked (`vault.reveal=always`).
+    /// Whether vault values print unmasked (`vault.reveal=always`); never in a read-only
+    /// session.
     pub(crate) fn reveal_always(&self) -> bool {
-        self.setting("vault.reveal").as_deref() == Some("always")
+        !self.ro && self.setting("vault.reveal").as_deref() == Some("always")
     }
 }
 
@@ -269,6 +264,12 @@ impl Sessions {
         if req.reuse
             && let Some(s) = self.resolve(&req.key)
         {
+            if req.ro && !s.ro {
+                return Err(format!(
+                    "session {} is writable: a read-only open cannot reuse it",
+                    s.handle()
+                ));
+            }
             self.touch(&s);
             return Ok((s, false));
         }
@@ -289,6 +290,11 @@ impl Sessions {
                 return Err(format!("invalid scope view {:?} (in|all)", req.scope));
             }
             settings.insert("scope".to_owned(), req.scope.clone());
+        }
+        // A child of a read-only session is read-only and never inherits a reveal setting.
+        let ro = req.ro || parent.as_ref().is_some_and(|p| p.ro);
+        if ro {
+            settings.remove("vault.reveal");
         }
         let mut map = self.lock();
         let (id, key) = match &parent {
@@ -316,7 +322,7 @@ impl Sessions {
             key,
             name: req.name,
             parent: parent.map(|p| p.id.clone()).unwrap_or_default(),
-            ro: req.ro,
+            ro,
             created_at: now,
             expires_at: AtomicI64::new(now + self.ttl.as_secs() as i64),
             settings: Mutex::new(settings),
@@ -446,5 +452,50 @@ mod tests {
             .unwrap();
         assert!(created);
         assert_eq!(h.id, "beef0001");
+    }
+
+    #[test]
+    fn read_only_parent_makes_a_read_only_child_without_reveal() {
+        let ss = Sessions::load(tmp(), Duration::from_secs(60));
+        let (p, _) = ss
+            .open(OpenReq {
+                ro: true,
+                ..OpenReq::default()
+            })
+            .expect("parent");
+        p.settings
+            .lock()
+            .expect("settings")
+            .insert("vault.reveal".to_owned(), "always".to_owned());
+        assert!(!p.reveal_always(), "a read-only session never reveals");
+        let (c, _) = ss
+            .open(OpenReq {
+                parent: p.id.clone(),
+                ..OpenReq::default()
+            })
+            .expect("child");
+        assert!(c.ro, "a child of a read-only session is read-only");
+        assert!(!c.reveal_always());
+        assert!(c.setting("vault.reveal").is_none());
+    }
+
+    #[test]
+    fn read_only_open_cannot_reuse_a_writable_session() {
+        let ss = Sessions::load(tmp(), Duration::from_secs(60));
+        ss.open(OpenReq {
+            key: "k".to_owned(),
+            ..OpenReq::default()
+        })
+        .expect("writable");
+        let res = ss.open(OpenReq {
+            key: "k".to_owned(),
+            ro: true,
+            reuse: true,
+            ..OpenReq::default()
+        });
+        let Err(err) = res else {
+            panic!("a read-only open reused a writable session");
+        };
+        assert!(err.contains("cannot reuse"), "{err}");
     }
 }

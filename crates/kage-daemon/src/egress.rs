@@ -1,11 +1,16 @@
 //! Opt-in agent egress enforcement (`scope.enforce`, or the session setting
 //! `scope.enforce=on|off`): agent sends, jobs and macros to targets outside the scope view, or
 //! to names that resolve to non-public addresses (cloud metadata, loopback, RFC 1918…) the
-//! scope does not include, are refused before any connection. Proxied client traffic is never
-//! blocked; the scope otherwise stays a view.
+//! scope does not include, are refused before any connection.
+//!
+//! The capture proxy stays transparent (DR-1 in `docs/decisions.md`): proxied client traffic is
+//! never gated. Agent entry points that reach the proxy (`browser.open`, `icpt.fwd` URL edits,
+//! `rewrite.add` targets, `ws.send`) call [`check`] / [`check_origin`] at the call site, and the
+//! OAST server is checked as infrastructure by [`check_infra`] (DR-2).
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kage_scope::{BoxFuture, GateError, Route, ScopeGate, ScopeRules};
 use kage_script::CallError;
@@ -30,37 +35,48 @@ fn blocked(msg: String) -> CallError {
     )
 }
 
-/// Whether `host:port` (no scheme) is in scope for either scheme.
-fn target_in(rules: &ScopeRules, host: &str, port: u16) -> bool {
-    let h = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
-    rules.url_in(&format!("https://{h}:{port}/")) || rules.url_in(&format!("http://{h}:{port}/"))
+/// How long a name may take to resolve before the check fails closed.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const NO_INCLUDES: &str = "scope enforcement is on but the scope has no include rules";
+
+/// Whether a connection to `host:port` (no scheme; IPv6 bare or bracketed) may carry in-scope
+/// traffic. Path rules are left to the URL check.
+fn authority_ok(rules: &ScopeRules, host: &str, port: u16) -> bool {
+    let bare = host.trim_matches(|c| c == '[' || c == ']');
+    rules.authority_in(bare, port)
+}
+
+/// Resolves `host` (an IP literal is taken as is), failing closed after [`RESOLVE_TIMEOUT`].
+async fn resolve(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+    let bare = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    let addrs = tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host((bare, port)))
+        .await
+        .map_err(|_| format!("resolve {bare}: timed out"))?
+        .map_err(|e| format!("resolve {bare}: {e}"))?;
+    Ok(addrs.map(|a| a.ip()).collect())
 }
 
 /// The addresses `host:port` may be dialed at: refused when out of scope, or when it resolves to
 /// a non-public address the scope does not include.
 async fn allowed(rules: &ScopeRules, host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
     if !rules.has_includes() {
-        return Err("scope enforcement is on but the scope has no include rules".to_owned());
+        return Err(NO_INCLUDES.to_owned());
     }
-    if !target_in(rules, host, port) {
+    if !authority_ok(rules, host, port) {
         return Err(format!("{host}:{port} is out of scope"));
     }
     let bare = host.trim_matches(|c| c == '[' || c == ']');
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        return Ok(vec![ip]);
+    let addrs = resolve(host, port).await?;
+    if bare.parse::<IpAddr>().is_ok() {
+        return Ok(addrs);
     }
-    let addrs: Vec<IpAddr> = tokio::net::lookup_host((bare, port))
-        .await
-        .map_err(|e| format!("resolve {bare}: {e}"))?
-        .map(|a| a.ip())
-        .collect();
     let mut out = Vec::with_capacity(addrs.len());
     for ip in addrs {
-        if kage_scope::is_non_public_addr(Some(ip)) && !target_in(rules, &ip.to_string(), port) {
+        if kage_scope::is_non_public_addr(Some(ip)) && !authority_ok(rules, &ip.to_string(), port) {
             return Err(format!(
                 "{bare} resolves to {ip}, a non-public address outside the scope"
             ));
@@ -80,13 +96,58 @@ pub(crate) async fn check(cx: &Cx, url: &str) -> Result<(), CallError> {
         return Ok(());
     }
     let u = url::Url::parse(url).map_err(|e| CallError::usage(format!("url {url:?}: {e}")))?;
-    let host = u.host_str().unwrap_or_default().to_owned();
-    let port = u.port_or_known_default().unwrap_or(443);
     let rules = cx.d.scope.rules();
+    if !rules.has_includes() {
+        return Err(blocked(NO_INCLUDES.to_owned()));
+    }
+    // The WHATWG-normalised form, so the scope sees what the client will send.
+    if !rules.url_in(u.as_str()) {
+        return Err(blocked(format!("{u} is out of scope")));
+    }
+    let (host, port) = host_port(&u);
     allowed(&rules, &host, port)
         .await
         .map(drop)
         .map_err(blocked)
+}
+
+fn host_port(u: &url::Url) -> (String, u16) {
+    let host = u.host_str().unwrap_or_default().to_owned();
+    (host, u.port_or_known_default().unwrap_or(443))
+}
+
+/// Like [`check`] at the authority level only (no path): for targets that receive many paths,
+/// such as a `map_remote` / `set_target` origin.
+pub(crate) async fn check_origin(cx: &Cx, url: &str) -> Result<(), CallError> {
+    if !enforced(&cx.d, &cx.s) {
+        return Ok(());
+    }
+    let u = url::Url::parse(url).map_err(|e| CallError::usage(format!("url {url:?}: {e}")))?;
+    let (host, port) = host_port(&u);
+    allowed(&cx.d.scope.rules(), &host, port)
+        .await
+        .map(drop)
+        .map_err(blocked)
+}
+
+/// Checks operator infrastructure (the OAST server, DR-2): it need not be in scope, but with
+/// enforcement on it is refused when it resolves to a non-public address outside the scope.
+pub(crate) async fn check_infra(cx: &Cx, url: &str) -> Result<(), CallError> {
+    if !enforced(&cx.d, &cx.s) {
+        return Ok(());
+    }
+    let u = url::Url::parse(url).map_err(|e| CallError::usage(format!("url {url:?}: {e}")))?;
+    let (host, port) = host_port(&u);
+    let rules = cx.d.scope.rules();
+    for ip in resolve(&host, port).await.map_err(blocked)? {
+        if kage_scope::is_non_public_addr(Some(ip)) && !authority_ok(&rules, &ip.to_string(), port)
+        {
+            return Err(blocked(format!(
+                "{host} resolves to {ip}, a non-public address outside the scope"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A dial gate for jobs of an enforced session: every connection is checked and pinned to the
@@ -173,5 +234,12 @@ mod tests {
             allowed(&with_lo, "localhost", 80).await.is_ok(),
             "loopback explicitly in scope"
         );
+    }
+
+    #[tokio::test]
+    async fn url_prefix_includes_allow_their_origin() {
+        let r = rules(&["https://127.0.0.1/api/"]);
+        assert!(allowed(&r, "127.0.0.1", 443).await.is_ok());
+        assert!(allowed(&r, "127.0.0.1", 80).await.is_err());
     }
 }

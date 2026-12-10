@@ -2,11 +2,14 @@
 
 use std::time::Duration;
 
-use kage_oast::{Config, Deployment, Endpoint, PollBatch, Session, is_known_public_server};
+use kage_oast::{
+    Config, Deployment, Endpoint, PUBLIC_POOL, PollBatch, Session, is_known_public_server,
+};
 
 #[derive(clap::Args)]
 pub(crate) struct OastArgs {
-    /// Interactsh server: host (https implied) or http(s)://host[:port]. No default.
+    /// Interactsh server: host (https implied) or http(s)://host[:port]. Without it,
+    /// --allow-public-server uses the public pool (oast.pro, oast.live, …).
     #[arg(long, env = "INTERACTSH_SERVER")]
     server: Option<String>,
     /// Token sent as the Authorization header.
@@ -39,15 +42,32 @@ fn parse_deployment(s: &str) -> Result<Deployment, String> {
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Resolves the endpoint and refuses public servers without the per-run opt-in,
-/// before any connection is made.
-fn checked_config(args: &OastArgs) -> Result<Config, String> {
-    let server = args
+/// The servers to try, in order: `--server` alone, else (with `--allow-public-server`) the
+/// public pool. Public servers are refused without the per-run opt-in, before any connection.
+fn checked_configs(args: &OastArgs) -> Result<Vec<Config>, String> {
+    let proxy = args.proxy.clone().filter(|p| !p.trim().is_empty());
+    let Some(server) = args
         .server
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("no server: pass --server <host> (there is no default server)")?;
+    else {
+        if !args.allow_public_server {
+            return Err(format!(
+                "no --server: pass a self-hosted server, or --allow-public-server to use the public pool ({})",
+                PUBLIC_POOL.join(", ")
+            ));
+        }
+        // The token belongs to a self-hosted server: never sent to the public pool.
+        return Ok(PUBLIC_POOL
+            .iter()
+            .map(|h| {
+                let mut cfg = Config::new(*h);
+                cfg.proxy.clone_from(&proxy);
+                cfg
+            })
+            .collect());
+    };
     let endpoint = Endpoint::parse(server).map_err(|e| e.to_string())?;
     let public = args.deployment == Deployment::Public || is_known_public_server(&endpoint.host);
     if public && !args.allow_public_server {
@@ -59,13 +79,25 @@ fn checked_config(args: &OastArgs) -> Result<Config, String> {
     }
     let mut cfg = Config::new(server);
     cfg.token = args.token.clone().filter(|t| !t.trim().is_empty());
-    cfg.proxy = args.proxy.clone().filter(|p| !p.trim().is_empty());
-    Ok(cfg)
+    cfg.proxy = proxy;
+    Ok(vec![cfg])
+}
+
+/// Registers on the first server that accepts.
+async fn register(cfgs: &[Config]) -> Result<Session, Box<dyn std::error::Error>> {
+    let mut last: Option<kage_oast::Error> = None;
+    for cfg in cfgs {
+        match Session::register(cfg).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.map_or_else(|| "no server to try".into(), Into::into))
 }
 
 pub(crate) async fn run(args: OastArgs) -> CliResult {
-    let cfg = checked_config(&args)?;
-    let session = Session::register(&cfg).await?;
+    let cfgs = checked_configs(&args)?;
+    let session = register(&cfgs).await?;
     let probe = session.next_probe()?;
     if args.json {
         println!(

@@ -32,7 +32,7 @@ pub(crate) async fn oast_probes(cx: &Cx, texts: &[&str]) -> Result<Probes, CallE
             }
             let label = c.get(1).map_or("", |m| m.as_str()).to_owned();
             let token = token(cx).await;
-            let (nonce, domain) = cx.d.oast.probe(&label, &cx.s.id, "probe", token).await?;
+            let (nonce, domain) = cx.d.oast.probe(cx, &label, "probe", token).await?;
             p.made.push((ph, nonce, domain));
         }
     }
@@ -41,7 +41,12 @@ pub(crate) async fn oast_probes(cx: &Cx, texts: &[&str]) -> Result<Probes, CallE
 
 /// The Interactsh token: vault secret `oast.token`, else `INTERACTSH_TOKEN`.
 pub(crate) async fn token(cx: &Cx) -> Option<String> {
-    let v = std::sync::Arc::clone(&cx.d.vault);
+    token_of(&cx.d).await
+}
+
+/// [`token`] without a session (the background poll loop).
+pub(crate) async fn token_of(d: &crate::daemon::Daemon) -> Option<String> {
+    let v = std::sync::Arc::clone(&d.vault);
     let from_vault =
         tokio::task::spawn_blocking(move || v.secret_get(None, None, "oast.token").ok())
             .await

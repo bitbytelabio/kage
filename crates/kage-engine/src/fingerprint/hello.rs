@@ -417,23 +417,10 @@ pub(crate) async fn read_client_hello<R: AsyncRead + Unpin>(io: &mut R) -> io::R
 /// Concatenated handshake payload of the leading handshake records, truncated to the first
 /// handshake message.
 fn handshake_message(records: &[u8]) -> Option<Vec<u8>> {
-    let mut msg = Vec::with_capacity(records.len());
-    let mut r = Reader(records);
-    while r.0.len() >= 5 {
-        if r.u8()? != 0x16 {
-            break;
-        }
-        r.take(2)?;
-        msg.extend_from_slice(r.vec16()?);
+    match crate::detect::scan_client_hello(records) {
+        crate::detect::HelloScan::Hello(msg) => Some(msg),
+        crate::detect::HelloScan::Incomplete | crate::detect::HelloScan::NotTls => None,
     }
-    if msg.len() < 4 {
-        return None;
-    }
-    let total = 4 + u24(&msg[1..4]);
-    (msg.len() >= total).then(|| {
-        msg.truncate(total);
-        msg
-    })
 }
 
 /// First `n` bytes of the handshake payload carried by complete records in `records`.

@@ -2,6 +2,7 @@
 //! `smart_decode` finds one.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::sync::LazyLock;
 
 use base64::Engine as _;
@@ -113,7 +114,33 @@ struct Step {
     args: Array,
 }
 
+thread_local! {
+    /// Set while a recipe runs on this thread.
+    static IN_RECIPE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks a running recipe; cleared on drop, so an error clears it too.
+struct RecipeGuard;
+
+impl RecipeGuard {
+    /// Fails when a recipe is already running: a step that runs a recipe (directly or through
+    /// a script function) would nest without bound.
+    fn enter(func: &str) -> Fallible<Self> {
+        if IN_RECIPE.with(|f| f.replace(true)) {
+            return Err(format!("{func}: recipes cannot nest").into());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for RecipeGuard {
+    fn drop(&mut self) {
+        IN_RECIPE.with(|f| f.set(false));
+    }
+}
+
 fn bake(ctx: NativeCallContext, data: Dynamic, recipe: Array) -> Fallible<Dynamic> {
+    let _guard = RecipeGuard::enter("bake")?;
     let mut value = data;
     for step in parse_recipe(recipe, "bake")? {
         value = call_step(&ctx, "bake", step.n, &step.name, step.args, value)?;
@@ -122,6 +149,7 @@ fn bake(ctx: NativeCallContext, data: Dynamic, recipe: Array) -> Fallible<Dynami
 }
 
 fn unbake(ctx: NativeCallContext, data: Dynamic, recipe: Array) -> Fallible<Dynamic> {
+    let _guard = RecipeGuard::enter("unbake")?;
     let mut value = data;
     for step in parse_recipe(recipe, "unbake")?.into_iter().rev() {
         let Some((name, keep_args)) = inverse(&step.name) else {

@@ -167,6 +167,10 @@ pub enum ReplayHttp {
 /// returns the resolver it is dialed with, or why it may not run.
 pub type MacroGate = Arc<dyn Fn(&str, &str) -> Result<kage_wire::Resolve, String> + Send + Sync>;
 
+/// Expands placeholders (`{{acct:…}}`, `{{secret:…}}`) in a login macro step's URL, body and
+/// header values at send time. Runs on a blocking thread (vault reads).
+pub type MacroExpand = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct ReplayRequest {
     pub method: String,
@@ -191,6 +195,8 @@ pub struct ReplayRequest {
     /// Gate of the persona's login macro; without one a refresh-trigger status is returned
     /// as is.
     pub macro_gate: Option<MacroGate>,
+    /// Placeholder expansion of the persona's login macro steps.
+    pub macro_expand: Option<MacroExpand>,
     /// Browser profile id (`kage_engine::browser_profiles`): fingerprint and auto modes send
     /// with its fingerprint instead of the parent exchange's.
     pub profile: Option<String>,
@@ -230,7 +236,8 @@ pub struct ReplayResult {
     pub duration_ms: i64,
     pub truncated: bool,
     pub recorded: bool,
-    /// Response body bytes as read (capped like `raw`); not serialized.
+    /// Response body, decoded of a single gzip/deflate/br/zstd Content-Encoding in all modes
+    /// (capped like `raw`); not serialized.
     #[serde(skip)]
     pub body: Vec<u8>,
     /// Id of the recorded exchange in direct modes; empty in proxy mode (recorded
@@ -274,11 +281,17 @@ async fn until<F: Future>(deadline: Option<tokio::time::Instant>, fut: F) -> Opt
 }
 
 impl Traffic {
-    pub(crate) fn replay_recorded(&self, scheme: &str, host: &str) -> bool {
-        if scheme != "https" {
-            return true;
-        }
-        !self.tunneling(&host_only(host))
+    /// Whether a proxy-mode replay to `addr` (`host:port`) is MITMed and so recorded: plain
+    /// http always is; https only when the host is not tunneled after a failed handshake and
+    /// the passthrough / intercept-only rules let the proxy MITM it.
+    pub(crate) fn replay_recorded(&self, scheme: &str, addr: &str) -> bool {
+        scheme != "https"
+            || (!self.tunneling(&host_only(addr))
+                && self
+                    .net
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mitm_allowed(addr))
     }
 
     /// Sends an edited HTTP request through the local recording proxy and returns the response.
@@ -329,7 +342,13 @@ impl Traffic {
             return Ok(res);
         }
         if let Err(err) = self
-            .refresh_persona(&key, Some(gate), Some(generation), deadline)
+            .refresh_persona(
+                &key,
+                Some(gate),
+                base.macro_expand.clone(),
+                Some(generation),
+                deadline,
+            )
             .await
         {
             // The answer received is still the answer: a denial stays a denial.
@@ -398,6 +417,7 @@ impl Traffic {
         self: &Arc<Self>,
         key: &str,
         gate: Option<MacroGate>,
+        expand: Option<MacroExpand>,
         seen_generation: Option<u64>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<u64, ReplayError> {
@@ -420,35 +440,32 @@ impl Traffic {
             .ok_or_else(|| persona_err("no refresh macro".to_owned()))?;
         self.sessions
             .refresh(key, seen, |state| async move {
-                if mac.steps.is_empty() {
-                    let step = kage_session::MacroStep {
+                // A macro without steps replays its one recorded request: the same loop, so
+                // its Set-Cookie is learned too.
+                let steps: std::borrow::Cow<'_, [kage_session::MacroStep]> = if mac.steps.is_empty()
+                {
+                    std::borrow::Cow::Owned(vec![kage_session::MacroStep {
                         exchange_id: mac.exchange_id.clone(),
                         ..kage_session::MacroStep::default()
-                    };
-                    let (url, headers, body) = self
-                        .macro_step(
-                            &step,
-                            None,
-                            &std::collections::HashMap::new(),
-                            gate.as_ref(),
-                            deadline,
-                        )
-                        .await?;
-                    let mut next = state;
-                    let n = kage_session::extract(&headers, &body, &mac.extract, &url, &mut next)?;
-                    if n == 0 {
-                        return Err("refresh macro extracted nothing".to_owned());
-                    }
-                    return Ok(next);
-                }
-                // Multi-step: the jar is carried from step to step; captures fill later steps.
+                    }])
+                } else {
+                    std::borrow::Cow::Borrowed(&mac.steps)
+                };
+                // The jar is carried from step to step; captures fill later steps.
                 let mut next = state;
                 let mut vars = std::collections::HashMap::new();
                 let mut learned = 0usize;
-                let last = mac.steps.len() - 1;
-                for (i, step) in mac.steps.iter().enumerate() {
+                let last = steps.len() - 1;
+                for (i, step) in steps.iter().enumerate() {
                     let (url, headers, body) = self
-                        .macro_step(step, Some(&next), &vars, gate.as_ref(), deadline)
+                        .macro_step(
+                            step,
+                            Some(&next),
+                            &vars,
+                            gate.as_ref(),
+                            expand.as_ref(),
+                            deadline,
+                        )
                         .await
                         .map_err(|e| format!("step {}: {e}", i + 1))?;
                     let cookies: Vec<&str> = headers
@@ -492,6 +509,7 @@ impl Traffic {
         state: Option<&kage_session::PersonaState>,
         vars: &std::collections::HashMap<String, String>,
         gate: Option<&MacroGate>,
+        expand: Option<&MacroExpand>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(url::Url, Vec<(String, String)>, Vec<u8>), String> {
         let t = Arc::clone(self);
@@ -501,10 +519,39 @@ impl Traffic {
             .map_err(|e| format!("macro exchange read: {e}"))?
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("macro exchange {} not found", step.exchange_id))?;
-        let target = match &step.url {
-            Some(u) => kage_session::fill_vars(u, vars)?,
-            None => view.url.clone(),
+        // The step's own texts, variables filled, then placeholders expanded (vault reads).
+        let step_url = step
+            .url
+            .as_deref()
+            .map(|u| kage_session::fill_vars(u, vars))
+            .transpose()?;
+        let step_body = step
+            .body
+            .as_deref()
+            .map(|b| kage_session::fill_vars(b, vars))
+            .transpose()?;
+        let mut step_headers = Vec::with_capacity(step.set_headers.len());
+        for (n, v) in &step.set_headers {
+            step_headers.push((n.clone(), kage_session::fill_vars(v, vars)?));
+        }
+        let (step_url, step_body, step_headers) = match expand {
+            Some(ex) => {
+                let ex = Arc::clone(ex);
+                tokio::task::spawn_blocking(move || -> Result<_, String> {
+                    let url = step_url.map(|u| ex(&u)).transpose()?;
+                    let body = step_body.map(|b| ex(&b)).transpose()?;
+                    let headers = step_headers
+                        .into_iter()
+                        .map(|(n, v)| ex(&v).map(|v| (n, v)))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok((url, body, headers))
+                })
+                .await
+                .map_err(|e| format!("macro expansion: {e}"))??
+            }
+            None => (step_url, step_body, step_headers),
         };
+        let target = step_url.clone().unwrap_or_else(|| view.url.clone());
         let url = url::Url::parse(&target).map_err(|e| format!("macro url: {e}"))?;
         let resolve = match gate {
             Some(gate) => Some(gate(url.host_str().unwrap_or_default(), &view.method)?),
@@ -521,7 +568,7 @@ impl Traffic {
                     && !n.eq_ignore_ascii_case("transfer-encoding")
             })
             .collect();
-        if step.url.is_some() {
+        if step_url.is_some() {
             // Another target: the recorded Host would point at the old one.
             headers.retain(|(h, _)| !h.eq_ignore_ascii_case("host"));
         }
@@ -529,12 +576,12 @@ impl Traffic {
         if let Some(s) = state {
             s.apply(&url, &mut headers);
         }
-        for (n, v) in &step.set_headers {
-            headers.retain(|(h, _)| !h.eq_ignore_ascii_case(n));
-            headers.push((n.clone(), kage_session::fill_vars(v, vars)?));
+        for (n, v) in step_headers {
+            headers.retain(|(h, _)| !h.eq_ignore_ascii_case(&n));
+            headers.push((n, v));
         }
-        let body = match &step.body {
-            Some(b) => kage_session::fill_vars(b, vars)?.into_bytes(),
+        let body = match step_body {
+            Some(b) => b.into_bytes(),
             None => view.req_body,
         };
         let res = self
@@ -711,7 +758,9 @@ impl Traffic {
 
         let mut _nonce_guard = NonceGuard(None);
         let mut sent_nonce = String::new();
-        if self.replay_recorded(scheme, &target_host) {
+        // A passthrough host is tunneled, not recorded: no nonce to wait for.
+        let recorded = self.replay_recorded(scheme, &kage_engine::uri_addr(&target));
+        if recorded {
             let origin = if req.origin.is_empty() {
                 crate::origin::REPEATER.to_owned()
             } else {
@@ -787,6 +836,14 @@ impl Traffic {
             data.truncate(MAX_REPLAY_RESPONSE);
             truncated = true;
         }
+        // The client asks for no transparent decompression (the raw bytes are recorded), so
+        // the body is decoded here, as in the direct modes.
+        let pairs: Vec<(String, String)> = headers
+            .iter()
+            .map(|h| (h.name.clone(), h.value.clone()))
+            .collect();
+        let (data, dec_trunc) = decode_replay_body(resp.status().as_u16(), &pairs, data);
+        truncated |= dec_trunc;
         let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         let exchange_id = self.recorded_replay_id(&sent_nonce).await;
         let status = resp.status();
@@ -804,7 +861,7 @@ impl Traffic {
             raw,
             duration_ms,
             truncated,
-            recorded: self.replay_recorded(scheme, &target_host),
+            recorded,
             body: data,
             exchange_id,
             mode_used: ReplayMode::Proxy,
@@ -1139,11 +1196,9 @@ impl Traffic {
             None => DIRECT_TIMEOUT,
         };
         let start = Instant::now();
-        let upstream = self
-            .upstream
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let tls_target = ep.target();
+        let upstream = self.upstream_for(&tls_target);
+        let policy = self.upstream_tls();
         let remaining = || {
             budget
                 .saturating_sub(start.elapsed())
@@ -1177,10 +1232,18 @@ impl Traffic {
                     .map_err(|_| fail(ReplayFailure::Timeout))?
                     .map_err(wire_fail)?;
                     let host = uri_hostname(&target).to_owned();
-                    let ((status, headers, data, truncated), ja4) =
-                        fp_h3_send(addrs, &host, fp, &fields, body, remaining())
-                            .await
-                            .map_err(|e| fail(ReplayFailure::Wire(e)))?;
+                    let ((status, headers, data, truncated), ja4) = fp_h3_send(
+                        addrs,
+                        &host,
+                        &tls_target,
+                        fp,
+                        &fields,
+                        body,
+                        &policy,
+                        remaining(),
+                    )
+                    .await
+                    .map_err(|e| fail(ReplayFailure::Wire(e)))?;
                     (
                         DirectOutcome::multiplexed(
                             ReplayHttp::Http3,
@@ -1197,7 +1260,7 @@ impl Traffic {
                         &ep,
                         req.resolve.as_ref(),
                         upstream.as_ref(),
-                        false,
+                        &policy,
                         budget.min(DIRECT_DIAL_TIMEOUT),
                     )
                     .await
@@ -1226,6 +1289,7 @@ impl Traffic {
             &ep,
             req.resolve.as_ref(),
             upstream.as_ref(),
+            &policy,
             budget.min(DIRECT_DIAL_TIMEOUT),
         )
         .await
@@ -1234,13 +1298,11 @@ impl Traffic {
         let want_h2 = req.http_version == Some(ReplayHttp::Http2);
         let mut ja4 = String::new();
         let (io, h2) = if scheme == "https" {
-            let policy = self.upstream_tls();
-            let tls_target = format!("{}:{}", ep.host, ep.port);
             let (io, alpn) = match &fp {
                 // The mirroring stack presents no client certificate.
                 Some(fp) if policy.client_cert(&tls_target).is_none() => {
                     ja4 = fp_ja4(fp);
-                    tokio::time::timeout(remaining(), fp_tls(io, fp, &host))
+                    tokio::time::timeout(remaining(), fp_tls(io, fp, &host, &policy))
                         .await
                         .map_err(|_| fail(ReplayFailure::Timeout))?
                         .map_err(|e| fail(ReplayFailure::Wire(e)))?
@@ -1249,7 +1311,14 @@ impl Traffic {
                     let alpn: &[&[u8]] = if want_h2 { &[b"h2"] } else { &[b"http/1.1"] };
                     tokio::time::timeout(
                         remaining(),
-                        kage_wire::tls_with_policy(io, &host, &tls_target, alpn, &policy),
+                        kage_wire::tls_with_policy(
+                            io,
+                            &host,
+                            &tls_target,
+                            alpn,
+                            &policy,
+                            remaining(),
+                        ),
                     )
                     .await
                     .map_err(|_| fail(ReplayFailure::Timeout))?
@@ -1585,12 +1654,15 @@ fn profile_fp(_id: &str) -> Result<StoredClientFp, ReplayError> {
 /// Sends a translated request over HTTP/3 with `fp`'s QUIC fingerprint; also returns the QUIC
 /// JA4 presented.
 #[cfg(feature = "browser-fingerprint")]
+#[allow(clippy::too_many_arguments)]
 async fn fp_h3_send(
     addrs: Vec<std::net::SocketAddr>,
     host: &str,
+    target: &str,
     fp: &StoredClientFp,
     fields: &[(Vec<u8>, Vec<u8>)],
     body: &[u8],
+    policy: &kage_engine::UpstreamTlsPolicy,
     timeout: Duration,
 ) -> Result<(H2Outcome, String), String> {
     let req = fields_request(fields, body)?;
@@ -1598,23 +1670,27 @@ async fn fp_h3_send(
         fp,
         addrs,
         host,
+        target,
         req,
         MAX_REPLAY_RESPONSE,
-        true,
+        policy,
         timeout,
     )
     .await
     .map_err(|e| e.to_string())?;
-    Ok((decode_parts(&parts, data, truncated, "HTTP/3"), ja4))
+    Ok((decode_parts(&parts, data, truncated), ja4))
 }
 
 #[cfg(not(feature = "browser-fingerprint"))]
+#[allow(clippy::too_many_arguments)]
 async fn fp_h3_send(
     _addrs: Vec<std::net::SocketAddr>,
     _host: &str,
+    _target: &str,
     fp: &StoredClientFp,
     _fields: &[(Vec<u8>, Vec<u8>)],
     _body: &[u8],
+    _policy: &kage_engine::UpstreamTlsPolicy,
     _timeout: Duration,
 ) -> Result<(H2Outcome, String), String> {
     match *fp {}
@@ -1659,14 +1735,20 @@ fn fields_request(
         .map_err(|e| format!("request: {e}"))
 }
 
+/// `data` with a single gzip/deflate/br/zstd `Content-Encoding` undone (capped at
+/// [`MAX_REPLAY_RESPONSE`]), and whether the cap cut it.
+fn decode_replay_body(status: u16, headers: &[(String, String)], data: Vec<u8>) -> (Vec<u8>, bool) {
+    let mut head = format!("HTTP/1.1 {status}\r\n").into_bytes();
+    for (n, v) in headers {
+        head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
+    }
+    head.extend_from_slice(b"\r\n");
+    kage_wire::http1::decode_body_capped(&head, data, MAX_REPLAY_RESPONSE)
+}
+
 /// Status, fields and decoded body of a fingerprinted multiplexed response.
 #[cfg(feature = "browser-fingerprint")]
-fn decode_parts(
-    parts: &http::response::Parts,
-    data: Vec<u8>,
-    mut truncated: bool,
-    proto: &str,
-) -> H2Outcome {
+fn decode_parts(parts: &http::response::Parts, data: Vec<u8>, mut truncated: bool) -> H2Outcome {
     let headers: Vec<(String, String)> = parts
         .headers
         .iter()
@@ -1677,12 +1759,7 @@ fn decode_parts(
             )
         })
         .collect();
-    let mut head = format!("{proto} {}\r\n", parts.status.as_u16()).into_bytes();
-    for (n, v) in &headers {
-        head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
-    }
-    head.extend_from_slice(b"\r\n");
-    let (data, dec_trunc) = kage_wire::http1::decode_body_capped(&head, data, MAX_REPLAY_RESPONSE);
+    let (data, dec_trunc) = decode_replay_body(parts.status.as_u16(), &headers, data);
     truncated |= dec_trunc;
     (parts.status.as_u16(), headers, data, truncated)
 }
@@ -1720,8 +1797,9 @@ async fn fp_tls(
     io: kage_engine::BoxUpstreamIo,
     fp: &StoredClientFp,
     host: &str,
+    policy: &kage_engine::UpstreamTlsPolicy,
 ) -> Result<(kage_engine::BoxUpstreamIo, Option<Vec<u8>>), String> {
-    kage_engine::connect_fingerprinted_tls(io, fp, host, true)
+    kage_engine::connect_fingerprinted_tls(io, fp, host, policy)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1731,6 +1809,7 @@ async fn fp_tls(
     _io: kage_engine::BoxUpstreamIo,
     fp: &StoredClientFp,
     _host: &str,
+    _policy: &kage_engine::UpstreamTlsPolicy,
 ) -> Result<(kage_engine::BoxUpstreamIo, Option<Vec<u8>>), String> {
     match *fp {}
 }
@@ -1754,7 +1833,7 @@ async fn fp_h2_send(
     .await
     .map_err(|_| "context deadline exceeded".to_owned())?
     .map_err(|e| e.to_string())?;
-    Ok(decode_parts(&parts, data, truncated, "HTTP/2"))
+    Ok(decode_parts(&parts, data, truncated))
 }
 
 #[cfg(not(feature = "browser-fingerprint"))]

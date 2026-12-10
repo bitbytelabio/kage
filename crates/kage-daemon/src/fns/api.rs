@@ -1,6 +1,5 @@
 //! GraphQL and gRPC through the daemon: every request is checked against the egress policy,
-//! paced, counted against the session's budget and recorded (origin `api`), unlike the
-//! standalone `kage graphql` / `kage grpc` tools.
+//! paced, counted against the session's budget and recorded (origin `api`).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -9,6 +8,7 @@ use std::time::Duration;
 
 use kage_api::graphql::{GqlTransport, Operation, build_request, send};
 use kage_api::grpc::reflection::{Reflector, reflection_symbol};
+use kage_api::grpc::schema::DescriptorPool;
 use kage_api::grpc::{Wire, call_json, normalize_path};
 use kage_api::http::{ClientConfig, Connection, HttpRequest, HttpResponse, Transport, Version};
 use kage_proxy::{RawExchange, ReplayMode, SpecImportOptions};
@@ -121,14 +121,28 @@ async fn grpc_conn(
             kage_intruder::gated_resolve(g)
         }
     });
+    let tls_policy = cx.d.traffic.upstream_tls();
     let cfg = ClientConfig {
         resolve,
         timeout: timeout_of(a)?,
-        verify_certificates: cx.d.traffic.upstream_tls().verifies(),
+        verify_certificates: tls_policy.verifies(),
+        tls_policy: Some(tls_policy),
     };
     Connection::open(&cfg, endpoint, version)
         .await
         .map_err(CallError::runtime)
+}
+
+/// Largest descriptor set read.
+const MAX_DESCRIPTOR_SET: u64 = 16 << 20;
+/// Largest `graphql.recover` wordlist read.
+const MAX_WORDLIST: u64 = 64 << 20;
+
+/// A schema from a descriptor-set file inside the project (DR-3).
+fn descriptor_pool(cx: &Cx, path: &str) -> Result<DescriptorPool, CallError> {
+    let (_, bytes) =
+        crate::confine::read_confined(&cx.d, path, MAX_DESCRIPTOR_SET, "descriptor_set")?;
+    kage_api::grpc::schema::pool_from_file(&bytes).map_err(CallError::usage)
 }
 
 fn wire_of(a: &Args<'_>) -> Result<Wire, CallError> {
@@ -314,10 +328,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
             let pool = match (a.bool("raw")?, a.str("descriptor_set")) {
                 (true, _) => None,
-                (false, Some(path)) => {
-                    let bytes = std::fs::read(&path).map_err(|e| CallError::not_found(format!("{path}: {e}")))?;
-                    Some(kage_api::grpc::schema::pool_from_file(&bytes).map_err(CallError::usage)?)
-                }
+                (false, Some(path)) => Some(descriptor_pool(&cx, &path)?),
                 (false, None) => {
                     let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout);
                     Some(
@@ -357,6 +368,142 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let mut out = done.view;
             out["x"] = json!(Handle::new(Kind::Exchange, x).to_string());
             Ok(out)
+        },
+    );
+    let mut describe_opts = vec![
+        (
+            "endpoint",
+            "string",
+            "https://host:port, described through server reflection",
+        ),
+        (
+            "descriptor_set",
+            "path",
+            "schema file instead (FileDescriptorSet or base64 FileDescriptorProto lines; inside the project)",
+        ),
+    ];
+    describe_opts.extend_from_slice(grpc_common);
+    r.register(
+        FnDesc::new("grpc.describe", Effect::Sends)
+            .doc("The proto of a symbol (service, pkg.Svc/Method, message or enum), from server reflection or a descriptor set. Returns {symbol, proto, schema}.")
+            .arg("symbol", "string", "service, pkg.Svc/Method, message or enum")
+            .returns("map")
+            .opts(&describe_opts),
+        |cx: Cx, v| async move {
+            let a = Args::new("grpc.describe", &v);
+            let symbol = a.req_str("symbol")?;
+            let (pool, source) = match (a.str("endpoint"), a.str("descriptor_set")) {
+                (None, Some(path)) => (descriptor_pool(&cx, &path)?, "descriptor_set"),
+                (Some(endpoint), None) => {
+                    let wire = wire_of(&a)?;
+                    let metadata = header_pairs(&a)?;
+                    spend(&cx, 1)?;
+                    let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
+                    let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout_of(&a)?);
+                    let pool = refl
+                        .pool_for_symbols(&mut conn, &[reflection_symbol(&symbol).to_owned()])
+                        .await
+                        .map_err(CallError::runtime)?;
+                    (pool, "reflection")
+                }
+                _ => {
+                    return Err(CallError::usage(
+                        "grpc.describe: pass endpoint (server reflection) or descriptor_set",
+                    ));
+                }
+            };
+            let proto = kage_api::grpc::schema::render(&pool, &symbol).map_err(CallError::usage)?;
+            Ok(json!({"symbol": symbol, "proto": proto, "schema": source}))
+        },
+    );
+    r.register(
+        FnDesc::new("grpc.decode", Effect::Reads)
+            .doc("Decodes a gRPC body (frames with their trailers, or one bare message) to JSON, without the network; typed with descriptor_set and message_type.")
+            .returns("map")
+            .opts(&[
+                ("base64", "string", "the body, base64 (or gRPC-Web text)"),
+                ("hex", "string", "the body, hex"),
+                ("descriptor_set", "path", "schema file (inside the project)"),
+                ("message_type", "string", "message type for a typed decode, e.g. acme.v1.Order"),
+                ("bare", "bool", "one bare message even when it looks framed"),
+            ]),
+        |cx: Cx, v| async move {
+            use base64::Engine as _;
+            let a = Args::new("grpc.decode", &v);
+            let raw = match (a.str("base64"), a.str("hex")) {
+                (Some(b), None) => kage_api::grpc::frame::text_decode(b.as_bytes()).or_else(|_| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b.trim())
+                        .map_err(|e| CallError::usage(format!("invalid base64: {e}")))
+                })?,
+                (None, Some(h)) => {
+                    let clean: String = h.chars().filter(|c| !c.is_whitespace()).collect();
+                    hex::decode(clean.trim_start_matches("0x"))
+                        .map_err(|e| CallError::usage(format!("invalid hex: {e}")))?
+                }
+                _ => return Err(CallError::usage("one of base64 or hex is required")),
+            };
+            let pool = match (a.str("descriptor_set"), a.str("message_type")) {
+                (Some(path), _) => Some(descriptor_pool(&cx, &path)?),
+                (None, Some(_)) => return Err(CallError::usage("message_type requires descriptor_set")),
+                (None, None) => None,
+            };
+            let message_type = a.str("message_type");
+            let typed = pool.as_ref().zip(message_type.as_deref());
+            kage_api::grpc::decode_body(&raw, a.bool("bare")?, typed).map_err(CallError::usage)
+        },
+    );
+    let mut recover_opts = vec![
+        (
+            "wordlist",
+            "path",
+            "candidate names, one per line (inside the project)",
+        ),
+        ("words", "array", "extra candidate names"),
+        ("max_requests", "int", "request cap (default 300)"),
+        (
+            "max_depth",
+            "int",
+            "levels below the root types (default 2)",
+        ),
+    ];
+    recover_opts.extend_from_slice(common);
+    r.register(
+        FnDesc::new("graphql.recover", Effect::Sends)
+            .doc("Recovers the schema from field suggestions when introspection is off (each probe sent as the session: recorded, scope, pacer and budget apply). Returns {roots, requests_used, complete, fields_found, types, sdl, error}.")
+            .arg("url", "string", "GraphQL endpoint")
+            .returns("map")
+            .opts(&recover_opts),
+        |cx: Cx, v| async move {
+            let a = Args::new("graphql.recover", &v);
+            let url = a.req_str("url")?;
+            let mut candidates = a.strings("words");
+            if let Some(p) = a.str("wordlist") {
+                let (_, bytes) = crate::confine::read_confined(&cx.d, &p, MAX_WORDLIST, "wordlist")?;
+                candidates.extend(String::from_utf8_lossy(&bytes).lines().map(str::to_owned));
+            }
+            if candidates.is_empty() {
+                return Err(CallError::usage("wordlist or words is required"));
+            }
+            let cfg = kage_api::graphql::recover::RecoverConfig {
+                candidates,
+                max_requests: usize::try_from(a.i64_or("max_requests", 300)?.clamp(1, 100_000)).unwrap_or(300),
+                max_depth: usize::try_from(a.i64_or("max_depth", 2)?.clamp(0, 10)).unwrap_or(2),
+                ..kage_api::graphql::recover::RecoverConfig::default()
+            };
+            let t = transport(&cx, &a)?;
+            let out = kage_api::graphql::recover::recover(&t, &url, &header_pairs(&a)?, &cfg)
+                .await
+                .map_err(CallError::runtime)?;
+            Ok(json!({
+                "roots": out.roots,
+                "requests_used": out.requests_used,
+                "complete": out.complete,
+                "fields_found": out.fields_found(),
+                "types": out.types,
+                "sdl": out.to_sdl(),
+                "error": out.error,
+            }))
         },
     );
 }

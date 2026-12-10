@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   kind     TEXT NOT NULL,                  -- intruder, scan, script, authz
   session  TEXT NOT NULL DEFAULT '',
   label    TEXT NOT NULL DEFAULT '',
-  state    TEXT NOT NULL,                  -- running, done, failed, cancelled, interrupted
+  state    TEXT NOT NULL,                  -- running, done, partial, failed, cancelled, interrupted
   planned  INTEGER NOT NULL DEFAULT 0,
   done     INTEGER NOT NULL DEFAULT 0,
   created  INTEGER NOT NULL,
@@ -124,6 +124,12 @@ CREATE TABLE IF NOT EXISTS idempotency (
 CREATE TABLE IF NOT EXISTS budget_spent (
   session TEXT PRIMARY KEY,
   sent    INTEGER NOT NULL
+);
+-- The session tree as budgets saw it, so a closed parent's cap still limits its children.
+CREATE TABLE IF NOT EXISTS budget_chain (
+  session TEXT PRIMARY KEY,
+  parent  TEXT NOT NULL,
+  cap     INTEGER
 );
 CREATE TABLE IF NOT EXISTS call_audit (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -211,6 +217,13 @@ impl StateDb {
             .map_err(db_err)?;
         Ok(())
     }
+
+    pub(crate) fn kv_del(&self, k: &str) -> Result<(), CallError> {
+        self.conn()
+            .execute("DELETE FROM kv WHERE k=?", params![k])
+            .map_err(db_err)?;
+        Ok(())
+    }
 }
 
 impl StateDb {
@@ -225,18 +238,43 @@ impl StateDb {
             .unwrap_or(0)
     }
 
-    /// Spends `n` requests for every session in `chain` (the caller, then its ancestors), all
-    /// or none: refused with `(session, sent, cap)` when a capped one would go past its cap.
+    /// Spends `n` requests for the caller and every ancestor, all or none. `live` is the chain
+    /// of live sessions as `(id, parent, cap)`, caller first; it is recorded, so the walk
+    /// continues through ancestors that have since closed or expired (at most 16 levels).
+    /// Fails closed: a database error refuses the send.
     pub(crate) fn budget_spend(
         &self,
-        chain: &[(String, Option<i64>)],
+        live: &[(String, String, Option<i64>)],
         n: i64,
-    ) -> Result<(), (String, i64, i64)> {
+    ) -> Result<(), BudgetErr> {
+        let db = |e: rusqlite::Error| BudgetErr::Db(e.to_string());
         let mut c = self.conn();
-        let Ok(tx) = c.transaction() else {
-            return Ok(());
-        };
-        for (id, cap) in chain {
+        let tx = c.transaction().map_err(db)?;
+        for (id, parent, cap) in live {
+            tx.execute(
+                "INSERT INTO budget_chain(session,parent,cap) VALUES(?1,?2,?3) ON CONFLICT(session) DO UPDATE SET parent=?2, cap=?3",
+                params![id, parent, cap],
+            )
+            .map_err(db)?;
+        }
+        let mut chain: Vec<(String, Option<i64>)> =
+            live.iter().map(|(id, _, cap)| (id.clone(), *cap)).collect();
+        let mut parent = live.last().map(|l| l.1.clone()).unwrap_or_default();
+        while !parent.is_empty() && chain.len() < 16 {
+            let Some((next, cap)) = tx
+                .query_row(
+                    "SELECT parent,cap FROM budget_chain WHERE session=?",
+                    params![parent],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+                )
+                .optional()
+                .map_err(db)?
+            else {
+                break;
+            };
+            chain.push((std::mem::replace(&mut parent, next), cap));
+        }
+        for (id, cap) in &chain {
             if let Some(cap) = cap {
                 let sent: i64 = tx
                     .query_row(
@@ -244,21 +282,39 @@ impl StateDb {
                         params![id],
                         |r| r.get(0),
                     )
+                    .optional()
+                    .map_err(db)?
                     .unwrap_or(0);
-                if sent + n > *cap {
-                    return Err((id.clone(), sent, *cap));
+                if sent.checked_add(n).is_none_or(|t| t > *cap) {
+                    return Err(BudgetErr::Exhausted {
+                        session: id.clone(),
+                        sent,
+                        cap: *cap,
+                    });
                 }
             }
         }
-        for (id, _) in chain {
-            let _ = tx.execute(
+        for (id, _) in &chain {
+            tx.execute(
                 "INSERT INTO budget_spent(session,sent) VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET sent=sent+?2",
                 params![id, n],
-            );
+            )
+            .map_err(db)?;
         }
-        let _ = tx.commit();
-        Ok(())
+        tx.commit().map_err(db)
     }
+}
+
+/// Why [`StateDb::budget_spend`] refused.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BudgetErr {
+    /// `session`'s cap would be passed.
+    Exhausted {
+        session: String,
+        sent: i64,
+        cap: i64,
+    },
+    Db(String),
 }
 
 /// How long an idempotency key holds its result.
@@ -294,5 +350,56 @@ impl StateDb {
             "DELETE FROM idempotency WHERE ts<=?",
             params![now - IDEMPOTENCY_TTL],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db(name: &str) -> StateDb {
+        let dir = std::env::temp_dir().join(format!("kage-state-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        StateDb::open(&dir.join("state.sqlite")).expect("open")
+    }
+
+    fn link(id: &str, parent: &str, cap: Option<i64>) -> (String, String, Option<i64>) {
+        (id.to_owned(), parent.to_owned(), cap)
+    }
+
+    #[test]
+    fn a_saturated_cap_still_runs_out() {
+        let s = db("max");
+        s.conn()
+            .execute(
+                "INSERT INTO budget_spent(session,sent) VALUES('a',?)",
+                params![i64::MAX],
+            )
+            .expect("seed");
+        assert!(matches!(
+            s.budget_spend(&[link("a", "", Some(i64::MAX))], 1),
+            Err(BudgetErr::Exhausted { .. })
+        ));
+    }
+
+    #[test]
+    fn a_closed_parent_still_caps_its_child() {
+        let s = db("chain");
+        s.budget_spend(&[link("c", "p", None), link("p", "", Some(1))], 1)
+            .expect("first send");
+        // The parent is gone from the live sessions; its recorded cap still applies.
+        let err = s
+            .budget_spend(&[link("c", "p", None)], 1)
+            .expect_err("capped");
+        assert_eq!(
+            err,
+            BudgetErr::Exhausted {
+                session: "p".to_owned(),
+                sent: 1,
+                cap: 1
+            }
+        );
+        assert_eq!(s.budget_sent("c"), 1, "all or nothing");
     }
 }

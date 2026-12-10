@@ -287,6 +287,8 @@ enum Decision {
 struct Held {
     item: InterceptItem,
     tx: oneshot::Sender<Decision>,
+    /// Who holds it (filter-defined, e.g. sessions); empty: held by the source selection.
+    owners: BTreeSet<String>,
 }
 
 struct State {
@@ -335,9 +337,27 @@ pub struct HoldCtx<'a> {
     pub ws: Option<&'a WsFrame>,
 }
 
-/// Decides per item of a selected source whether it is held: `None` forwards it at once,
-/// `Some(secs)` holds it for `secs` (`0` = until released).
-pub type HoldFilter = Arc<dyn Fn(&HoldCtx<'_>) -> Option<u64> + Send + Sync>;
+/// How a [`HoldFilter`] holds an item.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hold {
+    /// Seconds until it is forwarded unchanged; `0` waits until released.
+    pub timeout_secs: u64,
+    /// Who holds it; once [`Intercept::disown`] removed them all, it is forwarded.
+    pub owners: BTreeSet<String>,
+}
+
+/// Decides per item of a selected source whether it is held: `None` forwards it at once.
+/// A response is decided on its decoded body. Called off the async runtime's worker threads
+/// (it may block briefly).
+pub type HoldFilter = Arc<dyn Fn(&HoldCtx<'_>) -> Option<Hold> + Send + Sync>;
+
+/// Runs `f`, which may block, without stalling a multi-threaded runtime's worker.
+fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
 
 /// Notified of every newly held item (see [`Intercept::set_on_hold`]).
 pub type HoldHook = Arc<dyn Fn(&InterceptItem) + Send + Sync>;
@@ -455,6 +475,22 @@ impl Intercept {
         }
     }
 
+    /// Removes `owner` from every held item; items it was the last owner of are forwarded
+    /// unchanged. Items held without owners are not touched.
+    pub fn disown(&self, owner: &str) {
+        let mut st = self.lock();
+        let orphaned: Vec<u64> = st
+            .held
+            .iter_mut()
+            .filter_map(|(id, h)| (h.owners.remove(owner) && h.owners.is_empty()).then_some(*id))
+            .collect();
+        for id in orphaned {
+            if let Some(h) = st.held.remove(&id) {
+                let _ = h.tx.send(Decision::Forward(None));
+            }
+        }
+    }
+
     fn release(&self, id: u64, d: Decision) -> Result<(), InterceptError> {
         let h = self
             .lock()
@@ -475,30 +511,29 @@ impl Intercept {
             .unwrap_or_default()
     }
 
-    /// Notes `tag` as seen and decides whether an item of it is held, and for how long.
-    fn admit(&self, ctx: &HoldCtx<'_>) -> Option<u64> {
-        let default_timeout = {
-            let mut st = self.lock();
-            if st.seen.len() >= SEEN_PRUNE_AT {
-                st.prune_seen();
-                if st.seen.len() >= SEEN_PRUNE_AT && !st.seen.contains_key(ctx.tag) {
-                    // Evict oldest entry so adversarial unique tags cannot grow `seen` unboundedly.
-                    if let Some(oldest) = st
-                        .seen
-                        .iter()
-                        .min_by_key(|(_, ts)| *ts)
-                        .map(|(k, _)| k.clone())
-                    {
-                        st.seen.remove(&oldest);
-                    }
+    /// Notes `tag` as seen; the default hold timeout when the config selects it.
+    fn selected(&self, tag: &str, phase: InterceptPhase) -> Option<u64> {
+        let mut st = self.lock();
+        if st.seen.len() >= SEEN_PRUNE_AT {
+            st.prune_seen();
+            if st.seen.len() >= SEEN_PRUNE_AT && !st.seen.contains_key(tag) {
+                // Evict oldest entry so adversarial unique tags cannot grow `seen` unboundedly.
+                if let Some(oldest) = st
+                    .seen
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    st.seen.remove(&oldest);
                 }
             }
-            st.seen.insert(ctx.tag.to_owned(), Utc::now());
-            if !st.selects(ctx.tag, ctx.phase) {
-                return None;
-            }
-            st.cfg.timeout_secs
-        };
+        }
+        st.seen.insert(tag.to_owned(), Utc::now());
+        st.selects(tag, phase).then_some(st.cfg.timeout_secs)
+    }
+
+    /// How a selected item is held: the filter's decision, else `default_timeout`.
+    fn filtered(&self, ctx: &HoldCtx<'_>, default_timeout: u64) -> Option<Hold> {
         let filter = self
             .filter
             .lock()
@@ -506,7 +541,10 @@ impl Intercept {
             .clone();
         match filter {
             Some(f) => f(ctx),
-            None => Some(default_timeout),
+            None => Some(Hold {
+                timeout_secs: default_timeout,
+                owners: BTreeSet::new(),
+            }),
         }
     }
 
@@ -516,6 +554,7 @@ impl Intercept {
         &self,
         tag: &str,
         phase: InterceptPhase,
+        owners: BTreeSet<String>,
         item: impl FnOnce(u64) -> InterceptItem,
     ) -> Option<(u64, oneshot::Receiver<Decision>)> {
         let (tx, rx) = oneshot::channel();
@@ -528,7 +567,7 @@ impl Intercept {
         st.next_id += 1;
         let item = item(id);
         let notify = item.clone();
-        st.held.insert(id, Held { item, tx });
+        st.held.insert(id, Held { item, tx, owners });
         drop(st);
         let hook = self
             .on_hold
@@ -563,31 +602,41 @@ impl Intercept {
 
     async fn hold(&self, flow: &mut Flow, phase: InterceptPhase) -> Verdict {
         let tag = self.tag_of(flow);
-        let ctx = HoldCtx {
-            tag: &tag,
-            phase,
-            flow,
-            ws: None,
-        };
-        let Some(timeout_secs) = self.admit(&ctx).map(|t| t.min(MAX_TIMEOUT_SECS)) else {
+        let Some(default_timeout) = self.selected(&tag, phase) else {
             return Verdict::Forward;
         };
-        // The operator edits plaintext; a flow forwarded unchanged gets its encoded body back.
-        let mut encoded: Option<Encoded> = None;
-        if phase == InterceptPhase::Response
-            && let Some(r) = flow.response.as_mut()
-            && r.header.has("Content-Encoding")
-            && let Some(plain) = r
-                .body
-                .as_deref()
-                .and_then(|b| decode_body_exact(&r.header, b, MAX_DECODED_BODY))
-        {
-            let body = r.body.replace(plain).unwrap_or_default();
-            let encoding = r.header.values("Content-Encoding").to_vec();
-            r.header.del("Content-Encoding");
-            encoded = Some(Encoded { body, encoding });
-        }
-        let parked = self.park(&tag, phase, |id| {
+        // Decoding and the filter (regexes, scripts, scope) may take a while: off the async
+        // worker. The filter sees the plaintext the operator would edit.
+        let (encoded, hold) = blocking(|| {
+            let mut encoded: Option<Encoded> = None;
+            if phase == InterceptPhase::Response
+                && let Some(r) = flow.response.as_mut()
+                && r.header.has("Content-Encoding")
+                && let Some(plain) = r
+                    .body
+                    .as_deref()
+                    .and_then(|b| decode_body_exact(&r.header, b, MAX_DECODED_BODY))
+            {
+                let body = r.body.replace(plain).unwrap_or_default();
+                let encoding = r.header.values("Content-Encoding").to_vec();
+                r.header.del("Content-Encoding");
+                encoded = Some(Encoded { body, encoding });
+            }
+            let ctx = HoldCtx {
+                tag: &tag,
+                phase,
+                flow,
+                ws: None,
+            };
+            (encoded, self.filtered(&ctx, default_timeout))
+        });
+        // A flow forwarded unchanged gets its encoded body back.
+        let Some(hold) = hold else {
+            restore_encoding(flow, encoded);
+            return Verdict::Forward;
+        };
+        let timeout_secs = hold.timeout_secs.min(MAX_TIMEOUT_SECS);
+        let parked = self.park(&tag, phase, hold.owners, |id| {
             new_item(id, tag.clone(), phase, flow, timeout_secs)
         });
         let Some((id, rx)) = parked else {
@@ -610,16 +659,23 @@ impl Intercept {
     async fn hold_ws(&self, flow: &Flow, frame: &mut WsFrame) -> Verdict {
         let tag = self.tag_of(flow);
         let phase = InterceptPhase::Ws;
-        let ctx = HoldCtx {
-            tag: &tag,
-            phase,
-            flow,
-            ws: Some(frame),
-        };
-        let Some(timeout_secs) = self.admit(&ctx).map(|t| t.min(MAX_TIMEOUT_SECS)) else {
+        let Some(default_timeout) = self.selected(&tag, phase) else {
             return Verdict::Forward;
         };
-        let parked = self.park(&tag, phase, |id| {
+        let hold = blocking(|| {
+            let ctx = HoldCtx {
+                tag: &tag,
+                phase,
+                flow,
+                ws: Some(frame),
+            };
+            self.filtered(&ctx, default_timeout)
+        });
+        let Some(hold) = hold else {
+            return Verdict::Forward;
+        };
+        let timeout_secs = hold.timeout_secs.min(MAX_TIMEOUT_SECS);
+        let parked = self.park(&tag, phase, hold.owners, |id| {
             let mut item = new_item(id, tag.clone(), phase, flow, timeout_secs);
             item.direction = if frame.from_client { "c2s" } else { "s2c" }.to_owned();
             item.binary = frame.binary;

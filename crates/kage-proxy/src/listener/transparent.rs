@@ -19,8 +19,9 @@ use crate::listener::socks5::{
     DEFAULT_SOCKS5_PREVIEW_BYTES, Relay, Tunnel, mitm_proxy, normalize_bind_addr, tunnel_or_relay,
     wait_stop,
 };
-use crate::store::{Traffic, join_host_port, split_host_port_strict};
+use crate::store::{Traffic, split_host_port_strict};
 use kage_engine::Headers;
+use kage_scope::join_host_port;
 
 pub const DEFAULT_TRANSPARENT_TCP_ADDR: &str = "127.0.0.1:1081";
 pub(crate) const AF_INET: u16 = 2;

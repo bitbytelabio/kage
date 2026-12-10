@@ -166,29 +166,32 @@ impl BrowserSession {
             return Ok(());
         }
         self.stopped = true;
-        let Some(mut child) = self.child.take() else {
+        // Killed and reaped even when this future is dropped half way.
+        let mut reap = Reap(self.child.take());
+        let Some(child) = reap.0.as_mut() else {
             return Ok(());
         };
         let mut gone = false;
         if let Some(ws) = &self.cdp_url {
-            gone =
-                close_over_cdp(ws).await && exits_within(&mut child, Duration::from_secs(5)).await;
+            gone = close_over_cdp(ws).await && exits_within(child, Duration::from_secs(5)).await;
         }
         #[cfg(unix)]
         if !gone {
             // SAFETY: a plain signal to our own child's pid.
             unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-            gone = exits_within(&mut child, Duration::from_secs(5)).await;
+            gone = exits_within(child, Duration::from_secs(5)).await;
         }
         if !gone {
             let _ = child.kill();
         }
         // Reap so we don't leave a zombie.
-        tokio::task::spawn_blocking(move || {
-            let _ = child.wait();
-        })
-        .await
-        .ok();
+        if let Some(mut child) = reap.0.take() {
+            tokio::task::spawn_blocking(move || {
+                let _ = child.wait();
+            })
+            .await
+            .ok();
+        }
         // Chromium started elevated on Windows restarts itself without admin rights, so the
         // browser holding the profile is not always our process (as the launcher's watch_lock).
         crate::runtime::wait_profile_released_async(&self.user_data_dir, Duration::from_secs(5))
@@ -247,10 +250,22 @@ async fn exits_within(child: &mut Child, limit: Duration) -> bool {
 
 impl Drop for BrowserSession {
     fn drop(&mut self) {
-        if !self.stopped
-            && let Some(mut child) = self.child.take()
-        {
+        if !self.stopped {
+            drop(Reap(self.child.take()));
+        }
+    }
+}
+
+/// Kills its child (if any) when dropped and reaps it on a thread, so no zombie is left.
+struct Reap(Option<Child>);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
             let _ = child.kill();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
     }
 }
@@ -875,5 +890,44 @@ mod read_profile_file_tests {
         assert!(read_profile_file(std::path::Path::new("/dev/zero")).is_err());
         std::fs::remove_file(&hard).unwrap();
         assert_eq!(read_profile_file(&outside).unwrap(), "{}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod reap_tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn a_dropped_session_leaves_no_zombie() {
+        let child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+        let session = BrowserSession {
+            pid: child.id(),
+            user_data_dir: PathBuf::new(),
+            cdp_url: None,
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Block,
+            geo: None,
+            child: Some(child),
+            stopped: false,
+            cdp_pipe: None,
+        };
+        drop(session);
+        // A zombie still answers signal 0; a reaped pid does not.
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            // SAFETY: signal 0 only checks that the pid exists.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(Instant::now() < until, "pid {pid} was not reaped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

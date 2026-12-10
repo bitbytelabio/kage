@@ -28,6 +28,10 @@ pub(crate) fn decode_body_exact(header: &Headers, body: &[u8], limit: usize) -> 
     decode_with(header, body, limit, true)
 }
 
+/// Largest zstd window decoded (2^23 = 8 MiB, the HTTP limit of RFC 9659): a frame asking for
+/// more is refused rather than allocated.
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+
 fn decode_with(header: &Headers, body: &[u8], limit: usize, exact: bool) -> Option<Vec<u8>> {
     let read = |r: &mut dyn Read| {
         if exact {
@@ -79,6 +83,11 @@ fn decode_with(header: &Headers, body: &[u8], limit: usize, exact: bool) -> Opti
             read(&mut DeflateDecoder::new(body))
         }
         "br" => read(&mut BrotliDecoder::new(body, 4096)),
+        "zstd" => {
+            let mut d = zstd::stream::read::Decoder::with_buffer(body).ok()?;
+            d.window_log_max(ZSTD_WINDOW_LOG_MAX).ok()?;
+            read(&mut d)
+        }
         _ => None,
     }
 }
@@ -147,7 +156,10 @@ pub(crate) fn decoding_reader(
         "deflate" => Ok(Box::new(ZlibDecoder::new(src))),
         "br" => Ok(Box::new(BrotliDecoder::new(src, 4096))),
         "zstd" => match zstd::stream::Decoder::new(src) {
-            Ok(d) => Ok(Box::new(d)),
+            Ok(mut d) => match d.window_log_max(ZSTD_WINDOW_LOG_MAX) {
+                Ok(()) => Ok(Box::new(d)),
+                Err(_) => Err(Box::new(std::io::empty())),
+            },
             Err(_) => Err(Box::new(std::io::empty())),
         },
         _ => Err(src),

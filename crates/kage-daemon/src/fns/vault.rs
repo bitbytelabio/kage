@@ -440,7 +440,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("account.reveal", Effect::Reads)
+        FnDesc::new("account.reveal", Effect::Mutates)
             .doc("The plaintext of an account field (password, recovery codes, a secret label). Audited (vault_audit + vault-reveal event).")
             .arg("name", "string", "account name")
             .arg("field", "string", "password, or a secret label")
@@ -485,7 +485,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("account.totp", Effect::Reads)
+        FnDesc::new("account.totp", Effect::Mutates)
             .doc("The account's current OTP code (TOTP/Steam at `at` shifted by `window` periods; HOTP shows the stored counter's code without advancing — use account.hotp).")
             .arg("name", "string", "account name")
             .returns("map")
@@ -497,7 +497,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let at = a.i64_or("at", now())?;
                 let spec = cx.d.vault.otp_get(&name, a.str("label").as_deref()).map_err(vault_err)?;
                 let code = cx.d.vault.otp_code(&name, a.str("label").as_deref(), at, a.i64_or("window", 0)?).map_err(vault_err)?;
-                let period = i64::try_from(spec.period).unwrap_or(30);
+                let period = i64::try_from(spec.period.max(1)).unwrap_or(30);
                 let valid_for = period - (at - spec.t0).rem_euclid(period);
                 Ok(json!({"code": code, "kind": spec.kind.as_str(), "valid_for": valid_for, "counter": spec.counter}))
             })
@@ -880,7 +880,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("passkey.register", Effect::Reads)
+        FnDesc::new("passkey.register", Effect::Mutates)
             .doc("A registration response (navigator.credentials.create JSON) for a passkey: origin and challenge from the RP; overrides for flags (UP,UV,BE,BS,AT), rp_id_hash, raw client_data, type, cross_origin, top_origin; attestation none or packed (self).")
             .arg("passkey", "string", "passkey id, handle, or account (+ rp)")
             .returns("map")
@@ -989,7 +989,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("passkey.export", Effect::Reads)
+        FnDesc::new("passkey.export", Effect::Mutates)
             .doc("Exports a passkey: pkcs8 (private key), jwk (public + kage_pkcs8) or cose (public). Audited.")
             .arg("passkey", "string", "passkey id or handle")
             .returns("map")
@@ -1041,7 +1041,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("passkey.forge", Effect::Reads)
+        FnDesc::new("passkey.forge", Effect::Mutates)
             .doc("Signs arbitrary authenticatorData ‖ clientDataHash with a passkey's key. Audited.")
             .arg("passkey", "string", "passkey id or handle")
             .returns("map")

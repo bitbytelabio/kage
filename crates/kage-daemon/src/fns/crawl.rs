@@ -446,7 +446,7 @@ pub(super) fn start_crawl(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         max_depth: usize::try_from(a.i64_or("max_depth", 5)?.clamp(0, 100)).unwrap_or(5),
         persona: a.str("persona"),
         profile: a.str("browser"),
-        rps: a.get("rps").and_then(Value::as_f64),
+        rps: Some(super::jobs::rps(cx, a)?),
         hosts: seeds
             .iter()
             .filter_map(|u| u.host_str().map(str::to_ascii_lowercase))

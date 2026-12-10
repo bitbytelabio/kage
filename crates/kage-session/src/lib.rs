@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -321,6 +321,10 @@ struct Slot {
     generation: AtomicU64,
     gate: tokio::sync::Mutex<()>,
     dirty: AtomicBool,
+    /// Failed refresh runs so far; waiters on the gate see a failure they queued behind.
+    failures: AtomicU64,
+    /// Why the last refresh run failed.
+    last_failure: Mutex<String>,
 }
 
 /// The personas of a process, keyed by the embedder (`t<task>/<name>`), plus which capture
@@ -367,6 +371,8 @@ impl Registry {
             generation: AtomicU64::new(p.generation),
             gate: tokio::sync::Mutex::new(()),
             dirty: AtomicBool::new(false),
+            failures: AtomicU64::new(0),
+            last_failure: Mutex::new(String::new()),
         });
         self.inner
             .write()
@@ -561,6 +567,14 @@ impl Registry {
         }
     }
 
+    /// Edits persona `key`'s state in place (marking it changed); `None` when it is unknown.
+    pub fn update_state<R>(&self, key: &str, f: impl FnOnce(&mut PersonaState) -> R) -> Option<R> {
+        let slot = self.slot(key)?;
+        let r = f(&mut slot.state.write().unwrap_or_else(|e| e.into_inner()));
+        slot.dirty.store(true, Ordering::Release);
+        Some(r)
+    }
+
     /// Learns the `Set-Cookie` values a response from `url` sent: new and changed cookies are
     /// stored, expired ones (`Max-Age<=0`, past `Expires`) removed.
     pub fn learn_response(&self, key: &str, url: &Url, set_cookie_values: &[&str]) {
@@ -593,17 +607,43 @@ impl Registry {
         let slot = self
             .slot(key)
             .ok_or_else(|| SessionError::NotFound(key.to_owned()))?;
+        let failures = slot.failures.load(Ordering::Acquire);
         let _gate = slot.gate.lock().await;
         let current = slot.generation.load(Ordering::Acquire);
         if current != seen_generation {
             return Ok(current);
         }
-        let state = slot.state.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let next = run(state).await.map_err(|reason| SessionError::Refresh {
-            key: key.to_owned(),
-            reason,
-        })?;
-        *slot.state.write().unwrap_or_else(|e| e.into_inner()) = next;
+        // The run this caller queued behind failed: share its answer instead of hammering the
+        // login with one run per waiter.
+        if slot.failures.load(Ordering::Acquire) != failures {
+            let last = slot
+                .last_failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            return Err(SessionError::Refresh {
+                key: key.to_owned(),
+                reason: format!("a concurrent refresh failed: {last}"),
+            });
+        }
+        let base = slot.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let next = match run(base.clone()).await {
+            Ok(next) => next,
+            Err(reason) => {
+                reason.clone_into(&mut slot.last_failure.lock().unwrap_or_else(|e| e.into_inner()));
+                slot.failures.fetch_add(1, Ordering::AcqRel);
+                return Err(SessionError::Refresh {
+                    key: key.to_owned(),
+                    reason,
+                });
+            }
+        };
+        // Traffic learned while the macro ran stays: only what the run changed is applied.
+        merge(
+            &base,
+            next,
+            &mut slot.state.write().unwrap_or_else(|e| e.into_inner()),
+        );
         let generation = current + 1;
         slot.generation.store(generation, Ordering::Release);
         slot.dirty.store(true, Ordering::Release);
@@ -762,6 +802,36 @@ fn split_header(line: &[u8]) -> Option<(&str, &str)> {
     let line = std::str::from_utf8(line).ok()?;
     let (n, v) = line.split_once(':')?;
     Some((n.trim(), v.trim()))
+}
+
+/// Applies to `cur` what a refresh run changed from `base` to `next`: changed headers, new or
+/// changed cookies, and removal of cookies the run dropped. Anything else `cur` learned
+/// meanwhile is kept.
+fn merge(base: &PersonaState, next: PersonaState, cur: &mut PersonaState) {
+    let same_cookie = |a: &SessionCookie, b: &SessionCookie| {
+        a.name == b.name && a.domain == b.domain && a.path == b.path
+    };
+    for gone in base
+        .cookies
+        .iter()
+        .filter(|b| !next.cookies.iter().any(|n| same_cookie(b, n)))
+    {
+        cur.cookies.retain(|c| !same_cookie(c, gone));
+    }
+    for (n, v) in next.headers {
+        let unchanged = base
+            .headers
+            .iter()
+            .any(|(bn, bv)| bn.eq_ignore_ascii_case(&n) && *bv == v);
+        if !unchanged {
+            set_header(&mut cur.headers, &n, &v);
+        }
+    }
+    for c in next.cookies {
+        if !base.cookies.contains(&c) {
+            put_cookie(&mut cur.cookies, c);
+        }
+    }
 }
 
 /// Sets header `name` (case-insensitive) to `value`; whether it changed.
@@ -1209,6 +1279,64 @@ mod tests {
         }
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert_eq!(reg.snapshot("k").expect("snapshot").1, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_failed_refresh_answers_its_waiters() {
+        let reg = Arc::new(Registry::new());
+        reg.upsert(Persona {
+            key: "k".into(),
+            ..Persona::default()
+        });
+        let runs = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Barrier::new(50));
+        let mut tasks = Vec::new();
+        for _ in 0..50 {
+            let (reg, runs, started) = (Arc::clone(&reg), Arc::clone(&runs), Arc::clone(&started));
+            tasks.push(tokio::spawn(async move {
+                started.wait().await;
+                reg.refresh("k", 0, |_| async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    Err::<PersonaState, _>("login down".to_owned())
+                })
+                .await
+            }));
+        }
+        for t in tasks {
+            let err = t.await.expect("join").expect_err("refresh fails");
+            assert!(err.to_string().contains("login down"), "{err}");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "one run for every waiter");
+    }
+
+    #[tokio::test]
+    async fn traffic_learned_during_a_refresh_survives_it() {
+        let reg = Arc::new(Registry::new());
+        reg.upsert(Persona {
+            key: "k".into(),
+            ..Persona::default()
+        });
+        let u = url("https://app.test/");
+        reg.learn_response("k", &u, &["old=1; Path=/"]);
+        let reg2 = Arc::clone(&reg);
+        reg.refresh("k", 0, |mut st| async move {
+            // A proxied response lands while the macro runs.
+            reg2.learn_response("k", &url("https://app.test/"), &["mid=1; Path=/"]);
+            st.cookies.retain(|c| c.name != "old");
+            st.headers.push(("Authorization".into(), "Bearer N".into()));
+            Ok(st)
+        })
+        .await
+        .expect("refresh");
+        let st = reg.snapshot("k").expect("snapshot").0;
+        let names: Vec<&str> = st.cookies.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["mid"],
+            "the dropped cookie goes, the learned one stays"
+        );
+        assert_eq!(st.headers, [("Authorization".into(), "Bearer N".into())]);
     }
 
     #[test]

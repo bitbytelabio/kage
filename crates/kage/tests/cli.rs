@@ -60,6 +60,15 @@ fn ca_prints_trusted_cert_path() {
     );
 }
 
+#[test]
+fn removed_standalone_verbs_are_usage_errors() {
+    let t = Tmp::new("har");
+    // HAR moved to `kage export har` / `kage import har` (kaged).
+    let out = kage(&t.0, &["har", "export", "--out", "x.har"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(!t.0.join("x.har").exists());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn ca_trust_needs_keychain_flag_on_macos() {

@@ -14,11 +14,12 @@ use super::views::{
     ExchangeMeta, HostCount, PageQuery, ScopeFilter, SiteMap, SiteMapNode, SiteMapQuery,
     assemble_raw, is_binary_body, scan_exchange_meta,
 };
-use super::{Traffic, join_host_port, normalize_search_host};
+use super::{Traffic, normalize_search_host};
 use crate::encoding::decode_body;
 use crate::error::{Error, Result};
 use crate::export::har::{find_header_value, parse_stored_response_head};
 use crate::store::sqlite_pool::{DbError, row_bytes, row_opt_string, row_string};
+use kage_scope::join_host_port;
 
 pub const REWRITE_FILTER_ALL: &str = "all";
 pub const REWRITE_FILTER_REWRITTEN: &str = "rewritten";

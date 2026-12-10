@@ -63,8 +63,9 @@ impl ScopeMgr {
         self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The compiled rules the proxy holds (no re-parse per call); empty when unset.
     pub(crate) fn rules(&self) -> ScopeRules {
-        ScopeRules::parse(&self.file()).unwrap_or_default()
+        self.traffic.scope().map(|(r, _)| r).unwrap_or_default()
     }
 
     pub(crate) fn epoch(&self) -> i64 {

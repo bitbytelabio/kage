@@ -318,6 +318,8 @@ fn sample(schema: &Schema, ty: &TRef, depth: usize) -> Value {
 enum Tok {
     Name(String),
     Punct(char),
+    /// A string literal used as a value (a default after `=`); descriptions are skipped.
+    Str,
 }
 
 fn lex(text: &str) -> Result<Vec<Tok>, String> {
@@ -333,7 +335,9 @@ fn lex(text: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
             }
         } else if c == '"' {
-            // Descriptions and string defaults are skipped.
+            // Descriptions are skipped; a string after `=` is a default value, kept as one
+            // token so the parser consumes it as the value.
+            let value = out.last() == Some(&Tok::Punct('='));
             if b[i..].starts_with(&['"', '"', '"']) {
                 i += 3;
                 while i < b.len() && !b[i..].starts_with(&['"', '"', '"']) {
@@ -346,6 +350,9 @@ fn lex(text: &str) -> Result<Vec<Tok>, String> {
                     i += if b[i] == '\\' { 2 } else { 1 };
                 }
                 i += 1;
+            }
+            if value {
+                out.push(Tok::Str);
             }
         } else if c.is_alphanumeric() || c == '_' || c == '-' || c == '.' {
             let start = i;
@@ -730,6 +737,16 @@ mod tests {
         assert_eq!(
             b[3]["variables"],
             json!({"input": {"name": "test", "role": "ADMIN", "tags": ["test"]}})
+        );
+    }
+
+    #[test]
+    fn string_defaults_do_not_eat_the_next_argument() {
+        let sdl = r#"type Query { f(a: String = "x", b: Int): String }"#;
+        let b = bodies(operations_from_sdl(sdl, &opts()).unwrap());
+        assert_eq!(
+            b[0]["query"],
+            "query F($a: String, $b: Int) { f(a: $a, b: $b) }"
         );
     }
 

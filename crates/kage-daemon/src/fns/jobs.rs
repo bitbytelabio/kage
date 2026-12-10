@@ -9,7 +9,7 @@ use std::time::Duration;
 use kage_intruder::{RunConfig, TableRow, TableSink};
 use kage_proxy::{NewIssue, RawExchange, ReplayMode};
 use kage_scan::Confidence;
-use kage_script::engine::ExecOptions;
+use kage_script::engine::{ExecOptions, MAX_OPS_CEILING};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{Handle, Kind};
 use serde_json::{Value, json};
@@ -29,10 +29,23 @@ pub(super) fn job_id(raw: &str) -> Result<i64, CallError> {
         .map_err(|_| CallError::usage(format!("bad job id {raw:?}")))
 }
 
-fn rps(cx: &Cx, a: &Args<'_>) -> f64 {
-    a.get("rps")
-        .and_then(Value::as_f64)
-        .unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0))
+/// The send rate of a job: its `rps` option, at most the global `pacer.rps` (unless that is
+/// 0, unpaced), else `pacer.rps`.
+pub(super) fn rps(cx: &Cx, a: &Args<'_>) -> Result<f64, CallError> {
+    let global = cx.d.config.get().pacer.rps.unwrap_or(10.0);
+    let Some(job) = a.get("rps") else {
+        return Ok(global);
+    };
+    let job = job
+        .as_f64()
+        .or_else(|| job.as_str().and_then(|s| s.trim().parse().ok()))
+        .ok_or_else(|| CallError::usage("rps must be a number"))?;
+    let job = crate::pacer::check_rps(job)?;
+    Ok(if global > 0.0 {
+        if job == 0.0 { global } else { job.min(global) }
+    } else {
+        job
+    })
 }
 
 /// The raw HTTP/1.1 request and `scheme://host:port` endpoint of a draft.
@@ -224,10 +237,12 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                 request.replace_range(off..off + markers[i].len(), "%s");
             }
             let mut sets: Vec<Vec<String>> = match a.get("sets") {
-                Some(Value::Array(s)) => s
-                    .iter()
-                    .map(super::payloads::set_of)
-                    .collect::<Result<_, _>>()?,
+                Some(Value::Array(s)) => {
+                    let read = super::payloads::file_reader(&cx.d);
+                    s.iter()
+                        .map(|spec| super::payloads::set_of(spec, &read))
+                        .collect::<Result<_, _>>()?
+                }
                 Some(_) => return Err(CallError::usage("sets is an array of payload sets")),
                 None if payloads.is_empty() => {
                     return Err(CallError::usage(
@@ -303,7 +318,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
     let tag = cx.s.tag.clone();
     let session = cx.s.id.clone();
     let parent = draft.parent.clone();
-    let rate = rps(cx, a);
+    let rate = rps(cx, a)?;
     let sent = Arc::new(AtomicI64::new(0));
     // Why the run was stopped early (request cap or budget).
     let capped: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
@@ -564,7 +579,13 @@ fn builtin_checks(names: &[String]) -> Result<Vec<(String, String)>, CallError> 
         .collect())
 }
 
-fn exec_opts(live: &Live) -> ExecOptions {
+/// Wall-clock budget of one active check on one exchange.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default and longest wall-clock budget of a script job.
+const SCRIPT_TIMEOUT: u64 = 3600;
+const SCRIPT_TIMEOUT_MAX: u64 = 86_400;
+
+fn exec_opts(live: &Live, max_ops: u64, timeout: Option<Duration>) -> ExecOptions {
     let flag = Arc::new(AtomicBool::new(false));
     let f2 = Arc::clone(&flag);
     let c = live.cancel.clone();
@@ -577,8 +598,8 @@ fn exec_opts(live: &Live) -> ExecOptions {
         }
     });
     ExecOptions {
-        max_ops: 0,
-        timeout: None,
+        max_ops,
+        timeout,
         cancel: flag,
     }
 }
@@ -646,10 +667,10 @@ fn start_scan(
     ids: Vec<String>,
     checks: Vec<(String, String)>,
     threshold: Confidence,
+    persona: Option<String>,
 ) -> Result<Value, CallError> {
     let planned = (ids.len() * checks.len()) as i64;
-    let spec =
-        json!({"targets": ids.len(), "checks": checks.iter().map(|(n, _)| n).collect::<Vec<_>>()});
+    let spec = json!({"targets": ids.len(), "checks": checks.iter().map(|(n, _)| n).collect::<Vec<_>>(), "persona": persona});
     let (id, live) = cx.d.jobs.create(
         &cx.d.state,
         "scan",
@@ -658,11 +679,13 @@ fn start_scan(
         planned,
         &spec,
     )?;
-    let opts = exec_opts(&live);
-    let cx2 = cx.clone();
+    let opts = exec_opts(&live, MAX_OPS_CEILING, Some(CHECK_TIMEOUT));
+    let mut cx2 = cx.clone();
+    cx2.persona = persona.map(Arc::from);
     tokio::task::spawn_blocking(move || {
         let d = Arc::clone(&cx2.d);
         let mut filed = 0;
+        let (mut runs, mut errors) = (0u64, 0u64);
         let mut last_err = String::new();
         'outer: for (name, src) in &checks {
             for ex_id in &ids {
@@ -700,7 +723,9 @@ fn start_scan(
                     Err(e) => (0, e.message),
                 };
                 filed += n_issues;
+                runs += 1;
                 if !err.is_empty() {
+                    errors += 1;
                     last_err.clone_from(&err);
                 }
                 jobs::add_row(
@@ -717,8 +742,13 @@ fn start_scan(
                 );
             }
         }
+        // A check that errored did not scan: the job says so instead of claiming `done`.
         let state = if live.cancel.is_cancelled() {
             "cancelled"
+        } else if runs > 0 && errors == runs {
+            "failed"
+        } else if errors > 0 {
+            "partial"
         } else {
             "done"
         };
@@ -728,7 +758,7 @@ fn start_scan(
             &cx2.s.id,
             state,
             &last_err,
-            json!({"issues": filed}),
+            json!({"issues": filed, "errors": errors}),
         );
     });
     Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
@@ -746,7 +776,13 @@ fn start_script(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         0,
         &json!({"bytes": src.len()}),
     )?;
-    let opts = exec_opts(&live);
+    let max_ops = u64::try_from(a.i64_or("max_ops", MAX_OPS_CEILING as i64)?)
+        .unwrap_or(1)
+        .clamp(1, MAX_OPS_CEILING);
+    let timeout = u64::try_from(a.i64_or("timeout", SCRIPT_TIMEOUT as i64)?)
+        .unwrap_or(1)
+        .clamp(1, SCRIPT_TIMEOUT_MAX);
+    let opts = exec_opts(&live, max_ops, Some(Duration::from_secs(timeout)));
     let cx2 = cx.clone();
     tokio::task::spawn_blocking(move || {
         let d = Arc::clone(&cx2.d);
@@ -839,7 +875,7 @@ fn start_authz(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         &json!({"targets": ids.len(), "identities": who}),
     )?;
     let cx2 = cx.clone();
-    let rate = rps(cx, a);
+    let rate = rps(cx, a)?;
     tokio::spawn(async move {
         let d = Arc::clone(&cx2.d);
         let mut bypasses = 0;
@@ -1029,7 +1065,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("header", "string", "sequencer: token = this response header"),
                 ("pointer", "string", "sequencer: token = this JSON pointer in the body"),
                 ("regex", "string", "sequencer: token = group 1 of this regex"),
-                ("persona", "string", "sequencer: send as this persona"),
+                ("persona", "string", "scan/sequencer/crawl: send as this persona"),
+                ("max_ops", "int", "script: Rhai operation budget (default and cap 50000000)"),
+                ("timeout", "int", "script: seconds (default 3600, max 86400)"),
                 ("base_input", "string", "intruder: target.base_input of the script"),
                 ("max_pages", "int", "crawl: pages fetched (default 200)"),
                 ("max_depth", "int", "crawl: link depth from the seeds (default 5)"),
@@ -1131,7 +1169,13 @@ async fn start_kind(cx: &Cx, v: Value) -> Result<Value, CallError> {
                         })
                         .await
                         .map_err(|e| CallError::runtime(e.to_string()))??;
-                    start_scan(cx, &a, ids, checks, threshold)
+                    let persona = a.str("persona");
+                    if let Some(p) = &persona
+                        && cx.d.traffic.sessions().snapshot(p).is_none()
+                    {
+                        return Err(CallError::not_found(format!("persona {p}")));
+                    }
+                    start_scan(cx, &a, ids, checks, threshold, persona)
                 }
                 "script" => start_script(cx, &a),
                 "crawl" => {
@@ -1180,6 +1224,26 @@ async fn start_kind(cx: &Cx, v: Value) -> Result<Value, CallError> {
     }
 }
 
+/// The primary key of a row in a `job.rows` order other than anomaly; rows tie-break by `n`.
+fn sort_key(sort: &str, x: &jobs::Ranked) -> i64 {
+    match sort {
+        "status" => x.row.status,
+        "len" | "length" => x.row.length.saturating_neg(),
+        "time" => x.row.ttfb_us.saturating_neg(),
+        _ => 0,
+    }
+}
+
+/// Where the page after cursor row `n` (whose key is `key`, `None` when unknown) starts in
+/// `rows`, sorted by `(sort_key, n)`. A keyset position: stable while rows are added, and
+/// valid even when the cursor row itself was filtered out.
+fn page_start(rows: &[jobs::Ranked], sort: &str, n: i64, key: Option<i64>) -> usize {
+    let Some(key) = key else {
+        return rows.len();
+    };
+    rows.partition_point(|x| (sort_key(sort, x), x.n) <= (key, n))
+}
+
 fn register_more(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.show", Effect::Reads)
@@ -1214,38 +1278,46 @@ fn register_more(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("job.rows", &v);
             let id = job_id(&a.req_str("job")?)?;
-            let mut r = jobs::ranked(&cx.d.state, id)?;
+            let sort = a.str_or("sort", "n");
+            if !["n", "anomaly", "status", "len", "length", "time"].contains(&sort.as_str()) {
+                return Err(CallError::usage(format!("sort must be n, anomaly, status, len or time, got {sort:?}")));
+            }
+            let after = a.i64("after")?;
+            if after.is_some() && sort == "anomaly" {
+                return Err(CallError::usage("after needs sort n, status, len or time (anomaly scores change while a job runs); use offset"));
+            }
+            let state = Arc::clone(&cx.d.state);
+            let mut r = tokio::task::spawn_blocking(move || jobs::ranked(&state, id))
+                .await
+                .map_err(|e| CallError::runtime(e.to_string()))??;
             let total = r.len();
+            // The cursor row's key, from the unfiltered rows (it may be filtered away now).
+            let cursor = after.map(|n| (n, r.iter().find(|x| x.n == n).map(|x| sort_key(&sort, x)).or((sort == "n").then_some(0))));
             if let Some(s) = a.i64("status")? {
                 r.retain(|x| x.row.status == s);
             }
             if let Some(m) = a.get("min_anomaly").and_then(Value::as_f64) {
                 r.retain(|x| x.anomaly >= m);
             }
-            let sort = a.str_or("sort", "n");
-            let by_n = sort == "n";
-            match sort.as_str() {
-                "anomaly" => r.sort_by(|x, y| y.anomaly.total_cmp(&x.anomaly).then(x.n.cmp(&y.n))),
-                "status" => r.sort_by_key(|x| (x.row.status, x.n)),
-                "len" | "length" => r.sort_by_key(|x| (std::cmp::Reverse(x.row.length), x.n)),
-                "time" => r.sort_by_key(|x| (std::cmp::Reverse(x.row.ttfb_us), x.n)),
-                "n" => {}
-                o => return Err(CallError::usage(format!("sort must be n, anomaly, status, len or time, got {o:?}"))),
+            if sort == "anomaly" {
+                r.sort_by(|x, y| y.anomaly.total_cmp(&x.anomaly).then(x.n.cmp(&y.n)));
+            } else {
+                r.sort_by_key(|x| (sort_key(&sort, x), x.n));
             }
             let offset = usize::try_from(a.i64_or("offset", 0)?.max(0)).unwrap_or(0);
             let limit = usize::try_from(a.i64_or("limit", 50)?.clamp(1, 5000)).unwrap_or(50);
             let matched = r.len();
-            let start = match a.i64("after")? {
-                // By n the cursor is a key (rows filtered away do not matter); other orders resume
-                // after the cursor row.
-                Some(n) if by_n => r.iter().position(|x| x.n > n).unwrap_or(matched),
-                Some(n) => r.iter().position(|x| x.n == n).map_or(matched, |p| p + 1),
+            let start = match cursor {
+                Some((n, key)) => page_start(&r, &sort, n, key),
                 None => offset,
             };
             let items: Vec<Value> = r.iter().skip(start).take(limit).map(jobs::ranked_json).collect();
             let shown = items.len();
             let mut meta = json!({"total": total, "matched": matched, "offset": start, "shown": shown});
-            if start + shown < matched && let Some(last) = r.get(start + shown - 1) {
+            if total == jobs::MAX_RANKED {
+                meta["capped"] = json!(true);
+            }
+            if sort != "anomaly" && start + shown < matched && let Some(last) = r.get(start + shown - 1) {
                 meta["next"] = json!(last.n);
             }
             Ok(json!({"items": items, "meta": meta}))
@@ -1337,4 +1409,37 @@ fn register_more(r: &mut Registry<Cx>) {
 
 fn start_authz_resolved(cx: &Cx, v: &Value) -> Result<Value, CallError> {
     start_authz(cx, &Args::new("job.start", v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(n: i64, status: i64) -> jobs::Ranked {
+        jobs::Ranked {
+            n,
+            row: Row {
+                status,
+                ..Row::default()
+            },
+            anomaly: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_filtered_out_cursor_row_still_advances() {
+        // Sorted by (status, n); the cursor row (n=2, status 404) was filtered away.
+        let all = [row(1, 200), row(2, 404), row(3, 200), row(4, 500)];
+        let key = all.iter().find(|x| x.n == 2).map(|x| sort_key("status", x));
+        let mut shown: Vec<jobs::Ranked> = all
+            .iter()
+            .filter(|x| x.row.status != 404)
+            .cloned()
+            .collect();
+        shown.sort_by_key(|x| (sort_key("status", x), x.n));
+        let start = page_start(&shown, "status", 2, key);
+        assert_eq!(shown[start].n, 4, "resumes after the cursor's place");
+        assert_eq!(page_start(&shown, "status", 3, Some(200)), 2);
+        assert_eq!(page_start(&shown, "status", 9, None), shown.len());
+    }
 }

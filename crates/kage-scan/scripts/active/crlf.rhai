@@ -7,7 +7,7 @@ fn check(ex) {
         if !["query", "path", "header", "cookie", "form"].contains(p.kind) {
             continue;
         }
-        for q in kg_take([["%0d%0aX-Kage-Injected:%20" + t, true], ["\r\nX-Kage-Injected: " + t, true], ["%E5%98%8A%E5%98%8DX-Kage-Injected:%20" + t, true]]) {
+        for q in kg_take([["%0d%0aX-Kage-Injected:%20" + t, true], ["%0aX-Kage-Injected:%20" + t, true], ["%E5%98%8A%E5%98%8DX-Kage-Injected:%20" + t, true], ["%250d%250aX-Kage-Injected:%20" + t, true]]) {
             let r = scan.probe(ex.id, p.id, p.value + q[0], #{raw: q[1]});
             if kg_header(r, "x-kage-injected") == t {
                 found.push(kg_issue("crlf-injection", "HTTP response header injection (CRLF)", "medium", "certain", p, r,

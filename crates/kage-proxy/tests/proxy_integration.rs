@@ -3605,12 +3605,36 @@ async fn wireguard_peer_tunnels_tcp_udp_and_dns() {
         }
     });
 
+    // Devices may not reach the host's loopback, so they talk to TEST-NET addresses the
+    // test's dialers send to the local servers.
+    let SocketAddr::V4(origin) = origin else {
+        unreachable!("origin bound to IPv4");
+    };
+    let to_local = |addr: &str| -> String {
+        let a: SocketAddrV4 = addr.parse().expect("ipv4 target");
+        format!("127.0.0.1:{}", a.port())
+    };
+    let dial_context: DialFn = Arc::new(move |_cancel, _net, addr: String| {
+        let local = to_local(&addr);
+        Box::pin(async move {
+            let s = TcpStream::connect(&local).await?;
+            Ok(Box::new(s) as BoxConn)
+        })
+    });
+    let dial_context_udp: Udp4ResolverFn = Arc::new(move |_cancel, addr: String| {
+        Box::pin(async move { Ok(to_local(&addr).parse::<SocketAddrV4>().expect("local")) })
+    });
+    let udp_dst = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), echo_addr.port());
+    let tcp_dst = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 8), origin.port());
+
     let peer = tr.add_wireguard_peer("phone-1").expect("add peer");
     assert_eq!(peer.address, Ipv4Addr::from(WG_CLIENT_IP));
     let bound = tr
         .start_wireguard(kage_proxy::WireGuardConfig {
             addr: "127.0.0.1:0".into(),
             dns_upstream: Some(SocketAddr::V4(echo_addr)),
+            dial_context: Some(dial_context),
+            dial_context_udp: Some(dial_context_udp),
             ..Default::default()
         })
         .await
@@ -3642,16 +3666,13 @@ async fn wireguard_peer_tunnels_tcp_udp_and_dns() {
     assert_eq!(wg.recv_udp(dns, 5353).await, b"dns-probe");
 
     // Other UDP is relayed to its destination.
-    wg.send_udp(5354, echo_addr, b"udp-probe").await;
-    assert_eq!(wg.recv_udp(echo_addr, 5354).await, b"udp-probe");
+    wg.send_udp(5354, udp_dst, b"udp-probe").await;
+    assert_eq!(wg.recv_udp(udp_dst, 5354).await, b"udp-probe");
 
     // TCP goes through the MITM proxy and is tagged with the peer name.
-    let SocketAddr::V4(origin) = origin else {
-        unreachable!("origin bound to IPv4");
-    };
-    let req = format!("GET /wg HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n");
+    let req = format!("GET /wg HTTP/1.1\r\nHost: {tcp_dst}\r\nConnection: close\r\n\r\n");
     let resp = wg
-        .tcp_exchange(40000, origin, req.as_bytes(), "path=/wg")
+        .tcp_exchange(40000, tcp_dst, req.as_bytes(), "path=/wg")
         .await;
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     let rows = wait_exchanges(&tr, 1).await;
@@ -4364,4 +4385,299 @@ fn import_spec_rejects_hostile_documents() {
     assert_eq!((res.imported, res.failed), (0, 1), "{res:?}");
     assert!(res.errors[0].reason.contains("line break"), "{res:?}");
     tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn persona_macros_learn_cookies_expand_and_decode() {
+    use http_body_util::BodyExt as _;
+    use kage_session::{ExtractFrom, ExtractTo, Extraction, MacroStep, Persona, RefreshMacro};
+
+    let tmp = TempDir::new("persona-macros");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    let bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&bodies);
+    let server = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tcp),
+                        service_fn(move |req: Request<Incoming>| {
+                            let seen = Arc::clone(&seen);
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let body = req.into_body().collect().await.map(|b| b.to_bytes());
+                                seen.lock().expect("bodies").push(
+                                    String::from_utf8_lossy(&body.unwrap_or_default()).into_owned(),
+                                );
+                                let resp = if path == "/login" {
+                                    let mut r =
+                                        build_resp("text/plain", None, Bytes::from_static(b"ok"));
+                                    r.headers_mut().insert(
+                                        "set-cookie",
+                                        http::HeaderValue::from_static("sid=new; Path=/"),
+                                    );
+                                    r
+                                } else {
+                                    let mut gz = Vec::new();
+                                    let mut e = GzEncoder::new(&mut gz, Compression::default());
+                                    e.write_all(br#"{"t":"Z"}"#).expect("gzip");
+                                    e.finish().expect("gzip end");
+                                    build_resp("application/json", Some("gzip"), Bytes::from(gz))
+                                };
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    let login = tr
+        .record_raw(RawExchange {
+            method: "POST".into(),
+            url: format!("http://{addr}/login"),
+            request_body: b"u=recorded".to_vec(),
+            ..RawExchange::default()
+        })
+        .expect("record login");
+    let token = tr
+        .record_raw(RawExchange {
+            method: "GET".into(),
+            url: format!("http://{addr}/token"),
+            ..RawExchange::default()
+        })
+        .expect("record token");
+    let resolve: kage_proxy::Resolve = Arc::new(|host: String, port: u16| {
+        Box::pin(async move {
+            tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map(Iterator::collect)
+                .map_err(|e| e.to_string())
+        })
+    });
+    let gate: kage_proxy::MacroGate = Arc::new(move |_: &str, _: &str| Ok(Arc::clone(&resolve)));
+    let expand: kage_proxy::MacroExpand =
+        Arc::new(|t: &str| Ok(t.replace("{{acct:a.user}}", "alice")));
+
+    // A one-step macro without extraction learns its Set-Cookie.
+    tr.sessions().upsert(Persona {
+        key: "one".into(),
+        refresh: Some(RefreshMacro {
+            exchange_id: login.clone(),
+            ..RefreshMacro::default()
+        }),
+        ..Persona::default()
+    });
+    tr.refresh_persona("one", Some(Arc::clone(&gate)), None, None, None)
+        .await
+        .expect("one-step refresh");
+    let state = tr.sessions().snapshot("one").expect("persona").0;
+    assert!(
+        state
+            .cookies
+            .iter()
+            .any(|c| c.name == "sid" && c.value == "new"),
+        "{state:?}"
+    );
+
+    // Step templates expand at send time.
+    tr.sessions().upsert(Persona {
+        key: "tpl".into(),
+        refresh: Some(RefreshMacro {
+            exchange_id: login.clone(),
+            steps: vec![MacroStep {
+                exchange_id: login.clone(),
+                body: Some("u={{acct:a.user}}".into()),
+                ..MacroStep::default()
+            }],
+            ..RefreshMacro::default()
+        }),
+        ..Persona::default()
+    });
+    tr.refresh_persona("tpl", Some(Arc::clone(&gate)), Some(expand), None, None)
+        .await
+        .expect("templated refresh");
+    assert!(
+        bodies
+            .lock()
+            .expect("bodies")
+            .iter()
+            .any(|b| b == "u=alice"),
+        "{:?}",
+        bodies.lock().expect("bodies")
+    );
+
+    // A gzip reply through the proxy is decoded, so JSON pointers read it.
+    let res = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: format!("http://{addr}/token"),
+                mode: ReplayMode::Proxy,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("proxy replay");
+    assert_eq!(res.body, br#"{"t":"Z"}"#);
+    tr.sessions().upsert(Persona {
+        key: "json".into(),
+        refresh: Some(RefreshMacro {
+            exchange_id: token,
+            extract: vec![Extraction {
+                from: ExtractFrom::JsonPointer {
+                    pointer: "/t".into(),
+                },
+                to: ExtractTo::Header {
+                    name: "Authorization".into(),
+                    template: "Bearer {}".into(),
+                },
+            }],
+            ..RefreshMacro::default()
+        }),
+        ..Persona::default()
+    });
+    tr.refresh_persona("json", Some(gate), None, None, None)
+        .await
+        .expect("json refresh");
+    let state = tr.sessions().snapshot("json").expect("persona").0;
+    assert_eq!(
+        state.headers,
+        [("Authorization".to_owned(), "Bearer Z".to_owned())]
+    );
+    server.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn intercept_filters_on_plaintext_and_releases_by_owner() {
+    use kage_proxy::{Hold, HoldCtx};
+
+    let tmp = TempDir::new("intercept-owners");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = spawn_echo_origin(false).await;
+    let base = format!("http://{origin}");
+    let mine = tagged(&tr, "t1-o");
+    let ic = Arc::clone(tr.intercept());
+    // Holds a response only when its plaintext matches; owners from the request path.
+    ic.set_hold_filter(Some(Arc::new(|ctx: &HoldCtx<'_>| {
+        let owners = if ctx.flow.request.url.query() == Some("both") {
+            ["a", "b"].map(str::to_owned).into()
+        } else {
+            ["a"].map(str::to_owned).into()
+        };
+        match ctx.phase {
+            InterceptPhase::Request => None,
+            _ => ctx
+                .flow
+                .response
+                .as_ref()
+                .and_then(|r| r.body.as_deref())
+                .is_some_and(|b| b == b"plain-gz")
+                .then_some(Hold {
+                    timeout_secs: 0,
+                    owners,
+                }),
+        }
+    })));
+    ic.set_config(intercept_cfg(&["t1-o"], true, 0));
+
+    // The gzip body is matched decoded.
+    let a_only = tokio::spawn(mine.get(format!("{base}/gz")).send());
+    let items = wait_held_response(&tr).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].body, "plain-gz");
+
+    // Disowning: an item held by `a` alone goes; one also held by `b` stays.
+    let both = tokio::spawn(mine.get(format!("{base}/gz?both")).send());
+    wait_held(&tr, 2).await;
+    ic.disown("a");
+    assert_eq!(body_of(a_only).await.0, 200);
+    let left = wait_held(&tr, 1).await;
+    assert!(left[0].url.ends_with("/gz?both"), "{left:?}");
+    ic.disown("b");
+    assert_eq!(body_of(both).await.0, 200);
+    assert!(ic.items().is_empty());
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn socks5_udp_slow_resolve_does_not_hold_up_other_datagrams() {
+    let tmp = TempDir::new("socks5-udp-slow-resolve");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let echo = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp echo");
+    let SocketAddr::V4(echo_v4) = echo.local_addr().expect("echo addr") else {
+        panic!("expected v4");
+    };
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, src)) = echo.recv_from(&mut buf).await {
+            let _ = echo.send_to(&buf[..n], src).await;
+        }
+    });
+    // `slow.test` never resolves; anything else is the echo server.
+    let resolver: Udp4ResolverFn = Arc::new(move |_cancel: CancellationToken, addr: String| {
+        Box::pin(async move {
+            if addr.starts_with("slow.test") {
+                std::future::pending::<()>().await;
+            }
+            Ok(echo_v4)
+        })
+    });
+    let s5_addr = tr
+        .start_socks5(Socks5Config {
+            addr: "127.0.0.1:0".to_owned(),
+            enable_udp: true,
+            resolve_udp4: Some(resolver),
+            ..Socks5Config::default()
+        })
+        .await
+        .expect("start socks5");
+
+    let mut ctrl = TcpStream::connect(&s5_addr).await.expect("connect socks5");
+    ctrl.write_all(&[5, 1, 0]).await.expect("greet");
+    let mut g = [0u8; 2];
+    ctrl.read_exact(&mut g).await.expect("greet resp");
+    ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .expect("udp assoc");
+    let mut rep = [0u8; 10];
+    ctrl.read_exact(&mut rep).await.expect("assoc rep");
+    assert_eq!(rep[1], 0);
+    let relay = SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::LOCALHOST,
+        u16::from_be_bytes([rep[8], rep[9]]),
+    ));
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+
+    // Datagram A to a name whose resolve never ends (SOCKS5 domain address).
+    let mut a = vec![0, 0, 0, 3, 9];
+    a.extend_from_slice(b"slow.test");
+    a.extend_from_slice(&53u16.to_be_bytes());
+    a.extend_from_slice(b"stuck");
+    client.send_to(&a, relay).await.expect("send A");
+    // Datagram B still goes out at once.
+    let b = build_socks5_udp_packet(*echo_v4.ip(), echo_v4.port(), b"fast").expect("pkt");
+    client.send_to(&b, relay).await.expect("send B");
+    let mut buf = [0u8; 512];
+    let (n, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .expect("B answered while A still resolves")
+        .expect("recv");
+    let (_, _, _, payload) = parse_socks5_udp_header(&buf[..n]).expect("reply");
+    assert_eq!(payload, b"fast");
+
+    drop(ctrl);
+    echo_task.abort();
+    tr.close().expect("close");
+    let _ = proxy_task.await;
 }

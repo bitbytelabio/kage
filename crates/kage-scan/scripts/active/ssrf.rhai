@@ -13,7 +13,7 @@ fn check(ex) {
         if !(names.contains(n) || p.value.starts_with("http") || regex_is_match("^[a-z0-9.-]+\\.[a-z]{2,}(/|$)", p.value)) {
             continue;
         }
-        scan.probe(ex.id, p.id, "http://{{oast}}/");
+        kg_blind(ex.id, p.id, "http://{{oast}}/", #{});
         let r = scan.probe(ex.id, p.id, "http://169.254.169.254/latest/meta-data/");
         let m = regex_find(marker, r.body);
         if m != () {

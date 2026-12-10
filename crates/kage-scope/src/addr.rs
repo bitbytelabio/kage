@@ -135,7 +135,7 @@ fn parse_target_addr(addr: &str) -> Result<Target, TargetAddrError> {
 
 /// Formats `host:port` (bracketing IPv6).
 pub fn join_host_port(host: &str, port: &str) -> String {
-    if host.contains(':') {
+    if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")

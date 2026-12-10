@@ -27,7 +27,7 @@ use super::hello::{
     HelloSpec, is_grease,
 };
 use crate::error::ProxyError;
-use crate::upstream::BoxUpstreamIo;
+use crate::upstream::{BoxUpstreamIo, UpstreamTlsPolicy};
 
 /// Chrome 133+ TLS 1.2 cipher suites (after the three TLS 1.3 suites), used when none of the
 /// client's TLS 1.2 suites is supported by BoringSSL.
@@ -99,6 +99,22 @@ fn tls13_cipher(id: u16) -> Option<Tls13Cipher> {
     })
 }
 
+/// Extra trust anchors of a profile, compared by identity (one policy, one list).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExtraRoots(Option<Arc<[rustls::pki_types::CertificateDer<'static>]>>);
+
+impl PartialEq for ExtraRoots {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ExtraRoots {}
+
 /// Context-level (`SSL_CTX`) settings derived from a hello; equal profiles share a connector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CtxProfile {
@@ -123,12 +139,14 @@ pub(crate) struct CtxProfile {
     trust_anchors: Option<Vec<u8>>,
     resumption: bool,
     verify: bool,
+    /// CAs trusted beyond the system roots (with `verify`).
+    extra_roots: ExtraRoots,
     /// A QUIC context: TLS 1.3 only, handshake driven through [`super::quic::QuicCallbacks`].
     quic: bool,
 }
 
 impl CtxProfile {
-    pub(crate) fn from_spec(spec: &HelloSpec, ssl_insecure: bool) -> Self {
+    pub(crate) fn from_spec(spec: &HelloSpec, policy: &UpstreamTlsPolicy) -> Self {
         let max_version = spec.max_version().clamp(0x0301, 0x0304);
         let mut min_version = spec.min_version().clamp(0x0301, max_version);
 
@@ -216,14 +234,15 @@ impl CtxProfile {
             delegated_credentials,
             trust_anchors: spec.trust_anchors.clone(),
             resumption: max_version >= 0x0304 && spec.psk_modes.contains(&1),
-            verify: !ssl_insecure,
+            verify: policy.verifies(),
+            extra_roots: ExtraRoots(policy.extra_roots().cloned()),
             quic: false,
         }
     }
 
     /// The profile of a QUIC hello: TLS 1.3 only, no session resumption.
-    pub(crate) fn from_quic_spec(spec: &HelloSpec, ssl_insecure: bool) -> Self {
-        let mut p = Self::from_spec(spec, ssl_insecure);
+    pub(crate) fn from_quic_spec(spec: &HelloSpec, policy: &UpstreamTlsPolicy) -> Self {
+        let mut p = Self::from_spec(spec, policy);
         p.quic = true;
         p.min_version = 0x0304;
         p.max_version = 0x0304;
@@ -239,7 +258,10 @@ impl CtxProfile {
             b.set_quic_method(super::quic::QuicCallbacks)?;
         }
         if self.verify {
-            b.set_cert_store_ref(native_cert_store());
+            match &self.extra_roots.0 {
+                Some(extra) => b.set_cert_store(cert_store_with(extra)),
+                None => b.set_cert_store_ref(native_cert_store()),
+            }
             b.set_verify(SslVerifyMode::PEER);
         } else {
             b.set_verify(SslVerifyMode::NONE);
@@ -392,10 +414,10 @@ pub(crate) async fn connect(
     spec: &HelloSpec,
     host: &str,
     alpn: &[Vec<u8>],
-    ssl_insecure: bool,
+    policy: &UpstreamTlsPolicy,
 ) -> Result<SslStream<BoxUpstreamIo>, ProxyError> {
-    let entry = connector_for(CtxProfile::from_spec(spec, ssl_insecure))?;
-    let ssl = configure_ssl(&entry, spec, host, alpn, ssl_insecure)?;
+    let entry = connector_for(CtxProfile::from_spec(spec, policy))?;
+    let ssl = configure_ssl(&entry, spec, host, alpn, policy.verifies())?;
     let mut stream =
         SslStream::new(ssl, io).map_err(|e| ProxyError::Tls(format!("upstream tls: {e}")))?;
     Pin::new(&mut stream)
@@ -412,14 +434,14 @@ pub(crate) fn configure_ssl(
     spec: &HelloSpec,
     host: &str,
     alpn: &[Vec<u8>],
-    ssl_insecure: bool,
+    verify: bool,
 ) -> Result<btls::ssl::Ssl, ProxyError> {
     let tls_err = |e: &dyn std::fmt::Display| ProxyError::Tls(format!("upstream tls: {e}"));
     let host = host.trim_start_matches('[').trim_end_matches(']');
 
     let mut cfg = entry.connector.configure().map_err(|e| tls_err(&e))?;
     cfg.set_use_server_name_indication(spec.has_extension(EXT_SERVER_NAME));
-    cfg.set_verify_hostname(!ssl_insecure);
+    cfg.set_verify_hostname(verify);
     if !alpn.is_empty() {
         let mut wire = Vec::with_capacity(alpn.iter().map(|p| p.len() + 1).sum());
         for proto in alpn {
@@ -464,18 +486,33 @@ pub(crate) fn configure_ssl(
     cfg.into_ssl(host).map_err(|e| tls_err(&e))
 }
 
-/// Native root store for verifying upstream certificates (only when not `ssl_insecure`).
+/// The system roots, parsed once.
+static NATIVE_X509: LazyLock<Vec<X509>> = LazyLock::new(|| {
+    rustls_native_certs::load_native_certs()
+        .certs
+        .iter()
+        .filter_map(|c| X509::from_der(c).ok())
+        .collect()
+});
+
+/// Native root store for verifying upstream certificates (only when verifying).
 fn native_cert_store() -> &'static X509Store {
-    static STORE: LazyLock<X509Store> = LazyLock::new(|| {
-        let mut builder = X509StoreBuilder::new().expect("allocating an X509_STORE");
-        for cert in rustls_native_certs::load_native_certs().certs {
-            if let Ok(x509) = X509::from_der(&cert) {
-                let _ = builder.add_cert(x509);
-            }
-        }
-        builder.build()
-    });
+    static STORE: LazyLock<X509Store> = LazyLock::new(|| cert_store_with(&[]));
     &STORE
+}
+
+/// The system roots plus `extra` (certificates BoringSSL cannot parse are skipped).
+fn cert_store_with(extra: &[rustls::pki_types::CertificateDer<'static>]) -> X509Store {
+    let mut builder = X509StoreBuilder::new().expect("allocating an X509_STORE");
+    for x509 in NATIVE_X509.iter() {
+        let _ = builder.add_cert(x509.clone());
+    }
+    for cert in extra {
+        if let Ok(x509) = X509::from_der(cert) {
+            let _ = builder.add_cert(x509);
+        }
+    }
+    builder.build()
 }
 
 /// `SSLKEYLOGFILE` sink shared by all connectors.
@@ -566,11 +603,65 @@ mod tests {
         let alpn = spec.alpn.clone();
         let spec_owned = spec.clone();
         let client = tokio::spawn(async move {
-            let _ = connect(Box::new(tcp), &spec_owned, &host, &alpn, true).await;
+            let _ = connect(
+                Box::new(tcp),
+                &spec_owned,
+                &host,
+                &alpn,
+                &UpstreamTlsPolicy::insecure(),
+            )
+            .await;
         });
         let raw = capture.await.expect("capture task");
         client.abort();
         HelloSpec::parse_records(&raw).expect("mirrored hello parses")
+    }
+
+    /// The mirrored client verifies against the policy's extra CAs, not only the system roots.
+    #[tokio::test]
+    async fn mirrored_connect_trusts_the_policys_extra_cas() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+        let cert = CertificateDer::from(ck.cert.der().to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .expect("server cert");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(sock).await;
+                });
+            }
+        });
+        let spec = HelloSpec::parse_records(CHROME_158).expect("fixture");
+        let dial = |policy: UpstreamTlsPolicy| {
+            let spec = spec.clone();
+            async move {
+                let tcp = TcpStream::connect(addr).await.expect("connect");
+                connect(Box::new(tcp), &spec, "localhost", &[], &policy)
+                    .await
+                    .map(|_| ())
+            }
+        };
+        dial(UpstreamTlsPolicy::new(true, vec![cert], Vec::new()))
+            .await
+            .expect("the extra CA verifies the upstream");
+        assert!(
+            dial(UpstreamTlsPolicy::new(true, Vec::new(), Vec::new()))
+                .await
+                .is_err(),
+            "system roots alone reject a private CA"
+        );
     }
 
     fn non_grease(v: &[u16]) -> Vec<u16> {

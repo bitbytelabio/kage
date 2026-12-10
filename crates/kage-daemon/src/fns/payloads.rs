@@ -13,26 +13,41 @@ pub(super) const MAX_COMBOS: usize = 1_000_000;
 const MAX_WIDTH: usize = 64;
 /// Length of `chars:` strings.
 const MAX_CHARS_LEN: u32 = 12;
+/// Largest `file:` payload list.
+const MAX_PAYLOAD_FILE: u64 = 64 << 20;
+
+/// Reads a `file:` payload list.
+pub(super) type ReadFile<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, CallError>;
+
+/// The `file:` reader of `d`: a regular project file (DR-3) of at most 64 MiB.
+pub(super) fn file_reader(
+    d: &crate::daemon::Daemon,
+) -> impl Fn(&str) -> Result<Vec<u8>, CallError> + '_ {
+    move |p| crate::confine::read_confined(d, p, MAX_PAYLOAD_FILE, "payload file").map(|(_, b)| b)
+}
 
 /// One payload set: a list, or a generator spec string:
 /// `num:FROM..TO[:STEP[:WIDTH]]`, `date:YYYY-MM-DD..YYYY-MM-DD[:FORMAT][/STEPd]`
 /// (FORMAT tokens YYYY, MM, DD; e.g. `date:2024-01-01..2024-01-31:DD/MM/YYYY/7d`),
 /// `null:N` (N empty payloads), `file:PATH` (one per line), `list:a,b,c`, `chars:SET:LEN`
 /// (every string of LEN characters from SET).
-pub(super) fn set_of(spec: &serde_json::Value) -> Result<Vec<String>, CallError> {
+pub(super) fn set_of(
+    spec: &serde_json::Value,
+    read: ReadFile<'_>,
+) -> Result<Vec<String>, CallError> {
     match spec {
         serde_json::Value::Array(a) => Ok(a
             .iter()
             .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
             .collect()),
-        serde_json::Value::String(s) => generate(s),
+        serde_json::Value::String(s) => generate(s, read),
         _ => Err(CallError::usage(
             "a payload set is an array or a generator string (num:1..100)",
         )),
     }
 }
 
-fn generate(spec: &str) -> Result<Vec<String>, CallError> {
+fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
     let bad = |m: &str| CallError::usage(format!("payload set {spec:?}: {m}"));
     let (kind, rest) = spec
         .split_once(':')
@@ -153,7 +168,8 @@ fn generate(spec: &str) -> Result<Vec<String>, CallError> {
             Ok(vec![String::new(); n])
         }
         "file" => {
-            let raw = std::fs::read_to_string(rest).map_err(|e| bad(&e.to_string()))?;
+            let raw = String::from_utf8(read(rest)?)
+                .map_err(|_| CallError::usage("payload file: not UTF-8"))?;
             Ok(raw
                 .lines()
                 .map(|l| l.trim_end_matches('\r').to_owned())
@@ -362,6 +378,10 @@ pub(super) fn combos(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn set_of(spec: &serde_json::Value) -> Result<Vec<String>, CallError> {
+        super::set_of(spec, &|p| Err(CallError::not_found(p.to_owned())))
+    }
 
     #[test]
     fn generators() {

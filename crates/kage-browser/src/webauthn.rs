@@ -121,8 +121,14 @@ pub fn sync_of(ev: &CdpEvent) -> Option<VaultSync> {
 }
 
 /// Enables WebAuthn on a page session, adds a CTAP2.1 internal authenticator (resident keys,
-/// user verification, automatic presence) and loads `creds`; returns the authenticator id.
-pub async fn install(run: &Running, session: &str, creds: &[VirtualCredential]) -> Result<String> {
+/// user verification, presence simulated when `presence`) and loads `creds`; returns the
+/// authenticator id.
+pub async fn install(
+    run: &Running,
+    session: &str,
+    creds: &[VirtualCredential],
+    presence: bool,
+) -> Result<String> {
     run.call(Some(session), "WebAuthn.enable", json!({"enableUI": false}))
         .await?;
     let r = run
@@ -136,7 +142,7 @@ pub async fn install(run: &Running, session: &str, creds: &[VirtualCredential]) 
                 "hasResidentKey": true,
                 "hasUserVerification": true,
                 "isUserVerified": true,
-                "automaticPresenceSimulation": true,
+                "automaticPresenceSimulation": presence,
                 "defaultBackupEligibility": false,
                 "defaultBackupState": false,
             }}),
@@ -158,9 +164,56 @@ pub async fn install(run: &Running, session: &str, creds: &[VirtualCredential]) 
     Ok(id)
 }
 
+/// Whether a page on `host` may use the authenticator: `host` is one of `rp_ids` or a
+/// subdomain of one (the WebAuthn RP ID rule).
+pub fn rp_allowed(host: &str, rp_ids: &[String]) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    rp_ids.iter().any(|rp| {
+        let rp = rp.trim_end_matches('.').to_ascii_lowercase();
+        !rp.is_empty()
+            && (host == rp
+                || host
+                    .strip_suffix(rp.as_str())
+                    .is_some_and(|rest| rest.ends_with('.')))
+    })
+}
+
+/// Turns the authenticator's simulated user presence on or off for a page session (off: a
+/// ceremony waits for a presence that never comes, so nothing is signed or registered).
+pub async fn set_presence(run: &Running, session: &str, on: bool) -> Result<()> {
+    let Some(id) = run.authenticator(session).await else {
+        return Ok(());
+    };
+    run.call(
+        Some(session),
+        "WebAuthn.setAutomaticPresenceSimulation",
+        json!({"authenticatorId": id, "enabled": on}),
+    )
+    .await
+    .map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rp_ids_match_exact_hosts_and_subdomains() {
+        let rps = vec!["t.com".to_owned(), "Login.Example.org".to_owned()];
+        for (host, ok) in [
+            ("t.com", true),
+            ("app.t.com", true),
+            ("T.COM.", true),
+            ("evilt.com", false),
+            ("t.com.evil", false),
+            ("login.example.org", true),
+            ("example.org", false),
+            ("", false),
+        ] {
+            assert_eq!(rp_allowed(host, &rps), ok, "{host}");
+        }
+        assert!(!rp_allowed("t.com", &[String::new()]));
+    }
 
     #[test]
     fn credentials_round_trip_and_events_map_to_vault_changes() {

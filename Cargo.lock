@@ -2888,12 +2888,9 @@ dependencies = [
  "bytes",
  "clap",
  "flate2",
- "hex",
  "http",
- "kage-api",
  "kage-daemon",
  "kage-engine",
- "kage-intruder",
  "kage-oast",
  "kage-proxy",
  "kage-rpc",
@@ -3005,7 +3002,9 @@ dependencies = [
  "kage-session",
  "kage-vault",
  "kage-view",
+ "libc",
  "md-5",
+ "memchr",
  "nix 0.32.0",
  "regex",
  "rmpv",
@@ -3059,6 +3058,7 @@ dependencies = [
  "kage-quic",
  "kage-scope",
  "loona-hpack",
+ "nix 0.32.0",
  "pem 3.0.6",
  "percent-encoding",
  "quinn",
@@ -3428,6 +3428,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+ "zstd",
 ]
 
 [[package]]

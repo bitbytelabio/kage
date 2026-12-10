@@ -676,9 +676,14 @@ mod tests {
             };
             // TCP (HTTP/2 when the profile has it).
             let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
-            let (io, alpn) = connect_fingerprinted_tls(Box::new(tcp), &fp, "localhost", true)
-                .await
-                .expect("mirrored tls");
+            let (io, alpn) = connect_fingerprinted_tls(
+                Box::new(tcp),
+                &fp,
+                "localhost",
+                &crate::UpstreamTlsPolicy::insecure(),
+            )
+            .await
+            .expect("mirrored tls");
             assert_eq!(alpn.as_deref(), Some(&b"h2"[..]), "{}", p.id);
             let (_, body, _) = fingerprinted_h2_send(io, &fp, req(), 1 << 20)
                 .await
@@ -720,9 +725,10 @@ mod tests {
                 &fp,
                 vec![addr],
                 "localhost",
+                &addr.to_string(),
                 req(),
                 1 << 20,
-                true,
+                &crate::UpstreamTlsPolicy::insecure(),
                 Duration::from_secs(10),
             )
             .await

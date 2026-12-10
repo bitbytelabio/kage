@@ -141,7 +141,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("export.snippet", Effect::Reads)
+        FnDesc::new("export.snippet", Effect::Mutates)
             .doc("A recorded request as code: curl (POSIX shell), python (requests) or http (raw HTTP/1.1). Credentials are kept: the snippet replays the request as recorded.")
             .example("export.snippet(\"<id>\", #{format: \"python\"})")
             .arg("id", "string", "exchange id or handle")

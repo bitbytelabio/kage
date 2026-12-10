@@ -32,6 +32,6 @@ fn check(ex) {
             "611", "Disable DTDs and external entity resolution in the XML parser."));
     }
     let blind = "<?xml version=\"1.0\"?><!DOCTYPE " + name + " [<!ENTITY % kgo SYSTEM \"http://{{oast}}/x\"> %kgo;]><" + name + "/>";
-    scan.probe(ex.id, "", "", #{body: blind, content_type: if ct == "" { "application/xml" } else { ct }});
+    kg_blind(ex.id, "", "", #{body: blind, content_type: if ct == "" { "application/xml" } else { ct }});
     found
 }

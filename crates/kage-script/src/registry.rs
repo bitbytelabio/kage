@@ -142,8 +142,13 @@ impl FnDesc {
         format!("{}({}) -> {}", self.name, params.join(", "), self.returns)
     }
 
+    /// Whether `k` is one of this function's parameters or options.
+    pub fn declares(&self, k: &str) -> bool {
+        self.type_of(k).is_some()
+    }
+
     /// The declared type of argument `k` (a parameter or an option).
-    fn type_of(&self, k: &str) -> Option<&'static str> {
+    pub fn type_of(&self, k: &str) -> Option<&'static str> {
         self.params
             .iter()
             .find(|p| !p.flatten && p.name == k)
@@ -576,6 +581,12 @@ impl<'a> Args<'a> {
         }
     }
 
+    /// Like [`Self::bool`] for guards: absent is `false`, an unparsable value is `true` (fails
+    /// closed).
+    pub fn flag(&self, k: &str) -> bool {
+        self.bool(k).unwrap_or(true)
+    }
+
     /// A list of strings: an array, or one comma-separated string.
     pub fn strings(&self, k: &str) -> Vec<String> {
         match self.get(k) {
@@ -620,6 +631,16 @@ mod tests {
             |(), v| async move { Ok(v) },
         );
         r
+    }
+
+    #[test]
+    fn flag_fails_closed() {
+        let v = json!({"a": "yes", "b": "bogus", "c": false});
+        let a = Args::new("f", &v);
+        assert!(a.flag("a"));
+        assert!(a.flag("b"), "an unparsable value counts as set");
+        assert!(!a.flag("c"));
+        assert!(!a.flag("absent"));
     }
 
     #[tokio::test]

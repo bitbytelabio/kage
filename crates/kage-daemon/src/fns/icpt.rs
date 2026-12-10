@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use kage_engine::Headers;
 use kage_hook::{Filter, FilterInput};
-use kage_proxy::{HoldCtx, InterceptConfig, InterceptEdit, InterceptItem, InterceptPhase};
+use kage_proxy::{Hold, HoldCtx, InterceptConfig, InterceptEdit, InterceptItem, InterceptPhase};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{Handle, Kind, fence, redact_head, wrap};
 use regex::Regex;
@@ -155,36 +155,50 @@ pub(crate) fn install_hooks(d: &Arc<Daemon>) {
             InterceptPhase::Response => format!("{} {} → {}", item.method, item.url, item.status),
             InterceptPhase::Ws => format!("ws {} {}", item.direction, item.url),
         };
-        let inside = scope_in(&d, &item.url);
-        d.events.emit(
-            "held",
-            "",
-            &format!("{} tag={} {what} {}", Handle::new(Kind::Intercept, item.id.to_string()), if item.tag.is_empty() { "-" } else { &item.tag }, human_size(size)),
-            json!({"id": item.id, "tag": item.tag, "url": item.url, "phase": item.phase, "direction": item.direction, "scope": if inside { "in" } else { "out" }}),
-        );
+        let (id, tag, url, phase, direction) =
+            (item.id, item.tag.clone(), item.url.clone(), item.phase, item.direction.clone());
+        // The scope check and the event write may block: not on the proxy's async worker.
+        tokio::task::spawn_blocking(move || {
+            let inside = scope_in(&d, &url);
+            d.events.emit(
+                "held",
+                "",
+                &format!("{} tag={} {what} {}", Handle::new(Kind::Intercept, id.to_string()), if tag.is_empty() { "-" } else { &tag }, human_size(size)),
+                json!({"id": id, "tag": tag, "url": url, "phase": phase, "direction": direction, "scope": if inside { "in" } else { "out" }}),
+            );
+        });
     })));
     let w: Weak<Daemon> = Arc::downgrade(d);
     d.traffic
         .intercept()
         .set_hold_filter(Some(Arc::new(move |ctx: &HoldCtx<'_>| {
             let d = w.upgrade()?;
-            let candidates: Vec<Owner> = d
+            let candidates: Vec<(String, Owner)> = d
                 .icpt
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .filter(|o| o.sources.contains(ctx.tag) && o.wants_phase(ctx.phase))
-                .cloned()
+                .iter()
+                .filter(|(_, o)| o.sources.contains(ctx.tag) && o.wants_phase(ctx.phase))
+                .map(|(id, o)| (id.clone(), o.clone()))
                 .collect();
             if candidates.is_empty() {
                 return None;
             }
             let url = kage_proxy::item_url(ctx.flow, ctx.phase);
             let inside = scope_in(&d, &url);
-            candidates
-                .iter()
-                .filter(|o| (o.scope_all || inside) && o.matches(ctx, &url))
-                .fold(None, |acc, o| merge_timeout(acc, o.timeout_secs))
+            let mut timeout = None;
+            let mut owners = BTreeSet::new();
+            for (id, o) in candidates
+                .into_iter()
+                .filter(|(_, o)| (o.scope_all || inside) && o.matches(ctx, &url))
+            {
+                timeout = merge_timeout(timeout, o.timeout_secs);
+                owners.insert(id);
+            }
+            Some(Hold {
+                timeout_secs: timeout?,
+                owners,
+            })
         })));
 }
 
@@ -355,6 +369,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&cx.s.id);
             apply(&cx.d);
+            // Items other sessions still hold stay held.
+            cx.d.traffic.intercept().disown(&cx.s.id);
             Ok(json!({"on": false, "held": cx.d.traffic.intercept().held_len()}))
         },
     );
@@ -442,9 +458,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     Some(b) => Some(ex(&b)?),
                     None => None,
                 };
+                let url = a.str("url").map(|u| ex(&u)).transpose()?;
+                if let Some(u) = &url {
+                    crate::egress::check(&cx, u).await?;
+                }
                 Some(InterceptEdit {
                     method: a.str("method"),
-                    url: a.str("url").map(|u| ex(&u)).transpose()?,
+                    url,
                     status: a.i64("status")?.map(|s| u16::try_from(s).unwrap_or(0)),
                     headers,
                     body,
@@ -491,6 +511,7 @@ pub(crate) fn forget(d: &Daemon, session: &str) {
     if removed {
         apply(d);
     }
+    d.traffic.intercept().disown(session);
 }
 
 #[cfg(test)]

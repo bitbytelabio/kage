@@ -127,14 +127,36 @@ fn side_of(a: &Args<'_>, h: &Handle) -> Result<BodySide, CallError> {
         .unwrap_or(BodySide::Resp))
 }
 
+/// The byte range in `text` of the first case-insensitive match of `needle`. Lowercasing can
+/// change byte lengths (`İ` → `i̇`, `K` (Kelvin) → `k`), so offsets in the lowered text are
+/// mapped back to the source characters they came from.
+fn find_ci(text: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return Some((0, 0));
+    }
+    let mut lower = String::with_capacity(text.len());
+    // For each byte of `lower`: the source char's byte range.
+    let mut span: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        let src = (i, i + c.len_utf8());
+        for l in c.to_lowercase() {
+            lower.push(l);
+            span.extend(std::iter::repeat_n(src, l.len_utf8()));
+        }
+    }
+    let needle = needle.to_lowercase();
+    let at = lower.find(&needle)?;
+    let end = at + needle.len();
+    Some((span[at].0, span[end - 1].1))
+}
+
 fn snippet(text: &str, needle: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    let at = lower.find(&needle.to_lowercase())?;
+    let (at, hit_end) = find_ci(text, needle)?;
     let mut start = at.saturating_sub(60);
     while !text.is_char_boundary(start) {
         start -= 1;
     }
-    let mut end = (at + needle.len() + 60).min(text.len());
+    let mut end = (hit_end + 60).min(text.len());
     while !text.is_char_boundary(end) {
         end += 1;
     }
@@ -880,6 +902,19 @@ fn masked(cx: &Cx, text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippets_find_the_match_when_lowercasing_changes_lengths() {
+        let grows = format!("{} token here {}", "İ".repeat(100), "x".repeat(100));
+        let s = snippet(&grows, "TOKEN").expect("found");
+        assert!(s.contains("token here"), "{s}");
+        let shrinks = format!("{} token here {}", "\u{212A}".repeat(100), "x".repeat(100));
+        let s = snippet(&shrinks, "TOKEN").expect("found");
+        assert!(s.contains("token here"), "{s}");
+        assert_eq!(find_ci("abc", ""), Some((0, 0)));
+        assert_eq!(find_ci("xİy", "i̇"), Some((1, 3)));
+        assert!(snippet("abc", "zz").is_none());
+    }
 
     #[test]
     fn grpc_frames_render_their_messages() {

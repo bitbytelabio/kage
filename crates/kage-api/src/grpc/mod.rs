@@ -152,6 +152,40 @@ pub async fn call_json(
     Ok(JsonCall { result: res, view })
 }
 
+/// Decodes a captured body: gRPC frames (data and gRPC-Web trailers) when they cover the whole
+/// input, else one bare message. `typed` is a schema and message type for a typed decode.
+pub fn decode_body(
+    raw: &[u8],
+    bare: bool,
+    typed: Option<(&schema::DescriptorPool, &str)>,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let framed = !bare && frame::is_framed(raw);
+    let (messages, trailer_pairs) = if framed {
+        frame::decode_frames(raw)?
+    } else {
+        (vec![raw.to_vec()], Vec::new())
+    };
+    let decoded: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| schema::message_json(typed, m))
+        .collect();
+    let mut out = json!({ "framed": framed, "messages": decoded });
+    if !trailer_pairs.is_empty() {
+        let trailers: std::collections::BTreeMap<String, String> =
+            trailer_pairs.into_iter().collect();
+        if let Some(code) = trailers
+            .get("grpc-status")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            out["grpc_status"] = json!(code);
+            out["grpc_status_name"] = json!(status_name(code));
+        }
+        out["trailers"] = json!(trailers);
+    }
+    Ok(out)
+}
+
 /// Name of a gRPC status code.
 pub fn status_name(code: i32) -> &'static str {
     match code {

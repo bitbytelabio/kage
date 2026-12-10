@@ -94,7 +94,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let raw_mode = a.bool("raw")?;
             let body = a.str("body");
             let ct = a.str("content_type");
-            let persona = a.str("persona");
+            let persona = a.str("persona").or_else(|| cx.persona.as_deref().map(str::to_owned));
             let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
             let cx2 = cx.clone();
             let (mut draft, raw) = tokio::task::spawn_blocking(move || base(&cx2, &ex))

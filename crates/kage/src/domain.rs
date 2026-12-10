@@ -427,6 +427,25 @@ pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value
     Err(usage(format!("unknown verb `{group} {}`", rest[0])).with_hint(hint))
 }
 
+/// The function `words` name (as [`resolve`] finds it), without binding or printing.
+fn lookup(words: &[String]) -> Option<&'static FnDesc> {
+    let group = words.first()?.as_str();
+    match group {
+        "send" => return find("http.send"),
+        "diff" => return find("diff"),
+        _ => {}
+    }
+    let subs: Vec<&str> = words[1..]
+        .iter()
+        .take_while(|w| !w.starts_with('-'))
+        .take(3)
+        .map(String::as_str)
+        .collect();
+    (1..=subs.len())
+        .rev()
+        .find_map(|n| find(&format!("{group}.{}", subs[..n].join("_"))))
+}
+
 /// Global flags written after an external verb (`kage account ls --json`).
 #[derive(Default)]
 pub(crate) struct Globals {
@@ -439,10 +458,30 @@ pub(crate) struct Globals {
 
 /// Splits global flags out of an external verb's words.
 pub(crate) fn globals(words: Vec<String>) -> Result<(Vec<String>, Globals), RpcError> {
+    // A function with its own `data`, `session` or `text` option keeps those flags
+    // (`kage codec decode --data X`); only the others are global.
+    let desc = lookup(&words);
+    let global = |name: &str| !desc.is_some_and(|d| d.declares(name));
     let mut g = Globals::default();
     let mut out = Vec::with_capacity(words.len());
     let mut it = words.into_iter();
     while let Some(w) = it.next() {
+        let own = |flag: &str| {
+            w.strip_prefix("--")
+                .map(|f| f.split_once('=').map_or(f, |(n, _)| n))
+                .is_some_and(|f| f == flag)
+                && !global(flag)
+        };
+        if own("data") || own("session") || own("text") {
+            let flag = w.trim_start_matches('-').to_owned();
+            let is_bool = desc.and_then(|d| d.type_of(&flag)) == Some("bool");
+            let has_value = w.contains('=') || is_bool;
+            out.push(w);
+            if !has_value && let Some(v) = it.next() {
+                out.push(v);
+            }
+            continue;
+        }
         match w.as_str() {
             "--json" => g.json = true,
             "--text" => g.text = true,
@@ -569,6 +608,19 @@ mod tests {
 
     fn w(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn globals_leave_a_function_its_own_flags() {
+        let (out, g) = globals(w("codec decode --data abc")).unwrap();
+        assert_eq!(out, w("codec decode --data abc"));
+        assert!(g.data.is_none());
+        let (out, g) = globals(w("account ls --data /x")).unwrap();
+        assert_eq!(out, w("account ls"));
+        assert_eq!(g.data.as_deref(), Some(Path::new("/x")));
+        let (out, g) = globals(w("audit ls --session=all --json")).unwrap();
+        assert_eq!(out, w("audit ls --session=all"));
+        assert!(g.json && g.session.is_none());
     }
 
     #[test]

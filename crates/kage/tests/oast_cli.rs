@@ -31,7 +31,10 @@ async fn refused(cmd: &mut Command) -> String {
 #[tokio::test]
 async fn no_server_means_no_connection() {
     let err = refused(&mut kage()).await;
-    assert!(err.contains("no server"), "{err}");
+    assert!(
+        err.contains("no --server: pass a self-hosted server, or --allow-public-server"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

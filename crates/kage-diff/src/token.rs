@@ -201,7 +201,7 @@ pub fn analyze_tokens<S: AsRef<str>>(tokens: &[S]) -> TokenReport {
         distinct: lens.len(),
     };
     let alphabet: BTreeSet<char> = toks.iter().flatten().copied().collect();
-    let encoding = detect_encoding(&alphabet);
+    let encoding = detect_encoding(&alphabet, &toks);
     let alphabet_vec: Vec<char> = alphabet.iter().copied().collect();
 
     let char_level = char_level(&toks, &alphabet_vec);
@@ -295,7 +295,20 @@ fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
 
-fn detect_encoding(alphabet: &BTreeSet<char>) -> Encoding {
+/// Whether `t` is shaped like one base64 value: padding (at most two `=`) only at the end and
+/// only on a length that is a multiple of 4, a body length a decoder accepts (never 1 mod 4),
+/// and at least 8 characters.
+fn base64_shaped(t: &[char]) -> bool {
+    let pad = t.iter().rev().take_while(|c| **c == '=').count();
+    let body = &t[..t.len() - pad];
+    !body.contains(&'=')
+        && pad <= 2
+        && (pad == 0 || t.len().is_multiple_of(4))
+        && body.len() % 4 != 1
+        && body.len() >= 8
+}
+
+fn detect_encoding(alphabet: &BTreeSet<char>, toks: &[Vec<char>]) -> Encoding {
     if alphabet.is_empty() {
         return Encoding::Raw;
     }
@@ -313,12 +326,15 @@ fn detect_encoding(alphabet: &BTreeSet<char>) -> Encoding {
     if (lower_hex || upper_hex) && symbols >= 12 {
         return Encoding::Hex;
     }
-    // An alphanumeric alphabet is base64 only when the sample shows the extra symbols.
+    // An alphanumeric alphabet is base64 only when the sample shows the extra symbols, uses
+    // most of the alphabet, and every token is shaped like one encoded value (so paths such
+    // as `a/b` stay raw).
     let has = |c: char| alphabet.contains(&c);
-    if all(B64_STD) && (has('+') || has('/')) {
+    let shaped = toks.iter().all(|t| base64_shaped(t));
+    if shaped && all(B64_STD) && (has('+') || has('/')) && symbols >= 32 {
         return Encoding::Base64;
     }
-    if all(B64_URL) && (has('-') || has('_')) && symbols >= 60 {
+    if shaped && all(B64_URL) && (has('-') || has('_')) && symbols >= 60 {
         return Encoding::Base64url;
     }
     Encoding::Raw
@@ -421,11 +437,16 @@ fn token_bits(t: &[char], enc: Encoding, alphabet: &[char]) -> Vec<bool> {
             } else {
                 B64_URL
             };
+            let mut chars = 0;
             for c in t.iter().filter(|c| **c != '=') {
                 if let Some(v) = set.find(*c) {
                     push(&mut out, v as u32, 6);
+                    chars += 1;
                 }
             }
+            // The last character's low bits are encoder padding (always zero for a decoded
+            // value): keep whole decoded bytes only.
+            out.truncate(chars * 6 / 8 * 8);
         }
         Encoding::Decimal => {
             for c in t {
@@ -828,6 +849,47 @@ mod tests {
         assert!(!runs(&alt).1);
     }
 
+    /// Standard base64 of `bytes`, padded.
+    fn b64(bytes: &[u8]) -> String {
+        let set = B64_STD.as_bytes();
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(char::from(set[((n >> (18 - 6 * i)) & 63) as usize]));
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn padded_base64_of_random_bytes_is_exact() {
+        let mut s = 11u64;
+        let toks: Vec<String> = (0..1000)
+            .map(|_| {
+                let mut bytes = splitmix(&mut s).to_le_bytes().to_vec();
+                bytes.extend_from_slice(&splitmix(&mut s).to_le_bytes());
+                b64(&bytes)
+            })
+            .collect();
+        assert_eq!(toks[0].len(), 24, "22 characters and `==`");
+        let r = analyze_tokens(&toks);
+        assert_eq!(r.encoding, Encoding::Base64);
+        assert_eq!(r.bit_level.bits, 128, "whole decoded bytes only");
+        let f = r.fips.as_ref().expect("128000 bits run FIPS");
+        assert!(f.monobit.passed + 1 >= f.blocks, "{f:?}");
+        assert!(f.poker.passed + 1 >= f.blocks, "{f:?}");
+    }
+
     #[test]
     fn base64_and_duplicates() {
         let mut s = 3u64;
@@ -847,6 +909,10 @@ mod tests {
             "{}",
             r.bit_level.effective_bits
         );
+
+        // Paths are not base64 even when they use `/`.
+        let paths = analyze_tokens(&["a/b", "c/d", "e/f"]);
+        assert_eq!(paths.encoding, Encoding::Raw);
 
         let dup = vec!["same-token".to_owned(); 50];
         let r = analyze_tokens(&dup);

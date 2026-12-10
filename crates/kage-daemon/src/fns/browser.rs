@@ -118,11 +118,59 @@ fn account_creds(d: &Daemon, account: &str) -> Vec<VirtualCredential> {
         .collect()
 }
 
+/// The RP IDs an account-bound profile's authenticator may serve: the account's passkey RP IDs
+/// and the host of its `target`. `None` for an unbound profile (nothing syncs to the vault).
+fn allowed_rps(d: &Daemon, account: &str) -> Option<Vec<String>> {
+    if account.is_empty() {
+        return None;
+    }
+    let mut rps: Vec<String> = d
+        .vault
+        .passkey_ls(Some(account), None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.rp_id)
+        .collect();
+    if let Ok(a) = d.vault.account_get(account) {
+        let target = a.target.trim();
+        let host = url::Url::parse(target)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_else(|| {
+                target
+                    .split(['/', ':'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+        rps.push(host);
+    }
+    rps.retain(|r| !r.is_empty());
+    rps.sort();
+    rps.dedup();
+    Some(rps)
+}
+
+/// Whether a page at `url` may get simulated user presence: always for unbound profiles;
+/// for account-bound ones only on the account's RPs, so another site cannot have the
+/// account's passkeys signed or new ones registered into its vault.
+fn presence_for(url: &str, allowed: Option<&[String]>) -> bool {
+    let Some(rps) = allowed else {
+        return true;
+    };
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    webauthn::rp_allowed(&host, rps)
+}
+
 /// Writes an authenticator event back to the vault.
-fn sync_vault(d: &Daemon, account: &str, profile: &str, s: VaultSync) {
+fn sync_vault(d: &Daemon, account: &str, profile: &str, allowed: Option<&[String]>, s: VaultSync) {
     match s {
         VaultSync::Added(c) => {
             if account.is_empty()
+                || !allowed.is_some_and(|rps| webauthn::rp_allowed(&c.rp_id, rps))
                 || matches!(d.vault.passkey_by_credential(&c.credential_id), Ok(Some(_)))
             {
                 return;
@@ -155,20 +203,18 @@ fn sync_vault(d: &Daemon, account: &str, profile: &str, s: VaultSync) {
             credential_id,
             sign_count,
         } => {
-            if let Ok(Some(mut p)) = d.vault.passkey_by_credential(&credential_id)
-                && p.sign_count.is_some_and(|c| c < sign_count)
-            {
-                p.sign_count = Some(sign_count);
-                p.last_used = Some(now());
-                let _ = d.vault.passkey_update(&p);
-            }
+            // One conditional UPDATE: a concurrent sign is never rolled back.
+            let _ = d
+                .vault
+                .passkey_counter_raise(&credential_id, sign_count, now());
         }
         VaultSync::Deleted { .. } => {}
     }
 }
 
 /// Arms every page target (existing and new) with a virtual authenticator carrying the
-/// account's passkeys, and syncs authenticator events back to the vault.
+/// account's passkeys, and syncs authenticator events back to the vault. In account-bound
+/// profiles user presence follows the page's host (the account's RPs only).
 fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) {
     let (d, name, account, run) = (
         Arc::clone(d),
@@ -179,9 +225,21 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
     tokio::spawn(async move {
         let mut ev = run.cdp.subscribe();
         let mut armed: HashSet<String> = HashSet::new();
-        let arm = |target: String, armed: &mut HashSet<String>| {
+        let (d2, acc) = (Arc::clone(&d), account.clone());
+        let allowed: Option<Arc<[String]>> =
+            tokio::task::spawn_blocking(move || allowed_rps(&d2, &acc))
+                .await
+                .ok()
+                .flatten()
+                .map(Arc::from);
+        let arm = |target: String, url: String, armed: &mut HashSet<String>| {
             let fresh = armed.insert(target.clone());
-            let (d, run, account) = (Arc::clone(&d), Arc::clone(&run), account.clone());
+            let (d, run, account, allowed) = (
+                Arc::clone(&d),
+                Arc::clone(&run),
+                account.clone(),
+                allowed.clone(),
+            );
             async move {
                 if !fresh {
                     return;
@@ -194,7 +252,8 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
                 let creds = tokio::task::spawn_blocking(move || account_creds(&d2, &acc))
                     .await
                     .unwrap_or_default();
-                if let Err(e) = webauthn::install(&run, &sid, &creds).await {
+                let presence = presence_for(&url, allowed.as_deref());
+                if let Err(e) = webauthn::install(&run, &sid, &creds, presence).await {
                     tracing::debug!("webauthn on {target}: {e}");
                 }
                 let _ = run
@@ -206,8 +265,8 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
             .call(None, "Target.setDiscoverTargets", json!({"discover": true}))
             .await;
         if let Ok(pages) = run.pages().await {
-            for (t, _) in pages {
-                arm(t, &mut armed).await;
+            for (t, url) in pages {
+                arm(t, url, &mut armed).await;
             }
         }
         loop {
@@ -217,15 +276,42 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
-            if e.method == "Target.targetCreated" && e.params["targetInfo"]["type"] == "page" {
-                let t = e.params["targetInfo"]["targetId"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                arm(t, &mut armed).await;
-            } else if let Some(s) = webauthn::sync_of(&e) {
-                let (d2, acc, n) = (Arc::clone(&d), account.clone(), name.clone());
-                let _ = tokio::task::spawn_blocking(move || sync_vault(&d2, &acc, &n, s)).await;
+            let info = &e.params["targetInfo"];
+            let target = info["targetId"].as_str().unwrap_or_default().to_owned();
+            let url = info["url"].as_str().unwrap_or_default().to_owned();
+            match e.method.as_str() {
+                "Target.targetCreated" if info["type"] == "page" => {
+                    arm(target, url, &mut armed).await;
+                }
+                "Target.targetInfoChanged" if info["type"] == "page" && allowed.is_some() => {
+                    if armed.contains(&target)
+                        && let Ok(sid) = run.attach(&target).await
+                    {
+                        let on = presence_for(&url, allowed.as_deref());
+                        if let Err(err) = webauthn::set_presence(&run, &sid, on).await {
+                            tracing::debug!("webauthn presence on {target}: {err}");
+                        }
+                    }
+                }
+                "Target.targetDestroyed" => {
+                    let target = e.params["targetId"].as_str().unwrap_or_default();
+                    armed.remove(target);
+                    run.forget(target).await;
+                }
+                _ => {
+                    if let Some(s) = webauthn::sync_of(&e) {
+                        let (d2, acc, n, al) = (
+                            Arc::clone(&d),
+                            account.clone(),
+                            name.clone(),
+                            allowed.clone(),
+                        );
+                        let _ = tokio::task::spawn_blocking(move || {
+                            sync_vault(&d2, &acc, &n, al.as_deref(), s);
+                        })
+                        .await;
+                    }
+                }
             }
         }
         // Forget it only if the map still holds this browser (a restart may have replaced it).
@@ -553,7 +639,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("browser.open", &v);
             let (_, r) = need(&cx, &a).await?;
             let wait = Duration::from_secs(u64::try_from(a.i64_or("wait", 30)?.clamp(1, 120)).unwrap_or(30));
-            r.goto(&a.req_str("url")?, wait).await.map_err(browser_err)
+            let url = a.req_str("url")?;
+            crate::egress::check(&cx, &url).await?;
+            r.goto(&url, wait).await.map_err(browser_err)
         },
     );
     r.register(
@@ -570,7 +658,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("browser.shot", Effect::Reads)
+        FnDesc::new("browser.shot", Effect::Mutates)
             .doc("A PNG screenshot of the profile's page, written under <data>/_browser/shots/ (path returned; view it with an image reader).")
             .arg("name", "string", "profile name")
             .returns("map")

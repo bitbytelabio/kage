@@ -69,6 +69,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 e.text.into_bytes()
             };
             let len = content.len();
+            if to_server {
+                // Injecting toward the server is agent egress to the socket's URL (DR-1).
+                let w = cx.d.traffic.websockets().into_iter().find(|w| w.exchange_id == id);
+                let w = w.ok_or_else(|| not_live(kage_proxy::WsSendError::NotLive))?;
+                crate::egress::check(&cx, &w.url).await?;
+            }
             cx.d.traffic.ws_send(&id, to_server, binary, content).map_err(not_live)?;
             Ok(json!({"sent": len, "to": if to_server { "server" } else { "client" }, "x": Handle::exchange(&id)}))
         },

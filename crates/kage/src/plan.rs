@@ -3,7 +3,7 @@
 //! ```yaml
 //! scope: { include: [rule…], exclude: [rule…], enforce: bool }   # all optional
 //! personas: { <key>: { <persona.set options> } }
-//! import: [ { spec: path } | { har: path } ]
+//! import: [ { spec: path, base_url: url, vars: { … }, max: n } | { har: path } ]
 //! jobs:                                                           # in order, each waited for
 //!   - { kind: crawl|scan|intruder|sequencer|script, opts: { … } }
 //! report: { format: sarif|json|md|html, out: path, severity: info… }
@@ -78,6 +78,12 @@ enum ImportSpec {
 #[serde(deny_unknown_fields)]
 struct SpecImport {
     spec: String,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    vars: Option<Map<String, Value>>,
+    #[serde(default)]
+    max: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -223,7 +229,19 @@ fn load(file: &Path) -> Result<Loaded, RpcError> {
     }
     for i in plan.import {
         match i {
-            ImportSpec::Spec(s) => push("import.spec", json!({"file": s.spec}))?,
+            ImportSpec::Spec(s) => {
+                let mut args = json!({"file": s.spec});
+                if let Some(b) = s.base_url {
+                    args["base_url"] = json!(b);
+                }
+                if let Some(v) = s.vars {
+                    args["vars"] = Value::Object(v);
+                }
+                if let Some(m) = s.max {
+                    args["max"] = json!(m);
+                }
+                push("import.spec", args)?
+            }
             ImportSpec::Har(h) => push("import.har", json!({"file": h.har}))?,
         }
     }
@@ -255,7 +273,8 @@ fn load(file: &Path) -> Result<Loaded, RpcError> {
     if fail_on != "none" {
         push(
             "issue.ls",
-            json!({"severity": fail_on, "scope": "in", "limit": 1}),
+            // Triaged-away findings (false positives, fixed) do not fail a plan.
+            json!({"severity": fail_on, "scope": "in", "state": "open", "limit": 1}),
         )?;
     }
     Ok(Loaded {
@@ -291,7 +310,7 @@ pub(crate) async fn run(data: &Path, session: String, cmd: PlanCmd) -> Result<u8
                 let started = c.call("job.start", call.args).await?;
                 let job = started["job"].as_str().unwrap_or_default().to_owned();
                 eprintln!("plan: {kind} {job} started");
-                let state = loop {
+                let done = loop {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         let _ = c.call("job.cancel", json!({"job": job})).await;
@@ -307,12 +326,14 @@ pub(crate) async fn run(data: &Path, session: String, cmd: PlanCmd) -> Result<u8
                         .call("job.wait", json!({"job": job, "timeout": secs}))
                         .await?;
                     if v.get("pending").and_then(Value::as_bool) != Some(true) {
-                        break v["state"].as_str().unwrap_or_default().to_owned();
+                        break v;
                     }
                 };
+                let state = done["state"].as_str().unwrap_or_default();
                 eprintln!("plan: {kind} {job} {state}");
-                failed |= state == "failed";
-                jobs.push(json!({"id": job, "kind": kind, "state": state}));
+                // Anything but a clean finish (partial, failed, cancelled, interrupted) fails CI.
+                failed |= state != "done";
+                jobs.push(json!({"id": job, "kind": kind, "state": state, "error": done["error"]}));
             }
             "issue.report" => {
                 report = c.call(call.func, call.args).await?;
@@ -353,5 +374,24 @@ mod tests {
         assert_eq!(parse_timeout("2h").unwrap(), Duration::from_secs(7200));
         assert!(parse_timeout("2d").is_err());
         assert!(parse_timeout("m").is_err());
+    }
+
+    #[test]
+    fn spec_options_pass_through_and_fail_on_counts_open_findings() {
+        let dir = std::env::temp_dir().join(format!("kage-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("p.yaml");
+        std::fs::write(
+            &file,
+            "import:\n  - { spec: api.yaml, base_url: \"https://api.t\", max: 5 }\nfail_on: medium\n",
+        )
+        .unwrap();
+        let plan = load(&file).unwrap();
+        let spec = plan.calls.iter().find(|c| c.func == "import.spec").unwrap();
+        assert_eq!(spec.args["base_url"], "https://api.t");
+        assert_eq!(spec.args["max"], 5);
+        let fail = plan.calls.iter().find(|c| c.func == "issue.ls").unwrap();
+        assert_eq!(fail.args["state"], "open");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

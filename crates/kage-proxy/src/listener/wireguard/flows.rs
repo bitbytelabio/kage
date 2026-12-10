@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use kage_engine::{Headers, QuicClientIo, QuicOutcome};
 use netstack_smoltcp::TcpStream;
 use netstack_smoltcp::udp::{ReadHalf, UdpMsg};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::error;
 
 use super::tunnel::WireGuardServer;
@@ -43,15 +43,29 @@ fn tag_headers(name: &str) -> Headers {
     h
 }
 
+/// A destination on the host kage runs on (or no host at all): never dialed for a device, so
+/// a tunnel peer cannot reach kage's own loopback services. LAN addresses stay reachable.
+fn host_local_dst(dst: SocketAddrV4) -> bool {
+    let ip = dst.ip();
+    dst.port() == 0
+        || ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.octets()[0] == 0
+        || ip.is_broadcast()
+        || ip.is_multicast()
+}
+
 impl WireGuardServer {
-    async fn dial(&self, authority: &str) -> Option<BoxConn> {
+    /// Dials `authority` for a peer; `stop` (the peer's, which a server close also sets) ends
+    /// a pending dial.
+    async fn dial(&self, authority: &str, stop: watch::Receiver<bool>) -> Option<BoxConn> {
         let dial_fn = self.cfg.dial_context.clone().unwrap_or_else(direct_dialer);
         dial_governed(
             self.pacer.as_ref(),
             &dial_fn,
             DEFAULT_SOCKS5_PACE_TIMEOUT,
             DEFAULT_SOCKS5_DIAL_TIMEOUT,
-            self.stop_tx.subscribe(),
+            stop,
             authority,
         )
         .await
@@ -83,9 +97,12 @@ pub(super) async fn handle_tcp(
         onboard::serve(stream, ca_path).await;
         return;
     }
+    if host_local_dst(dst4) {
+        return;
+    }
 
     let authority = dst4.to_string();
-    let Some(upstream) = srv.dial(&authority).await else {
+    let Some(upstream) = srv.dial(&authority, peer.stop.subscribe()).await else {
         return;
     };
     let started_at = SystemTime::now();
@@ -97,12 +114,14 @@ pub(super) async fn handle_tcp(
     let proxy = mitm_proxy(&srv.t, srv.cfg.mitm);
     let redial: kage_engine::TunnelDialFn = {
         let srv = Arc::clone(&srv);
+        let peer = Arc::clone(&peer);
         let authority = authority.clone();
         Arc::new(move || {
             let srv = Arc::clone(&srv);
+            let stop = peer.stop.subscribe();
             let target = authority.clone();
             Box::pin(async move {
-                srv.dial(&target)
+                srv.dial(&target, stop)
                     .await
                     .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
                     .ok_or_else(|| {
@@ -204,7 +223,7 @@ pub(super) async fn serve_udp(
             continue;
         }
         let dns = *dst.ip() == WIREGUARD_TUNNEL_ADDR;
-        if dns && dst.port() != 53 {
+        if (dns && dst.port() != 53) || (!dns && host_local_dst(dst)) {
             continue;
         }
         let Some(t) = srv.t.upgrade() else { return };
@@ -290,5 +309,28 @@ pub(super) async fn serve_udp(
                 map.remove(&key);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_local_dst;
+
+    #[test]
+    fn host_local_destinations_are_refused_and_lan_is_not() {
+        for (dst, local) in [
+            ("127.0.0.1:8080", true),
+            ("127.1.2.3:443", true),
+            ("0.0.0.0:80", true),
+            ("0.1.2.3:80", true),
+            ("255.255.255.255:53", true),
+            ("224.0.0.251:5353", true),
+            ("93.184.215.14:0", true),
+            ("192.168.1.5:8080", false),
+            ("10.0.0.1:22", false),
+            ("93.184.215.14:443", false),
+        ] {
+            assert_eq!(host_local_dst(dst.parse().unwrap()), local, "{dst}");
+        }
     }
 }

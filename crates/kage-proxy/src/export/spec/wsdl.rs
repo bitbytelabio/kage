@@ -121,6 +121,10 @@ struct Wsdl {
     tns: String,
     /// Schema element → direct child element names.
     elements: HashMap<String, Vec<String>>,
+    /// Named complexType → direct child element names.
+    types: HashMap<String, Vec<String>>,
+    /// Top-level element → the named type it uses (`<element name="X" type="tns:T"/>`).
+    element_types: HashMap<String, String>,
     /// Message → parts as (name, element-or-type local name, is element).
     messages: HashMap<String, Vec<(String, String, bool)>>,
     /// portType operations in order: (name, input message).
@@ -136,7 +140,7 @@ fn parse(xml: &str, max_operations: usize) -> Wsdl {
     let mut w = Wsdl::default();
     // Namespace prefixes declared anywhere (WSDLs declare them on the root).
     let mut ns: HashMap<String, String> = HashMap::new();
-    // Open elements: local name, and the name attribute of `element`s.
+    // Open elements: local name, and the name attribute of `element`s and `complexType`s.
     let mut stack: Vec<(String, Option<String>)> = Vec::new();
     let mut cur_message = String::new();
     let mut cur_op = String::new();
@@ -163,24 +167,33 @@ fn parse(xml: &str, max_operations: usize) -> Wsdl {
         match t.local.as_str() {
             "definitions" => w.tns = t.attr("targetNamespace").unwrap_or_default().to_owned(),
             "element" => {
-                // A child of a named schema element (inside its complexType sequence).
-                if let Some(owner) = stack
+                // A child of the nearest named schema element or complexType (inside its
+                // sequence).
+                if let Some((kind, owner)) = stack
                     .iter()
                     .rev()
-                    .find(|(l, n)| l == "element" && n.is_some())
-                    .and_then(|(_, n)| n.clone())
+                    .find(|(l, n)| (l == "element" || l == "complexType") && n.is_some())
+                    .and_then(|(l, n)| Some((l.as_str(), n.clone()?)))
                 {
                     if let Some(c) = name
                         .clone()
                         .or_else(|| t.attr("ref").map(|r| local(r).to_owned()))
                     {
-                        let kids = w.elements.entry(owner).or_default();
+                        let map = if kind == "element" {
+                            &mut w.elements
+                        } else {
+                            &mut w.types
+                        };
+                        let kids = map.entry(owner).or_default();
                         if kids.len() < MAX_CHILDREN {
                             kids.push(c);
                         }
                     }
                 } else if let Some(n) = &name {
                     w.elements.entry(n.clone()).or_default();
+                    if let Some(ty) = t.attr("type") {
+                        w.element_types.insert(n.clone(), local(ty).to_owned());
+                    }
                 }
             }
             "message" => cur_message = name.clone().unwrap_or_default(),
@@ -228,7 +241,11 @@ fn parse(xml: &str, max_operations: usize) -> Wsdl {
         if !t.end && stack.len() < MAX_NESTING {
             stack.push((
                 t.local.clone(),
-                if t.local == "element" { name } else { None },
+                if t.local == "element" || t.local == "complexType" {
+                    name
+                } else {
+                    None
+                },
             ));
         }
     }
@@ -287,9 +304,17 @@ pub(super) fn operations(xml: &str, opts: &SpecImportOptions) -> Result<Vec<OpRe
                 .iter()
                 .map(|(n, target, is_el)| {
                     let el = if *is_el { target.as_str() } else { n.as_str() };
-                    let kids: String = w
-                        .elements
-                        .get(el)
+                    // An element's own children, else those of the named type it uses; a
+                    // `type=` part uses its type's.
+                    let kids = if *is_el {
+                        w.elements
+                            .get(el)
+                            .filter(|k| !k.is_empty())
+                            .or_else(|| w.types.get(w.element_types.get(el)?))
+                    } else {
+                        w.types.get(target)
+                    };
+                    let kids: String = kids
                         .map(|k| k.iter().map(|c| child(c)).collect())
                         .unwrap_or_default();
                     format!("<tns:{el}>{kids}</tns:{el}>")
@@ -381,6 +406,24 @@ mod tests {
         assert_eq!(
             operations(WSDL, &other).unwrap()[0].as_ref().unwrap().url,
             "https://other.test/svc"
+        );
+    }
+
+    #[test]
+    fn named_complex_types_give_their_children() {
+        let named = WSDL.replace(
+            r#"<xs:element name="GetUser"><xs:complexType><xs:sequence>
+      <xs:element name="id" type="xs:int"/><xs:element name="fields" type="xs:string" minOccurs="0"/>
+    </xs:sequence></xs:complexType></xs:element>"#,
+            r#"<xs:complexType name="GetUserT"><xs:sequence><xs:element name="id" type="xs:int"/></xs:sequence></xs:complexType>
+    <xs:element name="GetUser" type="tns:GetUserT"/>"#,
+        );
+        assert_ne!(named, WSDL, "the fixture changed");
+        let ops = operations(&named, &SpecImportOptions::default()).unwrap();
+        let body = String::from_utf8(ops[0].as_ref().unwrap().body.clone()).unwrap();
+        assert!(
+            body.contains("<tns:GetUser><tns:id>?</tns:id></tns:GetUser>"),
+            "{body}"
         );
     }
 

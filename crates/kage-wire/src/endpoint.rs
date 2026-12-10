@@ -95,6 +95,11 @@ impl Endpoint {
         }
     }
 
+    /// `host:port` with the port always present (IPv6 bracketed): a connection or TLS target.
+    pub fn target(&self) -> String {
+        format!("{}:{}", self.host_display(), self.port)
+    }
+
     /// `host[:port]`, omitting the scheme's default port.
     pub fn authority(&self) -> String {
         if self.port == self.scheme.default_port() {

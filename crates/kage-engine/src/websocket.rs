@@ -1,10 +1,11 @@
 //! WebSocket MITM handling.
 //!
 //! Covers both paths:
-//! - `ws://` inside a plain CONNECT tunnel: no client headers forwarded upstream; reuses the
-//!   CONNECT flow.
-//! - `wss://` inside MITM TLS: client headers forwarded minus WebSocket handshake headers and
-//!   `Host`; spawns a new Flow for `websocket_start`.
+//! - `ws://` inside a plain CONNECT tunnel: reuses the CONNECT flow.
+//! - `wss://` inside MITM TLS, and `ws(s)://` behind a reverse listener: spawns a new Flow for
+//!   `websocket_start`.
+//! - Client headers go upstream minus the WebSocket handshake headers and `Host`.
+//! - Every handshake step is bounded by [`HANDSHAKE_TIMEOUT`].
 //! - No message/frame size limits (`max_message_size: None, max_frame_size: None`), pings
 //!   answered locally and not forwarded, close sends `Close(1000, "")`, message hooked before
 //!   forwarding.
@@ -32,9 +33,14 @@ use crate::detect::{parse_http1_request_head, split_host_port, uri_addr, uri_hos
 use crate::error::ProxyError;
 use crate::flow::{Flow, FlowDoneGuard, FlowRequest, Headers, WebSocketData, WsInject};
 use crate::forward::ProxyCore;
-use crate::upstream::{BoxUpstreamIo, UpstreamRequestInfo, server_name_for_upstream};
+use crate::upstream::{
+    BoxUpstreamIo, HANDSHAKE_TIMEOUT, UpstreamRequestInfo, server_name_for_upstream,
+};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// How long a closing relay waits for the peer's remaining frames and Close reply.
+const WS_CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Bounded WebSocketConfig (64 MiB message / 16 MiB frame) to prevent single-frame OOM.
 pub(crate) fn ws_config() -> WebSocketConfig {
@@ -52,20 +58,39 @@ pub(crate) fn ws_accept_key(client_key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(sha1.as_ref())
 }
 
-/// Strips WebSocket handshake framing headers and `Host` before forwarding on `wss://`,
-/// while preserving `Sec-WebSocket-Protocol` so subprotocol negotiation succeeds.
+/// Whether `h` asks for a WebSocket upgrade (RFC 6455 §4.1; `Connection` is a token list,
+/// e.g. Firefox sends `keep-alive, Upgrade`). HTTP/2 has no `Upgrade`.
+pub(crate) fn is_ws_upgrade(h: &http::HeaderMap, v: http::Version) -> bool {
+    let has = |name: http::header::HeaderName, token: &str| {
+        h.get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+    };
+    v != http::Version::HTTP_2
+        && has(http::header::CONNECTION, "upgrade")
+        && has(http::header::UPGRADE, "websocket")
+}
+
+/// Headers the proxy's own upstream handshake sets: the client's are not forwarded.
+fn is_ws_handshake_header(name: &str) -> bool {
+    matches!(
+        canonical_key(name).as_str(),
+        "Upgrade"
+            | "Connection"
+            | "Sec-Websocket-Key"
+            | "Sec-Websocket-Version"
+            | "Sec-Websocket-Extensions"
+            | "Host"
+    )
+}
+
+/// Strips WebSocket handshake framing headers and `Host` before forwarding upstream, while
+/// preserving `Sec-WebSocket-Protocol` so subprotocol negotiation succeeds.
 pub(crate) fn clone_header_without_ws_handshake(h: &Headers) -> Headers {
     let mut out = Headers::new();
     for (k, vs) in h.iter() {
-        if matches!(
-            canonical_key(k).as_str(),
-            "Upgrade"
-                | "Connection"
-                | "Sec-Websocket-Key"
-                | "Sec-Websocket-Version"
-                | "Sec-Websocket-Extensions"
-                | "Host"
-        ) {
+        if is_ws_handshake_header(k) {
             continue;
         }
         for v in vs {
@@ -106,26 +131,31 @@ where
 {
     // Read until complete HTTP/1 request head.
     let mut tmp = [0u8; 4096];
-    let head = loop {
-        if let Some(parsed) = parse_http1_request_head(&initial_buf) {
-            break parsed;
+    let read_head = async {
+        loop {
+            if let Some(parsed) = parse_http1_request_head(&initial_buf) {
+                return Ok::<_, ProxyError>(parsed);
+            }
+            if initial_buf.len() > 64 * 1024 {
+                return Err(ProxyError::WebSocket(
+                    "client WebSocket handshake header too large".to_owned(),
+                ));
+            }
+            let n = client_conn
+                .read(&mut tmp)
+                .await
+                .map_err(|e| ProxyError::WebSocket(format!("read client ws handshake: {e}")))?;
+            if n == 0 {
+                return Err(ProxyError::WebSocket(
+                    "EOF reading client ws handshake".to_owned(),
+                ));
+            }
+            initial_buf.extend_from_slice(&tmp[..n]);
         }
-        if initial_buf.len() > 64 * 1024 {
-            return Err(ProxyError::WebSocket(
-                "client WebSocket handshake header too large".to_owned(),
-            ));
-        }
-        let n = client_conn
-            .read(&mut tmp)
-            .await
-            .map_err(|e| ProxyError::WebSocket(format!("read client ws handshake: {e}")))?;
-        if n == 0 {
-            return Err(ProxyError::WebSocket(
-                "EOF reading client ws handshake".to_owned(),
-            ));
-        }
-        initial_buf.extend_from_slice(&tmp[..n]);
     };
+    let head = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_head)
+        .await
+        .map_err(|_| ProxyError::WebSocket("client ws handshake timed out".to_owned()))??;
 
     let trailing = initial_buf.split_off(head.head_len);
     let host = head
@@ -154,21 +184,26 @@ where
     let mut upstream_req = server_url
         .into_client_request()
         .map_err(|e| ProxyError::WebSocket(format!("build upstream ws request: {e}")))?;
-    // Forward requested subprotocol(s) so RFC 6455 subprotocol negotiation succeeds.
+    // Forward the client's headers (cookies, auth, subprotocols) except the handshake's own.
     for (k, v) in &head.headers {
-        if k.eq_ignore_ascii_case("sec-websocket-protocol")
-            && let Ok(val) = http::header::HeaderValue::from_str(v)
-        {
-            upstream_req
-                .headers_mut()
-                .append(http::header::SEC_WEBSOCKET_PROTOCOL, val);
+        if is_ws_handshake_header(k) {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            http::header::HeaderName::from_bytes(k.as_bytes()),
+            http::header::HeaderValue::from_str(v),
+        ) {
+            upstream_req.headers_mut().append(name, val);
         }
     }
 
-    let (server_ws, resp) =
-        tokio_tungstenite::client_async_with_config(upstream_req, server_conn, Some(ws_config()))
-            .await
-            .map_err(|e| ProxyError::WebSocket(format!("dial upstream ws: {e}")))?;
+    let (server_ws, resp) = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::client_async_with_config(upstream_req, server_conn, Some(ws_config())),
+    )
+    .await
+    .map_err(|_| ProxyError::WebSocket("upstream ws handshake timed out".to_owned()))?
+    .map_err(|e| ProxyError::WebSocket(format!("dial upstream ws: {e}")))?;
 
     // Write 101 Switching Protocols response, preserving negotiated subprotocol and cookies.
     let accept = ws_accept_key(sec_key);
@@ -205,8 +240,9 @@ where
     forward_messages(client_stream, server_ws, flow, addons, breakpoint).await
 }
 
-/// Dials upstream `wss://` (honoring upstream proxy and stripping handshake headers) and returns
-/// the upstream WebSocket stream plus the `Sec-WebSocket-Accept` value for the client 101 reply.
+/// Dials the upstream `wss://` (`tls`) or `ws://` (honoring upstream proxy and stripping
+/// handshake headers) and returns the upstream WebSocket stream plus the
+/// `Sec-WebSocket-Accept` value for the client 101 reply.
 pub(crate) async fn dial_upstream_wss(
     req: &FlowRequest,
     connect_authority: &str,
@@ -214,6 +250,7 @@ pub(crate) async fn dial_upstream_wss(
     upstream_proxy_url: Option<&url::Url>,
     core: &ProxyCore,
     addons: &[Arc<dyn Addon>],
+    tls: bool,
 ) -> Result<
     (
         WebSocketStream<BoxUpstreamIo>,
@@ -243,11 +280,12 @@ pub(crate) async fn dial_upstream_wss(
         if let Some(cp) = cp
             && h.eq_ignore_ascii_case(ch)
         {
-            host_str = crate::detect::join_host_port(h, cp);
+            host_str = kage_scope::join_host_port(h, cp);
         }
     }
     let req_uri = req.url.path_and_query().map_or("/", PathAndQuery::as_str);
-    let server_url_str = format!("wss://{host_str}{req_uri}");
+    let ws_scheme = if tls { "wss" } else { "ws" };
+    let server_url_str = format!("{ws_scheme}://{host_str}{req_uri}");
     let parsed_url = server_url_str
         .parse::<Uri>()
         .map_err(|e| ProxyError::WebSocket(format!("parse wss url: {e}")))?;
@@ -267,15 +305,19 @@ pub(crate) async fn dial_upstream_wss(
     }
 
     let (hostname, _) = split_host_port(&host_str);
-    let tls_conn = wss_upstream_tls(
-        conn_ctx,
-        plain_conn,
-        hostname,
-        upstream_proxy_url,
-        &target_addr,
-        core,
-    )
-    .await?;
+    let conn = if tls {
+        wss_upstream_tls(
+            conn_ctx,
+            plain_conn,
+            hostname,
+            upstream_proxy_url,
+            &target_addr,
+            core,
+        )
+        .await?
+    } else {
+        plain_conn
+    };
 
     let mut ws_req = server_url_str
         .as_str()
@@ -292,10 +334,13 @@ pub(crate) async fn dial_upstream_wss(
         }
     }
 
-    let (server_ws, resp) =
-        tokio_tungstenite::client_async_with_config(ws_req, tls_conn, Some(ws_config()))
-            .await
-            .map_err(|e| ProxyError::WebSocket(format!("dial wss upstream: {e}")))?;
+    let (server_ws, resp) = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::client_async_with_config(ws_req, conn, Some(ws_config())),
+    )
+    .await
+    .map_err(|_| ProxyError::WebSocket("upstream ws handshake timed out".to_owned()))?
+    .map_err(|e| ProxyError::WebSocket(format!("dial wss upstream: {e}")))?;
 
     let accept = ws_accept_key(&sec_key);
     let extra_101 = extract_101_forward_headers(&resp);
@@ -319,15 +364,23 @@ async fn wss_upstream_tls(
     let plain_conn = match conn_ctx.client_hello() {
         Some(spec) if core.mirror_ok(target_addr) => {
             let alpn = [b"http/1.1".to_vec()];
-            match crate::fingerprint::tls::connect(
-                plain_conn,
-                spec,
-                hostname,
-                &alpn,
-                core.ssl_insecure(),
+            let mirrored = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                crate::fingerprint::tls::connect(
+                    plain_conn,
+                    spec,
+                    hostname,
+                    &alpn,
+                    &core.tls_policy(),
+                ),
             )
             .await
-            {
+            .unwrap_or_else(|_| {
+                Err(ProxyError::Tls(
+                    "wss upstream tls handshake: timed out".to_owned(),
+                ))
+            });
+            match mirrored {
                 Ok(tls) => return Ok(Box::new(tls)),
                 Err(err) => {
                     tracing::debug!("mirrored wss upstream TLS failed, using rustls: {err}");
@@ -341,10 +394,13 @@ async fn wss_upstream_tls(
     let tls_cfg = core.upstream_tls_config(target_addr, Vec::new())?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
     let server_name = server_name_for_upstream(hostname, hostname)?;
-    let tls_conn = connector
-        .connect(server_name, plain_conn)
-        .await
-        .map_err(|e| ProxyError::Tls(format!("wss upstream tls handshake: {e}")))?;
+    let tls_conn = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        connector.connect(server_name, plain_conn),
+    )
+    .await
+    .map_err(|_| ProxyError::Tls("wss upstream tls handshake: timed out".to_owned()))?
+    .map_err(|e| ProxyError::Tls(format!("wss upstream tls handshake: {e}")))?;
     Ok(Box::new(tls_conn))
 }
 
@@ -607,12 +663,29 @@ where
                             reason: "".into(),
                         }))
                     };
-                    let _ = server_sink.lock().await.send(close()).await;
-                    let _ = client_sink.lock().await.send(close()).await;
+                    // Ends the relay within the drain even when a peer never reads or
+                    // answers the Close.
+                    let deadline = tokio::time::Instant::now() + WS_CLOSE_DRAIN;
+                    let to_server = async {
+                        let mut sink = server_sink.lock().await;
+                        let _ = sink.send(close()).await;
+                        let _ = sink.close().await;
+                    };
+                    let to_client = async {
+                        let mut sink = client_sink.lock().await;
+                        let _ = sink.send(close()).await;
+                        let _ = sink.close().await;
+                    };
+                    let _ = tokio::time::timeout_at(deadline, async {
+                        tokio::join!(to_server, to_client)
+                    })
+                    .await;
+                    tokio::time::sleep_until(deadline).await;
+                    return;
                 }
             }
         }
-        // The sender lives on the flow until the relay ends, so this never finishes first.
+        // The sender lives on the flow until the relay ends: only a Close finishes it first.
         std::future::pending::<()>().await;
     };
 
@@ -623,10 +696,10 @@ where
     let bridge = async {
         tokio::select! {
             () = &mut c2s => {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut s2c).await;
+                let _ = tokio::time::timeout(WS_CLOSE_DRAIN, &mut s2c).await;
             }
             () = &mut s2c => {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut c2s).await;
+                let _ = tokio::time::timeout(WS_CLOSE_DRAIN, &mut c2s).await;
             }
         }
     };

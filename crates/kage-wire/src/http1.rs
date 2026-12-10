@@ -421,6 +421,14 @@ pub fn decode_body_capped(head: &[u8], body: Vec<u8>, cap: usize) -> (Vec<u8>, b
             brotli_decompressor::Decompressor::new(body.as_slice(), 4096),
             cap,
         ),
+        b"zstd" => zstd::stream::read::Decoder::with_buffer(body.as_slice())
+            .ok()
+            .and_then(|mut d| {
+                // RFC 9659: HTTP zstd windows are at most 8 MiB; a larger one is refused
+                // rather than allocated.
+                d.window_log_max(23).ok()?;
+                read_capped(d, cap)
+            }),
         _ => None,
     };
     match decoded {

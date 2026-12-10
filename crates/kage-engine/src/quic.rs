@@ -215,7 +215,7 @@ impl Proxy {
             }
         }
         let mut quic_dial = AbortHandle(if proxy_url.is_none() {
-            let dialer = UpstreamQuic::new(&core, &conn_ctx, &host, &resolve);
+            let dialer = UpstreamQuic::new(&core, &conn_ctx, &host, &authority, &resolve);
             Some(tokio::spawn(async move { dialer.connect().await }))
         } else {
             None
@@ -306,7 +306,8 @@ impl Proxy {
                         )
                         .await;
                         let spec = upstream_spec(&conn_ctx, capture.borrow().as_ref());
-                        let dialer = UpstreamQuic::new(&core, &conn_ctx, &host, &resolve);
+                        let dialer =
+                            UpstreamQuic::new(&core, &conn_ctx, &host, &authority, &resolve);
                         match h3_upstream(&core, &conn_ctx, &authority, conn, spec, dialer).await {
                             Ok(t) => t,
                             Err(err) => {
@@ -444,16 +445,19 @@ pub(crate) struct UpstreamQuic {
 
 impl UpstreamQuic {
     /// Mirrors the client's QUIC fingerprint when it was captured, else plain rustls.
+    /// `server_name` is the SNI; `target` (`host:port`) picks the TLS policy's client
+    /// certificate (and so whether mirroring, which presents none, is allowed).
     pub(crate) fn new(
         core: &ProxyCore,
         #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
         conn_ctx: &ConnContext,
         server_name: &str,
+        target: &str,
         resolve: &QuicResolveFn,
     ) -> Self {
         #[cfg(feature = "browser-fingerprint")]
-        if core.mirror_ok(server_name)
-            && let Some(m) = crate::fingerprint::quic::mirror_for(conn_ctx, core.ssl_insecure())
+        if core.mirror_ok(target)
+            && let Some(m) = crate::fingerprint::quic::mirror_for(conn_ctx, core.tls_policy())
         {
             return Self {
                 resolve: Arc::clone(resolve),
@@ -467,7 +471,7 @@ impl UpstreamQuic {
         Self {
             resolve: Arc::clone(resolve),
             server_name: server_name.to_owned(),
-            crypto: upstream_quic_crypto(core, server_name),
+            crypto: upstream_quic_crypto(core, target),
             transport: Arc::new(quinn::TransportConfig::default()),
             endpoint: quinn::EndpointConfig::default(),
             dcid_len: None,
@@ -662,7 +666,7 @@ async fn tcp_upstream_tls(
     #[cfg(feature = "browser-fingerprint")]
     let mirrored = match crate::fingerprint::quic::tcp_mirror_spec(conn_ctx) {
         Some(spec) if core.mirror_ok(authority) => {
-            match crate::fingerprint::tls::connect(tcp, &spec, &host, &alpn, core.ssl_insecure())
+            match crate::fingerprint::tls::connect(tcp, &spec, &host, &alpn, &core.tls_policy())
                 .await
             {
                 Ok(tls) => {
@@ -698,19 +702,13 @@ async fn tcp_upstream_tls(
     Ok((io, negotiated))
 }
 
-/// QUIC client crypto for an upstream H3 connection to `server_name`: the upstream TLS policy
-/// (verification, extra CAs, client certificate), else plain rustls.
-fn upstream_quic_crypto(
-    core: &ProxyCore,
-    server_name: &str,
-) -> Arc<dyn quinn::crypto::ClientConfig> {
-    let alpn = vec![b"h3".to_vec()];
-    core.tls_policy()
-        .client_config_tls13(server_name, alpn.clone())
-        .ok()
-        .and_then(|cfg| quinn::crypto::rustls::QuicClientConfig::try_from(cfg).ok())
-        .map_or_else(
-            || quic::rustls_client_crypto(core.ssl_insecure(), alpn),
-            |c| Arc::new(c) as Arc<dyn quinn::crypto::ClientConfig>,
-        )
+/// QUIC client crypto for an upstream H3 connection to `target` (`host:port`): the upstream
+/// TLS policy (verification, extra CAs, client certificate); plain rustls with the policy's
+/// verification only if that config cannot be built.
+fn upstream_quic_crypto(core: &ProxyCore, target: &str) -> Arc<dyn quinn::crypto::ClientConfig> {
+    let policy = core.tls_policy();
+    crate::upstream::quic_crypto(&policy, target).unwrap_or_else(|e| {
+        debug!("upstream QUIC crypto for {target}: {e}");
+        quic::rustls_client_crypto(!policy.verifies(), vec![b"h3".to_vec()])
+    })
 }

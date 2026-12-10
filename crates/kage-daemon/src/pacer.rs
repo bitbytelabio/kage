@@ -4,6 +4,24 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use kage_script::CallError;
+
+/// Slowest pace a rate may ask for (one send in ~17 minutes).
+pub(crate) const MIN_RPS: f64 = 0.001;
+/// Fastest pace; higher rates are clamped to it.
+pub(crate) const MAX_RPS: f64 = 10_000.0;
+
+/// A valid rate: `0` (unpaced) or a finite value in `MIN_RPS..=MAX_RPS`.
+pub(crate) fn check_rps(v: f64) -> Result<f64, CallError> {
+    if v == 0.0 || (MIN_RPS..=MAX_RPS).contains(&v) {
+        Ok(v)
+    } else {
+        Err(CallError::usage(format!(
+            "rps must be 0 (unpaced) or between {MIN_RPS} and {MAX_RPS}, got {v}"
+        )))
+    }
+}
+
 struct Bucket {
     tokens: f64,
     last: Instant,
@@ -16,11 +34,13 @@ pub(crate) struct Pacer {
 
 impl Pacer {
     /// Takes one token for `host` at `rps` and returns how long to wait before sending.
-    /// `rps <= 0` never waits.
+    /// A rate below [`MIN_RPS`] (0, negative, NaN) never waits; one above [`MAX_RPS`] is
+    /// clamped, so the wait always fits a `Duration`.
     pub(crate) fn reserve(&self, host: &str, rps: f64) -> Duration {
-        if rps <= 0.0 {
+        if rps.is_nan() || rps < MIN_RPS {
             return Duration::ZERO;
         }
+        let rps = rps.min(MAX_RPS);
         let burst = rps.max(1.0);
         let now = Instant::now();
         let mut m = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,5 +94,21 @@ mod tests {
         );
         assert_eq!(p.reserve("b.t", 5.0), Duration::ZERO, "per host");
         assert_eq!(p.reserve("a.t", 0.0), Duration::ZERO, "unpaced");
+    }
+
+    #[test]
+    fn odd_rates_never_panic() {
+        let p = Pacer::default();
+        for _ in 0..3 {
+            assert_eq!(p.reserve("n.t", f64::NAN), Duration::ZERO);
+            assert_eq!(p.reserve("d.t", 1e-320), Duration::ZERO);
+            let _ = p.reserve("i.t", f64::INFINITY);
+        }
+        assert!(check_rps(f64::NAN).is_err());
+        assert!(check_rps(1e-320).is_err());
+        assert!(check_rps(f64::INFINITY).is_err());
+        assert!(check_rps(-1.0).is_err());
+        assert_eq!(check_rps(0.0).ok(), Some(0.0));
+        assert_eq!(check_rps(2.5).ok(), Some(2.5));
     }
 }

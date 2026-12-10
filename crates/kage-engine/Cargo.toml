@@ -54,6 +54,10 @@ url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 x509-parser = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Invisible mode reads a NAT-redirected connection's original destination (SO_ORIGINAL_DST).
+nix = { workspace = true, features = ["net", "socket"] }
+
 [lints]
 workspace = true
 

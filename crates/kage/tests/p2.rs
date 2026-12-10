@@ -183,8 +183,43 @@ fn map_local_and_map_remote_rules() {
     let other = Target::start(|_| (200, "text/plain", "REMOTE-2".into()));
     let tag = tag(&p);
     let proxy = p.proxy();
-    let file = p.root.join("local.txt");
+    // map_local files must live in the project directory (DR-3).
+    let file = p.root.join("proj/local.txt");
     std::fs::write(&file, "LOCAL").unwrap();
+    let token = p.data.join("_kaged/internal.secret");
+    std::fs::write(&token, "secret-token").unwrap();
+    assert_eq!(
+        code(
+            &p,
+            &[
+                "rewrite",
+                "test",
+                "--from",
+                "1-1",
+                "--map-local",
+                token.to_str().unwrap()
+            ]
+        ),
+        Some(2),
+        "kage internals are off limits"
+    );
+    let outside = p.root.join("outside.txt");
+    std::fs::write(&outside, "OUT").unwrap();
+    assert_eq!(
+        code(
+            &p,
+            &[
+                "rewrite",
+                "add",
+                "--name",
+                "out",
+                "--map-local",
+                outside.to_str().unwrap()
+            ]
+        ),
+        Some(2),
+        "files outside the project are refused"
+    );
     p.ok(
         "t",
         &[
@@ -415,7 +450,7 @@ fn ci_plan_runs_jobs_reports_and_fails_on_findings() {
             "scope:\n  include: [\"127.0.0.1\"]\njobs:\n  - kind: scan\n    opts: {{ from: \"{ex}\", builtin: [xss] }}\nreport: {{ format: sarif, out: out.sarif }}\nfail_on: {fail_on}\ntimeout: 5m\n"
         )
     };
-    let file = p.root.join("ci.yaml");
+    let file = p.root.join("proj/ci.yaml");
     std::fs::write(&file, plan("medium")).unwrap();
     let out = p.kage("t", &["plan", "run", file.to_str().unwrap()]);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -425,7 +460,7 @@ fn ci_plan_runs_jobs_reports_and_fails_on_findings() {
     assert_eq!(summary["failed"], true, "{summary}");
     assert_eq!(summary["jobs"][0]["state"], "done", "{summary}");
     let sarif: Value =
-        serde_json::from_slice(&std::fs::read(p.root.join("out.sarif")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(p.root.join("proj/out.sarif")).unwrap()).unwrap();
     assert!(sarif["runs"][0]["results"].is_array(), "{sarif}");
 
     std::fs::write(&file, plan("none")).unwrap();
@@ -435,6 +470,28 @@ fn ci_plan_runs_jobs_reports_and_fails_on_findings() {
         Some(0),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A check that throws on every target fails the job, and so the plan.
+    let failing = p.root.join("proj/failing.yaml");
+    std::fs::write(
+        &failing,
+        format!(
+            "jobs:\n  - kind: scan\n    opts: {{ from: \"{ex}\", source: 'fn check(ex) {{ throw \"boom\"; }}' }}\nfail_on: none\ntimeout: 5m\n"
+        ),
+    )
+    .unwrap();
+    let out = p.kage("t", &["plan", "run", failing.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+    let summary: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(summary["jobs"][0]["state"], "failed", "{summary}");
+    assert!(
+        summary["jobs"][0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("boom")),
+        "{summary}"
     );
 
     let bad = p.root.join("bad.yaml");
@@ -463,6 +520,29 @@ fn grpc_bodies_show_decoded() {
     let plain = p.ok("t", &["show", &ex, "--part", "resp", "--plain"]);
     assert!(plain.contains("[binary"), "{plain}");
     assert!(!plain.contains("[view: grpc]"), "{plain}");
+
+    // `kage grpc decode` runs in kaged: a frame with its message, or one bare message.
+    let framed = p.json("t", &["grpc", "decode", "--hex", "00000000040a026869"]);
+    assert_eq!(framed["framed"], true, "{framed}");
+    assert!(framed["messages"][0].to_string().contains("hi"), "{framed}");
+    let bare = p.json("t", &["grpc", "decode", "--hex", "0a0161"]);
+    assert_eq!(bare["framed"], false, "{bare}");
+    assert_eq!(bare["messages"].as_array().map(Vec::len), Some(1), "{bare}");
+    // Its schema file is read only from inside the project (DR-3).
+    let outside = p.kage(
+        "t",
+        &[
+            "grpc",
+            "decode",
+            "--hex",
+            "0a0161",
+            "--descriptor-set",
+            "/etc/hosts",
+            "--message-type",
+            "x.Y",
+        ],
+    );
+    assert_eq!(outside.status.code(), Some(2), "{outside:?}");
 }
 
 #[test]
@@ -515,4 +595,58 @@ fn read_only_oast_poll_files_nothing() {
     p.ok("t", &["oast", "poll", "--wait", "10"]);
     assert_eq!(oast_issues(), 1, "the hit stays for a writing poll");
     drop(mock);
+}
+
+#[test]
+fn blind_checks_without_oast_still_file_their_findings() {
+    let p = Project::new("p2-xxe");
+    // Echoes /etc/passwd when the body declares an external entity on it.
+    let app = Target::start(|r| {
+        let body = if r.body.contains("file:///etc/passwd") {
+            "<r>root:x:0:0:root:/root:/bin/sh</r>".to_owned()
+        } else {
+            format!("<r>{}</r>", r.body.len())
+        };
+        (200, "application/xml", body)
+    });
+    let sent = p.json(
+        "t",
+        &[
+            "send",
+            "--url",
+            &app.url("/xml"),
+            "--method",
+            "POST",
+            "--set-header",
+            "Content-Type: application/xml",
+            "--body",
+            "<r>1</r>",
+        ],
+    );
+    let ex = sent["id"].as_str().expect("exchange id").to_owned();
+    assert_eq!(
+        code(
+            &p,
+            &[
+                "job",
+                "start",
+                "scan",
+                "--from",
+                &ex,
+                "--builtin",
+                "xxe",
+                "--persona",
+                "nope"
+            ]
+        ),
+        Some(3),
+        "an unknown persona is refused"
+    );
+    let job = p.json(
+        "t",
+        &["job", "start", "scan", "--from", &ex, "--builtin", "xxe"],
+    );
+    let done = wait_job(&p, &job);
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["result"]["issues"], 1, "{done}");
 }

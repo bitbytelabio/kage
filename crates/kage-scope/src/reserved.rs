@@ -329,7 +329,16 @@ fn validate_cidr_exemption(host: &str) -> Result<(), ReservedAddress> {
                 if bits <= 32 {
                     return err("a reserved");
                 }
-                if let Some(kind) = forbidden_ip_kind(IpAddr::V6(v6)) {
+                // Server IPv4 in bits 32..64, client IPv4 inverted in the low 32 bits.
+                let (s, e) = (r.0.max(teredo.0), r.1.min(teredo.1));
+                let server = (
+                    ((s >> 64) & 0xffff_ffff) as u32,
+                    ((e >> 64) & 0xffff_ffff) as u32,
+                );
+                if let Some(kind) = forbidden_v4_cidr_kind(server) {
+                    return err(kind);
+                }
+                if let Some(kind) = forbidden_v4_cidr_kind((!(e as u32), !(s as u32))) {
                     return err(kind);
                 }
             }

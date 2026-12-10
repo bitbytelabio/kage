@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use http::Uri;
-use kage_scope::GateError;
+use kage_scope::{GateError, Route};
 use percent_encoding::percent_decode_str;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -22,6 +22,8 @@ use crate::detect::{find_header_end, split_host_port, url_addr, url_hostname};
 use crate::error::ProxyError;
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound of one TLS or WebSocket handshake, with a client or an upstream.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bidirectional async stream returned by [`dial_upstream`].
 pub trait UpstreamIo: AsyncRead + AsyncWrite + Send + Unpin + 'static {
@@ -237,6 +239,8 @@ pub struct UpstreamTlsPolicy {
     verify: bool,
     /// System roots plus the extra CAs; `None` without extra CAs.
     roots: Option<Arc<rustls::RootCertStore>>,
+    /// The extra CAs themselves (for BoringSSL), `None` without any.
+    extra_roots: Option<Arc<[CertificateDer<'static>]>>,
     client_certs: Vec<ClientCertRule>,
 }
 
@@ -252,6 +256,7 @@ impl UpstreamTlsPolicy {
         Self {
             verify: false,
             roots: None,
+            extra_roots: None,
             client_certs: Vec::new(),
         }
     }
@@ -265,14 +270,15 @@ impl UpstreamTlsPolicy {
     ) -> Self {
         let roots = (!extra_roots.is_empty()).then(|| {
             let mut store = (*NATIVE_ROOTS).as_ref().clone();
-            for c in extra_roots {
-                let _ = store.add(c);
+            for c in &extra_roots {
+                let _ = store.add(c.clone());
             }
             Arc::new(store)
         });
         Self {
             verify,
             roots,
+            extra_roots: (!extra_roots.is_empty()).then(|| Arc::from(extra_roots)),
             client_certs,
         }
     }
@@ -280,6 +286,11 @@ impl UpstreamTlsPolicy {
     /// Whether upstream certificates are verified.
     pub fn verifies(&self) -> bool {
         self.verify
+    }
+
+    /// The extra trust anchors beyond the system roots.
+    pub fn extra_roots(&self) -> Option<&Arc<[CertificateDer<'static>]>> {
+        self.extra_roots.as_ref()
     }
 
     /// This policy with verification forced on when `verify` is set (a caller asking for it).
@@ -391,6 +402,18 @@ pub fn load_client_cert(
     Ok(Arc::new(ck))
 }
 
+/// QUIC client crypto (TLS 1.3, ALPN `h3`) for `target` (`host:port`) under `policy`:
+/// verification, extra CAs and the client certificate the policy holds for `target`.
+pub fn quic_crypto(
+    policy: &UpstreamTlsPolicy,
+    target: &str,
+) -> Result<Arc<dyn quinn::crypto::ClientConfig>, ProxyError> {
+    let cfg = policy.client_config_tls13(target, vec![b"h3".to_vec()])?;
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(cfg)
+        .map_err(|e| ProxyError::Tls(format!("QUIC TLS config: {e}")))?;
+    Ok(Arc::new(quic))
+}
+
 /// Loads every certificate of a PEM bundle (extra trust anchors).
 pub fn load_ca_bundle(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, ProxyError> {
     use rustls::pki_types::pem::PemObject;
@@ -430,7 +453,7 @@ pub fn server_name_for_upstream(
 pub async fn dial_upstream(
     proxy_url: Option<&url::Url>,
     target_addr: &str,
-    ssl_insecure: bool,
+    tls: &UpstreamTlsPolicy,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     let Some(proxy) = proxy_url else {
         let tcp = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
@@ -445,7 +468,7 @@ pub async fn dial_upstream(
         "socks5" | "socks5h" => dial_socks5_upstream(proxy, target_addr).await,
         "socks4" => dial_socks4_upstream(proxy, target_addr, false).await,
         "socks4a" => dial_socks4_upstream(proxy, target_addr, true).await,
-        "http" | "https" => dial_http_connect_upstream(proxy, target_addr, ssl_insecure).await,
+        "http" | "https" => dial_http_connect_upstream(proxy, target_addr, tls).await,
         other => Err(ProxyError::UpstreamDial(format!(
             "unsupported proxy scheme {other:?}"
         ))),
@@ -454,13 +477,14 @@ pub async fn dial_upstream(
 
 /// [`dial_upstream`] after asking `gate` where `target_addr` may go: a refusal fails with
 /// [`ProxyError::Blocked`]; a direct dial connects only to the route's addresses (a pinned
-/// route's IPs in order, or the system resolver's answer). Through an upstream proxy the gate
-/// may still refuse, but the proxy resolves the name itself, so a pinned route is not applied.
+/// route's IPs in order, or the system resolver's answer). Through an upstream proxy a pinned
+/// route asks the proxy for each allowed IP in order (no re-resolution by the proxy, so a
+/// rebinding name cannot swap the address); a system route sends the name.
 pub(crate) async fn dial_gated(
     gate: &dyn kage_scope::ScopeGate,
     proxy_url: Option<&url::Url>,
     target_addr: &str,
-    ssl_insecure: bool,
+    tls: &UpstreamTlsPolicy,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     let dial_err = |e: &dyn std::fmt::Display| {
         ProxyError::UpstreamDial(format!("dial tcp {target_addr}: {e}"))
@@ -472,20 +496,36 @@ pub(crate) async fn dial_gated(
             GateError::Blocked { code, message } => ProxyError::Blocked { code, message },
             GateError::Other(e) => dial_err(&e),
         })?;
-    if proxy_url.is_some() {
-        return dial_upstream(proxy_url, target_addr, ssl_insecure).await;
-    }
     let (host, port) = kage_scope::split_host_port(target_addr).map_err(|e| dial_err(&e))?;
-    let port: u16 = port.parse().map_err(|e| dial_err(&e))?;
-    let addrs = kage_scope::resolve_route(route, host, port)
-        .await
-        .map_err(|e| dial_err(&e))?;
-    if addrs.is_empty() {
-        return Err(dial_err(&"the route allows no address"));
+    if proxy_url.is_some() {
+        let Route::Pinned(ips) = route else {
+            return dial_upstream(proxy_url, target_addr, tls).await;
+        };
+        let mut last = dial_err(&"the route allows no address");
+        for ip in ips {
+            let pinned = kage_scope::join_host_port(&ip.to_string(), port);
+            match dial_upstream(proxy_url, &pinned, tls).await {
+                Ok(io) => return Ok(io),
+                Err(e) => last = e,
+            }
+        }
+        return Err(last);
     }
-    let tcp = TcpStream::connect(&addrs[..])
+    let port: u16 = port.parse().map_err(|e| dial_err(&e))?;
+    let direct = async {
+        let addrs = kage_scope::resolve_route(route, host, port)
+            .await
+            .map_err(|e| dial_err(&e))?;
+        if addrs.is_empty() {
+            return Err(dial_err(&"the route allows no address"));
+        }
+        TcpStream::connect(&addrs[..])
+            .await
+            .map_err(|e| dial_err(&e))
+    };
+    let tcp = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, direct)
         .await
-        .map_err(|e| dial_err(&e))?;
+        .map_err(|_| dial_err(&"timed out"))??;
     Ok(Box::new(tcp))
 }
 
@@ -665,7 +705,7 @@ async fn dial_socks5_upstream_inner(
 pub async fn dial_http_connect_upstream(
     proxy_url: &url::Url,
     target_addr: &str,
-    ssl_insecure: bool,
+    tls: &UpstreamTlsPolicy,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     // P2-5: reject CRLF/whitespace/control characters in CONNECT request-target/Host.
     if target_addr.is_empty()
@@ -685,7 +725,8 @@ pub async fn dial_http_connect_upstream(
             .map_err(|e| ProxyError::UpstreamDial(format!("dial proxy {proxy_addr}: {e}")))?;
 
         let mut conn: BoxUpstreamIo = if proxy_url.scheme() == "https" {
-            let cfg = build_upstream_tls_config(ssl_insecure, Vec::new())?;
+            // The proxy's certificate is checked like an origin's (extra CAs, client cert).
+            let cfg = tls.client_config(&proxy_addr, Vec::new())?;
             let connector = TlsConnector::from(Arc::new(cfg));
             let host = url_hostname(proxy_url);
             let server_name = server_name_for_upstream(host, host)?;
@@ -915,9 +956,13 @@ mod socks4_tests {
         let addr = ln.local_addr().expect("addr");
         let srv = tokio::spawn(serve_once(ln));
         let proxy = url::Url::parse(&format!("socks4://bob@{addr}")).expect("url");
-        let mut c = dial_upstream(Some(&proxy), "10.1.2.3:8080", true)
-            .await
-            .expect("dial");
+        let mut c = dial_upstream(
+            Some(&proxy),
+            "10.1.2.3:8080",
+            &UpstreamTlsPolicy::insecure(),
+        )
+        .await
+        .expect("dial");
         c.write_all(b"hi").await.expect("write");
         let mut echo = [0u8; 2];
         c.read_exact(&mut echo).await.expect("echo");
@@ -932,9 +977,13 @@ mod socks4_tests {
         let addr = ln.local_addr().expect("addr");
         let srv = tokio::spawn(serve_once(ln));
         let proxy = url::Url::parse(&format!("socks4a://{addr}")).expect("url");
-        let mut c = dial_upstream(Some(&proxy), "example.test:443", true)
-            .await
-            .expect("dial 4a");
+        let mut c = dial_upstream(
+            Some(&proxy),
+            "example.test:443",
+            &UpstreamTlsPolicy::insecure(),
+        )
+        .await
+        .expect("dial 4a");
         c.write_all(b"ok").await.expect("write");
         let mut echo = [0u8; 2];
         c.read_exact(&mut echo).await.expect("echo");
@@ -946,10 +995,139 @@ mod socks4_tests {
 
         let v4_only = url::Url::parse("socks4://127.0.0.1:1").expect("url");
         assert!(
-            dial_upstream(Some(&v4_only), "[::1]:443", true)
+            dial_upstream(Some(&v4_only), "[::1]:443", &UpstreamTlsPolicy::insecure())
                 .await
                 .is_err(),
             "SOCKS4 has no IPv6 address type"
+        );
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    struct PinLoopback;
+
+    impl kage_scope::ScopeGate for PinLoopback {
+        fn route(
+            &self,
+            _network: String,
+            _addr: String,
+        ) -> kage_scope::BoxFuture<'static, Result<Route, GateError>> {
+            Box::pin(async { Ok(Route::Pinned(vec![IpAddr::from([127, 0, 0, 1])])) })
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_route_reaches_the_upstream_proxy_as_the_ip() {
+        let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = ln.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = ln.accept().await.expect("accept");
+            let mut buf = vec![0u8; 1024];
+            let mut got = Vec::new();
+            while find_header_end(&got).is_none() {
+                let n = s.read(&mut buf).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .expect("reply");
+            String::from_utf8_lossy(&got)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        });
+        let proxy = url::Url::parse(&format!("http://{addr}")).expect("url");
+        dial_gated(
+            &PinLoopback,
+            Some(&proxy),
+            "pinned.invalid:443",
+            &UpstreamTlsPolicy::insecure(),
+        )
+        .await
+        .expect("dial through the proxy");
+        assert_eq!(
+            srv.await.expect("server"),
+            "CONNECT 127.0.0.1:443 HTTP/1.1",
+            "the proxy must be asked for the pinned IP, not the name"
+        );
+    }
+}
+
+#[cfg(test)]
+mod https_proxy_tests {
+    use super::*;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::net::TcpListener;
+
+    /// An `https://` CONNECT proxy whose certificate a private CA issued.
+    async fn tls_connect_proxy() -> (url::Url, CertificateDer<'static>) {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+        let cert = CertificateDer::from(ck.cert.der().to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .expect("server cert");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = ln.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = ln.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut s) = acceptor.accept(sock).await else {
+                        return;
+                    };
+                    let mut buf = vec![0u8; 1024];
+                    let mut got = Vec::new();
+                    while find_header_end(&got).is_none() {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => got.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await;
+                    let _ = s.flush().await;
+                });
+            }
+        });
+        let url = url::Url::parse(&format!("https://localhost:{port}")).expect("url");
+        (url, cert)
+    }
+
+    #[tokio::test]
+    async fn https_proxy_certificate_is_checked_with_the_policys_cas() {
+        let (proxy, ca) = tls_connect_proxy().await;
+        dial_upstream(
+            Some(&proxy),
+            "example.test:443",
+            &UpstreamTlsPolicy::new(true, vec![ca], Vec::new()),
+        )
+        .await
+        .expect("the extra CA verifies the proxy");
+        assert!(
+            dial_upstream(
+                Some(&proxy),
+                "example.test:443",
+                &UpstreamTlsPolicy::new(true, Vec::new(), Vec::new()),
+            )
+            .await
+            .is_err(),
+            "the system roots alone reject the proxy"
         );
     }
 }

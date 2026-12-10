@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct OastConfig {
     /// Interactsh server (host or http(s) URL); also `KAGE_OAST_SERVER` / `INTERACTSH_SERVER`.
     pub server: String,
-    /// Allow a public (third-party) Interactsh server.
+    /// Allow public Interactsh servers: a public `oast.server`, or, when `oast.server` is empty,
+    /// the built-in pool oast.pro…oast.me (self-host preferred).
     pub allow_public: bool,
     /// Seconds between polls while probes are live (default 5).
     pub poll_secs: u64,
@@ -93,7 +94,7 @@ pub(crate) struct NetConfig {
 }
 
 /// Scan policy (`scan.*`): rules turned off, alert filters, active-scan strength and the
-/// confidence an active finding needs to be filed.
+/// confidence any automated finding needs to be filed.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub(crate) struct ScanConfig {
@@ -158,6 +159,13 @@ impl Config {
         }
         if c.oast.poll_secs == 0 {
             c.oast.poll_secs = 5;
+        }
+        // A hand-edited kage.toml may hold any float: an invalid rate falls back to the default.
+        if c.pacer
+            .rps
+            .is_some_and(|v| crate::pacer::check_rps(v).is_err())
+        {
+            c.pacer.rps = Some(10.0);
         }
         if c.fumi.url.is_empty() {
             c.fumi.url = "https://fumi.bitbytelab.dev".to_owned();
@@ -279,10 +287,10 @@ impl ConfigFile {
                 c.scan.threshold = value.to_owned();
             }
             "pacer.rps" => {
-                c.pacer.rps =
-                    Some(value.parse().map_err(|_| {
-                        CallError::usage("pacer.rps must be a number (0 = unpaced)")
-                    })?)
+                let v: f64 = value
+                    .parse()
+                    .map_err(|_| CallError::usage("pacer.rps must be a number (0 = unpaced)"))?;
+                c.pacer.rps = Some(crate::pacer::check_rps(v)?);
             }
             _ => {
                 return Err(CallError::usage(format!("unknown config key {key:?}"))

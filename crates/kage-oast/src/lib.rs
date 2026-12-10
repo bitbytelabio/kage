@@ -209,6 +209,17 @@ pub const KNOWN_PUBLIC_SERVERS: &[&str] = &[
     "interactsh.com",
 ];
 
+/// ProjectDiscovery's default public Interactsh servers (interactsh-client default list), in
+/// failover order. Opt-in only: their operator sees every callback.
+pub const PUBLIC_POOL: &[&str] = &[
+    "oast.pro",
+    "oast.live",
+    "oast.site",
+    "oast.online",
+    "oast.fun",
+    "oast.me",
+];
+
 /// True when `host` is, or is a subdomain of, a [`KNOWN_PUBLIC_SERVERS`] entry.
 /// Such a host is public whatever deployment the operator declared.
 pub fn is_known_public_server(host: &str) -> bool {

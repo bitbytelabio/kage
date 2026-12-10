@@ -132,6 +132,8 @@ pub enum Error {
     QuicReverseAlreadyRunning,
     #[error("dns listen {addr}: {source}")]
     ListenDns { addr: String, source: io::Error },
+    #[error("DNS listener already running")]
+    DnsAlreadyRunning,
     #[error("reverse listen {addr}: {source}")]
     ListenReverse { addr: String, source: io::Error },
     #[error("invalid network rule: {0}")]

@@ -112,7 +112,7 @@ pub fn canonical_addr(scheme: &str, host: &str, port: Option<u16>) -> String {
             .find(|(name, _)| name.eq_ignore_ascii_case(scheme))
             .map(|&(_, p)| p)
     });
-    join_host_port(host, &port.map(|p| p.to_string()).unwrap_or_default())
+    kage_scope::join_host_port(host, &port.map(|p| p.to_string()).unwrap_or_default())
 }
 
 /// [`canonical_addr`] of a request target.
@@ -151,14 +151,6 @@ fn strip_brackets(host: &str) -> &str {
 }
 
 /// Formats `host:port`, bracketing IPv6 addresses.
-pub(crate) fn join_host_port(host: &str, port: &str) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
 /// Splits `host:port` (supporting `[ipv6]:port`). Returns `(host, Some(port))` or `(raw, None)`.
 pub(crate) fn split_host_port(addr: &str) -> (&str, Option<&str>) {
     if let Some(rest) = addr.strip_prefix('[')
@@ -294,6 +286,52 @@ pub(crate) fn body_allowed_for_status(status: u16) -> bool {
     !((100..=199).contains(&status) || status == 204 || status == 304)
 }
 
+/// Most TLS record bytes read for one ClientHello (post-quantum key shares span records).
+pub(crate) const MAX_HELLO_RECORDS: usize = 64 * 1024;
+
+/// What the start of a client stream holds.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HelloScan {
+    /// TLS handshake records so far, the handshake message not complete yet.
+    Incomplete,
+    /// Not a TLS handshake.
+    NotTls,
+    /// The whole handshake message (type byte and 3-byte length first).
+    Hello(Vec<u8>),
+}
+
+/// Reassembles the first handshake message from the TLS records at the start of `records`,
+/// across as many records as it spans.
+pub(crate) fn scan_client_hello(records: &[u8]) -> HelloScan {
+    let mut msg = Vec::new();
+    let mut off = 0;
+    loop {
+        if msg.len() >= 4 {
+            let total = 4
+                + ((usize::from(msg[1]) << 16) | (usize::from(msg[2]) << 8) | usize::from(msg[3]));
+            if msg.len() >= total {
+                msg.truncate(total);
+                return HelloScan::Hello(msg);
+            }
+        }
+        let Some(&kind) = records.get(off) else {
+            return HelloScan::Incomplete;
+        };
+        if kind != 0x16 {
+            return HelloScan::NotTls;
+        }
+        let Some(head) = records.get(off..off + 5) else {
+            return HelloScan::Incomplete;
+        };
+        let len = usize::from(u16::from_be_bytes([head[3], head[4]]));
+        let Some(payload) = records.get(off + 5..off + 5 + len) else {
+            return HelloScan::Incomplete;
+        };
+        msg.extend_from_slice(payload);
+        off += 5 + len;
+    }
+}
+
 /// SNI and ALPN of a TLS ClientHello handshake message (type byte and 3-byte length first);
 /// `(None, [])` when it does not parse.
 pub(crate) fn sni_alpn(msg: &[u8]) -> (Option<String>, Vec<Vec<u8>>) {
@@ -352,7 +390,57 @@ pub(crate) fn sni_alpn(msg: &[u8]) -> (Option<String>, Vec<Vec<u8>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::detect_content_type;
+    use super::{HelloScan, detect_content_type, scan_client_hello, sni_alpn};
+
+    /// A minimal ClientHello handshake message with SNI `host`.
+    fn client_hello(host: &str) -> Vec<u8> {
+        let name = host.as_bytes();
+        let mut sni = vec![0u8]; // host_name
+        sni.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
+        sni.extend_from_slice(name);
+        let mut ext = vec![0, 0];
+        ext.extend_from_slice(&u16::try_from(sni.len() + 2).unwrap().to_be_bytes());
+        ext.extend_from_slice(&u16::try_from(sni.len()).unwrap().to_be_bytes());
+        ext.extend_from_slice(&sni);
+        let mut body = vec![3, 3];
+        body.extend_from_slice(&[7u8; 32]);
+        body.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0]);
+        body.extend_from_slice(&u16::try_from(ext.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(&ext);
+        let mut msg = vec![1, 0];
+        msg.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+        msg.extend_from_slice(&body);
+        msg
+    }
+
+    fn record(payload: &[u8]) -> Vec<u8> {
+        let mut r = vec![0x16, 3, 1];
+        r.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+        r.extend_from_slice(payload);
+        r
+    }
+
+    #[test]
+    fn hellos_reassemble_across_records() {
+        let msg = client_hello("a.example");
+        let (first, second) = msg.split_at(20);
+        let one = record(first);
+        let mut both = one.clone();
+        both.extend_from_slice(&record(second));
+        match scan_client_hello(&both) {
+            HelloScan::Hello(m) => {
+                assert_eq!(m, msg);
+                assert_eq!(sni_alpn(&m).0.as_deref(), Some("a.example"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(scan_client_hello(&one), HelloScan::Incomplete);
+        assert_eq!(
+            scan_client_hello(&both[..one.len() + 3]),
+            HelloScan::Incomplete
+        );
+        assert_eq!(scan_client_hello(&[0x17, 3, 3, 0, 1, 0]), HelloScan::NotTls);
+    }
 
     #[test]
     fn sniffs_markup_text_and_binary() {

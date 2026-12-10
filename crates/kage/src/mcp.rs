@@ -130,10 +130,20 @@ fn typed_tools(sel: &str) -> HashMap<String, &'static FnDesc> {
         .collect()
 }
 
+/// An elicitation answer approves only when accepted with `approve: true` (a missing or
+/// malformed field is a no).
+fn approved(r: &Value) -> bool {
+    r["action"] == "accept" && r["content"]["approve"] == json!(true)
+}
+
 fn typed_json(name: &str, d: &FnDesc) -> Value {
     let mut input = d.json_schema();
-    input["properties"]["session"] =
-        json!({"type": "string", "description": "session handle (default: this MCP client's)"});
+    // A function with its own `session` argument (audit.ls) keeps it; the client's session
+    // is then the default one.
+    if !d.declares("session") {
+        input["properties"]["session"] =
+            json!({"type": "string", "description": "session handle (default: this MCP client's)"});
+    }
     if d.effect != Effect::Reads {
         input["properties"]["idempotency_key"] = json!({"type": "string", "description": "retry-safe: a repeat with the same key and arguments returns the first result"});
     }
@@ -228,7 +238,7 @@ impl Shared {
             )
             .await;
         match res {
-            Some(r) if r["action"] == "accept" && r["content"]["approve"] != json!(false) => Ok(()),
+            Some(r) if approved(&r) => Ok(()),
             Some(r) if r.get("error").is_some() => {
                 Err(format!("approval prompt failed: {}", r["error"]))
             }
@@ -283,9 +293,13 @@ async fn tool(sh: &Shared, name: &str, a: &Value) -> Result<Value, RpcError> {
         .as_str()
         .map_or_else(|| sh.key.clone(), str::to_owned);
     if let Some(d) = sh.typed.get(name) {
+        let own_session = d.declares("session");
+        let session = if own_session { sh.key.clone() } else { session };
         let mut args = if a.is_object() { a.clone() } else { json!({}) };
         let idem = args.as_object_mut().and_then(|m| {
-            m.remove("session");
+            if !own_session {
+                m.remove("session");
+            }
             m.remove("idempotency_key")
                 .and_then(|k| k.as_str().map(str::to_owned))
         });
@@ -725,6 +739,33 @@ pub(crate) async fn serve(data: PathBuf, args: McpArgs) -> Result<u8, RpcError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_needs_an_explicit_yes() {
+        assert!(!approved(&json!({"action": "accept", "content": {}})));
+        assert!(!approved(
+            &json!({"action": "accept", "content": {"approve": "yes"}})
+        ));
+        assert!(!approved(
+            &json!({"action": "decline", "content": {"approve": true}})
+        ));
+        assert!(approved(
+            &json!({"action": "accept", "content": {"approve": true}})
+        ));
+    }
+
+    #[test]
+    fn a_function_keeps_its_own_session_argument() {
+        let d = kage_daemon::functions()
+            .iter()
+            .find(|d| d.name == "audit.ls")
+            .expect("audit.ls");
+        let schema = typed_json("audit_ls", d);
+        let desc = schema["inputSchema"]["properties"]["session"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(desc.contains("session id, or all"), "{desc}");
+    }
 
     #[test]
     fn notifications_redact_credentials() {

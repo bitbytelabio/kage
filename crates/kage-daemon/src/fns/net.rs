@@ -48,10 +48,7 @@ fn host_matcher(rule: &str) -> Result<HostMatcher, CallError> {
                 .join("; "),
         )
     })?;
-    Ok(Arc::new(move |target: &str| {
-        let host = target.trim_matches(|c| c == '[' || c == ']');
-        rules.url_in(&format!("https://{host}/"))
-    }))
+    Ok(Arc::new(move |target: &str| rules.target_in(target)))
 }
 
 /// Builds the upstream TLS policy of `n` (reading every file).
@@ -345,4 +342,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             })
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_matcher;
+
+    #[test]
+    fn ipv6_host_port_rules_match_their_targets() {
+        let m = host_matcher("[2001:db8::1]:8443").expect("rule");
+        assert!(m("[2001:db8::1]:8443"));
+        assert!(!m("[2001:db8::1]:443"));
+        let any_port = host_matcher("2001:db8::1").expect("rule");
+        assert!(any_port("[2001:db8::1]:443"));
+    }
 }

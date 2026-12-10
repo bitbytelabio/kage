@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::otp::{self, Algorithm};
 use crate::otpauth::{OtpKind, OtpSpec};
-use crate::seal::{SealError, SealKey, is_sealed};
+use crate::seal::{SealError, SealKey};
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS accounts (
@@ -337,6 +337,30 @@ pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+/// Writes `vault.key` (0600) durably and without clobbering one: the key goes to a fresh
+/// temporary file that is synced, then hard-linked into place (failing if a key exists).
+fn write_key_file(dir: &Path, hex: &str) -> Result<PathBuf> {
+    let tmp = dir.join("vault.key.tmp");
+    let path = dir.join("vault.key");
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    io::Write::write_all(&mut f, hex.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    let linked = fs::hard_link(&tmp, &path);
+    fs::remove_file(&tmp)?;
+    linked?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(path)
+}
+
 /// The vault.
 pub struct Vault {
     db: Mutex<Connection>,
@@ -386,7 +410,7 @@ impl Vault {
         let conn = Connection::open(&path)?;
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;",
+            "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
         )?;
         conn.execute_batch(SCHEMA)?;
         conn.execute(
@@ -441,9 +465,11 @@ impl Vault {
         Ok(k.seal(aad, plain)?.into_bytes())
     }
 
-    /// The plaintext of a stored value.
-    fn get(&self, aad: &str, stored: &[u8]) -> Result<Vec<u8>> {
-        if !is_sealed(stored) {
+    /// The plaintext of a stored value. The vault's mode decides, not the value's look: in an
+    /// unsealed vault a value starting `enc:v1:` is plaintext; in a sealed one a value that is
+    /// not sealed is refused ([`SealError::Malformed`]), never served as is.
+    fn get(&self, sealed: bool, aad: &str, stored: &[u8]) -> Result<Vec<u8>> {
+        if !sealed {
             return Ok(stored.to_vec());
         }
         let k = self.key.lock().unwrap_or_else(|e| e.into_inner());
@@ -607,19 +633,33 @@ impl Vault {
             Some(a) => Self::account_id(&c, a)?,
             None => 0,
         };
-        let stored = self.put(&c, "secrets.value", value)?;
-        let t = now();
-        c.execute(
-            "INSERT INTO secrets(account_id,kind,label,value,meta,created,updated) VALUES(?,?,?,?,?,?,?)
-             ON CONFLICT(account_id,kind,label) DO UPDATE SET value=excluded.value, meta=excluded.meta, updated=excluded.updated",
-            params![aid, kind, label, stored, meta.to_string(), t, t],
-        )?;
+        self.secret_put(&c, aid, kind, label, value, meta)?;
         drop(c);
         Ok(self
             .secret_ls(account)?
             .into_iter()
             .find(|s| s.kind == kind && s.label == label)
             .expect("just written"))
+    }
+
+    /// Inserts or replaces one secret row (sealed when the vault is).
+    fn secret_put(
+        &self,
+        c: &Connection,
+        aid: i64,
+        kind: &str,
+        label: &str,
+        value: &[u8],
+        meta: &Value,
+    ) -> Result<()> {
+        let stored = self.put(c, "secrets.value", value)?;
+        let t = now();
+        c.execute(
+            "INSERT INTO secrets(account_id,kind,label,value,meta,created,updated) VALUES(?,?,?,?,?,?,?)
+             ON CONFLICT(account_id,kind,label) DO UPDATE SET value=excluded.value, meta=excluded.meta, updated=excluded.updated",
+            params![aid, kind, label, stored, meta.to_string(), t, t],
+        )?;
+        Ok(())
     }
 
     fn secret_row(
@@ -652,9 +692,10 @@ impl Vault {
             )
             .optional()?
             .ok_or_else(|| VaultError::NotFound(format!("secret {}{label}", account.map(|a| format!("{a}/")).unwrap_or_default())))?;
+        let sealed = self.sealing(&c)?;
         drop(c);
         let (id, kind, label, stored, meta, created, updated, last_revealed) = row;
-        let value = self.get("secrets.value", &stored)?;
+        let value = self.get(sealed, "secrets.value", &stored)?;
         Ok((
             SecretInfo {
                 id,
@@ -694,15 +735,17 @@ impl Vault {
     /// Every stored secret value as `(plaintext, mask)`, for output filters that must never
     /// print them (values shorter than `min_len` are left out: they would mask common text).
     pub fn mask_table(&self, min_len: usize) -> Result<Vec<(String, String)>> {
-        let rows: Vec<(String, Vec<u8>)> = {
+        let (sealed, rows): (bool, Vec<(String, Vec<u8>)>) = {
             let c = self.db();
             let mut stmt = c.prepare("SELECT kind,value FROM secrets")?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            (self.sealing(&c)?, rows)
         };
         let mut out = Vec::new();
         for (kind, stored) in rows {
-            let Ok(v) = self.get("secrets.value", &stored) else {
+            let Ok(v) = self.get(sealed, "secrets.value", &stored) else {
                 continue;
             };
             if v.len() >= min_len
@@ -740,12 +783,13 @@ impl Vault {
             })?
             .collect::<rusqlite::Result<_>>()?;
         drop(stmt);
+        let sealed = self.sealing(&c)?;
         drop(c);
         rows.into_iter()
             .map(
                 |(id, kind, label, stored, meta, created, updated, last_revealed)| {
                     // A sealed vault without its key still lists metadata.
-                    let masked = match self.get("secrets.value", &stored) {
+                    let masked = match self.get(sealed, "secrets.value", &stored) {
                         Ok(v) => mask(&kind, &v),
                         Err(_) => format!("‹{kind} sealed›"),
                     };
@@ -792,40 +836,47 @@ impl Vault {
 
     /// Adds recovery codes (kind `recovery_code`, labels `rc1`, `rc2`, …).
     pub fn recovery_add(&self, account: &str, codes: &[String]) -> Result<usize> {
-        let existing = self
-            .secret_ls(Some(account))?
-            .into_iter()
-            .filter(|s| s.kind == "recovery_code")
-            .count();
-        for (i, code) in codes.iter().enumerate() {
-            self.secret_set(
-                Some(account),
+        let mut c = self.db();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let aid = Self::account_id(&tx, account)?;
+        // Numbered after the highest label, so a removed code never makes a new one replace
+        // a live one.
+        let last: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(CAST(substr(label,3) AS INTEGER)),0) FROM secrets WHERE account_id=? AND kind='recovery_code' AND label GLOB 'rc[0-9]*'",
+            params![aid],
+            |r| r.get(0),
+        )?;
+        for (i, code) in (1i64..).zip(codes) {
+            self.secret_put(
+                &tx,
+                aid,
                 "recovery_code",
-                &format!("rc{}", existing + i + 1),
+                &format!("rc{}", last + i),
                 code.trim().as_bytes(),
                 &json!({"used": false}),
             )?;
         }
+        tx.commit()?;
         Ok(codes.len())
     }
 
-    /// The next unused recovery code, marked used.
+    /// The next unused recovery code, marked used (one statement: two callers never get the
+    /// same code).
     pub fn recovery_next(&self, account: &str) -> Result<String> {
-        let next = self
-            .secret_ls(Some(account))?
-            .into_iter()
-            .filter(|s| s.kind == "recovery_code" && s.meta.get("used") != Some(&json!(true)))
-            .min_by_key(|s| s.id)
+        let mut c = self.db();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let aid = Self::account_id(&tx, account)?;
+        let sealed = self.sealing(&tx)?;
+        let stored: Vec<u8> = tx
+            .query_row(
+                "UPDATE secrets SET meta=?, updated=? WHERE id=(SELECT id FROM secrets WHERE account_id=? AND kind='recovery_code' AND json_type(meta,'$.used') IS NOT 'true' ORDER BY id LIMIT 1) RETURNING value",
+                params![json!({"used": true, "used_at": now()}).to_string(), now(), aid],
+                |r| r.get(0),
+            )
+            .optional()?
             .ok_or_else(|| VaultError::NotFound(format!("unused recovery code of {account}")))?;
-        let (_, value) = self.secret_row(Some(account), Some("recovery_code"), &next.label)?;
-        self.db().execute(
-            "UPDATE secrets SET meta=?, updated=? WHERE id=?",
-            params![
-                json!({"used": true, "used_at": now()}).to_string(),
-                now(),
-                next.id
-            ],
-        )?;
+        let value = self.get(sealed, "secrets.value", &stored)?;
+        tx.commit()?;
         Ok(String::from_utf8_lossy(&value).into_owned())
     }
 
@@ -835,6 +886,11 @@ impl Vault {
     pub fn otp_add(&self, account: &str, label: &str, spec: &OtpSpec) -> Result<()> {
         if spec.secret.is_empty() {
             return Err(VaultError::Invalid("OTP secret is empty".to_owned()));
+        }
+        if spec.period == 0 {
+            return Err(VaultError::Invalid(
+                "OTP period must be at least 1 second".to_owned(),
+            ));
         }
         let c = self.db();
         let aid = Self::account_id(&c, account)?;
@@ -893,14 +949,15 @@ impl Vault {
             )
             .optional()?
             .ok_or_else(|| VaultError::NotFound(format!("OTP seed of {account}")))?;
+        let sealed = self.sealing(&c)?;
         drop(c);
         let (kind, stored, alg, digits, period, t0, counter, issuer) = row;
         Ok(OtpSpec {
             kind: OtpKind::parse(&kind).unwrap_or_default(),
-            secret: self.get("otp.secret", &stored)?,
+            secret: self.get(sealed, "otp.secret", &stored)?,
             algorithm: Algorithm::parse(&alg).unwrap_or_default(),
             digits,
-            period: u64::try_from(period).unwrap_or(30),
+            period: u64::try_from(period).ok().filter(|p| *p > 0).unwrap_or(30),
             t0,
             counter: u64::try_from(counter).unwrap_or(0),
             issuer,
@@ -964,11 +1021,33 @@ impl Vault {
 
     /// The HOTP code of the stored counter; the counter then advances by one.
     pub fn hotp_next(&self, account: &str, label: Option<&str>) -> Result<(String, u64)> {
-        let s = self.otp_get(account, label)?;
-        let code = otp::hotp(s.algorithm, &s.secret, s.counter, s.digits);
-        let used = s.counter;
-        self.otp_set(account, label, |x| x.counter = used.saturating_add(1))?;
-        Ok((code, used))
+        // One UPDATE … RETURNING: concurrent callers each get their own counter value.
+        let mut c = self.db();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let aid = Self::account_id(&tx, account)?;
+        let sealed = self.sealing(&tx)?;
+        let (counter, stored, alg, digits) = tx
+            .query_row(
+                "UPDATE otp SET counter = CASE WHEN counter < 9223372036854775807 THEN counter + 1 ELSE counter END
+                 WHERE id = (SELECT id FROM otp WHERE account_id=?1 AND (?2 IS NULL OR label=?2) ORDER BY id LIMIT 1)
+                 RETURNING counter, secret, algorithm, digits",
+                params![aid, label],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, u32>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| VaultError::NotFound(format!("OTP seed of {account}")))?;
+        let secret = self.get(sealed, "otp.secret", &stored)?;
+        tx.commit()?;
+        let used = u64::try_from(counter).unwrap_or(0).saturating_sub(1);
+        let alg = Algorithm::parse(&alg).unwrap_or_default();
+        Ok((otp::hotp(alg, &secret, used, digits), used))
     }
 
     // ---- passkeys ----
@@ -1014,10 +1093,11 @@ impl Vault {
             .query_map(args, |r| self.passkey_of(r))?
             .collect::<rusqlite::Result<_>>()?;
         drop(stmt);
+        let sealed = self.sealing(&c)?;
         drop(c);
         rows.into_iter()
             .map(|(mut p, stored)| {
-                p.private_key_pkcs8 = self.get("passkeys.private_key_pkcs8", &stored)?;
+                p.private_key_pkcs8 = self.get(sealed, "passkeys.private_key_pkcs8", &stored)?;
                 Ok(p)
             })
             .collect()
@@ -1112,6 +1192,54 @@ impl Vault {
         self.passkey_get(p.id)
     }
 
+    /// Moves passkey `id`'s counter as `op` says and stamps `last_used`, in one statement
+    /// (concurrent signs never reuse a count). Returns the stored count (`None`: counterless;
+    /// `Add` keeps it so, `Set` gives it one).
+    pub fn passkey_count(
+        &self,
+        id: i64,
+        op: crate::passkey::Counter,
+        last_used: i64,
+    ) -> Result<Option<u32>> {
+        use crate::passkey::Counter;
+        let c = self.db();
+        let res = match op {
+            Counter::Add(k) => c.query_row(
+                "UPDATE passkeys SET sign_count = CASE WHEN sign_count IS NULL THEN NULL ELSE MIN(sign_count + ?1, 4294967295) END, last_used=?2 WHERE id=?3 RETURNING sign_count",
+                params![i64::from(k), last_used, id],
+                |r| r.get::<_, Option<i64>>(0),
+            ),
+            Counter::Set(n) => c.query_row(
+                "UPDATE passkeys SET sign_count=?1, last_used=?2 WHERE id=?3 RETURNING sign_count",
+                params![i64::from(n), last_used, id],
+                |r| r.get::<_, Option<i64>>(0),
+            ),
+            Counter::Keep => c.query_row(
+                "UPDATE passkeys SET last_used=?1 WHERE id=?2 RETURNING sign_count",
+                params![last_used, id],
+                |r| r.get::<_, Option<i64>>(0),
+            ),
+        }
+        .optional()?
+        .ok_or_else(|| VaultError::NotFound(format!("passkey {id}")))?;
+        Ok(res.map(|n| u32::try_from(n).unwrap_or(u32::MAX)))
+    }
+
+    /// Raises the counter of the passkey with `credential_id` to `n` when it has one below
+    /// `n` (a browser authenticator signed past it); whether it changed.
+    pub fn passkey_counter_raise(
+        &self,
+        credential_id: &[u8],
+        n: u32,
+        last_used: i64,
+    ) -> Result<bool> {
+        let changed = self.db().execute(
+            "UPDATE passkeys SET sign_count=?1, last_used=?2 WHERE credential_id=?3 AND sign_count IS NOT NULL AND sign_count < ?1",
+            params![i64::from(n), last_used, credential_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn passkey_rm(&self, id: i64) -> Result<()> {
         if self
             .db()
@@ -1178,25 +1306,45 @@ impl Vault {
     /// or `None` when the key came from the environment.
     pub fn seal(&self) -> Result<Option<PathBuf>> {
         let mut written = None;
+        let mut generated = None;
+        let sealed = self.sealing(&self.db())?;
         {
             let mut k = self.key.lock().unwrap_or_else(|e| e.into_inner());
+            if k.is_none() && sealed {
+                // Sealed with a key that is not loaded: a new key would open nothing.
+                return Err(VaultError::Sealed);
+            }
             if k.is_none() {
                 let hex = SealKey::generate_hex()?;
-                let path = self.dir.join("vault.key");
-                let mut f = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)?;
-                io::Write::write_all(&mut f, hex.as_bytes())?;
-                *k = Some(SealKey::parse(&hex)?);
-                written = Some(path);
+                let key = SealKey::parse(&hex)?;
+                let path = write_key_file(&self.dir, &hex)?;
+                *k = Some(key);
+                written = Some(path.clone());
+                generated = Some(path);
             } else if std::env::var("KAGE_VAULT_KEY").map_or(true, |v| v.trim().is_empty()) {
                 written = Some(self.dir.join("vault.key"));
             }
         }
-        self.rewrap(true)?;
+        if let Err(e) = self.rewrap(true) {
+            // Nothing was sealed with a key generated here: drop it rather than leave a key
+            // file that suggests the vault is sealed.
+            if let Some(path) = generated {
+                let _ = fs::remove_file(path);
+                *self.key.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            return Err(e);
+        }
+        self.scrub()?;
         Ok(written)
+    }
+
+    /// Rewrites the database so freed pages (and the WAL) no longer hold the plaintext that
+    /// sealing replaced.
+    fn scrub(&self) -> Result<()> {
+        self.db().execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+        Ok(())
     }
 
     /// Turns sealing off: every value is stored in plaintext again (needs the key).
@@ -1207,6 +1355,12 @@ impl Vault {
     fn rewrap(&self, seal: bool) -> Result<()> {
         let mut c = self.db();
         let tx = c.transaction()?;
+        // The vault's mode says what the values are: in an unsealed vault a value that looks
+        // sealed (`enc:v1:…`) is plaintext and is sealed as such.
+        let was = self.sealing(&tx)?;
+        if was == seal {
+            return Ok(());
+        }
         let key = self.key.lock().unwrap_or_else(|e| e.into_inner());
         let k = key.as_ref().ok_or(VaultError::Sealed)?;
         for (table, col) in SEALED_COLUMNS {
@@ -1217,7 +1371,7 @@ impl Vault {
                 r.collect::<rusqlite::Result<_>>()?
             };
             for (id, stored) in rows {
-                let plain = if is_sealed(&stored) {
+                let plain = if was {
                     k.open(
                         &aad,
                         std::str::from_utf8(&stored).map_err(|_| SealError::Malformed)?,
@@ -1253,6 +1407,7 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::seal::is_sealed;
 
     fn vault(name: &str) -> (PathBuf, Vault) {
         let d = std::env::temp_dir().join(format!("kage-vault-{name}-{}", std::process::id()));
@@ -1387,6 +1542,122 @@ mod tests {
         v.unseal().unwrap();
         assert!(!v.status().unwrap().sealed);
         assert_eq!(v.secret_get(Some("c"), None, "api").unwrap().1, b"tok-123");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_vault_mode_decides_what_a_value_is() {
+        let (d, v) = vault("mode");
+        v.secret_set(None, "token", "t", b"enc:v1:hello", &json!({}))
+            .unwrap();
+        assert_eq!(v.secret_get(None, None, "t").unwrap().1, b"enc:v1:hello");
+        v.seal().unwrap();
+        assert_eq!(v.secret_get(None, None, "t").unwrap().1, b"enc:v1:hello");
+        v.unseal().unwrap();
+        assert_eq!(v.secret_get(None, None, "t").unwrap().1, b"enc:v1:hello");
+        v.seal().unwrap();
+        // A plaintext row slipped into a sealed vault is refused, not served.
+        v.db()
+            .execute("UPDATE secrets SET value=x'6869' WHERE label='t'", [])
+            .unwrap();
+        assert!(matches!(
+            v.secret_get(None, None, "t"),
+            Err(VaultError::Seal(SealError::Malformed))
+        ));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_codes_never_overwrite_live_ones() {
+        let (d, v) = vault("rc");
+        v.account_new(&Account {
+            name: "r".into(),
+            ..Account::default()
+        })
+        .unwrap();
+        v.recovery_add("r", &["r-1".into(), "r-2".into()]).unwrap();
+        v.secret_rm(Some("r"), "rc1").unwrap();
+        v.recovery_add("r", &["r-3".into()]).unwrap();
+        assert_eq!(v.recovery_next("r").unwrap(), "r-2");
+        assert_eq!(v.recovery_next("r").unwrap(), "r-3");
+        assert!(v.recovery_next("r").is_err());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn hotp_counters_are_never_shared() {
+        let (d, v) = vault("hotp");
+        v.account_new(&Account {
+            name: "h".into(),
+            ..Account::default()
+        })
+        .unwrap();
+        v.otp_add(
+            "h",
+            "default",
+            &OtpSpec {
+                kind: OtpKind::Hotp,
+                secret: b"12345678901234567890".to_vec(),
+                ..OtpSpec::default()
+            },
+        )
+        .unwrap();
+        let v = std::sync::Arc::new(v);
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let v = std::sync::Arc::clone(&v);
+                std::thread::spawn(move || {
+                    (0..10)
+                        .map(|_| v.hotp_next("h", None).unwrap().1)
+                        .collect::<Vec<u64>>()
+                })
+            })
+            .collect();
+        let mut used: Vec<u64> = workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect();
+        used.sort_unstable();
+        assert_eq!(used, (0..80).collect::<Vec<u64>>());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn sealing_leaves_no_plaintext_behind() {
+        let (d, v) = vault("scrub");
+        let secret = b"plaintext-secret-0123456789";
+        v.secret_set(None, "token", "s", secret, &json!({}))
+            .unwrap();
+        v.seal().unwrap();
+        assert!(!d.join("vault.key.tmp").exists());
+        let wal = d.join("vault.sqlite-wal");
+        assert!(!wal.exists() || fs::metadata(&wal).unwrap().len() == 0);
+        let db = fs::read(d.join("vault.sqlite")).unwrap();
+        assert!(
+            !db.windows(secret.len()).any(|w| w == secret),
+            "the database file still holds the plaintext"
+        );
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn otp_period_zero_is_refused() {
+        let (d, v) = vault("period");
+        v.account_new(&Account {
+            name: "p".into(),
+            ..Account::default()
+        })
+        .unwrap();
+        let err = v.otp_add(
+            "p",
+            "default",
+            &OtpSpec {
+                secret: b"k".to_vec(),
+                period: 0,
+                ..OtpSpec::default()
+            },
+        );
+        assert!(matches!(err, Err(VaultError::Invalid(_))));
         fs::remove_dir_all(d).unwrap();
     }
 }

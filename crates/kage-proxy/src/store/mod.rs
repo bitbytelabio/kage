@@ -115,6 +115,7 @@ pub struct Traffic {
     pub(crate) transparent_udp:
         Mutex<Option<Arc<crate::listener::transparent_udp::TransparentUdpServer>>>,
     pub(crate) wireguard: Mutex<Option<Arc<crate::listener::wireguard::WireGuardServer>>>,
+    pub(crate) dns: Mutex<Option<Arc<crate::listener::dns::DnsServer>>>,
     /// Serialises read-modify-write of the WireGuard key file.
     pub(crate) wireguard_keys: Mutex<()>,
     pub(crate) pacer: Arc<dyn Pacer>,
@@ -255,6 +256,7 @@ impl Traffic {
             quic_reverse: Mutex::new(None),
             transparent_udp: Mutex::new(None),
             wireguard: Mutex::new(None),
+            dns: Mutex::new(None),
             wireguard_keys: Mutex::new(()),
             pacer: Arc::clone(&pacer),
             intercept: Arc::clone(&intercept),
@@ -278,15 +280,7 @@ impl Traffic {
             } else {
                 info.host.clone()
             };
-            if let Some(route) = t
-                .net
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .route(&target)
-            {
-                return Ok(route);
-            }
-            Ok(t.upstream.read().unwrap_or_else(|e| e.into_inner()).clone())
+            Ok(t.upstream_for(&target))
         }));
 
         let t_int = Arc::downgrade(&traffic);
@@ -432,6 +426,9 @@ impl Traffic {
         self.proxy.close();
         if let Some(srv) = self.socks.lock().unwrap_or_else(|e| e.into_inner()).take() {
             srv.close();
+        }
+        if let Some(dns) = self.dns.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            dns.close();
         }
         if let Some(tsrv) = self
             .transparent
@@ -686,14 +683,6 @@ pub(crate) fn split_host_port_strict(s: &str) -> Option<(String, String)> {
         return None;
     }
     Some((s[..colon].to_owned(), s[colon + 1..].to_owned()))
-}
-
-pub(crate) fn join_host_port(host: &str, port: &str) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
 }
 
 pub(crate) fn normalize_search_host(raw: &str) -> Result<(String, String)> {

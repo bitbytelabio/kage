@@ -12,14 +12,16 @@ use tokio_rustls::TlsConnector;
 
 use super::body::{HttpBody, RecvBody, full_body_with_trailers};
 use super::response::is_upstream_close;
-use super::{H1Slot, H2Upstream, HyperH2Sender, ProxyCore, UpstreamTransport};
+use super::{H2Upstream, HyperH2Sender, ProxyCore, UpstreamTransport};
 use crate::connection::{ConnContext, ServerConn};
 use crate::detect::{
     hyper_h2_unprocessed, map_hyper_error, proto_string, uri_addr, uri_host_port, uri_hostname,
 };
 use crate::error::ProxyError;
 use crate::flow::{FlowRequest, Headers};
-use crate::upstream::{BoxUpstreamIo, UpstreamRequestInfo, server_name_for_upstream};
+use crate::upstream::{
+    BoxUpstreamIo, HANDSHAKE_TIMEOUT, UpstreamRequestInfo, server_name_for_upstream,
+};
 use kage_http::canonical_key;
 
 pub(super) fn build_flow_request<B>(
@@ -173,7 +175,6 @@ pub(super) fn build_outgoing_request(
         }
     }
 
-    let mut saw_user_agent = false;
     // For buffered bodies on POST/PUT/PATCH, ensure Content-Length is set (even if 0); it keeps
     // the client's position when the client sent one. Skip Content-Length on HTTP/1.1 when
     // request trailers are present so hyper uses chunked encoding.
@@ -212,12 +213,9 @@ pub(super) fn build_outgoing_request(
         {
             continue;
         }
-        if k.eq_ignore_ascii_case("User-Agent") {
-            saw_user_agent = true;
-            // An explicit empty `User-Agent: ""` omits the header entirely.
-            if vs.len() == 1 && vs[0].is_empty() {
-                continue;
-            }
+        // An explicit empty `User-Agent: ""` omits the header entirely.
+        if k.eq_ignore_ascii_case("User-Agent") && vs.len() == 1 && vs[0].is_empty() {
+            continue;
         }
         if let Ok(name) = HeaderName::from_bytes(k.as_bytes()) {
             for v in vs {
@@ -226,15 +224,6 @@ pub(super) fn build_outgoing_request(
                 }
             }
         }
-    }
-
-    if !saw_user_agent {
-        let ua = if use_h2 {
-            "Go-http-client/2.0"
-        } else {
-            "Go-http-client/1.1"
-        };
-        headers.insert(http::header::USER_AGENT, HeaderValue::from_static(ua));
     }
 
     if let Some(cl) = content_length.filter(|_| content_length_pending) {
@@ -401,10 +390,9 @@ pub(super) async fn send_on_transport(
                 .await
                 .map_err(|e| map_hyper_error(&e, is_head))
         }
-        UpstreamTransport::PlainHttp(slot) => {
-            // Resolve dynamic upstream proxy BEFORE checking the cached slot and
-            // key by `(scheme, host:port, upstream_proxy_url)` so changing upstream proxy or host
-            // forces an immediate re-dial instead of reusing a stale connection.
+        UpstreamTransport::PlainHttp(pool) => {
+            // Resolve the dynamic upstream proxy first and key connections by `(scheme,
+            // host:port, upstream_proxy_url)`, so a changed upstream proxy or host dials anew.
             let target_addr = uri_addr(&flow_req.url);
             let scheme = flow_req.url.scheme_str().unwrap_or("").to_ascii_lowercase();
             let info = UpstreamRequestInfo {
@@ -419,83 +407,98 @@ pub(super) async fn send_on_transport(
                 target_addr.clone(),
                 proxy_url.as_ref().map(ToString::to_string),
             );
-
-            let mut guard = slot.lock().await;
-            let need_dial = match guard.as_mut() {
-                Some(existing) if existing.key == key && !existing.sender.is_closed() => {
-                    existing.sender.ready().await.is_err()
-                }
-                _ => true,
-            };
-
-            if need_dial {
-                *guard = None;
-                let conn = core.dial(proxy_url.as_ref(), &target_addr).await?;
-
-                let server_conn = Arc::new(ServerConn::new(
-                    target_addr.clone(),
-                    conn.local_addr_opt(),
-                    conn.peer_addr_opt(),
-                ));
-                conn_ctx.set_server_conn(server_conn);
-                for addon in core.addons_snapshot() {
-                    addon.server_connected(conn_ctx);
-                }
-
-                let io: BoxUpstreamIo = if is_https {
-                    let cfg = core.upstream_tls_config(&target_addr, vec![b"http/1.1".to_vec()])?;
-                    let host = uri_hostname(&flow_req.url);
-                    let server_name = server_name_for_upstream(host, host)?;
-                    let tls = TlsConnector::from(Arc::new(cfg))
-                        .connect(server_name, conn)
-                        .await
-                        .map_err(|e| ProxyError::Tls(format!("upstream tls handshake: {e}")))?;
-                    Box::new(tls)
-                } else {
-                    conn
-                };
-
-                let (sender, h1_conn) = hyper::client::conn::http1::Builder::new()
-                    .title_case_headers(true)
-                    .preserve_header_case(true)
-                    .handshake(TokioIo::new(io))
-                    .await
-                    .map_err(|e| map_hyper_error(&e, is_head))?;
-
-                let ctx_close = Arc::clone(conn_ctx);
-                let core_close = Arc::clone(core);
-                tokio::spawn(async move {
-                    let _ = h1_conn.await;
-                    for addon in core_close.addons_snapshot() {
-                        addon.server_disconnected(&ctx_close);
+            let mut sender = loop {
+                match pool.take(&key) {
+                    Some(mut s) => {
+                        if s.ready().await.is_ok() {
+                            break s;
+                        }
                     }
-                });
-
-                *guard = Some(H1Slot { key, sender });
-            }
-
-            let Some(slot_ref) = guard.as_mut() else {
-                return Err(ProxyError::UpstreamDial(
-                    "upstream HTTP connection unavailable".to_owned(),
-                ));
+                    None => {
+                        break dial_plain_h1(
+                            core,
+                            conn_ctx,
+                            flow_req,
+                            proxy_url.as_ref(),
+                            &target_addr,
+                            is_https,
+                            is_head,
+                        )
+                        .await?;
+                    }
+                }
             };
-            slot_ref
-                .sender
+            sender
                 .ready()
                 .await
                 .map_err(|e| map_hyper_error(&e, is_head))?;
-            let resp = slot_ref
-                .sender
+            let resp = sender
                 .send_request(outgoing_req)
                 .await
                 .map_err(|e| map_hyper_error(&e, is_head))?;
-            if is_upstream_close(&resp) {
-                *guard = None;
+            if !is_upstream_close(&resp) {
+                pool.put(key, sender);
             }
             Ok(resp)
         }
     };
     resp.map(|r| r.map(RecvBody::Hyper))
+}
+
+/// A fresh plain-HTTP/1.1 upstream (TLS for https) to `target_addr`, with the server hooks.
+async fn dial_plain_h1(
+    core: &Arc<ProxyCore>,
+    conn_ctx: &Arc<ConnContext>,
+    flow_req: &FlowRequest,
+    proxy_url: Option<&url::Url>,
+    target_addr: &str,
+    is_https: bool,
+    is_head: bool,
+) -> Result<hyper::client::conn::http1::SendRequest<HttpBody>, ProxyError> {
+    let conn = core.dial(proxy_url, target_addr).await?;
+
+    let server_conn = Arc::new(ServerConn::new(
+        target_addr.to_owned(),
+        conn.local_addr_opt(),
+        conn.peer_addr_opt(),
+    ));
+    conn_ctx.set_server_conn(server_conn);
+    for addon in core.addons_snapshot() {
+        addon.server_connected(conn_ctx);
+    }
+
+    let io: BoxUpstreamIo = if is_https {
+        let cfg = core.upstream_tls_config(target_addr, vec![b"http/1.1".to_vec()])?;
+        let host = uri_hostname(&flow_req.url);
+        let server_name = server_name_for_upstream(host, host)?;
+        let tls = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            TlsConnector::from(Arc::new(cfg)).connect(server_name, conn),
+        )
+        .await
+        .map_err(|_| ProxyError::Tls("upstream tls handshake: timed out".to_owned()))?
+        .map_err(|e| ProxyError::Tls(format!("upstream tls handshake: {e}")))?;
+        Box::new(tls)
+    } else {
+        conn
+    };
+
+    let (sender, h1_conn) = hyper::client::conn::http1::Builder::new()
+        .title_case_headers(true)
+        .preserve_header_case(true)
+        .handshake(TokioIo::new(io))
+        .await
+        .map_err(|e| map_hyper_error(&e, is_head))?;
+
+    let ctx_close = Arc::clone(conn_ctx);
+    let core_close = Arc::clone(core);
+    tokio::spawn(async move {
+        let _ = h1_conn.await;
+        for addon in core_close.addons_snapshot() {
+            addon.server_disconnected(&ctx_close);
+        }
+    });
+    Ok(sender)
 }
 
 pub(super) async fn send_separate_upstream(
@@ -526,15 +529,17 @@ pub(super) async fn send_separate_upstream(
         let plain = match conn_ctx.client_hello() {
             Some(spec) if core.mirror_ok(&target_addr) => {
                 let alpn = [b"http/1.1".to_vec()];
-                match crate::fingerprint::tls::connect(
-                    plain,
-                    spec,
-                    host,
-                    &alpn,
-                    core.ssl_insecure(),
+                let mirrored = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    crate::fingerprint::tls::connect(plain, spec, host, &alpn, &core.tls_policy()),
                 )
                 .await
-                {
+                .unwrap_or_else(|_| {
+                    Err(ProxyError::Tls(
+                        "upstream tls handshake: timed out".to_owned(),
+                    ))
+                });
+                match mirrored {
                     Ok(tls) => return send_h1(Box::new(tls), outgoing_req, is_head).await,
                     Err(err) => {
                         tracing::debug!(
@@ -549,9 +554,9 @@ pub(super) async fn send_separate_upstream(
         let cfg = core.upstream_tls_config(&target_addr, vec![b"http/1.1".to_vec()])?;
         let connector = TlsConnector::from(Arc::new(cfg));
         let server_name = server_name_for_upstream(host, host)?;
-        let tls = connector
-            .connect(server_name, plain)
+        let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, plain))
             .await
+            .map_err(|_| ProxyError::Tls("upstream tls handshake: timed out".to_owned()))?
             .map_err(|e| ProxyError::Tls(format!("separate upstream tls handshake: {e}")))?;
         Box::new(tls)
     } else {

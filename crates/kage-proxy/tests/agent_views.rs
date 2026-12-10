@@ -158,12 +158,44 @@ fn body_windows_decode_spilled_gzip() {
     let r = tr.read_body(&id, BodySide::Resp, true, 2048, 100).unwrap();
     assert!(r.decoded);
     assert_eq!(r.total, 5_000_000);
+    assert!(r.total_exact);
     assert_eq!(r.data, plain[2048..2148]);
     let raw = tr.read_body(&id, BodySide::Resp, false, 0, 2).unwrap();
     assert_eq!(raw.data, [0x1f, 0x8b]);
     let loc = tr.blob_location(&id, BodySide::Resp).unwrap().unwrap();
     assert_eq!(loc.compression, "zstd");
     assert_eq!(loc.content_encoding, "gzip");
+    tr.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn decoded_totals_are_measured_within_a_cap() {
+    let dir = tmp("bomb");
+    let tr = open(&dir);
+    let rec_gz = |url: &str, plain: &[u8]| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(plain).unwrap();
+        tr.record_raw(RawExchange {
+            method: "GET".into(),
+            url: url.into(),
+            status: 200,
+            response_headers: vec![("Content-Encoding".into(), "gzip".into())],
+            response_body: gz.finish().unwrap(),
+            ..RawExchange::default()
+        })
+        .unwrap()
+    };
+    // 20 MiB of zeros compress to ~20 KiB: a small read must not decode it all.
+    let bomb = rec_gz("https://big.t/bomb", &vec![0u8; 20 << 20]);
+    let r = tr.read_body(&bomb, BodySide::Resp, true, 0, 100).unwrap();
+    assert_eq!(r.data.len(), 100);
+    assert!(!r.total_exact);
+    assert!(r.total >= 16 << 20, "{}", r.total);
+    let small = rec_gz("https://big.t/small", &[b'x'; 1024]);
+    let r = tr.read_body(&small, BodySide::Resp, true, 0, 4096).unwrap();
+    assert!(r.total_exact);
+    assert_eq!(r.total, 1024);
     tr.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -744,7 +744,12 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 /// The first chars of a secret, never the whole value.
 fn masked(secret: &str) -> String {
-    let shown: String = secret.chars().take(SECRET_SHOWN).collect();
+    // Never more than half: a short secret shows nothing.
+    let n = secret.chars().count();
+    let shown: String = secret
+        .chars()
+        .take(SECRET_SHOWN.min(n.saturating_sub(SECRET_SHOWN)))
+        .collect();
     format!("{shown}…")
 }
 

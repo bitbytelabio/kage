@@ -11,7 +11,7 @@
 //! CIDR, any of those with `:port`, or a URL `scheme://host[:port][/path-prefix]`.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +29,8 @@ pub struct ScopeFile {
     pub locked: bool,
     /// Enforce the scope on agent egress: sends, jobs and macros to out-of-scope targets, or to
     /// names resolving to non-public addresses outside the scope, are refused. The view stays
-    /// as is; proxied client traffic is never blocked.
+    /// as is. The capture proxy stays transparent (`docs/decisions.md` DR-1): proxied client
+    /// traffic is never gated; agent entry points into the proxy are checked at the call site.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enforce: bool,
 }
@@ -142,6 +143,18 @@ fn split_authority(a: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
+/// End of the authority in `rest` (after `scheme://`): the first `/`, `?` or `#`, and for
+/// special schemes also `\` (WHATWG treats it as a path separator).
+fn authority_end(scheme: &str, rest: &str) -> usize {
+    let special = matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp");
+    let end = if special {
+        rest.find(['/', '\\', '?', '#'])
+    } else {
+        rest.find(['/', '?', '#'])
+    };
+    end.unwrap_or(rest.len())
+}
+
 fn parse_host_pat(h: &str, raw: &str) -> Result<HostPat, RuleError> {
     let err = |reason| RuleError {
         rule: raw.to_owned(),
@@ -156,6 +169,13 @@ fn parse_host_pat(h: &str, raw: &str) -> Result<HostPat, RuleError> {
         let (a, b) = masked.split_once('/').ok_or_else(|| err("bad CIDR"))?;
         let ip: IpAddr = a.parse().map_err(|_| err("bad CIDR"))?;
         let bits: u8 = b.parse().map_err(|_| err("bad CIDR"))?;
+        // `::ffff:a.b.c.d/N` with N >= 96 is the IPv4 net `a.b.c.d/(N-96)`.
+        if let IpAddr::V6(v6) = ip
+            && bits >= 96
+            && let Some(v4) = v6.to_ipv4_mapped()
+        {
+            return Ok(HostPat::Cidr(IpAddr::V4(v4), bits - 96));
+        }
         return Ok(HostPat::Cidr(ip, bits));
     }
     if let Some(suffix) = h.strip_prefix("*.") {
@@ -166,6 +186,12 @@ fn parse_host_pat(h: &str, raw: &str) -> Result<HostPat, RuleError> {
     }
     if h.contains('*') {
         return Err(err("only a leading `*.` wildcard is supported"));
+    }
+    // IP literals compare as addresses, so `::ffff:10.0.0.5` matches `10.0.0.5`.
+    if let Some(ip) = parse_netip_addr(&h) {
+        let ip = unmap_ip(ip);
+        let bits = if ip.is_ipv4() { 32 } else { 128 };
+        return Ok(HostPat::Cidr(ip, bits));
     }
     Ok(HostPat::Exact(h))
 }
@@ -178,7 +204,7 @@ fn parse_rule(raw: &str) -> Result<Rule, RuleError> {
     };
     if let Some((scheme, rest)) = r.split_once("://") {
         let scheme = scheme.to_ascii_lowercase();
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let end = authority_end(&scheme, rest);
         let authority = &rest[..end];
         let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
         let path = rest[end..].split(['?', '#']).next().unwrap_or("");
@@ -194,11 +220,19 @@ fn parse_rule(raw: &str) -> Result<Rule, RuleError> {
             path,
         });
     }
-    if r.contains('/') {
+    if let Some((addr, rest)) = r.split_once('/') {
+        // `CIDR[:port]`, e.g. `10.0.0.0/8:443`.
+        let (net, port) = match rest.split_once(':') {
+            Some((bits, p)) => (
+                format!("{addr}/{bits}"),
+                Some(p.parse().map_err(|_| err("bad port"))?),
+            ),
+            None => (r.to_owned(), None),
+        };
         return Ok(Rule {
             raw: r.to_owned(),
-            host: parse_host_pat(r, raw)?,
-            port: None,
+            host: parse_host_pat(&net, raw)?,
+            port,
             scheme: None,
             path: None,
         });
@@ -277,7 +311,7 @@ struct UrlParts<'a> {
 fn split_url(url: &str) -> Option<UrlParts<'_>> {
     let (scheme, rest) = url.trim().split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let end = authority_end(&scheme, rest);
     let authority = &rest[..end];
     let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
     let (host, port) = split_authority(authority)?;
@@ -326,6 +360,10 @@ impl ScopeRules {
 
     /// How `host` relates to the rules.
     pub fn host_verdict(&self, host: &str) -> HostVerdict {
+        // Without includes nothing is hidden (as [`ScopeCheck::unset`]).
+        if !self.has_includes() {
+            return HostVerdict::In;
+        }
         let host = norm_host(host);
         if self
             .exclude
@@ -351,6 +389,36 @@ impl ScopeRules {
         } else {
             HostVerdict::Out
         }
+    }
+
+    /// Whether a connection to `host:port` may carry in-scope traffic: some include rule
+    /// matches the host and port (scheme and path ignored), and no host-wide exclude (one
+    /// without scheme or path) matches. Path excludes are decided per URL by [`Self::url_in`].
+    pub fn authority_in(&self, host: &str, port: u16) -> bool {
+        let host = norm_host(host);
+        let hit = |r: &Rule| r.host.matches(&host) && r.port.is_none_or(|p| p == port);
+        self.has_includes()
+            && self.include.iter().any(hit)
+            && !self
+                .exclude
+                .iter()
+                .any(|r| r.scheme.is_none() && r.path.is_none() && hit(r))
+    }
+
+    /// Whether a connection target matches: a URL is checked as [`Self::url_in`]; a
+    /// `host[:port]` (bare IPv6 allowed) matches when it is in scope as `https` or `http`.
+    pub fn target_in(&self, target: &str) -> bool {
+        if target.contains("://") {
+            return self.url_in(target);
+        }
+        let auth = if target.parse::<Ipv6Addr>().is_ok() {
+            format!("[{target}]")
+        } else {
+            target.to_owned()
+        };
+        ["https", "http"]
+            .iter()
+            .any(|s| self.url_in(&format!("{s}://{auth}/")))
     }
 
     /// Whether `url` is in scope: an include matches and no exclude does.
@@ -455,5 +523,65 @@ mod tests {
         let empty = ScopeRules::default();
         assert!(!empty.has_includes());
         assert!(empty.check("a.com").unset);
+    }
+
+    fn scope(include: &[&str], exclude: &[&str]) -> ScopeRules {
+        ScopeRules::parse(&ScopeFile {
+            include: include.iter().map(|s| (*s).to_owned()).collect(),
+            exclude: exclude.iter().map(|s| (*s).to_owned()).collect(),
+            locked: false,
+            enforce: false,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn backslash_ends_the_authority() {
+        let r = rules();
+        assert!(!r.url_in("https://evil.com\\@app.target.com/api/x"));
+    }
+
+    #[test]
+    fn mapped_ip_literals_match_v4_rules() {
+        let r = scope(&["10.20.0.0/16"], &["10.20.0.5"]);
+        assert!(!r.url_in("http://[::ffff:10.20.0.5]/"));
+        assert!(r.url_in("http://[::ffff:10.20.0.6]/"));
+        let r = scope(&["::ffff:10.0.0.0/104"], &[]);
+        assert!(r.url_in("http://10.1.2.3/"));
+    }
+
+    #[test]
+    fn cidr_with_port() {
+        assert!(ScopeRules::validate("10.0.0.0/8:443").is_ok());
+        assert!(ScopeRules::validate("10.0.0.0/8:x").is_err());
+        let r = scope(&["10.0.0.0/8:443"], &[]);
+        assert!(r.url_in("https://10.1.1.1/"));
+        assert!(!r.url_in("http://10.1.1.1/"));
+    }
+
+    #[test]
+    fn exclude_only_hides_nothing() {
+        let r = scope(&[], &["a.com"]);
+        assert_eq!(r.host_verdict("a.com"), HostVerdict::In);
+    }
+
+    #[test]
+    fn authority_ignores_path_rules() {
+        let r = scope(&["https://app.t/api/"], &["https://app.t/logout"]);
+        assert!(r.authority_in("app.t", 443));
+        assert!(!r.authority_in("app.t", 80));
+        assert!(!r.url_in("https://app.t/logout"));
+        let r = scope(&["*.t"], &["x.t"]);
+        assert!(!r.authority_in("x.t", 443));
+        assert!(!ScopeRules::default().authority_in("a.com", 443));
+    }
+
+    #[test]
+    fn connection_targets() {
+        let r = scope(&["[2001:db8::1]:8443"], &[]);
+        assert!(r.target_in("[2001:db8::1]:8443"));
+        assert!(!r.target_in("[2001:db8::1]:443"));
+        let r = scope(&["2001:db8::1"], &[]);
+        assert!(r.target_in("2001:db8::1"));
     }
 }

@@ -685,6 +685,32 @@ fn bake_and_unbake() {
     let e5 = header("X-E5");
     assert!(e5.contains("expected at least 2 argument(s)"), "{e5}");
 
+    // A step that runs a recipe would nest without bound.
+    let (out, req) = run_req(
+        r#"
+        fn nest(s) { bake(s, ["nest"]) }
+        fn on_request(req) {
+            let e = "";
+            try { bake("x", ["nest"]); } catch (err) { e = err; }
+            req.set_header("X-Nest", e);
+            req.set_header("X-After", bake("x", ["base64_encode"]));
+        }
+        "#,
+    );
+    out.expect("runs");
+    let nest = req.headers["X-Nest"][0].clone();
+    assert!(nest.contains("bake: recipes cannot nest"), "{nest}");
+    assert_eq!(
+        req.headers["X-After"][0], "eA==",
+        "an error clears the guard"
+    );
+
+    // Expanding steps hit the per-value size limit instead of growing without end.
+    let (out, _) = run_req(
+        r#"fn on_request(req) { bake("<", ["html_encode_all", "html_encode_all", "html_encode_all", "html_encode_all", "html_encode_all", "html_encode_all", "html_encode_all", "html_encode_all", "html_encode_all", "html_encode_all", "html_encode_all", "html_encode_all"]); }"#,
+    );
+    assert!(out.is_err(), "12 expanding steps must fail: {out:?}");
+
     let (out, _) = run_req(
         r#"fn on_request(req) { let s = "a"; for i in 0..17 { s += s; } bake(s, ["binary_encode"]); }"#,
     );

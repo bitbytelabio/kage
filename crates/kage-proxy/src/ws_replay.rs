@@ -178,15 +178,14 @@ impl Traffic {
         .map_err(|e| InvalidReplay::RawRequest {
             reason: e.to_string(),
         })?;
-        let upstream = self
-            .upstream
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let tls_target = ep.target();
+        let upstream = self.upstream_for(&tls_target);
+        let policy = self.upstream_tls();
         let io = kage_wire::dial(
             &ep,
             req.resolve.as_ref(),
             upstream.as_ref(),
+            &policy,
             budget.min(WS_DIAL_TIMEOUT),
         )
         .await
@@ -198,9 +197,10 @@ impl Traffic {
                 kage_wire::tls_with_policy(
                     io,
                     &host,
-                    &format!("{}:{}", ep.host, ep.port),
+                    &tls_target,
                     &[b"http/1.1"],
-                    &self.upstream_tls(),
+                    &policy,
+                    remaining,
                 ),
             )
             .await

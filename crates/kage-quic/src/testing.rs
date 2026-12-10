@@ -11,6 +11,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 /// A rustls QUIC server config with a fresh self-signed certificate for `names`, ALPN `h3`.
 pub fn server_config(names: &[&str]) -> quinn::ServerConfig {
+    server_config_with_cert(names).0
+}
+
+/// [`server_config`] and its certificate (a trust anchor for clients that verify).
+pub fn server_config_with_cert(names: &[&str]) -> (quinn::ServerConfig, CertificateDer<'static>) {
     let ck = rcgen::generate_simple_self_signed(
         names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>(),
     )
@@ -22,12 +27,13 @@ pub fn server_config(names: &[&str]) -> quinn::ServerConfig {
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3")
         .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
+        .with_single_cert(vec![cert.clone()], key)
         .expect("server certificate");
     cfg.alpn_protocols = vec![b"h3".to_vec()];
-    quinn::ServerConfig::with_crypto(Arc::new(
+    let server = quinn::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(cfg).expect("QUIC server config"),
-    ))
+    ));
+    (server, cert)
 }
 
 /// A request as the origin handler sees it (body and trailers fully read).
@@ -51,11 +57,17 @@ pub fn spawn_origin<F>(handler: F) -> SocketAddr
 where
     F: Fn(OriginRequest) -> Response<Bytes> + Send + Sync + 'static,
 {
-    let ep = quinn::Endpoint::server(
-        server_config(&["localhost", "127.0.0.1"]),
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-    )
-    .expect("bind origin");
+    spawn_origin_with_cert(handler).0
+}
+
+/// [`spawn_origin`] and the origin's self-signed certificate.
+pub fn spawn_origin_with_cert<F>(handler: F) -> (SocketAddr, CertificateDer<'static>)
+where
+    F: Fn(OriginRequest) -> Response<Bytes> + Send + Sync + 'static,
+{
+    let (server, cert) = server_config_with_cert(&["localhost", "127.0.0.1"]);
+    let ep = quinn::Endpoint::server(server, SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("bind origin");
     let addr = ep.local_addr().expect("origin address");
     let handler = Arc::new(handler);
     tokio::spawn(async move {
@@ -96,7 +108,7 @@ where
             });
         }
     });
-    addr
+    (addr, cert)
 }
 
 /// A client endpoint on a virtual socket at `local`: outgoing datagrams call `send`; push

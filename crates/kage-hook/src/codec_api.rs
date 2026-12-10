@@ -9,7 +9,7 @@ use crate::bake::{SMART_MAX_LAYERS, peel};
 use crate::engine::{BudgetGuard, ENGINE, MAX_DATA_BYTES, Tripped};
 
 /// Wall-clock budget of one [`run_recipe`].
-const RECIPE_DEADLINE: Duration = Duration::from_secs(5);
+const RECIPE_DEADLINE: Duration = Duration::from_secs(2);
 
 static RECIPE_AST: LazyLock<AST> = LazyLock::new(|| {
     ENGINE
@@ -89,6 +89,17 @@ mod tests {
         let enc = run_recipe(b"hi there", &recipe, false).unwrap();
         assert_eq!(enc, b"aGkgdGhlcmU=");
         assert_eq!(run_recipe(&enc, &recipe, true).unwrap(), b"hi there");
+    }
+
+    #[test]
+    fn recipes_cannot_call_the_recipe_runner() {
+        let err = run_recipe(
+            b"x",
+            &serde_json::json!([["fwd", ["base64_encode"]]]),
+            false,
+        )
+        .expect_err("nested recipe");
+        assert!(err.contains("recipes cannot nest"), "{err}");
     }
 
     #[test]

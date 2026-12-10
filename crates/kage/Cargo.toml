@@ -18,8 +18,6 @@ browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fi
 [dependencies]
 base64 = { workspace = true }
 clap = { workspace = true, features = ["env"] }
-hex = { workspace = true }
-kage-api = { workspace = true }
 kage-engine = { workspace = true }
 kage-wire = { workspace = true }
 sha2 = { workspace = true, optional = true }
@@ -28,7 +26,6 @@ tokio-util = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 kage-proxy = { workspace = true }
-kage-intruder = { workspace = true, features = ["proxy"] }
 kage-oast = { workspace = true }
 kage-daemon = { workspace = true }
 kage-script = { workspace = true }

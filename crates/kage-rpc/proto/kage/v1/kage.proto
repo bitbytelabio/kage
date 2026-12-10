@@ -144,6 +144,9 @@ message BlobReq {
   uint64 len = 5;
   // Return a `BlobRef` (same-host fast path) instead of the bytes when the body is spilled.
   bool want_ref = 6;
+  // Session key or handle (as in CallReq); its reveal setting decides whether a body holding a
+  // vault value may be read raw.
+  string session = 7;
 }
 
 message Chunk {

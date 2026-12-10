@@ -96,7 +96,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("oast.new", &v);
             let t = token(&cx).await;
-            let (nonce, domain) = cx.d.oast.probe(&a.str_or("label", ""), &cx.s.id, "probe", t).await?;
+            let (nonce, domain) = cx.d.oast.probe(&cx, &a.str_or("label", ""), "probe", t).await?;
             Ok(json!({"probe": Handle::new(Kind::Oast, &nonce).to_string(), "domain": domain, "nonce": nonce}))
         },
     );

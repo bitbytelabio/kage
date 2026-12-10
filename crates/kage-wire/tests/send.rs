@@ -8,6 +8,10 @@ use tokio::net::TcpListener;
 
 const T: Duration = Duration::from_secs(5);
 
+fn insecure() -> kage_engine::UpstreamTlsPolicy {
+    kage_engine::UpstreamTlsPolicy::insecure()
+}
+
 #[tokio::test]
 async fn send_h1_preserves_duplicate_te_and_bad_cl() {
     let request: &[u8] = b"POST /x HTTP/1.1\r\nHost: h.test\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding : identity\r\nContent-Length: abc\r\n\r\n0\r\n\r\n";
@@ -24,7 +28,7 @@ async fn send_h1_preserves_duplicate_te_and_bad_cl() {
         got
     });
     let ep = Endpoint::parse(&format!("http://127.0.0.1:{port}")).expect("endpoint");
-    let io = dial(&ep, None, None, T).await.expect("dial");
+    let io = dial(&ep, None, None, &insecure(), T).await.expect("dial");
     let resp = send_h1(io, request, false, T, 1 << 20).await.expect("send");
     assert_eq!(server.await.expect("server"), request);
     assert_eq!(resp.status, 200);
@@ -81,7 +85,7 @@ async fn send_h2_sends_uppercase_header_verbatim() {
         fields
     });
     let ep = Endpoint::parse(&format!("http://127.0.0.1:{port}")).expect("endpoint");
-    let io = dial(&ep, None, None, T).await.expect("dial");
+    let io = dial(&ep, None, None, &insecure(), T).await.expect("dial");
     let fields = vec![
         (b":method".to_vec(), b"GET".to_vec()),
         (b":scheme".to_vec(), b"http".to_vec()),
@@ -119,7 +123,7 @@ async fn send_h3_round_trip() {
             .expect("response")
     });
     let ep = Endpoint::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("endpoint");
-    let conn = kage_wire::dial_quic(&ep, None, None, false, T)
+    let conn = kage_wire::dial_quic(&ep, None, None, &insecure(), T)
         .await
         .expect("dial quic");
     let raw = b"POST /x?y=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nx-kage: 1\r\n\r\nbody";
@@ -139,9 +143,31 @@ async fn send_h3_round_trip() {
     );
     let proxy = url::Url::parse("http://127.0.0.1:1").expect("url");
     assert!(matches!(
-        kage_wire::dial_quic(&ep, None, Some(&proxy), false, T).await,
+        kage_wire::dial_quic(&ep, None, Some(&proxy), &insecure(), T).await,
         Err(kage_wire::WireError::Dial(_))
     ));
+}
+
+#[tokio::test]
+async fn dial_quic_trusts_the_policys_extra_cas() {
+    let (addr, cert) = kage_quic::testing::spawn_origin_with_cert(|_| {
+        http::Response::builder()
+            .status(204)
+            .body(bytes::Bytes::new())
+            .expect("response")
+    });
+    let ep = Endpoint::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("endpoint");
+    let with_ca = kage_engine::UpstreamTlsPolicy::new(true, vec![cert], Vec::new());
+    kage_wire::dial_quic(&ep, None, None, &with_ca, T)
+        .await
+        .expect("the extra CA verifies the origin");
+    let system_only = kage_engine::UpstreamTlsPolicy::new(true, Vec::new(), Vec::new());
+    assert!(
+        kage_wire::dial_quic(&ep, None, None, &system_only, T)
+            .await
+            .is_err(),
+        "a self-signed origin fails against the system roots"
+    );
 }
 
 #[tokio::test]
@@ -197,7 +223,7 @@ async fn send_h2_body_larger_than_default_window_does_not_deadlock() {
     });
 
     let ep = Endpoint::parse(&format!("http://127.0.0.1:{port}")).expect("endpoint");
-    let io = dial(&ep, None, None, T).await.expect("dial");
+    let io = dial(&ep, None, None, &insecure(), T).await.expect("dial");
     let (fields, _) = kage_wire::h1_to_h2_fields(
         b"POST /redirect?next=https://app.example/cb HTTP/1.1\r\nHost: h.test\r\n\r\n",
         "http",

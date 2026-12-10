@@ -44,6 +44,8 @@ kage-scope = { workspace = true }
 kage-script = { workspace = true, features = ["engine"] }
 kage-view = { workspace = true }
 md-5 = { workspace = true }
+libc = { workspace = true }
+memchr = { workspace = true }
 nix = { workspace = true, features = ["signal", "process"] }
 regex = { workspace = true }
 rmpv = { workspace = true }
@@ -61,6 +63,7 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 kage-rpc = { workspace = true }
 kage-oast = { workspace = true, features = ["mock"] }
+nix = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true

@@ -27,9 +27,14 @@ use crate::listener::socks5::{
     DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE, SOCKS5_ATYP_DOMAIN, SOCKS5_ATYP_IPV4,
     SOCKS5_REP_GENERAL_FAILURE, SOCKS5_REP_SUCCESS, Socks5Server, wait_stop, write_socks5_reply,
 };
-use crate::store::{join_host_port, unix_now_millis};
+use crate::store::unix_now_millis;
+use kage_scope::join_host_port;
 
 static FALLBACK_UDP_ASSOC_SEQ: AtomicI64 = AtomicI64::new(0);
+/// Client datagrams resolving or sending at once per association; more are dropped.
+const MAX_PENDING_UDP_SENDS: usize = 32;
+/// QUIC flows one association may hold; datagrams opening more are dropped.
+const MAX_QUIC_FLOWS_PER_ASSOC: usize = 64;
 
 /// A malformed RFC 1928 §7 UDP request header.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -311,6 +316,8 @@ pub(crate) async fn handle_udp_associate(
     let next_flow_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let quic_flows_cleanup = Arc::clone(&quic_flows);
     let c2s_fut = async move {
+        // Dropped with the relay: pending sends are aborted.
+        let mut sends = tokio::task::JoinSet::new();
         let mut buf = vec![0u8; DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE];
         loop {
             if *rx_c2s.borrow() {
@@ -333,10 +340,15 @@ pub(crate) async fn handle_udp_associate(
             let payload_copy = payload.to_vec();
             let target_addr = join_host_port(&dst_host, &dst_port.to_string());
             if let Some(proxy) = &quic_proxy {
-                let existing = lock_flows(&quic_flows)
-                    .get(&target_addr)
-                    .map(|e| e.tx.clone());
+                let (existing, open_flows) = {
+                    let flows = lock_flows(&quic_flows);
+                    (flows.get(&target_addr).map(|e| e.tx.clone()), flows.len())
+                };
                 let opens = existing.is_none() && starts_quic_flow(&payload_copy);
+                if opens && open_flows >= MAX_QUIC_FLOWS_PER_ASSOC {
+                    // Dropped before it costs budget; the client retries or gives up.
+                    continue;
+                }
                 if existing.is_some() || opens {
                     let within_budget = st_c2s
                         .lock()
@@ -385,52 +397,25 @@ pub(crate) async fn handle_udp_associate(
                     continue;
                 }
             }
-            let dst_v4 = tokio::select! {
-                biased;
-                _ = wait_stop(&mut rx_c2s) => return,
-                r = resolve_and_pace_udp4(&srv_c2s, &ctx_c2s, &target_addr) => match r {
-                    Some(v) => v,
-                    None => continue,
-                }
-            };
-            if *rx_c2s.borrow() {
-                return;
-            }
-            let within_budget = {
-                let mut g = st_c2s.lock().unwrap_or_else(|e| e.into_inner());
-                let ok = g.consume_budget(
-                    payload_copy.len(),
-                    srv_c2s.cfg.udp_max_datagrams,
-                    srv_c2s.cfg.udp_max_bytes,
-                );
-                if ok {
-                    g.allowed_peers.insert(dst_v4, dst_host.clone());
-                }
-                ok
-            };
-            if !within_budget {
-                trigger_close(&tx_c2s, &cancel_c2s);
-                return;
-            }
-            let send_res = tokio::select! {
-                biased;
-                _ = wait_stop(&mut rx_c2s) => return,
-                r = up_c2s.send_to(&payload_copy, SocketAddr::V4(dst_v4)) => r,
-            };
-            if send_res.is_err() {
+            // Each datagram resolves and sends on its own task, so a slow resolve never holds
+            // up the next one; past the cap datagrams are dropped.
+            while sends.try_join_next().is_some() {}
+            if sends.len() >= MAX_PENDING_UDP_SENDS {
                 continue;
             }
-            record_udp_capture(
-                &srv_c2s,
-                RawUdpCapture {
-                    association_id: aid_c2s.clone(),
-                    host: dst_host,
-                    port: dst_port,
-                    direction: "c2s".to_owned(),
-                    timestamp: Some(SystemTime::now()),
-                    payload: payload_copy,
-                },
-            );
+            sends.spawn(send_c2s_datagram(C2sDatagram {
+                srv: Arc::clone(&srv_c2s),
+                assoc_ctx: ctx_c2s.clone(),
+                state: Arc::clone(&st_c2s),
+                upstream: Arc::clone(&up_c2s),
+                close_tx: tx_c2s.clone(),
+                close_rx: rx_c2s.clone(),
+                assoc_id: aid_c2s.clone(),
+                host: dst_host,
+                port: dst_port,
+                target_addr,
+                payload: payload_copy,
+            }));
         }
     };
 
@@ -512,6 +497,74 @@ pub(crate) async fn handle_udp_associate(
     tokio::join!(ctrl_fut, idle_fut, c2s_fut, s2c_fut);
     // Drop all flow senders so spawned QUIC flow tasks break any Arc cycle and exit promptly.
     lock_flows(&quic_flows_cleanup).clear();
+}
+
+/// One client datagram on its way upstream.
+struct C2sDatagram {
+    srv: Arc<Socks5Server>,
+    assoc_ctx: CancellationToken,
+    state: Arc<Mutex<AssocState>>,
+    upstream: Arc<UdpSocket>,
+    close_tx: watch::Sender<bool>,
+    close_rx: watch::Receiver<bool>,
+    assoc_id: String,
+    host: String,
+    port: i32,
+    target_addr: String,
+    payload: Vec<u8>,
+}
+
+/// Resolves and paces the destination, takes budget (closing the association when it runs
+/// out), allows replies from it, sends and records the datagram.
+async fn send_c2s_datagram(d: C2sDatagram) {
+    let mut rx = d.close_rx;
+    let dst_v4 = tokio::select! {
+        biased;
+        _ = wait_stop(&mut rx) => return,
+        r = resolve_and_pace_udp4(&d.srv, &d.assoc_ctx, &d.target_addr) => match r {
+            Some(v) => v,
+            None => return,
+        }
+    };
+    if *rx.borrow() {
+        return;
+    }
+    let within_budget = {
+        let mut g = d.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = g.consume_budget(
+            d.payload.len(),
+            d.srv.cfg.udp_max_datagrams,
+            d.srv.cfg.udp_max_bytes,
+        );
+        if ok {
+            g.allowed_peers.insert(dst_v4, d.host.clone());
+        }
+        ok
+    };
+    if !within_budget {
+        let _ = d.close_tx.send(true);
+        d.assoc_ctx.cancel();
+        return;
+    }
+    let send_res = tokio::select! {
+        biased;
+        _ = wait_stop(&mut rx) => return,
+        r = d.upstream.send_to(&d.payload, SocketAddr::V4(dst_v4)) => r,
+    };
+    if send_res.is_err() {
+        return;
+    }
+    record_udp_capture(
+        &d.srv,
+        RawUdpCapture {
+            association_id: d.assoc_id,
+            host: d.host,
+            port: d.port,
+            direction: "c2s".to_owned(),
+            timestamp: Some(SystemTime::now()),
+            payload: d.payload,
+        },
+    );
 }
 
 struct QuicFlowEntry {

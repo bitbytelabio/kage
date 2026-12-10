@@ -261,11 +261,38 @@ impl Running {
             .unwrap_or_default())
     }
 
-    /// The driven page's session (the first page, or a new one).
+    /// Forgets a target that went away: the driven page (when it was this one), its session
+    /// and its authenticator.
+    pub async fn forget(&self, target: &str) {
+        let mut page = self.page.lock().await;
+        if page.as_ref().is_some_and(|(t, _)| t == target) {
+            *page = None;
+        }
+        self.drop_target(target).await;
+    }
+
+    async fn drop_target(&self, target: &str) {
+        let sid = self.sessions.lock().await.remove(target);
+        if let Some(sid) = sid {
+            self.authenticators.lock().await.remove(&sid);
+        }
+    }
+
+    /// The driven page's session (the first page, or a new one). A cached page whose target
+    /// closed is replaced.
     pub async fn page(&self) -> Result<String> {
         let mut g = self.page.lock().await;
-        if let Some((_, s)) = &*g {
-            return Ok(s.clone());
+        if let Some((t, s)) = &*g {
+            if self
+                .call(None, "Target.getTargetInfo", json!({"targetId": t}))
+                .await
+                .is_ok()
+            {
+                return Ok(s.clone());
+            }
+            let t = t.clone();
+            *g = None;
+            self.drop_target(&t).await;
         }
         let target = match self.pages().await?.into_iter().next() {
             Some((t, _)) => t,
@@ -294,14 +321,25 @@ impl Running {
             return Err(Error::Page(format!("navigate {url}: {e}")));
         }
         let loaded = tokio::time::timeout(wait, async {
-            while let Ok(e) = ev.recv().await {
-                if e.method == "Page.loadEventFired"
-                    && e.session_id.as_deref() == Some(sid.as_str())
-                {
-                    return true;
+            loop {
+                match ev.recv().await {
+                    Ok(e)
+                        if e.method == "Page.loadEventFired"
+                            && e.session_id.as_deref() == Some(sid.as_str()) =>
+                    {
+                        return true;
+                    }
+                    Ok(_) => {}
+                    // A busy page overflowed the event buffer, maybe past the load event: ask.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let state = self.eval("document.readyState").await.ok();
+                        if state.as_ref().and_then(Value::as_str) == Some("complete") {
+                            return true;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
                 }
             }
-            false
         })
         .await
         .unwrap_or(false);
@@ -413,5 +451,91 @@ impl Running {
     /// Whether the engine is still connected.
     pub fn alive(&self) -> bool {
         !self.cdp.is_closed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::*;
+
+    /// A fake browser: target `dead` is gone, `T2` is the only page; navigation floods the
+    /// client with junk events before answering and never fires a load event.
+    async fn fake() -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = l.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(s).await.expect("ws");
+            while let Some(Ok(Message::Text(t))) = ws.next().await {
+                let v: Value = serde_json::from_str(t.as_str()).expect("json");
+                let result = match v["method"].as_str().unwrap_or_default() {
+                    "Target.getTargetInfo" if v["params"]["targetId"] == "dead" => {
+                        let err = json!({"id": v["id"], "error": {"code": -32602, "message": "No target with given id"}});
+                        ws.send(Message::Text(err.to_string().into()))
+                            .await
+                            .expect("send");
+                        continue;
+                    }
+                    "Target.getTargets" => {
+                        json!({"targetInfos": [{"type": "page", "targetId": "T2", "url": "about:blank"}]})
+                    }
+                    "Target.attachToTarget" => json!({"sessionId": "S2"}),
+                    "Page.navigate" => {
+                        for i in 0..1500 {
+                            let junk = json!({"method": "Network.dataReceived", "params": {"i": i}, "sessionId": "S2"});
+                            ws.send(Message::Text(junk.to_string().into()))
+                                .await
+                                .expect("send");
+                        }
+                        json!({"frameId": "F"})
+                    }
+                    "Runtime.evaluate" => json!({"result": {"value": "complete"}}),
+                    _ => json!({}),
+                };
+                let reply = json!({"id": v["id"], "result": result});
+                ws.send(Message::Text(reply.to_string().into()))
+                    .await
+                    .expect("send");
+            }
+        });
+        format!("ws://{addr}/devtools/browser/x")
+    }
+
+    async fn running() -> Running {
+        let cdp = CdpClient::connect(&fake().await, Duration::from_secs(5))
+            .await
+            .expect("connect");
+        Running {
+            _forwarder: None,
+            pid: 0,
+            ca_by_spki: false,
+            session: Mutex::new(None),
+            cdp: Arc::new(cdp),
+            page: Mutex::new(Some(("dead".to_owned(), "S-dead".to_owned()))),
+            sessions: Mutex::new(HashMap::from([("dead".to_owned(), "S-dead".to_owned())])),
+            authenticators: Mutex::new(HashMap::from([("S-dead".to_owned(), "A".to_owned())])),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_page_is_replaced() {
+        let r = running().await;
+        assert_eq!(r.page().await.expect("page"), "S2");
+        assert!(r.authenticator("S-dead").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_events_does_not_hide_the_load() {
+        let r = running().await;
+        let out = r
+            .goto("https://t.test/", Duration::from_secs(5))
+            .await
+            .expect("goto");
+        assert_eq!(out["loaded"], true, "{out}");
     }
 }

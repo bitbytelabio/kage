@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kage_proxy::{MacroGate, ReplayMode, Resolve};
+use kage_proxy::{MacroExpand, MacroGate, ReplayMode, Resolve};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_session::{
     Extraction, Indicator, MacroStep, Persona, PersonaState, RefreshMacro, SessionCookie,
@@ -46,6 +46,18 @@ pub(crate) fn macro_gate(cx: &Cx) -> MacroGate {
         }),
         None => open_gate(),
     }
+}
+
+/// Expands vault placeholders in login macro steps as `cx`'s session (values it sends stay
+/// masked in its views).
+pub(crate) fn macro_expand(cx: &Cx) -> MacroExpand {
+    let cx = cx.clone();
+    Arc::new(move |t: &str| {
+        let e = super::expand::expand_text(&cx, t, &super::expand::Probes::default())
+            .map_err(|e| e.message)?;
+        cx.s.remember_secrets(&e.secrets);
+        Ok(e.text)
+    })
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -115,13 +127,17 @@ fn save(
     Ok(())
 }
 
+/// The persisted record of persona `key`.
+fn stored(d: &Daemon, key: &str) -> Option<Stored> {
+    d.state
+        .kv_get(&format!("persona:{key}"))
+        .and_then(|r| serde_json::from_str(&r).ok())
+}
+
 /// Persists personas whose jar learned something (called periodically).
 pub(crate) fn persist_dirty(d: &Daemon) {
     for (key, state, generation) in d.traffic.sessions().take_dirty() {
-        let prev: Option<Stored> = d
-            .state
-            .kv_get(&format!("persona:{key}"))
-            .and_then(|r| serde_json::from_str(&r).ok());
+        let prev = stored(d, &key);
         let (refresh, refresh_on) = prev.map(|p| (p.refresh, p.refresh_on)).unwrap_or_default();
         let s = Stored {
             key: key.clone(),
@@ -378,6 +394,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .refresh_persona(
                         &key,
                         Some(macro_gate(&cx)),
+                        Some(macro_expand(&cx)),
                         None,
                         Some(tokio::time::Instant::now() + Duration::from_secs(60)),
                     )
@@ -406,6 +423,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let key = a.str("persona").unwrap_or_else(|| account.clone());
             let extract = extract_arg(&a)?;
             let from = super::history::ex_id(&a, "from")?;
+            let from_id = from.id.clone();
             if cx.d.traffic.sessions().snapshot(&key).is_none() {
                 cx.d.traffic.sessions().upsert(Persona { key: key.clone(), ..Persona::default() });
             }
@@ -451,23 +469,40 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             )
             .await?;
             let headers: Vec<(String, String)> = res.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect();
+            let sessions = cx.d.traffic.sessions();
             let mut extracted = 0;
             if !extract.is_empty() {
-                let (mut state, _) = cx.d.traffic.sessions().snapshot(&key).unwrap_or_default();
-                extracted = kage_session::extract(&headers, &res.body, &extract, &url, &mut state).map_err(CallError::runtime)?;
-                let refresh_on = cx.d.traffic.sessions().refresh_on(&key);
-                cx.d.traffic.sessions().upsert(Persona { key: key.clone(), state, refresh: None, refresh_on_status: refresh_on, generation: 0 });
+                extracted = sessions
+                    .update_state(&key, |state| kage_session::extract(&headers, &res.body, &extract, &url, state))
+                    .ok_or_else(|| CallError::not_found(format!("persona {key}")))?
+                    .map_err(CallError::runtime)?;
             }
-            let refresh = (!res.exchange_id.is_empty()).then(|| RefreshMacro { exchange_id: res.exchange_id.clone(), extract: extract.clone(), ..RefreshMacro::default() });
-            let current = cx.d.traffic.sessions().snapshot(&key).map(|s| s.0).unwrap_or_default();
-            cx.d.traffic.sessions().upsert(Persona {
+            // The macro keeps the templates (expanded at each refresh), not this send's secrets,
+            // and the persona's earlier refresh settings.
+            let prev = stored(&cx.d, &key);
+            let prev_mac = prev.as_ref().and_then(|p| p.refresh.as_ref());
+            let set_headers: Vec<(String, String)> = a
+                .strings("set_header")
+                .iter()
+                .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
+                .collect();
+            let refresh = RefreshMacro {
+                exchange_id: from_id.clone(),
+                extract: extract.clone(),
+                steps: vec![MacroStep { exchange_id: from_id, body: a.str("body"), set_headers, ..MacroStep::default() }],
+                logged_in: prev_mac.and_then(|m| m.logged_in.clone()),
+                logged_out: prev_mac.and_then(|m| m.logged_out.clone()),
+            };
+            let refresh_on = prev.map(|p| p.refresh_on).unwrap_or_default();
+            let (current, generation) = sessions.snapshot(&key).unwrap_or_default();
+            sessions.upsert(Persona {
                 key: key.clone(),
                 state: current,
-                refresh: refresh.clone(),
-                refresh_on_status: Vec::new(),
-                generation: 0,
+                refresh: Some(refresh.clone()),
+                refresh_on_status: refresh_on.clone(),
+                generation,
             });
-            save(&cx.d, &key, refresh, Vec::new())?;
+            save(&cx.d, &key, Some(refresh), refresh_on)?;
             let vault = Arc::clone(&cx.d.vault);
             let (acct, k2) = (account.clone(), key.clone());
             tokio::task::spawn_blocking(move || {

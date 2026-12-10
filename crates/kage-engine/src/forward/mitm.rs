@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use http::{HeaderValue, Request, Response, StatusCode, Version};
+use http::{HeaderValue, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -20,7 +20,7 @@ use tracing::debug;
 #[cfg(feature = "browser-fingerprint")]
 use super::MirrorH2Sender;
 use super::body::{HttpBody, empty_body};
-use super::hooks::run_request_headers;
+use super::hooks::{run_request_error, run_request_headers};
 use super::request::build_flow_request;
 use super::response::{build_client_response, empty_response};
 use super::{
@@ -33,8 +33,8 @@ use crate::error::ProxyError;
 use crate::flow::{Flow, FlowResponse, Headers};
 #[cfg(feature = "browser-fingerprint")]
 use crate::upstream::PrefixedStream;
-use crate::upstream::{BoxUpstreamIo, server_name_for_upstream};
-use crate::websocket::{dial_upstream_wss, run_upgraded_wss, wss_upstream_info};
+use crate::upstream::{BoxUpstreamIo, HANDSHAKE_TIMEOUT, server_name_for_upstream};
+use crate::websocket::{dial_upstream_wss, is_ws_upgrade, run_upgraded_wss, wss_upstream_info};
 
 /// Resolver returning a single pre-generated leaf [`CertifiedKey`] regardless of SNI.
 #[derive(Debug)]
@@ -59,10 +59,6 @@ type DumpSlot = Option<crate::fingerprint::Dump>;
 #[cfg(not(feature = "browser-fingerprint"))]
 type DumpSlot = Option<Infallible>;
 
-/// Upper bound for receiving the client's ClientHello.
-#[cfg(feature = "browser-fingerprint")]
-const HELLO_READ_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Performs client-hello inspection, upstream TLS handshake, leaf cert issuance, and serves
 /// inner HTTP/1 or HTTP/2 over the MITM TLS tunnel (`attacker.httpsTlsDial`).
 ///
@@ -84,7 +80,7 @@ pub(crate) async fn handle_https_mitm<C>(
         use crate::fingerprint::hello::{HelloSpec, read_client_hello};
 
         let mut client_io = client_io;
-        let raw = match tokio::time::timeout(HELLO_READ_TIMEOUT, read_client_hello(&mut client_io))
+        let raw = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_client_hello(&mut client_io))
             .await
         {
             Ok(Ok(raw)) => raw,
@@ -154,10 +150,14 @@ async fn mitm_tunnel<C>(
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), client_io);
-    let start = match acceptor.await {
-        Ok(s) => s,
-        Err(err) => {
+    let start = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
             debug!("client TLS ClientHello failed: {err}");
+            return;
+        }
+        Err(_) => {
+            debug!("client TLS ClientHello timed out");
             return;
         }
     };
@@ -253,9 +253,18 @@ async fn mitm_tunnel<C>(
         server_cfg.alpn_protocols = vec![proto.clone()];
     }
 
-    let client_tls = match start.into_stream(Arc::new(server_cfg)).await {
-        Ok(s) => s,
-        Err(err) => {
+    let client_tls = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        start.into_stream(Arc::new(server_cfg)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Err(_) => {
+            debug!("client TLS handshake timed out");
+            return;
+        }
+        Ok(Err(err)) => {
             debug!("client TLS handshake failed: {err}");
             for addon in &core.addons_snapshot() {
                 addon.client_tls_failed(&conn_ctx, &connect_authority, &err);
@@ -430,9 +439,10 @@ async fn upstream_h3(
         crate::UpstreamH3::Off => return None,
     };
     let h3_authority = crate::altsvc::key(host, h3_port);
-    let resolve = core.udp_resolver(h3_authority);
+    let resolve = core.udp_resolver(h3_authority.clone());
     let server_name = if sni.is_empty() { host } else { sni };
-    let dialer = crate::quic::UpstreamQuic::new(core, conn_ctx, server_name, &resolve);
+    let dialer =
+        crate::quic::UpstreamQuic::new(core, conn_ctx, server_name, &h3_authority, &resolve);
     let conn = match tokio::time::timeout(QUIC_UPGRADE_TIMEOUT, dialer.connect()).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(err)) => {
@@ -526,15 +536,23 @@ async fn upstream_tls(
     let upstream_tcp = match conn_ctx.client_hello() {
         Some(spec) if core.mirror_ok(&target.addr) => {
             let host = if sni.is_empty() { target_host } else { sni };
-            match crate::fingerprint::tls::connect(
-                upstream_tcp,
-                spec,
-                host,
-                client_alpn,
-                core.ssl_insecure(),
+            let mirrored = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                crate::fingerprint::tls::connect(
+                    upstream_tcp,
+                    spec,
+                    host,
+                    client_alpn,
+                    &core.tls_policy(),
+                ),
             )
             .await
-            {
+            .unwrap_or_else(|_| {
+                Err(ProxyError::Tls(
+                    "upstream tls handshake: timed out".to_owned(),
+                ))
+            });
+            match mirrored {
                 Ok(tls) => {
                     let alpn = tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
                     return Ok((Box::new(tls), alpn));
@@ -551,10 +569,13 @@ async fn upstream_tls(
 
     let cfg = core.upstream_tls_config(&target.addr, client_alpn.to_vec())?;
     let server_name = server_name_for_upstream(sni, target_host)?;
-    let tls = TlsConnector::from(Arc::new(cfg))
-        .connect(server_name, upstream_tcp)
-        .await
-        .map_err(|e| ProxyError::Tls(format!("upstream tls handshake: {e}")))?;
+    let tls = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        TlsConnector::from(Arc::new(cfg)).connect(server_name, upstream_tcp),
+    )
+    .await
+    .map_err(|_| ProxyError::Tls("upstream tls handshake: timed out".to_owned()))?
+    .map_err(|e| ProxyError::Tls(format!("upstream tls handshake: {e}")))?;
     let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     Ok((Box::new(tls), alpn))
 }
@@ -750,122 +771,11 @@ async fn serve_mitm_http(
     transport: UpstreamTransport,
     connect_authority: String,
     is_https: bool,
-    mut req: Request<Incoming>,
+    req: Request<Incoming>,
 ) -> Response<HttpBody> {
-    // Check WSS upgrade per RFC 6455 §4.1 / RFC 9110 §7.6.1: `Connection` may carry a comma-
-    // separated token list (e.g. Firefox sends `Connection: keep-alive, Upgrade`).
-    let is_wss = is_https
-        && req.version() != Version::HTTP_2
-        && req
-            .headers()
-            .get_all(http::header::CONNECTION)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .any(|v| {
-                v.split(',')
-                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
-            })
-        && req
-            .headers()
-            .get_all(http::header::UPGRADE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .any(|v| {
-                v.split(',')
-                    .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
-            });
-
-    if is_wss {
-        let flow_req = build_flow_request(&req, "https", &connect_authority);
-        let flow = Flow::new(Arc::clone(&conn_ctx), flow_req);
-        conn_ctx.flow_count.fetch_add(1, Ordering::Relaxed);
-        let addons = core.addons_snapshot();
-
-        let (flow, short_circuit) = run_request_headers(&addons, flow).await;
-        if short_circuit {
-            let resp = flow
-                .response
-                .clone()
-                .unwrap_or_else(|| FlowResponse::new(200, Headers::new()));
-            flow.finish();
-            return build_client_response(
-                &flow.request.method,
-                resp,
-                None,
-                None,
-                None,
-                req.version(),
-            );
-        }
-        let base_req = flow.request.clone();
-        flow.finish();
-
-        // Dial upstream WSS before upgrading the client.
-        let up_info = wss_upstream_info(&base_req);
-        let proxy_url = match core.resolve_upstream_proxy(&up_info) {
-            Ok(p) => p,
-            Err(err) => {
-                debug!("wss upstream proxy error: {err}");
-                return empty_response(StatusCode::OK);
-            }
-        };
-        let (server_ws, accept, wss_url, extra_101_headers) = match dial_upstream_wss(
-            &base_req,
-            &connect_authority,
-            &conn_ctx,
-            proxy_url.as_ref(),
-            &core,
-            &addons,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                debug!("wss upstream dial error: {err}");
-                // A failed upstream dial answers the client with an empty 200.
-                return empty_response(StatusCode::OK);
-            }
-        };
-
-        let on_upgrade = hyper::upgrade::on(&mut req);
-        let addons_task = addons;
-        let breakpoint_task = core.breakpoint_snapshot();
-        let conn_ctx_task = Arc::clone(&conn_ctx);
-        tokio::spawn(async move {
-            match on_upgrade.await {
-                Ok(upgraded) => {
-                    let _ = run_upgraded_wss(
-                        TokioIo::new(upgraded),
-                        server_ws,
-                        base_req,
-                        wss_url,
-                        conn_ctx_task,
-                        addons_task,
-                        breakpoint_task,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    debug!("wss client upgrade failed: {err}");
-                }
-            }
-        });
-
-        let mut builder = Response::builder()
-            .status(StatusCode::SWITCHING_PROTOCOLS)
-            .header("Upgrade", "websocket")
-            .header("Connection", "Upgrade");
-        if let Ok(val) = HeaderValue::from_str(&accept) {
-            builder = builder.header("Sec-WebSocket-Accept", val);
-        }
-        for (name, val) in extra_101_headers {
-            builder = builder.header(name, val);
-        }
-        return builder
-            .body(empty_body())
-            .unwrap_or_else(|_| empty_response(StatusCode::BAD_GATEWAY));
+    if is_https && is_ws_upgrade(req.headers(), req.version()) {
+        return upgrade_websocket(core, conn_ctx, &connect_authority, true, req).await;
     }
-
     let default_scheme = if is_https { "https" } else { "http" };
     forward_flow(
         core,
@@ -876,4 +786,99 @@ async fn serve_mitm_http(
         req.map(super::RecvBody::Hyper),
     )
     .await
+}
+
+/// Answers a client's WebSocket upgrade on a server connection (MITM tunnel or reverse
+/// listener): runs the request hooks, dials the upstream `wss://` (`tls`) or `ws://` before
+/// upgrading the client, then relays messages on a new flow. A failed upstream dial is a
+/// request error and answers `502` (`407` when the upstream proxy wants credentials).
+pub(crate) async fn upgrade_websocket(
+    core: Arc<ProxyCore>,
+    conn_ctx: Arc<ConnContext>,
+    authority: &str,
+    tls: bool,
+    mut req: Request<Incoming>,
+) -> Response<HttpBody> {
+    let scheme = if tls { "https" } else { "http" };
+    let flow_req = build_flow_request(&req, scheme, authority);
+    let flow = Flow::new(Arc::clone(&conn_ctx), flow_req);
+    conn_ctx.flow_count.fetch_add(1, Ordering::Relaxed);
+    let addons = core.addons_snapshot();
+
+    let (flow, short_circuit) = run_request_headers(&addons, flow).await;
+    if short_circuit {
+        let resp = flow
+            .response
+            .clone()
+            .unwrap_or_else(|| FlowResponse::new(200, Headers::new()));
+        flow.finish();
+        return build_client_response(&flow.request.method, resp, None, None, None, req.version());
+    }
+    let base_req = flow.request.clone();
+
+    // Dial the upstream before upgrading the client.
+    let dialed = match core.resolve_upstream_proxy(&wss_upstream_info(&base_req)) {
+        Ok(proxy_url) => {
+            dial_upstream_wss(
+                &base_req,
+                authority,
+                &conn_ctx,
+                proxy_url.as_ref(),
+                &core,
+                &addons,
+                tls,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    };
+    let (server_ws, accept, ws_url, extra_101_headers) = match dialed {
+        Ok(v) => v,
+        Err(err) => {
+            debug!("websocket upstream dial error: {err}");
+            let auth = matches!(err, ProxyError::ProxyAuthRequired(_));
+            run_request_error(&addons, &flow, &err).await;
+            flow.finish();
+            return if auth {
+                super::proxy_auth_required_response()
+            } else {
+                empty_response(StatusCode::BAD_GATEWAY)
+            };
+        }
+    };
+    flow.finish();
+
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    let breakpoint = core.breakpoint_snapshot();
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                let _ = run_upgraded_wss(
+                    TokioIo::new(upgraded),
+                    server_ws,
+                    base_req,
+                    ws_url,
+                    conn_ctx,
+                    addons,
+                    breakpoint,
+                )
+                .await;
+            }
+            Err(err) => debug!("websocket client upgrade failed: {err}"),
+        }
+    });
+
+    let mut builder = Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade");
+    if let Ok(val) = HeaderValue::from_str(&accept) {
+        builder = builder.header("Sec-WebSocket-Accept", val);
+    }
+    for (name, val) in extra_101_headers {
+        builder = builder.header(name, val);
+    }
+    builder
+        .body(empty_body())
+        .unwrap_or_else(|_| empty_response(StatusCode::BAD_GATEWAY))
 }

@@ -26,6 +26,7 @@ use super::hello::{EXT_QUIC_TRANSPORT_PARAMETERS_LEGACY, HelloSpec};
 use super::quicspec::QuicSpec;
 use super::tls::{CtxProfile, configure_ssl, connector_for};
 use crate::connection::{ConnContext, QuicCapture};
+use crate::upstream::UpstreamTlsPolicy;
 
 const LEVELS: [QuicEncryptionLevel; 4] = [
     QuicEncryptionLevel::INITIAL,
@@ -117,7 +118,7 @@ pub(crate) struct BtlsQuicClientConfig {
     pub(crate) spec: HelloSpec,
     pub(crate) quic: QuicSpec,
     pub(crate) alpn: Vec<Vec<u8>>,
-    pub(crate) ssl_insecure: bool,
+    pub(crate) policy: Arc<UpstreamTlsPolicy>,
 }
 
 impl crypto::ClientConfig for BtlsQuicClientConfig {
@@ -129,14 +130,14 @@ impl crypto::ClientConfig for BtlsQuicClientConfig {
     ) -> Result<Box<dyn crypto::Session>, ConnectError> {
         let qv = QuicVersion::from_u32(version).ok_or(ConnectError::UnsupportedVersion)?;
         let fail = |e: &dyn std::fmt::Display| ConnectError::InvalidServerName(e.to_string());
-        let entry = connector_for(CtxProfile::from_quic_spec(&self.spec, self.ssl_insecure))
+        let entry = connector_for(CtxProfile::from_quic_spec(&self.spec, &self.policy))
             .map_err(|e| fail(&e))?;
         let mut ssl = configure_ssl(
             &entry,
             &self.spec,
             server_name,
             &self.alpn,
-            self.ssl_insecure,
+            self.policy.verifies(),
         )
         .map_err(|e| fail(&e))?;
         ssl.set_connect_state();
@@ -444,14 +445,13 @@ pub(crate) fn quinn_configs(
     let mut t = quinn::TransportConfig::default();
     let mut ep = quinn::EndpointConfig::default();
     let varint = |v: u64| quinn::VarInt::from_u64(v.min(kage_quic::varint::MAX)).ok();
+    // A client advertising no idle timeout (0) still gets quinn's local default, so a dead
+    // upstream ends; the advertised transport parameter is written unchanged.
     match quic.int(tp::MAX_IDLE) {
-        Some(0) => {
-            t.max_idle_timeout(None);
-        }
+        Some(0) | None => {}
         Some(ms) => {
             t.max_idle_timeout(varint(ms).map(quinn::IdleTimeout::from));
         }
-        None => {}
     }
     if let Some(v) = quic.int(tp::MAX_UDP_PAYLOAD).filter(|v| *v >= 1200) {
         let _ = ep.max_udp_payload_size(u16::try_from(v.min(65_527)).unwrap_or(65_527));
@@ -579,7 +579,7 @@ pub(crate) struct QuicMirror {
 }
 
 impl QuicMirror {
-    pub(crate) fn new(hello: HelloSpec, quic: QuicSpec, ssl_insecure: bool) -> Self {
+    pub(crate) fn new(hello: HelloSpec, quic: QuicSpec, policy: Arc<UpstreamTlsPolicy>) -> Self {
         let (transport, endpoint, dcid_len) = quinn_configs(&quic);
         let alpn = if hello.alpn.is_empty() {
             vec![b"h3".to_vec()]
@@ -591,7 +591,7 @@ impl QuicMirror {
                 spec: hello,
                 quic,
                 alpn,
-                ssl_insecure,
+                policy,
             }),
             transport: Arc::new(transport),
             endpoint,
@@ -602,20 +602,19 @@ impl QuicMirror {
 
 /// The QUIC mirror of this connection's client: its own QUIC capture, else the profile that
 /// matches its TCP hello.
-pub(crate) fn mirror_for(conn_ctx: &ConnContext, ssl_insecure: bool) -> Option<QuicMirror> {
+pub(crate) fn mirror_for(
+    conn_ctx: &ConnContext,
+    policy: Arc<UpstreamTlsPolicy>,
+) -> Option<QuicMirror> {
     if !super::enabled() {
         return None;
     }
     if let Some(q) = conn_ctx.client_quic.get() {
-        return Some(QuicMirror::new(
-            q.hello.clone(),
-            q.spec.clone(),
-            ssl_insecure,
-        ));
+        return Some(QuicMirror::new(q.hello.clone(), q.spec.clone(), policy));
     }
     let tcp = conn_ctx.client_hello()?;
     let (hello, quic) = super::profiles::quic_for_tcp(tcp)?;
-    Some(QuicMirror::new(hello, quic, ssl_insecure))
+    Some(QuicMirror::new(hello, quic, policy))
 }
 
 /// The TCP hello a QUIC-only client's TCP fallback presents (its matching profile).
@@ -801,11 +800,18 @@ mod tests {
         let hello = HelloSpec::parse(&ci.client_hello).expect("hello parses");
         let mut quic = QuicSpec::from_initial(&ci, &hello).expect("quic spec");
         quic.initial_datagram_size = 1250;
-        connector_for(CtxProfile::from_quic_spec(&hello, true))
-            .expect("BoringSSL accepts the QUIC extension order (0x39 included)");
+        connector_for(CtxProfile::from_quic_spec(
+            &hello,
+            &UpstreamTlsPolicy::insecure(),
+        ))
+        .expect("BoringSSL accepts the QUIC extension order (0x39 included)");
 
         // What the mirror sends.
-        let m = QuicMirror::new(hello.clone(), quic.clone(), true);
+        let m = QuicMirror::new(
+            hello.clone(),
+            quic.clone(),
+            Arc::new(UpstreamTlsPolicy::insecure()),
+        );
         let (mine, first_len) = first_flight(
             Arc::clone(&m.crypto),
             Some((Arc::clone(&m.transport), m.endpoint.clone(), m.dcid_len)),

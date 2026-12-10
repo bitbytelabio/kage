@@ -72,11 +72,14 @@ pub async fn connect_tcp(
 
 /// Opens a connection to `ep`. `resolve`, when given, is always asked first (a scope gate);
 /// without an upstream proxy the connection goes to the addresses it allowed. With
-/// `upstream_proxy` the proxy is asked to connect to `host:port`.
+/// `upstream_proxy` the proxy is asked to connect to each allowed address in order (so it
+/// cannot re-resolve the name), or to `host:port` when no gate was given. `tls` covers an
+/// `https://` upstream proxy's certificate.
 pub async fn dial(
     ep: &Endpoint,
     resolve: Option<&Resolve>,
     upstream_proxy: Option<&url::Url>,
+    tls: &kage_engine::UpstreamTlsPolicy,
     timeout: Duration,
 ) -> Result<BoxUpstreamIo, WireError> {
     let allowed = match resolve {
@@ -84,18 +87,27 @@ pub async fn dial(
         None => None,
     };
     if let Some(proxy) = upstream_proxy {
-        let target = if ep.host.contains(':') {
-            format!("[{}]:{}", ep.host, ep.port)
-        } else {
-            format!("{}:{}", ep.host, ep.port)
+        let targets: Vec<String> = match &allowed {
+            Some(addrs) => addrs.iter().map(SocketAddr::to_string).collect(),
+            None => vec![ep.target()],
         };
-        return tokio::time::timeout(
-            timeout,
-            kage_engine::dial_upstream(Some(proxy), &target, true),
-        )
-        .await
-        .map_err(|_| WireError::Timeout)?
-        .map_err(|e| WireError::Dial(e.to_string()));
+        let mut last = WireError::Resolve(format!("no address allowed for {}", ep.host));
+        // One deadline for every address: `timeout` bounds the whole dial.
+        let deadline = tokio::time::Instant::now() + timeout;
+        for target in targets {
+            let dialed = tokio::time::timeout_at(
+                deadline,
+                kage_engine::dial_upstream(Some(proxy), &target, tls),
+            )
+            .await
+            .map_err(|_| WireError::Timeout)
+            .and_then(|r| r.map_err(|e| WireError::Dial(e.to_string())));
+            match dialed {
+                Ok(io) => return Ok(io),
+                Err(e) => last = e,
+            }
+        }
+        return Err(last);
     }
     let tcp = connect_tcp(allowed.as_deref(), &ep.host, ep.port, timeout).await?;
     Ok(Box::new(tcp))
@@ -134,12 +146,13 @@ pub async fn resolve_addrs(
 }
 
 /// Opens a QUIC connection to `ep` offering ALPN `h3`. HTTP/3 cannot be tunnelled through an
-/// upstream proxy, so `upstream_proxy` is refused. `verify` checks the server certificate.
+/// upstream proxy, so `upstream_proxy` is refused. `policy` decides verification, extra CAs
+/// and the client certificate.
 pub async fn dial_quic(
     ep: &Endpoint,
     resolve: Option<&Resolve>,
     upstream_proxy: Option<&url::Url>,
-    verify: bool,
+    policy: &kage_engine::UpstreamTlsPolicy,
     timeout: Duration,
 ) -> Result<kage_quic::quinn::Connection, WireError> {
     if upstream_proxy.is_some() {
@@ -147,14 +160,11 @@ pub async fn dial_quic(
             "HTTP/3 cannot go through an upstream proxy".into(),
         ));
     }
+    let crypto = kage_engine::quic_crypto(policy, &ep.target())
+        .map_err(|e| WireError::Tls(e.to_string()))?;
     let addrs = resolve_addrs(ep, resolve).await?;
     let host = ep.host.trim_matches(|c| c == '[' || c == ']');
-    let opts = kage_quic::quic::DialOptions::new(
-        addrs,
-        host,
-        kage_quic::quic::rustls_client_crypto(!verify, vec![b"h3".to_vec()]),
-        timeout,
-    );
+    let opts = kage_quic::quic::DialOptions::new(addrs, host, crypto, timeout);
     kage_quic::quic::dial(opts).await.map_err(|e| match e {
         kage_quic::quic::DialError::Timeout => WireError::Timeout,
         kage_quic::quic::DialError::Connection(c) => WireError::Tls(c.to_string()),
@@ -210,7 +220,7 @@ async fn h3_exchange(
     // Read past the cap so content decoding sees the whole body when it fits after decoding.
     let raw = stream
         .recv
-        .read(max_response.saturating_mul(4).max(max_response))
+        .read(raw_cap(max_response))
         .await
         .map_err(h3_err)?;
     let mut head = format!("HTTP/3 {}\r\n", raw.status).into_bytes();
@@ -218,8 +228,7 @@ async fn h3_exchange(
         head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
     }
     head.extend_from_slice(b"\r\n");
-    let (decoded, dec_trunc) = decode_body_capped(&head, raw.body, max_response);
-    let truncated = raw.truncated || dec_trunc;
+    let (decoded, truncated) = finish_body(&head, raw.body, raw.truncated, max_response);
     Ok(H2Response {
         status: raw.status,
         headers: raw.headers,
@@ -229,17 +238,19 @@ async fn h3_exchange(
 }
 
 /// Runs a rustls handshake for `host` offering `alpn`; returns the stream and the negotiated
-/// ALPN protocol. `verify` checks the server certificate against the platform roots.
+/// ALPN protocol. `verify` checks the server certificate against the platform roots;
+/// `timeout` bounds the handshake.
 pub async fn tls_rustls(
     io: BoxUpstreamIo,
     host: &str,
     alpn: &[&[u8]],
     verify: bool,
+    timeout: Duration,
 ) -> Result<(BoxUpstreamIo, Option<Vec<u8>>), WireError> {
     let cfg =
         kage_engine::build_upstream_tls_config(!verify, alpn.iter().map(|p| p.to_vec()).collect())
             .map_err(|e| WireError::Tls(e.to_string()))?;
-    tls_with_config(io, host, cfg).await
+    tls_with_config(io, host, cfg, timeout).await
 }
 
 /// [`tls_rustls`] under an upstream TLS policy: its verification, extra CAs and the client
@@ -250,23 +261,25 @@ pub async fn tls_with_policy(
     target: &str,
     alpn: &[&[u8]],
     policy: &kage_engine::UpstreamTlsPolicy,
+    timeout: Duration,
 ) -> Result<(BoxUpstreamIo, Option<Vec<u8>>), WireError> {
     let cfg = policy
         .client_config(target, alpn.iter().map(|p| p.to_vec()).collect())
         .map_err(|e| WireError::Tls(e.to_string()))?;
-    tls_with_config(io, host, cfg).await
+    tls_with_config(io, host, cfg, timeout).await
 }
 
 async fn tls_with_config(
     io: BoxUpstreamIo,
     host: &str,
     cfg: tokio_rustls::rustls::ClientConfig,
+    timeout: Duration,
 ) -> Result<(BoxUpstreamIo, Option<Vec<u8>>), WireError> {
     let name = kage_engine::server_name_for_upstream("", host)
         .map_err(|e| WireError::Tls(e.to_string()))?;
-    let stream = TlsConnector::from(Arc::new(cfg))
-        .connect(name, io)
+    let stream = tokio::time::timeout(timeout, TlsConnector::from(Arc::new(cfg)).connect(name, io))
         .await
+        .map_err(|_| WireError::Timeout)?
         .map_err(|e| WireError::Tls(e.to_string()))?;
     let negotiated = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     Ok((Box::new(stream), negotiated))
@@ -436,14 +449,17 @@ async fn h2_exchange(
                     head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
                 }
                 head.extend_from_slice(b"\r\n");
-                let (body, dec_trunc) =
-                    decode_body_capped(&head, std::mem::take(&mut st.body), max_response);
-                st.truncated |= dec_trunc;
+                let (body, truncated) = finish_body(
+                    &head,
+                    std::mem::take(&mut st.body),
+                    st.truncated,
+                    max_response,
+                );
                 return Ok(H2Response {
                     status: st.status.unwrap_or(0),
                     headers: std::mem::take(&mut st.headers),
                     body,
-                    truncated: st.truncated,
+                    truncated,
                 });
             }
         }
@@ -478,6 +494,21 @@ async fn h2_exchange(
         }
         buf.extend_from_slice(&chunk[..n]);
     }
+}
+
+/// Raw (still encoded) body bytes kept: room for a compressed body whose decoded form fits
+/// `max`.
+fn raw_cap(max: usize) -> usize {
+    max.saturating_mul(4).max(max)
+}
+
+/// The body decoded per `head`'s `Content-Encoding` and cut at `max`, and whether anything
+/// was cut (the raw read or the decoded output).
+fn finish_body(head: &[u8], raw: Vec<u8>, raw_trunc: bool, max: usize) -> (Vec<u8>, bool) {
+    let (mut body, dec_trunc) = decode_body_capped(head, raw, max);
+    let cut = body.len() > max;
+    body.truncate(max);
+    (body, raw_trunc || dec_trunc || cut)
 }
 
 /// Applies one received frame; returns the bytes to write back (ACKs, window updates).
@@ -551,7 +582,7 @@ fn h2_frame(
             }
         }
         frame::DATA if f.stream == H2_STREAM => {
-            let room = max_response.saturating_sub(st.body.len());
+            let room = raw_cap(max_response).saturating_sub(st.body.len());
             if f.payload.len() > room {
                 st.truncated = true;
             }
@@ -718,7 +749,48 @@ pub fn h1_to_h2_fields(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
+
+    #[test]
+    fn a_compressed_body_decodes_then_cuts_at_max() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&[b'a'; 3000]).unwrap();
+        let raw = gz.finish().unwrap();
+        let head = b"HTTP/2 200\r\ncontent-encoding: gzip\r\n\r\n";
+        assert_eq!(
+            finish_body(head, raw, false, 1000),
+            (vec![b'a'; 1000], true)
+        );
+        assert!(raw_cap(1000) >= 4000);
+    }
+
+    #[test]
+    fn zstd_bodies_decode() {
+        let raw = zstd::stream::encode_all(&b"hello zstd"[..], 3).unwrap();
+        let head = b"HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\n\r\n";
+        assert_eq!(
+            crate::http1::decode_body_capped(head, raw, 1 << 20),
+            (b"hello zstd".to_vec(), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_tls_server_times_out() {
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let (s, _) = ln.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(s);
+        });
+        let io: BoxUpstreamIo = Box::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let start = std::time::Instant::now();
+        let res = tls_rustls(io, "localhost", &[], false, Duration::from_millis(300)).await;
+        assert!(matches!(res, Err(WireError::Timeout)), "{:?}", res.err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn h1_to_h2_keeps_order_and_case() {

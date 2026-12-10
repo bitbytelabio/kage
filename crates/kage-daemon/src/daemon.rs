@@ -75,6 +75,8 @@ pub(crate) struct Cx {
     pub d: Arc<Daemon>,
     pub s: Arc<Session>,
     pub exec: bool,
+    /// The persona a job sends as (active scan), used when a call names none.
+    pub persona: Option<Arc<str>>,
 }
 
 /// Everything `kaged` owns.
@@ -125,6 +127,64 @@ pub struct Daemon {
 
 /// `(plaintext, mask)` pairs, longest plaintext first.
 pub(crate) type MaskTable = Arc<Vec<(String, String)>>;
+
+/// Replaces every plaintext of `pairs` in each string and object key of `v`. Working on the
+/// decoded value means JSON escaping (`\"`, `\n`, `\u…`) cannot hide a value from the mask.
+pub(crate) fn mask_json(v: &mut serde_json::Value, pairs: &[(String, String)]) {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => {
+            if let Some(m) = mask_plain(s, pairs) {
+                *s = m;
+            }
+        }
+        Value::Array(items) => {
+            for x in items {
+                mask_json(x, pairs);
+            }
+        }
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut x) in old {
+                mask_json(&mut x, pairs);
+                map.insert(mask_plain(&k, pairs).unwrap_or(k), x);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// `s` with every plaintext replaced, or `None` when nothing matched.
+fn mask_plain(s: &str, pairs: &[(String, String)]) -> Option<String> {
+    let mut out: Option<String> = None;
+    for (plain, masked) in pairs {
+        let cur = out.as_deref().unwrap_or(s);
+        if cur.contains(plain.as_str()) {
+            out = Some(cur.replace(plain.as_str(), masked));
+        }
+    }
+    out
+}
+
+/// `text` with every plaintext of `pairs` replaced, in its plain form and, when it differs, its
+/// JSON-escaped form (for text that embeds JSON).
+pub(crate) fn mask_text(text: &str, pairs: &[(String, String)]) -> String {
+    let mut out = text.to_owned();
+    for (plain, masked) in pairs {
+        if out.contains(plain.as_str()) {
+            out = out.replace(plain.as_str(), masked);
+        }
+        let escaped = serde_json::to_string(plain).unwrap_or_default();
+        let escaped = escaped
+            .strip_prefix('"')
+            .and_then(|e| e.strip_suffix('"'))
+            .unwrap_or_default();
+        if !escaped.is_empty() && escaped != plain && out.contains(escaped) {
+            out = out.replace(escaped, masked);
+        }
+    }
+    out
+}
 
 impl Daemon {
     pub(crate) fn registry(&self) -> &Arc<Registry<Cx>> {
@@ -203,12 +263,9 @@ impl Daemon {
             && now() - self.last_traffic.load(Ordering::Relaxed) >= self.idle_exit.as_secs() as i64
     }
 
-    /// `text` with every vault value (and every value `s` sent through a placeholder)
-    /// replaced by its mask, unless the session reveals (`vault.reveal=always`).
-    pub(crate) fn mask_output(&self, s: &Session, text: &str) -> String {
-        if s.reveal_always() {
-            return text.to_owned();
-        }
+    /// Every `(plaintext, mask)` to hide from `s`: the vault's values and the values `s` sent
+    /// through placeholders, longest plaintext first.
+    pub(crate) fn mask_pairs(&self, s: &Session) -> Vec<(String, String)> {
         let table = {
             let mut g = self.masks.lock().unwrap_or_else(|e| e.into_inner());
             if g.0.elapsed() > Duration::from_secs(2) {
@@ -218,13 +275,31 @@ impl Daemon {
             }
             Arc::clone(&g.1)
         };
-        let mut out = text.to_owned();
-        for (plain, masked) in table.iter() {
-            if out.contains(plain.as_str()) {
-                out = out.replace(plain.as_str(), masked);
-            }
+        let mut pairs: Vec<(String, String)> = table.iter().cloned().collect();
+        pairs.extend(
+            s.masked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned(),
+        );
+        pairs.retain(|(plain, _)| !plain.is_empty());
+        pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
+        pairs
+    }
+
+    /// Masks every vault value in `v`, whatever the session's reveal setting.
+    pub(crate) fn mask_value(&self, s: &Session, v: &mut serde_json::Value) {
+        mask_json(v, &self.mask_pairs(s));
+    }
+
+    /// `v` with every vault value (and every value `s` sent through a placeholder) replaced by
+    /// its mask, unless the session reveals (`vault.reveal=always`).
+    pub(crate) fn mask_output(&self, s: &Session, mut v: serde_json::Value) -> serde_json::Value {
+        if !s.reveal_always() {
+            self.mask_value(s, &mut v);
         }
-        s.mask(&out)
+        v
     }
 
     pub(crate) fn hello(&self) -> kage_rpc::v0::HelloResp {
@@ -243,12 +318,9 @@ impl Daemon {
 
     /// Closes a session: its held items are forwarded and its Rhai state dropped.
     pub(crate) fn close_session(&self, s: &Session) {
+        // Releases the items this session held (others' holds stay).
         crate::fns::icpt::forget(self, &s.id);
         self.taps.forget(&s.id);
-        let ic = self.traffic.intercept();
-        for item in ic.items().into_iter().filter(|i| i.tag == s.tag) {
-            let _ = ic.forward(item.id, None);
-        }
     }
 }
 
@@ -432,7 +504,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
             .map_err(|e| start_err("open state", e))?,
     );
     let config = Arc::new(crate::config::ConfigFile::load(data.join("kage.toml")));
-    let oast = crate::oast::Oast::new(Arc::clone(&state), Arc::clone(&config));
+    let oast = crate::oast::Oast::new(Arc::clone(&state), Arc::clone(&config), Arc::clone(&vault));
     let (passive, passive_warnings) = crate::fns::issues::Passive::load(&data, &config.get().scan);
     registry.observe(crate::fns::audit::observer());
     let engine = Engine::new(registry, tokio::runtime::Handle::current());
@@ -689,12 +761,23 @@ async fn assist_loop(d: Arc<Daemon>) {
         }
         n += 1;
         let poll = d.config.get().oast.poll_secs.max(1);
-        if n.is_multiple_of(poll) && d.oast.active().await {
+        if n.is_multiple_of(poll) {
             let d2 = Arc::clone(&d);
             let live = tokio::task::spawn_blocking(move || d2.oast.live_probes())
                 .await
                 .unwrap_or(false);
-            if live && let Err(e) = crate::fns::oast::poll_and_emit(&d).await {
+            // After a restart the saved session resumes, so hits on live probes still land.
+            let mut active = d.oast.active().await;
+            if live && !active {
+                match d.oast.resume(crate::fns::expand::token_of(&d).await).await {
+                    Ok(ok) => active = ok,
+                    Err(e) => tracing::debug!("oast resume: {e}"),
+                }
+            }
+            if live
+                && active
+                && let Err(e) = crate::fns::oast::poll_and_emit(&d).await
+            {
                 tracing::debug!("oast poll: {e}");
             }
         }
@@ -785,4 +868,24 @@ fn job_progress(
         );
     }
     now_done
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{mask_json, mask_text};
+
+    #[test]
+    fn masks_values_that_json_escaping_would_hide() {
+        let pairs = vec![("p\"w\\x\n1".to_owned(), "‹password…›".to_owned())];
+        let mut v = json!({"a": "p\"w\\x\n1", "b": ["xp\"w\\x\n1y"], "p\"w\\x\n1": 1});
+        mask_json(&mut v, &pairs);
+        assert_eq!(
+            v,
+            json!({"a": "‹password…›", "b": ["x‹password…›y"], "‹password…›": 1})
+        );
+        let text = json!({"a": "p\"w\\x\n1"}).to_string();
+        assert_eq!(mask_text(&text, &pairs), r#"{"a":"‹password…›"}"#);
+    }
 }

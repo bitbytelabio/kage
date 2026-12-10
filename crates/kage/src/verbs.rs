@@ -274,6 +274,11 @@ pub(crate) enum ScopeCmd {
     },
     /// Whether a URL or host is in scope, and why.
     Check { url: String },
+    /// Turn agent egress enforcement on or off (scope.toml `enforce`).
+    Enforce {
+        #[arg(action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
+        on: bool,
+    },
     /// Scope edits, newest first.
     Audit {
         #[arg(long, default_value_t = 20)]
@@ -508,6 +513,7 @@ pub(crate) async fn run(fmt: Fmt, data: &Path, key: String, cmd: Cmd) -> Result<
                     ("scope.rm", json!({"rule": rule, "exclude": exclude}))
                 }
                 ScopeCmd::Check { url } => ("scope.check", json!({"url": url})),
+                ScopeCmd::Enforce { on } => ("scope.enforce", json!({"on": on})),
                 ScopeCmd::Audit { limit } => ("scope.audit", json!({"limit": limit})),
             };
             let v = c.call(func, args).await?;
@@ -544,7 +550,6 @@ fn pending_code(v: &Value) -> u8 {
 fn cmd_name(c: &Cmd) -> &'static str {
     match c {
         Cmd::Ca { .. } => "ca",
-        Cmd::Har { .. } => "har",
         Cmd::Proxy(_) => "proxy",
         Cmd::Ref(_) => "ref",
         Cmd::Skill(_) => "skill",
@@ -561,6 +566,8 @@ async fn session(fmt: Fmt, c: &mut Conn, s: SessionCmd) -> Result<u8, RpcError> 
             ro,
             quiet,
         } => {
+            // A linked (read-only) project only ever opens read-only sessions.
+            let ro = ro || crate::client::read_only();
             // Without --parent/--name, `open` returns this invocation's (implicit) session.
             let explicit = parent.is_some() || name.is_some() || ro;
             let sess = c
@@ -779,6 +786,7 @@ async fn show_raw(c: &mut Conn, a: ShowArgs) -> Result<u8, RpcError> {
             offset,
             len,
             want_ref: a.local,
+            session: c.session.clone(),
         })
         .await
         .map_err(rpc)?

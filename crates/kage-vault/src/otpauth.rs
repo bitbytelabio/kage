@@ -122,7 +122,13 @@ pub fn parse(uri: &str) -> Result<OtpSpec, OtpAuthError> {
                 spec.algorithm = Algorithm::parse(&v).ok_or_else(|| err("bad algorithm"))?
             }
             "digits" => spec.digits = v.parse().map_err(|_| err("bad digits"))?,
-            "period" => spec.period = v.parse().map_err(|_| err("bad period"))?,
+            "period" => {
+                spec.period = v
+                    .parse()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .ok_or_else(|| err("bad period"))?
+            }
             "counter" => spec.counter = v.parse().map_err(|_| err("bad counter"))?,
             "encoder" if v.eq_ignore_ascii_case("steam") => spec.kind = OtpKind::Steam,
             _ => {}

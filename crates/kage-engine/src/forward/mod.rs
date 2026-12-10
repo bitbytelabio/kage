@@ -10,6 +10,7 @@ mod response;
 pub(crate) use body::{HttpBody, RecvBody, empty_body, full_body};
 pub(crate) use mitm::{
     SingleCertResolver, UpstreamTarget, handle_https_mitm, hyper_h2, spawn_upstream_conn,
+    upgrade_websocket,
 };
 #[cfg(feature = "browser-fingerprint")]
 pub(crate) use request::SendFailure;
@@ -73,18 +74,11 @@ impl ProxyCore {
         proxy_url: Option<&url::Url>,
         target_addr: &str,
     ) -> Result<crate::upstream::BoxUpstreamIo, ProxyError> {
+        let tls = self.tls_policy();
         match &self.scope_gate {
-            None => {
-                crate::upstream::dial_upstream(proxy_url, target_addr, self.ssl_insecure()).await
-            }
+            None => crate::upstream::dial_upstream(proxy_url, target_addr, &tls).await,
             Some(gate) => {
-                crate::upstream::dial_gated(
-                    gate.as_ref(),
-                    proxy_url,
-                    target_addr,
-                    self.ssl_insecure(),
-                )
-                .await
+                crate::upstream::dial_gated(gate.as_ref(), proxy_url, target_addr, &tls).await
             }
         }
     }
@@ -106,11 +100,6 @@ impl ProxyCore {
 
     pub(crate) fn tls_policy(&self) -> Arc<crate::upstream::UpstreamTlsPolicy> {
         Arc::clone(&self.tls.read().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    /// Upstream certificates are not verified.
-    pub(crate) fn ssl_insecure(&self) -> bool {
-        !self.tls_policy().verifies()
     }
 
     /// Whether the client's TLS fingerprint may be mirrored to `target` (`host:port`): the
@@ -177,8 +166,9 @@ impl ProxyCore {
 /// Per-client-connection upstream transport state.
 #[derive(Clone)]
 pub(crate) enum UpstreamTransport {
-    /// Plain HTTP keep-alive: lazily dials per `(scheme, host:port)`.
-    PlainHttp(Arc<AsyncMutex<Option<H1Slot>>>),
+    /// Plain HTTP keep-alive: idle connections per `(scheme, host:port, upstream proxy)`;
+    /// a request finding none ready dials another (no head-of-line blocking).
+    PlainHttp(Arc<H1Pool>),
     /// MITM TLS (or tunneled) HTTP/1.1: live sender plus optional redialer when the upstream closes.
     MitmH1(Arc<H1Upstream>),
     /// MITM TLS HTTP/2: multiplexed over the established TLS upstream connection, redialed when
@@ -306,9 +296,51 @@ impl H1Upstream {
     }
 }
 
-pub(crate) struct H1Slot {
-    key: (String, String, Option<String>),
+/// Idle plain HTTP/1.1 upstream connections kept per client connection.
+pub(crate) const H1_POOL_MAX_IDLE: usize = 8;
+
+/// What a pooled connection reaches: `(scheme, host:port, upstream proxy URL)`.
+pub(crate) type H1Key = (String, String, Option<String>);
+
+struct H1Slot {
+    key: H1Key,
     sender: hyper::client::conn::http1::SendRequest<HttpBody>,
+}
+
+/// Plain HTTP/1.1 upstream connections of one client connection. A connection is lent out
+/// only while ready (its previous response fully read), so a long response never blocks
+/// another request; the lock is never held across an await.
+#[derive(Default)]
+pub(crate) struct H1Pool {
+    idle: std::sync::Mutex<Vec<H1Slot>>,
+}
+
+impl H1Pool {
+    /// A ready, open connection for `key` (most recent first); closed ones are dropped.
+    pub(crate) fn take(
+        &self,
+        key: &H1Key,
+    ) -> Option<hyper::client::conn::http1::SendRequest<HttpBody>> {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        idle.retain(|s| !s.sender.is_closed());
+        let i = idle
+            .iter()
+            .rposition(|s| &s.key == key && s.sender.is_ready())?;
+        Some(idle.remove(i).sender)
+    }
+
+    /// Keeps `sender` for reuse once its response is read; the oldest goes past the cap.
+    pub(crate) fn put(
+        &self,
+        key: H1Key,
+        sender: hyper::client::conn::http1::SendRequest<HttpBody>,
+    ) {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        idle.push(H1Slot { key, sender });
+        if idle.len() > H1_POOL_MAX_IDLE {
+            idle.remove(0);
+        }
+    }
 }
 
 /// Ends a flow the breakpoint dropped: addons see it fail (`request_error`, which releases

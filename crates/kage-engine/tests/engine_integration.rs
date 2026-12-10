@@ -1389,7 +1389,7 @@ impl Addon for WsAddon {
 
 #[tokio::test]
 async fn websocket_plain_via_connect_and_wss_inside_mitm() {
-    // 1. Plain WS origin behind CONNECT (verifies client headers are NOT forwarded).
+    // 1. Plain WS origin behind CONNECT (verifies client headers are forwarded).
     let plain_headers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let ph_clone = Arc::clone(&plain_headers);
     let plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1448,7 +1448,7 @@ async fn websocket_plain_via_connect_and_wss_inside_mitm() {
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
             .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .header("X-Client-Only", "must-not-forward")
+            .header("X-Client-Only", "forwarded")
             .body(())
             .unwrap();
         let (mut ws, _) = tokio_tungstenite::client_async(req, tunnel)
@@ -1466,12 +1466,13 @@ async fn websocket_plain_via_connect_and_wss_inside_mitm() {
         .await
         .expect("plain ws end");
     assert!(
-        !plain_headers
+        plain_headers
             .lock()
             .unwrap()
             .iter()
-            .any(|(k, _)| k == "x-client-only"),
-        "plain WS via CONNECT must not forward arbitrary client headers"
+            .any(|(k, v)| k == "x-client-only" && v == "forwarded"),
+        "plain WS via CONNECT forwards the client's headers: {:?}",
+        plain_headers.lock().unwrap()
     );
 
     // 2. WSS inside TLS MITM (verifies custom headers forwarded, handshake headers stripped).
@@ -2143,10 +2144,14 @@ async fn connect_bare_ipv6_appends_443_and_upstream_rejects_crlf() {
         "evil.test:443 extra",
         "evil.test:443\0tail",
     ] {
-        let err = dial_http_connect_upstream(&proxy_url, bad, true)
-            .await
-            .err()
-            .expect("CRLF/whitespace target_addr must be rejected");
+        let err = dial_http_connect_upstream(
+            &proxy_url,
+            bad,
+            &kage_engine::UpstreamTlsPolicy::insecure(),
+        )
+        .await
+        .err()
+        .expect("CRLF/whitespace target_addr must be rejected");
         assert!(
             matches!(err, ProxyError::Malformed(_)),
             "expected Malformed for {bad:?}, got {err:?}"
@@ -3034,6 +3039,407 @@ async fn upstream_tls_policy_verifies_and_presents_client_certs() {
         Some("mtls-ok")
     );
 
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}
+
+/// A plain WebSocket origin echoing `echo:<text>`; `ignore_close` never answers a Close.
+async fn spawn_ws_origin(ignore_close: bool) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let l = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ws origin");
+    let addr = l.local_addr().expect("ws origin addr");
+    let h = tokio::spawn(async move {
+        while let Ok((stream, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let (mut tx, mut rx) = ws.split();
+                while let Some(Ok(msg)) = rx.next().await {
+                    if msg.is_text() {
+                        let reply = format!("echo:{}", msg.to_text().unwrap());
+                        let _ = tx.send(WsMessage::Text(reply.into())).await;
+                    } else if msg.is_close() && ignore_close {
+                        // Keep the connection open and silent.
+                        std::future::pending::<()>().await;
+                    } else if msg.is_close() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, h)
+}
+
+/// An h2c (prior knowledge) origin answering every request as gRPC with trailers.
+async fn spawn_h2c_grpc_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let l = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind grpc origin");
+    let addr = l.local_addr().expect("grpc origin addr");
+    let h = tokio::spawn(async move {
+        while let Ok((stream, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    let frames = vec![
+                        Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from_static(b"pong"))),
+                        Ok(Frame::trailers(trailers)),
+                    ];
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(StreamBody::new(futures_util::stream::iter(frames)))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, h)
+}
+
+#[tokio::test]
+async fn h2c_client_streams_do_not_wait_on_an_open_response() {
+    // `/sse` sends one event and never ends; `/x` answers at once.
+    let l = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = l.local_addr().expect("origin addr");
+    let origin_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let body: http_body_util::combinators::BoxBody<
+                        Bytes,
+                        std::convert::Infallible,
+                    > = if req.uri().path() == "/sse" {
+                        let first = futures_util::stream::once(async {
+                            Ok(Frame::data(Bytes::from_static(b"data: 1\n\n")))
+                        });
+                        BodyExt::boxed(StreamBody::new(
+                            first.chain(futures_util::stream::pending()),
+                        ))
+                    } else {
+                        BodyExt::boxed(Full::new(Bytes::from_static(b"x")))
+                    };
+                    let ct = if req.uri().path() == "/sse" {
+                        "text/event-stream"
+                    } else {
+                        "text/plain"
+                    };
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .header("content-type", ct)
+                            .body(body)
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let tcp = TcpStream::connect(proxy_addr).await.expect("connect");
+    let (h2, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+        .await
+        .expect("h2c handshake");
+    tokio::spawn(conn);
+    let mut sse_sender = h2.clone();
+    // Reads the event stream to its end, which never comes.
+    let sse = tokio::spawn(async move {
+        let resp = sse_sender
+            .send_request(
+                Request::get(format!("http://{origin}/sse"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .expect("sse response");
+        let _ = resp.into_body().collect().await;
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut x_sender = h2.clone();
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        x_sender.send_request(
+            Request::get(format!("http://{origin}/x"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("`/x` is not stuck behind `/sse`")
+    .expect("`/x` response");
+    assert_eq!(resp.status(), 200);
+    assert!(!sse.is_finished(), "the event stream is still open");
+    sse.abort();
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}
+
+#[tokio::test]
+async fn requests_without_a_user_agent_go_upstream_without_one() {
+    let l = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = l.local_addr().expect("origin addr");
+    let origin_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let ua = req
+                        .headers()
+                        .get("user-agent")
+                        .map_or("<none>".to_owned(), |v| v.to_str().unwrap_or("").to_owned());
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(ua))))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let mut s = TcpStream::connect(proxy_addr).await.expect("connect");
+    s.write_all(
+        format!("GET http://{origin}/ HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .expect("write");
+    let (status, _, body) = read_raw_http_response(&mut s).await;
+    assert_eq!(
+        (status, String::from_utf8_lossy(&body).as_ref()),
+        (200, "<none>")
+    );
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}
+
+#[tokio::test]
+async fn reverse_listener_relays_websockets_and_grpc_trailers() {
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let (_proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+
+    // WebSocket through a reverse listener in front of a ws:// origin.
+    let (ws_origin, ws_task) = spawn_ws_origin(false).await;
+    let rl = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reverse");
+    let ws_rev = rl.local_addr().expect("reverse addr");
+    let target = kage_engine::ReverseTarget::parse(&format!("http://{ws_origin}")).expect("target");
+    let p = Arc::clone(&proxy);
+    let ws_rev_task = tokio::spawn(async move {
+        let _ = p.serve_reverse(rl, target).await;
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{ws_rev}/chat"))
+        .await
+        .expect("ws handshake through the reverse listener");
+    ws.send(WsMessage::Text("hi".into())).await.expect("send");
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("reply in time")
+        .expect("a message")
+        .expect("ok message");
+    assert_eq!(reply.to_text().unwrap(), "echo:hi");
+    let _ = ws.close(None).await;
+
+    // gRPC from an HTTP/2 TLS client to an h2c origin keeps its trailers.
+    let (grpc_origin, grpc_task) = spawn_h2c_grpc_origin().await;
+    let rl = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reverse");
+    let grpc_rev = rl.local_addr().expect("reverse addr");
+    let target =
+        kage_engine::ReverseTarget::parse(&format!("http://{grpc_origin}")).expect("target");
+    let p = Arc::clone(&proxy);
+    let grpc_rev_task = tokio::spawn(async move {
+        let _ = p.serve_reverse(rl, target).await;
+    });
+    let ca_pem = proxy.ca().root_cert_pem().into_bytes();
+    let mut cfg = (*tls_client_config_for_ca_pem(&ca_pem)).clone();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = TcpStream::connect(grpc_rev).await.expect("connect");
+    let tls = TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .expect("reverse tls");
+    let (mut h2, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .expect("h2 handshake");
+    tokio::spawn(conn);
+    let resp = h2
+        .send_request(
+            Request::post("https://localhost/pkg.Svc/Call")
+                .header("content-type", "application/grpc")
+                .body(Full::new(Bytes::from_static(b"\0\0\0\0\0")))
+                .unwrap(),
+        )
+        .await
+        .expect("grpc call");
+    assert_eq!(resp.status(), 200);
+    let collected = resp.into_body().collect().await.expect("body");
+    assert_eq!(
+        collected
+            .trailers()
+            .and_then(|t| t.get("grpc-status"))
+            .map(|v| v.to_str().unwrap().to_owned())
+            .as_deref(),
+        Some("0"),
+        "the grpc-status trailer reaches the client"
+    );
+    assert_eq!(collected.to_bytes().as_ref(), b"pong");
+
+    proxy.close();
+    let _ = proxy_task.await;
+    let _ = ws_rev_task.await;
+    let _ = grpc_rev_task.await;
+    ws_task.abort();
+    grpc_task.abort();
+}
+
+#[tokio::test]
+async fn refused_wss_upgrade_answers_502() {
+    let (origin_tls, _) = make_self_signed_origin_tls("localhost", &[b"http/1.1"]);
+    let l = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = l.local_addr().expect("origin addr");
+    let acceptor = TlsAcceptor::from(origin_tls);
+    let origin_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = l.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(400)
+                            .body(Full::new(Bytes::from_static(b"no")))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let host = format!("localhost:{}", origin.port());
+    let (tunnel, head) = connect_tunnel(proxy_addr, &host).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let ca_pem = proxy.ca().root_cert_pem().into_bytes();
+    let mut tls = TlsConnector::from(tls_client_config_for_ca_pem(&ca_pem))
+        .connect(ServerName::try_from("localhost").unwrap(), tunnel)
+        .await
+        .expect("client tls");
+    tls.write_all(
+        format!(
+            "GET /ws HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("write upgrade");
+    let mut buf = vec![0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut buf))
+        .await
+        .expect("an answer")
+        .expect("read");
+    let head = String::from_utf8_lossy(&buf[..n]);
+    assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}
+
+/// Closes every WebSocket relay it sees through the operator close.
+struct CloseOnStart {
+    ends: Arc<Notify>,
+}
+
+impl Addon for CloseOnStart {
+    fn websocket_start(&self, flow: &Flow) {
+        if let Some(ws) = flow.websocket.clone() {
+            // The injector is installed once the relay runs.
+            std::thread::spawn(move || {
+                for _ in 0..50 {
+                    if ws.inject(kage_engine::WsInject::Close) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+        }
+    }
+
+    fn websocket_end(&self, _flow: &Flow) {
+        self.ends.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn operator_close_ends_the_relay_when_the_origin_ignores_it() {
+    let (origin, origin_task) = spawn_ws_origin(true).await;
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let ends = Arc::new(Notify::new());
+    proxy.add_addon(Arc::new(CloseOnStart {
+        ends: Arc::clone(&ends),
+    }));
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let (tunnel, head) = connect_tunnel(proxy_addr, &origin.to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let req = http::Request::builder()
+        .uri(format!("ws://{origin}/chat"))
+        .header("Host", origin.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    // The client keeps its socket open without answering either.
+    let (_client, _) = tokio_tungstenite::client_async(req, tunnel)
+        .await
+        .expect("ws handshake");
+    tokio::time::timeout(Duration::from_secs(3), ends.notified())
+        .await
+        .expect("the relay ends within the close drain");
     proxy.close();
     let _ = proxy_task.await;
     origin_task.abort();

@@ -183,6 +183,8 @@ impl Passive {
     /// Scans exchanges and files new issues; returns their ids.
     pub(crate) fn scan(&self, d: &Daemon, ids: &[String]) -> Vec<i64> {
         let mut out = Vec::new();
+        let threshold = kage_scan::Confidence::parse(&d.config.get().scan.threshold)
+            .unwrap_or(kage_scan::Confidence::Tentative);
         for id in ids {
             let Ok(Some(v)) = d.traffic.scan_view(id, SCAN_BODY) else {
                 continue;
@@ -203,6 +205,9 @@ impl Passive {
                 content_type: &v.content_type,
             });
             for i in res.issues {
+                if i.confidence < threshold {
+                    continue;
+                }
                 let ni = NewIssue {
                     source: "passive".to_owned(),
                     rule: i.rule_id.clone(),
@@ -407,7 +412,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[
                 ("host", "string", "host"),
                 ("severity", "string", "at least: info, low, medium, high, critical"),
-                ("state", "string", "new, confirmed, false_positive, fixed, reported"),
+                ("state", "string", "new, confirmed, false_positive, fixed, reported; or open (filter only: not false_positive or fixed)"),
                 ("source", "string", "passive, active, authz, agent"),
                 ("scope", "string", "in (default) or all"),
                 ("after", "int", "ids > after"),

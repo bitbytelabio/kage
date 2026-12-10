@@ -90,8 +90,10 @@ const META_COLS: &str =
 const SYNC_BATCH: i64 = 5000;
 /// Hosts named in a page's `hidden_hosts`.
 const HIDDEN_HOSTS: i64 = 5;
-/// Decoded bodies are measured up to this size.
+/// Most decoded bytes one read returns.
 const MAX_DECODED_TOTAL: u64 = 512 << 20;
+/// Decoded bytes past a read drained to measure the body; past this the total is a lower bound.
+const MAX_DECODED_MEASURE: u64 = 16 << 20;
 
 /// A scope edit: `(ts, session, action, rule, epoch)`.
 pub type ScopeAuditRow = (i64, String, String, String, i64);
@@ -167,8 +169,12 @@ pub struct BodyRead {
     #[serde(skip)]
     pub data: Vec<u8>,
     pub offset: u64,
-    /// Size of the whole body (decoded size when `decoded`).
+    /// Size of the whole body (decoded size when `decoded`; a lower bound unless
+    /// `total_exact`).
     pub total: u64,
+    /// `total` is the exact size: always for stored bodies, and for decoded ones that ended
+    /// within the measuring cap.
+    pub total_exact: bool,
     /// The `Content-Encoding` was undone.
     pub decoded: bool,
     pub content_type: String,
@@ -219,33 +225,35 @@ fn parse_cursor(c: &str) -> Result<(i64, String)> {
 impl Traffic {
     /// Installs (or clears) the scope view and rebuilds its tables. Returns the new epoch.
     pub fn set_scope(&self, rules: Option<ScopeRules>) -> Result<i64> {
-        let epoch = self
-            .scope
-            .load()
-            .as_ref()
-            .map_or(0, |s| s.epoch)
-            .saturating_add(1);
-        {
+        // Epoch, table reset and the new state change together: a sync of the old state that
+        // is mid-batch cannot write its verdicts after the reset (it re-checks under `wmu`).
+        let (epoch, st) = {
             let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = self
+                .scope
+                .load()
+                .as_ref()
+                .map_or(0, |s| s.epoch)
+                .saturating_add(1);
             self.db
                 .conn()?
                 .exec_batch("DELETE FROM scope_hosts; DELETE FROM scope_ex;")?;
-        }
-        match rules {
-            Some(rules) => {
-                let st = std::sync::Arc::new(ScopeState {
+            let st = rules.map(|rules| {
+                std::sync::Arc::new(ScopeState {
                     rules,
                     epoch,
                     synced_rowid: AtomicI64::new(0),
                     announce: std::sync::atomic::AtomicBool::new(false),
                     verdicts: Mutex::new(HashMap::new()),
                     sync_lock: Mutex::new(()),
-                });
-                self.scope.store(Some(std::sync::Arc::clone(&st)));
-                self.scope_sync()?;
-                st.announce.store(true, Ordering::Relaxed);
-            }
-            None => self.scope.store(None),
+                })
+            });
+            self.scope.store(st.clone());
+            (epoch, st)
+        };
+        if let Some(st) = st {
+            self.scope_sync()?;
+            st.announce.store(true, Ordering::Relaxed);
         }
         Ok(epoch)
     }
@@ -296,6 +304,15 @@ impl Traffic {
                 break;
             };
             let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+            // `set_scope` replaced this state: its verdicts must not land in the new tables.
+            if !self
+                .scope
+                .load()
+                .as_ref()
+                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &st))
+            {
+                return Ok(new_hosts);
+            }
             let mut tx = self.db.begin()?;
             let now = unix_now();
             let mut verdicts = st.verdicts.lock().unwrap_or_else(|e| e.into_inner());
@@ -535,6 +552,7 @@ impl Traffic {
                 data: Vec::new(),
                 offset: 0,
                 total: stored,
+                total_exact: true,
                 decoded,
                 content_type,
                 content_encoding,
@@ -563,30 +581,32 @@ impl Traffic {
         } = meta;
         io::copy(&mut reader.by_ref().take(offset), &mut io::sink())?;
         let mut data = Vec::new();
-        if len == 0 {
-            reader
-                .by_ref()
-                .take(MAX_DECODED_TOTAL)
-                .read_to_end(&mut data)
-                .or_else(|e| if decoded { Ok(0) } else { Err(e) })?;
+        let want = if len == 0 { MAX_DECODED_TOTAL } else { len };
+        reader
+            .by_ref()
+            .take(want)
+            .read_to_end(&mut data)
+            .or_else(|e| if decoded { Ok(0) } else { Err(e) })?;
+        let (total, total_exact) = if !decoded {
+            (stored, true)
+        } else if (data.len() as u64) < want {
+            // The read itself reached the end.
+            (offset + data.len() as u64, true)
         } else {
-            reader
-                .by_ref()
-                .take(len)
-                .read_to_end(&mut data)
-                .or_else(|e| if decoded { Ok(0) } else { Err(e) })?;
-        }
-        let total = if decoded {
-            let rest = io::copy(&mut reader.take(MAX_DECODED_TOTAL), &mut io::sink()).unwrap_or(0);
-            offset + data.len() as u64 + rest
-        } else {
-            stored
+            // Measure the rest, bounded: a decompression bomb costs at most the cap.
+            let rest =
+                io::copy(&mut reader.take(MAX_DECODED_MEASURE), &mut io::sink()).unwrap_or(0);
+            (
+                offset + data.len() as u64 + rest,
+                rest < MAX_DECODED_MEASURE,
+            )
         };
         let binary = is_binary_body(&content_type, &data[..data.len().min(512)]);
         Ok(BodyRead {
             data,
             offset,
             total,
+            total_exact,
             decoded,
             content_type,
             content_encoding,
@@ -849,8 +869,11 @@ impl Traffic {
         if q.min_severity.is_some() {
             sql.push_str(&format!(" AND {SEVERITY_RANK_SQL}>=?3"));
         }
-        if q.state.is_some() {
-            sql.push_str(" AND state=?4");
+        match q.state.as_deref() {
+            // Filter-only value: everything not closed.
+            Some("open") => sql.push_str(" AND state NOT IN ('false_positive','fixed')"),
+            Some(_) => sql.push_str(" AND state=?4"),
+            None => {}
         }
         if q.source.is_some() {
             sql.push_str(" AND source=?5");

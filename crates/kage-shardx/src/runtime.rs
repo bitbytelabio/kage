@@ -4,6 +4,7 @@
 //! launch (`widevine.rs`). Mirrors `src-tauri/src/runtime.rs` in the launcher and the
 //! Node/Python SDK `runtime` module.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1711,16 +1712,7 @@ fn extract_zip(zip_path: &Path, dest: &Path) -> Result<()> {
             .map_err(|e| {
                 anyhow!("system `unzip` not found ({e}); install via `apt install unzip` / `brew install unzip`")
             })?;
-        let code = out.status.code().unwrap_or(-1);
-        if code > 1 {
-            anyhow::bail!(
-                "unzip failed for {} (exit {}): {}",
-                zip_path.display(),
-                code,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(())
+        unzip_result(out.status, &out.stderr, zip_path)
     }
     #[cfg(not(unix))]
     {
@@ -1739,6 +1731,9 @@ fn check_archive(archive: &Path) -> Result<()> {
     let mut zip = zip::ZipArchive::new(fs::File::open(archive)?)?;
     zip.validate_header_consistency()
         .context("zip headers disagree")?;
+    // Symlink entry (relative path) → target, as `unzip` will create them.
+    let mut links: HashMap<PathBuf, String> = HashMap::new();
+    let mut names: Vec<(PathBuf, String)> = Vec::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i)?;
         let name = f.name()?.into_owned();
@@ -1758,43 +1753,107 @@ fn check_archive(archive: &Path) -> Result<()> {
             if buf.len() > 4096 {
                 anyhow::bail!("archive symlink {name:?} has an oversized target");
             }
-            if !link_stays_inside(&rel, &String::from_utf8_lossy(&buf)) {
-                anyhow::bail!("archive symlink {name:?} points outside the archive");
-            }
+            let target = String::from_utf8_lossy(&buf).into_owned();
+            links.insert(rel.clone(), target.clone());
+            names.push((rel, name));
+        }
+    }
+    // Each link resolved through the archive's other links: two links that each stay inside
+    // can still combine (`a/up -> ..`, `a/x -> up/..`) into one that leaves.
+    for (rel, name) in &names {
+        if !link_stays_inside(&links, rel, &links[rel]) {
+            anyhow::bail!("archive symlink {name:?} points outside the archive");
         }
     }
     Ok(())
 }
 
+/// Links followed while resolving one symlink (as the kernel's `MAXSYMLINKS`).
+const MAX_LINK_HOPS: usize = 40;
+
 /// Whether a symlink at `entry` (relative to the unpack folder) pointing at `target` resolves
-/// inside that folder.
-fn link_stays_inside(entry: &Path, target: &str) -> bool {
+/// inside that folder, following the archive's own `links` on the way (at most
+/// [`MAX_LINK_HOPS`]).
+fn link_stays_inside(links: &HashMap<PathBuf, String>, entry: &Path, target: &str) -> bool {
+    use std::collections::VecDeque;
     use std::path::Component;
-    if target.is_empty()
-        || Path::new(target).is_absolute()
-        || (cfg!(windows) && target.contains(':'))
-    {
+
+    /// One step of a path walk.
+    enum Step {
+        Up,
+        Name(std::ffi::OsString),
+    }
+    fn steps(p: &str, out: &mut VecDeque<Step>, front: bool) -> bool {
+        if p.is_empty() || Path::new(p).is_absolute() || (cfg!(windows) && p.contains(':')) {
+            return false;
+        }
+        let mut parsed = Vec::new();
+        for c in Path::new(p).components() {
+            match c {
+                Component::Normal(n) => parsed.push(Step::Name(n.to_owned())),
+                Component::ParentDir => parsed.push(Step::Up),
+                Component::CurDir => {}
+                Component::RootDir | Component::Prefix(_) => return false,
+            }
+        }
+        if front {
+            for s in parsed.into_iter().rev() {
+                out.push_front(s);
+            }
+        } else {
+            out.extend(parsed);
+        }
+        true
+    }
+
+    let mut pending: VecDeque<Step> = entry
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(Step::Name(n.to_owned())),
+            _ => None,
+        })
+        .collect();
+    if !steps(target, &mut pending, false) {
         return false;
     }
-    let mut depth: i64 = 0;
-    for c in entry.parent().into_iter().flat_map(Path::components) {
-        match c {
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir => depth -= 1,
-            Component::CurDir => {}
-            Component::RootDir | Component::Prefix(_) => return false,
-        }
-    }
-    for c in Path::new(target).components() {
-        match c {
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir if depth <= 0 => return false,
-            Component::ParentDir => depth -= 1,
-            Component::CurDir => {}
-            Component::RootDir | Component::Prefix(_) => return false,
+    let mut at = PathBuf::new();
+    let mut hops = 0;
+    while let Some(step) = pending.pop_front() {
+        match step {
+            Step::Up => {
+                if !at.pop() {
+                    return false;
+                }
+            }
+            Step::Name(n) => {
+                at.push(n);
+                if let Some(t) = links.get(&at) {
+                    hops += 1;
+                    // The link is replaced by its target, relative to the link's folder.
+                    at.pop();
+                    if hops > MAX_LINK_HOPS || !steps(t, &mut pending, true) {
+                        return false;
+                    }
+                }
+            }
         }
     }
     true
+}
+
+/// `unzip`'s outcome: exit 0 (ok) or 1 (warnings) succeed; any other exit, or a signal, fails.
+#[cfg(unix)]
+fn unzip_result(status: std::process::ExitStatus, stderr: &[u8], zip: &Path) -> Result<()> {
+    match status.code() {
+        Some(0 | 1) => Ok(()),
+        _ => anyhow::bail!(
+            "unzip failed for {} ({status}): {}",
+            zip.display(),
+            String::from_utf8_lossy(stderr).trim()
+        ),
+    }
 }
 
 /// Add +x to every ELF/Mach-O file under `root` (Windows zip producers drop
@@ -3030,11 +3089,39 @@ mod archive_check_tests {
 
     #[test]
     fn link_depth_rules() {
-        assert!(link_stays_inside(Path::new("a/b/link"), "../c"));
-        assert!(link_stays_inside(Path::new("a/b/link"), "../../c"));
-        assert!(!link_stays_inside(Path::new("a/b/link"), "../../../c"));
-        assert!(!link_stays_inside(Path::new("link"), "x/../../y"));
-        assert!(!link_stays_inside(Path::new("link"), "/etc/passwd"));
-        assert!(!link_stays_inside(Path::new("link"), ""));
+        let none = HashMap::new();
+        let inside = |e: &str, t: &str| link_stays_inside(&none, Path::new(e), t);
+        assert!(inside("a/b/link", "../c"));
+        assert!(inside("a/b/link", "../../c"));
+        assert!(!inside("a/b/link", "../../../c"));
+        assert!(!inside("link", "x/../../y"));
+        assert!(!inside("link", "/etc/passwd"));
+        assert!(!inside("link", ""));
+        // A loop never resolves.
+        let mut looped = HashMap::new();
+        looped.insert(PathBuf::from("l"), "l".to_owned());
+        assert!(!link_stays_inside(&looped, Path::new("l"), "l"));
+    }
+
+    #[test]
+    fn chained_links_cannot_leave() {
+        let chained = build(|w| {
+            w.add_symlink("a/up", "..", opts()).unwrap();
+            w.add_symlink("a/x", "up/..", opts()).unwrap();
+        });
+        let err = check(&chained).unwrap_err();
+        assert!(format!("{err:#}").contains("points outside"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unzip_signals_and_failures_are_errors() {
+        use std::os::unix::process::ExitStatusExt;
+        let zip = Path::new("x.zip");
+        let killed = unzip_result(std::process::ExitStatus::from_raw(9), b"", zip).unwrap_err();
+        assert!(format!("{killed:#}").contains("signal"), "{killed:#}");
+        assert!(unzip_result(std::process::ExitStatus::from_raw(0), b"", zip).is_ok());
+        assert!(unzip_result(std::process::ExitStatus::from_raw(1 << 8), b"warn", zip).is_ok());
+        assert!(unzip_result(std::process::ExitStatus::from_raw(2 << 8), b"bad", zip).is_err());
     }
 }

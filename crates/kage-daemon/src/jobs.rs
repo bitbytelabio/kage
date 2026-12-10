@@ -186,15 +186,18 @@ fn median(mut v: Vec<i64>) -> f64 {
     v[v.len() / 2] as f64
 }
 
+/// Most rows [`ranked`] loads (and scores) of one job.
+pub(crate) const MAX_RANKED: usize = 200_000;
+
 /// All rows of a job with anomaly scores: a status other than the most common one weighs 2,
 /// an error 1, plus relative deviations of length and word count from their medians.
 pub(crate) fn ranked(db: &StateDb, job: i64) -> Result<Vec<Ranked>, CallError> {
     let c = db.conn();
     let mut stmt = c
-        .prepare("SELECT n,words,label,status,length,wc,lc,ttfb_us,error,exchange,extra FROM job_rows WHERE job=? ORDER BY n LIMIT 200000")
+        .prepare("SELECT n,words,label,status,length,wc,lc,ttfb_us,error,exchange,extra FROM job_rows WHERE job=? ORDER BY n LIMIT ?2")
         .map_err(db_err)?;
     let rows: Vec<(i64, Row)> = stmt
-        .query_map(params![job], |r| {
+        .query_map(params![job, MAX_RANKED as i64], |r| {
             Ok((
                 r.get(0)?,
                 Row {

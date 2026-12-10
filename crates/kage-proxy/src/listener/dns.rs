@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::capture::external::RawExchange;
@@ -19,6 +21,23 @@ use crate::store::Traffic;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest DNS message handled.
 const MAX_MESSAGE: usize = 65_535;
+/// UDP queries forwarded at once; more are dropped (the client retries).
+const MAX_INFLIGHT_UDP: usize = 256;
+/// TCP clients served at once; more are refused.
+const MAX_TCP_CONNS: usize = 64;
+/// Longest name on the wire, length octets and the root label included (RFC 1035 2.3.4).
+const MAX_NAME_WIRE: usize = 255;
+
+/// A running DNS listener; [`Self::close`] stops both loops.
+pub(crate) struct DnsServer {
+    stop: CancellationToken,
+}
+
+impl DnsServer {
+    pub(crate) fn close(&self) {
+        self.stop.cancel();
+    }
+}
 
 /// Settings of [`Traffic::start_dns`].
 #[derive(Debug, Clone)]
@@ -88,9 +107,12 @@ fn u16_at(b: &[u8], i: usize) -> Option<u16> {
 }
 
 /// Reads a (possibly compressed) name at `pos`; returns it and the position after it.
+/// Reserved label types and names longer than [`MAX_NAME_WIRE`] are refused.
 fn read_name(msg: &[u8], mut pos: usize) -> Option<(String, usize)> {
     let mut labels: Vec<String> = Vec::new();
     let mut end = None;
+    // The root label's octet.
+    let mut wire = 1;
     for _ in 0..128 {
         let len = *msg.get(pos)?;
         match len {
@@ -108,8 +130,14 @@ fn read_name(msg: &[u8], mut pos: usize) -> Option<(String, usize)> {
                 end.get_or_insert(pos + 2);
                 pos = ptr;
             }
+            // 0x40 and 0x80 are reserved (RFC 6891 obsoleted extended labels).
+            l if l & 0xc0 != 0 => return None,
             l => {
                 let l = usize::from(l);
+                wire += 1 + l;
+                if wire > MAX_NAME_WIRE {
+                    return None;
+                }
                 let label = msg.get(pos + 1..pos + 1 + l)?;
                 labels.push(String::from_utf8_lossy(label).into_owned());
                 pos += 1 + l;
@@ -194,44 +222,99 @@ pub(crate) fn summarize(msg: &[u8]) -> Option<DnsSummary> {
 }
 
 impl Traffic {
-    /// Starts DNS mode on `cfg.listen` (UDP and TCP); returns the bound address.
+    /// Starts DNS mode on `cfg.listen` (UDP and TCP); returns the bound address. One DNS
+    /// listener runs at a time; [`Traffic::close`] stops it.
     pub async fn start_dns(self: &Arc<Self>, cfg: DnsConfig) -> Result<String> {
         let listen_err = |source| Error::ListenDns {
             addr: cfg.listen.clone(),
             source,
         };
+        let running = || self.dns.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if running() {
+            return Err(Error::DnsAlreadyRunning);
+        }
+        // Bound (and resolved) without the lock held; claimed under it.
         let udp = Arc::new(UdpSocket::bind(&cfg.listen).await.map_err(listen_err)?);
         let bound = udp.local_addr().map_err(listen_err)?;
         let tcp = TcpListener::bind(bound).await.map_err(listen_err)?;
+        let stop = CancellationToken::new();
+        {
+            let mut slot = self.dns.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_some() {
+                return Err(Error::DnsAlreadyRunning);
+            }
+            *slot = Some(Arc::new(DnsServer { stop: stop.clone() }));
+        }
+
         let upstream = cfg.upstream;
         let t = Arc::downgrade(self);
-        let udp_loop = Arc::clone(&udp);
         let tw = t.clone();
+        let udp_stop = stop.clone();
         tokio::spawn(async move {
+            let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_UDP));
             let mut buf = vec![0u8; MAX_MESSAGE];
             loop {
-                let Ok((n, client)) = udp_loop.recv_from(&mut buf).await else {
+                let got = tokio::select! {
+                    biased;
+                    () = udp_stop.cancelled() => return,
+                    got = udp.recv_from(&mut buf) => got,
+                };
+                let Ok((n, client)) = got else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
                 let Some(tr) = tw.upgrade() else { return };
+                let Ok(permit) = Arc::clone(&inflight).try_acquire_owned() else {
+                    debug!(%client, "[traffic] DNS: too many queries in flight, dropped");
+                    continue;
+                };
                 let query = buf[..n].to_vec();
-                let sock = Arc::clone(&udp_loop);
+                let sock = Arc::clone(&udp);
+                let stop = udp_stop.clone();
                 tokio::spawn(async move {
-                    let reply = forward_udp(&query, upstream).await;
+                    // A closed listener answers and records nothing more.
+                    let reply = tokio::select! {
+                        biased;
+                        () = stop.cancelled() => return,
+                        reply = forward_udp(&query, upstream) => reply,
+                    };
                     if let Some(r) = &reply {
                         let _ = sock.send_to(r, client).await;
                     }
-                    tr.record_dns(client, &query, reply.as_deref(), "udp");
+                    // The permit is held until the record is written.
+                    let _ = tokio::task::spawn_blocking(move || {
+                        tr.record_dns(client, &query, reply.as_deref(), "udp");
+                        drop(permit);
+                    })
+                    .await;
                 });
             }
         });
         tokio::spawn(async move {
+            let conns = Arc::new(Semaphore::new(MAX_TCP_CONNS));
             loop {
-                let Ok((stream, client)) = tcp.accept().await else {
+                let got = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    got = tcp.accept() => got,
+                };
+                let Ok((stream, client)) = got else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
                 let Some(tr) = t.upgrade() else { return };
-                tokio::spawn(async move { serve_tcp(tr, stream, client, upstream).await });
+                let Ok(permit) = Arc::clone(&conns).try_acquire_owned() else {
+                    debug!(%client, "[traffic] DNS: too many TCP clients, refused");
+                    continue;
+                };
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = stop.cancelled() => {}
+                        () = serve_tcp(tr, stream, client, upstream) => {}
+                    }
+                    drop(permit);
+                });
             }
         });
         Ok(bound.to_string())
@@ -280,6 +363,8 @@ impl Traffic {
 }
 
 async fn forward_udp(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
+    // One deadline for the whole query: stray datagrams do not extend it.
+    let deadline = tokio::time::Instant::now() + UPSTREAM_TIMEOUT;
     let bind: SocketAddr = if upstream.is_ipv4() {
         ([0, 0, 0, 0], 0).into()
     } else {
@@ -290,12 +375,12 @@ async fn forward_udp(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
     sock.send(query).await.ok()?;
     let mut buf = vec![0u8; MAX_MESSAGE];
     loop {
-        let n = tokio::time::timeout(UPSTREAM_TIMEOUT, sock.recv(&mut buf))
+        let n = tokio::time::timeout_at(deadline, sock.recv(&mut buf))
             .await
             .ok()?
             .ok()?;
-        // A reply to another query id is not ours.
-        if n >= 2 && buf[..2] == query[..2.min(query.len())] {
+        // Only a response (QR set) with this query's id is ours.
+        if n >= 12 && query.len() >= 2 && buf[..2] == query[..2] && buf[2] & 0x80 != 0 {
             buf.truncate(n);
             return Some(buf);
         }
@@ -341,8 +426,13 @@ async fn serve_tcp(
                 break;
             }
         }
-        tr.record_dns(addr, &query, reply.as_deref(), "tcp");
-        if reply.is_none() {
+        let done = reply.is_none();
+        let tr2 = Arc::clone(&tr);
+        let _ = tokio::task::spawn_blocking(move || {
+            tr2.record_dns(addr, &query, reply.as_deref(), "tcp");
+        })
+        .await;
+        if done {
             break;
         }
     }
@@ -399,6 +489,61 @@ mod tests {
         assert!(summarize(&looped).is_none());
     }
 
+    /// A name of `labels` labels of `len` bytes each, at offset 0.
+    fn name(labels: usize, len: u8) -> Vec<u8> {
+        let mut m = Vec::new();
+        for _ in 0..labels {
+            m.push(len);
+            m.extend(std::iter::repeat_n(b'a', usize::from(len)));
+        }
+        m.push(0);
+        m
+    }
+
+    #[test]
+    fn names_refuse_reserved_labels_and_overlong_wire_forms() {
+        assert!(read_name(b"\x40abc\x00", 0).is_none());
+        assert!(read_name(b"\x80abc\x00", 0).is_none());
+        // 3 x 64 + 62 + 1 = 255 octets: the longest name.
+        let mut longest = name(3, 63);
+        longest.pop();
+        longest.push(61);
+        longest.extend(std::iter::repeat_n(b'a', 61));
+        longest.push(0);
+        assert_eq!(longest.len(), 255);
+        assert!(read_name(&longest, 0).is_some());
+        assert!(read_name(&name(4, 63), 0).is_none());
+        assert!(read_name(&name(5, 63), 0).is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_response_with_the_query_id_is_accepted() {
+        let (q, _) = messages();
+        // One upstream echoes the query (QR clear), another answers with another id.
+        let echo = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let echo_addr = echo.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut b = [0u8; 512];
+            while let Ok((n, from)) = echo.recv_from(&mut b).await {
+                let _ = echo.send_to(&b[..n], from).await;
+            }
+        });
+        let other = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let other_addr = other.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut b = [0u8; 512];
+            while let Ok((n, from)) = other.recv_from(&mut b).await {
+                b[0] ^= 0xff;
+                b[2] |= 0x80;
+                let _ = other.send_to(&b[..n], from).await;
+            }
+        });
+        let start = std::time::Instant::now();
+        let (a, b) = tokio::join!(forward_udp(&q, echo_addr), forward_udp(&q, other_addr));
+        assert_eq!((a, b), (None, None));
+        assert!(start.elapsed() < Duration::from_secs(6));
+    }
+
     #[tokio::test]
     async fn forwards_udp_and_tcp_and_records() {
         let (q, r) = messages();
@@ -448,6 +593,17 @@ mod tests {
             .expect("len");
         s.write_all(&q).await.expect("query");
         assert_eq!(read_framed(&mut s).await.as_deref(), Some(&r[..]));
+        assert!(
+            matches!(
+                tr.start_dns(DnsConfig {
+                    listen: "127.0.0.1:0".to_owned(),
+                    upstream: up_addr,
+                })
+                .await,
+                Err(Error::DnsAlreadyRunning)
+            ),
+            "one DNS listener at a time"
+        );
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -471,6 +627,14 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         tr.close().expect("close");
+        // A closed listener answers nothing.
+        c.send_to(&q, &bound).await.expect("send");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), c.recv(&mut b))
+                .await
+                .is_err(),
+            "no reply after close"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

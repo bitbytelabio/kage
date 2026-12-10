@@ -16,7 +16,7 @@ use kage_rpc::{MAX_CHUNK, RpcError, exit};
 use kage_script::engine::{
     DEFAULT_MAX_OPS, DEFAULT_TIMEOUT, ExecOptions, MAX_OPS_CEILING, TIMEOUT_CEILING,
 };
-use kage_script::{CallError, Effect};
+use kage_script::{Args, CallError, Effect};
 use kage_view::{Handle, Kind};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -216,9 +216,11 @@ impl Kage for Service {
                 "arguments must be a JSON object",
             )));
         }
-        let reveals = REVEALS.contains(&r.r#fn.as_str())
-            || args.get("reveal") == Some(&json!(true))
-            || args.get("include_secrets") == Some(&json!(true));
+        // `flag` fails closed: any spelling a handler might read as true counts as a reveal.
+        let reveals = {
+            let a = Args::new(&r.r#fn, &args);
+            REVEALS.contains(&r.r#fn.as_str()) || a.flag("reveal") || a.flag("include_secrets")
+        };
         // Secrets leave a linked (read-only) project only in an encrypted pack made there.
         if s.ro && reveals {
             return Err(call_status(CallError::new(
@@ -273,12 +275,16 @@ impl Kage for Service {
                             r.idempotency_key, r.r#fn
                         ))));
                     }
+                    // Stored masked; revealing calls are never cached.
+                    let v: Value = serde_json::from_str(&result).map_err(|_| {
+                        call_status(CallError::new(
+                            "internal",
+                            "idempotency cache entry is corrupt",
+                            exit::DAEMON,
+                        ))
+                    })?;
                     return Ok(Response::new(CallResp {
-                        result_json: if reveals {
-                            result
-                        } else {
-                            self.d.mask_output(&s, &result)
-                        },
+                        result_json: self.d.mask_output(&s, v).to_string(),
                     }));
                 }
                 Some(guard)
@@ -293,6 +299,7 @@ impl Kage for Service {
                         d: Arc::clone(&self.d),
                         s: Arc::clone(&s),
                         exec: false,
+                        persona: None,
                     },
                     &r.r#fn,
                     args,
@@ -300,19 +307,28 @@ impl Kage for Service {
             )
             .await
             .map_err(call_status)?;
-        let text = out.to_string();
-        if let Some((_, hash)) = &idem {
-            self.d
-                .state
-                .idem_put(&s.id, &r.idempotency_key, &r.r#fn, hash, &text);
-        }
-        Ok(Response::new(CallResp {
-            result_json: if reveals {
+        let text = match &idem {
+            // The cache only ever holds masked output (it outlives the reveal setting).
+            Some((_, hash)) => {
+                let (stored, text) = if s.reveal_always() {
+                    let mut stored = out.clone();
+                    self.d.mask_value(&s, &mut stored);
+                    (stored.to_string(), out.to_string())
+                } else {
+                    let mut out = out;
+                    self.d.mask_value(&s, &mut out);
+                    let text = out.to_string();
+                    (text.clone(), text)
+                };
+                self.d
+                    .state
+                    .idem_put(&s.id, &r.idempotency_key, &r.r#fn, hash, &stored);
                 text
-            } else {
-                self.d.mask_output(&s, &text)
-            },
-        }))
+            }
+            None if reveals => out.to_string(),
+            None => self.d.mask_output(&s, out).to_string(),
+        };
+        Ok(Response::new(CallResp { result_json: text }))
     }
 
     type ExecStream = BoxStream<ExecEvent>;
@@ -361,14 +377,20 @@ impl Kage for Service {
             let (pd, ps) = (Arc::clone(&d), Arc::clone(&s));
             // Printed text never carries vault values (Secret objects print masked already).
             let print = Arc::new(move |line: String| {
+                let line = if ps.reveal_always() {
+                    line
+                } else {
+                    crate::daemon::mask_text(&line, &pd.mask_pairs(&ps))
+                };
                 let _ = ptx.blocking_send(Ok(ExecEvent {
-                    ev: Some(exec_event::Ev::Print(pd.mask_output(&ps, &line))),
+                    ev: Some(exec_event::Ev::Print(line)),
                 }));
             });
             let cx = Cx {
                 d: Arc::clone(&d),
                 s: Arc::clone(&s),
                 exec: true,
+                persona: None,
             };
             let res = d.engine.exec(st, cx, &r.source, &opts, print);
             drop(state);
@@ -376,8 +398,7 @@ impl Kage for Service {
             d.sessions.touch(&s);
             let ev = match res {
                 Ok(v) => {
-                    let masked = d.mask_output(&s, &v.to_string());
-                    let v = serde_json::from_str(&masked).unwrap_or(v);
+                    let v = d.mask_output(&s, v);
                     exec_event::Ev::ResultJson(spill(&d, &v).to_string())
                 }
                 Err(e) => exec_event::Ev::Error(kage_error(e)),
@@ -527,10 +548,15 @@ impl Kage for Service {
             (0, 0, Some(range)) => range,
             (o, l, _) => (o, l),
         };
+        let s = self.d.session_for(&r.session).map_err(|e| e.to_status())?;
+        self.d.sessions.touch(&s);
+        // Raw bytes cannot be masked without changing them: unless the session reveals, a body
+        // holding a vault value is refused (and no file reference is handed out).
+        let guard = !s.reveal_always();
         let d = Arc::clone(&self.d);
         let id = h.id.clone();
         let (tx, rx) = mpsc::channel::<Result<Chunk, Status>>(8);
-        if r.want_ref {
+        if r.want_ref && !guard {
             let loc = d
                 .traffic
                 .blob_location(&id, side)
@@ -562,6 +588,36 @@ impl Kage for Service {
         }
         tokio::task::spawn_blocking(move || {
             use std::io::Read;
+            if guard {
+                let pairs = d.mask_pairs(&s);
+                let hit = d
+                    .traffic
+                    .body_reader(&id, side, true)
+                    .map_err(|e| call_status(crate::util::proxy_err(e)))
+                    .and_then(|(reader, _)| {
+                        holds_any(reader, &pairs).map_err(|e| Status::internal(e.to_string()))
+                    });
+                match hit {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let part = if side == BodySide::Req {
+                            "request"
+                        } else {
+                            "response"
+                        };
+                        let _ = tx.blocking_send(Err(call_status(CallError::new(
+                            "masked_body",
+                            format!("{part} body of {id} contains a vault value; read it with `kage show` (masked) or set vault.reveal=always"),
+                            exit::DAEMON,
+                        ))));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e));
+                        return;
+                    }
+                }
+            }
             let (mut reader, meta) = match d.traffic.body_reader(&id, side, r.decoded) {
                 Ok(x) => x,
                 Err(e) => {
@@ -635,6 +691,34 @@ impl Kage for Service {
         Ok(Response::new(StatusResp {
             json: v.to_string(),
         }))
+    }
+}
+
+/// Whether the stream contains any plaintext of `pairs`, read in chunks with an overlap so a
+/// value split across chunks is still found.
+fn holds_any(mut r: impl std::io::Read, pairs: &[(String, String)]) -> std::io::Result<bool> {
+    let Some(max) = pairs.iter().map(|p| p.0.len()).max() else {
+        return Ok(false);
+    };
+    let finders: Vec<memchr::memmem::Finder<'_>> = pairs
+        .iter()
+        .map(|p| memchr::memmem::Finder::new(p.0.as_bytes()))
+        .collect();
+    let mut chunk = vec![0u8; MAX_CHUNK];
+    let mut window = Vec::with_capacity(MAX_CHUNK + max);
+    loop {
+        let n = match r.read(&mut chunk) {
+            Ok(0) => return Ok(false),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        window.extend_from_slice(&chunk[..n]);
+        if finders.iter().any(|f| f.find(&window).is_some()) {
+            return Ok(true);
+        }
+        let keep = (max - 1).min(window.len());
+        window.drain(..window.len() - keep);
     }
 }
 

@@ -7,23 +7,26 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use http::{Request, Response, Uri};
+use http::{Request, Response, Uri, Version};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex as AsyncMutex;
-use tokio_rustls::LazyConfigAcceptor;
+use tokio::sync::OnceCell;
+use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 use tracing::debug;
 
-use crate::connection::{ClientConn, ConnContext};
-use crate::entry::{ClientDisconnectGuard, Proxy};
+use crate::connection::{ClientConn, ConnContext, ServerConn};
+use crate::entry::{ClientDisconnectGuard, PEEK_HELLO_TIMEOUT, Proxy};
 use crate::error::ProxyError;
 use crate::forward::{
-    HttpBody, ProxyCore, RecvBody, SingleCertResolver, UpstreamTransport, forward_flow,
+    H2DialFn, H2Upstream, HttpBody, HyperH2Sender, ProxyCore, RecvBody, SingleCertResolver,
+    UpstreamTransport, forward_flow, hyper_h2, upgrade_websocket,
 };
+use crate::upstream::{HANDSHAKE_TIMEOUT, UpstreamRequestInfo, server_name_for_upstream};
+use crate::websocket::is_ws_upgrade;
 
 /// Where a reverse listener sends its clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,9 +59,9 @@ impl ReverseTarget {
             .to_owned();
         let port = u.port_or_known_default().unwrap_or(80);
         let bare = host.trim_matches(|c| c == '[' || c == ']').to_owned();
-        let authority = crate::detect::join_host_port(&bare, &port.to_string());
+        let authority = kage_scope::join_host_port(&bare, &port.to_string());
         let host_header = match u.port() {
-            Some(p) => crate::detect::join_host_port(&bare, &p.to_string()),
+            Some(p) => kage_scope::join_host_port(&bare, &p.to_string()),
             None => host.clone(),
         };
         Ok(Self {
@@ -119,16 +122,26 @@ async fn reverse_conn(
         client: client_conn,
     };
     let mut first = [0u8; 1];
-    let tls = matches!(stream.peek(&mut first).await, Ok(1) if first[0] == 0x16);
+    let tls = match tokio::time::timeout(PEEK_HELLO_TIMEOUT, stream.peek(&mut first)).await {
+        Ok(Ok(1)) => first[0] == 0x16,
+        Ok(Ok(_) | Err(_)) => false,
+        // A client that sends nothing is closed.
+        Err(_) => return,
+    };
     if !tls {
         serve(core, conn_ctx, stream, target).await;
         drop(guard);
         return;
     }
-    let start = match LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream).await {
-        Ok(s) => s,
-        Err(err) => {
+    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
+    let start = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
             debug!("reverse client TLS ClientHello failed: {err}");
+            return;
+        }
+        Err(_) => {
+            debug!("reverse client TLS ClientHello timed out");
             return;
         }
     };
@@ -162,10 +175,15 @@ async fn reverse_conn(
             }
         };
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let tls = match start.into_stream(Arc::new(cfg)).await {
-        Ok(s) => s,
-        Err(err) => {
+    let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, start.into_stream(Arc::new(cfg))).await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
             debug!("reverse client TLS handshake failed: {err}");
+            return;
+        }
+        Err(_) => {
+            debug!("reverse client TLS handshake timed out");
             return;
         }
     };
@@ -192,14 +210,41 @@ async fn serve<C>(
 ) where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let transport = UpstreamTransport::PlainHttp(Arc::new(AsyncMutex::new(None)));
+    let pool = UpstreamTransport::PlainHttp(Arc::default());
+    // HTTP/2 upstream for HTTP/2 clients, dialed on first use (`None`: it did not negotiate h2).
+    let h2: Arc<OnceCell<Option<UpstreamTransport>>> = Arc::default();
+
     let service = service_fn(move |req: Request<Incoming>| {
         let core = Arc::clone(&core);
         let ctx = Arc::clone(&conn_ctx);
-        let transport = transport.clone();
+        let pool = pool.clone();
+        let h2 = Arc::clone(&h2);
         let target = Arc::clone(&target);
         async move {
             let req = retarget(req, &target);
+            let tls = target.scheme == "https";
+            if is_ws_upgrade(req.headers(), req.version()) {
+                return Ok(upgrade_websocket(core, ctx, &target.authority, tls, req).await);
+            }
+            // gRPC needs HTTP/2 end to end (trailers); a plain target gets h2c only for it.
+            let wants_h2 = req.version() == Version::HTTP_2 && (tls || is_grpc(req.headers()));
+            let transport = if wants_h2 {
+                // A target that answered without h2 is remembered; a failed dial is retried
+                // by the next request.
+                match h2
+                    .get_or_try_init(|| reverse_h2(&core, &ctx, &target))
+                    .await
+                {
+                    Ok(Some(t)) => t.clone(),
+                    Ok(None) => pool,
+                    Err(err) => {
+                        debug!("reverse h2 upstream {}: {err}", target.authority);
+                        pool
+                    }
+                }
+            } else {
+                pool
+            };
             Ok::<Response<HttpBody>, Infallible>(
                 forward_flow(
                     core,
@@ -227,6 +272,98 @@ async fn serve<C>(
     }
 }
 
+/// A gRPC request (`content-type: application/grpc...`).
+fn is_grpc(h: &http::HeaderMap) -> bool {
+    h.get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/grpc"))
+}
+
+/// An HTTP/2 upstream to `target`, redialed when the server did not process a request;
+/// `Ok(None)` when the target answered without HTTP/2.
+async fn reverse_h2(
+    core: &Arc<ProxyCore>,
+    conn_ctx: &Arc<ConnContext>,
+    target: &Arc<ReverseTarget>,
+) -> Result<Option<UpstreamTransport>, ProxyError> {
+    let Some(sender) = dial_h2(core, conn_ctx, target).await? else {
+        return Ok(None);
+    };
+    let (core, conn_ctx, target) = (Arc::clone(core), Arc::clone(conn_ctx), Arc::clone(target));
+    let dial: H2DialFn<HyperH2Sender> = Arc::new(move || {
+        let (core, conn_ctx, target) = (
+            Arc::clone(&core),
+            Arc::clone(&conn_ctx),
+            Arc::clone(&target),
+        );
+        Box::pin(async move {
+            dial_h2(&core, &conn_ctx, &target).await?.ok_or_else(|| {
+                ProxyError::UpstreamDial(format!("{} did not negotiate h2", target.authority))
+            })
+        })
+    });
+    Ok(Some(UpstreamTransport::MitmH2(Arc::new(H2Upstream::new(
+        sender, dial,
+    )))))
+}
+
+/// Dials `target` for HTTP/2: TLS offering `h2` and `http/1.1` (`Ok(None)` unless `h2` is
+/// chosen), or h2c with prior knowledge for `http://`. A dial that ends without a connection
+/// reports `server_disconnected` after its `server_connected`.
+async fn dial_h2(
+    core: &Arc<ProxyCore>,
+    conn_ctx: &Arc<ConnContext>,
+    target: &ReverseTarget,
+) -> Result<Option<HyperH2Sender>, ProxyError> {
+    let url: Uri = format!("{}://{}/", target.scheme, target.authority)
+        .parse()
+        .map_err(|e| ProxyError::Other(format!("reverse target uri: {e}")))?;
+    let info = UpstreamRequestInfo {
+        method: "CONNECT".to_owned(),
+        host: target.authority.clone(),
+        url,
+    };
+    let proxy_url = core.resolve_upstream_proxy(&info)?;
+    let tcp = core.dial(proxy_url.as_ref(), &target.authority).await?;
+    conn_ctx.set_server_conn(Arc::new(ServerConn::new(
+        target.authority.clone(),
+        tcp.local_addr_opt(),
+        tcp.peer_addr_opt(),
+    )));
+    let addons = core.addons_snapshot();
+    for addon in &addons {
+        addon.server_connected(conn_ctx);
+    }
+    let handshake = async {
+        if target.scheme != "https" {
+            return hyper_h2(core, conn_ctx, tcp).await.map(Some);
+        }
+        let cfg = core.upstream_tls_config(
+            &target.authority,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )?;
+        let name = server_name_for_upstream("", &target.host)?;
+        let tls = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            TlsConnector::from(Arc::new(cfg)).connect(name, tcp),
+        )
+        .await
+        .map_err(|_| ProxyError::Tls("upstream tls handshake: timed out".to_owned()))?
+        .map_err(|e| ProxyError::Tls(format!("upstream tls handshake: {e}")))?;
+        if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+            return Ok(None);
+        }
+        hyper_h2(core, conn_ctx, Box::new(tls)).await.map(Some)
+    };
+    let res = handshake.await;
+    if !matches!(res, Ok(Some(_))) {
+        for addon in &addons {
+            addon.server_disconnected(conn_ctx);
+        }
+    }
+    res
+}
+
 /// `req` aimed at `target`: absolute URI on the target and its `Host` header.
 fn retarget<B>(mut req: Request<B>, target: &ReverseTarget) -> Request<B> {
     let pq = req
@@ -240,8 +377,6 @@ fn retarget<B>(mut req: Request<B>, target: &ReverseTarget) -> Request<B> {
     if let Ok(v) = http::HeaderValue::from_str(&target.host_header) {
         req.headers_mut().insert(http::header::HOST, v);
     }
-    // An HTTP/2 client's request goes upstream as HTTP/1.1.
-    *req.version_mut() = http::Version::HTTP_11;
     req
 }
 

@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 use crate::daemon::{Cx, Daemon};
 use crate::util::now;
 
+/// Most body bytes a tap event carries.
+const TAP_BODY: u64 = 1 << 20;
+
 /// Matches one tap reports per minute before it counts the rest as suppressed.
 const DEFAULT_PER_MINUTE: u64 = 120;
 /// How long one filter may run on one exchange.
@@ -96,7 +99,7 @@ fn run(d: &Daemon, events: &[ExchangeEvent]) {
         let body = |side| {
             if bodies {
                 d.traffic
-                    .read_body(&ev.id, side, true, 0, 0)
+                    .read_body(&ev.id, side, true, 0, TAP_BODY)
                     .map(|b| b.data)
                     .unwrap_or_default()
             } else {

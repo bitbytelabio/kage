@@ -14,23 +14,9 @@ pub(crate) enum Fmt {
     Text,
 }
 
-/// One JSON document per line, however long (`--json` or `KAGE_NDJSON=1`).
-static STRICT_NDJSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Makes every JSON value print on one line (an explicit `--json`).
-pub(crate) fn set_strict_ndjson() {
-    STRICT_NDJSON.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn strict_ndjson() -> bool {
-    STRICT_NDJSON.load(std::sync::atomic::Ordering::Relaxed)
-        || std::env::var("KAGE_NDJSON").is_ok_and(|v| v == "1")
-}
-
 impl Fmt {
     pub(crate) fn pick(json: bool, text: bool) -> Self {
         if json {
-            set_strict_ndjson();
             Fmt::Json
         } else if text || crate::client::stdout_tty() {
             Fmt::Text
@@ -67,18 +53,18 @@ pub(crate) fn text(s: &str) {
     out(s);
 }
 
-/// Prints one JSON value: compact for agents, pretty on a TTY.
-/// JSON is never hard-wrapped (that would break parsers): a compact value longer than
-/// [`WRAP_WIDTH`] is pretty-printed instead, which is still one JSON document, unless strict
-/// NDJSON was asked for (`--json`, `KAGE_NDJSON=1`): then every value is one line.
+/// One JSON value as printed: one compact line for agents (NDJSON, however long; JSON is
+/// never hard-wrapped), pretty on a TTY.
+fn render(fmt: Fmt, v: &Value) -> String {
+    match fmt {
+        Fmt::Json => v.to_string(),
+        Fmt::Text => serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()),
+    }
+}
+
+/// Prints one JSON value (see [`render`]).
 pub(crate) fn value(fmt: Fmt, v: &Value) {
-    let compact = v.to_string();
-    let s = if fmt == Fmt::Json && (compact.len() <= WRAP_WIDTH || strict_ndjson()) {
-        compact
-    } else {
-        serde_json::to_string_pretty(v).unwrap_or(compact)
-    };
-    raw_line(&s);
+    raw_line(&render(fmt, v));
 }
 
 fn raw_line(s: &str) {
@@ -169,4 +155,16 @@ pub(crate) fn error(fmt: Fmt, e: &RpcError) -> u8 {
         );
     }
     e.exit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_values_are_one_line_however_long() {
+        let v = json!({"text": "x".repeat(2000)});
+        assert!(!render(Fmt::Json, &v).contains('\n'));
+        assert!(render(Fmt::Text, &json!({"a": 1})).contains('\n'));
+    }
 }

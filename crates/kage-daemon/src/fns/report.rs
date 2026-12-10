@@ -291,8 +291,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 };
                 match a.str("out") {
                     Some(path) => {
-                        std::fs::write(&path, &text).map_err(|e| CallError::runtime(format!("{path}: {e}")))?;
-                        Ok(json!({"out": path, "format": format, "issues": rows.len(), "bytes": text.len()}))
+                        let out = crate::confine::write_confined(&cx.d, &path, text.as_bytes(), "out")?;
+                        Ok(json!({"out": out.display().to_string(), "format": format, "issues": rows.len(), "bytes": text.len()}))
                     }
                     None => Ok(json!({"format": format, "issues": rows.len(), "text": text})),
                 }

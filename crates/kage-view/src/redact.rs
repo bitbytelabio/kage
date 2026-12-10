@@ -25,13 +25,13 @@ fn is_credential_header(name: &str) -> bool {
         || n.ends_with("-token")
 }
 
-/// The first [`SECRET_SHOWN`] characters of `v` followed by `…` (whole when short).
+/// At most [`SECRET_SHOWN`] characters of `v`, never more than half of it, followed by `…`.
 pub fn redact_value(v: &str) -> String {
-    let mut it = v.char_indices();
-    match it.nth(SECRET_SHOWN) {
-        Some((i, _)) => format!("{}…", &v[..i]),
-        None => v.to_owned(),
-    }
+    // Never more than half: a short value shows nothing.
+    let n = v.chars().count();
+    let shown = SECRET_SHOWN.min(n.saturating_sub(SECRET_SHOWN));
+    let end = v.char_indices().nth(shown).map_or(v.len(), |(i, _)| i);
+    format!("{}…", &v[..end])
 }
 
 /// Redacts credential header values in an HTTP head (`Name: value` lines); other lines pass.
@@ -75,6 +75,15 @@ mod tests {
         assert!(r.contains("Authorization: Bearer…"));
         assert!(r.contains("X-Trace: 1"));
         assert!(!r.contains("secret"));
+    }
+
+    #[test]
+    fn short_values_show_nothing() {
+        assert_eq!(
+            redact_head("GET / HTTP/1.1\nCookie: abc123"),
+            "GET / HTTP/1.1\nCookie: …"
+        );
+        assert_eq!(redact_value("abcdefgh"), "ab…");
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod ca;
 pub mod cli;
 
 mod config;
+mod confine;
 mod control;
 mod daemon;
 mod egress;

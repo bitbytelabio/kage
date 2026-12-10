@@ -184,8 +184,22 @@ fn has_match_opts(a: &Args<'_>) -> bool {
     MATCH_OPTS.iter().any(|(k, _, _)| a.get(k).is_some())
 }
 
+/// Largest stored body `rewrite.test` runs a rule against.
+const REWRITE_BODY: u64 = 4 << 20;
+
+/// Reads a `map_local` file (confined to the project, DR-3).
+type ReadLocal<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, CallError>;
+
+/// The `map_local` reader of `d`: a regular project file of at most 10 MiB.
+fn local_reader(d: &Daemon) -> impl Fn(&str) -> Result<Vec<u8>, CallError> + '_ {
+    move |p| {
+        crate::confine::read_confined(d, p, kage_rewrite::MAX_RESPOND_BODY as u64, "map_local")
+            .map(|(_, bytes)| bytes)
+    }
+}
+
 /// Actions from `actions` (maps) and the shortcut options.
-fn actions_of(a: &Args<'_>) -> Result<Vec<Action>, CallError> {
+fn actions_of(a: &Args<'_>, read: ReadLocal<'_>) -> Result<Vec<Action>, CallError> {
     let sensitive = a.bool("sensitive")?;
     let mut out: Vec<Action> = match a.get("actions") {
         Some(v) => serde_json::from_value(v.clone())
@@ -241,19 +255,7 @@ fn actions_of(a: &Args<'_>) -> Result<Vec<Action>, CallError> {
         (Some(_), Some(_)) => {
             return Err(CallError::usage("map_local and respond_body are exclusive"));
         }
-        (Some(path), None) => {
-            let meta = std::fs::metadata(&path)
-                .map_err(|e| CallError::not_found(format!("map_local {path}: {e}")))?;
-            if meta.len() > kage_rewrite::MAX_RESPOND_BODY as u64 {
-                return Err(CallError::usage(format!(
-                    "map_local {path}: {} bytes, more than 10 MiB",
-                    meta.len()
-                )));
-            }
-            let body = std::fs::read(&path)
-                .map_err(|e| CallError::runtime(format!("map_local {path}: {e}")))?;
-            Some((body, content_type_of(&path)))
-        }
+        (Some(path), None) => Some((read(&path)?, content_type_of(&path))),
         (None, Some(text)) => Some((text.into_bytes(), "text/plain; charset=utf-8")),
         (None, None) => None,
     };
@@ -297,7 +299,28 @@ fn content_type_of(path: &str) -> &'static str {
     }
 }
 
-fn rule_of(a: &Args<'_>) -> Result<RewriteRule, CallError> {
+/// Checks a rule's `set_target` (`map_remote`) origins against egress enforcement: an agent
+/// choosing where proxied requests go is agent egress (DR-1). Runs on a blocking thread.
+fn check_targets(cx: &Cx, rule: &RewriteRule) -> Result<(), CallError> {
+    let targets: Vec<&str> = rule
+        .actions
+        .iter()
+        .flatten()
+        .filter(|act| act.typ == kage_rewrite::ACTION_SET_TARGET)
+        .map(|act| act.value.as_str())
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    tokio::runtime::Handle::current().block_on(async {
+        for t in targets {
+            crate::egress::check_origin(cx, t).await?;
+        }
+        Ok(())
+    })
+}
+
+fn rule_of(a: &Args<'_>, read: ReadLocal<'_>) -> Result<RewriteRule, CallError> {
     if let Some(r) = a.get("rule") {
         return serde_json::from_value(r.clone())
             .map_err(|e| CallError::usage(format!("rule: {e}")));
@@ -309,7 +332,7 @@ fn rule_of(a: &Args<'_>) -> Result<RewriteRule, CallError> {
         phase: a.str_or("phase", PHASE_REQUEST),
         priority: a.i64_or("priority", 0)?,
         matchers: matchers_of(a),
-        actions: Some(actions_of(a)?),
+        actions: Some(actions_of(a, read)?),
         note: a.str_or("note", ""),
     })
 }
@@ -378,11 +401,14 @@ fn input_of(
         }
         m
     };
-    let body = |side| {
-        cx.d.traffic
-            .read_body(&h.id, side, false, 0, 0)
-            .map(|b| b.data)
-            .unwrap_or_default()
+    let body = |side| -> Result<Vec<u8>, CallError> {
+        match cx.d.traffic.read_body(&h.id, side, false, 0, REWRITE_BODY) {
+            Ok(b) if (b.data.len() as u64) < b.total => Err(CallError::usage(
+                "rewrite.test: body over 4 MiB; test against a smaller exchange",
+            )),
+            Ok(b) => Ok(b.data),
+            Err(_) => Ok(Vec::new()),
+        }
     };
     let url = parts
         .meta
@@ -394,12 +420,12 @@ fn input_of(
             method: parts.meta.method.clone(),
             url,
             header: header(&parts.req_head),
-            body: body(BodySide::Req),
+            body: body(BodySide::Req)?,
         },
         kage_rewrite::Response {
             status: i64::from(parts.meta.status),
             header: header(&parts.resp_head),
-            body: body(BodySide::Resp),
+            body: body(BodySide::Resp)?,
         },
     ))
 }
@@ -621,9 +647,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             blocking(cx, move |cx| {
                 let a = Args::new("rewrite.add", &v);
-                let mut rule = rule_of(&a)?;
+                let mut rule = rule_of(&a, &local_reader(&cx.d))?;
                 rule.id = 0;
                 kage_rewrite::validate(&rule).map_err(|e| CallError::usage(format!("invalid rule: {e}")))?;
+                check_targets(&cx, &rule)?;
                 let raw = serde_json::to_string(&rule).map_err(|e| CallError::runtime(e.to_string()))?;
                 let id = {
                     let c = cx.d.state.conn();
@@ -666,6 +693,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     rule.note = n;
                 }
                 kage_rewrite::validate(&rule).map_err(|e| CallError::usage(format!("invalid rule: {e}")))?;
+                check_targets(&cx, &rule)?;
                 let raw = serde_json::to_string(&rule).map_err(|e| CallError::runtime(e.to_string()))?;
                 cx.d.state.conn().execute("UPDATE rewrite_rules SET rule=?, updated=? WHERE id=?", params![raw, now(), id]).map_err(db_err)?;
                 cx.d.rewrite_errors.forget(id);
@@ -702,7 +730,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("rewrite.test", Effect::Reads)
+        FnDesc::new("rewrite.test", Effect::Mutates)
             .doc("Dry-runs one rule (a stored --id, or an inline rule from the rewrite.add options) on a recorded exchange, enabled or not: what it would change and its trace. Nothing is sent or stored.")
             .arg("from", "string", "exchange id or handle")
             .returns("map")
@@ -718,7 +746,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     if v2.get("name").is_none() && v2.get("rule").is_none() {
                         v2["name"] = json!("test");
                     }
-                    rule_of(&Args::new("rewrite.test", &v2))?
+                    rule_of(&Args::new("rewrite.test", &v2), &local_reader(&cx.d))?
                 };
                 rule.enabled = true;
                 kage_rewrite::validate(&rule).map_err(|e| CallError::usage(format!("invalid rule: {e}")))?;
@@ -925,12 +953,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 mod tests {
     use super::*;
 
+    fn no_files(p: &str) -> Result<Vec<u8>, CallError> {
+        Err(CallError::not_found(p.to_owned()))
+    }
+
     #[test]
     fn shortcut_options_build_valid_rules() {
         let v = json!({"name": "x", "phase": "response", "host": "*.ex.com", "status": "2xx",
             "set_header": ["X-A: 1"], "del_header": "Content-Security-Policy",
             "replace": "foo(\\d)", "with": "bar$1", "in": "header:Set-Cookie"});
-        let r = rule_of(&Args::new("rewrite.add", &v)).unwrap();
+        let r = rule_of(&Args::new("rewrite.add", &v), &no_files).unwrap();
         assert!(kage_rewrite::validate(&r).is_ok(), "{r:?}");
         let acts = r.actions.as_ref().unwrap();
         assert_eq!(acts.len(), 3);
@@ -939,10 +971,11 @@ mod tests {
         assert_eq!(r.matchers.status, vec!["2xx"]);
 
         let bad = json!({"name": "x", "replace": "a", "in": "nowhere"});
-        assert!(rule_of(&Args::new("rewrite.add", &bad)).is_err());
+        assert!(rule_of(&Args::new("rewrite.add", &bad), &no_files).is_err());
         let none = json!({"name": "x"});
         assert!(
-            kage_rewrite::validate(&rule_of(&Args::new("rewrite.add", &none)).unwrap()).is_err()
+            kage_rewrite::validate(&rule_of(&Args::new("rewrite.add", &none), &no_files).unwrap())
+                .is_err()
         );
     }
 }

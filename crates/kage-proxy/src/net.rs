@@ -249,30 +249,42 @@ pub(crate) struct IdleIo<S> {
     inner: S,
     idle: Duration,
     last: tokio::time::Instant,
-    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// One timer per direction ([`READ`], [`WRITE`]): split halves each register their own
+    /// waker, so neither steals the other's wake-up.
+    timers: Option<[Pin<Box<tokio::time::Sleep>>; 2]>,
 }
+
+const READ: usize = 0;
+const WRITE: usize = 1;
 
 impl<S> IdleIo<S> {
     pub(crate) fn new(inner: S, idle: Duration) -> Self {
         let last = tokio::time::Instant::now();
-        let timer = (!idle.is_zero()).then(|| Box::pin(tokio::time::sleep_until(last + idle)));
+        let timers = (!idle.is_zero()).then(|| {
+            [
+                Box::pin(tokio::time::sleep_until(last + idle)),
+                Box::pin(tokio::time::sleep_until(last + idle)),
+            ]
+        });
         Self {
             inner,
             idle,
             last,
-            timer,
+            timers,
         }
     }
 
-    /// Ready with the timeout error once the stream sat idle for `idle`. The timer is re-armed
-    /// lazily when it fires before the deadline, so I/O never resets it.
-    fn poll_idle(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
-        let Some(timer) = self.timer.as_mut() else {
+    /// Ready with the timeout error once the stream sat idle for `idle`, on `side`'s timer.
+    /// The timer is re-armed lazily when it fires before the deadline, so I/O never resets it.
+    fn poll_idle(&mut self, side: usize, cx: &mut Context<'_>) -> Poll<io::Error> {
+        let (last, idle) = (self.last, self.idle);
+        let Some(timers) = self.timers.as_mut() else {
             return Poll::Pending;
         };
+        let timer = &mut timers[side];
         loop {
             ready!(timer.as_mut().poll(cx));
-            let deadline = self.last + self.idle;
+            let deadline = last + idle;
             if deadline <= tokio::time::Instant::now() {
                 return Poll::Ready(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -300,7 +312,7 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for IdleIo<S> {
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => this.poll_idle(cx).map(Err),
+            Poll::Pending => this.poll_idle(READ, cx).map(Err),
         }
     }
 }
@@ -320,14 +332,14 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for IdleIo<S> {
                 Poll::Ready(Ok(n))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => this.poll_idle(cx).map(Err),
+            Poll::Pending => this.poll_idle(WRITE, cx).map(Err),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match Pin::new(&mut this.inner).poll_flush(cx) {
-            Poll::Pending => this.poll_idle(cx).map(Err),
+            Poll::Pending => this.poll_idle(WRITE, cx).map(Err),
             ready => ready,
         }
     }
@@ -335,7 +347,7 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for IdleIo<S> {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match Pin::new(&mut this.inner).poll_shutdown(cx) {
-            Poll::Pending => this.poll_idle(cx).map(Err),
+            Poll::Pending => this.poll_idle(WRITE, cx).map(Err),
             ready => ready,
         }
     }
@@ -344,6 +356,28 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for IdleIo<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn split_idle_halves_each_time_out() {
+        // The peer never reads nor writes: a read and a write both stay pending.
+        let (a, _peer) = tokio::io::duplex(16);
+        let io = IdleIo::new(a, Duration::from_millis(200));
+        let (mut rd, mut wr) = tokio::io::split(io);
+        let read = tokio::spawn(async move {
+            let mut b = [0u8; 8];
+            tokio::io::AsyncReadExt::read(&mut rd, &mut b).await
+        });
+        let write = tokio::spawn(async move {
+            tokio::io::AsyncWriteExt::write_all(&mut wr, &[0u8; 1024]).await
+        });
+        let (r, w) = tokio::time::timeout(Duration::from_secs(1), async {
+            (read.await.unwrap(), write.await.unwrap())
+        })
+        .await
+        .expect("both halves time out");
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(w.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
 
     #[tokio::test]
     async fn system_udp4_resolver_returns_literal_ipv4() {

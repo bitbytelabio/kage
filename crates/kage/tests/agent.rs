@@ -64,6 +64,15 @@ fn exec_state_reference_and_budgets() {
     let out = p.kage("t", &["account", "nw", "x"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("account new"));
+    // Options inside the request map are checked too: a misspelled persona sends nothing.
+    let out = p.kage(
+        "t",
+        &["exec", "-e", r#"http.send(#{from: "x1", perona: "b"})"#],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("unknown argument `perona`"), "{err}");
+    assert!(err.contains("persona"), "did-you-mean: {err}");
 }
 
 #[test]
@@ -417,6 +426,34 @@ fn packs_links_share_and_read_only_projects() {
         code(&a, &["--project", "b", "daemon", "stop"]),
         4,
         "no daemon control across links"
+    );
+    assert_eq!(
+        code(
+            &a,
+            &[
+                "--project",
+                "b",
+                "call",
+                "history.show",
+                r#"{"id":"1-1","reveal":"true"}"#
+            ]
+        ),
+        4,
+        "a string reveal flag is still a reveal"
+    );
+    assert_eq!(
+        code(
+            &a,
+            &[
+                "--project",
+                "b",
+                "call",
+                "passkey.forge",
+                r#"{"rp_id":"a.t"}"#
+            ]
+        ),
+        4,
+        "signing is not a read"
     );
     a.ok("t", &["account", "new", "dave", "--password", "pw-dave"]);
     a.ok(

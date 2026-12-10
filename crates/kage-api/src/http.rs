@@ -40,6 +40,9 @@ pub struct ClientConfig {
     /// Bound of connecting and of each request.
     pub timeout: Duration,
     pub verify_certificates: bool,
+    /// Upstream TLS policy (extra CAs, client certificates); `verify_certificates` still
+    /// forces verification on. `None`: system roots, no client certificate.
+    pub tls_policy: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
 }
 
 impl Default for ClientConfig {
@@ -48,6 +51,7 @@ impl Default for ClientConfig {
             resolve: None,
             timeout: Duration::from_secs(30),
             verify_certificates: false,
+            tls_policy: None,
         }
     }
 }
@@ -127,6 +131,16 @@ impl Connection {
         let port = u.port_or_known_default().unwrap_or(80);
         let tls = u.scheme() == "https";
         let verify = cfg.verify_certificates;
+        let policy = match &cfg.tls_policy {
+            Some(p) => p.or_verify(verify),
+            None if verify => kage_engine::UpstreamTlsPolicy::new(true, Vec::new(), Vec::new()),
+            None => kage_engine::UpstreamTlsPolicy::insecure(),
+        };
+        let target = if bare.contains(':') {
+            format!("[{bare}]:{port}")
+        } else {
+            format!("{bare}:{port}")
+        };
         let connect = async {
             let addrs: Vec<SocketAddr> = match &cfg.resolve {
                 Some(resolve) => resolve(bare.clone(), port).await?,
@@ -139,7 +153,7 @@ impl Connection {
                 return Err(format!("no addresses for {bare}"));
             }
             if version == Version::Http3 {
-                return h3_connect(addrs, &bare, verify, cfg.timeout).await;
+                return h3_connect(addrs, &bare, &target, &policy, cfg.timeout).await;
             }
             let tcp = TcpStream::connect(&addrs[..])
                 .await
@@ -152,7 +166,8 @@ impl Connection {
                 Version::Http2 => vec![b"h2".to_vec()],
                 Version::Http1 | Version::Http3 => vec![b"http/1.1".to_vec()],
             };
-            let tls_cfg = kage_engine::build_upstream_tls_config(!verify, alpn)
+            let tls_cfg = policy
+                .client_config(&target, alpn)
                 .map_err(|e| format!("TLS config: {e}"))?;
             let name = kage_engine::server_name_for_upstream("", &bare)
                 .map_err(|e| format!("TLS server name {bare}: {e}"))?;
@@ -346,10 +361,12 @@ where
 async fn h3_connect(
     addrs: Vec<SocketAddr>,
     host: &str,
-    verify: bool,
+    target: &str,
+    policy: &kage_engine::UpstreamTlsPolicy,
     timeout: Duration,
 ) -> Result<Sender, String> {
-    let crypto = kage_quic::quic::rustls_client_crypto(!verify, vec![b"h3".to_vec()]);
+    let crypto =
+        kage_engine::quic_crypto(policy, target).map_err(|e| format!("QUIC TLS config: {e}"))?;
     let conn = kage_quic::quic::dial(kage_quic::quic::DialOptions::new(
         addrs, host, crypto, timeout,
     ))

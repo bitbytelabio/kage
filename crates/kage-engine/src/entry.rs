@@ -15,14 +15,15 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::watch;
 use tracing::debug;
 
 use crate::addon::Addon;
 use crate::ca::SelfSignCa;
 use crate::connection::{ClientConn, ConnContext, ServerConn, TunnelDial};
 use crate::detect::{
-    DEFAULT_STREAM_LARGE_BODIES, DIRECT_REQUEST_BODY, is_tls, is_websocket_plain, proto_string,
+    DEFAULT_STREAM_LARGE_BODIES, DIRECT_REQUEST_BODY, HelloScan, MAX_HELLO_RECORDS, is_tls,
+    is_websocket_plain, proto_string, scan_client_hello,
 };
 use crate::error::ProxyError;
 use crate::flow::{Flow, FlowDoneGuard, FlowRequest, FlowResponse, Headers};
@@ -62,7 +63,8 @@ pub struct ProxyOptions {
     /// Optional static upstream proxy URL (ignored if `set_upstream_proxy` is set).
     pub upstream: Option<String>,
     /// Asked where every upstream connection may go before dialing; `None` dials directly.
-    /// See `ProxyError::Blocked` for refusals; a pinned route applies to direct dials only.
+    /// See `ProxyError::Blocked` for refusals; a pinned route also applies through an upstream
+    /// proxy (the proxy is asked for each pinned IP, never the name).
     pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
     /// When requests of HTTP/1 and HTTP/2 clients go upstream over HTTP/3.
     pub upstream_h3: crate::UpstreamH3,
@@ -601,7 +603,8 @@ async fn handle_client_connection(core: Arc<ProxyCore>, stream: TcpStream, remot
     if core.invisible.load(Ordering::Relaxed)
         && let Some(sni) = peek_tls_sni(&stream).await
     {
-        serve_invisible_tls(core, stream, remote, local, sni).await;
+        let port = original_dst_port(&stream, local).unwrap_or(443);
+        serve_invisible_tls(core, stream, remote, local, sni, port).await;
         return;
     }
     let client_conn = Arc::new(ClientConn::new(Some(remote)));
@@ -615,7 +618,7 @@ async fn handle_client_connection(core: Arc<ProxyCore>, stream: TcpStream, remot
         client: client_conn,
     });
 
-    let transport = UpstreamTransport::PlainHttp(Arc::new(AsyncMutex::new(None)));
+    let transport = UpstreamTransport::PlainHttp(Arc::default());
     let core_srv = Arc::clone(&core);
     let ctx_srv = Arc::clone(&conn_ctx);
     let guard_srv = Arc::clone(&disconnect_guard);
@@ -649,10 +652,11 @@ async fn handle_client_connection(core: Arc<ProxyCore>, stream: TcpStream, remot
 }
 
 /// How long invisible mode waits for a client's first TLS record.
-const PEEK_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const PEEK_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The SNI of a client that starts with a TLS ClientHello (`Some(None)`: TLS without SNI),
-/// peeked without consuming; `None` for anything else.
+/// peeked without consuming (a hello spanning several records included, up to
+/// [`MAX_HELLO_RECORDS`]); `None` for anything else.
 async fn peek_tls_sni(stream: &TcpStream) -> Option<Option<String>> {
     let mut buf = vec![0u8; 5 + 16 * 1024];
     let deadline = tokio::time::Instant::now() + PEEK_HELLO_TIMEOUT;
@@ -661,37 +665,68 @@ async fn peek_tls_sni(stream: &TcpStream) -> Option<Option<String>> {
             .await
             .ok()?
             .ok()?;
-        if n == 0 || buf[0] != 0x16 {
+        if n == 0 {
             return None;
         }
-        if n >= 5 {
-            let len = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
-            if n >= 5 + len {
-                return Some(crate::detect::sni_alpn(&buf[5..5 + len]).0);
+        match scan_client_hello(&buf[..n]) {
+            HelloScan::NotTls => return None,
+            HelloScan::Hello(msg) => return Some(crate::detect::sni_alpn(&msg).0),
+            HelloScan::Incomplete if n == buf.len() => {
+                if buf.len() >= MAX_HELLO_RECORDS {
+                    return None;
+                }
+                buf.resize((buf.len() * 2).min(MAX_HELLO_RECORDS), 0);
+                continue;
             }
+            HelloScan::Incomplete => {}
         }
         if tokio::time::Instant::now() >= deadline {
             return None;
         }
-        // `peek` returns at once while bytes are buffered; wait for the rest of the record.
+        // `peek` returns at once while bytes are buffered; wait for the rest of the hello.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
 
-/// Invisible TLS on the main port: the client reached kage instead of `sni:443` (DNS or hosts
-/// override), so the connection is intercepted as a CONNECT to its SNI would be.
+/// The port a NAT redirect (iptables `REDIRECT`) sent this connection to, when it differs from
+/// where it arrived; `None` without one (and off Linux).
+#[cfg(target_os = "linux")]
+fn original_dst_port(stream: &TcpStream, local: Option<SocketAddr>) -> Option<u16> {
+    let sa = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::OriginalDst).ok()?;
+    let ip = std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+    let orig = SocketAddr::from((ip, u16::from_be(sa.sin_port)));
+    let here = local.map(|l| SocketAddr::new(l.ip().to_canonical(), l.port()));
+    (orig.port() != 0 && Some(orig) != here).then_some(orig.port())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn original_dst_port(_stream: &TcpStream, _local: Option<SocketAddr>) -> Option<u16> {
+    None
+}
+
+/// Whether a dial to `peer` came back to the listener at `local` (a redirect loop).
+fn is_self_addr(peer: SocketAddr, local: SocketAddr) -> bool {
+    // A dual-stack listener sees IPv4 clients as IPv4-mapped IPv6.
+    let (p, l) = (peer.ip().to_canonical(), local.ip().to_canonical());
+    peer.port() == local.port() && (p == l || p.is_loopback() || p.is_unspecified())
+}
+
+/// Invisible TLS on the main port: the client reached kage instead of `sni:port` (DNS or hosts
+/// override, or a NAT redirect from `port`), so the connection is intercepted as a CONNECT to
+/// its SNI would be.
 async fn serve_invisible_tls(
     core: Arc<ProxyCore>,
     stream: TcpStream,
     remote: SocketAddr,
     local: Option<SocketAddr>,
     sni: Option<String>,
+    port: u16,
 ) {
     let Some(sni) = sni.filter(|s| !s.is_empty()) else {
         debug!("invisible TLS client sent no SNI; closing");
         return;
     };
-    let authority = crate::detect::join_host_port(&sni, "443");
+    let authority = kage_scope::join_host_port(&sni, &port.to_string());
     let up_info = UpstreamRequestInfo {
         method: "CONNECT".to_owned(),
         host: authority.clone(),
@@ -707,7 +742,12 @@ async fn serve_invisible_tls(
             return;
         }
     };
-    if proxy_url.is_none() && local.is_some() && upstream.peer_addr_opt() == local {
+    if proxy_url.is_none()
+        && upstream
+            .peer_addr_opt()
+            .zip(local)
+            .is_some_and(|(peer, local)| is_self_addr(peer, local))
+    {
         debug!("invisible TLS {authority} resolves to the proxy itself; closing");
         return;
     }
@@ -931,7 +971,7 @@ async fn handle_connect(
     // Dial-first CONNECT for both passthrough and MITM.
     let target_addr = match crate::detect::split_host_port(&authority) {
         (_, Some(_)) => authority.clone(),
-        (host, None) => crate::detect::join_host_port(host, "443"),
+        (host, None) => kage_scope::join_host_port(host, "443"),
     };
     let up_info = UpstreamRequestInfo {
         method: "CONNECT".to_owned(),
@@ -1152,6 +1192,17 @@ async fn handle_connect(
 #[cfg(test)]
 mod tunnel_tests {
     use super::*;
+
+    #[test]
+    fn a_dial_back_to_the_listener_is_a_loop() {
+        let local: SocketAddr = "192.168.1.5:8080".parse().unwrap();
+        assert!(is_self_addr("127.0.0.1:8080".parse().unwrap(), local));
+        assert!(is_self_addr("192.168.1.5:8080".parse().unwrap(), local));
+        assert!(!is_self_addr("192.168.1.9:8080".parse().unwrap(), local));
+        assert!(!is_self_addr("127.0.0.1:443".parse().unwrap(), local));
+        let mapped: SocketAddr = "[::ffff:192.168.1.5]:443".parse().unwrap();
+        assert!(is_self_addr("192.168.1.5:443".parse().unwrap(), mapped));
+    }
 
     #[test]
     fn http1_detection_rejects_other_line_protocols() {

@@ -1,0 +1,72 @@
+# Design decisions
+
+Decided items. Audits: do not re-raise them unless the decision itself changes.
+
+## DR-1 Capture proxy is transparent
+
+Status: decided
+
+The capture proxy is not gated by `scope.enforce`. `TrafficOptions.scope_gate` stays `None` for the
+daemon proxy. That covers every proxied client: the user's browser, kage browser-profile
+sub-resources, redirects and XHR, SOCKS5, WireGuard, transparent, DNS and invisible listeners, and
+navigations done through `browser.eval` / `browser.cdp`.
+
+Reason: `ScopeGate::route` sees only `host:port`, with no session or flow context. Gating it would
+block the operator's own traffic.
+
+Enforcement covers agent-originated egress only:
+
+- `http.send` and every send path;
+- jobs (intruder, scan, crawl, sequencer, authz, script);
+- persona macros, `grpc.*`, `graphql.*`;
+- the `browser.open` URL and crawl page loads;
+- the URL in an `icpt.fwd` edit;
+- `rewrite.add` `map_remote` / `set_target` targets;
+- `ws.send` (the socket's URL);
+- the OAST server (DR-2).
+
+Audits: do not re-raise.
+
+## DR-2 OAST server
+
+Status: decided
+
+The OAST server is operator infrastructure: it never has to be in scope. With enforcement on, it is
+refused only when it resolves to a non-public address that is not in scope.
+
+The public ProjectDiscovery pool (`oast.pro`, `oast.live`, `oast.site`, `oast.online`, `oast.fun`,
+`oast.me`) is opt-in via `oast.allow_public=true`. A configured `oast.server` (self-hosted) is used
+exclusively; there is no fallback to the public pool.
+
+Audits: do not re-raise.
+
+## DR-3 Host file confinement
+
+Status: decided
+
+Files named by the user or agent (`map_local`, `issue.report --out`, intruder `file:` payloads,
+`grpc.describe` / `grpc.decode` descriptor sets, the `graphql.recover` wordlist) must be regular
+files, opened `O_NOFOLLOW` and read bounded, inside the project root:
+
+- the parent of `kage-data/`;
+- when the data dir is not named `kage-data`, the data dir itself.
+
+Always refused: kage internals, i.e. the data dir's `_*` entries and `kage.toml`, the user kage dir
+and the user CA dir.
+
+Reason: every session, including agent sessions, may name files; the project directory is the only
+place they need.
+
+Audits: do not re-raise.
+
+## DR-4 Legacy standalone verbs
+
+Status: decided
+
+`kage grpc|graphql|har|intruder` as standalone verbs were removed. Use the daemon functions instead:
+`grpc.*`, `graphql.*` (reached as `kage grpc …` / `kage graphql …`), `kage export har` /
+`kage import har`, and `kage job start intruder`.
+
+Reason: one implementation per feature, with scope enforcement, budgets and audit applied.
+
+Audits: do not re-raise.

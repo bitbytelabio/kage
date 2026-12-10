@@ -515,7 +515,7 @@ fn builtin_active_checks_find_injections_with_cwe() {
     assert!(rows(&p.ok("t", &["audit", "ls", "--fn", "issue.ls"])).is_empty());
 
     // The findings export as SARIF with CWE tags.
-    let out = p.root.join("findings.sarif");
+    let out = p.root.join("proj/findings.sarif");
     let rep = p.json(
         "t",
         &[

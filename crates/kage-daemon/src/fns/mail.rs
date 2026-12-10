@@ -312,7 +312,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 }
                 "oast" => {
                     let t = super::expand::token(&cx).await;
-                    let (nonce, domain) = cx.d.oast.probe(&a.str_or("label", ""), &cx.s.id, "mail", t).await?;
+                    let (nonce, domain) = cx.d.oast.probe(&cx, &a.str_or("label", ""), "mail", t).await?;
                     (format!("{local}@{domain}"), nonce)
                 }
                 o => return Err(CallError::usage(format!("provider must be fumi or oast, got {o:?}"))),
@@ -359,14 +359,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("mail.ls", &v);
             let limit = usize::try_from(a.i64_or("limit", 50)?.clamp(1, 1000)).unwrap_or(50);
             if a.bool("all")? {
-                let _ = fetch_fumi(&cx.d).await;
+                // A read-only session sees what is stored; fetching would write.
+                if !cx.s.ro {
+                    let _ = fetch_fumi(&cx.d).await;
+                }
                 return Ok(json!({"items": messages(&cx.d, "all", a.i64_or("after", 0)?, limit)?}));
             }
             match a.str("box") {
                 None => Ok(json!({"items": boxes(&cx.d)?})),
                 Some(b) => {
                     let (id, _) = box_of(&b)?;
-                    let _ = poll_box(&cx, &id).await;
+                    if !cx.s.ro {
+                        let _ = poll_box(&cx, &id).await;
+                    }
                     Ok(json!({"items": messages(&cx.d, &id, a.i64_or("after", 0)?, limit)?}))
                 }
             }
@@ -417,13 +422,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             };
             let deadline = Instant::now() + Duration::from_secs(u64::try_from(a.i64_or("timeout", 50)?.clamp(0, 55)).unwrap_or(50));
             loop {
-                let _ = poll_box(&cx, &id).await;
+                if !cx.s.ro {
+                    let _ = poll_box(&cx, &id).await;
+                }
                 let found = messages(&cx.d, &id, after, 500)?.into_iter().find(|m| {
                     from_re.as_ref().is_none_or(|r| r.is_match(m["from"].as_str().unwrap_or_default()))
                         && subj_re.as_ref().is_none_or(|r| r.is_match(m["subject"].as_str().unwrap_or_default()))
                 });
                 if let Some(m) = found {
-                    cx.d.state.kv_set(&seen_key, &m["id"].as_i64().unwrap_or(0).to_string())?;
+                    if !cx.s.ro {
+                        cx.d.state.kv_set(&seen_key, &m["id"].as_i64().unwrap_or(0).to_string())?;
+                    }
                     return Ok(m);
                 }
                 if Instant::now() >= deadline {

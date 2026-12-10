@@ -290,3 +290,34 @@ fn eddsa_signatures_verify() {
     );
     std::fs::remove_dir_all(d).expect("cleanup");
 }
+
+#[test]
+fn a_stale_record_never_rolls_the_counter_back() {
+    let (d, v) = vault("stale");
+    let stale = v
+        .passkey_new(&NewPasskey {
+            account: "alice".into(),
+            rp_id: "t.com".into(),
+            alg: Alg::EdDsa,
+            ..NewPasskey::default()
+        })
+        .expect("new passkey");
+    let start = stale.sign_count.expect("a counted credential");
+    let sign = || {
+        v.passkey_sign(
+            &stale,
+            &Ceremony {
+                origin: "https://t.com".into(),
+                challenge: b"chal".to_vec(),
+                ..Ceremony::default()
+            },
+        )
+        .expect("sign")
+    };
+    let (first, _) = sign();
+    let (second, after) = sign();
+    assert_eq!(first["signCount"], start + 1);
+    assert_eq!(second["signCount"], start + 2, "the second sign counts on");
+    assert_eq!(after.sign_count, Some(start + 2));
+    std::fs::remove_dir_all(d).expect("cleanup");
+}

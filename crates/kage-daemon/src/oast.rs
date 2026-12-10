@@ -4,23 +4,30 @@
 use std::sync::Arc;
 
 use kage_oast::{
-    Config as OastCfg, Endpoint, Interaction, Session, SessionState, is_known_public_server,
+    Config as OastCfg, Endpoint, Interaction, PUBLIC_POOL, Session, SessionState,
+    is_known_public_server,
 };
 use kage_script::CallError;
 use rusqlite::params;
 use serde_json::{Value, json};
 
 use crate::config::ConfigFile;
+use crate::daemon::Cx;
 use crate::state::{StateDb, db_err};
 use crate::util::now;
 
 /// Probes stay polled for this long after their creation.
 pub(crate) const PROBE_TTL: i64 = 24 * 3600;
 
+/// Vault label (kind `tool`) of the persisted session: it holds the session's private key.
+const SAVED: &str = "oast.session";
+
 pub(crate) struct Oast {
-    session: tokio::sync::Mutex<Option<Arc<Session>>>,
+    /// The registered session and the server it is on.
+    session: tokio::sync::Mutex<Option<(String, Arc<Session>)>>,
     state: Arc<StateDb>,
     config: Arc<ConfigFile>,
+    vault: Arc<kage_vault::Vault>,
 }
 
 /// A stored hit.
@@ -61,71 +68,197 @@ fn oast_err(e: kage_oast::Error) -> CallError {
 }
 
 impl Oast {
-    pub(crate) fn new(state: Arc<StateDb>, config: Arc<ConfigFile>) -> Self {
+    pub(crate) fn new(
+        state: Arc<StateDb>,
+        config: Arc<ConfigFile>,
+        vault: Arc<kage_vault::Vault>,
+    ) -> Self {
         Self {
             session: tokio::sync::Mutex::new(None),
             state,
             config,
+            vault,
         }
     }
 
-    fn cfg(&self, token: Option<String>) -> Result<OastCfg, CallError> {
+    /// The servers to use, in order. A configured `oast.server` (self-hosted, preferred) is
+    /// used exclusively, with the token. Without one, `oast.allow_public` opts in to the public
+    /// pool, never sent the token (it belongs to a self-hosted server). DR-2.
+    fn candidates(&self, token: Option<String>) -> Result<Vec<OastCfg>, CallError> {
         let c = self.config.get().oast;
-        if c.server.trim().is_empty() {
-            return Err(CallError::new("oast_unconfigured", "no Interactsh server configured", 2)
-                .with_hint("kage call config.set '{\"key\":\"oast.server\",\"value\":\"oast.example.com\"}' (or KAGE_OAST_SERVER); token: kage secret set oast.token TOKEN"));
+        if !c.server.trim().is_empty() {
+            let ep = Endpoint::parse(&c.server).map_err(oast_err)?;
+            if is_known_public_server(&ep.host) && !c.allow_public {
+                return Err(CallError::new(
+                    "oast_public",
+                    format!(
+                        "{} is a public Interactsh server: its operator sees every callback",
+                        ep.host
+                    ),
+                    2,
+                )
+                .with_hint("self-host one, or set oast.allow_public=true"));
+            }
+            let mut cfg = OastCfg::new(c.server);
+            cfg.token = token;
+            return Ok(vec![cfg]);
         }
-        let ep = Endpoint::parse(&c.server).map_err(oast_err)?;
-        if is_known_public_server(&ep.host) && !c.allow_public {
-            return Err(CallError::new(
-                "oast_public",
-                format!(
-                    "{} is a public Interactsh server: its operator sees every callback",
-                    ep.host
-                ),
-                2,
-            )
-            .with_hint("self-host one, or set oast.allow_public=true"));
+        if c.allow_public {
+            return Ok(PUBLIC_POOL.iter().map(|h| OastCfg::new(*h)).collect());
         }
-        let mut cfg = OastCfg::new(c.server);
-        cfg.token = token;
-        Ok(cfg)
+        Err(CallError::new("oast_unconfigured", "no Interactsh server configured", 2)
+            .with_hint(format!(
+                "set oast.server to a self-hosted Interactsh (preferred), or opt in to the public pool ({}) with oast.allow_public=true; token: kage secret set oast.token TOKEN",
+                PUBLIC_POOL.join(", ")
+            )))
     }
 
-    /// The registered session (restored from state, else registered now).
-    pub(crate) async fn session(&self, token: Option<String>) -> Result<Arc<Session>, CallError> {
-        let mut g = self.session.lock().await;
-        if let Some(s) = g.as_ref() {
-            return Ok(Arc::clone(s));
-        }
-        let cfg = self.cfg(token)?;
-        if let Some(saved) = self.state.kv_get("oast.session")
-            && let Ok(v) = serde_json::from_str::<Value>(&saved)
-            && v["server"].as_str() == Some(cfg.server.as_str())
-        {
-            let st = SessionState {
-                correlation_id: v["correlation_id"].as_str().unwrap_or_default().to_owned(),
-                secret_key: v["secret_key"].as_str().unwrap_or_default().to_owned(),
-                private_key_der: hex::decode(v["private_key_der"].as_str().unwrap_or_default())
-                    .unwrap_or_default(),
+    /// The servers a cached or saved session may still be used on.
+    fn valid_servers(&self) -> Vec<String> {
+        self.candidates(None)
+            .map(|cs| cs.into_iter().map(|c| c.server).collect())
+            .unwrap_or_default()
+    }
+
+    /// The saved session: `(server, state)`. A session left in `state.sqlite` by an older kaged
+    /// moves to the vault first.
+    async fn load_saved(&self) -> Option<(String, SessionState)> {
+        let (vault, state) = (Arc::clone(&self.vault), Arc::clone(&self.state));
+        tokio::task::spawn_blocking(move || {
+            let raw = match vault.secret_get(None, Some("tool"), SAVED) {
+                Ok((_, bytes)) => String::from_utf8(bytes).ok()?,
+                Err(_) => {
+                    let old = state.kv_get(SAVED)?;
+                    let server = serde_json::from_str::<Value>(&old).ok()?["server"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    vault
+                        .secret_set(
+                            None,
+                            "tool",
+                            SAVED,
+                            old.as_bytes(),
+                            &json!({"server": server}),
+                        )
+                        .ok()?;
+                    state.kv_del(SAVED).ok()?;
+                    old
+                }
             };
-            if let Ok(s) = Session::restore(&cfg, st) {
-                // The server may have forgotten us (restart, expiry): register again.
-                let _ = s.register_again().await;
-                let s = Arc::new(s);
-                *g = Some(Arc::clone(&s));
-                return Ok(s);
+            let v: Value = serde_json::from_str(&raw).ok()?;
+            let st = SessionState {
+                correlation_id: v["correlation_id"].as_str()?.to_owned(),
+                secret_key: v["secret_key"].as_str()?.to_owned(),
+                private_key_der: hex::decode(v["private_key_der"].as_str()?).ok()?,
+            };
+            Some((v["server"].as_str()?.to_owned(), st))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Persists the session in the vault (its private key never lands in `state.sqlite`).
+    async fn save(&self, server: &str, s: &Session) {
+        let Ok(st) = s.state() else { return };
+        let raw = json!({"server": server, "correlation_id": st.correlation_id, "secret_key": st.secret_key, "private_key_der": hex::encode(&st.private_key_der)}).to_string();
+        let vault = Arc::clone(&self.vault);
+        let meta = json!({"server": server});
+        let res = tokio::task::spawn_blocking(move || {
+            vault.secret_set(None, "tool", SAVED, raw.as_bytes(), &meta)
+        })
+        .await;
+        if !matches!(res, Ok(Ok(_))) {
+            tracing::warn!("oast: the session could not be saved; it will not survive a restart");
+        }
+    }
+
+    /// Restores the saved session when its server is still a candidate.
+    async fn restore(&self, cands: &[OastCfg]) -> Option<(String, Session)> {
+        let (server, st) = self.load_saved().await?;
+        let cfg = cands.iter().find(|c| c.server == server)?;
+        let s = Session::restore(cfg, st).ok()?;
+        // The server may have forgotten us (restart, expiry): register again.
+        let _ = s.register_again().await;
+        Some((server, s))
+    }
+
+    /// The registered session: the cached one, else the saved one, else a new registration
+    /// on the first candidate that accepts. With `gate`, every server is first checked as
+    /// infrastructure under the session's egress enforcement (DR-2): a refused candidate is
+    /// skipped; a refused cached server is an error.
+    pub(crate) async fn session(
+        &self,
+        token: Option<String>,
+        gate: Option<&Cx>,
+    ) -> Result<Arc<Session>, CallError> {
+        let cands = self.candidates(token)?;
+        let check = async |server: &str| -> Result<(), CallError> {
+            match gate {
+                Some(cx) => {
+                    let ep = Endpoint::parse(server).map_err(oast_err)?;
+                    crate::egress::check_infra(cx, ep.base.as_str()).await
+                }
+                None => Ok(()),
+            }
+        };
+        let mut g = self.session.lock().await;
+        if let Some((server, s)) = g.as_ref() {
+            if cands.iter().any(|c| &c.server == server) {
+                check(server).await?;
+                return Ok(Arc::clone(s));
+            }
+            // The configuration moved on (e.g. a self-hosted server replaced the pool).
+            *g = None;
+        }
+        if let Some((server, s)) = self.restore(&cands).await
+            && check(&server).await.is_ok()
+        {
+            let s = Arc::new(s);
+            *g = Some((server, Arc::clone(&s)));
+            return Ok(s);
+        }
+        let single = cands.len() == 1;
+        let mut last: Option<CallError> = None;
+        for cfg in &cands {
+            if let Err(e) = check(&cfg.server).await {
+                last = Some(e);
+                continue;
+            }
+            match Session::register(cfg).await {
+                Ok(s) => {
+                    self.save(&cfg.server, &s).await;
+                    let s = Arc::new(s);
+                    *g = Some((cfg.server.clone(), Arc::clone(&s)));
+                    return Ok(s);
+                }
+                Err(e) => last = Some(oast_err(e)),
             }
         }
-        let s = Session::register(&cfg).await.map_err(oast_err)?;
-        let st = s.state().map_err(oast_err)?;
-        self.state.kv_set(
-            "oast.session",
-            &json!({"server": cfg.server, "correlation_id": st.correlation_id, "secret_key": st.secret_key, "private_key_der": hex::encode(&st.private_key_der)}).to_string(),
-        )?;
-        let s = Arc::new(s);
-        *g = Some(Arc::clone(&s));
-        Ok(s)
+        let last = last.unwrap_or_else(|| CallError::runtime("oast: no server to try"));
+        if single {
+            return Err(last);
+        }
+        Err(CallError::runtime(format!(
+            "oast: no server accepted registration: {}",
+            last.message
+        )))
+    }
+
+    /// Restores the saved session without registering a new one (the poll loop after a
+    /// restart); `false` when nothing valid is saved.
+    pub(crate) async fn resume(&self, token: Option<String>) -> Result<bool, CallError> {
+        let cands = self.candidates(token)?;
+        let mut g = self.session.lock().await;
+        if g.is_some() {
+            return Ok(true);
+        }
+        let Some((server, s)) = self.restore(&cands).await else {
+            return Ok(false);
+        };
+        *g = Some((server, Arc::new(s)));
+        Ok(true)
     }
 
     /// Whether a session is registered (polling needs one).
@@ -133,15 +266,25 @@ impl Oast {
         self.session.lock().await.is_some()
     }
 
-    /// A new probe; `purpose` is `probe` or `mail`.
+    /// A new probe for `cx`'s session; `purpose` is `probe` or `mail`.
     pub(crate) async fn probe(
         &self,
+        cx: &Cx,
         label: &str,
-        session: &str,
         purpose: &str,
         token: Option<String>,
     ) -> Result<(String, String), CallError> {
-        let s = self.session(token).await?;
+        let s = self.session(token, Some(cx)).await?;
+        self.record_probe(&s, label, &cx.s.id, purpose)
+    }
+
+    fn record_probe(
+        &self,
+        s: &Session,
+        label: &str,
+        session: &str,
+        purpose: &str,
+    ) -> Result<(String, String), CallError> {
         let p = s.next_probe().map_err(oast_err)?;
         self.state
             .conn()
@@ -171,9 +314,17 @@ impl Oast {
         &self,
         correlate: impl Fn(&str) -> String,
     ) -> Result<Vec<Hit>, CallError> {
-        let s = match self.session.lock().await.as_ref() {
-            Some(s) => Arc::clone(s),
-            None => return Ok(Vec::new()),
+        let s = {
+            let mut g = self.session.lock().await;
+            match g.as_ref() {
+                Some((server, s)) if self.valid_servers().contains(server) => Arc::clone(s),
+                // A session on a server the configuration no longer names is dropped.
+                Some(_) => {
+                    *g = None;
+                    return Ok(Vec::new());
+                }
+                None => return Ok(Vec::new()),
+            }
         };
         let batch = s.poll().await.map_err(oast_err)?;
         let mut out = Vec::new();
@@ -283,5 +434,132 @@ impl Oast {
             })
             .map_err(db_err)?;
         rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kage_oast::mock::MockServer;
+
+    use super::*;
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        state: Arc<StateDb>,
+        config: Arc<ConfigFile>,
+        vault: Arc<kage_vault::Vault>,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("kage-oast-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            Self {
+                state: Arc::new(StateDb::open(&dir.join("state.sqlite")).expect("state")),
+                config: Arc::new(ConfigFile::load(dir.join("kage.toml"))),
+                vault: Arc::new(kage_vault::Vault::open(&dir.join("_vault")).expect("vault")),
+                dir,
+            }
+        }
+
+        fn oast(&self) -> Oast {
+            Oast::new(
+                Arc::clone(&self.state),
+                Arc::clone(&self.config),
+                Arc::clone(&self.vault),
+            )
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_daemon_resumes_and_receives_hits() {
+        let mock = MockServer::start(None).await.expect("mock");
+        let f = Fixture::new("resume");
+        f.config.set("oast.server", &mock.url()).expect("server");
+        let (nonce, domain) = {
+            let o = f.oast();
+            let s = o.session(None, None).await.expect("register");
+            o.record_probe(&s, "l", "sess", "probe").expect("probe")
+        };
+        assert!(
+            f.state.kv_get(SAVED).is_none(),
+            "the key is kept in the vault only"
+        );
+
+        let o = f.oast();
+        assert!(!o.active().await);
+        assert!(
+            o.resume(None).await.expect("resume"),
+            "the saved session resumes"
+        );
+        let unique = domain.split('.').next().expect("label");
+        assert!(
+            mock.push_interaction(unique, "dns", ""),
+            "the mock knows the session"
+        );
+        let hits = o.poll(|_| String::new()).await.expect("poll");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].nonce, nonce);
+
+        // Another server: the session on the old one is dropped.
+        f.config
+            .set("oast.server", "http://127.0.0.1:9")
+            .expect("server");
+        assert!(o.poll(|_| String::new()).await.expect("poll").is_empty());
+        assert!(!o.active().await);
+    }
+
+    #[tokio::test]
+    async fn a_session_left_in_state_moves_to_the_vault() {
+        let mock = MockServer::start(None).await.expect("mock");
+        let f = Fixture::new("migrate");
+        f.config.set("oast.server", &mock.url()).expect("server");
+        let s = Session::register(&OastCfg::new(mock.url()))
+            .await
+            .expect("register");
+        let st = s.state().expect("state");
+        f.state
+            .kv_set(
+                SAVED,
+                &json!({"server": mock.url(), "correlation_id": st.correlation_id, "secret_key": st.secret_key, "private_key_der": hex::encode(&st.private_key_der)}).to_string(),
+            )
+            .expect("kv");
+        let o = f.oast();
+        assert!(o.resume(None).await.expect("resume"));
+        assert!(f.state.kv_get(SAVED).is_none());
+        assert!(f.vault.secret_get(None, Some("tool"), SAVED).is_ok());
+    }
+
+    #[test]
+    fn candidates_prefer_the_configured_server() {
+        let f = Fixture::new("cands");
+        let o = f.oast();
+        let err = o.candidates(None).map(drop).expect_err("unconfigured");
+        assert_eq!(err.code, "oast_unconfigured");
+        assert!(err.hint.contains("oast.pro"), "{}", err.hint);
+
+        f.config.set("oast.allow_public", "true").expect("opt in");
+        let pool = o.candidates(Some("tok".into())).expect("pool");
+        assert_eq!(pool.len(), 6);
+        assert_eq!(pool[0].server, "oast.pro");
+        assert!(
+            pool.iter().all(|c| c.token.is_none()),
+            "no token to the public pool"
+        );
+
+        f.config
+            .set("oast.server", "oast.example.com")
+            .expect("server");
+        let one = o.candidates(Some("tok".into())).expect("self-hosted");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].server, "oast.example.com");
+        assert_eq!(one[0].token.as_deref(), Some("tok"));
     }
 }

@@ -79,10 +79,10 @@ pub async fn connect_fingerprinted_tls(
     io: crate::BoxUpstreamIo,
     fp: &ClientFingerprint,
     host: &str,
-    ssl_insecure: bool,
+    policy: &crate::UpstreamTlsPolicy,
 ) -> Result<(crate::BoxUpstreamIo, Option<Vec<u8>>), crate::ProxyError> {
     let (spec, _) = tcp_side(fp)?;
-    let tls = super::tls::connect(io, &spec, host, &spec.alpn, ssl_insecure).await?;
+    let tls = super::tls::connect(io, &spec, host, &spec.alpn, policy).await?;
     let alpn = tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
     Ok((Box::new(tls), alpn))
 }
@@ -164,15 +164,18 @@ pub async fn fingerprinted_h2_send(
 
 /// Sends `req` over HTTP/3 to the first reachable of `addrs` with `fp`'s QUIC fingerprint: its
 /// own QUIC capture, else the QUIC side of the profile matching its TCP hello, else a plain
-/// (rustls) client. Reads at most `max_response` body bytes. Returns the response head, the
-/// body, whether it was cut, and the QUIC JA4 presented (empty for the plain client).
+/// (rustls) client, which is also what a `target` (`host:port`) needing a client certificate
+/// gets. Reads at most `max_response` body bytes. Returns the response head, the body, whether
+/// it was cut, and the QUIC JA4 presented (empty for the plain client).
+#[allow(clippy::too_many_arguments)]
 pub async fn fingerprinted_h3_send(
     fp: &ClientFingerprint,
     addrs: Vec<SocketAddr>,
     host: &str,
+    target: &str,
     req: http::Request<bytes::Bytes>,
     max_response: usize,
-    ssl_insecure: bool,
+    policy: &crate::UpstreamTlsPolicy,
     timeout: Duration,
 ) -> Result<(http::response::Parts, Vec<u8>, bool, String), crate::ProxyError> {
     use http_body_util::BodyExt as _;
@@ -180,6 +183,8 @@ pub async fn fingerprinted_h3_send(
     use kage_quic::quic;
 
     let mirror = match (fp.quic.as_ref(), quic_hello(fp)) {
+        // The mirroring stack presents no client certificate.
+        _ if policy.client_cert(target).is_some() => None,
         (Some(q), Some(hello)) => {
             let parsed: Option<(super::quicspec::QuicSpec, Option<ClientSpec>)> =
                 serde_json::from_str::<serde_json::Value>(&q.spec)
@@ -206,7 +211,7 @@ pub async fn fingerprinted_h3_send(
     let (opts, h3_spec, ja4) = match mirror {
         Some((hello, spec, h3)) => {
             let ja4 = hello.ja4_quic();
-            let m = super::quic::QuicMirror::new(hello, spec, ssl_insecure);
+            let m = super::quic::QuicMirror::new(hello, spec, std::sync::Arc::new(policy.clone()));
             let mut opts = quic::DialOptions::new(addrs, host_name, m.crypto, timeout);
             opts.transport = m.transport;
             opts.endpoint = m.endpoint;
@@ -217,7 +222,7 @@ pub async fn fingerprinted_h3_send(
             quic::DialOptions::new(
                 addrs,
                 host_name,
-                quic::rustls_client_crypto(ssl_insecure, vec![b"h3".to_vec()]),
+                crate::upstream::quic_crypto(policy, target)?,
                 timeout,
             ),
             ClientSpec::raw(),

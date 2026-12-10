@@ -305,28 +305,42 @@ pub(crate) fn diff_ids(cx: &Cx, a: &str, b: &str) -> Result<Value, CallError> {
 /// ancestor session: a subagent's requests count against its parents' caps too. Counters live
 /// in the project state, so a daemon restart does not reset them.
 pub(crate) fn spend(cx: &Cx, n: i64) -> Result<(), CallError> {
-    let cap =
-        |s: &crate::sessions::Session| s.setting("budget.requests").and_then(|v| v.parse().ok());
-    let mut chain: Vec<(String, Option<i64>)> = vec![(cx.s.id.clone(), cap(&cx.s))];
+    // A cap above i64::MAX is as good as none, but still a cap: saturate, never drop it.
+    let cap = |s: &crate::sessions::Session| -> Result<Option<i64>, CallError> {
+        s.setting("budget.requests")
+            .map(|v| {
+                v.trim()
+                    .parse::<u64>()
+                    .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+                    .map_err(|_| CallError::usage(format!("budget.requests is not a number: {v}")))
+            })
+            .transpose()
+    };
+    let mut live: Vec<(String, String, Option<i64>)> =
+        vec![(cx.s.id.clone(), cx.s.parent.clone(), cap(&cx.s)?)];
     let mut parent = cx.s.parent.clone();
-    while !parent.is_empty() && chain.len() < 16 {
+    while !parent.is_empty() && live.len() < 16 {
+        // A parent that closed or expired is followed through the recorded chain.
         let Some(p) = cx.d.sessions.resolve(&parent) else {
             break;
         };
-        chain.push((p.id.clone(), cap(&p)));
+        live.push((p.id.clone(), p.parent.clone(), cap(&p)?));
         parent = p.parent.clone();
     }
-    cx.d.state
-        .budget_spend(&chain, n)
-        .map_err(|(who, sent, cap)| {
-            let whose = if who == cx.s.id {
+    cx.d.state.budget_spend(&live, n).map_err(|e| match e {
+        crate::state::BudgetErr::Db(e) => {
+            CallError::runtime(format!("request budget check failed: {e}"))
+        }
+        crate::state::BudgetErr::Exhausted { session, sent, cap } => {
+            let whose = if session == cx.s.id {
                 String::new()
             } else {
-                format!(" of parent session {who}")
+                format!(" of parent session {session}")
             };
             CallError::budget(format!("request budget{whose} exhausted ({sent}/{cap})"))
                 .with_hint("raise it: kage session set budget.requests=N (empty = no cap)")
-        })
+        }
+    })
 }
 
 /// Warns (and emits `scope-out`) when `url` is outside an active scope; never blocks.
@@ -428,6 +442,9 @@ pub(crate) async fn send_draft(
                 http_version: http,
                 raw,
                 macro_gate: persona.is_some().then(|| super::persona::macro_gate(&cx2)),
+                macro_expand: persona
+                    .is_some()
+                    .then(|| super::persona::macro_expand(&cx2)),
                 persona,
                 parent_id: d.parent.clone(),
                 tag: cx2.s.tag.clone(),
@@ -529,6 +546,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             ]),
         |cx: Cx, v| async move {
             let v = flatten_req_opts(v);
+            // Options that came inside the request map skipped the registry's argument check:
+            // check the flattened map (a misspelled `perona` must not send as nobody).
+            let (desc, _) = cx.d.registry().handler("http.send")?;
+            desc.check_args(&v)?;
             let a = Args::new("http.send", &v);
             let draft = {
                 let cx2 = cx.clone();

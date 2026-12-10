@@ -22,8 +22,8 @@ fn check(ex) {
             }
         }
         // Blind: a DNS lookup of a fresh OAST domain.
-        scan.probe(ex.id, p.id, p.value + ";nslookup {{oast}};");
-        scan.probe(ex.id, p.id, p.value + "$(nslookup {{oast}})");
+        kg_blind(ex.id, p.id, p.value + ";nslookup {{oast}};", #{});
+        kg_blind(ex.id, p.id, p.value + "$(nslookup {{oast}})", #{});
     }
     found
 }

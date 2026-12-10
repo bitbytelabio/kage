@@ -1,14 +1,11 @@
 //! `kage`: the agent-facing client of `kaged` (sessions, traffic views, exec, events), plus
-//! standalone tools (`ca`, `har`, `grpc`, `graphql`, `fp`, `intruder`).
+//! standalone tools (`ca`, `fp`, `oast listen`).
 
 mod client;
 mod client_blob;
 mod domain;
 #[cfg(feature = "browser-fingerprint")]
 mod fp;
-mod graphql;
-mod grpc;
-mod intruder;
 mod links;
 mod mcp;
 mod oast;
@@ -17,12 +14,10 @@ mod plan;
 mod skill;
 mod verbs;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use kage_proxy::{HarExportOptions, HarImportOptions, PageQuery, Traffic, TrafficOptions};
 use kage_rpc::{RpcError, exit};
 
 use output::Fmt;
@@ -35,7 +30,7 @@ use output::Fmt;
              `kage ref <topic>` documents the API, `kage exec` runs Rhai against it.",
     after_help = "Registry verbs (kage <group> --help): send, diff, account, secret, vault, passkey, otp, persona, icpt, \
                   rewrite, hook, tap, ws, net, seq, oast, mail, captcha, browser, job, scan, issue, authz, audit, import, \
-                  export, pack, link, config (graphql.* and grpc.* through `kage call`). \
+                  export, pack, link, config, grpc, graphql (kage grpc …, kage graphql …). \
                   Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon, 5 pending (wait again), \
                   6 script error, 7 budget, 8 cancelled, 9 vault sealed. \
                   CI: kage plan run ci.yaml."
@@ -120,17 +115,6 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: Option<CaCmd>,
     },
-    /// Export or import HAR 1.2 documents.
-    Har {
-        #[command(subcommand)]
-        cmd: HarCmd,
-    },
-    /// Run a Turbo Intruder-style Rhai attack script against an endpoint.
-    Intruder(intruder::IntruderArgs),
-    /// Call gRPC, gRPC-Web and Connect services, with reflection and schema support.
-    Grpc(grpc::GrpcArgs),
-    /// Introspect, fingerprint and query GraphQL endpoints.
-    Graphql(graphql::GraphqlArgs),
     /// Capture browser fingerprint profiles and send as a browser.
     #[cfg(feature = "browser-fingerprint")]
     Fp(fp::FpArgs),
@@ -149,20 +133,6 @@ pub(crate) enum Cmd {
 struct OastListen {
     #[command(flatten)]
     args: oast::OastArgs,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum HarCmd {
-    /// Write recorded exchanges to a HAR file.
-    Export {
-        #[arg(long)]
-        out: PathBuf,
-        /// Only these hosts (repeatable).
-        #[arg(long = "host")]
-        hosts: Vec<String>,
-    },
-    /// Import a HAR file into the store.
-    Import { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -236,10 +206,6 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
     }
     match cli.cmd {
         Cmd::Ca { cmd } => ca(cmd.as_ref()),
-        Cmd::Har { cmd } => {
-            let data = client::resolve_data(data_flag.as_deref())?;
-            legacy(har(&data, cmd))
-        }
         Cmd::External(words)
             if words.first().map(String::as_str) == Some("oast")
                 && words.get(1).map(String::as_str) == Some("listen") =>
@@ -254,7 +220,6 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
                 client::set_idempotency_key(k);
             }
             let fmt = if g.json {
-                output::set_strict_ndjson();
                 Fmt::Json
             } else if g.text {
                 Fmt::Text
@@ -265,16 +230,6 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
             let key = client::session_key(g.session.as_deref().or(cli.session.as_deref()));
             domain::run(fmt, &data, key, words).await
         }
-        Cmd::Intruder(args) => {
-            let data = if args.records() {
-                client::resolve_data(data_flag.as_deref())?
-            } else {
-                PathBuf::new()
-            };
-            legacy(intruder::run(&data, args).await)
-        }
-        Cmd::Grpc(args) => legacy(grpc::run(args).await),
-        Cmd::Graphql(args) => legacy(graphql::run(args).await),
         #[cfg(feature = "browser-fingerprint")]
         Cmd::Fp(args) => legacy(fp::run(args).await),
         Cmd::Ref(args) => verbs::reference(fmt, args),
@@ -382,36 +337,25 @@ fn ca_run(cmd: Option<&CaCmd>) -> CliResult {
     Ok(())
 }
 
-/// The project store at `data`, opened in-process with the shared Kage CA (tools without kaged).
-pub(crate) fn open_traffic(data: &Path) -> Result<Arc<Traffic>, Box<dyn std::error::Error>> {
-    let mut opts = TrafficOptions::new("127.0.0.1:0");
-    opts.ca_dir = Some(kage_daemon::ca::ensure()?.dir);
-    Ok(Traffic::open(data, opts)?)
-}
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
 
-fn har(data: &Path, cmd: HarCmd) -> CliResult {
-    let tr = open_traffic(data)?;
-    let res = match cmd {
-        HarCmd::Export { out, hosts } => (|| -> CliResult {
-            let q = PageQuery {
-                hosts,
-                ..PageQuery::default()
-            };
-            let (doc, meta) = tr.export_har(&q, HarExportOptions::default())?;
-            std::fs::write(&out, serde_json::to_vec_pretty(&doc)?)?;
-            eprintln!(
-                "exported {} of {} exchanges",
-                meta.exported, meta.total_matched
-            );
-            Ok(())
-        })(),
-        HarCmd::Import { file } => (|| -> CliResult {
-            let raw = std::fs::read(&file)?;
-            let result = tr.import_har(&raw, HarImportOptions::default())?;
-            println!("{}", serde_json::to_string(&result)?);
-            Ok(())
-        })(),
-    };
-    tr.close()?;
-    res
+    use super::{Cli, Cmd};
+    use crate::verbs::ScopeCmd;
+
+    #[test]
+    fn scope_enforce_takes_a_boolish_value() {
+        let cli = Cli::try_parse_from(["kage", "scope", "enforce", "off"]).expect("parses");
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Scope(ScopeCmd::Enforce { on: false })
+        ));
+        let cli = Cli::try_parse_from(["kage", "scope", "enforce", "on"]).expect("parses");
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Scope(ScopeCmd::Enforce { on: true })
+        ));
+        assert!(Cli::try_parse_from(["kage", "scope", "enforce", "maybe"]).is_err());
+    }
 }

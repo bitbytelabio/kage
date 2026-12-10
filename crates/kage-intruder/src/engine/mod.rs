@@ -351,6 +351,8 @@ pub(crate) type BoxIo = Box<dyn Io>;
 pub(crate) struct EngineCore {
     pub(crate) cfg: EngineConfig,
     tls: Option<Arc<ClientConfig>>,
+    /// QUIC crypto of the HTTP/3 engine (built once, under the upstream TLS policy).
+    quic_crypto: Option<Arc<dyn kage_quic::quinn::crypto::ClientConfig>>,
     pub(crate) run_state: AtomicU8,
     pub(crate) queue: JobQueue,
     pub(crate) gates: Mutex<HashMap<String, Arc<Gate>>>,
@@ -385,6 +387,18 @@ impl EngineCore {
         resolve: Option<Resolve>,
         tls_policy: Option<&kage_engine::UpstreamTlsPolicy>,
     ) -> Result<EngineCore, String> {
+        let target = cfg.endpoint.target();
+        let quic_crypto = match (cfg.endpoint.scheme, cfg.kind) {
+            (Scheme::Https, EngineKind::Http3) => Some(match tls_policy {
+                Some(p) => kage_engine::quic_crypto(&p.or_verify(cfg.verify_certificates), &target)
+                    .map_err(|e| format!("request_engine: TLS setup: {e}"))?,
+                None => kage_quic::quic::rustls_client_crypto(
+                    !cfg.verify_certificates,
+                    vec![b"h3".to_vec()],
+                ),
+            }),
+            _ => None,
+        };
         let tls = match (cfg.endpoint.scheme, cfg.kind) {
             (Scheme::Http, EngineKind::Http3) => {
                 return Err("request_engine: http3 needs an https endpoint".to_owned());
@@ -395,7 +409,6 @@ impl EngineCore {
                     EngineKind::Threaded => b"http/1.1".to_vec(),
                     EngineKind::Http2 | EngineKind::Http3 => b"h2".to_vec(),
                 };
-                let target = format!("{}:{}", cfg.endpoint.host, cfg.endpoint.port);
                 let mut tls = match tls_policy {
                     Some(p) => p
                         .or_verify(cfg.verify_certificates)
@@ -415,6 +428,7 @@ impl EngineCore {
         Ok(EngineCore {
             cfg,
             tls,
+            quic_crypto,
             run_state: AtomicU8::new(STATE_NEW),
             queue: JobQueue::default(),
             gates: Mutex::new(HashMap::new()),
@@ -652,10 +666,10 @@ impl EngineCore {
                 .map_err(|e| format!("resolve {}: {e}", ep.host))?
                 .collect(),
         };
-        let crypto = kage_quic::quic::rustls_client_crypto(
-            !self.cfg.verify_certificates,
-            vec![b"h3".to_vec()],
-        );
+        let crypto = self
+            .quic_crypto
+            .clone()
+            .ok_or("request_engine: QUIC needs the http3 engine")?;
         let host = ep.host.trim_matches(|c| c == '[' || c == ']');
         kage_quic::quic::dial(kage_quic::quic::DialOptions::new(
             addrs,

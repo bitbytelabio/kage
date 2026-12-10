@@ -170,6 +170,7 @@ fn validate_exemption_host_and_non_public_addrs() {
         "::/0",
         "fe80::/10",
         "64:ff9b::/96",
+        "2001:0:101:101::5000:0/100",
     ] {
         assert!(validate_exemption_host(bad).is_err(), "{bad} must fail");
     }

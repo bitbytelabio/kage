@@ -9,7 +9,7 @@ use crate::daemon::Cx;
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("config.show", Effect::Reads)
-            .doc("Project settings (kage.toml) with environment overrides applied: oast.server, oast.allow_public, oast.poll_secs, fumi.url, fumi.domain, browser.engine, browser.widevine, captcha.api.")
+            .doc("Project settings (kage.toml) with environment overrides applied: oast.server, oast.allow_public (allow public Interactsh servers: a public oast.server, or, when oast.server is empty, the built-in pool oast.pro…oast.me; self-host preferred), oast.poll_secs, fumi.url, fumi.domain, browser.engine, browser.widevine, captcha.api.")
             .returns("map"),
         |cx: Cx, _v| async move {
             Ok(json!({"effective": cx.d.config.get(), "file": cx.d.config.raw(), "path": cx.d.paths.data.join("kage.toml"), "keys": KEYS}))
