@@ -33,6 +33,24 @@ pub struct Pkcs11Spec {
 
 /// Loaded modules: each is initialized once per process.
 static MODULES: LazyLock<Mutex<HashMap<PathBuf, Pkcs11>>> = LazyLock::new(Mutex::default);
+/// Logins a token refused (module, token, key and PIN hashed): never retried, so reloading the
+/// TLS policy cannot spend the token's PIN tries. A changed PIN is a new entry.
+static PIN_REFUSED: LazyLock<Mutex<std::collections::HashSet<Vec<u8>>>> =
+    LazyLock::new(Mutex::default);
+
+fn pin_key(spec: &Pkcs11Spec) -> Vec<u8> {
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    for part in [
+        spec.module.to_string_lossy().as_bytes(),
+        spec.token.as_bytes(),
+        spec.key.as_bytes(),
+        spec.pin.as_deref().unwrap_or_default().as_bytes(),
+    ] {
+        ctx.update(&(part.len() as u64).to_be_bytes());
+        ctx.update(part);
+    }
+    ctx.finish().as_ref().to_vec()
+}
 
 fn tls(what: impl std::fmt::Display) -> ProxyError {
     ProxyError::Tls(what.to_string())
@@ -292,6 +310,20 @@ fn check_match(key: &P11Key, leaf: &CertificateDer<'_>) -> Result<(), ProxyError
         .map_err(|_| mismatch())
 }
 
+/// Whether the (not logged-in) session sees a certificate or public key labelled `label`.
+fn has_public_object(session: &Session, label: &str) -> bool {
+    [ObjectClass::CERTIFICATE, ObjectClass::PUBLIC_KEY]
+        .into_iter()
+        .any(|class| {
+            session
+                .find_objects(&[
+                    Attribute::Class(class),
+                    Attribute::Label(label.as_bytes().to_vec()),
+                ])
+                .is_ok_and(|o| !o.is_empty())
+        })
+}
+
 /// Loads the PKCS#11 private key `spec` names, with its chain from `chain_pem` or else the
 /// token's certificate of the same label.
 pub fn load_pkcs11_key(
@@ -299,6 +331,16 @@ pub fn load_pkcs11_key(
     chain_pem: Option<&[u8]>,
 ) -> Result<Arc<CertifiedKey>, ProxyError> {
     use rustls::pki_types::pem::PemObject;
+    let refused = pin_key(spec);
+    if PIN_REFUSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&refused)
+    {
+        return Err(tls(
+            "PKCS#11 login was refused before with this PIN; not retried (change the PIN secret)",
+        ));
+    }
     let ctx = module(&spec.module)?;
     let pin = spec.pin.clone().map(AuthPin::from);
     let slots = ctx
@@ -314,14 +356,38 @@ pub fn load_pkcs11_key(
                 continue;
             }
         }
-        let session = ctx
-            .open_ro_session(slot)
-            .map_err(|e| tls(format!("PKCS#11 session: {e}")))?;
+        let session = match ctx.open_ro_session(slot) {
+            Ok(s) => s,
+            // Without a token label, slots holding no usable token are skipped.
+            Err(_) if !named => continue,
+            Err(e) => return Err(tls(format!("PKCS#11 session: {e}"))),
+        };
         if let Some(pin) = &pin {
+            // Without a token label, only the token holding the key's public object gets the PIN.
+            if !named && !has_public_object(&session, &spec.key) {
+                continue;
+            }
             match session.login(UserType::User, Some(pin)) {
                 Ok(()) | Err(P11Error::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => {}
-                Err(e) if named => return Err(tls(format!("PKCS#11 login: {e}"))),
-                Err(_) => continue,
+                Err(e) => {
+                    if matches!(
+                        e,
+                        P11Error::Pkcs11(
+                            RvError::PinIncorrect
+                                | RvError::PinInvalid
+                                | RvError::PinLenRange
+                                | RvError::PinExpired
+                                | RvError::PinLocked,
+                            _
+                        )
+                    ) {
+                        PIN_REFUSED
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(refused);
+                    }
+                    return Err(tls(format!("PKCS#11 login: {e}")));
+                }
             }
         }
         let keys = session

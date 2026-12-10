@@ -190,16 +190,7 @@ impl CrawlPage {
         let ctx = BrowserCtx::open(&run).await?;
         let shared = Arc::new(Mutex::new(Shared::default()));
         let guard = spawn_guard(cx, &run, &ctx, allowed, rps, persona, &shared);
-        let enable = async {
-            run.call(Some(&ctx.sid), "Network.enable", json!({})).await?;
-            run.call(
-                Some(&ctx.sid),
-                "Fetch.enable",
-                json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
-            )
-            .await
-        };
-        if let Err(e) = enable.await {
+        if let Err(e) = intercept(&run, &ctx.sid).await {
             guard.abort();
             ctx.close(&run).await;
             return Err(browser_err(e));
@@ -239,6 +230,16 @@ impl CrawlPage {
 
     /// Navigates to `url` and settles; the final URL, main-document status and title.
     pub(super) async fn load(&self, url: &str) -> Result<(String, u16, String), String> {
+        // Same document but for the fragment: a navigation would only scroll (no load event,
+        // no fresh state), so leave the page first.
+        let current = self.ctx.href(&self.run).await;
+        let doc = |u: &str| u.split('#').next().unwrap_or(u).to_owned();
+        if !current.is_empty() && doc(&current) == doc(url) {
+            let _ = self
+                .run
+                .goto_session(&self.ctx.sid, "about:blank", Duration::from_secs(5))
+                .await;
+        }
         {
             let mut s = lock(&self.shared);
             s.main_status = None;
@@ -286,6 +287,7 @@ impl CrawlPage {
 
     /// Takes `a` (a click, or a filled form's submission), then settles.
     pub(super) async fn act(&self, a: &ActionRef) -> Result<(), String> {
+        lock(&self.shared).main_status = None;
         let sel = serde_json::to_string(&a.sel).unwrap_or_default();
         let body = if a.kind == "form" {
             format!("({SUBMIT_JS})(el)")
@@ -331,6 +333,25 @@ impl CrawlPage {
 
 const PACED: &[&str] = &["Document", "XHR", "Fetch", "EventSource"];
 
+/// Every request pauses at the request stage.
+fn fetch_patterns() -> Value {
+    json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+}
+
+/// Intercepts a session's requests and attaches its workers and out-of-process frames (paused
+/// until they are intercepted too).
+pub(super) async fn intercept(run: &Running, sid: &str) -> Result<(), kage_browser::Error> {
+    run.call(Some(sid), "Network.enable", json!({})).await?;
+    run.call(Some(sid), "Fetch.enable", fetch_patterns()).await?;
+    run.call(
+        Some(sid),
+        "Target.setAutoAttach",
+        json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+    )
+    .await
+    .map(drop)
+}
+
 /// Handles the page's network events: paused requests (scope, budget, pool, pace, persona),
 /// XHR/fetch bookkeeping and main-document statuses.
 fn spawn_guard(
@@ -350,23 +371,53 @@ fn spawn_guard(
         ctx.target.clone(),
         Arc::clone(shared),
     );
+    // The page's session and those of its workers and out-of-process frames.
+    let mut sessions: HashSet<String> = HashSet::from([sid.clone()]);
     tokio::spawn(async move {
         loop {
             let e = match events.recv().await {
                 Ok(e) => e,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Missed events may include paused requests, which would wait forever.
+                    tokio::spawn(release_stuck(
+                        cx.clone(),
+                        Arc::clone(&run),
+                        sid.clone(),
+                        sessions.iter().cloned().collect(),
+                    ));
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
-            if e.session_id.as_deref() != Some(sid.as_str()) {
+            let Some(from) = e.session_id.clone().filter(|s| sessions.contains(s)) else {
                 continue;
-            }
+            };
             let p = &e.params;
             match e.method.as_str() {
+                "Target.attachedToTarget" => {
+                    let Some(child) = p["sessionId"].as_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    sessions.insert(child.clone());
+                    let run = Arc::clone(&run);
+                    tokio::spawn(async move {
+                        let _ = intercept(&run, &child).await;
+                        let _ = run
+                            .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
+                            .await;
+                    });
+                }
+                "Target.detachedFromTarget" => {
+                    if let Some(child) = p["sessionId"].as_str() {
+                        sessions.remove(child);
+                    }
+                }
                 "Fetch.requestPaused" => {
                     tokio::spawn(paused(
                         cx.clone(),
                         Arc::clone(&run),
-                        sid.clone(),
+                        from.clone(),
+                        from == sid,
                         main_frame.clone(),
                         Arc::clone(&allowed),
                         rps,
@@ -397,7 +448,10 @@ fn spawn_guard(
                         .as_u64()
                         .and_then(|s| u16::try_from(s).ok())
                         .unwrap_or(0);
-                    if kind == "Document" && p["frameId"].as_str() == Some(main_frame.as_str()) {
+                    if kind == "Document"
+                        && from == sid
+                        && p["frameId"].as_str() == Some(main_frame.as_str())
+                    {
                         lock(&shared).main_status = Some(status);
                     }
                     let Ok(url) = Url::parse(p["response"]["url"].as_str().unwrap_or_default()) else {
@@ -431,6 +485,7 @@ async fn paused(
     cx: Cx,
     run: Arc<Running>,
     sid: String,
+    top: bool,
     main_frame: String,
     allowed: Allowed,
     rps: Option<f64>,
@@ -441,7 +496,7 @@ async fn paused(
     let id = p["requestId"].as_str().unwrap_or_default().to_owned();
     let raw_url = p["request"]["url"].as_str().unwrap_or_default().to_owned();
     let kind = p["resourceType"].as_str().unwrap_or_default();
-    let main = kind == "Document" && p["frameId"].as_str() == Some(main_frame.as_str());
+    let main = top && kind == "Document" && p["frameId"].as_str() == Some(main_frame.as_str());
     let fail = |why: String| {
         let run = Arc::clone(&run);
         let (sid, id, shared) = (sid.clone(), id.clone(), Arc::clone(&shared));
@@ -479,6 +534,10 @@ async fn paused(
     {
         return fail(e.message).await;
     }
+    // The crawl never takes the page itself out of its scope (redirects, links, scripts).
+    if main && !allowed(&url) {
+        return fail(format!("{url} is outside the crawl's scope")).await;
+    }
     if !(allowed(&url) && PACED.contains(&kind)) {
         return pass(None).await;
     }
@@ -514,5 +573,21 @@ async fn paused(
         pass(Some(headers)).await;
     } else {
         pass(None).await;
+    }
+}
+
+/// After missed events: requests may sit paused with nobody to decide them. With egress
+/// enforced the page is abandoned (navigating away cancels them); otherwise interception is
+/// restarted, which lets them go.
+async fn release_stuck(cx: Cx, run: Arc<Running>, top: String, sessions: Vec<String>) {
+    if crate::egress::EgressGate::for_session(&cx).is_some() {
+        let _ = run
+            .call(Some(&top), "Page.navigate", json!({"url": "about:blank"}))
+            .await;
+        return;
+    }
+    for s in sessions {
+        let _ = run.call(Some(&s), "Fetch.disable", json!({})).await;
+        let _ = run.call(Some(&s), "Fetch.enable", fetch_patterns()).await;
     }
 }

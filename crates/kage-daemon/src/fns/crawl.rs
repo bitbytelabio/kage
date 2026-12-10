@@ -330,6 +330,11 @@ impl Crawl {
         in_reach(&self.cx, &self.hosts, u)
     }
 
+    /// Whether an item that failed now failed because the job was cancelled or paused.
+    fn cut_short(&self, cancel: &kage_proxy::CancellationToken) -> bool {
+        cancel.is_cancelled() || self.cx.job.as_ref().is_some_and(|j| j.is_paused())
+    }
+
     fn allowed_fn(&self) -> Allowed {
         let (cx, hosts) = (self.cx.clone(), self.hosts.clone());
         Arc::new(move |u: &Url| in_reach(&cx, &hosts, u))
@@ -491,7 +496,7 @@ impl Crawl {
                 match CrawlPage::open(&self.cx, p, self.allowed_fn(), self.rps, self.persona.clone()).await {
                     Ok(page) => Some(page),
                     Err(e) => {
-                        return json!({"pages": 0, "errors": 1, "error": e.message});
+                        return json!({"pages": 0, "errors": 1, "error": format!("browser profile {p}: {}", e.message)});
                     }
                 }
             }
@@ -616,11 +621,14 @@ impl Crawl {
                     (r, f, p, *d)
                 }
             };
-            if cancel.is_cancelled() && !row.error.is_empty() {
-                // Cut short by the cancel (a shutdown): fetched again on resume.
+            if self.cut_short(cancel) && !row.error.is_empty() {
+                // Cut short by a cancel (a shutdown) or a pause: fetched again on resume.
                 put_back(&mut queue, &mut posts, item);
                 pages -= 1;
-                break;
+                if cancel.is_cancelled() {
+                    break;
+                }
+                continue;
             }
             errors += usize::from(!row.error.is_empty());
             let budget_out = row.error.contains("budget");
@@ -670,6 +678,11 @@ impl Crawl {
         depth: usize,
         with_links: bool,
     ) {
+        // A state the crawl landed in outside its scope (a redirect, an SSO hop) is not acted on.
+        if Url::parse(state_url).map_or(true, |u| !self.allowed(&u)) {
+            *out_of_scope += 1;
+            return;
+        }
         if depth >= self.max_depth {
             return;
         }
@@ -822,16 +835,15 @@ impl Crawl {
                             page.act(a).await?;
                         }
                         page.take_requests();
-                        let status_before = page.main_status();
                         page.act(action).await?;
                         let after = page.snapshot().await?;
-                        Ok::<_, String>((before, after, status_before))
+                        Ok::<_, String>((before, after))
                     };
                     match acted.await {
-                        Ok((before, after, status_before)) => {
+                        Ok((before, after)) => {
                             let requests = page.take_requests();
-                            let status = page.main_status();
-                            row.status = i64::from(if status == status_before { 0 } else { status });
+                            // The main document the action navigated to (0: none).
+                            row.status = i64::from(page.main_status());
                             let new_state = states.insert(after.key.clone());
                             row.extra = json!({
                                 "via": "spa",
@@ -862,10 +874,14 @@ impl Crawl {
                 }
             };
             work.extend(f.work.drain(..));
-            if cancel.is_cancelled() && !row.error.is_empty() {
+            if self.cut_short(cancel) && !row.error.is_empty() {
+                // Cut short by a cancel (a shutdown) or a pause: taken again on resume.
                 work.push_front(item);
                 pages -= 1;
-                break;
+                if cancel.is_cancelled() {
+                    break;
+                }
+                continue;
             }
             errors += usize::from(!row.error.is_empty());
             let budget_out = row.error.contains("budget");
@@ -967,12 +983,15 @@ pub(super) fn start_crawl(
     tokio::spawn(async move {
         let cancel = live.cancel.clone();
         let result = crawl.run(seeds, cancel.clone(), resumed).await;
+        let error = result["error"].as_str().unwrap_or_default().to_owned();
         let state = if cancel.is_cancelled() {
             "cancelled"
-        } else {
+        } else if error.is_empty() {
             "done"
+        } else {
+            "failed"
         };
-        finish(&d, id, &session, state, "", result);
+        finish(&d, id, &session, state, &error, result);
     });
     Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": max_pages}))
 }

@@ -49,14 +49,23 @@ impl BrowserCtx {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let target = run
+        let created = run
             .call(
                 None,
                 "Target.createTarget",
                 json!({"url": "about:blank", "browserContextId": context}),
             )
-            .await
-            .map_err(browser_err)?["targetId"]
+            .await;
+        let created = match created {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = run
+                    .call(None, "Target.disposeBrowserContext", json!({"browserContextId": context}))
+                    .await;
+                return Err(browser_err(e));
+            }
+        };
+        let target = created["targetId"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
@@ -308,11 +317,87 @@ pub(crate) async fn run_login(
     }
     let run = start(cx, &login.profile, None, false, false).await?;
     let ctx = BrowserCtx::open(&run).await?;
+    // With egress enforced every request the login makes (form posts, redirects, scripts,
+    // workers) is checked, not only the goto URLs.
+    let guard = if crate::egress::EgressGate::for_session(cx).is_some() {
+        if let Err(e) = super::crawl_browser::intercept(&run, &ctx.sid).await {
+            ctx.close(&run).await;
+            return Err(browser_err(e));
+        }
+        Some(spawn_egress_guard(cx, &run, &ctx.sid))
+    } else {
+        None
+    };
     let out = tokio::time::timeout_at(deadline, drive(cx, &run, &ctx, login, &hosts))
         .await
         .unwrap_or_else(|_| Err(CallError::runtime("browser login: deadline passed")));
+    if let Some(g) = guard {
+        g.abort();
+    }
     ctx.close(&run).await;
     out
+}
+
+/// Decides the login page's paused requests by the session's egress scope, for the page and
+/// the workers and frames attached to it.
+fn spawn_egress_guard(cx: &Cx, run: &Arc<Running>, sid: &str) -> JoinHandle<()> {
+    let mut events = run.cdp.subscribe();
+    let (cx, run, top) = (cx.clone(), Arc::clone(run), sid.to_owned());
+    let mut sessions: std::collections::HashSet<String> =
+        std::collections::HashSet::from([top.clone()]);
+    tokio::spawn(async move {
+        loop {
+            let e = match events.recv().await {
+                Ok(e) => e,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Paused requests may have been missed: leaving the page cancels them.
+                    let _ = run
+                        .call(Some(&top), "Page.navigate", json!({"url": "about:blank"}))
+                        .await;
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            };
+            let Some(from) = e.session_id.clone().filter(|s| sessions.contains(s)) else {
+                continue;
+            };
+            match e.method.as_str() {
+                "Target.attachedToTarget" => {
+                    let Some(child) = e.params["sessionId"].as_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    sessions.insert(child.clone());
+                    let run = Arc::clone(&run);
+                    tokio::spawn(async move {
+                        let _ = super::crawl_browser::intercept(&run, &child).await;
+                        let _ = run
+                            .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
+                            .await;
+                    });
+                }
+                "Target.detachedFromTarget" => {
+                    if let Some(child) = e.params["sessionId"].as_str() {
+                        sessions.remove(child);
+                    }
+                }
+                "Fetch.requestPaused" => {
+                    let (cx, run) = (cx.clone(), Arc::clone(&run));
+                    let id = e.params["requestId"].as_str().unwrap_or_default().to_owned();
+                    let url = e.params["request"]["url"].as_str().unwrap_or_default().to_owned();
+                    tokio::spawn(async move {
+                        let web = url.starts_with("http://") || url.starts_with("https://");
+                        let (method, params) = if web && crate::egress::check(&cx, &url).await.is_err() {
+                            ("Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"}))
+                        } else {
+                            ("Fetch.continueRequest", json!({"requestId": id}))
+                        };
+                        let _ = run.call(Some(&from), method, params).await;
+                    });
+                }
+                _ => {}
+            }
+        }
+    })
 }
 
 async fn drive(
@@ -421,7 +506,11 @@ pub(crate) fn macro_browser(cx: &Cx) -> MacroBrowser {
 // ---- recording ----
 
 /// Captures clicks, form changes and Enter presses with stable selectors and reports them
-/// through the `__kageRec` binding.
+/// through the `__kageRec` binding. Runs in the isolated world [`RECORDER_WORLD`]: page scripts
+/// share the DOM but can neither see the binding nor forge steps.
+/// The isolated world the recorder and its binding live in.
+const RECORDER_WORLD: &str = "kage-recorder";
+
 const RECORDER_JS: &str = r#"(() => {
   if (window.__kageRecOn) return; window.__kageRecOn = true;
   const send = (o) => { try { window.__kageRec(JSON.stringify(o)); } catch (e) {} };
@@ -470,7 +559,9 @@ const RECORDER_JS: &str = r#"(() => {
     }
     if (el.__kageLast === el.value) return;
     el.__kageLast = el.value;
-    send({action: el.tagName === 'SELECT' ? 'select' : 'fill', selector: sel(el), value: el.value, input_type: type});
+    const auto = (el.getAttribute('autocomplete') || '').toLowerCase();
+    const secret = el.__kagePw || type === 'password' || ['current-password', 'new-password', 'one-time-code'].includes(auto);
+    send({action: el.tagName === 'SELECT' ? 'select' : 'fill', selector: sel(el), value: el.value, input_type: secret ? 'password' : type});
   };
   document.addEventListener('click', (e) => {
     const t = e.target && e.target.closest && e.target.closest('button,a,[role=button],input[type=submit],input[type=button],[onclick],label,summary');
@@ -478,6 +569,8 @@ const RECORDER_JS: &str = r#"(() => {
     if (t.tagName === 'LABEL' && t.control && ['checkbox', 'radio'].includes((t.control.type || '').toLowerCase())) return;
     send({action: 'click', selector: sel(t)});
   }, true);
+  // A field that ever was a password stays secret ("show password" toggles its type).
+  document.addEventListener('focusin', (e) => { if (field(e.target) && (e.target.getAttribute('type') || '').toLowerCase() === 'password') e.target.__kagePw = true; }, true);
   document.addEventListener('change', (e) => { if (field(e.target)) fill(e.target); }, true);
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter') return;
@@ -696,9 +789,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let run = start(&cx, &name, Some(headed), false, false).await?;
             let ctx = BrowserCtx::open(&run).await?;
             let setup = async {
-                run.call(Some(&ctx.sid), "Runtime.addBinding", json!({"name": "__kageRec"})).await?;
-                run.call(Some(&ctx.sid), "Page.addScriptToEvaluateOnNewDocument", json!({"source": RECORDER_JS})).await?;
-                run.eval_session(&ctx.sid, RECORDER_JS).await
+                run.call(Some(&ctx.sid), "Runtime.addBinding", json!({"name": "__kageRec", "executionContextName": RECORDER_WORLD})).await?;
+                run.call(Some(&ctx.sid), "Page.addScriptToEvaluateOnNewDocument", json!({"source": RECORDER_JS, "worldName": RECORDER_WORLD})).await
             };
             if let Err(e) = setup.await {
                 ctx.close(&run).await;
@@ -706,12 +798,20 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }
             let steps = Arc::new(Mutex::new(vec![BrowserStep::Goto { url: url.clone() }]));
             let last_url = Arc::new(Mutex::new(url.clone()));
-            let task = spawn_recorder(&cx, &run, &name, &ctx.sid, &account, &steps, &last_url);
+            // Vault labels of this recording's secrets: unique, so another recording of the
+            // profile never overwrites what an earlier macro refers to.
+            let labels = format!("{name}-{}", crate::util::now_millis());
+            let task = spawn_recorder(&cx, &run, &labels, &ctx.sid, &account, &steps, &last_url);
             let sid = ctx.sid.clone();
-            lock(&cx.d.recordings).insert(
+            let raced = lock(&cx.d.recordings).insert(
                 name.clone(),
                 Recording { ctx, steps, last_url, account, task },
             );
+            // A concurrent record_start of the same profile lost: end its recording.
+            if let Some(old) = raced {
+                old.task.abort();
+                old.ctx.close(&run).await;
+            }
             if let Err(e) = run.goto_session(&sid, &url, Duration::from_secs(30)).await {
                 end_recording(&cx, &name).await;
                 return Err(browser_err(e));

@@ -191,9 +191,18 @@ impl Jobs {
             .live(id)
             .ok_or_else(|| CallError::usage(format!("job {id} is not running")))?;
         live.ctl.set_paused(true);
-        db.conn()
-            .execute("UPDATE jobs SET state='paused' WHERE id=?", params![id])
+        // A job that finished meanwhile keeps its final state.
+        let changed = db
+            .conn()
+            .execute(
+                "UPDATE jobs SET state='paused' WHERE id=? AND state='running'",
+                params![id],
+            )
             .map_err(db_err)?;
+        if changed == 0 {
+            live.ctl.set_paused(false);
+            return Err(CallError::usage(format!("job {id} is not running")));
+        }
         Ok(())
     }
 

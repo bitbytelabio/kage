@@ -794,6 +794,10 @@ fn start_scan(
                     Ok(_) => (0, String::new()),
                     Err(e) => (0, e.message),
                 };
+                if !err.is_empty() && live.cancel.is_cancelled() {
+                    // Cut short by a cancel or shutdown: run again on resume.
+                    break 'outer;
+                }
                 filed += n_issues;
                 runs += 1;
                 if !err.is_empty() {
@@ -1029,6 +1033,10 @@ fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, C
                     }
                     Err(e) => (0, String::new(), 0.0, e.message),
                 };
+                if !err.is_empty() && live.cancel.is_cancelled() {
+                    // Cut short by a cancel or shutdown: probed again on resume.
+                    break 'outer;
+                }
                 let same = (200..300).contains(&status) && sim >= BYPASS_FROM;
                 let verdict = match status {
                     401 | 403 => "denied",

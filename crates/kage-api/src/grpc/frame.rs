@@ -192,6 +192,25 @@ pub fn decode_frames(body: &[u8], encoding: Option<&str>) -> Result<Frames, Stri
     decode_frames_with(body, false, encoding)
 }
 
+/// Decompresses a body's frames under one budget: all of them together yield at most
+/// [`MAX_MESSAGE`] bytes, however many small compressed frames the body packs.
+fn budget(encoding: Option<&str>) -> impl FnMut(&[u8]) -> Result<Vec<u8>, String> + '_ {
+    let mut left = MAX_MESSAGE;
+    move |payload| {
+        let out = frame_coding(encoding)?
+            .decompress(payload, left)
+            .map_err(|e| {
+                if e.contains("exceeds") {
+                    format!("decompressed gRPC messages exceed {MAX_MESSAGE} bytes")
+                } else {
+                    e
+                }
+            })?;
+        left -= out.len();
+        Ok(out)
+    }
+}
+
 /// [`decode_frames`] that drops a short last frame of a truncated body.
 pub fn decode_frames_partial(body: &[u8], encoding: Option<&str>) -> Result<Frames, String> {
     decode_frames_with(body, true, encoding)
@@ -200,13 +219,14 @@ pub fn decode_frames_partial(body: &[u8], encoding: Option<&str>) -> Result<Fram
 fn decode_frames_with(body: &[u8], partial: bool, encoding: Option<&str>) -> Result<Frames, String> {
     let mut msgs = Vec::new();
     let mut trailers = Vec::new();
+    let mut inflate = budget(encoding);
     for (flag, payload) in split(body, partial)? {
         match flag {
             0x00 => msgs.push(payload.to_vec()),
             0x80 => trailers.extend(parse_trailer_block(payload)),
-            0x01 => msgs.push(frame_coding(encoding)?.decompress(payload, MAX_MESSAGE)?),
+            0x01 => msgs.push(inflate(payload)?),
             0x81 => {
-                let block = frame_coding(encoding)?.decompress(payload, MAX_MESSAGE)?;
+                let block = inflate(payload)?;
                 trailers.extend(parse_trailer_block(&block));
             }
             other => return Err(format!("unknown gRPC frame flag 0x{other:02x}")),
@@ -273,13 +293,14 @@ pub fn decode_connect_envelopes(
     let end_json = |payload: &[u8]| -> Result<Value, String> {
         serde_json::from_slice(payload).map_err(|e| format!("invalid Connect end-stream JSON: {e}"))
     };
+    let mut inflate = budget(encoding);
     for (flag, payload) in split(body, false)? {
         match flag {
             0x00 => msgs.push(payload.to_vec()),
-            0x01 => msgs.push(frame_coding(encoding)?.decompress(payload, MAX_MESSAGE)?),
+            0x01 => msgs.push(inflate(payload)?),
             0x02 => end = Some(end_json(payload)?),
             0x03 => {
-                end = Some(end_json(&frame_coding(encoding)?.decompress(payload, MAX_MESSAGE)?)?);
+                end = Some(end_json(&inflate(payload)?)?);
             }
             other => return Err(format!("unknown Connect envelope flag 0x{other:02x}")),
         }
@@ -351,6 +372,23 @@ mod tests {
             Compression::Zstd.decompress(&bomb, 63).unwrap_err(),
             "decompressed gRPC message exceeds 63 bytes"
         );
+    }
+
+    #[test]
+    fn small_compressed_frames_share_one_budget() {
+        // 17 frames of 1 MiB each: every frame is small, together they pass 16 MiB.
+        let msgs = vec![vec![0u8; 1 << 20]; 17];
+        let body = encode_frames_with(&msgs, Compression::Zstd).unwrap();
+        let err = format!("decompressed gRPC messages exceed {MAX_MESSAGE} bytes");
+        assert_eq!(decode_frames(&body, Some("zstd")).unwrap_err(), err);
+        // Connect envelopes use the same layout (flag 0x01: compressed data).
+        assert_eq!(decode_connect_envelopes(&body, Some("zstd")).unwrap_err(), err);
+        let (ok, _) = decode_frames(
+            &encode_frames_with(&msgs[..16], Compression::Zstd).unwrap(),
+            Some("zstd"),
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 16);
     }
 
     #[test]

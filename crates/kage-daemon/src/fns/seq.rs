@@ -270,6 +270,8 @@ pub(crate) fn start_job(
                                 ..Row::default()
                             }
                         }
+                        // Cut short by a cancel or shutdown: collected again on resume.
+                        Err(_) if live.cancel.is_cancelled() => break,
                         Err(e) => Row {
                             error: e.message,
                             ..Row::default()

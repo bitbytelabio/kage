@@ -26,8 +26,22 @@ fn path_of(d: &Daemon, p: &str) -> PathBuf {
     }
 }
 
+/// Largest certificate, key or CA file read.
+const MAX_PEM: u64 = 1 << 20;
+
 fn read(d: &Daemon, p: &str, what: &str) -> Result<Vec<u8>, CallError> {
-    std::fs::read(path_of(d, p)).map_err(|e| CallError::usage(format!("{what} {p}: {e}")))
+    use std::io::Read as _;
+    let err = |e: std::io::Error| CallError::usage(format!("{what} {p}: {e}"));
+    let mut out = Vec::new();
+    std::fs::File::open(path_of(d, p))
+        .map_err(err)?
+        .take(MAX_PEM + 1)
+        .read_to_end(&mut out)
+        .map_err(err)?;
+    if out.len() as u64 > MAX_PEM {
+        return Err(CallError::usage(format!("{what} {p}: larger than {MAX_PEM} bytes")));
+    }
+    Ok(out)
 }
 
 /// Decides whether a `host:port` target matches a rule.
@@ -229,6 +243,42 @@ fn remove(list: &mut Vec<String>, v: &str, what: &str) -> Result<(), CallError> 
 /// Where PEMs converted from PKCS#12 live (relative to the data directory).
 const IMPORTED: &str = "_kaged/certs/";
 
+/// Whether `cert` is a PEM `net.cert_add` converted (a file directly in [`IMPORTED`]), which
+/// its rule owns.
+fn imported(cert: &str) -> bool {
+    cert.strip_prefix(IMPORTED).is_some_and(|f| {
+        !f.is_empty() && !f.contains(['/', '\\']) && f != "." && f != ".."
+    })
+}
+
+/// A PKCS#11 module runs inside kaged: only an absolute path to a regular file that root or
+/// this user owns and nobody else may write.
+fn check_module(module: &str) -> Result<(), CallError> {
+    let bad = |why: &str| {
+        CallError::usage(format!("pkcs11_module {module}: {why}"))
+            .with_hint("the vendor's module, e.g. /usr/lib/opensc-pkcs11.so or /opt/homebrew/lib/softhsm/libsofthsm2.so")
+    };
+    let path = std::path::Path::new(module);
+    if !path.is_absolute() {
+        return Err(bad("must be an absolute path"));
+    }
+    let meta = std::fs::metadata(path).map_err(|e| bad(&e.to_string()))?;
+    if !meta.is_file() {
+        return Err(bad("is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.mode() & 0o022 != 0 {
+            return Err(bad("is writable by group or others"));
+        }
+        if meta.uid() != 0 && meta.uid() != nix::unistd::geteuid().as_raw() {
+            return Err(bad("is owned by another user"));
+        }
+    }
+    Ok(())
+}
+
 /// The PEM chain (leaf first) and PKCS#8 key of a PKCS#12 file.
 fn p12_to_pem(bytes: &[u8], password: &str) -> Result<Vec<u8>, CallError> {
     use p12_keystore::{KeyStore, Pkcs12ImportPolicy};
@@ -259,6 +309,7 @@ fn p12_to_pem(bytes: &[u8], password: &str) -> Result<Vec<u8>, CallError> {
 /// else PEM.
 fn client_cert(cx: &Cx, a: &Args<'_>, host: &str) -> Result<ClientCertConfig, CallError> {
     if let Some(module) = a.str("pkcs11_module") {
+        check_module(&module)?;
         let key = a.str("pkcs11_key").ok_or_else(|| {
             CallError::usage("pkcs11_key (the key's label on the token) is required with pkcs11_module")
         })?;
@@ -287,8 +338,8 @@ fn client_cert(cx: &Cx, a: &Args<'_>, host: &str) -> Result<ClientCertConfig, Ca
     let p12 = lower.ends_with(".p12")
         || lower.ends_with(".pfx")
         || password.is_some()
-        || std::fs::read(path_of(&cx.d, &cert))
-            .is_ok_and(|b| !b.windows(10).any(|w| w == b"-----BEGIN"));
+        || crate::confine::read_confined(&cx.d, &cert, MAX_PEM, "certificate")
+            .is_ok_and(|(_, b)| !b.windows(10).any(|w| w == b"-----BEGIN"));
     if !p12 {
         return Ok(ClientCertConfig {
             host: host.to_owned(),
@@ -503,7 +554,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 n.client_certs.push(c);
                 Ok(())
             })?;
-            for cert in replaced.iter().filter(|c| c.starts_with(IMPORTED) && **c != new_cert) {
+            for cert in replaced.iter().filter(|c| imported(c) && **c != new_cert) {
                 let _ = std::fs::remove_file(path_of(&cx.d, cert));
             }
             Ok(out)
@@ -531,7 +582,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 Ok(())
             })?;
             // A PEM converted from PKCS#12 belongs to its rule.
-            for cert in removed.iter().filter(|c| c.starts_with(IMPORTED)) {
+            for cert in removed.iter().filter(|c| imported(c)) {
                 let _ = std::fs::remove_file(path_of(&cx.d, cert));
             }
             Ok(out)

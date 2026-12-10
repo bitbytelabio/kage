@@ -175,9 +175,17 @@ fn netns(a: &NetnsArgs) -> Result<u8, Failure> {
         None::<&str>,
     )
     .map_err(|e| Failure::runtime("make / private", e))?;
-    let resolv = std::env::temp_dir().join(format!("kage-resolv-{}.conf", std::process::id()));
-    std::fs::write(&resolv, format!("nameserver {}\n", a.gateway))
-        .map_err(|e| Failure::runtime("write resolv.conf", e))?;
+    // A fresh name, created exclusively: nobody can plant the file (or a symlink) first.
+    let resolv = std::env::temp_dir().join(format!("kage-resolv-{}.conf", uuid::Uuid::new_v4()));
+    {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&resolv)
+            .and_then(|mut f| f.write_all(format!("nameserver {}\n", a.gateway).as_bytes()))
+            .map_err(|e| Failure::runtime("write resolv.conf", e))?;
+    }
     let bound = mount(
         Some(&resolv),
         "/etc/resolv.conf",
