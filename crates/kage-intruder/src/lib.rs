@@ -114,6 +114,7 @@ pub use kage_wire::http1::split_message;
 pub use log::LogSink;
 pub use record::TableRow;
 pub use scope::{gated_resolve, gated_resolve_for, gated_resolve_udp};
+pub use script::http::{remove_header, set_header, set_request_line};
 pub use script::insertion::{InsertionPoint, insert_payload, insertion_points};
 pub use script::{
     CheckRequest, Limits, OnResponse, OpenFile, Resolve, RunConfig, RunOutcome, RunPersona,

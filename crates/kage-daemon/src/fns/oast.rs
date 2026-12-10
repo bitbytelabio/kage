@@ -59,21 +59,44 @@ fn file_blind_hit(d: &Daemon, h: &crate::oast::Hit) {
         return;
     }
     let first_line = h.raw_request.lines().next().unwrap_or_default();
-    let issue = kage_proxy::NewIssue {
-        source: "active".to_owned(),
-        rule: "oast-interaction".to_owned(),
-        severity: "high".to_owned(),
-        confidence: "firm".to_owned(),
-        title: format!("Out-of-band {} interaction from an injected payload", h.protocol),
-        host: meta.host.clone(),
-        url: meta.url.clone(),
-        exchange: h.exchange.clone(),
-        evidence: format!("{} from {}: {first_line}", h.protocol, if h.remote.is_empty() { "?" } else { &h.remote }),
-        detail: "A probe carrying a unique {{oast}} domain caused the target side to contact it: blind SSRF, command injection or XML external entity resolution, depending on the payload (see the exchange).".to_owned(),
-        session: h.session.clone(),
-        dedup: format!("oast|{}|{}|{}", meta.method, meta.url_template, h.protocol),
-        cwe: "918,78,611".to_owned(),
-        remediation: "Find which payload in the probe triggered the lookup; block server-side fetches of user-supplied hosts, avoid shells and disable XML external entities.".to_owned(),
+    let evidence = format!("{} from {}: {first_line}", h.protocol, if h.remote.is_empty() { "?" } else { &h.remote });
+    // A labelled probe (`{{oast:<rule>[.<detail>]}}`) of a built-in check files under that rule.
+    let issue = match kage_scan::blind_rule(&h.label) {
+        Some(b) => {
+            let detail = h.label.split_once('.').map(|(_, d)| format!(" ({d})")).unwrap_or_default();
+            kage_proxy::NewIssue {
+                source: "active".to_owned(),
+                rule: b.rule.to_owned(),
+                severity: b.severity.to_owned(),
+                confidence: "firm".to_owned(),
+                title: format!("{}{detail} — {} interaction", b.title, h.protocol),
+                host: meta.host.clone(),
+                url: meta.url.clone(),
+                exchange: h.exchange.clone(),
+                evidence,
+                detail: format!("A probe carrying a unique OAST domain (label {}) made the target side contact it.", h.label),
+                session: h.session.clone(),
+                dedup: format!("oast|{}|{}|{}|{}", b.rule, meta.method, meta.url_template, h.label),
+                cwe: b.cwe.to_owned(),
+                remediation: b.remediation.to_owned(),
+            }
+        }
+        None => kage_proxy::NewIssue {
+            source: "active".to_owned(),
+            rule: "oast-interaction".to_owned(),
+            severity: "high".to_owned(),
+            confidence: "firm".to_owned(),
+            title: format!("Out-of-band {} interaction from an injected payload", h.protocol),
+            host: meta.host.clone(),
+            url: meta.url.clone(),
+            exchange: h.exchange.clone(),
+            evidence,
+            detail: "A probe carrying a unique {{oast}} domain caused the target side to contact it: blind SSRF, command injection or XML external entity resolution, depending on the payload (see the exchange).".to_owned(),
+            session: h.session.clone(),
+            dedup: format!("oast|{}|{}|{}", meta.method, meta.url_template, h.protocol),
+            cwe: "918,78,611".to_owned(),
+            remediation: "Find which payload in the probe triggered the lookup; block server-side fetches of user-supplied hosts, avoid shells and disable XML external entities.".to_owned(),
+        },
     };
     if let Ok(Some(id)) = super::issues::file(d, issue) {
         super::issues::announce(d, id);

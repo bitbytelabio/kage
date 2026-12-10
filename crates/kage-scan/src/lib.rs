@@ -836,24 +836,198 @@ fn normalized_origin(url: &str) -> Option<String> {
 /// Helpers prepended to every built-in active check.
 pub const ACTIVE_PRELUDE: &str = include_str!("../scripts/active/prelude.rhai");
 
-/// The built-in active checks run by `job start scan --builtin`: each defines
-/// `fn check(ex)` over `scan.points` / `scan.probe` and returns issue maps with a CWE and a
-/// remediation. Blind cases send `{{oast}}` payloads; their out-of-band hits are filed by the
-/// daemon when they arrive.
-pub const ACTIVE_CHECKS: &[(&str, &str)] = &[
-    ("sqli", include_str!("../scripts/active/sqli.rhai")),
-    ("xss", include_str!("../scripts/active/xss.rhai")),
-    ("ssti", include_str!("../scripts/active/ssti.rhai")),
-    (
-        "traversal",
-        include_str!("../scripts/active/traversal.rhai"),
-    ),
-    ("cmdi", include_str!("../scripts/active/cmdi.rhai")),
-    ("xxe", include_str!("../scripts/active/xxe.rhai")),
-    ("redirect", include_str!("../scripts/active/redirect.rhai")),
-    ("ssrf", include_str!("../scripts/active/ssrf.rhai")),
-    ("crlf", include_str!("../scripts/active/crlf.rhai")),
+/// Where an active check runs within a scan job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckScope {
+    /// On every target exchange.
+    Exchange,
+    /// Once per origin (`scheme://host:port`) per job, on its first target exchange.
+    Host,
+}
+
+/// A built-in active check: a Rhai script defining `fn check(ex)` over `scan.points` /
+/// `scan.probe` that returns issue maps with a CWE and a remediation.
+pub struct ActiveCheck {
+    /// The check's name (`--builtin` id, script file stem).
+    pub name: &'static str,
+    pub scope: CheckScope,
+    /// Every issue rule id it files, blind `{{oast:<rule>}}` labels included.
+    pub rules: &'static [&'static str],
+    /// The script source (without the prelude).
+    pub src: &'static str,
+}
+
+// A macro: `include_str!` needs the script path as a literal.
+macro_rules! check {
+    ($name:literal, $scope:ident, [$($rule:literal),+ $(,)?]) => {
+        ActiveCheck {
+            name: $name,
+            scope: CheckScope::$scope,
+            rules: &[$($rule),+],
+            src: include_str!(concat!("../scripts/active/", $name, ".rhai")),
+        }
+    };
+}
+
+/// The built-in active checks run by `job start scan` (`--builtin` picks some). Blind cases
+/// send `{{oast:<rule>}}` payloads; their out-of-band hits are filed under that rule by the
+/// daemon when they arrive (see [`BLIND_RULES`]).
+pub const ACTIVE_CHECKS: &[ActiveCheck] = &[
+    check!("sqli", Exchange, ["sqli-error", "sqli-boolean", "sqli-time", "sqli-oob"]),
+    check!("xss", Exchange, ["xss-reflected", "xss-attribute", "xss-script", "xss-url"]),
+    check!("ssti", Exchange, ["ssti"]),
+    check!("traversal", Exchange, ["path-traversal", "source-disclosure"]),
+    check!("cmdi", Exchange, ["cmdi-time", "cmdi-output", "cmdi-oob"]),
+    check!("xxe", Exchange, ["xxe", "xinclude", "xml-entity-expansion", "xxe-oob"]),
+    check!("redirect", Exchange, ["open-redirect"]),
+    check!("ssrf", Exchange, ["ssrf-metadata", "ssrf-oob"]),
+    check!("crlf", Exchange, ["crlf-injection"]),
+    check!("xss-stored", Exchange, ["xss-stored", "input-stored"]),
+    check!("xss-blind", Exchange, ["xss-blind"]),
+    check!("csti", Exchange, ["csti"]),
+    check!("code-injection", Exchange, ["code-injection"]),
+    check!("ssi", Exchange, ["ssi"]),
+    check!("xslt", Exchange, ["xslt-injection"]),
+    check!("xml-injection", Exchange, ["xml-injection"]),
+    check!("xpath", Exchange, ["xpath-injection"]),
+    check!("ldap", Exchange, ["ldap-injection"]),
+    check!("nosqli", Exchange, ["nosqli-error", "nosqli-operator", "nosqli-time"]),
+    check!("smtp", Exchange, ["smtp-injection"]),
+    check!("log4shell", Exchange, ["log4shell"]),
+    check!("text4shell", Exchange, ["text4shell"]),
+    check!("hpp", Exchange, ["hpp"]),
+    check!("suspect-transform", Exchange, ["suspect-transform"]),
+    check!("param-tamper", Exchange, ["param-tamper"]),
+    check!("padding-oracle", Exchange, ["padding-oracle"]),
+    check!("jwt", Exchange, ["jwt-signature-not-verified", "jwt-none-alg", "jwt-weak-secret"]),
+    check!("host-header", Exchange, ["host-header-injection", "client-ip-spoofable", "ssrf-host"]),
+    check!("cache-poisoning", Exchange, ["cache-poisoning"]),
+    check!("cache-deception", Exchange, ["cache-deception"]),
+    check!("cors", Exchange, ["cors-arbitrary-origin", "cors-null-origin", "cors-origin-bypass", "cors-http-origin"]),
+    check!("csrf", Exchange, ["csrf-token-not-verified", "csrf"]),
+    check!("get-for-post", Exchange, ["get-for-post"]),
+    check!("forbidden-bypass", Exchange, ["forbidden-bypass"]),
+    check!("user-agent", Exchange, ["user-agent-dependent"]),
+    check!("backup-files", Exchange, ["backup-file"]),
+    check!("graphql", Exchange, ["graphql-introspection", "graphql-suggestions", "graphql-get", "graphql-csrf"]),
+    check!("spring4shell", Exchange, ["spring4shell"]),
+    check!("shellshock", Exchange, ["shellshock"]),
+    check!("php-cgi", Exchange, ["php-cgi-source", "php-cgi-rce"]),
+    check!("fastjson", Exchange, ["fastjson"]),
+    check!("proto-pollution", Exchange, ["proto-pollution"]),
+    check!("hidden-files", Host, ["exposed-vcs", "exposed-config", "exposed-key", "exposed-debug", "exposed-actuator", "exposed-api-docs", "exposed-panel", "exposed-backup", "crossdomain-wildcard"]),
+    check!("dir-listing", Host, ["directory-listing"]),
+    check!("http-methods", Host, ["trace-enabled", "risky-methods"]),
+    check!("cloud-metadata", Host, ["cloud-metadata"]),
+    check!("oob-headers", Host, ["ssrf-header", "httpoxy"]),
+    check!("react2shell", Host, ["react2shell"]),
 ];
+
+/// How an out-of-band hit of a labelled probe (`{{oast:<rule>}}` or `{{oast:<rule>.<detail>}}`)
+/// is filed.
+pub struct BlindRule {
+    pub rule: &'static str,
+    pub title: &'static str,
+    pub severity: &'static str,
+    pub cwe: &'static str,
+    pub remediation: &'static str,
+}
+
+/// The rules of blind active-check probes.
+pub const BLIND_RULES: &[BlindRule] = &[
+    BlindRule {
+        rule: "sqli-oob",
+        title: "SQL injection (out-of-band)",
+        severity: "high",
+        cwe: "89",
+        remediation: "Use parameterized queries for every value that reaches SQL; never build queries by string concatenation.",
+    },
+    BlindRule {
+        rule: "cmdi-oob",
+        title: "OS command injection (out-of-band)",
+        severity: "critical",
+        cwe: "78",
+        remediation: "Do not pass user input to a shell; call programs with an argument vector and validate values against an allow-list.",
+    },
+    BlindRule {
+        rule: "xxe-oob",
+        title: "XML external entity injection (out-of-band)",
+        severity: "high",
+        cwe: "611",
+        remediation: "Disable DTDs and external entity resolution in the XML parser.",
+    },
+    BlindRule {
+        rule: "ssrf-oob",
+        title: "Server-side request forgery (out-of-band)",
+        severity: "high",
+        cwe: "918",
+        remediation: "Fetch only allow-listed hosts; resolve and block private, loopback and link-local addresses.",
+    },
+    BlindRule {
+        rule: "ssrf-host",
+        title: "Routing-based SSRF via the Host header",
+        severity: "high",
+        cwe: "918",
+        remediation: "Route requests only for known Host values; reject or default every other Host.",
+    },
+    BlindRule {
+        rule: "ssrf-header",
+        title: "External service interaction via a request header",
+        severity: "medium",
+        cwe: "918",
+        remediation: "Do not fetch or resolve hosts taken from request headers such as Referer or X-Forwarded-For.",
+    },
+    BlindRule {
+        rule: "httpoxy",
+        title: "HTTPoxy: Proxy header used as outbound proxy",
+        severity: "high",
+        cwe: "20",
+        remediation: "Strip the Proxy request header before it reaches CGI or application code (HTTP_PROXY).",
+    },
+    BlindRule {
+        rule: "xss-blind",
+        title: "Blind cross-site scripting",
+        severity: "high",
+        cwe: "79",
+        remediation: "Encode stored data for its output context in every view, back-office and log viewers included.",
+    },
+    BlindRule {
+        rule: "smtp-injection",
+        title: "SMTP header injection",
+        severity: "medium",
+        cwe: "93",
+        remediation: "Reject CR and LF in values used for mail headers; build mails with a library that validates addresses.",
+    },
+    BlindRule {
+        rule: "log4shell",
+        title: "Log4Shell JNDI lookup (CVE-2021-44228)",
+        severity: "critical",
+        cwe: "917",
+        remediation: "Upgrade log4j-core to 2.17.1 or later (or remove the JndiLookup class).",
+    },
+    BlindRule {
+        rule: "text4shell",
+        title: "Text4Shell interpolation (CVE-2022-42889)",
+        severity: "critical",
+        cwe: "917",
+        remediation: "Upgrade Apache Commons Text to 1.10.0 or later and never interpolate user input.",
+    },
+    BlindRule {
+        rule: "fastjson",
+        title: "Fastjson autoType deserialization",
+        severity: "critical",
+        cwe: "502",
+        remediation: "Upgrade fastjson (or move to fastjson2) and enable safeMode so @type is never honoured.",
+    },
+];
+
+/// The blind rule of an OAST label `rule` or `rule.detail`.
+#[must_use]
+pub fn blind_rule(label: &str) -> Option<&'static BlindRule> {
+    let key = label.split('.').next().unwrap_or(label);
+    BLIND_RULES.iter().find(|r| r.rule == key)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -2133,5 +2307,88 @@ mod tests {
         );
         assert_eq!(frames[1].id, 2);
         assert!(frames[1].outcome.issues.is_empty());
+    }
+
+    /// The string literals that open each `needle(` call in `src` (calls whose first argument
+    /// is not a literal are skipped).
+    fn first_literals<'a>(src: &'a str, needle: &str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        for (i, _) in src.match_indices(needle) {
+            let rest = src[i + needle.len()..].trim_start();
+            if let Some(lit) = rest.strip_prefix('"')
+                && let Some(end) = lit.find('"')
+            {
+                out.push(&lit[..end]);
+            }
+        }
+        out
+    }
+
+    /// Every `{{oast:<label>` label of `src`, cut at `}` or `.`.
+    fn blind_labels(src: &str) -> Vec<&str> {
+        src.match_indices("{{oast:")
+            .map(|(i, m)| {
+                let rest = &src[i + m.len()..];
+                &rest[..rest.find(['}', '.']).unwrap_or(rest.len())]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn active_checks_compile() {
+        let mut engine = rhai::Engine::new();
+        // The limits of the daemon's script engine (kage-script).
+        engine.set_max_expr_depths(128, 64);
+        for c in ACTIVE_CHECKS {
+            let src = format!("fn kg_strength() {{ \"medium\" }}\n{ACTIVE_PRELUDE}\n{}", c.src);
+            let ast = engine
+                .compile(&src)
+                .unwrap_or_else(|e| panic!("{}: {e}", c.name));
+            assert!(
+                ast.iter_functions()
+                    .any(|f| f.name == "check" && f.params.len() == 1),
+                "{} defines no fn check(ex)",
+                c.name
+            );
+        }
+    }
+
+    #[test]
+    fn active_check_rules_match_scripts() {
+        use std::collections::HashSet;
+
+        let mut names = HashSet::new();
+        let mut rules = HashSet::new();
+        for c in ACTIVE_CHECKS {
+            assert!(names.insert(c.name), "check {} listed twice", c.name);
+            for r in c.rules {
+                assert!(rules.insert(*r), "rule {r} filed by two checks");
+                assert!(
+                    c.src.contains(&format!("\"{r}\"")) || c.src.contains(&format!("{{{{oast:{r}")),
+                    "{}: rule {r} never filed",
+                    c.name
+                );
+            }
+            for call in ["kg_issue(", "kg_req_issue(", "kg_url_issue("] {
+                for r in first_literals(c.src, call) {
+                    assert!(c.rules.contains(&r), "{}: {r} is not in its rules", c.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blind_labels_are_known() {
+        for c in ACTIVE_CHECKS {
+            for label in blind_labels(c.src) {
+                assert!(blind_rule(label).is_some(), "{}: unknown blind rule {label}", c.name);
+                assert!(c.rules.contains(&label), "{}: {label} is not in its rules", c.name);
+            }
+        }
+        assert_eq!(
+            blind_rule("ssrf-header.referer").map(|b| b.rule),
+            Some("ssrf-header")
+        );
+        assert!(blind_rule("nope").is_none(), "unknown labels have no rule");
     }
 }

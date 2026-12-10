@@ -149,7 +149,9 @@ fn is_named(text: &str, name: &str) -> bool {
     field(text).is_some_and(|(n, _)| n.eq_ignore_ascii_case(name))
 }
 
-pub(super) fn set_header(msg: &str, name: &str, value: &str) -> Result<String, String> {
+/// `msg` with header `name` set to `value`: its first line replaced (later ones dropped), else
+/// added after the last header.
+pub fn set_header(msg: &str, name: &str, value: &str) -> Result<String, String> {
     let head = head_of(msg, "http_set_header")?;
     let mut seen = false;
     let out = rewrite_headers(
@@ -178,7 +180,8 @@ pub(super) fn set_header(msg: &str, name: &str, value: &str) -> Result<String, S
     ))
 }
 
-pub(super) fn remove_header(msg: &str, name: &str) -> Result<String, String> {
+/// `msg` without any `name` header line.
+pub fn remove_header(msg: &str, name: &str) -> Result<String, String> {
     let head = head_of(msg, "http_remove_header")?;
     Ok(rewrite_headers(
         msg,
@@ -302,7 +305,8 @@ pub(super) fn set_param(msg: &str, name: &str, value: &str) -> Result<String, St
     ))
 }
 
-pub(super) fn set_request_line(msg: &str, method: &str, target: &str) -> Result<String, String> {
+/// `msg` with the method and request target of its first line replaced (the HTTP version kept).
+pub fn set_request_line(msg: &str, method: &str, target: &str) -> Result<String, String> {
     head_of(msg, "http_set_request_line")?;
     let (line, eol) = split_eol(msg.split_inclusive('\n').next().unwrap_or_default());
     let version = line.splitn(3, ' ').nth(2);

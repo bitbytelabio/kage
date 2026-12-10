@@ -373,6 +373,14 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// `X*Y` of the first `{{X*Y}}` in `q` (decimal digits only), as a template engine would.
+fn template_product(q: &str) -> Option<u64> {
+    let start = q.find("{{")? + 2;
+    let end = start + q[start..].find("}}")?;
+    let (x, y) = q[start..end].split_once('*')?;
+    Some(x.parse::<u64>().ok()? * y.parse::<u64>().ok()?)
+}
+
 #[test]
 fn builtin_active_checks_find_injections_with_cwe() {
     let p = Project::new("active");
@@ -388,8 +396,8 @@ fn builtin_active_checks_find_injections_with_cwe() {
         if q.contains('\'') {
             body = "You have an error in your SQL syntax; check the manual".to_owned();
         }
-        if q.contains("{{7*191}}") {
-            body = "<p>1337</p>".to_owned();
+        if let Some(n) = template_product(&q) {
+            body = format!("<p>{n}</p>");
         }
         if q.contains("etc/passwd") {
             body = "root:x:0:0:root:/root:/bin/bash".to_owned();

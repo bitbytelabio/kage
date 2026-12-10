@@ -83,7 +83,7 @@ impl Draft {
 }
 
 /// Header lines `"Name: value"` from an array or one string.
-fn header_list(a: &Args<'_>, k: &str) -> Vec<(String, String)> {
+pub(super) fn header_list(a: &Args<'_>, k: &str) -> Vec<(String, String)> {
     match a.get(k) {
         Some(Value::Object(o)) => o
             .iter()

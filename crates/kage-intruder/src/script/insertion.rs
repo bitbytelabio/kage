@@ -4,10 +4,12 @@
 //!
 //! Points, in order: interesting path segments (`path:<n>`), query pairs (`query:<name>`),
 //! a few injectable headers (`header:<Name>`), cookies (`cookie:<name>`), then the body:
-//! urlencoded form pairs (`form:<name>`), JSON leaves (`json:<pointer>`) or multipart fields
-//! (`multipart:<name>`, `multipart:<name>.filename`). A repeated name gets `#<k>` from its
-//! second occurrence. A value holding JSON, or base64 of JSON, yields nested points
-//! (`query:data>b64>json:/user/id`), at most two levels deep.
+//! urlencoded form pairs (`form:<name>`), JSON leaves (`json:<pointer>`), XML element text,
+//! CDATA and attribute values (`xml:<path>`, e.g. `xml:/soap:Envelope/soap:Body/m:Get/m:id`,
+//! `xml:/r/item[2]/@id`) or multipart fields (`multipart:<name>`, `multipart:<name>.filename`).
+//! A repeated name gets `#<k>` from its second occurrence. A value holding JSON or XML, or
+//! base64 of either, yields nested points (`query:data>b64>json:/user/id`, `query:x>xml:/a/b`,
+//! `query:SAMLRequest>b64>xml:/samlp:AuthnRequest/@ID`), at most two levels deep.
 
 use std::sync::LazyLock;
 
@@ -27,8 +29,10 @@ use super::http::set_header;
 const MAX_POINTS: usize = 500;
 /// Nested levels below a root point.
 const MAX_NEST: usize = 2;
-/// Shortest value tried as base64 of JSON.
+/// Shortest value tried as base64 of a JSON or XML document.
 const MIN_B64_LEN: usize = 8;
+/// Deepest XML element nesting parsed; deeper documents yield no points.
+const MAX_XML_DEPTH: usize = 256;
 /// Bytes a path segment keeps as-is: RFC 3986 unreserved.
 const PATH_KEEP: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -61,19 +65,38 @@ enum RootEnc {
     Json {
         string: bool,
     },
+    Xml(XmlForm),
     MultipartValue,
     MultipartFilename,
+}
+
+/// How an XML leaf's text is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum XmlForm {
+    /// Element text (entities decoded).
+    Text,
+    /// The content of an element's only CDATA section.
+    Cdata,
+    /// An attribute value between this quote byte (`"` or `'`).
+    Attr(u8),
+}
+
+/// One level's leaf kind under a nested point.
+#[derive(Clone, Copy, Debug)]
+enum Leaf {
+    Json { string: bool },
+    Xml(XmlForm),
 }
 
 /// One level of nesting under a point's decoded value.
 #[derive(Clone, Copy, Debug)]
 struct Nest {
-    /// `Some(url_safe, padded)`: the parent value is base64 of the JSON text.
+    /// `Some(url_safe, padded)`: the parent value is base64 of the document text.
     b64: Option<(bool, bool)>,
-    /// Byte span of the leaf token in the JSON text.
+    /// Byte span of the leaf token in the document text.
     start: usize,
     end: usize,
-    string: bool,
+    leaf: Leaf,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +123,16 @@ struct JsonLeaf {
     start: usize,
     end: usize,
     is_string: bool,
+}
+
+/// An XML element text, CDATA content or attribute value: its path (`/a/b[2]`, `/a/@id`) and
+/// byte span (inside the quotes or CDATA markers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct XmlLeaf {
+    path: String,
+    start: usize,
+    end: usize,
+    form: XmlForm,
 }
 
 /// Every insertion point of `msg`.
@@ -214,6 +247,24 @@ fn points(msg: &str) -> Vec<Point> {
                 } else {
                     out.push(p);
                 }
+            }
+        } else if (content_type.contains("xml") || trimmed.starts_with('<'))
+            && let Some(leaves) = xml_leaves(text)
+        {
+            for leaf in leaves {
+                let value = leaf_text(Leaf::Xml(leaf.form), &text[leaf.start..leaf.end]);
+                push_with_children(
+                    &mut out,
+                    root_point(
+                        format!("xml:{}", leaf.path),
+                        "xml",
+                        leaf.path,
+                        value,
+                        (body_start + leaf.start, body_start + leaf.end),
+                        RootEnc::Xml(leaf.form),
+                        true,
+                    ),
+                );
             }
         }
     }
@@ -514,20 +565,69 @@ fn push_with_children(out: &mut Vec<Point>, p: Point) {
     out.extend(children);
 }
 
-/// Points nested in `parent`'s value: its JSON leaves, or those of its base64-decoded JSON.
+/// A leaf of a JSON or XML document held in a value.
+struct DocLeaf {
+    kind: &'static str,
+    /// JSON pointer or XML path.
+    name: String,
+    start: usize,
+    end: usize,
+    leaf: Leaf,
+}
+
+/// The leaves of `text` when it is a JSON object/array or an XML document with leaves.
+fn doc_leaves(text: &str) -> Option<Vec<DocLeaf>> {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with(['{', '[']) {
+        let leaves = json_leaves(text)?;
+        return Some(
+            leaves
+                .into_iter()
+                .map(|l| DocLeaf {
+                    kind: "json",
+                    name: l.pointer,
+                    start: l.start,
+                    end: l.end,
+                    leaf: Leaf::Json {
+                        string: l.is_string,
+                    },
+                })
+                .collect(),
+        );
+    }
+    if trimmed.starts_with('<') {
+        let leaves = xml_leaves(text).filter(|l| !l.is_empty())?;
+        return Some(
+            leaves
+                .into_iter()
+                .map(|l| DocLeaf {
+                    kind: "xml",
+                    name: l.path,
+                    start: l.start,
+                    end: l.end,
+                    leaf: Leaf::Xml(l.form),
+                })
+                .collect(),
+        );
+    }
+    None
+}
+
+/// Points nested in `parent`'s value: the leaves of the JSON or XML document it holds,
+/// directly or base64-encoded.
 fn nested(parent: &Point, depth: usize) -> Vec<Point> {
     if depth >= MAX_NEST {
         return Vec::new();
     }
     let value = parent.value.as_str();
     let mut found = None;
-    if value.len() >= 2 && value.trim_start().starts_with(['{', '[']) {
-        found = json_leaves(value).map(|l| (None, value.to_owned(), l));
+    if value.len() >= 2 {
+        found = doc_leaves(value).map(|l| (None, value.to_owned(), l));
     }
     if found.is_none()
         && value.len() >= MIN_B64_LEN
-        && let Some((url, padded, text)) = b64_json(value)
-        && let Some(leaves) = json_leaves(&text)
+        && let Some((url, padded, text)) = b64_text(value)
+        && let Some(leaves) = doc_leaves(&text)
     {
         found = Some((Some((url, padded)), text, leaves));
     }
@@ -546,20 +646,21 @@ fn nested(parent: &Point, depth: usize) -> Vec<Point> {
             b64,
             start: leaf.start,
             end: leaf.end,
-            string: leaf.is_string,
+            leaf: leaf.leaf,
         });
         let child = Point {
-            id: format!("{}{tag}>json:{}", parent.id, leaf.pointer),
-            kind: "json",
-            name: leaf.pointer.clone(),
-            value: leaf_value(&text[leaf.start..leaf.end], leaf.is_string),
+            id: format!("{}{tag}>{}:{}", parent.id, leaf.kind, leaf.name),
+            kind: leaf.kind,
+            value: leaf_text(leaf.leaf, &text[leaf.start..leaf.end]),
+            name: leaf.name,
             nest,
             ..parent.clone()
         };
-        let grandchildren = if leaf.is_string {
-            nested(&child, depth + 1)
-        } else {
+        // Numbers, booleans and nulls hold no document.
+        let grandchildren = if matches!(leaf.leaf, Leaf::Json { string: false }) {
             Vec::new()
+        } else {
+            nested(&child, depth + 1)
         };
         out.push(child);
         out.extend(grandchildren);
@@ -581,14 +682,294 @@ fn b64_engine(url: bool, padded: bool) -> GeneralPurpose {
     )
 }
 
-/// `(url_safe, padded, text)` when `value` is base64 of a JSON object or array.
-fn b64_json(value: &str) -> Option<(bool, bool, String)> {
+/// `(url_safe, padded, text)` when `value` is base64 of UTF-8 text.
+fn b64_text(value: &str) -> Option<(bool, bool, String)> {
     let url = value.contains(['-', '_']);
     let padded = value.ends_with('=');
     let raw = b64_engine(url, padded).decode(value).ok()?;
     let text = String::from_utf8(raw).ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
-    (parsed.is_object() || parsed.is_array()).then_some((url, padded, text))
+    Some((url, padded, text))
+}
+
+/// An element open while scanning an XML document.
+struct OpenElem {
+    qname: String,
+    path: String,
+    content_start: usize,
+    has_child: bool,
+    /// Child element names seen so far, with their counts.
+    counts: Vec<(String, usize)>,
+}
+
+/// Whether `b` may start an XML name (ASCII letters, `_`, `:` or any non-ASCII byte).
+fn xml_name_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b':' || b >= 0x80
+}
+
+/// End of the name starting at `pos`: the first whitespace, `/`, `>` or `=`.
+fn xml_name_end(b: &[u8], mut pos: usize) -> usize {
+    while pos < b.len() && !matches!(b[pos], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>' | b'=') {
+        pos += 1;
+    }
+    pos
+}
+
+/// Position just past `needle` at or after `from`.
+fn past(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    find(b.get(from..)?, needle).map(|i| from + i + needle.len())
+}
+
+/// Position just past the `<!DOCTYPE …>` starting at `pos`, internal subset included; quoted
+/// strings may hold `[`, `]` and `>`.
+fn doctype_end(b: &[u8], mut pos: usize) -> Option<usize> {
+    let mut quote = None;
+    let mut subset = false;
+    while pos < b.len() {
+        let c = b[pos];
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'[' if !subset => subset = true,
+                b']' if subset => subset = false,
+                b'>' if !subset => return Some(pos + 1),
+                _ => {}
+            },
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Every element text, CDATA content and attribute value of the XML document `text`, in
+/// document order (`xmlns` declarations excluded); `None` when it is not well-formed enough
+/// to rewrite safely.
+fn xml_leaves(text: &str) -> Option<Vec<XmlLeaf>> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut stack: Vec<OpenElem> = Vec::new();
+    let mut root_seen = false;
+    let mut pos = 0;
+    while pos < b.len() {
+        if b[pos] != b'<' {
+            // Text outside the root element is not XML.
+            if stack.is_empty() && !b[pos].is_ascii_whitespace() {
+                return None;
+            }
+            pos += 1;
+            continue;
+        }
+        let rest = &b[pos..];
+        if rest.starts_with(b"<?") {
+            pos = past(b, pos + 2, b"?>")?;
+        } else if rest.starts_with(b"<!--") {
+            pos = past(b, pos + 4, b"-->")?;
+        } else if rest.starts_with(b"<![CDATA[") {
+            if stack.is_empty() {
+                return None;
+            }
+            pos = past(b, pos + 9, b"]]>")?;
+        } else if rest.starts_with(b"<!DOCTYPE") {
+            if root_seen || !stack.is_empty() {
+                return None;
+            }
+            pos = doctype_end(b, pos + 9)?;
+        } else if rest.starts_with(b"<!") {
+            return None;
+        } else if rest.starts_with(b"</") {
+            let close = past(b, pos + 2, b">")?;
+            let name = std::str::from_utf8(&b[pos + 2..close - 1]).ok()?.trim();
+            let open = stack.pop()?;
+            if name != open.qname {
+                return None;
+            }
+            if !open.has_child {
+                let content = &text[open.content_start..pos];
+                let lead = content.len() - content.trim_start().len();
+                let trimmed = content.trim();
+                let inner = trimmed
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|t| t.strip_suffix("]]>"))
+                    .filter(|t| !t.contains("]]>"));
+                if let Some(inner) = inner {
+                    let start = open.content_start + lead + "<![CDATA[".len();
+                    out.push(XmlLeaf {
+                        path: open.path,
+                        start,
+                        end: start + inner.len(),
+                        form: XmlForm::Cdata,
+                    });
+                } else if !content.contains('<') {
+                    out.push(XmlLeaf {
+                        path: open.path,
+                        start: open.content_start,
+                        end: pos,
+                        form: XmlForm::Text,
+                    });
+                }
+            }
+            root_seen |= stack.is_empty();
+            pos = close;
+        } else {
+            // A start tag.
+            if (stack.is_empty() && root_seen) || !xml_name_start(*b.get(pos + 1)?) {
+                return None;
+            }
+            let name_end = xml_name_end(b, pos + 1);
+            let qname = std::str::from_utf8(&b[pos + 1..name_end]).ok()?.to_owned();
+            let path = match stack.last_mut() {
+                Some(parent) => {
+                    parent.has_child = true;
+                    let k = bump(&mut parent.counts, &qname);
+                    if k >= 2 {
+                        format!("{}/{qname}[{k}]", parent.path)
+                    } else {
+                        format!("{}/{qname}", parent.path)
+                    }
+                }
+                None => format!("/{qname}"),
+            };
+            pos = name_end;
+            loop {
+                pos = skip_ws(b, pos);
+                match b.get(pos)? {
+                    b'/' => {
+                        if b.get(pos + 1) != Some(&b'>') {
+                            return None;
+                        }
+                        root_seen |= stack.is_empty();
+                        pos += 2;
+                        break;
+                    }
+                    b'>' => {
+                        if stack.len() >= MAX_XML_DEPTH {
+                            return None;
+                        }
+                        stack.push(OpenElem {
+                            qname,
+                            path,
+                            content_start: pos + 1,
+                            has_child: false,
+                            counts: Vec::new(),
+                        });
+                        pos += 1;
+                        break;
+                    }
+                    _ => {
+                        let a_end = xml_name_end(b, pos);
+                        if a_end == pos {
+                            return None;
+                        }
+                        let attr = std::str::from_utf8(&b[pos..a_end]).ok()?;
+                        pos = skip_ws(b, a_end);
+                        if b.get(pos) != Some(&b'=') {
+                            return None;
+                        }
+                        pos = skip_ws(b, pos + 1);
+                        let quote = *b.get(pos)?;
+                        if quote != b'"' && quote != b'\'' {
+                            return None;
+                        }
+                        let v_start = pos + 1;
+                        let v_end = v_start + b.get(v_start..)?.iter().position(|&c| c == quote)?;
+                        if b[v_start..v_end].contains(&b'<') {
+                            return None;
+                        }
+                        if attr != "xmlns" && !attr.starts_with("xmlns:") {
+                            out.push(XmlLeaf {
+                                path: format!("{path}/@{attr}"),
+                                start: v_start,
+                                end: v_end,
+                                form: XmlForm::Attr(quote),
+                            });
+                        }
+                        pos = v_end + 1;
+                    }
+                }
+            }
+        }
+    }
+    (stack.is_empty() && root_seen).then_some(out)
+}
+
+/// `s` with the predefined XML entities and character references decoded (one pass; unknown
+/// entities are kept as written).
+fn xml_unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let decoded = rest.find(';').filter(|&e| e <= 12).and_then(|e| {
+            let c = match &rest[1..e] {
+                "lt" => '<',
+                "gt" => '>',
+                "amp" => '&',
+                "quot" => '"',
+                "apos" => '\'',
+                r => {
+                    let n = match r.strip_prefix("#x").or_else(|| r.strip_prefix("#X")) {
+                        Some(h) => u32::from_str_radix(h, 16).ok()?,
+                        None => r.strip_prefix('#')?.parse().ok()?,
+                    };
+                    char::from_u32(n)?
+                }
+            };
+            Some((c, e))
+        });
+        match decoded {
+            Some((c, e)) => {
+                out.push(c);
+                rest = &rest[e + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `s` escaped for an XML leaf written as `form`.
+fn xml_escape(form: XmlForm, s: &str) -> String {
+    if form == XmlForm::Cdata {
+        return s.replace("]]>", "]]]]><![CDATA[>");
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match (c, form) {
+            ('&', _) => out.push_str("&amp;"),
+            ('<', _) => out.push_str("&lt;"),
+            ('>', XmlForm::Text) => out.push_str("&gt;"),
+            ('"', XmlForm::Attr(b'"')) => out.push_str("&quot;"),
+            ('\'', XmlForm::Attr(b'\'')) => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The text a leaf token stands for.
+fn leaf_text(leaf: Leaf, token: &str) -> String {
+    match leaf {
+        Leaf::Json { string } => leaf_value(token, string),
+        Leaf::Xml(XmlForm::Cdata) => token.to_owned(),
+        Leaf::Xml(_) => xml_unescape(token),
+    }
+}
+
+/// The token written for a nested leaf's new text (a nested JSON leaf becomes a string).
+fn leaf_token(leaf: Leaf, value: &str) -> String {
+    match leaf {
+        Leaf::Json { .. } => json_string(value),
+        Leaf::Xml(form) => xml_escape(form, value),
+    }
 }
 
 /// Every scalar leaf of the JSON document `text`; `None` when it is not valid JSON.
@@ -714,7 +1095,7 @@ fn new_root_value(p: &Point, root_value: &str, payload: &str) -> String {
     if p.nest.is_empty() {
         return payload.to_owned();
     }
-    // The JSON text of each level, top down.
+    // The document text of each level, top down.
     let mut texts = Vec::with_capacity(p.nest.len());
     let mut current = root_value.to_owned();
     for n in &p.nest {
@@ -726,13 +1107,13 @@ fn new_root_value(p: &Point, root_value: &str, payload: &str) -> String {
                 .unwrap_or_default(),
             None => current.clone(),
         };
-        current = leaf_value(text.get(n.start..n.end).unwrap_or_default(), n.string);
+        current = leaf_text(n.leaf, text.get(n.start..n.end).unwrap_or_default());
         texts.push(text);
     }
     // Bottom up: each level's leaf gets the new value of the level below it.
     let mut value = payload.to_owned();
     for (n, text) in p.nest.iter().zip(texts).rev() {
-        let token = json_string(&value);
+        let token = leaf_token(n.leaf, &value);
         let replaced = format!(
             "{}{token}{}",
             text.get(..n.start).unwrap_or_default(),
@@ -770,6 +1151,7 @@ fn encode_root(enc: RootEnc, value: &str, raw: bool, utf8: bool) -> Vec<u8> {
         RootEnc::Header => escape_bytes(&bytes(value), b"\r\n\0"),
         RootEnc::Cookie => escape_bytes(&bytes(value), b";\r\n\0"),
         RootEnc::Json { .. } => bytes(&json_string(value)),
+        RootEnc::Xml(form) => bytes(&xml_escape(form, value)),
         RootEnc::MultipartValue => bytes(value),
         RootEnc::MultipartFilename => bytes(&value.replace('"', "%22").replace(['\r', '\n'], "")),
     }
@@ -816,11 +1198,13 @@ fn insert(msg: &str, id: &str, payload: &str, raw: bool) -> Result<String, Strin
         RootEnc::Json { string } => leaf_value(&String::from_utf8_lossy(raw_root), string),
         RootEnc::Form => form_decode(raw_root),
         RootEnc::Path => text_of(&percent_decode(raw_root).collect::<Vec<u8>>()),
+        RootEnc::Xml(XmlForm::Cdata) => text_of(raw_root),
+        RootEnc::Xml(_) => xml_unescape(&text_of(raw_root)),
         _ => text_of(raw_root),
     };
-    // A JSON body is UTF-8; a nested value keeps the encoding its untouched text had, so a
-    // rebuilt UTF-8 value does not turn its other non-ASCII text into Latin-1 bytes.
-    let utf8 = matches!(p.enc, RootEnc::Json { .. })
+    // A JSON or XML body is UTF-8; a nested value keeps the encoding its untouched text had,
+    // so a rebuilt UTF-8 value does not turn its other non-ASCII text into Latin-1 bytes.
+    let utf8 = matches!(p.enc, RootEnc::Json { .. } | RootEnc::Xml(_))
         || (!p.nest.is_empty() && decodes_utf8(p.enc, raw_root));
     let value = new_root_value(&p, &root_value, payload);
     let mut out = Vec::with_capacity(bytes.len() + value.len() + 8);
@@ -1043,6 +1427,114 @@ mod tests {
             form_decode(value.as_bytes()),
             "{\"n\":\"\u{e9}t\u{e9}\",\"id\":\"2\"}"
         );
+    }
+
+    const SOAP: &str = r#"<?xml version="1.0"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><m:GetUser xmlns:m="urn:u" lang="en"><m:id>42</m:id><m:name><![CDATA[a<b]]></m:name><m:tag>x</m:tag><m:tag>y &amp; z</m:tag><m:empty/></m:GetUser></soap:Body></soap:Envelope>"#;
+    const USER: &str = "xml:/soap:Envelope/soap:Body/m:GetUser";
+
+    fn soap_req() -> String {
+        format!(
+            "POST /ws HTTP/1.1\r\nContent-Type: text/xml; charset=utf-8\r\nSOAPAction: \"urn:get\"\r\nContent-Length: {}\r\n\r\n{SOAP}",
+            SOAP.len()
+        )
+    }
+
+    /// The body of `msg`, checking that `Content-Length` matches it.
+    fn body_checked(msg: &str) -> &str {
+        let (head, body) = msg.split_once("\r\n\r\n").expect("head");
+        assert!(
+            head.contains(&format!("Content-Length: {}", body.len())),
+            "{msg}"
+        );
+        body
+    }
+
+    #[test]
+    fn xml_soap_points_and_values() {
+        let ps = points(&soap_req());
+        let got: Vec<(&str, &str)> = ps.iter().map(|p| (p.id.as_str(), p.value.as_str())).collect();
+        let want: Vec<(String, &str)> = [
+            ("/@lang", "en"),
+            ("/m:id", "42"),
+            ("/m:name", "a<b"),
+            ("/m:tag", "x"),
+            ("/m:tag[2]", "y & z"),
+        ]
+        .into_iter()
+        .map(|(s, v)| (format!("{USER}{s}"), v))
+        .collect();
+        assert_eq!(
+            got,
+            want.iter().map(|(s, v)| (s.as_str(), *v)).collect::<Vec<_>>()
+        );
+        assert!(
+            ps.iter().all(|p| p.kind == "xml"),
+            "kinds: {:?}",
+            ps.iter().map(|p| p.kind).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn xml_insert_escapes_per_form() {
+        let id = format!("{USER}/m:id");
+        let out = insert(&soap_req(), &id, "1<2&\"", false).expect("insert");
+        assert!(body_checked(&out).contains("<m:id>1&lt;2&amp;\"</m:id>"), "{out}");
+        let out = insert(&soap_req(), &id, "1<2&\"", true).expect("raw insert");
+        assert!(body_checked(&out).contains("<m:id>1<2&\"</m:id>"), "{out}");
+        let out = insert(&soap_req(), &format!("{USER}/@lang"), "a\"b", false).expect("attr");
+        assert!(body_checked(&out).contains("lang=\"a&quot;b\""), "{out}");
+        let out = insert(&soap_req(), &format!("{USER}/m:name"), "x]]>y", false).expect("cdata");
+        assert!(
+            body_checked(&out).contains("<m:name><![CDATA[x]]]]><![CDATA[>y]]></m:name>"),
+            "{out}"
+        );
+        // Everything else is kept byte for byte.
+        let out = insert(&soap_req(), &format!("{USER}/m:tag[2]"), "q", false).expect("tag");
+        assert_eq!(body_checked(&out), SOAP.replace("y &amp; z", "q"));
+    }
+
+    #[test]
+    fn nested_xml_in_values() {
+        let q: String = form_urlencoded::byte_serialize(b"<a><b>1</b></a>").collect();
+        let msg = format!("GET /?x={q} HTTP/1.1\r\nHost: t\r\n\r\n");
+        assert!(ids(&msg).contains(&"query:x>xml:/a/b".to_owned()), "{:?}", ids(&msg));
+        let out = insert(&msg, "query:x>xml:/a/b", "2", false).expect("insert");
+        let value = out
+            .split("x=")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .expect("x value");
+        assert_eq!(form_decode(value.as_bytes()), "<a><b>2</b></a>");
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(r#"<r id="7"/>"#);
+        let q: String = form_urlencoded::byte_serialize(b64.as_bytes()).collect();
+        let msg = format!("GET /?s={q} HTTP/1.1\r\nHost: t\r\n\r\n");
+        assert!(ids(&msg).contains(&"query:s>b64>xml:/r/@id".to_owned()), "{:?}", ids(&msg));
+        let out = insert(&msg, "query:s>b64>xml:/r/@id", "8", false).expect("insert");
+        let value = out
+            .split("s=")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .expect("s value");
+        let xml = base64::engine::general_purpose::STANDARD
+            .decode(form_decode(value.as_bytes()))
+            .expect("base64");
+        assert_eq!(xml, br#"<r id="8"/>"#);
+    }
+
+    #[test]
+    fn malformed_xml_has_no_points() {
+        for body in ["<a><b></a>", "<a>", "<3 love"] {
+            let msg = format!(
+                "POST / HTTP/1.1\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            assert!(
+                ids(&msg).iter().all(|i| !i.starts_with("xml:")),
+                "{body}: {:?}",
+                ids(&msg)
+            );
+        }
     }
 
     #[test]

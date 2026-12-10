@@ -39,6 +39,18 @@ fn kg_time(list) {
     if kg_strength() == "low" { [] } else { list }
 }
 
+// `list` joined by `sep` (the engine has no array `join`).
+fn kg_join(list, sep) {
+    let text = "";
+    for i in 0..list.len() {
+        if i > 0 {
+            text += sep;
+        }
+        text += list[i];
+    }
+    text
+}
+
 // A short random marker.
 fn kg_token() {
     "kg" + hex_encode(random_bytes(4))
@@ -77,6 +89,99 @@ fn kg_issue(rule, title, severity, confidence, p, r, evidence, detail, cwe, reme
         cwe: cwe,
         remediation: remediation,
         exchange: r.x
+    }
+}
+
+// Random integer in lo..hi (hi exclusive, hi - lo ≤ 65536).
+fn kg_rand(lo, hi) {
+    let b = random_bytes(2);
+    lo + (b[0] * 256 + b[1]) % (hi - lo)
+}
+
+// `scheme://host[:port]` of an exchange row.
+fn kg_origin(ex) {
+    regex_find("^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]+", ex.url)
+}
+
+// Request target (path and query) of an exchange row.
+fn kg_target(ex) {
+    let t = ex.url.sub_string(kg_origin(ex).len());
+    if t == "" { "/" } else { t }
+}
+
+// Path without the query.
+fn kg_path(ex) {
+    let t = kg_target(ex);
+    let q = t.index_of("?");
+    if q < 0 { t } else { t.sub_string(0, q) }
+}
+
+// Query string without `?` ("" when none).
+fn kg_query(ex) {
+    let t = kg_target(ex);
+    let q = t.index_of("?");
+    if q < 0 { "" } else { t.sub_string(q + 1) }
+}
+
+// `target` with the encoded `pair` appended to its query.
+fn kg_add_query(target, pair) {
+    if target.contains("?") { target + "&" + pair } else { target + "?" + pair }
+}
+
+// Whether a probe answered HTML.
+fn kg_html(r) {
+    kg_header(r, "content-type").to_lower().contains("html")
+}
+
+// Response similarity of two probes (0..1).
+fn kg_similar(a, b) {
+    diff(a.x, b.x).similarity
+}
+
+// First value of request header `name` of the recorded exchange, or "".
+fn kg_req_header(ex, name) {
+    let want = name.to_lower();
+    for h in history.request(ex.id).headers {
+        if h[0].to_lower() == want {
+            return h[1];
+        }
+    }
+    ""
+}
+
+// A GET of `path` on the exchange's origin (method, target and body replaced).
+fn kg_get(ex, path) {
+    scan.probe(ex.id, "", "", #{method: "GET", path: path, body: "", del_header: ["Content-Type"]})
+}
+
+// An issue about the whole request (no insertion point): deduplicated per endpoint and title.
+fn kg_req_issue(rule, title, severity, confidence, r, evidence, detail, cwe, remediation) {
+    #{
+        rule: rule,
+        title: title,
+        severity: severity,
+        confidence: confidence,
+        evidence: evidence,
+        detail: detail,
+        cwe: cwe,
+        remediation: remediation,
+        exchange: r.x
+    }
+}
+
+// An issue about one URL (host-level findings): deduplicated by that URL.
+fn kg_url_issue(rule, title, severity, confidence, r, evidence, detail, cwe, remediation) {
+    #{
+        rule: rule,
+        title: title,
+        severity: severity,
+        confidence: confidence,
+        evidence: evidence,
+        detail: detail,
+        cwe: cwe,
+        remediation: remediation,
+        exchange: r.x,
+        url: r.url
     }
 }
 

@@ -2,6 +2,7 @@
 //! and the authorization matrix. Start returns a handle at once; rows stream into
 //! `state.sqlite` and `job.wait` blocks ≤ 55 s (then `{pending: true}`, CLI exit 5).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
@@ -541,18 +542,35 @@ fn scan_policy_of(cx: &Cx, a: &Args<'_>) -> Result<(String, Confidence), CallErr
     Ok((strength, threshold))
 }
 
+/// One check a scan job runs.
+struct ScanCheck {
+    name: String,
+    src: String,
+    scope: kage_scan::CheckScope,
+}
+
+impl ScanCheck {
+    /// A user check (`--checks`, `--source`): runs on every exchange.
+    fn custom(name: String, src: String) -> Self {
+        Self {
+            name,
+            src,
+            scope: kage_scan::CheckScope::Exchange,
+        }
+    }
+}
+
 /// Check scripts with `fn kg_strength()` prepended.
-fn check_scripts(
-    cx: &Cx,
-    a: &Args<'_>,
-    strength: &str,
-) -> Result<Vec<(String, String)>, CallError> {
+fn check_scripts(cx: &Cx, a: &Args<'_>, strength: &str) -> Result<Vec<ScanCheck>, CallError> {
     let head = format!("fn kg_strength() {{ {strength:?} }}\n");
     let disabled = cx.d.config.get().scan.disabled;
-    let checks: Vec<(String, String)> = check_sources(cx, a)?
+    let checks: Vec<ScanCheck> = check_sources(cx, a)?
         .into_iter()
-        .filter(|(name, _)| !disabled.contains(name))
-        .map(|(name, src)| (name, format!("{head}{src}")))
+        .filter(|c| !disabled.contains(&c.name))
+        .map(|c| ScanCheck {
+            src: format!("{head}{}", c.src),
+            ..c
+        })
         .collect();
     if checks.is_empty() {
         return Err(
@@ -564,9 +582,9 @@ fn check_scripts(
 }
 
 /// Check scripts: `checks` names a .rhai file or a directory of them (relative to the project).
-fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallError> {
+fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<ScanCheck>, CallError> {
     if let Some(src) = a.str("source") {
-        return Ok(vec![("inline".to_owned(), src)]);
+        return Ok(vec![ScanCheck::custom("inline".to_owned(), src)]);
     }
     let builtin = a.strings("builtin");
     if !builtin.is_empty() || a.str("checks").is_none() {
@@ -598,7 +616,7 @@ fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallErr
         files
             .into_iter()
             .map(|f| {
-                Ok((
+                Ok(ScanCheck::custom(
                     f.file_stem()
                         .unwrap_or_default()
                         .to_string_lossy()
@@ -608,7 +626,7 @@ fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallErr
             })
             .collect()
     } else {
-        Ok(vec![(
+        Ok(vec![ScanCheck::custom(
             path.file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()
@@ -619,11 +637,11 @@ fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallErr
 }
 
 /// The built-in active checks named in `names` (`all` or empty: every one), with the prelude.
-fn builtin_checks(names: &[String]) -> Result<Vec<(String, String)>, CallError> {
+fn builtin_checks(names: &[String]) -> Result<Vec<ScanCheck>, CallError> {
     let all = names.is_empty() || names.iter().any(|n| n == "all");
     for n in names.iter().filter(|n| *n != "all") {
-        if !kage_scan::ACTIVE_CHECKS.iter().any(|(c, _)| c == n) {
-            let known: Vec<&str> = kage_scan::ACTIVE_CHECKS.iter().map(|(c, _)| *c).collect();
+        if !kage_scan::ACTIVE_CHECKS.iter().any(|c| c.name == n) {
+            let known: Vec<&str> = kage_scan::ACTIVE_CHECKS.iter().map(|c| c.name).collect();
             return Err(CallError::usage(format!(
                 "unknown built-in check {n:?}; checks: {}",
                 known.join(", ")
@@ -632,12 +650,11 @@ fn builtin_checks(names: &[String]) -> Result<Vec<(String, String)>, CallError> 
     }
     Ok(kage_scan::ACTIVE_CHECKS
         .iter()
-        .filter(|(c, _)| all || names.iter().any(|n| n == c))
-        .map(|(c, src)| {
-            (
-                (*c).to_owned(),
-                format!("{}\n{src}", kage_scan::ACTIVE_PRELUDE),
-            )
+        .filter(|c| all || names.iter().any(|n| n == c.name))
+        .map(|c| ScanCheck {
+            name: c.name.to_owned(),
+            src: format!("{}\n{}", kage_scan::ACTIVE_PRELUDE, c.src),
+            scope: c.scope,
         })
         .collect())
 }
@@ -708,7 +725,12 @@ fn issue_of(v: &Value, check: &str, ex: &kage_proxy::ExchangeMeta, session: &str
         evidence: s("evidence"),
         detail: s("detail"),
         session: session.to_owned(),
-        dedup: format!("active|{rule}|{}|{}|{title}", ex.method, ex.url_template),
+        // A finding about one URL (host-level checks) is that URL's, whichever exchange led there.
+        dedup: if s("url").is_empty() {
+            format!("active|{rule}|{}|{}|{title}", ex.method, ex.url_template)
+        } else {
+            format!("active|{rule}|{}|{title}", s("url"))
+        },
         cwe: match v.get("cwe") {
             Some(Value::Array(a)) => a
                 .iter()
@@ -724,17 +746,33 @@ fn issue_of(v: &Value, check: &str, ex: &kage_proxy::ExchangeMeta, session: &str
     }
 }
 
+/// Starts a scan job. `origins[i]` is `scheme://host:port` of `ids[i]` ("" when unknown): a
+/// host-scope check runs on the first exchange of each origin only.
+#[allow(clippy::too_many_arguments)]
 fn start_scan(
     cx: &Cx,
     a: &Args<'_>,
     ids: Vec<String>,
-    checks: Vec<(String, String)>,
+    origins: Vec<String>,
+    checks: Vec<ScanCheck>,
     threshold: Confidence,
     persona: Option<String>,
     resume: Option<Resume>,
 ) -> Result<Value, CallError> {
-    let planned = (ids.len() * checks.len()) as i64;
-    let spec = json!({"targets": ids.len(), "checks": checks.iter().map(|(n, _)| n).collect::<Vec<_>>(), "persona": persona});
+    let hosts = origins
+        .iter()
+        .filter(|o| !o.is_empty())
+        .collect::<HashSet<_>>()
+        .len();
+    let planned: usize = checks
+        .iter()
+        .map(|c| match c.scope {
+            kage_scan::CheckScope::Host => hosts,
+            kage_scan::CheckScope::Exchange => ids.len(),
+        })
+        .sum();
+    let planned = planned as i64;
+    let spec = json!({"targets": ids.len(), "checks": checks.iter().map(|c| &c.name).collect::<Vec<_>>(), "persona": persona});
     let job = Resume::or_new(resume, || {
         cx.d.jobs.create(
             &cx.d.state,
@@ -756,10 +794,17 @@ fn start_scan(
         let mut filed = 0;
         let (mut runs, mut errors) = (0u64, 0u64);
         let mut last_err = String::new();
-        'outer: for (name, src) in &checks {
-            for ex_id in &ids {
+        'outer: for c in &checks {
+            let (name, src) = (&c.name, &c.src);
+            let mut seen = HashSet::<&str>::new();
+            for (ex_id, origin) in ids.iter().zip(&origins) {
                 if live.cancel.is_cancelled() || live.ctl.gate_blocking().is_err() {
                     break 'outer;
+                }
+                if c.scope == kage_scan::CheckScope::Host
+                    && (origin.is_empty() || !seen.insert(origin))
+                {
+                    continue;
                 }
                 if done.contains(&format!("{name} {ex_id}")) {
                     continue;
@@ -1131,7 +1176,7 @@ async fn wait(cx: &Cx, id: i64, secs: u64) -> Result<Value, CallError> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.start", Effect::Sends)
-            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active checks on --from IDs or --host: the built-in SQLi, XSS, SSTI, traversal, command injection, XXE, open redirect, SSRF and CRLF checks by default (--builtin to pick), or your Rhai `fn check(ex)` scripts (--checks FILE|DIR, --source) returning issue maps {title, severity, confidence, evidence, detail, cwe, remediation}; blind payloads use {{oast}} and their hits are filed when they arrive), crawl (a breadth-first spider from --url/--from over the scope, or the seeds' hosts without one: links, GET forms, script paths, robots.txt and sitemap.xml; pages recorded as origin spider; --browser PROFILE reads links from the live DOM and captures XHR; --max-pages, --max-depth), script (--source, no op/time budget; prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
+            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active checks on --from IDs or --host: every built-in active check by default (--builtin to pick; scan.rules lists them, kind=active), or your Rhai `fn check(ex)` scripts (--checks FILE|DIR, --source) returning issue maps {title, severity, confidence, evidence, detail, cwe, remediation}; blind payloads use {{oast}} and their hits are filed when they arrive), crawl (a breadth-first spider from --url/--from over the scope, or the seeds' hosts without one: links, GET forms, script paths, robots.txt and sitemap.xml; pages recorded as origin spider; --browser PROFILE reads links from the live DOM and captures XHR; --max-pages, --max-depth), script (--source, no op/time budget; prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
             .arg("kind", "string", "intruder, scan, crawl, script, authz or sequencer")
             .returns("map")
             .opts(&[
@@ -1159,7 +1204,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("set_header", "array", "intruder: `Name: value` headers to set"),
                 ("raw", "string", "intruder: raw HTTP/1 request (with --url as endpoint)"),
                 ("checks", "path", "scan: .rhai file or directory"),
-                ("builtin", "array", "scan: built-in checks (all, sqli, xss, ssti, traversal, cmdi, xxe, redirect, ssrf, crlf); the default without --checks/--source"),
+                ("builtin", "array", "scan: built-in checks by name (all, or ids from scan.rules kind=active); the default without --checks/--source"),
                 ("source", "string", "script: Rhai source; scan: one inline check"),
                 ("strength", "string", "scan: low, medium or high (insertion points and payloads per check; default session/kage.toml scan.strength)"),
                 ("threshold", "string", "scan: minimum confidence to file: tentative, firm or certain (default kage.toml scan.threshold)"),
@@ -1267,15 +1312,24 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                 "scan" => {
                     let cx2 = cx.clone();
                     let v2 = v.clone();
-                    let (ids, checks, threshold) =
+                    let (ids, origins, checks, threshold) =
                         tokio::task::spawn_blocking(move || -> Result<_, CallError> {
                             let a = Args::new("job.start", &v2);
                             let (strength, threshold) = scan_policy_of(&cx2, &a)?;
-                            Ok((
-                                targets(&cx2, &a)?,
-                                check_scripts(&cx2, &a, &strength)?,
-                                threshold,
-                            ))
+                            let ids = targets(&cx2, &a)?;
+                            let origins: Vec<String> = ids
+                                .iter()
+                                .map(|id| {
+                                    cx2.d
+                                        .traffic
+                                        .meta(id)
+                                        .ok()
+                                        .and_then(|m| url::Url::parse(&m.url).ok())
+                                        .map(|u| u.origin().ascii_serialization())
+                                        .unwrap_or_default()
+                                })
+                                .collect();
+                            Ok((ids, origins, check_scripts(&cx2, &a, &strength)?, threshold))
                         })
                         .await
                         .map_err(|e| CallError::runtime(e.to_string()))??;
@@ -1285,7 +1339,7 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                     {
                         return Err(CallError::not_found(format!("persona {p}")));
                     }
-                    start_scan(cx, &a, ids, checks, threshold, persona, resume)
+                    start_scan(cx, &a, ids, origins, checks, threshold, persona, resume)
                 }
                 "script" => start_script(cx, &a, resume),
                 "crawl" => {

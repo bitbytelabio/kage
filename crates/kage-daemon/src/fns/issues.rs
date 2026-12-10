@@ -289,13 +289,15 @@ fn filters_json(s: &ScanConfig) -> Value {
 /// Whether `id` names a passive rule or a built-in active check.
 fn known_rule(d: &Daemon, id: &str) -> bool {
     d.passive.scanner.rules().any(|r| r.id == id)
-        || kage_scan::ACTIVE_CHECKS.iter().any(|(c, _)| *c == id)
+        || kage_scan::ACTIVE_CHECKS
+            .iter()
+            .any(|c| c.name == id || c.rules.contains(&id))
 }
 
 fn register_policy(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("scan.rules", Effect::Reads)
-            .doc("The passive rules (built-in and <data>/scan/*.rhai) and built-in active checks, with whether the scan policy disables them: {id, name, severity, cwe, kind, disabled}.")
+            .doc("The passive rules (built-in and <data>/scan/*.rhai) and built-in active checks, with whether the scan policy disables them: {id, name, severity, cwe, kind, disabled}; active checks add scope (exchange, or host: once per origin per job) and the issue rules they file.")
             .returns("map"),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
@@ -310,8 +312,12 @@ fn register_policy(r: &mut Registry<Cx>) {
                     })
                     .collect();
                 items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-                for (c, _) in kage_scan::ACTIVE_CHECKS {
-                    items.push(json!({"id": c, "name": c, "severity": "", "cwe": [], "kind": "active", "disabled": disabled.contains(*c)}));
+                for c in kage_scan::ACTIVE_CHECKS {
+                    let scope = match c.scope {
+                        kage_scan::CheckScope::Exchange => "exchange",
+                        kage_scan::CheckScope::Host => "host",
+                    };
+                    items.push(json!({"id": c.name, "name": c.name, "severity": "", "cwe": [], "kind": "active", "scope": scope, "rules": c.rules, "disabled": disabled.contains(c.name)}));
                 }
                 Ok(json!({"items": items, "meta": {"total": items.len()}}))
             })

@@ -2,7 +2,7 @@
 
 mod api;
 mod dispatch;
-mod http;
+pub(crate) mod http;
 pub(crate) mod insertion;
 
 use std::fs::File;
