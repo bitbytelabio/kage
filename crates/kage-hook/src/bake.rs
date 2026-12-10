@@ -16,7 +16,7 @@ use crate::stdlib::{BASE64_URL, Fallible, with_bytes};
 /// Longest recipe; bounds the work of one native call.
 const MAX_RECIPE_STEPS: usize = 64;
 /// Most encoding layers `smart_decode` peels.
-const SMART_MAX_LAYERS: usize = 8;
+pub(crate) const SMART_MAX_LAYERS: usize = 8;
 
 /// Position of the data argument for helpers that do not take it first.
 const DATA_ARG: &[(&str, usize)] = &[
@@ -219,15 +219,8 @@ fn inverse(name: &str) -> Option<(Cow<'static, str>, bool)> {
 }
 
 fn smart_decode(data: Dynamic) -> Fallible<Map> {
-    let mut bytes = with_bytes(&data, "smart_decode", <[u8]>::to_vec)?;
-    let mut recipe = Array::new();
-    for _ in 0..SMART_MAX_LAYERS {
-        let Some((step, out)) = peel(&bytes) else {
-            break;
-        };
-        recipe.push(step.into());
-        bytes = out;
-    }
+    let (bytes, steps) = with_bytes(&data, "smart_decode", crate::codec_api::smart_decode)?;
+    let recipe: Array = steps.into_iter().map(Dynamic::from).collect();
     let data = match String::from_utf8(bytes) {
         Ok(text) => text.into(),
         Err(e) => Dynamic::from_blob(e.into_bytes()),
@@ -239,7 +232,7 @@ fn smart_decode(data: Dynamic) -> Fallible<Map> {
 }
 
 /// Decodes the outermost layer of `bytes` with the first detector that fires.
-fn peel(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+pub(crate) fn peel(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
     if bytes.starts_with(&[0x1f, 0x8b])
         && let Ok(out) = gzip_decompress(bytes)
     {

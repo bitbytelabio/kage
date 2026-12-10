@@ -296,6 +296,9 @@ impl Traffic {
         if f.since > 0 {
             add("ts>=?", vec![Box::new(f.since)]);
         }
+        if f.until > 0 {
+            add("ts<=?", vec![Box::new(f.until)]);
+        }
         if self.scope_active() {
             match f.scope {
                 ScopeFilter::All => {}

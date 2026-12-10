@@ -557,6 +557,10 @@ async fn poll_imported(cx: &Cx, id: &str) -> Result<(), CallError> {
 
 /// Fetches new mail for one box from its provider.
 async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
+    // Polling stores messages and OAST hits (and files findings): not for read-only sessions.
+    if cx.s.ro {
+        return Ok(());
+    }
     let provider: String =
         cx.d.state
             .conn()

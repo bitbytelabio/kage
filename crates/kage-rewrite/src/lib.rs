@@ -27,10 +27,11 @@ pub use error::{ActionError, Error, PatternError, Result};
 pub use matcher::{CompiledMatchers, body_allowed, compile_matchers, parse_path_query};
 pub use rule::{
     ACTION_DELETE_HEADER, ACTION_REPLACE_BODY, ACTION_REPLACE_HEADER, ACTION_REPLACE_URL,
-    ACTION_SET_BODY, ACTION_SET_HEADER, ACTION_SET_METHOD, ACTION_SET_PATH_QUERY,
-    ACTION_SET_STATUS, Action, BODY_DEPENDENT_HEADERS, HeaderMatcher, MAX_BODY_SIZE, MAX_EXPANSION,
-    MAX_PATTERN_SIZE, MAX_VALUE_SIZE, Matchers, PHASE_REQUEST, PHASE_RESPONSE, PHASE_WS_MESSAGE,
-    RewriteRule, has_connection_header, header_target, header_value, is_valid_token, validate,
+    ACTION_RESPOND, ACTION_SET_BODY, ACTION_SET_HEADER, ACTION_SET_METHOD, ACTION_SET_PATH_QUERY,
+    ACTION_SET_STATUS, ACTION_SET_TARGET, Action, BODY_DEPENDENT_HEADERS, HeaderMatcher,
+    MAX_BODY_SIZE, MAX_EXPANSION, MAX_PATTERN_SIZE, MAX_RESPOND_BODY, MAX_VALUE_SIZE, Matchers,
+    PHASE_REQUEST, PHASE_RESPONSE, PHASE_WS_MESSAGE, RewriteRule, has_connection_header,
+    header_target, header_value, is_valid_token, validate,
 };
 pub use set::{ErrorLog, LastError, Options, Set};
 pub use trace::{

@@ -35,7 +35,7 @@ const PROTOCOL: &str = "2025-06-18";
 /// Namespaces (and bare functions) typed by default.
 const CORE: &[&str] = &[
     "history", "http", "issue", "job", "scan", "scope", "oast", "export", "import", "audit", "ws",
-    "icpt", "diff",
+    "icpt", "diff", "codec",
 ];
 
 /// Names of the generic tools; a typed tool never shadows one.
@@ -479,6 +479,71 @@ async fn read_resource(sh: &Shared, params: &Value) -> Result<Value, Value> {
     }
 }
 
+/// Key fragments whose values an MCP notification never carries (a key containing one, in any
+/// case, is redacted: `access_token`, `X-Api-Key`, `set-cookie`…).
+const SECRET_KEYS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "password",
+    "passwd",
+    "token",
+    "secret",
+    "api_key",
+    "api-key",
+    "apikey",
+];
+
+/// `name: value` / `name=value` credentials inside free text, the name possibly prefixed
+/// (`access_token=`, `client_secret=`, `X-Api-Key:`).
+static SECRET_TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)([\w-]*(?:authorization|password|passwd|token|secret|api[_-]?key))(["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|digest)\s+)?[^\s"',;&]+"#,
+    )
+    .expect("valid regex")
+});
+
+/// `Cookie:` / `Set-Cookie:` lines: every pair up to the end of the line.
+static COOKIE_TEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)\b((?:set-)?cookie)(["']?\s*[:=]\s*)[^\r\n"]+"#).expect("valid regex")
+});
+
+/// Replaces credential values in event data: values of keys containing a [`SECRET_KEYS`]
+/// fragment (at any depth) become `[redacted]`, and strings go through [`redact_text`].
+fn redact_event(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                let key = k.to_ascii_lowercase();
+                if SECRET_KEYS.iter().any(|s| key.contains(s)) {
+                    *x = json!("[redacted]");
+                } else {
+                    redact_event(x);
+                }
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                redact_event(x);
+            }
+        }
+        Value::String(s) => {
+            let r = redact_text(s);
+            if r != *s {
+                *s = r;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `text` with `Authorization: …`, `access_token=…`, cookie lines and the like redacted.
+fn redact_text(text: &str) -> String {
+    let text = COOKIE_TEXT.replace_all(text, "$1$2[redacted]");
+    SECRET_TEXT
+        .replace_all(&text, "$1$2[redacted]")
+        .into_owned()
+}
+
 /// Forwards the session's watch events as `notifications/message` until stdin closes.
 async fn forward_events(sh: Arc<Shared>) {
     let mut since = 0;
@@ -500,7 +565,9 @@ async fn forward_events(sh: Arc<Shared>) {
                     if ev.seq > 0 {
                         since = ev.seq;
                     }
-                    let data: Value = serde_json::from_str(&ev.json).unwrap_or(Value::Null);
+                    let mut data: Value = serde_json::from_str(&ev.json).unwrap_or(Value::Null);
+                    redact_event(&mut data);
+                    let line = redact_text(&ev.line);
                     let level = if matches!(
                         ev.kind.as_str(),
                         "issue" | "held" | "oast" | "scope-blocked"
@@ -512,7 +579,7 @@ async fn forward_events(sh: Arc<Shared>) {
                     sh.send(json!({
                         "jsonrpc": "2.0",
                         "method": "notifications/message",
-                        "params": {"level": level, "logger": "kage", "data": {"kind": ev.kind, "seq": ev.seq, "line": ev.line, "data": data}},
+                        "params": {"level": level, "logger": "kage", "data": {"kind": ev.kind, "seq": ev.seq, "line": line, "data": data}},
                     }));
                 }
             }
@@ -658,6 +725,29 @@ pub(crate) async fn serve(data: PathBuf, args: McpArgs) -> Result<u8, RpcError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notifications_redact_credentials() {
+        for (input, secret) in [
+            ("Authorization: Bearer sekret1", "sekret1"),
+            ("GET /cb?code=1&access_token=sekret2&x=1", "sekret2"),
+            ("client_secret=sekret3", "sekret3"),
+            ("Cookie: sid=a; auth=sekret4", "sekret4"),
+            ("X-Api-Key: sekret5", "sekret5"),
+        ] {
+            let out = redact_text(input);
+            assert!(
+                !out.contains(secret) && out.contains("[redacted]"),
+                "{input} → {out}"
+            );
+        }
+        assert_eq!(redact_text("GET /a?q=1"), "GET /a?q=1");
+        let mut v = json!({"url": "/x?refresh_token=sekret6", "headers": {"Set-Cookie": "s=sekret7"}, "nested": [{"access_token": "sekret8"}], "n": 1});
+        redact_event(&mut v);
+        let s = v.to_string();
+        assert!(!s.contains("sekret"), "{s}");
+        assert_eq!(v["n"], 1);
+    }
 
     #[test]
     fn typed_tools_follow_the_selection_and_keep_schemas() {

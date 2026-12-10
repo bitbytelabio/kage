@@ -19,7 +19,7 @@ fn check(ex) {
         }
     }
     for p in kg_points(ex, 40) {
-        for q in payloads {
+        for q in kg_take(payloads) {
             let r = scan.probe(ex.id, p.id, q[0], #{raw: q[1]});
             let m = regex_find("root:[^:\\n]*:0:0:", r.body);
             if m == () {

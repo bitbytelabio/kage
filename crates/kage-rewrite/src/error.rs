@@ -94,6 +94,11 @@ pub enum ActionError {
     InvalidHeaderValue,
     #[error("value must be a status from 200 to 599, except 204 and 304")]
     InvalidStatus,
+    /// A `respond` value is malformed; holds what is wrong, never the value.
+    #[error("value must be JSON {{status, headers, body_b64}}: {0}")]
+    InvalidRespond(&'static str),
+    #[error("value must be http(s)://host[:port] without path, query or userinfo")]
+    InvalidTarget,
     #[error("unknown action type")]
     UnknownType,
 }

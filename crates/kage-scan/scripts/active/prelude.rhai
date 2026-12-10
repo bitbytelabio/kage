@@ -1,12 +1,42 @@
-// Helpers shared by the built-in active checks (prepended to each check).
+// Helpers shared by the built-in active checks (prepended to each check, after the job's
+// `fn kg_strength()`, which returns "low", "medium" or "high").
 
-// The first `max` insertion points of the exchange.
+// `max` scaled by the scan strength: a quarter at low (at least 1), twice at high.
+fn kg_scale(max) {
+    let s = kg_strength();
+    if s == "low" {
+        let n = max / 4;
+        if n < 1 { 1 } else { n }
+    } else if s == "high" {
+        max * 2
+    } else {
+        max
+    }
+}
+
+// The first insertion points of the exchange: `max` of them, scaled by the strength.
 fn kg_points(ex, max) {
+    let max = kg_scale(max);
     let ps = scan.points(ex.id).items;
     if ps.len() > max {
         ps.truncate(max);
     }
     ps
+}
+
+// The payloads to try: the first third (at least one) at low strength, all otherwise.
+fn kg_take(list) {
+    if kg_strength() == "low" {
+        let n = list.len() / 3;
+        if n < 1 { n = 1; }
+        list.truncate(n);
+    }
+    list
+}
+
+// Time-based payloads: none at low strength (each costs seconds), all otherwise.
+fn kg_time(list) {
+    if kg_strength() == "low" { [] } else { list }
 }
 
 // A short random marker.

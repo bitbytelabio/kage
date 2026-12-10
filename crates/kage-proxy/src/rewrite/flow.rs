@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use http::Uri;
 use kage_engine::{
-    Addon, BodyStream, ClientConn, ConnContext, Flow, FlowDone, FlowRequest, Headers, ProxyError,
-    uri_hostname,
+    Addon, BodyStream, ClientConn, ConnContext, Flow, FlowDone, FlowRequest, FlowResponse, Headers,
+    ProxyError, uri_hostname,
 };
 use kage_rewrite::{
     self as rewrite, ApplyResult, ERR_CLASS_PANIC, ERR_CLASS_TRANSPORT, Input, MAX_BODY_SIZE,
@@ -1262,7 +1262,8 @@ impl Addon for Sink {
             return;
         }
         let entry = new_entry(flow, set, hooks, &res);
-        if !t.snaps.reserve(key_of(flow), entry) {
+        let reserved = t.snaps.reserve(key_of(flow), entry);
+        if !reserved && res.respond.is_none() {
             return;
         }
         if res.changed {
@@ -1270,6 +1271,13 @@ impl Addon for Sink {
             flow.request.url = res.request.url;
             flow.request.header = Headers(res.request.header);
             flow.request.body = res.request.body;
+        }
+        // Map local: the engine answers with this response and runs no response addon, so the
+        // response path (response rules, recording with the request trace) runs here.
+        if let Some(r) = res.respond {
+            let status = u16::try_from(r.status).unwrap_or(200);
+            flow.response = Some(FlowResponse::with_body(status, Headers(r.header), r.body));
+            self.response(flow);
         }
     }
 

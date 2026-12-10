@@ -42,6 +42,7 @@
 
 mod bake;
 mod codec;
+pub mod codec_api;
 mod compress;
 mod crypto;
 mod engine;

@@ -134,7 +134,7 @@ impl Severity {
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "info" => Some(Severity::Info),
             "low" => Some(Severity::Low),
@@ -164,7 +164,7 @@ impl Confidence {
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "tentative" => Some(Confidence::Tentative),
             "firm" => Some(Confidence::Firm),

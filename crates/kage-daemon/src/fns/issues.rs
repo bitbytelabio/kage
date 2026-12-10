@@ -1,7 +1,8 @@
 //! `issue.*`: findings from the live passive scan, active checks, the authz matrix and agents;
 //! plus the passive scanner the pump feeds with new exchanges.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
 
 use kage_proxy::{IssueQuery, IssueRow, NewIssue, severity_rank};
 use kage_scan::{ScanInput, Scanner};
@@ -10,6 +11,7 @@ use kage_view::{Handle, Kind, fence};
 use serde_json::{Value, json};
 
 use super::blocking;
+use crate::config::{AlertFilter, ScanConfig};
 use crate::daemon::{Cx, Daemon};
 use crate::util::proxy_err;
 
@@ -60,15 +62,122 @@ pub(crate) fn announce(d: &Daemon, id: i64) {
     );
 }
 
+/// The compiled `[scan]` policy every finding passes through before it is filed.
+#[derive(Debug, Default)]
+pub(crate) struct ScanPolicy {
+    disabled: HashSet<String>,
+    /// (rule or `*`, URL regex, action) in order.
+    filters: Vec<(String, Option<regex::Regex>, String)>,
+}
+
+/// Actions an alert filter takes.
+const FILTER_ACTIONS: &[&str] = &["drop", "info", "low", "medium", "high", "critical"];
+
+impl ScanPolicy {
+    pub(crate) fn build(c: &ScanConfig) -> Result<Self, CallError> {
+        let mut filters = Vec::with_capacity(c.filters.len());
+        for (i, f) in c.filters.iter().enumerate() {
+            if !FILTER_ACTIONS.contains(&f.action.as_str()) {
+                return Err(CallError::usage(format!(
+                    "scan filter {i}: action must be one of {FILTER_ACTIONS:?}"
+                )));
+            }
+            let re = if f.url.is_empty() {
+                None
+            } else {
+                Some(
+                    regex::RegexBuilder::new(&f.url)
+                        .size_limit(1 << 20)
+                        .build()
+                        .map_err(|e| CallError::usage(format!("scan filter {i}: url: {e}")))?,
+                )
+            };
+            let rule = if f.rule.is_empty() {
+                "*".to_owned()
+            } else {
+                f.rule.clone()
+            };
+            filters.push((rule, re, f.action.clone()));
+        }
+        Ok(Self {
+            disabled: c.disabled.iter().cloned().collect(),
+            filters,
+        })
+    }
+
+    /// The finding as it is filed, or `None` when the policy drops it. A rule id matches the
+    /// finding's rule or the active `check` that filed it. `bypass_disabled` files even a
+    /// disabled rule's finding (an agent filed it on purpose).
+    fn apply(
+        &self,
+        mut ni: NewIssue,
+        check: Option<&str>,
+        bypass_disabled: bool,
+    ) -> Option<NewIssue> {
+        let names = |r: &str| r == ni.rule || check == Some(r);
+        if !bypass_disabled && self.disabled.iter().any(|r| names(r)) {
+            return None;
+        }
+        let hit = self.filters.iter().find(|(rule, re, _)| {
+            (rule == "*" || names(rule)) && re.as_ref().is_none_or(|re| re.is_match(&ni.url))
+        });
+        match hit {
+            Some((_, _, action)) if action == "drop" => None,
+            Some((_, _, action)) => {
+                ni.severity.clone_from(action);
+                Some(ni)
+            }
+            None => Some(ni),
+        }
+    }
+}
+
+/// Files a finding through the scan policy: `Ok(None)` when the policy dropped it or it is
+/// already filed.
+pub(crate) fn file(d: &Daemon, ni: NewIssue) -> kage_proxy::Result<Option<i64>> {
+    file_from(d, ni, None)
+}
+
+/// [`file`] for a finding of the active check `check` (its policy name besides the rule id).
+pub(crate) fn file_from(
+    d: &Daemon,
+    ni: NewIssue,
+    check: Option<&str>,
+) -> kage_proxy::Result<Option<i64>> {
+    let policy = Arc::clone(&d.passive.policy.read().unwrap_or_else(|e| e.into_inner()));
+    match policy.apply(ni, check, false) {
+        Some(ni) => d.traffic.issue_add(&ni),
+        None => Ok(None),
+    }
+}
+
+/// Rebuilds the policy from `kage.toml` (after an edit of `[scan]`).
+pub(crate) fn reload_policy(d: &Daemon) -> Result<(), CallError> {
+    let p = ScanPolicy::build(&d.config.get().scan)?;
+    *d.passive.policy.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(p);
+    Ok(())
+}
+
 /// The passive scanner: built-in kage-scan rules plus `<data>/scan/*.rhai`.
 pub(crate) struct Passive {
     scanner: Scanner,
+    pub(crate) policy: RwLock<Arc<ScanPolicy>>,
 }
 
 impl Passive {
-    pub(crate) fn load(d: &std::path::Path) -> (Self, Vec<String>) {
-        let (scanner, warnings) = Scanner::with_dir(&d.join("scan"));
-        (Self { scanner }, warnings)
+    pub(crate) fn load(d: &std::path::Path, scan: &ScanConfig) -> (Self, Vec<String>) {
+        let (scanner, mut warnings) = Scanner::with_dir(&d.join("scan"));
+        let policy = ScanPolicy::build(scan).unwrap_or_else(|e| {
+            warnings.push(format!("kage.toml [scan]: {}; policy ignored", e.message));
+            ScanPolicy::default()
+        });
+        (
+            Self {
+                scanner,
+                policy: RwLock::new(Arc::new(policy)),
+            },
+            warnings,
+        )
     }
 
     /// Scans exchanges and files new issues; returns their ids.
@@ -128,7 +237,7 @@ impl Passive {
                         .map(|r| r.remediation.clone())
                         .unwrap_or_default(),
                 };
-                if let Ok(Some(n)) = d.traffic.issue_add(&ni) {
+                if let Ok(Some(n)) = file(d, ni) {
                     out.push(n);
                 }
             }
@@ -146,7 +255,151 @@ fn issue_id(raw: &str) -> Result<i64, CallError> {
 const STATES: &[&str] = &["new", "confirmed", "false_positive", "fixed", "reported"];
 const SEVERITIES: &[&str] = &["info", "low", "medium", "high", "critical"];
 
+/// Saves an edit of `[scan]` once the policy it makes compiles, then installs it.
+fn edit_scan(
+    d: &Daemon,
+    f: impl FnOnce(&mut ScanConfig) -> Result<(), CallError>,
+) -> Result<ScanConfig, CallError> {
+    let mut next = d.config.raw().scan;
+    f(&mut next)?;
+    ScanPolicy::build(&next)?;
+    let saved = d.config.update(|c| {
+        c.scan = next;
+        Ok(())
+    })?;
+    reload_policy(d)?;
+    Ok(saved.scan)
+}
+
+fn filters_json(s: &ScanConfig) -> Value {
+    let items: Vec<Value> = s
+        .filters
+        .iter()
+        .enumerate()
+        .map(|(i, f)| json!({"index": i, "rule": f.rule, "url": f.url, "action": f.action}))
+        .collect();
+    json!({"items": items, "meta": {"total": items.len()}})
+}
+
+/// Whether `id` names a passive rule or a built-in active check.
+fn known_rule(d: &Daemon, id: &str) -> bool {
+    d.passive.scanner.rules().any(|r| r.id == id)
+        || kage_scan::ACTIVE_CHECKS.iter().any(|(c, _)| *c == id)
+}
+
+fn register_policy(r: &mut Registry<Cx>) {
+    r.register(
+        FnDesc::new("scan.rules", Effect::Reads)
+            .doc("The passive rules (built-in and <data>/scan/*.rhai) and built-in active checks, with whether the scan policy disables them: {id, name, severity, cwe, kind, disabled}.")
+            .returns("map"),
+        |cx: Cx, _v| {
+            blocking(cx, move |cx| {
+                let disabled: HashSet<String> = cx.d.config.raw().scan.disabled.into_iter().collect();
+                let mut items: Vec<Value> = cx
+                    .d
+                    .passive
+                    .scanner
+                    .rules()
+                    .map(|r| {
+                        json!({"id": r.id, "name": r.name, "severity": r.severity.as_str(), "cwe": r.cwe, "kind": "passive", "disabled": disabled.contains(&r.id)})
+                    })
+                    .collect();
+                items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                for (c, _) in kage_scan::ACTIVE_CHECKS {
+                    items.push(json!({"id": c, "name": c, "severity": "", "cwe": [], "kind": "active", "disabled": disabled.contains(*c)}));
+                }
+                Ok(json!({"items": items, "meta": {"total": items.len()}}))
+            })
+        },
+    );
+    for (name, on) in [("scan.disable", false), ("scan.enable", true)] {
+        r.register(
+            FnDesc::new(name, Effect::Mutates)
+                .doc(if on {
+                    "Files findings of a rule again (removes it from kage.toml [scan] disabled)."
+                } else {
+                    "Stops filing findings of a rule (passive rule id, active issue rule id or check name), project-wide in kage.toml [scan] disabled. Agent-filed issues (issue.add) are never dropped. Unknown ids are kept (scripts may load later): `known` says whether it exists now."
+                })
+                .arg("id", "string", "rule id (see scan.rules)")
+                .returns("map"),
+            move |cx: Cx, v| {
+                blocking(cx, move |cx| {
+                    let a = Args::new(name, &v);
+                    let id = a.req_str("id")?;
+                    let saved = edit_scan(&cx.d, |s| {
+                        s.disabled.retain(|x| *x != id);
+                        if !on {
+                            s.disabled.push(id.clone());
+                        }
+                        Ok(())
+                    })?;
+                    Ok(json!({"id": id, "disabled": !on, "known": known_rule(&cx.d, &id), "all_disabled": saved.disabled}))
+                })
+            },
+        );
+    }
+    r.register(
+        FnDesc::new("scan.filter_add", Effect::Mutates)
+            .doc("Adds an alert filter (kage.toml [scan] filters): findings of `rule` (or * for any) whose URL matches `url` are dropped (action drop) or get that severity. The first matching filter wins; agent-filed issues are filtered too.")
+            .arg("rule", "string", "rule id or *")
+            .arg("action", "string", "drop, info, low, medium, high or critical")
+            .opts(&[("url", "string", "regex over the finding's URL (default any)")])
+            .returns("map")
+            .example(r#"scan.filter_add("*", "drop", #{url: "^https://cdn\\."})"#),
+        |cx: Cx, v| {
+            blocking(cx, move |cx| {
+                let a = Args::new("scan.filter_add", &v);
+                let f = AlertFilter {
+                    rule: a.req_str("rule")?,
+                    url: a.str_or("url", ""),
+                    action: a.req_str("action")?.to_ascii_lowercase(),
+                };
+                let saved = edit_scan(&cx.d, |s| {
+                    s.filters.push(f);
+                    Ok(())
+                })?;
+                Ok(filters_json(&saved))
+            })
+        },
+    );
+    r.register(
+        FnDesc::new("scan.filter_rm", Effect::Mutates)
+            .doc("Removes the alert filter at `index` (see scan.filter_ls).")
+            .arg("index", "int", "filter index")
+            .returns("map"),
+        |cx: Cx, v| {
+            blocking(cx, move |cx| {
+                let a = Args::new("scan.filter_rm", &v);
+                let i = a.i64_or("index", -1)?;
+                let saved = edit_scan(&cx.d, |s| {
+                    let i = usize::try_from(i)
+                        .ok()
+                        .filter(|i| *i < s.filters.len())
+                        .ok_or_else(|| CallError::not_found(format!("no filter {i}")))?;
+                    s.filters.remove(i);
+                    Ok(())
+                })?;
+                Ok(filters_json(&saved))
+            })
+        },
+    );
+    r.register(
+        FnDesc::new("scan.filter_ls", Effect::Reads)
+            .doc("The alert filters in order, with the disabled rules, strength and threshold of the scan policy.")
+            .returns("map"),
+        |cx: Cx, _v| async move {
+            let s = cx.d.config.get().scan;
+            let mut v = filters_json(&s);
+            v["meta"]["disabled"] = json!(s.disabled);
+            v["meta"]["strength"] = json!(s.strength);
+            v["meta"]["threshold"] = json!(s.threshold);
+            Ok(v)
+        },
+    );
+}
+
 pub(super) fn register(r: &mut Registry<Cx>) {
+    register_policy(r);
     r.register(
         FnDesc::new("issue.ls", Effect::Reads)
             .doc("Findings, most severe first: live passive scan, active checks, authz matrix and agent-filed. Out-of-scope hosts are hidden unless scope=all.")
@@ -241,6 +494,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     cwe: a.str_or("cwe", ""),
                     remediation: a.str_or("remediation", ""),
                 };
+                // Agent-filed: a disabled rule does not apply, alert filters do.
+                let policy = Arc::clone(&cx.d.passive.policy.read().unwrap_or_else(|e| e.into_inner()));
+                let Some(ni) = policy.apply(ni, None, true) else {
+                    return Ok(json!({"dropped": true, "reason": "a scan filter (scan.filter_ls) drops it"}));
+                };
                 match cx.d.traffic.issue_add(&ni).map_err(proxy_err)? {
                     Some(id) => {
                         announce(&cx.d, id);
@@ -297,4 +555,109 @@ pub(crate) async fn passive_step(d: &Arc<Daemon>, ids: Vec<String>) {
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn issue(rule: &str, url: &str) -> NewIssue {
+        NewIssue {
+            rule: rule.to_owned(),
+            url: url.to_owned(),
+            severity: "medium".to_owned(),
+            ..NewIssue::default()
+        }
+    }
+
+    fn filter(rule: &str, url: &str, action: &str) -> AlertFilter {
+        AlertFilter {
+            rule: rule.to_owned(),
+            url: url.to_owned(),
+            action: action.to_owned(),
+        }
+    }
+
+    #[test]
+    fn disabled_rules_drop_unless_bypassed() {
+        let p = ScanPolicy::build(&ScanConfig {
+            disabled: vec!["csp".to_owned()],
+            ..ScanConfig::default()
+        })
+        .expect("valid policy");
+        assert!(
+            p.apply(issue("csp", "https://a.test/"), None, false)
+                .is_none()
+        );
+        assert!(
+            p.apply(issue("csp", "https://a.test/"), None, true)
+                .is_some()
+        );
+        assert!(
+            p.apply(issue("hsts", "https://a.test/"), None, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn active_check_names_disable_and_filter_their_findings() {
+        let p = ScanPolicy::build(&ScanConfig {
+            disabled: vec!["sqli".to_owned()],
+            filters: vec![filter("xss", "", "low")],
+            ..ScanConfig::default()
+        })
+        .expect("valid policy");
+        assert!(
+            p.apply(issue("sqli-error", "https://a.test/"), Some("sqli"), false)
+                .is_none()
+        );
+        let xss = p
+            .apply(
+                issue("xss-reflected", "https://a.test/"),
+                Some("xss"),
+                false,
+            )
+            .expect("kept");
+        assert_eq!(xss.severity, "low");
+    }
+
+    #[test]
+    fn first_matching_filter_wins() {
+        let p = ScanPolicy::build(&ScanConfig {
+            filters: vec![
+                filter("*", "^https://cdn\\.", "drop"),
+                filter("csp", "", "high"),
+                filter("*", "", "info"),
+            ],
+            ..ScanConfig::default()
+        })
+        .expect("valid policy");
+        assert!(
+            p.apply(issue("csp", "https://cdn.test/x"), None, false)
+                .is_none()
+        );
+        let csp = p
+            .apply(issue("csp", "https://a.test/"), None, false)
+            .expect("kept");
+        assert_eq!(csp.severity, "high");
+        let other = p
+            .apply(issue("hsts", "https://a.test/"), None, false)
+            .expect("kept");
+        assert_eq!(other.severity, "info");
+    }
+
+    #[test]
+    fn bad_filters_are_refused_with_their_index() {
+        let bad_re = ScanPolicy::build(&ScanConfig {
+            filters: vec![filter("*", "", "drop"), filter("*", "(", "drop")],
+            ..ScanConfig::default()
+        })
+        .expect_err("unbalanced regex");
+        assert!(bad_re.message.contains("filter 1"), "{}", bad_re.message);
+        let bad_action = ScanPolicy::build(&ScanConfig {
+            filters: vec![filter("*", "", "nuke")],
+            ..ScanConfig::default()
+        });
+        assert!(bad_action.is_err());
+    }
 }

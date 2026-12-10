@@ -438,3 +438,149 @@ fn rule_actions_distinguish_null_from_empty() {
     let empty = serde_json::to_vec(&empty).expect("marshal");
     assert!(String::from_utf8_lossy(&empty).contains(r#""actions":[],"#));
 }
+
+fn action(typ: &str, value: &str) -> Action {
+    Action {
+        typ: typ.to_owned(),
+        value: value.to_owned(),
+        ..Action::default()
+    }
+}
+
+#[test]
+fn respond_and_set_target_are_request_phase_only() {
+    let canned =
+        r#"{"status":200,"headers":[["Content-Type","text/plain"]],"body_b64":"TE9DQUw="}"#;
+    for (typ, value) in [
+        (ACTION_RESPOND, canned),
+        (ACTION_SET_TARGET, "http://127.0.0.1:9"),
+    ] {
+        let ok = rule(
+            1,
+            PHASE_REQUEST,
+            0,
+            Matchers::default(),
+            vec![action(typ, value)],
+        );
+        assert_eq!(validate(&ok), Ok(()), "{typ}");
+        let bad = rule(
+            1,
+            PHASE_RESPONSE,
+            0,
+            Matchers::default(),
+            vec![action(typ, value)],
+        );
+        assert!(
+            matches!(
+                validate(&bad),
+                Err(Error::Action {
+                    source: ActionError::RequestPhaseOnly,
+                    ..
+                })
+            ),
+            "{typ} in the response phase: {:?}",
+            validate(&bad)
+        );
+    }
+}
+
+#[test]
+fn malformed_respond_and_target_values_are_refused() {
+    for value in [
+        "not json",
+        r#"{"status":99}"#,
+        r#"{"status":200,"body_b64":"!!"}"#,
+        r#"{"status":200,"headers":[["Bad Name","x"]]}"#,
+        r#"{"status":200,"extra":1}"#,
+    ] {
+        let r = rule(
+            1,
+            PHASE_REQUEST,
+            0,
+            Matchers::default(),
+            vec![action(ACTION_RESPOND, value)],
+        );
+        assert!(validate(&r).is_err(), "respond {value:?} must be refused");
+    }
+    for value in [
+        "ftp://h",
+        "http://h/path",
+        "http://h?q=1",
+        "http://u@h",
+        "h:80",
+        "/x",
+        "http://h/",
+    ] {
+        let r = rule(
+            1,
+            PHASE_REQUEST,
+            0,
+            Matchers::default(),
+            vec![action(ACTION_SET_TARGET, value)],
+        );
+        assert!(
+            validate(&r).is_err(),
+            "set_target {value:?} must be refused"
+        );
+    }
+}
+
+#[test]
+fn respond_answers_and_stops_later_rules() {
+    let canned =
+        r#"{"status":201,"headers":[["content-type","text/plain"]],"body_b64":"TE9DQUw="}"#;
+    let s = Set::compile(
+        &[
+            rule(
+                1,
+                PHASE_REQUEST,
+                0,
+                Matchers::default(),
+                vec![action(ACTION_RESPOND, canned)],
+            ),
+            rule(
+                2,
+                PHASE_REQUEST,
+                1,
+                Matchers::default(),
+                vec![set_header("X-Late", "1")],
+            ),
+        ],
+        Options::default(),
+    );
+    let res = s.apply(PHASE_REQUEST, input(request("GET", "http://a.test/x", "")));
+    let r = res.respond.expect("respond action answers the request");
+    assert_eq!(r.status, 201);
+    assert_eq!(r.body, b"LOCAL");
+    assert_eq!(header_get(&r.header, "Content-Type"), b"text/plain");
+    assert!(
+        header_values(&res.request.header, "X-Late").is_empty(),
+        "a rule after the answering one must not run"
+    );
+    assert!(res.lines.iter().any(|l| l.action == ACTION_RESPOND));
+}
+
+#[test]
+fn set_target_rewrites_authority_and_host() {
+    let s = Set::compile(
+        &[rule(
+            1,
+            PHASE_REQUEST,
+            0,
+            Matchers::default(),
+            vec![action(ACTION_SET_TARGET, "https://other.test:8443")],
+        )],
+        Options::default(),
+    );
+    let mut req = request("POST", "http://a.test/p/q?x=1", "b");
+    req.header
+        .insert("Host".to_owned(), vec![b"a.test".to_vec()]);
+    let res = s.apply(PHASE_REQUEST, input(req));
+    assert!(res.changed);
+    assert_eq!(
+        res.request.url.to_string(),
+        "https://other.test:8443/p/q?x=1"
+    );
+    assert_eq!(header_get(&res.request.header, "Host"), b"other.test:8443");
+    assert!(res.respond.is_none());
+}

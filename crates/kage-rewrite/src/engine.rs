@@ -3,17 +3,18 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 
 use http::Uri;
-use http::uri::{InvalidUriParts, PathAndQuery};
+use http::uri::{InvalidUriParts, Parts, PathAndQuery};
 use kage_http::canonical_key;
 use regex::bytes::Regex;
 
 use crate::rule::{
     ACTION_DELETE_HEADER, ACTION_REPLACE_BODY, ACTION_REPLACE_HEADER, ACTION_REPLACE_URL,
-    ACTION_SET_BODY, ACTION_SET_HEADER, ACTION_SET_METHOD, ACTION_SET_PATH_QUERY,
-    ACTION_SET_STATUS, BODY_DEPENDENT_HEADERS, Class, CompiledAction, CompiledRule, MAX_BODY_SIZE,
-    MAX_EXPANSION, PHASE_REQUEST, action_class,
+    ACTION_RESPOND, ACTION_SET_BODY, ACTION_SET_HEADER, ACTION_SET_METHOD, ACTION_SET_PATH_QUERY,
+    ACTION_SET_STATUS, ACTION_SET_TARGET, BODY_DEPENDENT_HEADERS, CannedResponse, Class,
+    CompiledAction, CompiledRule, MAX_BODY_SIZE, MAX_EXPANSION, PHASE_REQUEST, action_class,
 };
 use crate::trace::{self, TraceLine};
 use crate::{Set, body_allowed, parse_path_query};
@@ -110,12 +111,16 @@ pub struct ApplyResult {
     /// Fields written by a sensitive action in this phase, so downstream tampering hooks keep
     /// them HMAC-masked in the trace. `None` when there are none.
     pub tainted: Option<BTreeSet<String>>,
+    /// Request phase: a `respond` action answered the request; the caller sends this response
+    /// instead of contacting the target. Rules after the one that answered did not run.
+    pub respond: Option<Response>,
 }
 
 const FIELD_METHOD: &str = "method";
 const FIELD_URL: &str = "url";
 const FIELD_BODY: &str = "body";
 const FIELD_STATUS: &str = "status";
+const FIELD_RESPONSE: &str = "response";
 
 /// The request and response the rules see.
 struct State {
@@ -136,6 +141,8 @@ struct Run<'s, 'f> {
     seen: HashSet<i64>,
     lines: Vec<TraceLine>,
     changed: bool,
+    /// The response a `respond` action answered with; ends the phase.
+    respond: Option<Response>,
 }
 
 impl Set {
@@ -171,8 +178,12 @@ impl Set {
             seen: HashSet::new(),
             lines: Vec::new(),
             changed: false,
+            respond: None,
         };
         for r in self.rules(phase) {
+            if x.respond.is_some() {
+                break;
+            }
             x.apply_rule(r, upgrade);
         }
         // The trace keeps the body of the last body action of the phase only.
@@ -192,6 +203,7 @@ impl Set {
             changed: x.changed,
             lines: x.lines,
             tainted: (!x.tainted.is_empty()).then_some(x.tainted),
+            respond: x.respond,
         }
     }
 }
@@ -318,6 +330,20 @@ impl Run<'_, '_> {
         if let Some(s) = ov.status {
             self.st.resp.status = s;
         }
+        if let Some(c) = ov.respond {
+            let mut header = Header::new();
+            for (k, v) in &c.headers {
+                header
+                    .entry(canonical_key(k))
+                    .or_default()
+                    .push(v.as_bytes().to_vec());
+            }
+            self.respond = Some(Response {
+                status: i64::from(c.status),
+                header,
+                body: c.body.clone(),
+            });
+        }
         let (header, body) = if self.is_request_phase() {
             (&mut self.st.req.header, &mut self.st.req.body)
         } else {
@@ -408,6 +434,7 @@ impl CompiledAction {
             Class::DeleteHeader | Class::Header => format!("header:{}", self.name),
             Class::Body => FIELD_BODY.to_owned(),
             Class::Status => FIELD_STATUS.to_owned(),
+            Class::Respond => FIELD_RESPONSE.to_owned(),
         }
     }
 }
@@ -422,6 +449,7 @@ struct Overlay {
     header: Option<Header>,
     body: Option<Vec<u8>>,
     status: Option<i64>,
+    respond: Option<Arc<CannedResponse>>,
 }
 
 /// The copy one rule writes to; it replaces the run's state only when every action
@@ -553,6 +581,46 @@ impl Work<'_, '_, '_> {
                     self.push(a, line);
                     self.ov.status = Some(a.status);
                 }
+            }
+            ACTION_SET_TARGET => {
+                let Some((scheme, authority)) = &a.target else {
+                    return Ok(());
+                };
+                let url = self.url();
+                if url.scheme() == Some(scheme) && url.authority() == Some(authority) {
+                    return Ok(());
+                }
+                let before = match (url.scheme_str(), url.authority()) {
+                    (Some(s), Some(au)) => format!("{s}://{au}"),
+                    _ => String::new(),
+                };
+                let mut parts = Parts::default();
+                parts.scheme = Some(scheme.clone());
+                parts.authority = Some(authority.clone());
+                parts.path_and_query = Some(
+                    url.path_and_query()
+                        .cloned()
+                        .unwrap_or_else(|| PathAndQuery::from_static("/")),
+                );
+                let nu = Uri::from_parts(parts).map_err(|_| trace::ERR_CLASS_INVALID_URL)?;
+                let line = self.note(
+                    a,
+                    (!before.is_empty()).then_some(before.as_bytes()),
+                    Some(a.value.as_bytes()),
+                );
+                self.push(a, line);
+                self.ov.url = Some(nu);
+                // Engine-internal: Host follows the new authority (header_target refuses it).
+                let host = authority.as_str().as_bytes().to_vec();
+                self.header_mut().insert(canonical_key("host"), vec![host]);
+            }
+            ACTION_RESPOND => {
+                let Some(c) = &a.respond else {
+                    return Ok(());
+                };
+                let line = self.note(a, None, Some(c.status.to_string().as_bytes()));
+                self.push(a, line);
+                self.ov.respond = Some(Arc::clone(c));
             }
             _ => {}
         }

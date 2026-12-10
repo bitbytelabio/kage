@@ -32,7 +32,7 @@ fn check(ex) {
     let base_err = sql_error(base.body);
     for p in kg_points(ex, 30) {
         let hit = false;
-        for q in ["'", "\"", "')", "\\"] {
+        for q in kg_take(["'", "\"", "')", "\\"]) {
             let r = scan.probe(ex.id, p.id, p.value + q);
             let e = sql_error(r.body);
             if e != "" && base_err == "" {
@@ -46,7 +46,7 @@ fn check(ex) {
         }
         if hit { continue; }
         // Boolean: a true condition answers like the baseline, a false one does not.
-        for pair in [[p.value + "' AND '1'='1", p.value + "' AND '1'='2"], [p.value + " AND 1=1", p.value + " AND 1=2"]] {
+        for pair in kg_take([[p.value + "' AND '1'='1", p.value + "' AND '1'='2"], [p.value + " AND 1=1", p.value + " AND 1=2"]]) {
             let t = scan.probe(ex.id, p.id, pair[0]);
             let f = scan.probe(ex.id, p.id, pair[1]);
             let st = diff(base.x, t.x).similarity;
@@ -65,7 +65,7 @@ fn check(ex) {
         }
         if hit || base.ms > 3000 { continue; }
         // Time: the server waits 5 s.
-        for q in ["' AND SLEEP(5)-- -", "'; WAITFOR DELAY '0:0:5'-- -", "'||pg_sleep(5)-- -", " AND SLEEP(5)", "1; SELECT pg_sleep(5)"] {
+        for q in kg_time(["' AND SLEEP(5)-- -", "'; WAITFOR DELAY '0:0:5'-- -", "'||pg_sleep(5)-- -", " AND SLEEP(5)", "1; SELECT pg_sleep(5)"]) {
             let r = scan.probe(ex.id, p.id, p.value + q);
             if r.ms >= base.ms + 4500 {
                 let again = scan.probe(ex.id, p.id, p.value + q);

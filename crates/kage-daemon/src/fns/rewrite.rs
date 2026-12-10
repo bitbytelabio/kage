@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use kage_http::canonical_key;
 use kage_proxy::{
     BodySide, HookDef, compile_hooks, dry_run_hook, dry_run_ws_hook, validate_hook_def,
@@ -235,7 +237,64 @@ fn actions_of(a: &Args<'_>) -> Result<Vec<Action>, CallError> {
         };
         out.push(x);
     }
+    let canned = match (a.str("map_local"), a.str("respond_body")) {
+        (Some(_), Some(_)) => {
+            return Err(CallError::usage("map_local and respond_body are exclusive"));
+        }
+        (Some(path), None) => {
+            let meta = std::fs::metadata(&path)
+                .map_err(|e| CallError::not_found(format!("map_local {path}: {e}")))?;
+            if meta.len() > kage_rewrite::MAX_RESPOND_BODY as u64 {
+                return Err(CallError::usage(format!(
+                    "map_local {path}: {} bytes, more than 10 MiB",
+                    meta.len()
+                )));
+            }
+            let body = std::fs::read(&path)
+                .map_err(|e| CallError::runtime(format!("map_local {path}: {e}")))?;
+            Some((body, content_type_of(&path)))
+        }
+        (None, Some(text)) => Some((text.into_bytes(), "text/plain; charset=utf-8")),
+        (None, None) => None,
+    };
+    if let Some((body, guessed)) = canned {
+        let status = a.i64_or("status_code", 200)?;
+        let content_type = a.str("content_type").unwrap_or_else(|| guessed.to_owned());
+        let value = json!({
+            "status": status,
+            "headers": [["Content-Type", content_type]],
+            "body_b64": STANDARD.encode(&body),
+        });
+        out.push(act(
+            kage_rewrite::ACTION_RESPOND,
+            "",
+            "",
+            &value.to_string(),
+        ));
+    }
+    if let Some(v) = a.str("map_remote") {
+        out.push(act(kage_rewrite::ACTION_SET_TARGET, "", "", &v));
+    }
     Ok(out)
+}
+
+/// The Content-Type `map_local` sends for a file, from its extension.
+fn content_type_of(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        _ => "application/octet-stream",
+    }
 }
 
 fn rule_of(a: &Args<'_>) -> Result<RewriteRule, CallError> {
@@ -261,6 +320,11 @@ fn rule_json(d: &Daemon, r: &RewriteRule, load_err: Option<&String>) -> Value {
         for x in acts {
             if x.get("sensitive") == Some(&json!(true)) {
                 x["value"] = json!("<sensitive>");
+            } else if x.get("type").and_then(Value::as_str) == Some(kage_rewrite::ACTION_RESPOND)
+                && let Some(n) = x.get("value").and_then(Value::as_str).map(str::len)
+                && n > 1024
+            {
+                x["value"] = json!(format!("<{n} bytes>"));
             }
         }
     }
@@ -389,6 +453,18 @@ fn apply_json(
         if r.request.body != req.body {
             v["body"] = json!(clip(&r.request.body));
         }
+        if let Some(c) = &r.respond {
+            let headers: Vec<Value> = c
+                .header
+                .iter()
+                .flat_map(|(k, vs)| {
+                    vs.iter()
+                        .map(move |x| json!([k, String::from_utf8_lossy(x)]))
+                })
+                .collect();
+            v["respond"] =
+                json!({"status": c.status, "headers": headers, "body_len": c.body.len()});
+        }
     } else {
         if r.response.status != resp.status {
             v["status"] = json!(r.response.status);
@@ -474,6 +550,27 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         ("set_method", "string", "new method (request)"),
         ("set_path", "string", "new path?query (request)"),
         (
+            "map_local",
+            "path",
+            "answer from this file (request; ≤ 10 MiB; snapshot at add time; re-add to refresh)",
+        ),
+        ("respond_body", "string", "answer with this text (request)"),
+        (
+            "status_code",
+            "int",
+            "map_local/respond_body status (default 200)",
+        ),
+        (
+            "content_type",
+            "string",
+            "map_local/respond_body Content-Type (default from the file extension)",
+        ),
+        (
+            "map_remote",
+            "string",
+            "send to scheme://host[:port] instead, path and query kept (request)",
+        ),
+        (
             "actions",
             "array",
             "full actions: [{type, name, regex, value, sensitive}]",
@@ -517,7 +614,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("rewrite.add", Effect::Mutates)
-            .doc("Adds a match/replace rule applied live to proxied traffic. Matchers combine with AND; actions run in a fixed order (method/URL, delete header, set/replace header, body, status). Shortcuts: --set-header 'Name: v', --del-header Name, --replace RE --with T --in body|url|header:Name, --set-body, --set-status, --set-method, --set-path; or --actions JSON / --rule JSON. Every application is traced per exchange (rewrite.trace).")
+            .doc("Adds a match/replace rule applied live to proxied traffic. Matchers combine with AND; actions run in a fixed order (method/URL, delete header, set/replace header, body, status). Shortcuts: --set-header 'Name: v', --del-header Name, --replace RE --with T --in body|url|header:Name, --set-body, --set-status, --set-method, --set-path, --map-local FILE / --respond-body TEXT (answer without contacting the target; --status-code, --content-type), --map-remote http(s)://host[:port]; or --actions JSON / --rule JSON. Every application is traced per exchange (rewrite.trace).")
             .example("rewrite.add(#{name: \"no-csp\", phase: \"response\", host: \"*.example.com\", del_header: [\"Content-Security-Policy\"]})")
             .returns("map")
             .opts(add_opts),

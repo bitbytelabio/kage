@@ -39,6 +39,10 @@ pub(crate) const SETTINGS: &[(&str, &str)] = &[
         "budget.requests",
         "cap on requests sent by send/exec/jobs for this session and the sessions it opens (counted in the project state, so restarts and subagents do not reset it); empty = no cap",
     ),
+    (
+        "scan.strength",
+        "`low`, `medium` or `high`: payloads per active check for this session's scan jobs; empty = kage.toml scan.strength",
+    ),
 ];
 
 pub(crate) struct Session {

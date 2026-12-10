@@ -13,6 +13,7 @@ mod links;
 mod mcp;
 mod oast;
 mod output;
+mod plan;
 mod skill;
 mod verbs;
 
@@ -36,7 +37,8 @@ use output::Fmt;
                   rewrite, hook, tap, ws, net, seq, oast, mail, captcha, browser, job, scan, issue, authz, audit, import, \
                   export, pack, link, config (graphql.* and grpc.* through `kage call`). \
                   Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon, 5 pending (wait again), \
-                  6 script error, 7 budget, 8 cancelled, 9 vault sealed."
+                  6 script error, 7 budget, 8 cancelled, 9 vault sealed. \
+                  CI: kage plan run ci.yaml."
 )]
 pub(crate) struct Cli {
     /// Project data directory (default: KAGE_DATA, else the nearest kage-data/ above the
@@ -132,6 +134,10 @@ pub(crate) enum Cmd {
     /// Capture browser fingerprint profiles and send as a browser.
     #[cfg(feature = "browser-fingerprint")]
     Fp(fp::FpArgs),
+    /// Declarative CI plans (YAML): scope, personas, imports, jobs, report, fail_on. Exit 0 ok,
+    /// 1 findings ≥ fail_on or a failed job, 2 bad plan, 4 daemon/refused, 8 deadline.
+    #[command(subcommand)]
+    Plan(plan::PlanCmd),
     /// Registry verbs: kage <group> <verb> [ARGS] [--opt V] (see `kage <group> --help`).
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -282,6 +288,11 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
             links::run(fmt, &data, cmd)
         }
         Cmd::Proxy(args) => verbs::proxy(data_flag.as_deref(), args),
+        Cmd::Plan(cmd) => {
+            let data = client::resolve_data(data_flag.as_deref())?;
+            let key = client::session_key(cli.session.as_deref());
+            plan::run(&data, key, cmd).await
+        }
         cmd => {
             let data = client::resolve_data(data_flag.as_deref())?;
             let key = client::session_key(cli.session.as_deref());

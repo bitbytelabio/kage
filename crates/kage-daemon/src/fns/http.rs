@@ -444,10 +444,19 @@ pub(crate) async fn send_draft(
     let url = req.url.clone();
     crate::egress::check(cx, &url).await?;
     // Enforced: dial the addresses the gate approves (no re-resolution in between), which
-    // takes a direct mode; proxy mode stays only when rewrite rules and hooks were asked for.
+    // takes a direct mode. Rewrite rules and hooks need proxy mode, where the capture proxy
+    // resolves and dials itself (and a map-remote rule can change the target): refused.
     if let Some(gate) = crate::egress::EgressGate::for_session(cx) {
+        if req.apply_rules {
+            return Err(CallError::new(
+                "scope_blocked",
+                "rewrite rules and hooks send through the capture proxy, whose dials scope.enforce cannot pin",
+                kage_rpc::exit::DAEMON,
+            )
+            .with_hint("hooks: false while scope.enforce is on"));
+        }
         req.resolve = Some(kage_intruder::gated_resolve(gate));
-        if req.mode == ReplayMode::Proxy && !req.apply_rules {
+        if req.mode == ReplayMode::Proxy {
             req.mode = ReplayMode::Auto;
         }
     }
@@ -592,7 +601,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("Compares two recorded responses: similarity (0..1, masked Jaccard), body kind, status equality and changed JSON paths.")
             .arg("a", "any", "exchange id, handle or Exchange")
             .arg("b", "any", "exchange id, handle or Exchange")
-            .returns("map"),
+            .returns("map")
+            .opts(&[
+                ("text_diff", "string", "line or word: unified text diff of the decoded bodies (result key `text`)"),
+                ("context", "int", "context lines, default 3"),
+                ("side", "string", "req or res (default res)"),
+            ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let id = |k: &str| -> Result<String, CallError> {
@@ -603,7 +617,30 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     };
                     Ok(ex_id(&Args::new("diff", &json!({"id": raw})), "id")?.id)
                 };
-                diff_ids(&cx, &id("a")?, &id("b")?)
+                let a = Args::new("diff", &v);
+                let unit = match a.str("text_diff").as_deref() {
+                    None => None,
+                    Some("line") => Some(kage_diff::text::Unit::Line),
+                    Some("word") => Some(kage_diff::text::Unit::Word),
+                    Some(o) => return Err(CallError::usage(format!("text_diff must be line or word, got {o:?}"))),
+                };
+                let side = match a.str_or("side", "res").as_str() {
+                    "req" => BodySide::Req,
+                    "res" | "resp" => BodySide::Resp,
+                    o => return Err(CallError::usage(format!("side must be req or res, got {o:?}"))),
+                };
+                let context = usize::try_from(a.i64_or("context", 3)?.clamp(0, 100)).unwrap_or(3);
+                let (ia, ib) = (id("a")?, id("b")?);
+                let mut out = diff_ids(&cx, &ia, &ib)?;
+                if let Some(unit) = unit {
+                    let body = |id: &str| -> Result<String, CallError> {
+                        let b = cx.d.traffic.read_body(id, side, true, 0, DIFF_BODY).map_err(proxy_err)?;
+                        Ok(String::from_utf8_lossy(&b.data).into_owned())
+                    };
+                    let td = kage_diff::text::text_diff(&body(&ia)?, &body(&ib)?, unit, context, 50);
+                    out["text"] = serde_json::to_value(&td).unwrap_or_default();
+                }
+                Ok(out)
             })
         },
     );

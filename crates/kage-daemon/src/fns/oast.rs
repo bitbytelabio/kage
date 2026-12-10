@@ -75,7 +75,7 @@ fn file_blind_hit(d: &Daemon, h: &crate::oast::Hit) {
         cwe: "918,78,611".to_owned(),
         remediation: "Find which payload in the probe triggered the lookup; block server-side fetches of user-supplied hosts, avoid shells and disable XML external entities.".to_owned(),
     };
-    if let Ok(Some(id)) = d.traffic.issue_add(&issue) {
+    if let Ok(Some(id)) = super::issues::file(d, issue) {
         super::issues::announce(d, id);
     }
 }
@@ -113,7 +113,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let wait = Duration::from_secs(u64::try_from(a.i64_or("wait", 0)?.clamp(0, 55)).unwrap_or(0));
             let deadline = Instant::now() + wait;
             loop {
-                poll_and_emit(&cx.d).await?;
+                // A read-only session reads the hits the daemon's pump stored; polling would
+                // store hits and file findings.
+                if !cx.s.ro {
+                    poll_and_emit(&cx.d).await?;
+                }
                 let hits = cx.d.oast.hits(nonce.as_deref(), after, 200)?;
                 let hits: Vec<_> = hits.iter().filter(|h| h.purpose == "probe").map(super::super::oast::Hit::json).collect();
                 if !hits.is_empty() || Instant::now() >= deadline {

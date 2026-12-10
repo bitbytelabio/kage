@@ -46,6 +46,7 @@ kage-view = { workspace = true }
 md-5 = { workspace = true }
 nix = { workspace = true, features = ["signal", "process"] }
 regex = { workspace = true }
+rmpv = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha1 = { workspace = true }

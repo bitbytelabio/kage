@@ -151,6 +151,15 @@ pub(crate) struct LsArgs {
     /// Unix seconds or an age like 10m.
     #[arg(long)]
     since: Option<String>,
+    /// Upper time bound: unix seconds or an age like 10m.
+    #[arg(long)]
+    until: Option<String>,
+    /// Rust regex over URL, headers and decoded bodies.
+    #[arg(long)]
+    regex: Option<String>,
+    /// With --regex: req, res or any.
+    #[arg(long = "in")]
+    side: Option<String>,
     /// Id, URL, method, content type or body text (`--text` is the output format flag).
     #[arg(long)]
     query: Option<String>,
@@ -192,6 +201,15 @@ pub(crate) struct ShowArgs {
     /// Do not undo Content-Encoding.
     #[arg(long)]
     encoded: bool,
+    /// Show the binary summary instead of a decoded grpc/protobuf/msgpack view.
+    #[arg(long)]
+    plain: bool,
+    /// FileDescriptorSet for typed protobuf/grpc decoding.
+    #[arg(long)]
+    proto: Option<PathBuf>,
+    /// Fully-qualified message name of protobuf bodies (with --proto).
+    #[arg(long)]
+    message: Option<String>,
     /// Write the raw body bytes (no view) to stdout or --out.
     #[arg(long)]
     raw: bool,
@@ -205,11 +223,21 @@ pub(crate) struct ShowArgs {
 
 #[derive(clap::Args)]
 pub(crate) struct SearchArgs {
+    /// At least 3 characters (optional with --regex).
     #[arg(value_name = "TEXT")]
-    needle: String,
+    needle: Option<String>,
     /// req, resp or any.
     #[arg(long = "in")]
     side: Option<String>,
+    /// Rust regex over URL, headers and decoded bodies.
+    #[arg(long)]
+    regex: Option<String>,
+    /// Unix seconds or an age like 10m.
+    #[arg(long)]
+    since: Option<String>,
+    /// Upper time bound: unix seconds or an age like 10m.
+    #[arg(long)]
+    until: Option<String>,
     #[arg(long, default_value_t = 20)]
     limit: i64,
     #[arg(long)]
@@ -412,6 +440,9 @@ pub(crate) async fn run(fmt: Fmt, data: &Path, key: String, cmd: Cmd) -> Result<
             put(&mut m, "origin", a.origin);
             put(&mut m, "tag", a.tag);
             put(&mut m, "since", a.since);
+            put(&mut m, "until", a.until);
+            put(&mut m, "regex", a.regex);
+            put(&mut m, "in", a.side);
             put(&mut m, "text", a.query);
             put(&mut m, "cursor", a.cursor);
             put(&mut m, "scope", a.scope);
@@ -423,8 +454,11 @@ pub(crate) async fn run(fmt: Fmt, data: &Path, key: String, cmd: Cmd) -> Result<
         Cmd::Show(a) => show(fmt, &mut c, a).await,
         Cmd::Search(a) => {
             let mut m = Map::new();
-            m.insert("text".into(), a.needle.into());
+            put(&mut m, "text", a.needle);
             put(&mut m, "in", a.side);
+            put(&mut m, "regex", a.regex);
+            put(&mut m, "since", a.since);
+            put(&mut m, "until", a.until);
             put(&mut m, "cursor", a.cursor);
             put(&mut m, "scope", a.scope);
             m.insert("limit".into(), a.limit.into());
@@ -719,6 +753,12 @@ async fn show(fmt: Fmt, c: &mut Conn, mut a: ShowArgs) -> Result<u8, RpcError> {
     put(&mut m, "headers", a.headers);
     m.insert("reveal".into(), a.reveal.into());
     m.insert("raw".into(), a.encoded.into());
+    m.insert("plain".into(), a.plain.into());
+    if let Some(p) = a.proto {
+        let abs = std::path::absolute(&p).unwrap_or(p);
+        m.insert("proto".into(), abs.display().to_string().into());
+    }
+    put(&mut m, "message", a.message);
     let v = c.call("history.show", Value::Object(m)).await?;
     let _ = fmt;
     output::text(v.get("text").and_then(Value::as_str).unwrap_or_default());

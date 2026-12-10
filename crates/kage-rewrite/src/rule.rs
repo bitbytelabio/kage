@@ -1,6 +1,10 @@
 //! The rule model, its limits and wire constants, and the save-time validation that compiles a
 //! rule into its executable form.
 
+use std::sync::Arc;
+
+use base64::Engine as _;
+use http::uri::{Authority, Scheme};
 use kage_http::canonical_key;
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
@@ -47,6 +51,26 @@ pub const ACTION_SET_BODY: &str = "set_body";
 pub const ACTION_REPLACE_BODY: &str = "replace_body";
 /// Response action.
 pub const ACTION_SET_STATUS: &str = "set_status";
+/// Request action (map local): answers the request without contacting the target. `value` is
+/// JSON `{"status": u16, "headers": [[name, value], …], "body_b64": "…"}`; later rules of the
+/// phase do not run.
+pub const ACTION_RESPOND: &str = "respond";
+/// Request action (map remote): `value` is `scheme://host[:port]` (http or https). The request
+/// goes to that origin with its path and query kept, and `Host` set to the new authority.
+pub const ACTION_SET_TARGET: &str = "set_target";
+/// Save time: the decoded body of a [`ACTION_RESPOND`] action.
+pub const MAX_RESPOND_BODY: usize = 10 << 20;
+/// Save time: the JSON value of a [`ACTION_RESPOND`] action (a base64 body of
+/// [`MAX_RESPOND_BODY`] plus headers).
+const MAX_RESPOND_VALUE: usize = MAX_RESPOND_BODY / 3 * 4 + (64 << 10);
+
+/// The response a [`ACTION_RESPOND`] action answers with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CannedResponse {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+}
 
 /// Headers that no longer describe a body once a rule rewrote it; a body action drops them.
 pub const BODY_DEPENDENT_HEADERS: [&str; 4] =
@@ -148,6 +172,10 @@ pub(crate) struct CompiledAction {
     pub(crate) value: String,
     pub(crate) status: i64,
     pub(crate) sensitive: bool,
+    /// [`ACTION_RESPOND`]: the parsed response.
+    pub(crate) respond: Option<Arc<CannedResponse>>,
+    /// [`ACTION_SET_TARGET`]: the new scheme and authority.
+    pub(crate) target: Option<(Scheme, Authority)>,
 }
 
 /// A validated rule: its compiled matchers and its actions in execution order.
@@ -225,11 +253,16 @@ pub(crate) enum Class {
     Header,
     Body,
     Status,
+    /// Answers the request; runs after every other action of its rule.
+    Respond,
 }
 
 pub(crate) fn action_class(typ: &str) -> Class {
     match typ {
-        ACTION_SET_METHOD | ACTION_SET_PATH_QUERY | ACTION_REPLACE_URL => Class::Target,
+        ACTION_SET_METHOD | ACTION_SET_PATH_QUERY | ACTION_REPLACE_URL | ACTION_SET_TARGET => {
+            Class::Target
+        }
+        ACTION_RESPOND => Class::Respond,
         ACTION_DELETE_HEADER => Class::DeleteHeader,
         ACTION_SET_HEADER | ACTION_REPLACE_HEADER => Class::Header,
         ACTION_SET_BODY | ACTION_REPLACE_BODY => Class::Body,
@@ -245,12 +278,23 @@ fn compile_action(phase: &str, a: &Action) -> Result<CompiledAction, ActionError
         value: a.value.clone(),
         status: 0,
         sensitive: a.sensitive,
+        respond: None,
+        target: None,
     };
-    if a.value.len() > MAX_VALUE_SIZE {
+    let max = if a.typ == ACTION_RESPOND {
+        MAX_RESPOND_VALUE
+    } else {
+        MAX_VALUE_SIZE
+    };
+    if a.value.len() > max {
         return Err(ActionError::ValueTooLong);
     }
     match a.typ.as_str() {
-        ACTION_SET_METHOD | ACTION_SET_PATH_QUERY | ACTION_REPLACE_URL
+        ACTION_SET_METHOD
+        | ACTION_SET_PATH_QUERY
+        | ACTION_REPLACE_URL
+        | ACTION_RESPOND
+        | ACTION_SET_TARGET
             if phase != PHASE_REQUEST =>
         {
             return Err(ActionError::RequestPhaseOnly);
@@ -287,9 +331,63 @@ fn compile_action(phase: &str, a: &Action) -> Result<CompiledAction, ActionError
             Ok(n) if (200..=599).contains(&n) && body_allowed(n) => ca.status = n,
             _ => return Err(ActionError::InvalidStatus),
         },
+        ACTION_RESPOND => ca.respond = Some(Arc::new(canned_response(&a.value)?)),
+        ACTION_SET_TARGET => ca.target = Some(target_origin(&a.value)?),
         _ => return Err(ActionError::UnknownType),
     }
     Ok(ca)
+}
+
+/// Parses the JSON value of a [`ACTION_RESPOND`] action.
+fn canned_response(value: &str) -> Result<CannedResponse, ActionError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wire {
+        status: u16,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        #[serde(default)]
+        body_b64: String,
+    }
+    let w: Wire =
+        serde_json::from_str(value).map_err(|_| ActionError::InvalidRespond("not valid JSON"))?;
+    if !(100..=599).contains(&w.status) {
+        return Err(ActionError::InvalidRespond("status must be 100 to 599"));
+    }
+    for (name, v) in &w.headers {
+        if !is_valid_token(name) {
+            return Err(ActionError::InvalidHeaderName);
+        }
+        header_value(v.as_bytes())?;
+    }
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(w.body_b64.as_bytes())
+        .map_err(|_| ActionError::InvalidRespond("body_b64 is not base64"))?;
+    if body.len() > MAX_RESPOND_BODY {
+        return Err(ActionError::InvalidRespond("body over 10 MiB"));
+    }
+    Ok(CannedResponse {
+        status: w.status,
+        headers: w.headers,
+        body,
+    })
+}
+
+/// Parses the `scheme://host[:port]` value of a [`ACTION_SET_TARGET`] action.
+fn target_origin(value: &str) -> Result<(Scheme, Authority), ActionError> {
+    let uri: http::Uri = value.parse().map_err(|_| ActionError::InvalidTarget)?;
+    let parts = uri.into_parts();
+    let (Some(scheme), Some(authority)) = (parts.scheme, parts.authority) else {
+        return Err(ActionError::InvalidTarget);
+    };
+    let bare_path = parts
+        .path_and_query
+        .is_none_or(|pq| pq.as_str().is_empty() || pq.as_str() == "/");
+    let http = scheme == Scheme::HTTP || scheme == Scheme::HTTPS;
+    if !http || !bare_path || authority.as_str().contains('@') || value.ends_with('/') {
+        return Err(ActionError::InvalidTarget);
+    }
+    Ok((scheme, authority))
 }
 
 fn required_pattern(expr: &str) -> Result<Regex, ActionError> {

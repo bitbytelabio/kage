@@ -15,9 +15,10 @@ const MAX_WIDTH: usize = 64;
 const MAX_CHARS_LEN: u32 = 12;
 
 /// One payload set: a list, or a generator spec string:
-/// `num:FROM..TO[:STEP[:WIDTH]]`, `date:YYYY-MM-DD..YYYY-MM-DD[:FORMAT[:STEP_DAYS]]`
-/// (FORMAT tokens YYYY, MM, DD), `null:N` (N empty payloads), `file:PATH` (one per line),
-/// `list:a,b,c`, `chars:SET:LEN` (every string of LEN characters from SET).
+/// `num:FROM..TO[:STEP[:WIDTH]]`, `date:YYYY-MM-DD..YYYY-MM-DD[:FORMAT][/STEPd]`
+/// (FORMAT tokens YYYY, MM, DD; e.g. `date:2024-01-01..2024-01-31:DD/MM/YYYY/7d`),
+/// `null:N` (N empty payloads), `file:PATH` (one per line), `list:a,b,c`, `chars:SET:LEN`
+/// (every string of LEN characters from SET).
 pub(super) fn set_of(spec: &serde_json::Value) -> Result<Vec<String>, CallError> {
     match spec {
         serde_json::Value::Array(a) => Ok(a
@@ -83,7 +84,21 @@ fn generate(spec: &str) -> Result<Vec<String>, CallError> {
             Ok(out)
         }
         "date" => {
-            let mut parts = rest.splitn(3, ':');
+            // A trailing `/Nd` is the step; a FORMAT may itself hold `/` and `:`.
+            let (rest, step) = match rest.rsplit_once('/') {
+                Some((r, s))
+                    if s.len() > 1
+                        && s.ends_with('d')
+                        && s[..s.len() - 1].bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    let n: i64 = s[..s.len() - 1]
+                        .parse()
+                        .map_err(|_| bad("STEP is not a number of days"))?;
+                    (r, n)
+                }
+                _ => (rest, 1),
+            };
+            let mut parts = rest.splitn(2, ':');
             let range = parts.next().unwrap_or_default();
             let (from, to) = range
                 .split_once("..")
@@ -106,18 +121,13 @@ fn generate(spec: &str) -> Result<Vec<String>, CallError> {
                 }
             };
             let (a, b) = (day(from)?, day(to)?);
-            let (format, step) = match parts.next() {
-                None => ("YYYY-MM-DD".to_owned(), 1),
-                Some(f) => match f.rsplit_once(':') {
-                    Some((f, s)) if s.parse::<i64>().is_ok() => {
-                        (f.to_owned(), s.parse().unwrap_or(1))
-                    }
-                    _ => (f.to_owned(), 1),
-                },
-            };
+            let format = parts
+                .next()
+                .filter(|f| !f.is_empty())
+                .unwrap_or("YYYY-MM-DD");
             if step <= 0 || (b - a).abs() / step >= MAX_SET as i64 {
                 return Err(bad(
-                    "STEP_DAYS must be positive and the range at most 1000000 dates",
+                    "the /STEPd step must be positive and the range at most 1000000 dates",
                 ));
             }
             let dir = if b < a { -step } else { step };
@@ -368,6 +378,20 @@ mod tests {
             set_of(&json!("date:1999-12-31..2000-01-01:DD/MM/YYYY")).unwrap(),
             ["31/12/1999", "01/01/2000"]
         );
+        assert_eq!(
+            set_of(&json!("date:2024-01-01..2024-01-10:DD/MM/YYYY/4d")).unwrap(),
+            ["01/01/2024", "05/01/2024", "09/01/2024"]
+        );
+        assert_eq!(
+            set_of(&json!("date:2024-01-01..2024-01-03/2d")).unwrap(),
+            ["2024-01-01", "2024-01-03"]
+        );
+        // A format with `:` keeps it: the old `:STEP` suffix is format text now.
+        assert_eq!(
+            set_of(&json!("date:2024-01-01..2024-01-01:YYYY:MM")).unwrap(),
+            ["2024:01"]
+        );
+        assert!(set_of(&json!("date:2024-01-01..2024-01-03/0d")).is_err());
         assert_eq!(set_of(&json!("null:2")).unwrap(), ["", ""]);
         assert_eq!(
             set_of(&json!("chars:ab:2")).unwrap(),

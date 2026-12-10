@@ -8,7 +8,7 @@ fn check(ex) {
         if !(names.contains(n) || p.value.starts_with("http") || p.value.starts_with("/")) {
             continue;
         }
-        for q in ["https://kage-redirect.example/", "//kage-redirect.example/", "https:kage-redirect.example", "/\\kage-redirect.example"] {
+        for q in kg_take(["https://kage-redirect.example/", "//kage-redirect.example/", "https:kage-redirect.example", "/\\kage-redirect.example"]) {
             let r = scan.probe(ex.id, p.id, q);
             let loc = kg_header(r, "location");
             let meta = regex_find("(?i)(http-equiv=.refresh[^>]*url=|location(\\.href)?\\s*=\\s*['\"])[^'\"]*kage-redirect\\.example", r.body);

@@ -92,6 +92,38 @@ pub(crate) struct NetConfig {
     pub routes: Vec<RouteConfig>,
 }
 
+/// Scan policy (`scan.*`): rules turned off, alert filters, active-scan strength and the
+/// confidence an active finding needs to be filed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct ScanConfig {
+    /// Rule ids whose findings are never filed.
+    pub disabled: Vec<String>,
+    /// Applied in order; the first match wins.
+    pub filters: Vec<AlertFilter>,
+    /// low, medium or high (default medium).
+    pub strength: String,
+    /// tentative, firm or certain (default tentative).
+    pub threshold: String,
+}
+
+/// Drops a finding or overrides its severity.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct AlertFilter {
+    /// Exact rule id; `*` matches any.
+    pub rule: String,
+    /// Regex over the finding's URL; empty matches any.
+    pub url: String,
+    /// drop, info, low, medium, high or critical.
+    pub action: String,
+}
+
+/// Values a `scan.strength` takes.
+pub(crate) const STRENGTHS: &[&str] = &["low", "medium", "high"];
+/// Values a `scan.threshold` takes, weakest first.
+pub(crate) const THRESHOLDS: &[&str] = &["tentative", "firm", "certain"];
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct Config {
@@ -101,6 +133,7 @@ pub(crate) struct Config {
     pub captcha: CaptchaConfig,
     pub pacer: PacerConfig,
     pub net: NetConfig,
+    pub scan: ScanConfig,
 }
 
 fn env(k: &str) -> Option<String> {
@@ -144,6 +177,12 @@ impl Config {
         if c.captcha.api.is_empty() {
             c.captcha.api = "https://api.2captcha.com".to_owned();
         }
+        if c.scan.strength.is_empty() {
+            c.scan.strength = "medium".to_owned();
+        }
+        if c.scan.threshold.is_empty() {
+            c.scan.threshold = "tentative".to_owned();
+        }
         c
     }
 }
@@ -167,6 +206,8 @@ pub(crate) const KEYS: &[&str] = &[
     "pacer.rps",
     "net.verify_upstream",
     "net.invisible",
+    "scan.strength",
+    "scan.threshold",
 ];
 
 impl ConfigFile {
@@ -221,6 +262,22 @@ impl ConfigFile {
             }
             "net.verify_upstream" => c.net.verify_upstream = b(value)?,
             "net.invisible" => c.net.invisible = b(value)?,
+            "scan.strength" => {
+                if !STRENGTHS.contains(&value) {
+                    return Err(CallError::usage(
+                        "scan.strength must be low, medium or high",
+                    ));
+                }
+                c.scan.strength = value.to_owned();
+            }
+            "scan.threshold" => {
+                if !THRESHOLDS.contains(&value) {
+                    return Err(CallError::usage(
+                        "scan.threshold must be tentative, firm or certain",
+                    ));
+                }
+                c.scan.threshold = value.to_owned();
+            }
             "pacer.rps" => {
                 c.pacer.rps =
                     Some(value.parse().map_err(|_| {

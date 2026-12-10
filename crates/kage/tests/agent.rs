@@ -842,8 +842,8 @@ fn mcp_asks_before_sending() {
     )
     .unwrap();
     std::thread::sleep(std::time::Duration::from_secs(2));
-    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "issue_add", "arguments": {"title": "notify me"}}})).unwrap();
-    let mut seen = false;
+    writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "issue_add", "arguments": {"title": "notify me Authorization: Bearer sekret123"}}})).unwrap();
+    let mut seen = None;
     for _ in 0..20 {
         let m = read(&mut out);
         if m["method"] == "notifications/message"
@@ -851,11 +851,16 @@ fn mcp_asks_before_sending() {
                 .as_str()
                 .is_some_and(|l| l.contains("notify me"))
         {
-            seen = true;
+            seen = Some(m);
             break;
         }
     }
-    assert!(seen, "the issue event was forwarded");
+    let m = seen.expect("the issue event was forwarded");
+    let text = m.to_string();
+    assert!(
+        !text.contains("sekret123") && text.contains("[redacted]"),
+        "credentials are redacted from notifications: {text}"
+    );
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();

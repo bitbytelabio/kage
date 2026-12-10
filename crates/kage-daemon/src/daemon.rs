@@ -433,7 +433,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     );
     let config = Arc::new(crate::config::ConfigFile::load(data.join("kage.toml")));
     let oast = crate::oast::Oast::new(Arc::clone(&state), Arc::clone(&config));
-    let (passive, passive_warnings) = crate::fns::issues::Passive::load(&data);
+    let (passive, passive_warnings) = crate::fns::issues::Passive::load(&data, &config.get().scan);
     registry.observe(crate::fns::audit::observer());
     let engine = Engine::new(registry, tokio::runtime::Handle::current());
     let shutdown = CancellationToken::new();

@@ -74,6 +74,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 "scope.enforce" if cx.d.scope.file().locked && cx.d.scope.file().enforce && matches!(value.as_str(), "off" | "false" | "0") => {
                     return Err(CallError::new("scope_locked", "scope.toml is locked by the operator with enforcement on", kage_rpc::exit::DAEMON));
                 }
+                "scan.strength" if !value.is_empty() && !crate::config::STRENGTHS.contains(&value.as_str()) => {
+                    return Err(CallError::usage("scan.strength must be low, medium or high"));
+                }
                 "vault.reveal" if !matches!(value.as_str(), "" | "never" | "always") => {
                     return Err(CallError::usage("vault.reveal must be never or always"));
                 }

@@ -34,6 +34,11 @@ const PAGE_OPTS: &[(&str, &str, &str)] = &[
     ),
     ("tag", "string", "exact source tag"),
     ("since", "string", "unix seconds or an age like 10m"),
+    (
+        "until",
+        "string",
+        "unix seconds or an age like 10m; upper time bound",
+    ),
     ("scope", "string", "in (default view), out or all"),
     (
         "exclude_probes",

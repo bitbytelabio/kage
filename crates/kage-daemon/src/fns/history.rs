@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use kage_api::grpc::schema::DescriptorPool;
 use kage_proxy::{BodySide, ExchangeMeta, PageQuery, ScopeFilter, SiteMapQuery};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{
@@ -60,7 +61,18 @@ fn scope_of(cx: &Cx, a: &Args<'_>) -> Result<ScopeFilter, CallError> {
     }
 }
 
+/// The `since`/`until` bounds; `until` before `since` is a usage error.
+fn time_bounds(a: &Args<'_>) -> Result<(i64, i64), CallError> {
+    let since = parse_since(&a.str_or("since", ""))?;
+    let until = parse_since(&a.str_or("until", ""))?;
+    if since > 0 && until > 0 && until < since {
+        return Err(CallError::usage("until is before since"));
+    }
+    Ok((since, until))
+}
+
 pub(super) fn page_query(cx: &Cx, a: &Args<'_>) -> Result<PageQuery, CallError> {
+    let (since, until) = time_bounds(a)?;
     Ok(PageQuery {
         host: a.str_or("host", ""),
         method: a.str_or("method", ""),
@@ -70,7 +82,8 @@ pub(super) fn page_query(cx: &Cx, a: &Args<'_>) -> Result<PageQuery, CallError> 
         body: a.str_or("body", ""),
         origin: a.str_or("origin", ""),
         tag: a.str_or("tag", ""),
-        since: parse_since(&a.str_or("since", ""))?,
+        since,
+        until,
         exclude_probes: a.bool("exclude_probes")?,
         scope: scope_of(cx, a)?,
         ..PageQuery::default()
@@ -128,6 +141,298 @@ fn snippet(text: &str, needle: &str) -> Option<String> {
     Some(text[start..end].replace(['\n', '\r'], " "))
 }
 
+/// A decoded rendering of a gRPC, protobuf or msgpack body: `(view name, text)`. `None` when
+/// the content type has no view or the body does not decode. `complete` says the body window
+/// is the whole body; only gRPC frames decode from a truncated window. `schema` is the pool and
+/// message type for a typed protobuf decode.
+pub(crate) fn structured_view(
+    ct: &str,
+    data: &[u8],
+    complete: bool,
+    schema: Option<(&DescriptorPool, &str)>,
+) -> Option<(&'static str, String)> {
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.starts_with("application/grpc") {
+        let framed = if mime == "application/grpc-web-text" {
+            kage_api::grpc::frame::text_decode(data).ok()?
+        } else {
+            data.to_vec()
+        };
+        let (msgs, trailers) = kage_api::grpc::frame::decode_frames_partial(&framed).ok()?;
+        if msgs.is_empty() && trailers.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        for (i, m) in msgs.iter().enumerate() {
+            let v = proto_json(schema, m)?;
+            out.push_str(&format!("// message {i}\n{}\n", pretty(&v)));
+        }
+        if !trailers.is_empty() {
+            out.push_str("// trailers\n");
+            for (k, v) in &trailers {
+                out.push_str(&format!("{k}: {v}\n"));
+            }
+        }
+        return Some(("grpc", out));
+    }
+    if !complete || data.is_empty() {
+        return None;
+    }
+    match mime.as_str() {
+        "application/x-protobuf" | "application/protobuf" | "application/vnd.google.protobuf" => {
+            Some(("protobuf", pretty(&proto_json(schema, data)?)))
+        }
+        "application/msgpack" | "application/x-msgpack" | "application/vnd.msgpack" => {
+            let mut rd = data;
+            let v = rmpv::decode::read_value(&mut rd).ok()?;
+            rd.is_empty().then(|| ("msgpack", pretty(&msgpack_json(v))))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `ct` is a type [`structured_view`] renders.
+fn has_view(ct: &str) -> bool {
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("application/grpc") || mime.ends_with("protobuf") || mime.ends_with("msgpack")
+}
+
+/// The message type of one side: gRPC → the method's input (req) or output (resp) type from
+/// the URL path; protobuf → `message`.
+fn schema_type(
+    pool: &DescriptorPool,
+    url: &str,
+    ct: &str,
+    side: BodySide,
+    message: Option<&str>,
+) -> Option<String> {
+    if ct
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("application/grpc")
+    {
+        let path = url::Url::parse(url).ok()?.path().to_owned();
+        let m = kage_api::grpc::schema::method(pool, &path).ok()?;
+        let t = match side {
+            BodySide::Req => m.input(),
+            BodySide::Resp => m.output(),
+        };
+        return Some(t.full_name().to_owned());
+    }
+    message.map(str::to_owned)
+}
+
+/// One protobuf message as JSON; `None` when it does not decode.
+fn proto_json(schema: Option<(&DescriptorPool, &str)>, bytes: &[u8]) -> Option<Value> {
+    let v = kage_api::grpc::schema::message_json(schema, bytes);
+    v.get("$error").is_none().then_some(v)
+}
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
+}
+
+/// A msgpack value as JSON: non-string map keys become their JSON text, binary `{"$b64"}`.
+fn msgpack_json(v: rmpv::Value) -> Value {
+    use base64::Engine as _;
+    match v {
+        rmpv::Value::Nil => Value::Null,
+        rmpv::Value::Boolean(b) => json!(b),
+        rmpv::Value::Integer(i) => i
+            .as_i64()
+            .map(Value::from)
+            .or_else(|| i.as_u64().map(Value::from))
+            .unwrap_or(Value::Null),
+        rmpv::Value::F32(f) => json!(f),
+        rmpv::Value::F64(f) => json!(f),
+        rmpv::Value::String(s) => match s.into_str() {
+            Some(s) => json!(s),
+            None => Value::Null,
+        },
+        rmpv::Value::Binary(b) => {
+            json!({"$b64": base64::engine::general_purpose::STANDARD.encode(b)})
+        }
+        rmpv::Value::Array(a) => Value::Array(a.into_iter().map(msgpack_json).collect()),
+        rmpv::Value::Map(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, v)| {
+                    let key = match msgpack_json(k) {
+                        Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    (key, msgpack_json(v))
+                })
+                .collect(),
+        ),
+        rmpv::Value::Ext(t, b) => {
+            json!({"$ext": t, "$b64": base64::engine::general_purpose::STANDARD.encode(b)})
+        }
+    }
+}
+
+/// Rows a regex search examines per call before it hands back a cursor.
+const MAX_REGEX_SCAN: usize = 5000;
+
+/// Where a regex search looks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Req,
+    Res,
+    Any,
+}
+
+impl Side {
+    fn parse(a: &Args<'_>) -> Result<Self, CallError> {
+        match a.str_or("in", "any").as_str() {
+            "req" => Ok(Self::Req),
+            "res" | "resp" => Ok(Self::Res),
+            "any" | "" => Ok(Self::Any),
+            o => Err(CallError::usage(format!(
+                "in must be req, res or any, got {o:?}"
+            ))),
+        }
+    }
+
+    fn req(self) -> bool {
+        self != Self::Res
+    }
+
+    fn res(self) -> bool {
+        self != Self::Req
+    }
+}
+
+/// The `regex` option compiled under a 1 MiB program limit.
+fn regex_opt(a: &Args<'_>) -> Result<Option<regex::Regex>, CallError> {
+    a.str("regex")
+        .map(|p| {
+            regex::RegexBuilder::new(&p)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| CallError::usage(format!("regex: {e}")))
+        })
+        .transpose()
+}
+
+/// ±60 chars around the first match of `re`, on char boundaries.
+fn regex_snippet(text: &str, re: &regex::Regex) -> Option<String> {
+    let m = re.find(text)?;
+    let mut start = m.start().saturating_sub(60);
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (m.end() + 60).min(text.len());
+    while !text.is_char_boundary(end) {
+        end += 1;
+    }
+    Some(text[start..end].replace(['\n', '\r'], " "))
+}
+
+/// The first match of `re` in one exchange: URL, then heads, then decoded text bodies.
+fn regex_match(cx: &Cx, m: &ExchangeMeta, re: &regex::Regex, side: Side) -> Option<String> {
+    if side.req()
+        && let Some(s) = regex_snippet(&m.url, re)
+    {
+        return Some(s);
+    }
+    let parts = cx.d.traffic.exchange_parts(&m.id).ok()?;
+    if side.req()
+        && let Some(s) = regex_snippet(&parts.req_head, re)
+    {
+        return Some(s);
+    }
+    if side.res()
+        && let Some(s) = regex_snippet(&parts.resp_head, re)
+    {
+        return Some(s);
+    }
+    let bodies = [(side.req(), BodySide::Req), (side.res(), BodySide::Resp)];
+    for (on, b) in bodies {
+        if !on {
+            continue;
+        }
+        let Ok(body) = cx.d.traffic.read_body(&m.id, b, true, 0, GREP_BODY) else {
+            continue;
+        };
+        if body.binary {
+            continue;
+        }
+        if let Some(s) = regex_snippet(&String::from_utf8_lossy(&body.data), re) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Rows of `q` whose URL, heads or bodies match `re`, newest first, with a snippet each.
+/// Stops after `limit` matches or [`MAX_REGEX_SCAN`] rows; returns the matches, the cursor
+/// after the last row examined (`None` once the history is exhausted) and the rows scanned.
+#[allow(clippy::type_complexity)]
+fn regex_scan(
+    cx: &Cx,
+    q: &PageQuery,
+    re: &regex::Regex,
+    side: Side,
+    mut cursor: Option<String>,
+    limit: usize,
+) -> Result<(Vec<(ExchangeMeta, String)>, Option<String>, usize), CallError> {
+    let mut found = Vec::new();
+    let mut scanned = 0usize;
+    loop {
+        let page =
+            cx.d.traffic
+                .list(q, cursor.as_deref(), 200)
+                .map_err(proxy_err)?;
+        let n = page.rows.len();
+        for (i, m) in page.rows.into_iter().enumerate() {
+            scanned += 1;
+            let at = format!("{}:{}", m.ts, m.id);
+            if let Some(s) = regex_match(cx, &m, re, side) {
+                found.push((m, s));
+            }
+            if found.len() >= limit || scanned >= MAX_REGEX_SCAN {
+                let last = i + 1 == n && page.next.is_none();
+                return Ok((found, (!last).then_some(at), scanned));
+            }
+        }
+        match page.next {
+            Some(n) => cursor = Some(n),
+            None => return Ok((found, None, scanned)),
+        }
+    }
+}
+
+/// A regex page as `{items, meta: {scanned, matched, next}}`.
+fn regex_page(
+    cx: &Cx,
+    a: &Args<'_>,
+    q: &PageQuery,
+    re: &regex::Regex,
+    limit: usize,
+) -> Result<Value, CallError> {
+    let side = Side::parse(a)?;
+    let (found, next, scanned) = regex_scan(cx, q, re, side, a.str("cursor"), limit)?;
+    let items: Vec<Value> = found
+        .iter()
+        .map(|(m, s)| {
+            let mut r = row(m);
+            r["snip"] = json!(kage_view::one_line(&masked(cx, s.clone()), 400));
+            r
+        })
+        .collect();
+    Ok(json!({"items": items, "meta": {"scanned": scanned, "matched": found.len(), "next": next}}))
+}
+
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("history.ls", Effect::Reads)
@@ -144,6 +449,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("origin", "string", "proxy, repeater, intruder, authz, macro, import, api"),
                 ("tag", "string", "exact source tag (agent-<session>, profile-<name>)"),
                 ("since", "string", "unix seconds or an age like 10m"),
+                ("until", "string", "unix seconds or an age like 10m; upper time bound"),
+                ("regex", "string", "Rust regex over url, headers and decoded body (meta becomes {scanned, matched, next})"),
+                ("in", "string", "regex: req, res or any (default any)"),
                 ("limit", "int", "rows per page (default 20, max 500)"),
                 ("cursor", "string", "meta.next of the previous page"),
                 ("scope", "string", "in (default view), out or all"),
@@ -154,6 +462,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("history.ls", &v);
                 let q = page_query(&cx, &a)?;
                 let limit = usize::try_from(a.i64_or("limit", 20)?.clamp(1, 500)).unwrap_or(20);
+                if let Some(re) = regex_opt(&a)? {
+                    return regex_page(&cx, &a, &q, &re, limit);
+                }
                 let page = cx
                     .d
                     .traffic
@@ -196,14 +507,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("range", "string", "A:B byte range of the body (pages through big bodies)"),
                 ("max", "int", "body bytes shown per side (default 2048, max 65536)"),
                 ("headers", "string", "all (default), key or none"),
-                ("raw", "bool", "do not undo Content-Encoding"),
+                ("raw", "bool", "do not undo Content-Encoding (and no decoded view)"),
                 ("reveal", "bool", "show credential headers unredacted"),
+                ("plain", "bool", "show the binary summary instead of a decoded grpc/protobuf/msgpack view"),
+                ("proto", "path", "FileDescriptorSet (protoc --descriptor_set_out) for typed protobuf/grpc decode"),
+                ("message", "string", "fully-qualified message name for protobuf bodies (with proto)"),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.show", &v);
                 let h = ex_id(&a, "id")?;
                 let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
+                let pool = match a.str("proto") {
+                    Some(p) => {
+                        let bytes = std::fs::read(&p).map_err(|e| CallError::usage(format!("proto {p}: {e}")))?;
+                        Some(kage_api::grpc::schema::pool_from_file(&bytes).map_err(|e| CallError::usage(format!("proto {p}: {e}")))?)
+                    }
+                    None => None,
+                };
+                let message = a.str("message");
+                let views = !a.bool("plain")? && !a.bool("raw")?;
                 let max = usize::try_from(a.i64_or("max", kage_view::DEFAULT_CLIP as i64)?.clamp(1, kage_view::MAX_CLIP as i64)).unwrap_or(kage_view::DEFAULT_CLIP);
                 let grep = match a.str("grep") {
                     Some(g) => Some(regex::Regex::new(&g).map_err(|e| CallError::usage(format!("grep: {e}")))?),
@@ -234,11 +557,34 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         (None, Some(_)) => (0, GREP_BODY),
                         (None, None) => (0, max as u64),
                     };
-                    let body = cx.d.traffic.read_body(&h.id, side, decode, off, if len == 0 { max as u64 } else { len }).map_err(proxy_err)?;
+                    let mut body = cx.d.traffic.read_body(&h.id, side, decode, off, if len == 0 { max as u64 } else { len }).map_err(proxy_err)?;
                     let head = match side {
                         BodySide::Req => parts.req_head.clone(),
                         BodySide::Resp => parts.resp_head.clone(),
                     };
+                    if views && range.is_none() && has_view(&body.content_type) {
+                        if body.offset == 0 && (body.data.len() as u64) < body.total && body.total <= MESSAGE_BODY {
+                            body = cx.d.traffic.read_body(&h.id, side, decode, 0, MESSAGE_BODY).map_err(proxy_err)?;
+                        }
+                        let complete = body.offset == 0 && body.data.len() as u64 == body.total;
+                        let type_name = pool.as_ref().and_then(|p| schema_type(p, &parts.meta.url, &body.content_type, side, message.as_deref()));
+                        let schema = pool.as_ref().zip(type_name.as_deref());
+                        if let Some((name, text)) = structured_view(&body.content_type, &body.data, complete, schema) {
+                            let text = format!("[view: {name}]\n{text}");
+                            let pv = PartView {
+                                head,
+                                body_total: text.len() as u64,
+                                body: text.into_bytes(),
+                                body_offset: 0,
+                                binary: None,
+                            };
+                            match side {
+                                BodySide::Req => view.req = Some(pv),
+                                BodySide::Resp => view.resp = Some(pv),
+                            }
+                            continue;
+                        }
+                    }
                     let binary = body.binary.then(|| {
                         format!("[binary {}, {} bytes; read with: kage show {} --part {} --raw --range 0:256 or ReadBlob]",
                             if body.content_type.is_empty() { "application/octet-stream" } else { &body.content_type },
@@ -359,11 +705,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.search", Effect::Reads)
-            .doc("Full-text search (trigram FTS over URLs, heads and bodies) returning rows with a snippet around the first match.")
-            .arg("text", "string", "at least 3 characters")
+            .doc("Full-text search (trigram FTS over URLs, heads and bodies) returning rows with a snippet around the first match. With `regex`, scans URLs, heads and decoded bodies instead (meta {scanned, matched, next}).")
+            .opt_arg("text", "string", "at least 3 characters (optional with regex)")
             .returns("Page")
             .opts(&[
-                ("in", "string", "req, resp or any (default any): where the snippet comes from"),
+                ("in", "string", "req, resp or any (default any): where the snippet (or regex match) comes from"),
+                ("regex", "string", "Rust regex over url, headers and decoded body"),
+                ("since", "string", "unix seconds or an age like 10m"),
+                ("until", "string", "unix seconds or an age like 10m; upper time bound"),
                 ("limit", "int", "rows (default 20)"),
                 ("cursor", "string", "meta.next of the previous page"),
                 ("scope", "string", "in (default view), out or all"),
@@ -371,16 +720,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.search", &v);
-                let text = a.req_str("text")?;
-                if text.chars().count() < 3 {
+                let re = regex_opt(&a)?;
+                let text = a.str_or("text", "");
+                if re.is_none() && text.is_empty() {
+                    return Err(CallError::usage("search needs text or regex"));
+                }
+                if !text.is_empty() && text.chars().count() < 3 {
                     return Err(CallError::usage("search text needs at least 3 characters"));
                 }
+                let (since, until) = time_bounds(&a)?;
                 let q = PageQuery {
                     body: text.clone(),
+                    since,
+                    until,
                     scope: scope_of(&cx, &a)?,
                     ..PageQuery::default()
                 };
                 let limit = usize::try_from(a.i64_or("limit", 20)?.clamp(1, 200)).unwrap_or(20);
+                if let Some(re) = re {
+                    return regex_page(&cx, &a, &q, &re, limit);
+                }
                 let page = cx.d.traffic.list(&q, a.str("cursor").as_deref(), limit).map_err(proxy_err)?;
                 let where_ = a.str_or("in", "any");
                 let mut items = Vec::with_capacity(page.rows.len());
@@ -515,5 +874,39 @@ fn masked(cx: &Cx, text: String) -> String {
         text
     } else {
         cx.s.mask(&text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grpc_frames_render_their_messages() {
+        // Field 1, length-delimited "hi".
+        let msg = [0x0a, 0x02, b'h', b'i'];
+        let body = kage_api::grpc::frame::encode_frames(&[msg.to_vec()]);
+        let (name, text) =
+            structured_view("application/grpc", &body, true, None).expect("a gRPC view");
+        assert_eq!(name, "grpc");
+        assert!(text.contains("// message 0"), "{text}");
+        assert!(text.contains("\"hi\""), "{text}");
+    }
+
+    #[test]
+    fn msgpack_map_renders_as_json() {
+        let body = [0x81, 0xa1, b'a', 0x01];
+        let (name, text) =
+            structured_view("application/msgpack", &body, true, None).expect("a msgpack view");
+        assert_eq!(name, "msgpack");
+        assert!(text.contains("\"a\": 1"), "{text}");
+    }
+
+    #[test]
+    fn undecodable_or_partial_bodies_have_no_view() {
+        // An array of two holding one element.
+        assert!(structured_view("application/msgpack", &[0x92, 0x01], true, None).is_none());
+        assert!(structured_view("application/msgpack", &[0x81, 0xa1], false, None).is_none());
+        assert!(structured_view("text/html", b"<p>", true, None).is_none());
     }
 }

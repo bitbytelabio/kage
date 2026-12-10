@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod text;
 pub mod token;
 
 use std::collections::BTreeSet;

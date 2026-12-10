@@ -4,7 +4,7 @@ fn check(ex) {
     let found = [];
     let base = scan.probe(ex.id);
     for p in kg_points(ex, 40) {
-        for q in ["{{7*191}}", "${7*191}", "<%= 7*191 %>", "#{7*191}", "{7*191}", "*{7*191}"] {
+        for q in kg_take(["{{7*191}}", "${7*191}", "<%= 7*191 %>", "#{7*191}", "{7*191}", "*{7*191}"]) {
             let r = scan.probe(ex.id, p.id, p.value + q);
             if r.body.contains("1337") && !base.body.contains("1337") && !r.body.contains(q) {
                 found.push(kg_issue("ssti", "Server-side template injection", "high", "firm", p, r,

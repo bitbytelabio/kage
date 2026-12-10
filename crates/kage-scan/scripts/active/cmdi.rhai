@@ -8,7 +8,7 @@ fn check(ex) {
         return found;
     }
     for p in kg_points(ex, 20) {
-        for q in [";sleep 5;", "|sleep 5", "$(sleep 5)", "`sleep 5`", "&& sleep 5 &&", "& ping -n 6 127.0.0.1 &"] {
+        for q in kg_time([";sleep 5;", "|sleep 5", "$(sleep 5)", "`sleep 5`", "&& sleep 5 &&", "& ping -n 6 127.0.0.1 &"]) {
             let r = scan.probe(ex.id, p.id, p.value + q);
             if r.ms >= base.ms + 4500 {
                 let again = scan.probe(ex.id, p.id, p.value + q);

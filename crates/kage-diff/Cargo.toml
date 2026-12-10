@@ -11,6 +11,7 @@ description = "Response similarity for replay comparison and authorization check
 regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+similar = { workspace = true }
 
 [lints]
 workspace = true

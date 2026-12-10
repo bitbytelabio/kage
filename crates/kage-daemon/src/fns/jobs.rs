@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use kage_intruder::{RunConfig, TableRow, TableSink};
 use kage_proxy::{NewIssue, RawExchange, ReplayMode};
+use kage_scan::Confidence;
 use kage_script::engine::ExecOptions;
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{Handle, Kind};
@@ -440,8 +441,52 @@ pub(super) fn targets(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
     Ok(out)
 }
 
+/// The scan strength and confidence threshold of a scan job: its options, else the session's
+/// `scan.strength`, else `kage.toml [scan]`.
+fn scan_policy_of(cx: &Cx, a: &Args<'_>) -> Result<(String, Confidence), CallError> {
+    let cfg = cx.d.config.get().scan;
+    let strength = a
+        .str("strength")
+        .or_else(|| cx.s.setting("scan.strength"))
+        .unwrap_or(cfg.strength);
+    if !crate::config::STRENGTHS.contains(&strength.as_str()) {
+        return Err(CallError::usage(format!(
+            "strength must be low, medium or high, got {strength:?}"
+        )));
+    }
+    let raw = a.str("threshold").unwrap_or(cfg.threshold);
+    let threshold = Confidence::parse(&raw).ok_or_else(|| {
+        CallError::usage(format!(
+            "threshold must be tentative, firm or certain, got {raw:?}"
+        ))
+    })?;
+    Ok((strength, threshold))
+}
+
+/// Check scripts with `fn kg_strength()` prepended.
+fn check_scripts(
+    cx: &Cx,
+    a: &Args<'_>,
+    strength: &str,
+) -> Result<Vec<(String, String)>, CallError> {
+    let head = format!("fn kg_strength() {{ {strength:?} }}\n");
+    let disabled = cx.d.config.get().scan.disabled;
+    let checks: Vec<(String, String)> = check_sources(cx, a)?
+        .into_iter()
+        .filter(|(name, _)| !disabled.contains(name))
+        .map(|(name, src)| (name, format!("{head}{src}")))
+        .collect();
+    if checks.is_empty() {
+        return Err(
+            CallError::usage("every selected check is disabled by the scan policy")
+                .with_hint("kage scan enable CHECK"),
+        );
+    }
+    Ok(checks)
+}
+
 /// Check scripts: `checks` names a .rhai file or a directory of them (relative to the project).
-fn check_scripts(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallError> {
+fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallError> {
     if let Some(src) = a.str("source") {
         return Ok(vec![("inline".to_owned(), src)]);
     }
@@ -600,6 +645,7 @@ fn start_scan(
     a: &Args<'_>,
     ids: Vec<String>,
     checks: Vec<(String, String)>,
+    threshold: Confidence,
 ) -> Result<Value, CallError> {
     let planned = (ids.len() * checks.len()) as i64;
     let spec =
@@ -637,9 +683,13 @@ fn start_scan(
                     Ok(Value::Array(found)) => {
                         let mut n = 0;
                         for f in &found {
-                            if let Ok(Some(iid)) =
-                                d.traffic.issue_add(&issue_of(f, name, &meta, &cx2.s.id))
-                            {
+                            let ni = issue_of(f, name, &meta, &cx2.s.id);
+                            let confidence =
+                                Confidence::parse(&ni.confidence).unwrap_or(Confidence::Firm);
+                            if confidence < threshold {
+                                continue;
+                            }
+                            if let Ok(Some(iid)) = super::issues::file_from(&d, ni, Some(name)) {
                                 n += 1;
                                 super::issues::announce(&d, iid);
                             }
@@ -887,7 +937,7 @@ fn start_authz(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                         cwe: "639,285".to_owned(),
                         remediation: "Check on the server, for every object access, that the authenticated principal owns or may act on that object; do not rely on unguessable identifiers.".to_owned(),
                     };
-                    if let Ok(Some(iid)) = d.traffic.issue_add(&issue) {
+                    if let Ok(Some(iid)) = super::issues::file(&d, issue) {
                         bypasses += 1;
                         super::issues::announce(&d, iid);
                     }
@@ -952,7 +1002,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("payloads", "array", "intruder: payloads (@file: one per line)"),
                 ("markers", "array", "intruder: several positions (texts in the request, each replaced at its first occurrence)"),
                 ("attack", "string", "intruder: sniper (default; each position in turn), battering_ram (same payload everywhere), pitchfork (set i at position i, in step), cluster_bomb (every combination)"),
-                ("sets", "array", "intruder: one payload set per marker (in --markers order): an array, or a generator num:FROM..TO[:STEP[:WIDTH]], date:FROM..TO[:FORMAT[:STEP_DAYS]], null:N, chars:SET:LEN, list:a,b, file:PATH"),
+                ("sets", "array", "intruder: one payload set per marker (in --markers order): an array, or a generator num:FROM..TO[:STEP[:WIDTH]], date:FROM..TO[:FORMAT][/STEPd], null:N, chars:SET:LEN, list:a,b, file:PATH"),
                 ("process", "array", "intruder: payload processing in order: prefix:X, suffix:X, replace:A=>B, encode:url|urlall|base64|base64url|hex|html, hash:md5|sha1|sha256, upper, lower, reverse"),
                 ("grep", "array", "intruder: regexes flagged per row (extra.grep)"),
                 ("extract", "array", "intruder: regexes captured per row (extra.extract, group 1)"),
@@ -969,6 +1019,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("checks", "path", "scan: .rhai file or directory"),
                 ("builtin", "array", "scan: built-in checks (all, sqli, xss, ssti, traversal, cmdi, xxe, redirect, ssrf, crlf); the default without --checks/--source"),
                 ("source", "string", "script: Rhai source; scan: one inline check"),
+                ("strength", "string", "scan: low, medium or high (insertion points and payloads per check; default session/kage.toml scan.strength)"),
+                ("threshold", "string", "scan: minimum confidence to file: tentative, firm or certain (default kage.toml scan.threshold)"),
                 ("personas", "array", "authz: persona keys"),
                 ("accounts", "array", "authz: accounts (their linked persona)"),
                 ("no_unauth", "bool", "authz: skip the unauthenticated column"),
@@ -1067,14 +1119,19 @@ async fn start_kind(cx: &Cx, v: Value) -> Result<Value, CallError> {
                 "scan" => {
                     let cx2 = cx.clone();
                     let v2 = v.clone();
-                    let (ids, checks) =
+                    let (ids, checks, threshold) =
                         tokio::task::spawn_blocking(move || -> Result<_, CallError> {
                             let a = Args::new("job.start", &v2);
-                            Ok((targets(&cx2, &a)?, check_scripts(&cx2, &a)?))
+                            let (strength, threshold) = scan_policy_of(&cx2, &a)?;
+                            Ok((
+                                targets(&cx2, &a)?,
+                                check_scripts(&cx2, &a, &strength)?,
+                                threshold,
+                            ))
                         })
                         .await
                         .map_err(|e| CallError::runtime(e.to_string()))??;
-                    start_scan(cx, &a, ids, checks)
+                    start_scan(cx, &a, ids, checks, threshold)
                 }
                 "script" => start_script(cx, &a),
                 "crawl" => {

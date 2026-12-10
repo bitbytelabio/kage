@@ -5,6 +5,7 @@ mod api;
 pub(crate) mod audit;
 pub(crate) mod browser;
 pub(crate) mod captcha;
+mod codec;
 mod config;
 mod crawl;
 pub(crate) mod expand;
@@ -38,6 +39,7 @@ use crate::daemon::Cx;
 pub(crate) fn build() -> Registry<Cx> {
     let mut r = Registry::new();
     history::register(&mut r);
+    codec::register(&mut r);
     scope::register(&mut r);
     session::register(&mut r);
     config::register(&mut r);

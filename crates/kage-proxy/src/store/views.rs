@@ -152,6 +152,8 @@ pub struct PageQuery {
     pub tag: String,
     /// Only exchanges recorded at or after this unix second; `0` matches all.
     pub since: i64,
+    /// Only exchanges recorded at or before this unix second; `0` = no bound.
+    pub until: i64,
     /// Scope view filter (see [`Traffic::set_scope`](crate::Traffic::set_scope)); ignored
     /// while the scope has no include rules.
     pub scope: ScopeFilter,
@@ -213,6 +215,7 @@ impl Default for PageQuery {
             order: String::new(),
             tag: String::new(),
             since: 0,
+            until: 0,
             scope: ScopeFilter::All,
         }
     }

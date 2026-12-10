@@ -28,6 +28,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if key.starts_with("net.") {
                 super::net::apply(&cx.d)?;
             }
+            if key.starts_with("scan.") {
+                super::issues::reload_policy(&cx.d)?;
+            }
             Ok(json!({"effective": cx.d.config.get()}))
         },
     );

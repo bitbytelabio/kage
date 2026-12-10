@@ -363,7 +363,7 @@ fn import(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                 cwe: s("cwe"),
                 remediation: s("remediation"),
             };
-            if let Ok(Some(_)) = d.traffic.issue_add(&ni) {
+            if let Ok(Some(_)) = super::issues::file(d, ni) {
                 n += 1;
             }
         }
