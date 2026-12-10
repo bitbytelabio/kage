@@ -51,7 +51,7 @@ One CA serves every project of the user: `$XDG_STATE_HOME/kage/ca/`, else `~/Lib
 kage ca status              # the cert, its SHA-256, and whether the store holds it
 kage ca trust               # Linux: the NSS shared DB (needs certutil); also done when a profile starts
 kage ca trust --keychain    # macOS: the login Keychain, trusted by every app of this user
-kage ca untrust [--keychain]
+kage ca untrust [--keychain] # on Linux, profile starts stop re-adding it until `kage ca trust`
 ```
 
 Kage stores its index, blobs, vault and daemon state in the nearest `kage-data/` above the working directory (else `./kage-data`). Select another directory with `--data` or `KAGE_DATA`.

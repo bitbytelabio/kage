@@ -99,9 +99,10 @@ pub fn user_ca_dir() -> Option<PathBuf> {
 }
 
 /// `$XDG_STATE_HOME/kage`, else `~/Library/Application Support/kage` (macOS) or
-/// `~/.local/state/kage`.
+/// `~/.local/state/kage`. A relative `XDG_STATE_HOME` is ignored, as the XDG spec says: the CA key
+/// must not land under whatever directory kage runs from.
 fn user_kage_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|d| Path::new(d).is_absolute()) {
         return Some(PathBuf::from(dir).join("kage"));
     }
     let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);

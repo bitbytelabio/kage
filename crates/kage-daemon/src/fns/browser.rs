@@ -466,7 +466,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.start", Effect::Mutates)
-            .doc("Starts a profile (headless unless created headed or `headed`), through the capture proxy, QUIC off, WebRTC blocked, Kage CA trusted through the OS store (NSS on Linux, installed automatically; the login Keychain on macOS after `kage ca trust --keychain`), else by SPKI flag; `trust` says which. Pages get a virtual authenticator with the account's passkeys.")
+            .doc("Starts a profile (headless unless created headed or `headed`), through the capture proxy, QUIC off, WebRTC blocked, Kage CA trusted through the OS store (NSS on Linux, installed automatically unless `kage ca untrust`; the login Keychain on macOS after `kage ca trust --keychain`), else by SPKI flag; `trust` says which. Pages get a virtual authenticator with the account's passkeys.")
             .arg("name", "string", "profile name")
             .returns("map")
             .opts(&[("headed", "bool", "show a window"), ("geo_auto", "bool", "resolve \"auto\" timezone/locale by a direct geo lookup"), ("widevine", "bool", "add the cached Widevine CDM")]),
@@ -480,7 +480,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let hint = if trust != "spki" {
                 None
             } else if cfg!(target_os = "linux") {
-                Some("install certutil (libnss3-tools or nss-tools) so profiles trust the Kage CA from the NSS store; details in kaged.log")
+                Some("kage ca trust puts the Kage CA in the NSS store profiles read (needs certutil: libnss3-tools or nss-tools); details in kaged.log")
             } else if cfg!(target_os = "macos") {
                 Some("kage ca trust --keychain trusts the Kage CA in the login Keychain (every app of this user)")
             } else {

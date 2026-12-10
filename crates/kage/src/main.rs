@@ -162,8 +162,8 @@ pub(crate) enum CaCmd {
         #[arg(long)]
         keychain: bool,
     },
-    /// Remove it: Linux → every kage-ca-* NSS entry; macOS → the Keychain entry (needs
-    /// --keychain).
+    /// Remove it: Linux → every kage-ca-* NSS entry, and profile starts stop re-adding it until
+    /// `kage ca trust`; macOS → the Keychain entry (needs --keychain).
     Untrust {
         #[arg(long)]
         keychain: bool,
@@ -215,7 +215,7 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
         client::set_read_only();
     }
     match cli.cmd {
-        Cmd::Ca { cmd } => ca(cmd),
+        Cmd::Ca { cmd } => ca(cmd.as_ref()),
         Cmd::Har { cmd } => {
             let data = client::resolve_data(data_flag.as_deref())?;
             legacy(har(&data, cmd))
@@ -298,8 +298,8 @@ fn read_only_ok(cmd: &Cmd) -> bool {
 }
 
 /// `kage ca [status|trust|untrust]`: the per-user CA, no data directory.
-fn ca(cmd: Option<CaCmd>) -> Result<u8, RpcError> {
-    if let Some(CaCmd::Trust { keychain } | CaCmd::Untrust { keychain }) = &cmd {
+fn ca(cmd: Option<&CaCmd>) -> Result<u8, RpcError> {
+    if let Some(CaCmd::Trust { keychain } | CaCmd::Untrust { keychain }) = cmd {
         let macos = cfg!(target_os = "macos");
         let usage = if *keychain && !macos {
             Some("--keychain is macOS only")
@@ -319,7 +319,7 @@ fn ca(cmd: Option<CaCmd>) -> Result<u8, RpcError> {
     legacy(ca_run(cmd))
 }
 
-fn ca_run(cmd: Option<CaCmd>) -> CliResult {
+fn ca_run(cmd: Option<&CaCmd>) -> CliResult {
     use kage_daemon::ca;
     let user_ca = ca::ensure()?;
     let nss_db = || ca::nss_db_default().ok_or("HOME is not set: no NSS DB");
@@ -339,7 +339,7 @@ fn ca_run(cmd: Option<CaCmd>) -> CliResult {
         }
         Some(CaCmd::Untrust { .. }) => {
             if cfg!(target_os = "linux") {
-                let removed = ca::nss_remove_all(&nss_db()?)?;
+                let removed = ca::nss_untrust(&nss_db()?, &user_ca)?;
                 println!(
                     "{}",
                     serde_json::json!({"removed": removed, "store": ca::status(&user_ca)})

@@ -99,7 +99,7 @@ pub fn load(cert: &Path, pem: &str) -> Result<UserCa, TrustError> {
         .decode(b64)
         .map_err(|e| TrustError::Failed(format!("{}: {e}", cert.display())))?;
     Ok(UserCa {
-        dir: cert.parent().map(Path::to_path_buf).unwrap_or_default(),
+        dir: cert.parent().map_or_else(PathBuf::new, Path::to_path_buf),
         cert: cert.to_path_buf(),
         sha256: hex::encode(Sha256::digest(&der)),
     })
@@ -117,6 +117,10 @@ fn locked<T>(dir: &Path, f: impl FnOnce() -> Result<T, TrustError>) -> Result<T,
 }
 
 // ---------------------------------------------------------------- NSS
+
+/// In the CA dir after `kage ca untrust`: browser starts leave the NSS DB alone (and use the SPKI
+/// flag) until `kage ca trust`.
+const NSS_OPT_OUT: &str = "nss-untrusted";
 
 /// The NSS DB Chromium reads (`crypto/nss_util.cc`); `None` without `HOME`.
 pub fn nss_db_default() -> Option<PathBuf> {
@@ -139,41 +143,87 @@ fn nss_db_for(home: &Path, xdg_data_home: Option<&OsStr>) -> PathBuf {
     }
 }
 
-/// Whether `db` holds the CA under its Kage nickname.
+/// Whether `db` lists the CA under its Kage nickname as a trusted SSL CA (`C` in the SSL field).
 pub fn nss_installed(db: &Path, ca: &UserCa) -> Result<bool, TrustError> {
     if !db.join("cert9.db").is_file() {
         return Ok(false);
     }
+    let listing = succeeded("-L", certutil("-L", db, &[])?)?;
     let nick = nickname(ca);
-    Ok(certutil("-L", db, &[OsStr::new("-n"), OsStr::new(&nick)])?
-        .status
-        .success())
+    Ok(String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .any(|line| {
+            let mut words = line.split_whitespace();
+            words.next() == Some(nick.as_str())
+                && words
+                    .last()
+                    .and_then(|trust| trust.split(',').next())
+                    .is_some_and(|ssl| ssl.contains('C'))
+        }))
 }
 
-/// Adds the CA to `db` as a trusted SSL CA (`C,,`), creating the DB when missing. Idempotent.
+/// `kage ca trust`: clears the `kage ca untrust` opt-out, then adds the CA to `db` as a trusted
+/// SSL CA (`C,,`), creating the DB when missing. Idempotent.
 pub fn nss_install(db: &Path, ca: &UserCa) -> Result<(), TrustError> {
     locked(&ca.dir, || {
-        if !db.join("cert9.db").is_file() {
-            kage_rpc::paths::create_dir_0700(db)?;
-            succeeded("-N", certutil("-N", db, &[OsStr::new("--empty-password")])?)?;
+        if let Err(e) = std::fs::remove_file(ca.dir.join(NSS_OPT_OUT))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
         }
-        if !nss_installed(db, ca)? {
-            let nick = nickname(ca);
-            let args = [
-                OsStr::new("-n"),
-                OsStr::new(&nick),
-                OsStr::new("-t"),
-                OsStr::new("C,,"),
-                OsStr::new("-i"),
-                ca.cert.as_os_str(),
-            ];
-            succeeded("-A", certutil("-A", db, &args)?)?;
-        }
-        Ok(())
+        nss_add(db, ca)
     })
 }
 
-/// Deletes every `kage-ca-*` entry of `db`; returns how many nicknames it removed.
+/// `kage ca untrust`: records the opt-out (browser starts stop adding the CA), then removes every
+/// Kage entry of `db`; returns how many nicknames it removed.
+pub fn nss_untrust(db: &Path, ca: &UserCa) -> Result<usize, TrustError> {
+    locked(&ca.dir, || {
+        std::fs::write(ca.dir.join(NSS_OPT_OUT), b"")?;
+        nss_remove_all(db)
+    })
+}
+
+/// A browser start: adds the CA to `db` unless the user ran `kage ca untrust`; returns whether
+/// `db` trusts it.
+fn nss_auto_install(db: &Path, ca: &UserCa) -> Result<bool, TrustError> {
+    locked(&ca.dir, || {
+        if ca.dir.join(NSS_OPT_OUT).exists() {
+            return Ok(false);
+        }
+        nss_add(db, ca)?;
+        Ok(true)
+    })
+}
+
+/// [`nss_install`] without the lock and the opt-out.
+fn nss_add(db: &Path, ca: &UserCa) -> Result<(), TrustError> {
+    if !db.join("cert9.db").is_file() {
+        kage_rpc::paths::create_dir_0700(db)?;
+        succeeded("-N", certutil("-N", db, &[])?)?;
+    }
+    if nss_installed(db, ca)? {
+        return Ok(());
+    }
+    let nick = nickname(ca);
+    let args = [
+        OsStr::new("-n"),
+        OsStr::new(&nick),
+        OsStr::new("-t"),
+        OsStr::new("C,,"),
+        OsStr::new("-i"),
+        ca.cert.as_os_str(),
+    ];
+    let added = certutil("-A", db, &args)?;
+    if !added.status.success() {
+        // A DB with a password stores the cert but not its trust: drop that half entry.
+        let _ = certutil("-D", db, &[OsStr::new("-n"), OsStr::new(&nick)]);
+    }
+    succeeded("-A", added)?;
+    Ok(())
+}
+
+/// Deletes every Kage entry (`kage-ca-<16 hex>`) of `db`; returns how many nicknames it removed.
 pub fn nss_remove_all(db: &Path) -> Result<usize, TrustError> {
     if !db.join("cert9.db").is_file() {
         return Ok(0);
@@ -189,12 +239,15 @@ pub fn nss_remove_all(db: &Path) -> Result<usize, TrustError> {
     Ok(nicks.len())
 }
 
-/// Kage's nicknames in a `certutil -L` listing, each once.
+/// Kage's nicknames ([`nickname`]'s `kage-ca-<16 lowercase hex>`) in a `certutil -L` listing,
+/// each once.
 fn kage_nicknames(listing: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in listing.lines() {
         if let Some(nick) = line.split_whitespace().next()
-            && nick.starts_with("kage-ca-")
+            && nick.strip_prefix("kage-ca-").is_some_and(|h| {
+                h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
             && !out.iter().any(|n| n == nick)
         {
             out.push(nick.to_owned());
@@ -203,7 +256,9 @@ fn kage_nicknames(listing: &str) -> Vec<String> {
     out
 }
 
-/// `certutil <cmd> -d sql:<db> <rest>`, output captured.
+/// `certutil <cmd> -d sql:<db> -f /dev/null <rest>`, output captured. The empty password file
+/// creates DBs without a password and makes a DB that has one fail at once: without it, certutil
+/// asks on the terminal, and with none it retries forever.
 fn certutil(cmd: &str, db: &Path, rest: &[&OsStr]) -> Result<Output, TrustError> {
     let mut dbarg = OsString::from("sql:");
     dbarg.push(db);
@@ -211,10 +266,11 @@ fn certutil(cmd: &str, db: &Path, rest: &[&OsStr]) -> Result<Output, TrustError>
         .arg(cmd)
         .arg("-d")
         .arg(dbarg)
+        .args(["-f", "/dev/null"])
         .args(rest)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| tool_err("certutil", e))
+        .map_err(|e| tool_err("certutil", &e))
 }
 
 /// `out` when certutil exited 0, else its stderr as the error.
@@ -228,7 +284,7 @@ fn succeeded(cmd: &str, out: Output) -> Result<Output, TrustError> {
     )))
 }
 
-fn tool_err(tool: &'static str, e: std::io::Error) -> TrustError {
+fn tool_err(tool: &'static str, e: &std::io::Error) -> TrustError {
     if e.kind() == std::io::ErrorKind::NotFound {
         TrustError::ToolMissing(tool)
     } else {
@@ -257,7 +313,7 @@ pub fn keychain_trusted(ca: &UserCa) -> Result<bool, TrustError> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|e| tool_err("security", e))?;
+        .map_err(|e| tool_err("security", &e))?;
     Ok(status.success())
 }
 
@@ -272,7 +328,7 @@ pub fn keychain_install(ca: &UserCa) -> Result<(), TrustError> {
         .arg(login_keychain_or_err()?)
         .arg(&ca.cert)
         .status()
-        .map_err(|e| tool_err("security", e))?;
+        .map_err(|e| tool_err("security", &e))?;
     if !status.success() {
         let code = status
             .code()
@@ -299,7 +355,7 @@ pub fn keychain_remove(ca: &UserCa) -> Result<(), TrustError> {
         .arg(login_keychain_or_err()?)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| tool_err("security", e))?;
+        .map_err(|e| tool_err("security", &e))?;
     if out.status.success() {
         return Ok(());
     }
@@ -339,9 +395,7 @@ pub fn status(ca: &UserCa) -> Option<StoreState> {
             ),
         }
     } else if cfg!(target_os = "macos") {
-        let location = login_keychain()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        let location = login_keychain().map_or_else(String::new, |p| p.display().to_string());
         (location, keychain_trusted(ca))
     } else {
         return None;
@@ -359,14 +413,13 @@ pub fn status(ca: &UserCa) -> Option<StoreState> {
 }
 
 /// Whether browsers trust `ca` through the OS store. On Linux this installs it in the NSS DB
-/// first; on macOS it only checks the login Keychain.
+/// first, unless the user ran `kage ca untrust`; on macOS it only checks the login Keychain.
 pub fn trusted_for_browsers(ca: &UserCa) -> Result<bool, TrustError> {
     if cfg!(target_os = "linux") {
         let db = nss_db_default().ok_or_else(|| {
             TrustError::Failed("HOME is not set: no NSS DB to install the Kage CA in".into())
         })?;
-        nss_install(&db, ca)?;
-        Ok(true)
+        nss_auto_install(&db, ca)
     } else if cfg!(target_os = "macos") {
         keychain_trusted(ca)
     } else {
@@ -430,8 +483,12 @@ mod tests {
 
     #[test]
     fn kage_nicknames_from_listing() {
-        let listing = "\nCertificate Nickname                                         Trust Attributes\n                                                             SSL,S/MIME,JAR/XPI\n\nkage-ca-0123456789abcdef                                     C,,\nother                                                        CT,,\nkage-ca-0123456789abcdef                                     C,,\n";
-        assert_eq!(kage_nicknames(listing), ["kage-ca-0123456789abcdef"]);
+        let listing = "\nCertificate Nickname                                         Trust Attributes\n                                                             SSL,S/MIME,JAR/XPI\n\nkage-ca-0123456789abcdef                                     C,,\nother                                                        CT,,\nkage-ca-backup                                               C,,\nkage-ca-0123456789ABCDEF                                     C,,\nkage-ca-0123456789abcdef                                     C,,\n";
+        assert_eq!(
+            kage_nicknames(listing),
+            ["kage-ca-0123456789abcdef"],
+            "only the nicknames Kage mints, each once"
+        );
     }
 
     #[test]
@@ -488,8 +545,63 @@ mod tests {
             "{listing}"
         );
 
-        assert_eq!(nss_remove_all(&db).unwrap(), 1);
+        assert_eq!(nss_untrust(&db, &ca).unwrap(), 1);
         assert!(!nss_installed(&db, &ca).unwrap());
         assert_eq!(nss_remove_all(&db).unwrap(), 0);
+        assert!(
+            !nss_auto_install(&db, &ca).unwrap() && !nss_installed(&db, &ca).unwrap(),
+            "a browser start does not undo kage ca untrust"
+        );
+        nss_install(&db, &ca).unwrap();
+        assert!(
+            nss_auto_install(&db, &ca).unwrap(),
+            "kage ca trust lifts the opt-out"
+        );
+    }
+
+    /// certutil must never wait for a password: run `f` on a thread and give up after 30 s.
+    fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("certutil returned instead of prompting for a password")
+    }
+
+    #[test]
+    fn nss_db_with_password_fails_fast_and_clean() {
+        if !has_certutil() {
+            eprintln!("certutil not on PATH: skipping");
+            return;
+        }
+        let t = Tmp::new("nss-pw");
+        let ca = ensure_in(&t.0.join("ca")).unwrap();
+        let db = t.0.join("nssdb");
+        std::fs::create_dir_all(&db).unwrap();
+        let pw = t.0.join("pw");
+        std::fs::write(&pw, "secret\n").unwrap();
+        let mut dbarg = OsString::from("sql:");
+        dbarg.push(&db);
+        let made = Command::new("certutil")
+            .args([OsStr::new("-N"), OsStr::new("-d"), &dbarg, OsStr::new("-f")])
+            .arg(&pw)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let (db2, ca2) = (db.clone(), ca.clone());
+        assert!(bounded(move || nss_install(&db2, &ca2)).is_err());
+        assert!(!nss_installed(&db, &ca).unwrap());
+        let listing = certutil("-L", &db, &[]).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&listing.stdout).contains(&nickname(&ca)),
+            "no half-added entry without trust is left behind"
+        );
+
+        // A key DB without its cert DB: certutil -N would ask for the old password.
+        std::fs::remove_file(db.join("cert9.db")).unwrap();
+        let (db3, ca3) = (db.clone(), ca.clone());
+        assert!(bounded(move || nss_install(&db3, &ca3)).is_err());
     }
 }
