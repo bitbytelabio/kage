@@ -46,6 +46,7 @@ mod compress;
 mod crypto;
 mod engine;
 mod error;
+mod filter;
 mod handles;
 mod message;
 mod program;
@@ -54,6 +55,7 @@ mod stdlib;
 mod tests;
 
 pub use error::{CompileError, RunError};
+pub use filter::{Filter, FilterInput};
 pub use message::{Headers, Request, Response, WsMessage};
 pub use program::{MAX_SOURCE_BYTES, Phase, Program};
 

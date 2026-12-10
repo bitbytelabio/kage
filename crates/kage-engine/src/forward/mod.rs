@@ -8,7 +8,9 @@ mod request;
 mod response;
 
 pub(crate) use body::{HttpBody, RecvBody, empty_body, full_body};
-pub(crate) use mitm::{UpstreamTarget, handle_https_mitm, hyper_h2, spawn_upstream_conn};
+pub(crate) use mitm::{
+    SingleCertResolver, UpstreamTarget, handle_https_mitm, hyper_h2, spawn_upstream_conn,
+};
 #[cfg(feature = "browser-fingerprint")]
 pub(crate) use request::SendFailure;
 pub(crate) use response::{build_client_response, empty_response, proxy_auth_required_response};
@@ -48,7 +50,11 @@ use response::{is_upstream_close, strip_connection_close_header};
 /// Shared proxy state passed into MITM / forward handlers.
 pub(crate) struct ProxyCore {
     pub ca: Arc<SelfSignCa>,
-    pub ssl_insecure: bool,
+    /// Upstream certificate verification and client certificates.
+    pub tls: std::sync::RwLock<Arc<crate::upstream::UpstreamTlsPolicy>>,
+    /// Invisible proxying: origin-form requests on the main port go to their `Host`, and TLS
+    /// on the main port is intercepted for its SNI.
+    pub invisible: std::sync::atomic::AtomicBool,
     pub stream_large_bodies: usize,
     pub addons: std::sync::RwLock<Vec<Arc<dyn Addon>>>,
     pub should_intercept: std::sync::RwLock<Option<crate::entry::ShouldInterceptFn>>,
@@ -68,13 +74,15 @@ impl ProxyCore {
         target_addr: &str,
     ) -> Result<crate::upstream::BoxUpstreamIo, ProxyError> {
         match &self.scope_gate {
-            None => crate::upstream::dial_upstream(proxy_url, target_addr, self.ssl_insecure).await,
+            None => {
+                crate::upstream::dial_upstream(proxy_url, target_addr, self.ssl_insecure()).await
+            }
             Some(gate) => {
                 crate::upstream::dial_gated(
                     gate.as_ref(),
                     proxy_url,
                     target_addr,
-                    self.ssl_insecure,
+                    self.ssl_insecure(),
                 )
                 .await
             }
@@ -94,6 +102,31 @@ impl ProxyCore {
             Some(d) => (d.0)().await,
             None => self.dial(proxy_url, target_addr).await,
         }
+    }
+
+    pub(crate) fn tls_policy(&self) -> Arc<crate::upstream::UpstreamTlsPolicy> {
+        Arc::clone(&self.tls.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Upstream certificates are not verified.
+    pub(crate) fn ssl_insecure(&self) -> bool {
+        !self.tls_policy().verifies()
+    }
+
+    /// Whether the client's TLS fingerprint may be mirrored to `target` (`host:port`): the
+    /// mirroring stack presents no client certificate, so targets that need one use rustls.
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(dead_code))]
+    pub(crate) fn mirror_ok(&self, target: &str) -> bool {
+        self.tls_policy().client_cert(target).is_none()
+    }
+
+    /// The rustls config of an upstream TLS connection to `target` (`host:port`).
+    pub(crate) fn upstream_tls_config(
+        &self,
+        target: &str,
+        alpn: Vec<Vec<u8>>,
+    ) -> Result<rustls::ClientConfig, ProxyError> {
+        self.tls_policy().client_config(target, alpn)
     }
 
     pub(crate) fn upstream_h3(&self) -> crate::UpstreamH3 {

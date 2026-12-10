@@ -395,6 +395,53 @@ impl Traffic {
         })?;
         Ok((true, ids))
     }
+
+    /// An exchange's rewrite trace lines in order (new values clipped to 256 bytes).
+    pub fn rewrite_trace(&self, id: &str) -> Result<Vec<RewriteTraceRow>> {
+        Ok(self.db.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT seq,phase,source_kind,COALESCE(rule_id,0),COALESCE(hook_id,0),COALESCE(hook_version,0),COALESCE(action,''),COALESCE(field,''),outcome,reason,COALESCE(after_inline,X'') FROM exchange_rewrites WHERE exchange_id=? ORDER BY seq",
+            )?;
+            let mut rows = stmt.query(params![id])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let after: Vec<u8> = r.get(10)?;
+                out.push(RewriteTraceRow {
+                    seq: r.get(0)?,
+                    phase: r.get(1)?,
+                    source_kind: r.get(2)?,
+                    rule_id: r.get(3)?,
+                    hook_id: r.get(4)?,
+                    hook_version: r.get(5)?,
+                    action: r.get(6)?,
+                    field: r.get(7)?,
+                    outcome: r.get(8)?,
+                    reason: r.get(9)?,
+                    after: crate::store::truncate_utf8(&after, 256),
+                });
+            }
+            Ok(out)
+        })?)
+    }
+}
+
+/// One line of an exchange's rewrite trace (see [`Traffic::rewrite_trace`]).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RewriteTraceRow {
+    pub seq: i64,
+    pub phase: String,
+    /// `rule` or `hook`.
+    pub source_kind: String,
+    pub rule_id: i64,
+    pub hook_id: i64,
+    pub hook_version: i64,
+    pub action: String,
+    pub field: String,
+    /// `applied`, `skipped` or `error`.
+    pub outcome: String,
+    pub reason: String,
+    /// The new value as stored (empty for sensitive actions), clipped.
+    pub after: String,
 }
 
 fn rules_is_binary(ct: &[u8], body: &[u8]) -> bool {
@@ -931,7 +978,8 @@ impl Sink {
         }
         let (from_client, binary, body) = {
             let guard = ws.messages.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(last) = guard.last() else {
+            // An operator's injected message goes out as written.
+            let Some(last) = guard.last().filter(|m| !m.injected) else {
                 return;
             };
             (last.from_client, last.msg_type == 2, last.content.clone())

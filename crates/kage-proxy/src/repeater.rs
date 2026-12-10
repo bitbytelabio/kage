@@ -1144,20 +1144,26 @@ impl Traffic {
         let want_h2 = req.http_version == Some(ReplayHttp::Http2);
         let mut ja4 = String::new();
         let (io, h2) = if scheme == "https" {
+            let policy = self.upstream_tls();
+            let tls_target = format!("{}:{}", ep.host, ep.port);
             let (io, alpn) = match &fp {
-                Some(fp) => {
+                // The mirroring stack presents no client certificate.
+                Some(fp) if policy.client_cert(&tls_target).is_none() => {
                     ja4 = fp_ja4(fp);
                     tokio::time::timeout(remaining(), fp_tls(io, fp, &host))
                         .await
                         .map_err(|_| fail(ReplayFailure::Timeout))?
                         .map_err(|e| fail(ReplayFailure::Wire(e)))?
                 }
-                None => {
+                _ => {
                     let alpn: &[&[u8]] = if want_h2 { &[b"h2"] } else { &[b"http/1.1"] };
-                    tokio::time::timeout(remaining(), kage_wire::tls_rustls(io, &host, alpn, false))
-                        .await
-                        .map_err(|_| fail(ReplayFailure::Timeout))?
-                        .map_err(wire_fail)?
+                    tokio::time::timeout(
+                        remaining(),
+                        kage_wire::tls_with_policy(io, &host, &tls_target, alpn, &policy),
+                    )
+                    .await
+                    .map_err(|_| fail(ReplayFailure::Timeout))?
+                    .map_err(wire_fail)?
                 }
             };
             (io, alpn.as_deref() == Some(b"h2"))

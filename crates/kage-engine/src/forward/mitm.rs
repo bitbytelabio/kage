@@ -33,12 +33,12 @@ use crate::error::ProxyError;
 use crate::flow::{Flow, FlowResponse, Headers};
 #[cfg(feature = "browser-fingerprint")]
 use crate::upstream::PrefixedStream;
-use crate::upstream::{BoxUpstreamIo, build_upstream_tls_config, server_name_for_upstream};
+use crate::upstream::{BoxUpstreamIo, server_name_for_upstream};
 use crate::websocket::{dial_upstream_wss, run_upgraded_wss, wss_upstream_info};
 
 /// Resolver returning a single pre-generated leaf [`CertifiedKey`] regardless of SNI.
 #[derive(Debug)]
-struct SingleCertResolver(Arc<CertifiedKey>);
+pub(crate) struct SingleCertResolver(pub(crate) Arc<CertifiedKey>);
 
 impl ResolvesServerCert for SingleCertResolver {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
@@ -520,19 +520,18 @@ async fn upstream_tls(
     target_host: &str,
     client_alpn: &[Vec<u8>],
     upstream_tcp: BoxUpstreamIo,
-    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
     target: &UpstreamTarget,
 ) -> Result<(BoxUpstreamIo, Option<Vec<u8>>), ProxyError> {
     #[cfg(feature = "browser-fingerprint")]
     let upstream_tcp = match conn_ctx.client_hello() {
-        Some(spec) => {
+        Some(spec) if core.mirror_ok(&target.addr) => {
             let host = if sni.is_empty() { target_host } else { sni };
             match crate::fingerprint::tls::connect(
                 upstream_tcp,
                 spec,
                 host,
                 client_alpn,
-                core.ssl_insecure,
+                core.ssl_insecure(),
             )
             .await
             {
@@ -547,10 +546,10 @@ async fn upstream_tls(
                 }
             }
         }
-        None => upstream_tcp,
+        _ => upstream_tcp,
     };
 
-    let cfg = build_upstream_tls_config(core.ssl_insecure, client_alpn.to_vec())?;
+    let cfg = core.upstream_tls_config(&target.addr, client_alpn.to_vec())?;
     let server_name = server_name_for_upstream(sni, target_host)?;
     let tls = TlsConnector::from(Arc::new(cfg))
         .connect(server_name, upstream_tcp)
@@ -830,6 +829,7 @@ async fn serve_mitm_http(
 
         let on_upgrade = hyper::upgrade::on(&mut req);
         let addons_task = addons;
+        let breakpoint_task = core.breakpoint_snapshot();
         let conn_ctx_task = Arc::clone(&conn_ctx);
         tokio::spawn(async move {
             match on_upgrade.await {
@@ -841,6 +841,7 @@ async fn serve_mitm_http(
                         wss_url,
                         conn_ctx_task,
                         addons_task,
+                        breakpoint_task,
                     )
                     .await;
                 }

@@ -92,15 +92,19 @@ pub(crate) fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// Returns `host:port`, filling default ports for `http`, `https`, `socks5`, `ws`, `wss`
+/// Returns `host:port`, filling default ports for `http`, `https`, `ws`, `wss` and the SOCKS
+/// schemes
 /// (`host:` for another scheme without port).
 pub fn canonical_addr(scheme: &str, host: &str, port: Option<u16>) -> String {
-    const DEFAULT_PORTS: [(&str, u16); 5] = [
+    const DEFAULT_PORTS: [(&str, u16); 8] = [
         ("http", 80),
         ("ws", 80),
         ("https", 443),
         ("wss", 443),
         ("socks5", 1080),
+        ("socks5h", 1080),
+        ("socks4", 1080),
+        ("socks4a", 1080),
     ];
     let port = port.or_else(|| {
         DEFAULT_PORTS

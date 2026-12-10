@@ -254,6 +254,7 @@ fn new_engine(shared: &RunShared, opts: &Map) -> Fallible<EngineHandle> {
         shared.rt.clone(),
         shared.log.clone(),
         resolve,
+        shared.tls_policy.as_ref(),
     )?;
     let core = Arc::new(core);
     lock(&shared.engines).push(Arc::clone(&core));

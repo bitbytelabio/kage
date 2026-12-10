@@ -23,7 +23,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("map"),
         |cx: Cx, v| async move {
             let a = Args::new("config.set", &v);
-            cx.d.config.set(&a.req_str("key")?, &a.str_or("value", ""))?;
+            let key = a.req_str("key")?;
+            cx.d.config.set(&key, &a.str_or("value", ""))?;
+            if key.starts_with("net.") {
+                super::net::apply(&cx.d)?;
+            }
             Ok(json!({"effective": cx.d.config.get()}))
         },
     );

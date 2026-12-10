@@ -66,7 +66,13 @@ Long work goes to jobs: `kage job start script --source @FILE`.
 | search | `kage search TEXT [--in resp]` |
 | map | `kage map --host H` |
 | replay | `kage send ID --set-header 'X: y' [--persona P] [--diff ID] [--path /x] [--raw @req.txt]`; `kage diff A B` |
-| intercept | `kage icpt on [--responses]`, `icpt ls`, `icpt fwd N [--headers '[["X","y"]]'] [--body @f]`, `icpt drop N` |
+| intercept | `kage icpt on [--responses] [--websocket] [--methods POST] [--host '*.t.com'] [--url-regex RE] [--filter 'f.path.starts_with("/api/")'] [--timeout 0]`, `icpt ls`, `icpt fwd N [--headers '[["X","y"]]'] [--body @f]`, `icpt drop N` |
+| match/replace | `kage rewrite add --name n [--phase response] [--host H] [--url-regex RE] --set-header 'X: y' \| --del-header H \| --replace RE --with T [--in body\|url\|header:Name]`; `rewrite ls`, `rewrite set N --enabled false`, `rewrite test ID --id N`, `rewrite trace ID` |
+| Rhai hooks | `kage hook add --name n --phase request\|response\|ws_message --source @hook.rhai`; `hook test ID --id N`, `hook ls`, `hook rm N` |
+| live taps | `kage tap add 'f.status >= 500 \|\| f.resp_body.contains("Traceback")' --name errors` → `tap` events; `tap ls`, `tap rm N` |
+| WebSocket | `kage ws ls` (live), `kage ws send ID '{"op":1}' [--to client] [--binary]`, `ws close ID`; hold with `icpt on --websocket` |
+| sequencer | `kage job start sequencer --from ID --cookie SID [--count 1000]`; `kage seq analyze --job N` or `--host H --cookie SID` or `--tokens @t.txt` |
+| network | `kage net show`, `net verify true`, `net ca add ca.pem`, `net cert add '*.api.t' c.pem --key k.pem`, `net pass add '*.apple.com' [--only]`, `net route add '*.corp' socks5h://h:1080\|direct`, `net invisible true`; `kaged --reverse 127.0.0.1:9443=https://t.com`, `kaged --dns 127.0.0.1:5353` (DNS queries recorded as `QUERY dns://name/?type=A`) |
 | personas | `kage persona set bob --headers 'Cookie: sid=…'`, `kage persona login alice --from LOGIN_ID --body @tpl` |
 | intruder job | `kage job start intruder --from ID --marker VALUE --payloads @list.txt` (or `--example NAME`); `kage job wait N --timeout 50` (exit 5 = still running); `kage job rows N --sort anomaly` |
 | active checks | `kage job start scan --checks checks/ --host H` (scripts define `fn check(ex)` returning issue maps) |
@@ -94,7 +100,7 @@ Vault values print masked (`‹password len=16 sha256:1a2b3c›`); `account reve
 
 ```
 bash name="kage-watch" command="kage watch --lines" ready={log:"^KAGE-READY"}
-     notify="^KAGE-EVENT (held|oast|mail|job-done|issue|captcha|passkey|scope-hidden) "
+     notify="^KAGE-EVENT (held|tap|oast|mail|job-done|issue|captcha|passkey|scope-hidden) "
 ```
 
 Each persisted line ends in `seq=N`; `kage watch --since N` resumes after a restart.
@@ -118,6 +124,16 @@ Each persisted line ends in `seq=N`; `kage watch --since N` resumes after a rest
 - **Passkeys**: `passkey sign` overrides `--counter`, `--flags UP,UV,BE`, `--rp-id-hash`,
   `--origin`, `--user-handle` for rollback, flag, RP and swap tests.
 - **Captcha**: key `kage secret set 2captcha.api_key K`; daily cap `captcha.cap` (exit 7 beyond).
+- **Live traffic shaping**: `rewrite add` / `hook add` apply to every proxied flow (and
+  `send --hooks`); dry-run first with `rewrite test ID` / `hook test ID`, audit with `rewrite trace ID`.
+  Rhai filters see `f.method`, `f.host`, `f.path`, `f.query`, `f.url`, `f.status`, `f.req_headers`,
+  `f.resp_headers`, `f.req_body`, `f.resp_body`, `f.ws_text`, `f.phase`, `f.tag`, `f.origin`.
+- **WebSocket**: `icpt on --websocket --filter 'f.ws_text.contains("transfer")'` holds matching
+  messages; `icpt fwd N --body '…'` edits; `ws send ID MSG` injects into the live socket.
+- **Session tokens**: `kage job start sequencer --from LOGIN_ID --cookie SID --count 2000`, then
+  `job show N`: effective bits, FIPS 140-2 results, rating; fewer than 100 samples is indicative only.
+- **mTLS / pinned / thick clients**: `net cert add`, `net pass add` for pinned hosts,
+  `net invisible true` for non-proxy-aware clients, `kaged --reverse LISTEN=URL` for a fixed backend.
 - **Findings**: the live passive scan files findings as traffic arrives; triage with `issue set`.
 - **Passkeys in a browser**: profiles linked to an account carry its ES256 passkeys in a virtual
   authenticator; registrations and counters sync back to the vault. Negative tests:

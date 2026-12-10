@@ -93,6 +93,25 @@ CREATE TABLE IF NOT EXISTS job_rows (
   extra    TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (job, n)
 );
+CREATE TABLE IF NOT EXISTS rewrite_rules (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  rule    TEXT NOT NULL,                 -- kage_rewrite::RewriteRule JSON
+  session TEXT NOT NULL DEFAULT '',
+  updated INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tamper_hooks (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  name     TEXT NOT NULL,
+  enabled  INTEGER NOT NULL DEFAULT 1,
+  phase    TEXT NOT NULL,                -- request, response, ws_message
+  priority INTEGER NOT NULL DEFAULT 0,
+  matchers TEXT NOT NULL DEFAULT '{}',
+  source   TEXT NOT NULL,
+  version  INTEGER NOT NULL DEFAULT 1,
+  note     TEXT NOT NULL DEFAULT '',
+  session  TEXT NOT NULL DEFAULT '',
+  updated  INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS captcha_log (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,
   ts      INTEGER NOT NULL,

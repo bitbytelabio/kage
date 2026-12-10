@@ -26,14 +26,13 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 
 use crate::addon::Addon;
+use crate::breakpoint::{Breakpoint, Verdict, WsFrame};
 use crate::connection::{ConnContext, ServerConn};
 use crate::detect::{parse_http1_request_head, split_host_port, uri_addr, uri_host_port};
 use crate::error::ProxyError;
-use crate::flow::{Flow, FlowDoneGuard, FlowRequest, Headers, WebSocketData};
+use crate::flow::{Flow, FlowDoneGuard, FlowRequest, Headers, WebSocketData, WsInject};
 use crate::forward::ProxyCore;
-use crate::upstream::{
-    BoxUpstreamIo, UpstreamRequestInfo, build_upstream_tls_config, server_name_for_upstream,
-};
+use crate::upstream::{BoxUpstreamIo, UpstreamRequestInfo, server_name_for_upstream};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -100,6 +99,7 @@ pub(crate) async fn handle_plain_ws<C>(
     mut initial_buf: Vec<u8>,
     mut flow: Flow,
     addons: Vec<Arc<dyn Addon>>,
+    breakpoint: Option<Arc<dyn Breakpoint>>,
 ) -> Result<(), ProxyError>
 where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -202,7 +202,7 @@ where
     let _done_guard = FlowDoneGuard(flow.done());
 
     run_ws_hook_blocking(&addons, Arc::clone(&flow), WsHook::Start).await;
-    forward_messages(client_stream, server_ws, flow, addons).await
+    forward_messages(client_stream, server_ws, flow, addons, breakpoint).await
 }
 
 /// Dials upstream `wss://` (honoring upstream proxy and stripping handshake headers) and returns
@@ -312,19 +312,19 @@ async fn wss_upstream_tls(
     hostname: &str,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
     upstream_proxy_url: Option<&url::Url>,
-    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] target_addr: &str,
+    target_addr: &str,
     core: &ProxyCore,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     #[cfg(feature = "browser-fingerprint")]
     let plain_conn = match conn_ctx.client_hello() {
-        Some(spec) => {
+        Some(spec) if core.mirror_ok(target_addr) => {
             let alpn = [b"http/1.1".to_vec()];
             match crate::fingerprint::tls::connect(
                 plain_conn,
                 spec,
                 hostname,
                 &alpn,
-                core.ssl_insecure,
+                core.ssl_insecure(),
             )
             .await
             {
@@ -336,9 +336,9 @@ async fn wss_upstream_tls(
                 }
             }
         }
-        None => plain_conn,
+        _ => plain_conn,
     };
-    let tls_cfg = build_upstream_tls_config(core.ssl_insecure, Vec::new())?;
+    let tls_cfg = core.upstream_tls_config(target_addr, Vec::new())?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
     let server_name = server_name_for_upstream(hostname, hostname)?;
     let tls_conn = connector
@@ -356,6 +356,7 @@ pub(crate) async fn run_upgraded_wss<C, S>(
     wss_url: Uri,
     conn_ctx: Arc<ConnContext>,
     addons: Vec<Arc<dyn Addon>>,
+    breakpoint: Option<Arc<dyn Breakpoint>>,
 ) -> Result<(), ProxyError>
 where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -371,7 +372,7 @@ where
     let _done_guard = FlowDoneGuard(flow.done());
 
     run_ws_hook_blocking(&addons, Arc::clone(&flow), WsHook::Start).await;
-    forward_messages(client_ws, server_ws, flow, addons).await
+    forward_messages(client_ws, server_ws, flow, addons, breakpoint).await
 }
 
 #[derive(Clone, Copy)]
@@ -421,12 +422,60 @@ fn hooked_message(
     }
 }
 
-/// Bidirectional WebSocket message relay.
+/// A frame as a wire message: text when not binary and still UTF-8.
+fn frame_message(frame: WsFrame) -> Message {
+    if frame.binary {
+        return Message::Binary(frame.content.into());
+    }
+    match String::from_utf8(frame.content) {
+        Ok(s) => Message::Text(s.into()),
+        Err(e) => Message::Binary(e.into_bytes().into()),
+    }
+}
+
+/// Shared state of one relay.
+struct Relay {
+    flow: Arc<Flow>,
+    addons: Vec<Arc<dyn Addon>>,
+    breakpoint: Option<Arc<dyn Breakpoint>>,
+    /// Serializes `add_message` + addon `websocket_message` hook across c2s/s2c/injection so
+    /// addons observe messages in strict order and cannot race mutations across directions.
+    hook_lock: tokio::sync::Mutex<()>,
+}
+
+impl Relay {
+    /// Runs the breakpoint (unless `injected`), logs the message, runs the addons, and returns
+    /// what to forward (`None`: dropped).
+    async fn process(&self, mut frame: WsFrame, injected: bool) -> Option<Message> {
+        if !injected
+            && let Some(bp) = &self.breakpoint
+            && bp.websocket_message(&self.flow, &mut frame).await == Verdict::Drop
+        {
+            return None;
+        }
+        let _h = self.hook_lock.lock().await;
+        let msg_type = if frame.binary { 2 } else { 1 };
+        let from_client = frame.from_client;
+        let idx = self.flow.websocket.as_ref().map(|ws| {
+            if injected {
+                ws.add_injected(msg_type, frame.content.clone(), from_client)
+            } else {
+                ws.add_message(msg_type, frame.content.clone(), from_client)
+            }
+        });
+        run_ws_hook_blocking(&self.addons, Arc::clone(&self.flow), WsHook::Message).await;
+        hooked_message(self.flow.websocket.as_deref(), idx, frame_message(frame))
+    }
+}
+
+/// Bidirectional WebSocket message relay; operator messages queued through
+/// [`WebSocketData::inject`] go out while it runs.
 async fn forward_messages<C, S>(
     client_ws: WebSocketStream<C>,
     server_ws: WebSocketStream<S>,
     flow: Arc<Flow>,
     addons: Vec<Arc<dyn Addon>>,
+    breakpoint: Option<Arc<dyn Breakpoint>>,
 ) -> Result<(), ProxyError>
 where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -434,173 +483,162 @@ where
 {
     let (client_sink, mut client_stream) = client_ws.split();
     let (server_sink, mut server_stream) = server_ws.split();
-    let client_sink = Arc::new(tokio::sync::Mutex::new(client_sink));
-    let server_sink = Arc::new(tokio::sync::Mutex::new(server_sink));
-    // Serializes `add_message` + addon `websocket_message` hook across c2s/s2c so addons
-    // observe messages in strict order and cannot race mutations across directions.
-    let hook_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let client_sink = tokio::sync::Mutex::new(client_sink);
+    let server_sink = tokio::sync::Mutex::new(server_sink);
+    let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
+    if let Some(ws) = &flow.websocket {
+        ws.set_injector(Some(inject_tx));
+    }
+    let relay = Relay {
+        flow: Arc::clone(&flow),
+        addons,
+        breakpoint,
+        hook_lock: tokio::sync::Mutex::new(()),
+    };
 
-    let c2s_flow = Arc::clone(&flow);
-    let c2s_addons = addons.clone();
-    let c2s_client_sink = Arc::clone(&client_sink);
-    let c2s_server_sink = Arc::clone(&server_sink);
-    let c2s_hook_lock = Arc::clone(&hook_lock);
-
-    let c2s = async move {
+    let c2s = async {
         while let Some(item) = client_stream.next().await {
-            match item {
-                Ok(Message::Text(text)) => {
-                    let out = {
-                        let _h = c2s_hook_lock.lock().await;
-                        let bytes = text.as_bytes().to_vec();
-                        let idx = c2s_flow
-                            .websocket
-                            .as_ref()
-                            .map(|ws| ws.add_message(1, bytes, true));
-                        run_ws_hook_blocking(&c2s_addons, Arc::clone(&c2s_flow), WsHook::Message)
-                            .await;
-                        hooked_message(c2s_flow.websocket.as_deref(), idx, Message::Text(text))
-                    };
-                    let Some(out) = out else {
-                        continue;
-                    };
-                    let mut sink = c2s_server_sink.lock().await;
-                    if sink.send(out).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Binary(bin)) => {
-                    let out = {
-                        let _h = c2s_hook_lock.lock().await;
-                        let bytes = bin.to_vec();
-                        let idx = c2s_flow
-                            .websocket
-                            .as_ref()
-                            .map(|ws| ws.add_message(2, bytes, true));
-                        run_ws_hook_blocking(&c2s_addons, Arc::clone(&c2s_flow), WsHook::Message)
-                            .await;
-                        hooked_message(c2s_flow.websocket.as_deref(), idx, Message::Binary(bin))
-                    };
-                    let Some(out) = out else {
-                        continue;
-                    };
-                    let mut sink = c2s_server_sink.lock().await;
-                    if sink.send(out).await.is_err() {
-                        break;
-                    }
-                }
+            let frame = match item {
+                Ok(Message::Text(text)) => WsFrame {
+                    from_client: true,
+                    binary: false,
+                    content: text.as_bytes().to_vec(),
+                },
+                Ok(Message::Binary(bin)) => WsFrame {
+                    from_client: true,
+                    binary: true,
+                    content: bin.to_vec(),
+                },
                 Ok(Message::Ping(payload)) => {
                     // Gorilla answers pings locally and does not forward them.
-                    let mut sink = c2s_client_sink.lock().await;
-                    let _ = sink.send(Message::Pong(payload)).await;
+                    let _ = client_sink.lock().await.send(Message::Pong(payload)).await;
+                    continue;
                 }
-                Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
+                Ok(Message::Pong(_) | Message::Frame(_)) => continue,
                 Ok(Message::Close(cf)) => {
                     // Flush tungstenite's queued RFC 6455 Close reply back to the client.
-                    {
-                        let mut csink = c2s_client_sink.lock().await;
-                        let _ = csink.flush().await;
-                    }
-                    let mut ssink = c2s_server_sink.lock().await;
+                    let _ = client_sink.lock().await.flush().await;
+                    let mut ssink = server_sink.lock().await;
                     let _ = ssink.send(Message::Close(forwardable_close(cf))).await;
                     let _ = ssink.flush().await;
                     return;
                 }
                 Err(_) => break,
+            };
+            let Some(out) = relay.process(frame, false).await else {
+                continue;
+            };
+            if server_sink.lock().await.send(out).await.is_err() {
+                break;
             }
         }
-        let mut sink = c2s_server_sink.lock().await;
+        let mut sink = server_sink.lock().await;
         let _ = sink.send(Message::Close(None)).await;
         let _ = sink.close().await;
     };
 
-    let s2c_flow = Arc::clone(&flow);
-    let s2c_addons = addons.clone();
-    let s2c_client_sink = Arc::clone(&client_sink);
-    let s2c_server_sink = Arc::clone(&server_sink);
-    let s2c_hook_lock = Arc::clone(&hook_lock);
-
-    let s2c = async move {
+    let s2c = async {
         while let Some(item) = server_stream.next().await {
-            match item {
-                Ok(Message::Text(text)) => {
-                    let out = {
-                        let _h = s2c_hook_lock.lock().await;
-                        let bytes = text.as_bytes().to_vec();
-                        let idx = s2c_flow
-                            .websocket
-                            .as_ref()
-                            .map(|ws| ws.add_message(1, bytes, false));
-                        run_ws_hook_blocking(&s2c_addons, Arc::clone(&s2c_flow), WsHook::Message)
-                            .await;
-                        hooked_message(s2c_flow.websocket.as_deref(), idx, Message::Text(text))
-                    };
-                    let Some(out) = out else {
-                        continue;
-                    };
-                    let mut sink = s2c_client_sink.lock().await;
-                    if sink.send(out).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Binary(bin)) => {
-                    let out = {
-                        let _h = s2c_hook_lock.lock().await;
-                        let bytes = bin.to_vec();
-                        let idx = s2c_flow
-                            .websocket
-                            .as_ref()
-                            .map(|ws| ws.add_message(2, bytes, false));
-                        run_ws_hook_blocking(&s2c_addons, Arc::clone(&s2c_flow), WsHook::Message)
-                            .await;
-                        hooked_message(s2c_flow.websocket.as_deref(), idx, Message::Binary(bin))
-                    };
-                    let Some(out) = out else {
-                        continue;
-                    };
-                    let mut sink = s2c_client_sink.lock().await;
-                    if sink.send(out).await.is_err() {
-                        break;
-                    }
-                }
+            let frame = match item {
+                Ok(Message::Text(text)) => WsFrame {
+                    from_client: false,
+                    binary: false,
+                    content: text.as_bytes().to_vec(),
+                },
+                Ok(Message::Binary(bin)) => WsFrame {
+                    from_client: false,
+                    binary: true,
+                    content: bin.to_vec(),
+                },
                 Ok(Message::Ping(payload)) => {
-                    let mut sink = s2c_server_sink.lock().await;
-                    let _ = sink.send(Message::Pong(payload)).await;
+                    let _ = server_sink.lock().await.send(Message::Pong(payload)).await;
+                    continue;
                 }
-                Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
+                Ok(Message::Pong(_) | Message::Frame(_)) => continue,
                 Ok(Message::Close(cf)) => {
                     // Flush tungstenite's queued RFC 6455 Close reply back to the server.
-                    {
-                        let mut ssink = s2c_server_sink.lock().await;
-                        let _ = ssink.flush().await;
-                    }
-                    let mut csink = s2c_client_sink.lock().await;
+                    let _ = server_sink.lock().await.flush().await;
+                    let mut csink = client_sink.lock().await;
                     let _ = csink.send(Message::Close(forwardable_close(cf))).await;
                     let _ = csink.flush().await;
                     return;
                 }
                 Err(_) => break,
+            };
+            let Some(out) = relay.process(frame, false).await else {
+                continue;
+            };
+            if client_sink.lock().await.send(out).await.is_err() {
+                break;
             }
         }
-        let mut sink = s2c_client_sink.lock().await;
+        let mut sink = client_sink.lock().await;
         let _ = sink.send(Message::Close(None)).await;
         let _ = sink.close().await;
+    };
+
+    // Operator messages: logged and hooked like relayed ones, but never held.
+    let inject = async {
+        while let Some(m) = inject_rx.recv().await {
+            match m {
+                WsInject::Message {
+                    to_server,
+                    binary,
+                    content,
+                } => {
+                    let frame = WsFrame {
+                        from_client: to_server,
+                        binary,
+                        content,
+                    };
+                    let Some(out) = relay.process(frame, true).await else {
+                        continue;
+                    };
+                    if to_server {
+                        let _ = server_sink.lock().await.send(out).await;
+                    } else {
+                        let _ = client_sink.lock().await.send(out).await;
+                    }
+                }
+                WsInject::Close => {
+                    let close = || {
+                        Message::Close(Some(CloseFrame {
+                            code: CloseCode::Normal,
+                            reason: "".into(),
+                        }))
+                    };
+                    let _ = server_sink.lock().await.send(close()).await;
+                    let _ = client_sink.lock().await.send(close()).await;
+                }
+            }
+        }
+        // The sender lives on the flow until the relay ends, so this never finishes first.
+        std::future::pending::<()>().await;
     };
 
     // Once one side finishes, allow a brief drain window for the peer's remaining in-flight
     // frames and Close reply before closing the bridge.
     let mut c2s = std::pin::pin!(c2s);
     let mut s2c = std::pin::pin!(s2c);
+    let bridge = async {
+        tokio::select! {
+            () = &mut c2s => {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut s2c).await;
+            }
+            () = &mut s2c => {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut c2s).await;
+            }
+        }
+    };
     tokio::select! {
-        _ = &mut c2s => {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut s2c).await;
-        }
-        _ = &mut s2c => {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut c2s).await;
-        }
+        () = bridge => {}
+        () = inject => {}
+    }
+    if let Some(ws) = &flow.websocket {
+        ws.set_injector(None);
     }
 
-    run_ws_hook_blocking(&addons, flow, WsHook::End).await;
+    run_ws_hook_blocking(&relay.addons, flow, WsHook::End).await;
     Ok(())
 }
 

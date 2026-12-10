@@ -239,6 +239,29 @@ pub async fn tls_rustls(
     let cfg =
         kage_engine::build_upstream_tls_config(!verify, alpn.iter().map(|p| p.to_vec()).collect())
             .map_err(|e| WireError::Tls(e.to_string()))?;
+    tls_with_config(io, host, cfg).await
+}
+
+/// [`tls_rustls`] under an upstream TLS policy: its verification, extra CAs and the client
+/// certificate for `target` (`host:port`).
+pub async fn tls_with_policy(
+    io: BoxUpstreamIo,
+    host: &str,
+    target: &str,
+    alpn: &[&[u8]],
+    policy: &kage_engine::UpstreamTlsPolicy,
+) -> Result<(BoxUpstreamIo, Option<Vec<u8>>), WireError> {
+    let cfg = policy
+        .client_config(target, alpn.iter().map(|p| p.to_vec()).collect())
+        .map_err(|e| WireError::Tls(e.to_string()))?;
+    tls_with_config(io, host, cfg).await
+}
+
+async fn tls_with_config(
+    io: BoxUpstreamIo,
+    host: &str,
+    cfg: tokio_rustls::rustls::ClientConfig,
+) -> Result<(BoxUpstreamIo, Option<Vec<u8>>), WireError> {
     let name = kage_engine::server_name_for_upstream("", host)
         .map_err(|e| WireError::Tls(e.to_string()))?;
     let stream = TlsConnector::from(Arc::new(cfg))

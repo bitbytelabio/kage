@@ -10,12 +10,17 @@ pub(crate) mod icpt;
 pub(crate) mod issues;
 pub(crate) mod jobs;
 pub(crate) mod mail;
+pub(crate) mod net;
 pub(crate) mod oast;
 pub(crate) mod pack;
 pub(crate) mod persona;
+pub(crate) mod rewrite;
 mod scope;
+pub(crate) mod seq;
 mod session;
+pub(crate) mod tap;
 pub(crate) mod vault;
+mod ws;
 
 use kage_script::{CallError, Registry};
 use serde_json::Value;
@@ -40,6 +45,11 @@ pub(crate) fn build() -> Registry<Cx> {
     browser::register(&mut r);
     captcha::register(&mut r);
     pack::register(&mut r);
+    seq::register(&mut r);
+    rewrite::register(&mut r);
+    ws::register(&mut r);
+    tap::register(&mut r);
+    net::register(&mut r);
     r
 }
 

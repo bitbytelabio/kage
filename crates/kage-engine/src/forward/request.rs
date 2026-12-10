@@ -19,9 +19,7 @@ use crate::detect::{
 };
 use crate::error::ProxyError;
 use crate::flow::{FlowRequest, Headers};
-use crate::upstream::{
-    BoxUpstreamIo, UpstreamRequestInfo, build_upstream_tls_config, server_name_for_upstream,
-};
+use crate::upstream::{BoxUpstreamIo, UpstreamRequestInfo, server_name_for_upstream};
 use kage_http::canonical_key;
 
 pub(super) fn build_flow_request<B>(
@@ -445,8 +443,7 @@ pub(super) async fn send_on_transport(
                 }
 
                 let io: BoxUpstreamIo = if is_https {
-                    let cfg =
-                        build_upstream_tls_config(core.ssl_insecure, vec![b"http/1.1".to_vec()])?;
+                    let cfg = core.upstream_tls_config(&target_addr, vec![b"http/1.1".to_vec()])?;
                     let host = uri_hostname(&flow_req.url);
                     let server_name = server_name_for_upstream(host, host)?;
                     let tls = TlsConnector::from(Arc::new(cfg))
@@ -527,10 +524,16 @@ pub(super) async fn send_separate_upstream(
         let host = uri_hostname(&flow_req.url);
         #[cfg(feature = "browser-fingerprint")]
         let plain = match conn_ctx.client_hello() {
-            Some(spec) => {
+            Some(spec) if core.mirror_ok(&target_addr) => {
                 let alpn = [b"http/1.1".to_vec()];
-                match crate::fingerprint::tls::connect(plain, spec, host, &alpn, core.ssl_insecure)
-                    .await
+                match crate::fingerprint::tls::connect(
+                    plain,
+                    spec,
+                    host,
+                    &alpn,
+                    core.ssl_insecure(),
+                )
+                .await
                 {
                     Ok(tls) => return send_h1(Box::new(tls), outgoing_req, is_head).await,
                     Err(err) => {
@@ -541,9 +544,9 @@ pub(super) async fn send_separate_upstream(
                     }
                 }
             }
-            None => plain,
+            _ => plain,
         };
-        let cfg = build_upstream_tls_config(core.ssl_insecure, vec![b"http/1.1".to_vec()])?;
+        let cfg = core.upstream_tls_config(&target_addr, vec![b"http/1.1".to_vec()])?;
         let connector = TlsConnector::from(Arc::new(cfg));
         let server_name = server_name_for_upstream(host, host)?;
         let tls = connector

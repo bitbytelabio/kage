@@ -68,6 +68,14 @@ struct ListenerArgs {
     /// Reverse QUIC listener: `LISTEN=URL`.
     #[arg(long, value_name = "LISTEN=URL")]
     quic_reverse: Option<String>,
+    /// Reverse HTTP(S) listener `LISTEN=URL` (repeatable): plain or TLS clients, HTTP/1.1 or
+    /// HTTP/2, all sent to URL (`http://` or `https://host[:port]`) with Host rewritten.
+    #[arg(long, value_name = "LISTEN=URL")]
+    reverse: Vec<String>,
+    /// DNS mode: a forwarding resolver on this UDP+TCP address recording every query
+    /// (`LISTEN` or `LISTEN=UPSTREAM`, default upstream: the system resolver).
+    #[arg(long, value_name = "LISTEN[=UPSTREAM]")]
+    dns: Option<String>,
     /// Also listen for WireGuard clients on this UDP address.
     #[arg(long, value_name = "ADDR")]
     wireguard: Option<String>,
@@ -106,6 +114,8 @@ pub fn main() -> ExitCode {
             transparent_udp: l.transparent_udp,
             upstream_h3: l.upstream_h3,
             quic_reverse: l.quic_reverse,
+            reverse: l.reverse,
+            dns: l.dns,
             wireguard: l.wireguard,
             wireguard_endpoint: l.wireguard_endpoint,
         },

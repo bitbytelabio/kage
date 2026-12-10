@@ -31,7 +31,7 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 http2 = { workspace = true, optional = true, features = ["unstable"] }
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
-hyper-util = { workspace = true, features = ["client", "client-legacy", "http1", "http2", "server", "tokio"] }
+hyper-util = { workspace = true, features = ["client", "client-legacy", "http1", "http2", "server", "server-auto", "tokio"] }
 infer = { workspace = true }
 loona-hpack = { workspace = true, optional = true }
 pem = { workspace = true }

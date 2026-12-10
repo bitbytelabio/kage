@@ -1,0 +1,851 @@
+//! `rewrite.*` (match/replace rules) and `hook.*` (Rhai tamper hooks) on live traffic: stored
+//! in `state.sqlite`, compiled into one snapshot each and installed on the proxy at start and
+//! after every edit. Every rule or hook application is traced per exchange (`rewrite.trace`).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use kage_http::canonical_key;
+use kage_proxy::{
+    BodySide, HookDef, compile_hooks, dry_run_hook, dry_run_ws_hook, validate_hook_def,
+};
+use kage_rewrite::{
+    Action, ApplyResult, ErrorLog, HeaderMatcher, Input, Matchers, Options, PHASE_REQUEST,
+    PHASE_RESPONSE, PHASE_WS_MESSAGE, RewriteRule, Set,
+};
+use kage_script::{Args, CallError, Effect, FnDesc, Registry};
+use kage_view::{Handle, Kind};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+
+use super::blocking;
+use crate::daemon::{Cx, Daemon};
+use crate::state::db_err;
+use crate::util::{now, proxy_err, rand_hex};
+
+/// Run-time rule errors, kept across reloads.
+pub(crate) type RuleErrors = Arc<ErrorLog>;
+
+/// Why each enabled rule or hook was left out of the compiled snapshot, by id.
+pub(crate) type LoadErrors = BTreeMap<i64, String>;
+
+const MATCH_OPTS: &[(&str, &str, &str)] = &[
+    ("methods", "array", "match: methods (any of)"),
+    ("host", "string", "match: host (exact or *.suffix)"),
+    ("url_regex", "string", "match: regex on path?query"),
+    (
+        "header",
+        "array",
+        "match: request headers `Name` (present) or `Name: regex`",
+    ),
+    ("body_regex", "string", "match: request body regex"),
+    (
+        "status",
+        "array",
+        "match (response): `404` or `4xx`, any of",
+    ),
+    (
+        "resp_header",
+        "array",
+        "match (response): `Name` or `Name: regex`",
+    ),
+    ("resp_body_regex", "string", "match (response): body regex"),
+];
+
+/// The per-instance key of sensitive-value fingerprints in traces.
+fn trace_key(d: &Daemon) -> Vec<u8> {
+    const K: &str = "rewrite.trace_key";
+    if let Some(k) = d.state.kv_get(K) {
+        return k.into_bytes();
+    }
+    let k = rand_hex(32);
+    let _ = d.state.kv_set(K, &k);
+    k.into_bytes()
+}
+
+fn load_rules(d: &Daemon) -> Result<Vec<RewriteRule>, CallError> {
+    let c = d.state.conn();
+    let mut stmt = c
+        .prepare("SELECT id, rule FROM rewrite_rules ORDER BY id")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, raw) = row.map_err(db_err)?;
+        let mut rule: RewriteRule = serde_json::from_str(&raw).unwrap_or_default();
+        rule.id = id;
+        out.push(rule);
+    }
+    Ok(out)
+}
+
+fn hook_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HookDef> {
+    let matchers: String = r.get(5)?;
+    Ok(HookDef {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        enabled: r.get::<_, i64>(2)? != 0,
+        phase: r.get(3)?,
+        priority: r.get(4)?,
+        matchers: serde_json::from_str(&matchers).unwrap_or_default(),
+        source: r.get(6)?,
+        version: r.get(7)?,
+        note: r.get(8)?,
+        source_sha256: String::new(),
+    })
+}
+
+const HOOK_COLS: &str = "id,name,enabled,phase,priority,matchers,source,version,note";
+
+fn load_hooks(d: &Daemon) -> Result<Vec<HookDef>, CallError> {
+    let c = d.state.conn();
+    let mut stmt = c
+        .prepare(&format!("SELECT {HOOK_COLS} FROM tamper_hooks ORDER BY id"))
+        .map_err(db_err)?;
+    let rows = stmt.query_map([], hook_row).map_err(db_err)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+}
+
+fn get_hook(d: &Daemon, id: i64) -> Result<HookDef, CallError> {
+    d.state
+        .conn()
+        .query_row(
+            &format!("SELECT {HOOK_COLS} FROM tamper_hooks WHERE id=?"),
+            params![id],
+            hook_row,
+        )
+        .optional()
+        .map_err(db_err)?
+        .ok_or_else(|| CallError::not_found(format!("no hook {id}")))
+}
+
+/// Compiles the stored rules and hooks and installs them on the proxy; returns the load error
+/// of each enabled rule and hook left out.
+pub(crate) fn reload(d: &Daemon) -> Result<(LoadErrors, LoadErrors), CallError> {
+    let key = trace_key(d);
+    let rules = load_rules(d)?;
+    let set = Set::compile(
+        &rules,
+        Options {
+            trace_key: key.clone(),
+            errors: Some(Arc::clone(&d.rewrite_errors)),
+        },
+    );
+    let rule_errs: BTreeMap<i64, String> = set
+        .load_errors()
+        .iter()
+        .map(|(k, v)| (*k, v.to_string()))
+        .collect();
+    let any_rule = rules.iter().any(|r| r.enabled);
+    d.traffic.set_rewrite_rules(any_rule.then(|| Arc::new(set)));
+
+    let hooks = load_hooks(d)?;
+    let (hs, errs) = compile_hooks(&hooks, &key);
+    let hook_errs: BTreeMap<i64, String> = errs.iter().map(|(k, v)| (*k, v.to_string())).collect();
+    let any_hook = hooks.iter().any(|h| h.enabled);
+    d.traffic.set_tamper_hooks(any_hook.then(|| Arc::new(hs)));
+    Ok((rule_errs, hook_errs))
+}
+
+fn header_matchers(items: Vec<String>) -> Vec<HeaderMatcher> {
+    items
+        .into_iter()
+        .map(|h| match h.split_once(':') {
+            Some((n, re)) => HeaderMatcher {
+                name: n.trim().to_owned(),
+                value_regex: re.trim().to_owned(),
+            },
+            None => HeaderMatcher {
+                name: h.trim().to_owned(),
+                value_regex: String::new(),
+            },
+        })
+        .collect()
+}
+
+fn matchers_of(a: &Args<'_>) -> Matchers {
+    Matchers {
+        methods: a.strings("methods"),
+        host: a.str_or("host", ""),
+        url_regex: a.str_or("url_regex", ""),
+        headers: header_matchers(a.strings("header")),
+        body_regex: a.str_or("body_regex", ""),
+        status: a.strings("status"),
+        resp_headers: header_matchers(a.strings("resp_header")),
+        resp_body_regex: a.str_or("resp_body_regex", ""),
+    }
+}
+
+fn has_match_opts(a: &Args<'_>) -> bool {
+    MATCH_OPTS.iter().any(|(k, _, _)| a.get(k).is_some())
+}
+
+/// Actions from `actions` (maps) and the shortcut options.
+fn actions_of(a: &Args<'_>) -> Result<Vec<Action>, CallError> {
+    let sensitive = a.bool("sensitive")?;
+    let mut out: Vec<Action> = match a.get("actions") {
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| CallError::usage(format!("actions: {e}")))?,
+        None => Vec::new(),
+    };
+    let act = |typ: &str, name: &str, regex: &str, value: &str| Action {
+        typ: typ.to_owned(),
+        name: name.to_owned(),
+        regex: regex.to_owned(),
+        value: value.to_owned(),
+        sensitive,
+    };
+    for h in a.strings("set_header") {
+        let (n, v) = h
+            .split_once(':')
+            .ok_or_else(|| CallError::usage(format!("set_header {h:?}: use `Name: value`")))?;
+        out.push(act(kage_rewrite::ACTION_SET_HEADER, n.trim(), "", v.trim()));
+    }
+    for n in a.strings("del_header") {
+        out.push(act(kage_rewrite::ACTION_DELETE_HEADER, n.trim(), "", ""));
+    }
+    if let Some(v) = a.str("set_body") {
+        out.push(act(kage_rewrite::ACTION_SET_BODY, "", "", &v));
+    }
+    if let Some(v) = a.str("set_status") {
+        out.push(act(kage_rewrite::ACTION_SET_STATUS, "", "", &v));
+    }
+    if let Some(v) = a.str("set_method") {
+        out.push(act(kage_rewrite::ACTION_SET_METHOD, "", "", &v));
+    }
+    if let Some(v) = a.str("set_path") {
+        out.push(act(kage_rewrite::ACTION_SET_PATH_QUERY, "", "", &v));
+    }
+    if let Some(re) = a.str("replace") {
+        let with = a.str_or("with", "");
+        let target = a.str_or("in", "body");
+        let x = match target.as_str() {
+            "body" => act(kage_rewrite::ACTION_REPLACE_BODY, "", &re, &with),
+            "url" => act(kage_rewrite::ACTION_REPLACE_URL, "", &re, &with),
+            t => match t.strip_prefix("header:") {
+                Some(name) => act(kage_rewrite::ACTION_REPLACE_HEADER, name, &re, &with),
+                None => {
+                    return Err(CallError::usage(format!(
+                        "in must be body, url or header:Name, got {t:?}"
+                    )));
+                }
+            },
+        };
+        out.push(x);
+    }
+    Ok(out)
+}
+
+fn rule_of(a: &Args<'_>) -> Result<RewriteRule, CallError> {
+    if let Some(r) = a.get("rule") {
+        return serde_json::from_value(r.clone())
+            .map_err(|e| CallError::usage(format!("rule: {e}")));
+    }
+    Ok(RewriteRule {
+        id: 0,
+        name: a.req_str("name")?,
+        enabled: !a.bool("disabled")?,
+        phase: a.str_or("phase", PHASE_REQUEST),
+        priority: a.i64_or("priority", 0)?,
+        matchers: matchers_of(a),
+        actions: Some(actions_of(a)?),
+        note: a.str_or("note", ""),
+    })
+}
+
+fn rule_json(d: &Daemon, r: &RewriteRule, load_err: Option<&String>) -> Value {
+    let mut v = serde_json::to_value(r).unwrap_or_default();
+    if let Some(acts) = v.get_mut("actions").and_then(Value::as_array_mut) {
+        for x in acts {
+            if x.get("sensitive") == Some(&json!(true)) {
+                x["value"] = json!("<sensitive>");
+            }
+        }
+    }
+    if let Some(e) = d.rewrite_errors.get(r.id) {
+        v["last_error"] = json!(e);
+    }
+    if let Some(e) = load_err {
+        v["load_error"] = json!(e);
+    }
+    v
+}
+
+fn hook_json(d: &Daemon, h: &HookDef, load_err: Option<&String>, with_source: bool) -> Value {
+    let mut v = json!({
+        "id": h.id, "name": h.name, "enabled": h.enabled, "phase": h.phase,
+        "priority": h.priority, "matchers": h.matchers, "version": h.version, "note": h.note,
+        "lines": h.source.lines().count(),
+    });
+    if with_source {
+        v["source"] = json!(h.source);
+    }
+    if let Some(e) = d.traffic.tamper_hooks().and_then(|s| s.last_error(h.id)) {
+        v["last_error"] = json!(e);
+    }
+    if let Some(e) = load_err {
+        v["load_error"] = json!(e);
+    }
+    v
+}
+
+fn id_arg(a: &Args<'_>) -> Result<i64, CallError> {
+    let raw = a.req_str("id")?;
+    raw.trim()
+        .parse()
+        .map_err(|_| CallError::usage(format!("{}: id must be a number, got {raw:?}", a.func)))
+}
+
+/// A recorded exchange as rewrite input: the request as sent and the response as received.
+fn input_of(
+    cx: &Cx,
+    raw: &str,
+) -> Result<(kage_rewrite::Request, kage_rewrite::Response), CallError> {
+    let h = Handle::id_of(raw, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
+    let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
+    let header = |head: &str| {
+        let mut m = kage_rewrite::Header::new();
+        for (k, v) in head.lines().skip(1).filter_map(|l| l.split_once(':')) {
+            m.entry(canonical_key(k.trim()))
+                .or_default()
+                .push(v.trim().as_bytes().to_vec());
+        }
+        m
+    };
+    let body = |side| {
+        cx.d.traffic
+            .read_body(&h.id, side, false, 0, 0)
+            .map(|b| b.data)
+            .unwrap_or_default()
+    };
+    let url = parts
+        .meta
+        .url
+        .parse::<http::Uri>()
+        .map_err(|e| CallError::runtime(format!("stored url: {e}")))?;
+    Ok((
+        kage_rewrite::Request {
+            method: parts.meta.method.clone(),
+            url,
+            header: header(&parts.req_head),
+            body: body(BodySide::Req),
+        },
+        kage_rewrite::Response {
+            status: i64::from(parts.meta.status),
+            header: header(&parts.resp_head),
+            body: body(BodySide::Resp),
+        },
+    ))
+}
+
+fn clip(b: &[u8]) -> String {
+    let s = String::from_utf8_lossy(&b[..b.len().min(1024)]).into_owned();
+    if b.len() > 1024 {
+        format!("{s}…[{} bytes]", b.len())
+    } else {
+        s
+    }
+}
+
+/// Header names added, removed or changed between two header maps.
+fn header_delta(a: &kage_rewrite::Header, b: &kage_rewrite::Header) -> Value {
+    let mut out = Vec::new();
+    for (k, v) in b {
+        match a.get(k) {
+            None => out.push(json!({"+": k, "value": String::from_utf8_lossy(v.first().map_or(&[][..], Vec::as_slice))})),
+            Some(old) if old != v => out.push(json!({"~": k, "value": String::from_utf8_lossy(v.first().map_or(&[][..], Vec::as_slice))})),
+            Some(_) => {}
+        }
+    }
+    for k in a.keys().filter(|k| !b.contains_key(*k)) {
+        out.push(json!({"-": k}));
+    }
+    Value::Array(out)
+}
+
+/// What a dry run changed, plus its trace.
+fn apply_json(
+    phase: &str,
+    req: &kage_rewrite::Request,
+    resp: &kage_rewrite::Response,
+    r: &ApplyResult,
+) -> Value {
+    let trace: Vec<Value> = r
+        .lines
+        .iter()
+        .map(|l| json!({"kind": l.source_kind, "rule": l.rule_id, "hook": l.hook_id, "action": l.action, "field": l.field, "outcome": l.outcome, "reason": l.reason}))
+        .collect();
+    let mut v = json!({"phase": phase, "changed": r.changed, "trace": trace});
+    if phase == PHASE_REQUEST {
+        if r.request.method != req.method {
+            v["method"] = json!(r.request.method);
+        }
+        if r.request.url != req.url {
+            v["url"] = json!(r.request.url.to_string());
+        }
+        v["headers"] = header_delta(&req.header, &r.request.header);
+        if r.request.body != req.body {
+            v["body"] = json!(clip(&r.request.body));
+        }
+    } else {
+        if r.response.status != resp.status {
+            v["status"] = json!(r.response.status);
+        }
+        v["headers"] = header_delta(&resp.header, &r.response.header);
+        if r.response.body != resp.body {
+            v["body"] = json!(clip(&r.response.body));
+        }
+    }
+    v
+}
+
+fn hook_from_args(a: &Args<'_>, base: Option<HookDef>) -> Result<HookDef, CallError> {
+    let mut h = base.unwrap_or_else(|| HookDef {
+        enabled: true,
+        phase: PHASE_REQUEST.to_owned(),
+        version: 1,
+        ..HookDef::default()
+    });
+    if let Some(n) = a.str("name") {
+        h.name = n;
+    }
+    if let Some(p) = a.str("phase") {
+        h.phase = p;
+    }
+    if let Some(s) = a.str("source") {
+        if h.id != 0 && s != h.source {
+            h.version += 1;
+        }
+        h.source = s;
+    }
+    if let Some(p) = a.i64("priority")? {
+        h.priority = i32::try_from(p).map_err(|_| CallError::usage("priority out of range"))?;
+    }
+    if a.get("enabled").is_some() {
+        h.enabled = a.bool("enabled")?;
+    }
+    if a.get("disabled").is_some() {
+        h.enabled = !a.bool("disabled")?;
+    }
+    if let Some(n) = a.str("note") {
+        h.note = n;
+    }
+    if has_match_opts(a) {
+        h.matchers = matchers_of(a);
+    }
+    validate_hook_def(&h).map_err(|e| CallError::usage(e.to_string()))?;
+    Ok(h)
+}
+
+fn reload_json(d: &Daemon, v: &mut Value) -> Result<(), CallError> {
+    let (rule_errs, hook_errs) = reload(d)?;
+    if !rule_errs.is_empty() {
+        v["rule_load_errors"] = json!(rule_errs);
+    }
+    if !hook_errs.is_empty() {
+        v["hook_load_errors"] = json!(hook_errs);
+    }
+    Ok(())
+}
+
+pub(super) fn register(r: &mut Registry<Cx>) {
+    let mut add_opts: Vec<(&str, &str, &str)> = vec![
+        ("name", "string", "rule name"),
+        ("phase", "string", "request (default) or response"),
+        ("priority", "int", "lower runs first (default 0)"),
+        ("disabled", "bool", "store it disabled"),
+        ("note", "string", "free text"),
+    ];
+    add_opts.extend_from_slice(MATCH_OPTS);
+    add_opts.extend_from_slice(&[
+        ("set_header", "array", "`Name: value` to set"),
+        ("del_header", "array", "header names to delete"),
+        (
+            "replace",
+            "string",
+            "regex to replace (with --with, in --in)",
+        ),
+        ("with", "string", "replacement template ($1, ${name})"),
+        ("in", "string", "body (default), url or header:Name"),
+        ("set_body", "string", "new body"),
+        ("set_status", "int", "new status (response)"),
+        ("set_method", "string", "new method (request)"),
+        ("set_path", "string", "new path?query (request)"),
+        (
+            "actions",
+            "array",
+            "full actions: [{type, name, regex, value, sensitive}]",
+        ),
+        (
+            "sensitive",
+            "bool",
+            "keep shortcut values out of outputs and traces",
+        ),
+        (
+            "rule",
+            "map",
+            "a whole rule {name, phase, priority, enabled, matchers, actions, note}",
+        ),
+    ]);
+    let add_opts: &'static [(&'static str, &'static str, &'static str)] =
+        Box::leak(add_opts.into_boxed_slice());
+    let mut test_opts = vec![(
+        "id",
+        "int",
+        "stored rule id (else an inline rule from the rewrite.add options)",
+    )];
+    test_opts.extend_from_slice(add_opts);
+    let test_opts: &'static [(&'static str, &'static str, &'static str)] =
+        Box::leak(test_opts.into_boxed_slice());
+
+    r.register(
+        FnDesc::new("rewrite.ls", Effect::Reads)
+            .doc("Match/replace rules on live proxied traffic (and `http.send --hooks`), in execution order, with each rule's last run-time error and load error. Sensitive action values are hidden.")
+            .returns("map"),
+        |cx: Cx, _v| async move {
+            blocking(cx, |cx| {
+                let mut rules = load_rules(&cx.d)?;
+                rules.sort_by_key(|r| (r.priority, r.id));
+                let errs = cx.d.traffic.rewrite_rules().map(|s| s.load_errors().iter().map(|(k, v)| (*k, v.to_string())).collect::<BTreeMap<_, _>>()).unwrap_or_default();
+                let items: Vec<Value> = rules.iter().map(|r| rule_json(&cx.d, r, errs.get(&r.id))).collect();
+                Ok(json!({"items": items, "meta": {"total": items.len(), "active": cx.d.traffic.rewrite_rules().is_some()}}))
+            })
+            .await
+        },
+    );
+    r.register(
+        FnDesc::new("rewrite.add", Effect::Mutates)
+            .doc("Adds a match/replace rule applied live to proxied traffic. Matchers combine with AND; actions run in a fixed order (method/URL, delete header, set/replace header, body, status). Shortcuts: --set-header 'Name: v', --del-header Name, --replace RE --with T --in body|url|header:Name, --set-body, --set-status, --set-method, --set-path; or --actions JSON / --rule JSON. Every application is traced per exchange (rewrite.trace).")
+            .example("rewrite.add(#{name: \"no-csp\", phase: \"response\", host: \"*.example.com\", del_header: [\"Content-Security-Policy\"]})")
+            .returns("map")
+            .opts(add_opts),
+        |cx: Cx, v| async move {
+            blocking(cx, move |cx| {
+                let a = Args::new("rewrite.add", &v);
+                let mut rule = rule_of(&a)?;
+                rule.id = 0;
+                kage_rewrite::validate(&rule).map_err(|e| CallError::usage(format!("invalid rule: {e}")))?;
+                let raw = serde_json::to_string(&rule).map_err(|e| CallError::runtime(e.to_string()))?;
+                let id = {
+                    let c = cx.d.state.conn();
+                    c.execute("INSERT INTO rewrite_rules(rule,session,updated) VALUES(?,?,?)", params![raw, cx.s.id, now()]).map_err(db_err)?;
+                    c.last_insert_rowid()
+                };
+                rule.id = id;
+                let mut out = json!({"id": id, "rule": rule_json(&cx.d, &rule, None)});
+                reload_json(&cx.d, &mut out)?;
+                Ok(out)
+            })
+            .await
+        },
+    );
+    r.register(
+        FnDesc::new("rewrite.set", Effect::Mutates)
+            .doc("Edits a rule: enable/disable it, change its priority, name or note, or replace it whole with --rule JSON.")
+            .arg("id", "int", "rule id")
+            .returns("map")
+            .opts(&[("enabled", "bool", ""), ("priority", "int", ""), ("name", "string", ""), ("note", "string", ""), ("rule", "map", "replacement rule")]),
+        |cx: Cx, v| async move {
+            blocking(cx, move |cx| {
+                let a = Args::new("rewrite.set", &v);
+                let id = id_arg(&a)?;
+                let mut rule = load_rules(&cx.d)?.into_iter().find(|r| r.id == id).ok_or_else(|| CallError::not_found(format!("no rule {id}")))?;
+                if let Some(r) = a.get("rule") {
+                    rule = serde_json::from_value(r.clone()).map_err(|e| CallError::usage(format!("rule: {e}")))?;
+                    rule.id = id;
+                }
+                if a.get("enabled").is_some() {
+                    rule.enabled = a.bool("enabled")?;
+                }
+                if let Some(p) = a.i64("priority")? {
+                    rule.priority = p;
+                }
+                if let Some(n) = a.str("name") {
+                    rule.name = n;
+                }
+                if let Some(n) = a.str("note") {
+                    rule.note = n;
+                }
+                kage_rewrite::validate(&rule).map_err(|e| CallError::usage(format!("invalid rule: {e}")))?;
+                let raw = serde_json::to_string(&rule).map_err(|e| CallError::runtime(e.to_string()))?;
+                cx.d.state.conn().execute("UPDATE rewrite_rules SET rule=?, updated=? WHERE id=?", params![raw, now(), id]).map_err(db_err)?;
+                cx.d.rewrite_errors.forget(id);
+                let mut out = json!({"id": id, "rule": rule_json(&cx.d, &rule, None)});
+                reload_json(&cx.d, &mut out)?;
+                Ok(out)
+            })
+            .await
+        },
+    );
+    r.register(
+        FnDesc::new("rewrite.rm", Effect::Mutates)
+            .doc("Deletes a rule (its past trace lines stay).")
+            .arg("id", "int", "rule id")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            blocking(cx, move |cx| {
+                let a = Args::new("rewrite.rm", &v);
+                let id = id_arg(&a)?;
+                let n =
+                    cx.d.state
+                        .conn()
+                        .execute("DELETE FROM rewrite_rules WHERE id=?", params![id])
+                        .map_err(db_err)?;
+                if n == 0 {
+                    return Err(CallError::not_found(format!("no rule {id}")));
+                }
+                cx.d.rewrite_errors.forget(id);
+                let mut out = json!({"removed": id});
+                reload_json(&cx.d, &mut out)?;
+                Ok(out)
+            })
+            .await
+        },
+    );
+    r.register(
+        FnDesc::new("rewrite.test", Effect::Reads)
+            .doc("Dry-runs one rule (a stored --id, or an inline rule from the rewrite.add options) on a recorded exchange, enabled or not: what it would change and its trace. Nothing is sent or stored.")
+            .arg("from", "string", "exchange id or handle")
+            .returns("map")
+            .opts(test_opts),
+        |cx: Cx, v| async move {
+            blocking(cx, move |cx| {
+                let a = Args::new("rewrite.test", &v);
+                let mut rule = if a.get("id").is_some() {
+                    let id = id_arg(&a)?;
+                    load_rules(&cx.d)?.into_iter().find(|r| r.id == id).ok_or_else(|| CallError::not_found(format!("no rule {id}")))?
+                } else {
+                    let mut v2 = v.clone();
+                    if v2.get("name").is_none() && v2.get("rule").is_none() {
+                        v2["name"] = json!("test");
+                    }
+                    rule_of(&Args::new("rewrite.test", &v2))?
+                };
+                rule.enabled = true;
+                kage_rewrite::validate(&rule).map_err(|e| CallError::usage(format!("invalid rule: {e}")))?;
+                let (req, resp) = input_of(&cx, &a.req_str("from")?)?;
+                let set = Set::compile(std::slice::from_ref(&rule), Options { trace_key: trace_key(&cx.d), errors: None });
+                let phase = if rule.phase == PHASE_RESPONSE { PHASE_RESPONSE } else { PHASE_REQUEST };
+                let res = set.apply(phase, Input { request: req.clone(), response: resp.clone(), stream: false, is_binary: None });
+                Ok(apply_json(phase, &req, &resp, &res))
+            })
+            .await
+        },
+    );
+    r.register(
+        FnDesc::new("rewrite.trace", Effect::Reads)
+            .doc("The rewrite trace of an exchange: every rule and hook line in order (applied, skipped with a reason, or error), with clipped new values.")
+            .arg("id", "string", "exchange id or handle")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            blocking(cx, move |cx| {
+                let a = Args::new("rewrite.trace", &v);
+                let h = Handle::id_of(&a.req_str("id")?, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
+                let items = cx.d.traffic.rewrite_trace(&h.id).map_err(proxy_err)?;
+                Ok(json!({"items": items, "meta": {"total": items.len()}}))
+            })
+            .await
+        },
+    );
+
+    let mut hook_opts: Vec<(&str, &str, &str)> = vec![
+        ("name", "string", "hook name"),
+        (
+            "phase",
+            "string",
+            "request (default), response or ws_message",
+        ),
+        (
+            "source",
+            "string",
+            "Rhai source defining on_request(req) / on_response(req, resp) / on_ws_message(req, msg); @file reads a file",
+        ),
+        ("priority", "int", "lower runs first"),
+        ("enabled", "bool", ""),
+        ("disabled", "bool", "store it disabled"),
+        ("note", "string", ""),
+    ];
+    hook_opts.extend_from_slice(MATCH_OPTS);
+    let hook_opts: &'static [(&'static str, &'static str, &'static str)] =
+        Box::leak(hook_opts.into_boxed_slice());
+
+    r.register(
+        FnDesc::new("hook.ls", Effect::Reads)
+            .doc("Rhai tamper hooks on live traffic: request, response and ws_message phases, with last run-time and load errors.")
+            .returns("map")
+            .opts(&[("source", "bool", "include sources")]),
+        |cx: Cx, v| async move {
+            blocking(cx, move |cx| {
+                let a = Args::new("hook.ls", &v);
+                let with_source = a.bool("source")?;
+                let hooks = load_hooks(&cx.d)?;
+                let (_, errs) = compile_hooks(&hooks, b"");
+                let errs: BTreeMap<i64, String> = errs.iter().map(|(k, v)| (*k, v.to_string())).collect();
+                let items: Vec<Value> = hooks.iter().map(|h| hook_json(&cx.d, h, errs.get(&h.id), with_source)).collect();
+                Ok(json!({"items": items, "meta": {"total": items.len(), "active": cx.d.traffic.tamper_hooks().is_some()}}))
+            })
+            .await
+        },
+    );
+    r.register(
+        FnDesc::new("hook.add", Effect::Mutates)
+            .doc("Adds a Rhai tamper hook run on live traffic (fail-open, 100 ms per phase). request: fn on_request(req); response: fn on_response(req, resp); ws_message: fn on_ws_message(req, msg) — msg.body/text, msg.from_client, msg.drop() — on every WebSocket message. Matchers narrow which flows run it. The hook stdlib (codecs, hashes, HMAC, AES, JWT, TOTP, regex, JSON) is available.")
+            .example("hook.add(#{name: \"sign\", source: \"fn on_request(req) { req.set_header(\\\"X-Sig\\\", hmac_sha256_hex(\\\"k\\\", req.body_text)); }\"})")
+            .returns("map")
+            .opts(hook_opts),
+        |cx: Cx, v| async move {
+            blocking(cx, move |cx| {
+                let a = Args::new("hook.add", &v);
+                a.req_str("name")?;
+                a.req_str("source")?;
+                let h = hook_from_args(&a, None)?;
+                let id = {
+                    let c = cx.d.state.conn();
+                    c.execute(
+                        "INSERT INTO tamper_hooks(name,enabled,phase,priority,matchers,source,version,note,session,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        params![h.name, i64::from(h.enabled), h.phase, h.priority, serde_json::to_string(&h.matchers).unwrap_or_default(), h.source, h.version, h.note, cx.s.id, now()],
+                    )
+                    .map_err(db_err)?;
+                    c.last_insert_rowid()
+                };
+                let h = get_hook(&cx.d, id)?;
+                let mut out = json!({"id": id, "hook": hook_json(&cx.d, &h, None, false)});
+                reload_json(&cx.d, &mut out)?;
+                Ok(out)
+            })
+            .await
+        },
+    );
+    r.register(
+        FnDesc::new("hook.set", Effect::Mutates)
+            .doc("Edits a hook: enable/disable, priority, name, note, matchers or source (a new source bumps its version).")
+            .arg("id", "int", "hook id")
+            .returns("map")
+            .opts(hook_opts),
+        |cx: Cx, v| async move {
+            blocking(cx, move |cx| {
+                let a = Args::new("hook.set", &v);
+                let id = id_arg(&a)?;
+                let h = hook_from_args(&a, Some(get_hook(&cx.d, id)?))?;
+                cx.d.state
+                    .conn()
+                    .execute(
+                        "UPDATE tamper_hooks SET name=?,enabled=?,phase=?,priority=?,matchers=?,source=?,version=?,note=?,updated=? WHERE id=?",
+                        params![h.name, i64::from(h.enabled), h.phase, h.priority, serde_json::to_string(&h.matchers).unwrap_or_default(), h.source, h.version, h.note, now(), id],
+                    )
+                    .map_err(db_err)?;
+                let mut out = json!({"id": id, "hook": hook_json(&cx.d, &h, None, false)});
+                reload_json(&cx.d, &mut out)?;
+                Ok(out)
+            })
+            .await
+        },
+    );
+    r.register(
+        FnDesc::new("hook.rm", Effect::Mutates)
+            .doc("Deletes a hook.")
+            .arg("id", "int", "hook id")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            blocking(cx, move |cx| {
+                let a = Args::new("hook.rm", &v);
+                let id = id_arg(&a)?;
+                let n =
+                    cx.d.state
+                        .conn()
+                        .execute("DELETE FROM tamper_hooks WHERE id=?", params![id])
+                        .map_err(db_err)?;
+                if n == 0 {
+                    return Err(CallError::not_found(format!("no hook {id}")));
+                }
+                let mut out = json!({"removed": id});
+                reload_json(&cx.d, &mut out)?;
+                Ok(out)
+            })
+            .await
+        },
+    );
+    r.register(
+        FnDesc::new("hook.test", Effect::Reads)
+            .doc("Dry-runs one hook (stored --id, or inline --phase/--source) on a recorded exchange: request/response hooks on its request or response, ws_message hooks on --message (or stored message --seq of a WebSocket exchange). Returns what changed and the trace; nothing is sent or stored.")
+            .arg("from", "string", "exchange id or handle")
+            .returns("map")
+            .opts(&[
+                ("id", "int", "stored hook id"),
+                ("phase", "string", "inline: request, response or ws_message"),
+                ("source", "string", "inline: Rhai source"),
+                ("message", "string", "ws_message: the message text"),
+                ("seq", "int", "ws_message: a stored message of the exchange"),
+                ("from_server", "bool", "ws_message: the message comes from the server"),
+            ]),
+        |cx: Cx, v| async move {
+            blocking(cx, move |cx| {
+                let a = Args::new("hook.test", &v);
+                let def = if a.get("id").is_some() {
+                    let mut h = get_hook(&cx.d, id_arg(&a)?)?;
+                    h.enabled = true;
+                    h
+                } else {
+                    let mut v2 = v.clone();
+                    v2["name"] = json!("test");
+                    hook_from_args(&Args::new("hook.test", &v2), None)?
+                };
+                let key = trace_key(&cx.d);
+                let (req, resp) = input_of(&cx, &a.req_str("from")?)?;
+                if def.phase == PHASE_WS_MESSAGE {
+                    let (body, from_client, binary) = if let Some(seq) = a.i64("seq")? {
+                        let h = Handle::id_of(&a.req_str("from")?, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
+                        let (msgs, _) = cx.d.traffic.stream_messages(&h.id, 0, 200).map_err(proxy_err)?;
+                        let m = msgs.into_iter().find(|m| m.seq == seq).ok_or_else(|| CallError::not_found(format!("no message {seq}")))?;
+                        let binary = m.encoding == "base64";
+                        let body = if binary {
+                            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, m.payload.as_bytes()).unwrap_or_default()
+                        } else {
+                            m.payload.into_bytes()
+                        };
+                        (body, m.direction == "c2s", binary)
+                    } else {
+                        (a.req_str("message")?.into_bytes(), !a.bool("from_server")?, false)
+                    };
+                    let r = dry_run_ws_hook(&def, &req, from_client, binary, &body, &key).map_err(|e| CallError::usage(e.to_string()))?;
+                    let mut out = json!({"phase": PHASE_WS_MESSAGE, "changed": r.changed, "dropped": r.dropped});
+                    if r.changed && !r.dropped {
+                        out["message"] = json!(clip(&r.body));
+                    }
+                    return Ok(out);
+                }
+                let res = dry_run_hook(&def, Input { request: req.clone(), response: resp.clone(), stream: false, is_binary: None }, &key).map_err(|e| CallError::usage(e.to_string()))?;
+                Ok(apply_json(&def.phase, &req, &resp, &res))
+            })
+            .await
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_options_build_valid_rules() {
+        let v = json!({"name": "x", "phase": "response", "host": "*.ex.com", "status": "2xx",
+            "set_header": ["X-A: 1"], "del_header": "Content-Security-Policy",
+            "replace": "foo(\\d)", "with": "bar$1", "in": "header:Set-Cookie"});
+        let r = rule_of(&Args::new("rewrite.add", &v)).unwrap();
+        assert!(kage_rewrite::validate(&r).is_ok(), "{r:?}");
+        let acts = r.actions.as_ref().unwrap();
+        assert_eq!(acts.len(), 3);
+        assert_eq!(acts[2].typ, kage_rewrite::ACTION_REPLACE_HEADER);
+        assert_eq!(acts[2].name, "Set-Cookie");
+        assert_eq!(r.matchers.status, vec!["2xx"]);
+
+        let bad = json!({"name": "x", "replace": "a", "in": "nowhere"});
+        assert!(rule_of(&Args::new("rewrite.add", &bad)).is_err());
+        let none = json!({"name": "x"});
+        assert!(
+            kage_rewrite::validate(&rule_of(&Args::new("rewrite.add", &none)).unwrap()).is_err()
+        );
+    }
+}

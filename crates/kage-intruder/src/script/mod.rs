@@ -71,6 +71,9 @@ pub struct RunConfig {
     /// Optional scope gate used to route TCP (`"tcp"`) and HTTP/3 (`"udp"`) connections with the
     /// exact transport network.
     pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
+    /// Upstream TLS (verification, extra CAs, client certificates) of HTTP/1 and HTTP/2
+    /// engines; `None` uses each engine's `verify_certificates` alone.
+    pub tls_policy: Option<kage_engine::UpstreamTlsPolicy>,
     /// `None` queues every request.
     pub check_request: Option<CheckRequest>,
     /// `None` sends requests as queued; `persona_learn` / `persona_refresh` throw.
@@ -149,6 +152,7 @@ pub(crate) struct RunShared {
     resolve: Option<Resolve>,
     resolve_udp: Option<Resolve>,
     scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
+    tls_policy: Option<kage_engine::UpstreamTlsPolicy>,
     check_request: Option<CheckRequest>,
     persona: Option<Arc<dyn RunPersona>>,
     limits: Limits,
@@ -225,6 +229,7 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         resolve: config.resolve,
         resolve_udp: config.resolve_udp,
         scope_gate: config.scope_gate,
+        tls_policy: config.tls_policy,
         check_request: config.check_request,
         persona: config.persona,
         limits: config.limits,

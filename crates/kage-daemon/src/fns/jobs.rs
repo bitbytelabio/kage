@@ -22,7 +22,7 @@ pub(crate) const BYPASS_FROM: f64 = 0.85;
 /// Default request cap of an Intruder job.
 const DEFAULT_MAX_REQUESTS: i64 = 10_000;
 
-fn job_id(raw: &str) -> Result<i64, CallError> {
+pub(super) fn job_id(raw: &str) -> Result<i64, CallError> {
     let h = Handle::id_of(raw, Kind::Job).map_err(|e| CallError::usage(e.to_string()))?;
     h.id.parse()
         .map_err(|_| CallError::usage(format!("bad job id {raw:?}")))
@@ -117,7 +117,7 @@ fn record_row(d: &Daemon, tag: &str, parent: &str, row: &TableRow) -> String {
 }
 
 /// Ends a job with a `job` event summarising its rows.
-fn finish(d: &Daemon, id: i64, session: &str, state: &str, error: &str, result: Value) {
+pub(super) fn finish(d: &Daemon, id: i64, session: &str, state: &str, error: &str, result: Value) {
     d.jobs.finish(&d.state, id, state, error, &result);
     let (rows, anomalies) = jobs::ranked(&d.state, id).map_or((0, 0), |r| {
         (
@@ -247,6 +247,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         check_request: Some(check),
         cancel: live.cancel.clone(),
         extra_wordlists: vec![("payloads".to_owned(), Arc::from(payloads.join("\n")))],
+        tls_policy: Some((*cx.d.traffic.upstream_tls()).clone()),
         ..RunConfig::default()
     };
     let rt = tokio::runtime::Handle::current();
@@ -270,7 +271,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
 }
 
 /// Exchange ids a job targets: `ids`/`from` (comma lists) or recent in-scope exchanges of `host`.
-fn targets(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
+pub(super) fn targets(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
     let mut ids: Vec<String> = a.strings("ids");
     if let Some(f) = a.str("from") {
         ids.extend(
@@ -769,8 +770,8 @@ async fn wait(cx: &Cx, id: i64, secs: u64) -> Result<Value, CallError> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.start", Effect::Sends)
-            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active Rhai checks `fn check(ex)` returning issue maps {title, severity, evidence, detail}; --checks FILE|DIR on --from IDs or --host), script (--source, no op/time budget; prints kept), authz (the authorization matrix; see authz.matrix). Ends with a `job-done` event.")
-            .arg("kind", "string", "intruder, scan, script or authz")
+            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active Rhai checks `fn check(ex)` returning issue maps {title, severity, evidence, detail}; --checks FILE|DIR on --from IDs or --host), script (--source, no op/time budget; prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
+            .arg("kind", "string", "intruder, scan, script, authz or sequencer")
             .returns("map")
             .opts(&[
                 ("from", "string", "exchange id(s), comma-separated"),
@@ -794,6 +795,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("personas", "array", "authz: persona keys"),
                 ("accounts", "array", "authz: accounts (their linked persona)"),
                 ("no_unauth", "bool", "authz: skip the unauthenticated column"),
+                ("count", "int", "sequencer: samples (default 200, max 20000)"),
+                ("cookie", "string", "sequencer: token = this Set-Cookie value"),
+                ("header", "string", "sequencer: token = this response header"),
+                ("pointer", "string", "sequencer: token = this JSON pointer in the body"),
+                ("regex", "string", "sequencer: token = group 1 of this regex"),
+                ("persona", "string", "sequencer: send as this persona"),
                 ("label", "string", "label"),
             ]),
         |cx: Cx, v| async move {
@@ -831,6 +838,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     start_scan(&cx, &a, ids, checks)
                 }
                 "script" => start_script(&cx, &a),
+                "sequencer" => {
+                    let cx2 = cx.clone();
+                    // Drafts read the store: build on the blocking pool.
+                    tokio::task::spawn_blocking(move || super::seq::start_job(&cx2, &v))
+                        .await
+                        .map_err(|e| CallError::runtime(e.to_string()))?
+                }
                 "authz" => {
                     let cx2 = cx.clone();
                     let v2 = v.clone();
@@ -851,7 +865,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     }
                     start_authz_resolved(&cx, &v3)
                 }
-                o => Err(CallError::usage(format!("job kind must be intruder, scan, script or authz, got {o:?}"))),
+                o => Err(CallError::usage(format!("job kind must be intruder, scan, script, authz or sequencer, got {o:?}"))),
             }
         },
     );

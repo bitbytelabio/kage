@@ -33,7 +33,7 @@ use output::Fmt;
     about = "kage: a CLI-first Burp Suite for agents. Verbs talk to kaged (spawned on demand); \
              `kage ref <topic>` documents the API, `kage exec` runs Rhai against it.",
     after_help = "Registry verbs (kage <group> --help): send, diff, account, secret, vault, passkey, otp, persona, icpt, \
-                  oast, mail, captcha, browser, job, issue, authz, pack, link, config. \
+                  rewrite, hook, tap, ws, net, seq, oast, mail, captcha, browser, job, issue, authz, pack, link, config. \
                   Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon, 5 pending (wait again), \
                   6 script error, 7 budget, 8 cancelled, 9 vault sealed."
 )]

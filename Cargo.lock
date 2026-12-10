@@ -2989,9 +2989,12 @@ dependencies = [
  "kage-browser",
  "kage-diff",
  "kage-engine",
+ "kage-hook",
+ "kage-http",
  "kage-intruder",
  "kage-oast",
  "kage-proxy",
+ "kage-rewrite",
  "kage-rpc",
  "kage-scan",
  "kage-scope",
@@ -3109,6 +3112,7 @@ dependencies = [
  "sha2",
  "sha3",
  "thiserror 2.0.21",
+ "url",
  "zstd",
 ]
 

@@ -243,6 +243,21 @@ pub struct WebSocketMessage {
     pub timestamp: SystemTime,
     /// Set by an addon in `websocket_message`: the message is not forwarded.
     pub dropped: bool,
+    /// Injected by an operator through [`WebSocketData::inject`], not relayed from a peer.
+    pub injected: bool,
+}
+
+/// A message an operator sends into a live WebSocket ([`WebSocketData::inject`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsInject {
+    /// A text (`binary = false`) or binary message to one peer.
+    Message {
+        to_server: bool,
+        binary: bool,
+        content: Vec<u8>,
+    },
+    /// Closes both sides with `1000` (normal closure).
+    Close,
 }
 
 /// Maximum WebSocket messages retained in memory on a [`Flow`] to bound long-lived streams.
@@ -255,6 +270,8 @@ const MAX_WS_BYTES: usize = 16 << 20;
 pub struct WebSocketData {
     pub messages: Mutex<Vec<WebSocketMessage>>,
     meta: Mutex<(usize, usize)>, // (base_offset, retained_bytes)
+    /// Sender into the running relay; `None` before it starts and after it ends.
+    inject: Mutex<Option<tokio::sync::mpsc::UnboundedSender<WsInject>>>,
 }
 
 impl WebSocketData {
@@ -263,6 +280,37 @@ impl WebSocketData {
     }
 
     pub fn add_message(&self, msg_type: i32, content: Vec<u8>, from_client: bool) -> usize {
+        self.push(msg_type, content, from_client, false)
+    }
+
+    /// Logs a message an operator injected (see [`Self::inject`]).
+    pub fn add_injected(&self, msg_type: i32, content: Vec<u8>, from_client: bool) -> usize {
+        self.push(msg_type, content, from_client, true)
+    }
+
+    /// Queues `m` on the running relay; `false` when the connection is not (or no longer) live.
+    pub fn inject(&self, m: WsInject) -> bool {
+        self.inject
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|tx| tx.send(m).is_ok())
+    }
+
+    /// Whether the relay is running.
+    pub fn is_live(&self) -> bool {
+        self.inject
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
+    }
+
+    pub(crate) fn set_injector(&self, tx: Option<tokio::sync::mpsc::UnboundedSender<WsInject>>) {
+        *self.inject.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+    }
+
+    fn push(&self, msg_type: i32, content: Vec<u8>, from_client: bool, injected: bool) -> usize {
         let msg_bytes = content.len();
         let msg = WebSocketMessage {
             msg_type,
@@ -270,6 +318,7 @@ impl WebSocketData {
             from_client,
             timestamp: SystemTime::now(),
             dropped: false,
+            injected,
         };
         let mut guard = self.messages.lock().unwrap_or_else(|e| e.into_inner());
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());

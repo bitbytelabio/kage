@@ -1,0 +1,393 @@
+//! `seq.*` and the `sequencer` job: token randomness analysis (Burp Sequencer). Tokens come
+//! from a list, from recorded responses (`--host`/`--from` with an extractor), or from a job
+//! that replays one exchange N times and extracts the token from each response.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use kage_proxy::{BodySide, ReplayMode};
+use kage_script::{Args, CallError, Effect, FnDesc, Registry};
+use regex::Regex;
+use rusqlite::params;
+use serde_json::{Value, json};
+
+use super::http::{SendOpts, build_draft, send_draft};
+use crate::daemon::Cx;
+use crate::jobs::{self, Row};
+use crate::state::db_err;
+
+/// Default and largest sample a sequencer job collects.
+const DEFAULT_COUNT: i64 = 200;
+const MAX_COUNT: i64 = 20_000;
+/// Longest token kept.
+const MAX_TOKEN: usize = 1024;
+
+/// Where a token sits in a response: a cookie, a header or the body, optionally narrowed by a
+/// JSON pointer (body only) and a regex (first group, else the whole match).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Extract {
+    cookie: Option<String>,
+    header: Option<String>,
+    json: Option<String>,
+    regex: Option<Regex>,
+}
+
+impl Extract {
+    pub(crate) fn from_args(a: &Args<'_>) -> Result<Self, CallError> {
+        let regex = a
+            .str("regex")
+            .map(|r| Regex::new(&r).map_err(|e| CallError::usage(format!("regex: {e}"))))
+            .transpose()?;
+        let json = a.str("pointer").map(|p| {
+            if p.starts_with('/') {
+                p
+            } else {
+                format!("/{}", p.replace('.', "/"))
+            }
+        });
+        let e = Self {
+            cookie: a.str("cookie"),
+            header: a.str("header"),
+            json,
+            regex,
+        };
+        if e.cookie.is_some() as u8 + e.header.is_some() as u8 > 1 {
+            return Err(CallError::usage("pass one of --cookie or --header"));
+        }
+        if e.cookie.is_none() && e.header.is_none() && e.json.is_none() && e.regex.is_none() {
+            return Err(CallError::usage(
+                "say where the token is: --cookie NAME, --header NAME, --pointer /a/b or --regex RE",
+            ));
+        }
+        Ok(e)
+    }
+
+    /// The token in a response, if present.
+    pub(crate) fn apply(&self, headers: &[(String, String)], body: &[u8]) -> Option<String> {
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        let mut text = if let Some(c) = &self.cookie {
+            headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                .find_map(|(_, v)| {
+                    let pair = v.split(';').next()?;
+                    let (k, val) = pair.split_once('=')?;
+                    (k.trim() == c).then(|| val.trim().trim_matches('"').to_owned())
+                })?
+        } else if let Some(h) = &self.header {
+            header(h)?
+        } else {
+            String::from_utf8_lossy(body).into_owned()
+        };
+        if let Some(p) = &self.json {
+            let v: Value = serde_json::from_str(&text).ok()?;
+            text = match v.pointer(p)? {
+                Value::String(s) => s.clone(),
+                Value::Null => return None,
+                other => other.to_string(),
+            };
+        }
+        if let Some(re) = &self.regex {
+            let caps = re.captures(&text)?;
+            text = caps.get(1).or_else(|| caps.get(0))?.as_str().to_owned();
+        }
+        let t = text.trim();
+        (!t.is_empty()).then(|| t.chars().take(MAX_TOKEN).collect())
+    }
+}
+
+/// Response headers of a stored head (`HTTP/1.1 200 OK\nName: value…`).
+fn head_pairs(head: &str) -> Vec<(String, String)> {
+    head.lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect()
+}
+
+/// Tokens of recorded exchanges (`--from`/`--ids`/`--host`).
+fn from_history(cx: &Cx, a: &Args<'_>, ex: &Extract) -> Result<(Vec<String>, usize), CallError> {
+    let ids = super::jobs::targets(cx, a)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let Ok(parts) = cx.d.traffic.exchange_parts(id) else {
+            continue;
+        };
+        let body = if ex.cookie.is_some() || ex.header.is_some() {
+            Vec::new()
+        } else {
+            cx.d.traffic
+                .read_body(id, BodySide::Resp, true, 0, 0)
+                .map(|b| b.data)
+                .unwrap_or_default()
+        };
+        if let Some(t) = ex.apply(&head_pairs(&parts.resp_head), &body) {
+            out.push(t);
+        }
+    }
+    Ok((out, ids.len()))
+}
+
+/// Tokens a sequencer job collected (its rows' `words`), in order.
+fn from_job(cx: &Cx, job: i64) -> Result<Vec<String>, CallError> {
+    let c = cx.d.state.conn();
+    let mut stmt = c
+        .prepare("SELECT words FROM job_rows WHERE job=? AND error='' AND words<>'' ORDER BY n")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![job], |r| r.get::<_, String>(0))
+        .map_err(db_err)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+}
+
+fn literal_tokens(a: &Args<'_>) -> Vec<String> {
+    match a.get("tokens") {
+        Some(Value::String(s)) => s
+            .split(['\n', ','])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => a.strings("tokens"),
+    }
+}
+
+/// The report as JSON, with per-position detail trimmed unless `full`.
+pub(crate) fn report_json(tokens: &[String], full: bool) -> Value {
+    let r = kage_diff::token::analyze_tokens(tokens);
+    let mut v = serde_json::to_value(&r).unwrap_or_default();
+    if !full {
+        if let Some(d) = v
+            .pointer_mut("/char_level/detail")
+            .and_then(Value::as_array_mut)
+        {
+            d.retain(|p| p["pass"] == json!(false));
+            d.truncate(16);
+        }
+        if let Some(d) = v
+            .pointer_mut("/bit_level/failing")
+            .and_then(Value::as_array_mut)
+        {
+            d.truncate(16);
+        }
+    }
+    v
+}
+
+/// Starts a `sequencer` job: replays `--from` `count` times and keeps each response's token.
+pub(crate) fn start_job(cx: &Cx, v: &Value) -> Result<Value, CallError> {
+    let a = Args::new("job.start", v);
+    let ex = Extract::from_args(&a)?;
+    let draft = build_draft(cx, &a)?;
+    let count = a.i64_or("count", DEFAULT_COUNT)?.clamp(1, MAX_COUNT);
+    let workers = usize::try_from(a.i64_or("concurrency", 4)?.clamp(1, 32)).unwrap_or(4);
+    let persona = a.str("persona");
+    let rate = a.get("rps").and_then(Value::as_f64);
+    let (id, live) = cx.d.jobs.create(
+        &cx.d.state,
+        "sequencer",
+        &cx.s.id,
+        &a.str_or("label", ""),
+        count,
+        &json!({"from": draft.parent, "url": draft.url, "count": count}),
+    )?;
+    let next = Arc::new(AtomicUsize::new(0));
+    let cx0 = cx.clone();
+    tokio::spawn(async move {
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..workers {
+            let (cx2, draft, ex, persona, live, next) = (
+                cx0.clone(),
+                draft.clone(),
+                ex.clone(),
+                persona.clone(),
+                live.clone(),
+                Arc::clone(&next),
+            );
+            set.spawn(async move {
+                while !live.cancel.is_cancelled()
+                    && i64::try_from(next.fetch_add(1, Ordering::Relaxed)).unwrap_or(i64::MAX)
+                        < count
+                {
+                    let res = send_draft(
+                        &cx2,
+                        draft.clone(),
+                        SendOpts {
+                            persona: persona.clone(),
+                            mode: ReplayMode::Proxy,
+                            http: None,
+                            hooks: false,
+                            origin: kage_proxy::origin::SEQUENCER.to_owned(),
+                            timeout: Duration::from_secs(30),
+                            rps: rate,
+                        },
+                    )
+                    .await;
+                    let row = match res {
+                        Ok((r, _, _)) => {
+                            let headers: Vec<(String, String)> = r
+                                .headers
+                                .iter()
+                                .map(|h| (h.name.clone(), h.value.clone()))
+                                .collect();
+                            let token = ex.apply(&headers, &r.body);
+                            Row {
+                                error: if token.is_none() {
+                                    "token not found".to_owned()
+                                } else {
+                                    String::new()
+                                },
+                                words: token.unwrap_or_default(),
+                                status: i64::from(r.status),
+                                length: r.body.len() as i64,
+                                ttfb_us: r.duration_ms * 1000,
+                                exchange: r.exchange_id,
+                                ..Row::default()
+                            }
+                        }
+                        Err(e) if e.exit == kage_rpc::exit::BUDGET => {
+                            live.cancel.cancel();
+                            Row {
+                                error: e.message,
+                                ..Row::default()
+                            }
+                        }
+                        Err(e) => Row {
+                            error: e.message,
+                            ..Row::default()
+                        },
+                    };
+                    let d = Arc::clone(&cx2.d);
+                    let _ = tokio::task::spawn_blocking(move || jobs::add_row(&d.state, id, &row))
+                        .await;
+                }
+            });
+        }
+        while set.join_next().await.is_some() {}
+        let cx3 = cx0.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let tokens = from_job(&cx3, id).unwrap_or_default();
+            let report = report_json(&tokens, false);
+            let state = if live.cancel.is_cancelled() {
+                "cancelled"
+            } else {
+                "done"
+            };
+            let summary = json!({
+                "tokens": tokens.len(),
+                "entropy_bits": report["entropy_bits"],
+                "rating": report["rating"],
+                "report": report,
+            });
+            super::jobs::finish(&cx3.d, id, &cx3.s.id, state, "", summary);
+        })
+        .await;
+    });
+    Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": count}))
+}
+
+pub(super) fn register(r: &mut Registry<Cx>) {
+    r.register(
+        FnDesc::new("seq.analyze", Effect::Reads)
+            .doc("Sequencer: how random a sample of tokens is. Character level (per-position entropy, chi-square uniformity), bit level (per-bit count and transition tests at 1 %: the passing bits are the effective entropy; hex and base64 decode exactly), FIPS 140-2 monobit/poker/runs/long-run on 20 000-bit blocks, duplicates and counters. Tokens come from `tokens`, a sequencer `job`, or recorded responses (--from/--ids/--host with --cookie/--header/--pointer/--regex). Collect live samples with `job start sequencer`.")
+            .example("seq.analyze(#{host: \"app.example\", cookie: \"SESSIONID\", limit: 500})")
+            .returns("map")
+            .opts(&[
+                ("tokens", "array", "the tokens (or one newline/comma-separated string)"),
+                ("job", "string", "a sequencer job's tokens"),
+                ("from", "string", "recorded exchange id(s) to extract from"),
+                ("ids", "array", "recorded exchange ids"),
+                ("host", "string", "recent exchanges of this host"),
+                ("limit", "int", "with host: exchanges (default 100, max 1000)"),
+                ("cookie", "string", "token = this Set-Cookie value"),
+                ("header", "string", "token = this response header"),
+                ("pointer", "string", "token = this JSON pointer in the body (/a/b or a.b)"),
+                ("regex", "string", "token = group 1 (else the match) in the cookie/header/body"),
+                ("full", "bool", "every position, not only failing ones"),
+            ]),
+        |cx: Cx, v| async move {
+            super::blocking(cx, move |cx| {
+                let a = Args::new("seq.analyze", &v);
+                let mut scanned = None;
+                let tokens = if let Some(j) = a.str("job") {
+                    let id = super::jobs::job_id(&j)?;
+                    from_job(&cx, id)?
+                } else if a.get("tokens").is_some() {
+                    literal_tokens(&a)
+                } else {
+                    let ex = Extract::from_args(&a)?;
+                    let (t, n) = from_history(&cx, &a, &ex)?;
+                    scanned = Some(n);
+                    t
+                };
+                if tokens.len() < 2 {
+                    return Err(CallError::usage(format!("{} token(s) found: need at least 2", tokens.len()))
+                        .with_hint("check the extractor (--cookie/--header/--pointer/--regex) or collect with `kage job start sequencer --from ID --cookie NAME`"));
+                }
+                let mut out = report_json(&tokens, a.bool("full")?);
+                if let Some(n) = scanned {
+                    out["scanned"] = json!(n);
+                }
+                Ok(out)
+            })
+            .await
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ex(v: Value) -> Extract {
+        Extract::from_args(&Args::new("t", &v)).unwrap()
+    }
+
+    #[test]
+    fn extracts_cookie_header_json_and_regex() {
+        let headers = vec![
+            ("Set-Cookie".to_owned(), "other=1; Path=/".to_owned()),
+            (
+                "set-cookie".to_owned(),
+                "SID=\"abc123\"; HttpOnly".to_owned(),
+            ),
+            ("X-Token".to_owned(), "tok-77".to_owned()),
+        ];
+        let body = br#"{"data":{"token":"zz9"},"n":5}"#;
+        assert_eq!(
+            ex(json!({"cookie": "SID"}))
+                .apply(&headers, body)
+                .as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            ex(json!({"header": "x-token", "regex": "tok-(\\d+)"}))
+                .apply(&headers, body)
+                .as_deref(),
+            Some("77")
+        );
+        assert_eq!(
+            ex(json!({"pointer": "data.token"}))
+                .apply(&headers, body)
+                .as_deref(),
+            Some("zz9")
+        );
+        assert_eq!(
+            ex(json!({"pointer": "/n"}))
+                .apply(&headers, body)
+                .as_deref(),
+            Some("5")
+        );
+        assert_eq!(ex(json!({"cookie": "missing"})).apply(&headers, body), None);
+        assert!(Extract::from_args(&Args::new("t", &json!({}))).is_err());
+        assert!(
+            Extract::from_args(&Args::new("t", &json!({"cookie": "a", "header": "b"}))).is_err()
+        );
+    }
+}

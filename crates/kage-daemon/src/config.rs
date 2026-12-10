@@ -52,6 +52,46 @@ pub(crate) struct PacerConfig {
     pub rps: Option<f64>,
 }
 
+/// A client certificate presented to upstream hosts matching `host`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct ClientCertConfig {
+    /// Host rule (scope syntax).
+    pub host: String,
+    /// PEM certificate chain (relative paths are under the data directory).
+    pub cert: String,
+    /// PEM private key; empty when it is in `cert`.
+    pub key: String,
+}
+
+/// An upstream proxy for hosts matching `host`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct RouteConfig {
+    pub host: String,
+    /// Proxy URL or `direct`.
+    pub proxy: String,
+}
+
+/// Capture-proxy network settings (`net.*`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct NetConfig {
+    /// Verify upstream certificates (system roots plus `ca_certs`); off by default.
+    pub verify_upstream: bool,
+    /// Invisible proxying on the main port.
+    pub invisible: bool,
+    /// Extra trusted CA bundles (PEM paths).
+    pub ca_certs: Vec<String>,
+    pub client_certs: Vec<ClientCertConfig>,
+    /// Hosts never MITMed.
+    pub passthrough: Vec<String>,
+    /// When not empty, the only hosts MITMed.
+    pub intercept_only: Vec<String>,
+    /// Per-host upstream proxies, first match wins.
+    pub routes: Vec<RouteConfig>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct Config {
@@ -60,6 +100,7 @@ pub(crate) struct Config {
     pub browser: BrowserConfig,
     pub captcha: CaptchaConfig,
     pub pacer: PacerConfig,
+    pub net: NetConfig,
 }
 
 fn env(k: &str) -> Option<String> {
@@ -124,6 +165,8 @@ pub(crate) const KEYS: &[&str] = &[
     "captcha.api",
     "captcha.cap",
     "pacer.rps",
+    "net.verify_upstream",
+    "net.invisible",
 ];
 
 impl ConfigFile {
@@ -176,6 +219,8 @@ impl ConfigFile {
                     .parse()
                     .map_err(|_| CallError::usage("captcha.cap must be an integer"))?
             }
+            "net.verify_upstream" => c.net.verify_upstream = b(value)?,
+            "net.invisible" => c.net.invisible = b(value)?,
             "pacer.rps" => {
                 c.pacer.rps =
                     Some(value.parse().map_err(|_| {
@@ -187,8 +232,25 @@ impl ConfigFile {
                     .with_hint(format!("keys: {}", KEYS.join(", "))));
             }
         }
-        let raw = toml::to_string_pretty(&*c).map_err(|e| CallError::runtime(e.to_string()))?;
-        kage_rpc::paths::write_atomic_0600(&self.path, raw.as_bytes())
+        Self::write(&self.path, &c)
+    }
+
+    /// Edits the file's settings with `f` and saves them; nothing changes when `f` fails.
+    pub(crate) fn update(
+        &self,
+        f: impl FnOnce(&mut Config) -> Result<(), CallError>,
+    ) -> Result<Config, CallError> {
+        let mut c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = c.clone();
+        f(&mut next)?;
+        Self::write(&self.path, &next)?;
+        *c = next.clone();
+        Ok(next)
+    }
+
+    fn write(path: &std::path::Path, c: &Config) -> Result<(), CallError> {
+        let raw = toml::to_string_pretty(c).map_err(|e| CallError::runtime(e.to_string()))?;
+        kage_rpc::paths::write_atomic_0600(path, raw.as_bytes())
             .map_err(|e| CallError::runtime(format!("write kage.toml: {e}")))
     }
 }

@@ -130,6 +130,12 @@ pub enum Error {
     ListenQuicReverse { addr: String, source: io::Error },
     #[error("quic reverse listener already running")]
     QuicReverseAlreadyRunning,
+    #[error("dns listen {addr}: {source}")]
+    ListenDns { addr: String, source: io::Error },
+    #[error("reverse listen {addr}: {source}")]
+    ListenReverse { addr: String, source: io::Error },
+    #[error("invalid network rule: {0}")]
+    NetRule(String),
     #[error(transparent)]
     TransparentTcp(#[from] TransparentTcpError),
     #[error(transparent)]

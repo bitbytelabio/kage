@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod token;
+
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 

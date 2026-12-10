@@ -59,6 +59,10 @@ pub struct ListenerOptions {
     pub transparent_udp: Option<String>,
     pub upstream_h3: UpstreamH3Opt,
     pub quic_reverse: Option<String>,
+    /// `LISTEN=URL` reverse HTTP(S) listeners.
+    pub reverse: Vec<String>,
+    /// `LISTEN[=UPSTREAM]` DNS mode.
+    pub dns: Option<String>,
     pub wireguard: Option<String>,
     pub wireguard_endpoint: Option<String>,
 }
@@ -100,6 +104,10 @@ pub struct Daemon {
     pub(crate) oast: crate::oast::Oast,
     /// Per-session intercept configs; their union is installed on the proxy.
     pub(crate) icpt: std::sync::Mutex<std::collections::BTreeMap<String, crate::fns::icpt::Owner>>,
+    /// Run-time errors of rewrite rules, kept across rule reloads.
+    pub(crate) rewrite_errors: crate::fns::rewrite::RuleErrors,
+    /// Live Rhai filters over recorded traffic (`tap.*`).
+    pub(crate) taps: crate::fns::tap::Taps,
     pub(crate) jobs: crate::jobs::Jobs,
     pub(crate) pacer: crate::pacer::Pacer,
     pub(crate) passive: crate::fns::issues::Passive,
@@ -234,6 +242,7 @@ impl Daemon {
     /// Closes a session: its held items are forwarded and its Rhai state dropped.
     pub(crate) fn close_session(&self, s: &Session) {
         crate::fns::icpt::forget(self, &s.id);
+        self.taps.forget(&s.id);
         let ic = self.traffic.intercept();
         for item in ic.items().into_iter().filter(|i| i.tag == s.tag) {
             let _ = ic.forward(item.id, None);
@@ -295,6 +304,35 @@ async fn start_listeners(tr: &Arc<Traffic>, l: &ListenerOptions) -> Result<(), R
             .await
             .map_err(|e| start_err("quic reverse", e))?;
         eprintln!("QUIC reverse listening on {bound} → {url}");
+    }
+    for spec in &l.reverse {
+        let (listen, url) = spec
+            .split_once('=')
+            .ok_or_else(|| RpcError::new("usage", "--reverse takes LISTEN=URL", exit::USAGE))?;
+        let bound = tr
+            .start_reverse(listen, url)
+            .await
+            .map_err(|e| start_err("reverse", e))?;
+        eprintln!("reverse listening on {bound} → {url}");
+    }
+    if let Some(spec) = &l.dns {
+        let (listen, upstream) = match spec.split_once('=') {
+            Some((l, u)) => (
+                l,
+                u.parse::<std::net::SocketAddr>().map_err(|e| {
+                    RpcError::new("usage", format!("--dns upstream {u:?}: {e}"), exit::USAGE)
+                })?,
+            ),
+            None => (spec.as_str(), kage_proxy::system_dns_upstream()),
+        };
+        let bound = tr
+            .start_dns(kage_proxy::DnsConfig {
+                listen: listen.to_owned(),
+                upstream,
+            })
+            .await
+            .map_err(|e| start_err("dns", e))?;
+        eprintln!("DNS listening on {bound} (udp+tcp) → {upstream}");
     }
     if let Some(addr) = &l.wireguard {
         let bound = tr
@@ -419,6 +457,8 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         config,
         oast,
         icpt: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        rewrite_errors: Arc::default(),
+        taps: crate::fns::tap::Taps::default(),
         jobs: crate::jobs::Jobs::default(),
         pacer: crate::pacer::Pacer::default(),
         passive,
@@ -435,6 +475,23 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     }
     crate::fns::persona::restore(&d);
     crate::fns::icpt::install_hooks(&d);
+    if let Err(e) = crate::fns::net::apply(&d) {
+        warn!(
+            "[kaged] network settings in kage.toml not applied: {}",
+            e.message
+        );
+    }
+    match crate::fns::rewrite::reload(&d) {
+        Ok((rules, hooks)) => {
+            for (id, e) in rules {
+                warn!("[kaged] rewrite rule {id} not loaded: {e}");
+            }
+            for (id, e) in hooks {
+                warn!("[kaged] tamper hook {id} not loaded: {e}");
+            }
+        }
+        Err(e) => warn!("[kaged] load rewrite rules and hooks: {}", e.message),
+    }
 
     // The capture proxy.
     let serve = Arc::clone(&traffic);
@@ -554,6 +611,7 @@ async fn pump(d: Arc<Daemon>) {
     let mut last_batch = now();
     let mut dirty = false;
     let mut to_scan: Vec<String> = Vec::new();
+    let mut to_tap: Vec<kage_proxy::ExchangeEvent> = Vec::new();
     loop {
         tokio::select! {
             () = d.shutdown.cancelled() => return,
@@ -563,8 +621,11 @@ async fn pump(d: Arc<Daemon>) {
                     if !ev.tag.is_empty() {
                         d.sessions.touch_tag(&ev.tag);
                     }
-                    if to_scan.len() < 5000 && ev.origin != kage_proxy::origin::INTRUDER && ev.origin != kage_proxy::origin::AUTHZ {
+                    if to_scan.len() < 5000 && ![kage_proxy::origin::INTRUDER, kage_proxy::origin::AUTHZ, kage_proxy::origin::SEQUENCER, kage_proxy::origin::DNS].contains(&ev.origin.as_str()) {
                         to_scan.push(ev.id.clone());
+                    }
+                    if to_tap.len() < crate::fns::tap::MAX_PENDING && !d.taps.is_empty() {
+                        to_tap.push(ev.clone());
                     }
                     *batch_hosts.entry(ev.host).or_default() += 1;
                     batch_n += 1;
@@ -578,6 +639,7 @@ async fn pump(d: Arc<Daemon>) {
             },
             _ = tick.tick() => {
                 crate::fns::issues::passive_step(&d, std::mem::take(&mut to_scan)).await;
+                crate::fns::tap::step(&d, std::mem::take(&mut to_tap)).await;
                 if dirty {
                     dirty = false;
                     let d2 = Arc::clone(&d);

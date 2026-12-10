@@ -1,0 +1,228 @@
+//! Operator network controls on the capture proxy: which hosts are MITMed (passthrough and
+//! intercept-only lists), which upstream proxy each host goes through, upstream TLS
+//! (verification, extra CAs, client certificates), invisible proxying and reverse listeners.
+//!
+//! Host rules use the scope syntax: an exact host, `*.suffix`, a CIDR, any of those with
+//! `:port`, or a URL prefix.
+
+use std::sync::Arc;
+
+use kage_scope::{ScopeFile, ScopeRules};
+
+use crate::error::{Error, Result};
+use crate::store::{Traffic, validate_proxy_url};
+
+/// A compiled host list.
+#[derive(Debug, Clone)]
+pub(crate) struct HostList {
+    rules: ScopeRules,
+}
+
+impl HostList {
+    pub(crate) fn parse(rules: &[String]) -> Result<Option<Self>> {
+        let rules: Vec<String> = rules
+            .iter()
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty())
+            .collect();
+        if rules.is_empty() {
+            return Ok(None);
+        }
+        let parsed = ScopeRules::parse(&ScopeFile {
+            include: rules,
+            exclude: Vec::new(),
+            locked: false,
+        })
+        .map_err(|errs| {
+            Error::NetRule(
+                errs.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        })?;
+        Ok(Some(Self { rules: parsed }))
+    }
+
+    /// Whether `target` (`host:port`, `host`, or an absolute URL) matches.
+    pub(crate) fn matches(&self, target: &str) -> bool {
+        if target.contains("://") {
+            return self.rules.url_in(target);
+        }
+        self.rules.url_in(&format!("https://{target}/"))
+    }
+}
+
+/// One upstream rule: hosts and the proxy they use (`None`: direct).
+#[derive(Debug, Clone)]
+pub(crate) struct Route {
+    hosts: HostList,
+    proxy: Option<url::Url>,
+}
+
+/// The compiled network rules.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NetRules {
+    /// Never MITMed.
+    pub(crate) passthrough: Option<HostList>,
+    /// When set, only these are MITMed.
+    pub(crate) intercept_only: Option<HostList>,
+    /// First match wins; no match uses the global upstream.
+    pub(crate) routes: Vec<Route>,
+}
+
+impl NetRules {
+    /// Whether a CONNECT (or tunnel) to `target` may be MITMed.
+    pub(crate) fn mitm_allowed(&self, target: &str) -> bool {
+        if self.passthrough.as_ref().is_some_and(|l| l.matches(target)) {
+            return false;
+        }
+        self.intercept_only
+            .as_ref()
+            .is_none_or(|l| l.matches(target))
+    }
+
+    /// The route of `target`: `Some(proxy or None=direct)` when a rule matches.
+    pub(crate) fn route(&self, target: &str) -> Option<Option<url::Url>> {
+        self.routes
+            .iter()
+            .find(|r| r.hosts.matches(target))
+            .map(|r| r.proxy.clone())
+    }
+}
+
+/// An upstream route as configured: a host rule and a proxy URL or `direct`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamRoute {
+    pub hosts: String,
+    /// `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, `socks4a://`, or
+    /// `direct`.
+    pub proxy: String,
+}
+
+impl Traffic {
+    /// Sets the hosts never MITMed (tunneled as is) and, when `intercept_only` is not empty,
+    /// the only hosts that are. Applies to new tunnels.
+    pub fn set_tls_passthrough(
+        &self,
+        passthrough: &[String],
+        intercept_only: &[String],
+    ) -> Result<()> {
+        let pass = HostList::parse(passthrough)?;
+        let only = HostList::parse(intercept_only)?;
+        let mut g = self.net.write().unwrap_or_else(|e| e.into_inner());
+        g.passthrough = pass;
+        g.intercept_only = only;
+        Ok(())
+    }
+
+    /// Sets per-host upstream proxies (first match wins; `direct` bypasses the global
+    /// upstream).
+    pub fn set_upstream_routes(&self, routes: &[UpstreamRoute]) -> Result<()> {
+        let mut out = Vec::with_capacity(routes.len());
+        for r in routes {
+            let hosts = HostList::parse(std::slice::from_ref(&r.hosts))?
+                .ok_or_else(|| Error::NetRule("empty host rule".to_owned()))?;
+            let proxy = if r.proxy.trim().eq_ignore_ascii_case("direct") {
+                None
+            } else {
+                Some(validate_proxy_url(&r.proxy)?)
+            };
+            out.push(Route { hosts, proxy });
+        }
+        self.net.write().unwrap_or_else(|e| e.into_inner()).routes = out;
+        Ok(())
+    }
+
+    /// Replaces the upstream TLS policy (verification, extra CAs, client certificates).
+    pub fn set_upstream_tls(&self, policy: kage_engine::UpstreamTlsPolicy) {
+        self.proxy.set_upstream_tls(policy);
+    }
+
+    /// The upstream TLS policy in force (for direct sends that should match the proxy).
+    pub fn upstream_tls(&self) -> Arc<kage_engine::UpstreamTlsPolicy> {
+        self.proxy.upstream_tls()
+    }
+
+    /// Turns invisible proxying on the main port on or off: origin-form requests go to their
+    /// `Host`, TLS is intercepted for its SNI (clients redirected by DNS or a hosts file).
+    pub fn set_invisible(&self, on: bool) {
+        self.proxy.set_invisible(on);
+    }
+
+    /// Starts a reverse listener on `listen` sending every client to `target`
+    /// (`http(s)://host[:port]`); returns the bound address. It stops with the proxy.
+    pub async fn start_reverse(self: &Arc<Self>, listen: &str, target: &str) -> Result<String> {
+        let target = kage_engine::ReverseTarget::parse(target)?;
+        let ln = tokio::net::TcpListener::bind(listen)
+            .await
+            .map_err(|source| Error::ListenReverse {
+                addr: listen.to_owned(),
+                source,
+            })?;
+        let bound = ln
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| listen.to_owned());
+        let proxy = Arc::clone(&self.proxy);
+        tokio::spawn(async move {
+            if let Err(err) = proxy.serve_reverse(ln, target).await {
+                tracing::warn!(err = %err, "[traffic] reverse listener stopped");
+            }
+        });
+        Ok(bound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(r: &[&str]) -> Option<HostList> {
+        HostList::parse(&r.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn passthrough_and_intercept_only() {
+        let mut n = NetRules {
+            passthrough: list(&["*.apple.com", "pinned.test:8443"]),
+            ..NetRules::default()
+        };
+        assert!(!n.mitm_allowed("api.apple.com:443"));
+        assert!(!n.mitm_allowed("pinned.test:8443"));
+        assert!(n.mitm_allowed("pinned.test:443"));
+        assert!(n.mitm_allowed("example.com:443"));
+        n.intercept_only = list(&["*.target.io", "10.0.0.0/8"]);
+        assert!(n.mitm_allowed("app.target.io:443"));
+        assert!(n.mitm_allowed("10.1.2.3:8080"));
+        assert!(!n.mitm_allowed("example.com:443"));
+        assert!(HostList::parse(&["10.0.0.0/99".to_owned()]).is_err());
+        assert!(HostList::parse(&[String::new()]).unwrap().is_none());
+    }
+
+    #[test]
+    fn routes_first_match_and_direct() {
+        let n = NetRules {
+            routes: vec![
+                Route {
+                    hosts: list(&["*.internal"]).unwrap(),
+                    proxy: None,
+                },
+                Route {
+                    hosts: list(&["*.corp"]).unwrap(),
+                    proxy: Some(url::Url::parse("socks5h://127.0.0.1:1080").unwrap()),
+                },
+            ],
+            ..NetRules::default()
+        };
+        assert_eq!(n.route("a.internal:443"), Some(None));
+        assert_eq!(
+            n.route("http://x.corp/a")
+                .flatten()
+                .map(|u| u.scheme().to_owned())
+                .as_deref(),
+            Some("socks5h")
+        );
+        assert_eq!(n.route("example.com:80"), None);
+    }
+}

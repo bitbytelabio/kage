@@ -13,10 +13,12 @@ mod intercept;
 mod listener;
 mod natural_key;
 mod net;
+mod net_rules;
 mod pace;
 mod repeater;
 mod rewrite;
 mod store;
+mod ws_live;
 mod ws_replay;
 
 pub use capture::external::{ExternalExchange, RawExchange};
@@ -41,11 +43,14 @@ pub use export::spec::{
     SpecImportResult, spec_targets,
 };
 pub use intercept::{
-    HoldFilter, HoldHook, Intercept, InterceptConfig, InterceptEdit, InterceptError, InterceptItem,
-    InterceptPhase, InterceptSource,
+    HoldCtx, HoldFilter, HoldHook, Intercept, InterceptConfig, InterceptEdit, InterceptError,
+    InterceptItem, InterceptPhase, InterceptSource, item_url,
 };
-pub use kage_engine::UpstreamH3;
+pub use kage_engine::{
+    ClientCertRule, UpstreamH3, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
+};
 pub use kage_wire::Resolve;
+pub use listener::dns::DnsConfig;
 pub use listener::quic_reverse::{DEFAULT_QUIC_REVERSE_IDLE, QuicReverseConfig};
 pub use listener::raw_tcp::{RawTcpCapture, RawTcpFilter, RawTcpStream};
 pub use listener::raw_udp::{RawUdpCapture, RawUdpDatagram, RawUdpFilter};
@@ -71,12 +76,13 @@ pub use net::{
     AsyncConn, BoxConn, CancellationToken, DialError, DialFn, Udp4ResolverFn, direct_dialer,
     gated_dialer, gated_udp4_resolver, system_udp4_resolver,
 };
+pub use net_rules::UpstreamRoute;
 pub use pace::{NoopPacer, PACE_WAIT_MAX, PaceGuard, Pacer};
 pub use repeater::{
     FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroGate,
     REPLAY_NONCE_HEADER, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, ReplayResult,
 };
-pub use rewrite::flow::{RewriteStats, SnapTable};
+pub use rewrite::flow::{RewriteStats, RewriteTraceRow, SnapTable};
 pub use rewrite::hooks::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_PHASE_HOOK_TIMEOUT, HookDef, HookSet, WsApply, compile_hooks,
     dry_run_hook, dry_run_ws_hook, validate_hook_def,
@@ -92,6 +98,7 @@ pub use store::{
     validate_proxy_url,
 };
 pub use store::{MAX_BLOB_READ, clip_bytes, is_binary_body, truncate_utf8};
+pub use ws_live::{LiveWebSocket, WsSendError};
 pub use ws_replay::{
     DEFAULT_WS_IDLE_MS, MAX_WS_IDLE_MS, MAX_WS_REPLAY_MESSAGES, MAX_WS_REPLAY_RECEIVED,
     WsReplayMessage, WsReplayRequest, WsReplayResult,
@@ -107,12 +114,16 @@ pub mod origin {
     pub const INTRUDER: &str = "intruder";
     /// An authorization-matrix probe.
     pub const AUTHZ: &str = "authz";
+    /// A sequencer sample request.
+    pub const SEQUENCER: &str = "sequencer";
     /// A persona refresh (login) macro.
     pub const MACRO: &str = "macro";
     /// An imported HAR or archive entry.
     pub const IMPORT: &str = "import";
     /// An exchange recorded by an embedder API call.
     pub const API: &str = "api";
+    /// A DNS query answered in DNS mode.
+    pub const DNS: &str = "dns";
 }
 
 /// Parses a boolean flag the way the embedder's env readers do: `1`/`true`/`on`/`yes` and

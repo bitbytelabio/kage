@@ -1,0 +1,857 @@
+//! Sequencer: how random a sample of tokens (session ids, CSRF tokens, reset codes) is.
+//!
+//! The sample is analysed at two levels, as Burp Sequencer does:
+//!
+//! - **Characters**: per position, the Shannon entropy of the observed characters and a
+//!   chi-square test of uniformity over the sample's alphabet.
+//! - **Bits**: each token becomes a bit string (hex and base64 decode exactly; any other
+//!   alphabet maps each character to its index in `ceil(log2 k)` bits). Per bit position, the
+//!   count of ones and the count of flips between consecutive tokens must both look like fair
+//!   coin tosses at the 1 % significance level; the positions that pass are the effective
+//!   entropy. The concatenated bit stream also runs the FIPS 140-2 monobit, poker, runs and
+//!   long-run tests on each 20 000-bit block.
+//!
+//! The estimate is only as good as the sample: fewer than 100 tokens is indicative, and the
+//! FIPS tests need at least 20 000 bits.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use serde::Serialize;
+
+/// Significance level of the per-position tests.
+pub const SIGNIFICANCE: f64 = 0.01;
+/// Tokens analysed; the rest of a larger sample is ignored.
+pub const MAX_TOKENS: usize = 100_000;
+/// Characters of a token analysed; the rest is ignored.
+pub const MAX_TOKEN_CHARS: usize = 1024;
+/// FIPS 140-2 block size in bits.
+pub const FIPS_BLOCK_BITS: usize = 20_000;
+/// FIPS blocks tested at most.
+const MAX_FIPS_BLOCKS: usize = 64;
+/// Positions listed in a report.
+const MAX_LISTED: usize = 128;
+
+/// How the tokens were turned into bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Encoding {
+    /// Hexadecimal: 4 exact bits per character.
+    Hex,
+    /// Standard base64: 6 exact bits per character, padding ignored.
+    Base64,
+    /// URL-safe base64: 6 exact bits per character, padding ignored.
+    Base64url,
+    /// Decimal digits: the digit index in 4 bits (lossy: digits 10..15 never occur).
+    Decimal,
+    /// Any other alphabet: the character index in `ceil(log2 k)` bits (lossy unless `k` is a
+    /// power of two).
+    Raw,
+}
+
+impl Encoding {
+    /// Whether every bit pattern of a character can occur, so the bit-level result is exact.
+    fn exact(self, alphabet: usize) -> bool {
+        match self {
+            Encoding::Hex | Encoding::Base64 | Encoding::Base64url => true,
+            Encoding::Decimal => false,
+            Encoding::Raw => alphabet.is_power_of_two(),
+        }
+    }
+}
+
+/// Token lengths, in characters.
+#[derive(Debug, Clone, Serialize)]
+pub struct Lengths {
+    pub min: usize,
+    pub max: usize,
+    pub distinct: usize,
+}
+
+/// One character position.
+#[derive(Debug, Clone, Serialize)]
+pub struct CharPosition {
+    pub pos: usize,
+    /// Tokens long enough to have this position.
+    pub samples: usize,
+    pub distinct: usize,
+    /// Shannon entropy of the observed characters.
+    pub entropy_bits: f64,
+    /// p-value of the chi-square test against a uniform draw from the sample's alphabet.
+    pub p_value: f64,
+    pub pass: bool,
+}
+
+/// The character-level analysis.
+#[derive(Debug, Clone, Serialize)]
+pub struct CharLevel {
+    /// Sum of the entropy of the positions that pass.
+    pub entropy_bits: f64,
+    pub positions: usize,
+    pub passed: usize,
+    /// Expected count per alphabet symbol is at least 5, so the chi-square p-values hold.
+    pub reliable: bool,
+    /// Positions, failing ones first (at most 128).
+    pub detail: Vec<CharPosition>,
+}
+
+/// One bit position that failed.
+#[derive(Debug, Clone, Serialize)]
+pub struct BitPosition {
+    pub pos: usize,
+    /// Fraction of tokens with this bit set.
+    pub ones: f64,
+    pub p_count: f64,
+    pub p_transitions: f64,
+}
+
+/// The bit-level analysis.
+#[derive(Debug, Clone, Serialize)]
+pub struct BitLevel {
+    /// Bits per token tested (the shortest token's).
+    pub bits: usize,
+    /// Positions whose count and transition tests both pass: the effective entropy.
+    pub effective_bits: usize,
+    /// Every bit pattern of a character can occur (hex, base64, power-of-two alphabets).
+    pub exact: bool,
+    /// Failing positions (at most 128).
+    pub failing: Vec<BitPosition>,
+}
+
+/// One FIPS 140-2 test over every block.
+#[derive(Debug, Clone, Serialize)]
+pub struct FipsTest {
+    pub passed: usize,
+    pub blocks: usize,
+    /// The statistic of the first block.
+    pub first: f64,
+}
+
+/// FIPS 140-2 statistical tests (20 000-bit blocks of the concatenated bit stream).
+#[derive(Debug, Clone, Serialize)]
+pub struct Fips {
+    pub bits: usize,
+    pub blocks: usize,
+    pub monobit: FipsTest,
+    pub poker: FipsTest,
+    pub runs: FipsTest,
+    pub long_run: FipsTest,
+    /// Every test passed on every block.
+    pub pass: bool,
+}
+
+/// Decimal tokens read as numbers.
+#[derive(Debug, Clone, Serialize)]
+pub struct Numeric {
+    /// Each token is greater than the one before.
+    pub increasing: bool,
+    /// Every consecutive difference is the same (a counter).
+    pub constant_delta: Option<i128>,
+}
+
+/// Everything known about a sample.
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenReport {
+    pub samples: usize,
+    /// Tokens equal to an earlier one.
+    pub duplicates: usize,
+    pub lengths: Lengths,
+    pub alphabet_size: usize,
+    /// The alphabet when it has at most 100 characters.
+    pub alphabet: String,
+    pub encoding: Encoding,
+    pub char_level: CharLevel,
+    pub bit_level: BitLevel,
+    /// `None` below 20 000 bits.
+    pub fips: Option<Fips>,
+    pub numeric: Option<Numeric>,
+    /// The entropy estimate the rating uses: the bit-level effective bits when the bit mapping
+    /// is exact, else the character-level entropy.
+    pub entropy_bits: f64,
+    /// extremely poor (< 16 bits), poor (< 32), reasonable (< 64), good (< 100), excellent.
+    pub rating: &'static str,
+    pub warnings: Vec<String>,
+}
+
+const B64_STD: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_URL: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Analyses `tokens` (empty strings are skipped).
+#[must_use]
+pub fn analyze_tokens<S: AsRef<str>>(tokens: &[S]) -> TokenReport {
+    let mut warnings = Vec::new();
+    let toks: Vec<Vec<char>> = tokens
+        .iter()
+        .map(|t| t.as_ref().trim())
+        .filter(|t| !t.is_empty())
+        .take(MAX_TOKENS)
+        .map(|t| t.chars().take(MAX_TOKEN_CHARS).collect())
+        .collect();
+    if tokens.len() > MAX_TOKENS {
+        warnings.push(format!("only the first {MAX_TOKENS} tokens were analysed"));
+    }
+    let n = toks.len();
+    let mut seen: HashSet<&[char]> = HashSet::with_capacity(n);
+    let duplicates = toks.iter().filter(|t| !seen.insert(t.as_slice())).count();
+    drop(seen);
+
+    let lens: BTreeSet<usize> = toks.iter().map(Vec::len).collect();
+    let lengths = Lengths {
+        min: lens.first().copied().unwrap_or(0),
+        max: lens.last().copied().unwrap_or(0),
+        distinct: lens.len(),
+    };
+    let alphabet: BTreeSet<char> = toks.iter().flatten().copied().collect();
+    let encoding = detect_encoding(&alphabet);
+    let alphabet_vec: Vec<char> = alphabet.iter().copied().collect();
+
+    let char_level = char_level(&toks, &alphabet_vec);
+    let (bit_level, stream) = bit_level(&toks, encoding, &alphabet_vec);
+    let fips = (stream.len() >= FIPS_BLOCK_BITS).then(|| fips(&stream));
+    let numeric = (encoding == Encoding::Decimal)
+        .then(|| numeric(&toks))
+        .flatten();
+
+    // A lossy bit mapping makes some bits of every character biased, so only an exact one
+    // is trusted at the bit level.
+    let entropy_bits = round3(if bit_level.exact {
+        bit_level.effective_bits as f64
+    } else {
+        char_level.entropy_bits
+    });
+
+    if n < 100 {
+        warnings.push(format!(
+            "{n} samples: results are indicative only; collect at least 100 (1000+ for reliable per-position tests)"
+        ));
+    }
+    if fips.is_none() {
+        warnings.push(format!(
+            "{} bits in total: the FIPS 140-2 tests need at least {FIPS_BLOCK_BITS}",
+            stream.len()
+        ));
+    }
+    if lengths.distinct > 1 {
+        warnings.push(format!(
+            "token lengths vary ({}..{}): bit positions are compared up to the shortest token",
+            lengths.min, lengths.max
+        ));
+    }
+    if duplicates > 0 {
+        warnings.push(format!("{duplicates} duplicate token(s): tokens repeat"));
+    }
+    if !bit_level.exact {
+        warnings.push(format!(
+            "{} alphabet of {} characters maps to bits lossily: the estimate uses the character-level entropy",
+            match encoding {
+                Encoding::Decimal => "decimal",
+                _ => "the",
+            },
+            alphabet_vec.len()
+        ));
+    }
+    if let Some(num) = &numeric
+        && num.constant_delta.is_some()
+    {
+        warnings.push("tokens form a counter (constant difference): fully predictable".to_owned());
+    }
+
+    let mut rating = rate(entropy_bits);
+    if duplicates * 10 > n.max(1) || numeric.as_ref().is_some_and(|x| x.constant_delta.is_some()) {
+        rating = "extremely poor";
+    }
+
+    TokenReport {
+        samples: n,
+        duplicates,
+        lengths,
+        alphabet_size: alphabet_vec.len(),
+        alphabet: if alphabet_vec.len() <= 100 {
+            alphabet_vec.iter().collect()
+        } else {
+            String::new()
+        },
+        encoding,
+        char_level,
+        bit_level,
+        fips,
+        numeric,
+        entropy_bits,
+        rating,
+        warnings,
+    }
+}
+
+fn rate(bits: f64) -> &'static str {
+    match bits {
+        b if b < 16.0 => "extremely poor",
+        b if b < 32.0 => "poor",
+        b if b < 64.0 => "reasonable",
+        b if b < 100.0 => "good",
+        _ => "excellent",
+    }
+}
+
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+fn detect_encoding(alphabet: &BTreeSet<char>) -> Encoding {
+    if alphabet.is_empty() {
+        return Encoding::Raw;
+    }
+    let all = |set: &str| alphabet.iter().all(|c| *c == '=' || set.contains(*c));
+    let symbols = alphabet.iter().filter(|c| **c != '=').count();
+    if alphabet.iter().all(char::is_ascii_digit) {
+        return Encoding::Decimal;
+    }
+    let lower_hex = alphabet
+        .iter()
+        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(c));
+    let upper_hex = alphabet
+        .iter()
+        .all(|c| c.is_ascii_digit() || ('A'..='F').contains(c));
+    if (lower_hex || upper_hex) && symbols >= 12 {
+        return Encoding::Hex;
+    }
+    // An alphanumeric alphabet is base64 only when the sample shows the extra symbols.
+    let has = |c: char| alphabet.contains(&c);
+    if all(B64_STD) && (has('+') || has('/')) {
+        return Encoding::Base64;
+    }
+    if all(B64_URL) && (has('-') || has('_')) && symbols >= 60 {
+        return Encoding::Base64url;
+    }
+    Encoding::Raw
+}
+
+fn char_level(toks: &[Vec<char>], alphabet: &[char]) -> CharLevel {
+    let k = alphabet.len().max(1);
+    let max_len = toks.iter().map(Vec::len).max().unwrap_or(0);
+    let mut detail = Vec::with_capacity(max_len);
+    let mut entropy = 0.0;
+    let mut passed = 0;
+    let mut reliable = true;
+    for pos in 0..max_len {
+        let mut counts: BTreeMap<char, usize> = BTreeMap::new();
+        for t in toks {
+            if let Some(c) = t.get(pos) {
+                *counts.entry(*c).or_default() += 1;
+            }
+        }
+        let samples: usize = counts.values().sum();
+        if samples < 2 {
+            continue;
+        }
+        let nf = samples as f64;
+        let h: f64 = counts
+            .values()
+            .map(|&c| {
+                let p = c as f64 / nf;
+                -p * p.log2()
+            })
+            .sum();
+        let p_value = if k < 2 {
+            0.0
+        } else {
+            let exp = nf / k as f64;
+            if exp < 5.0 {
+                reliable = false;
+            }
+            let observed: f64 = counts
+                .values()
+                .map(|&c| (c as f64 - exp).powi(2) / exp)
+                .sum();
+            // Symbols of the alphabet never seen at this position count too.
+            let unseen = (k - counts.len()) as f64 * exp;
+            chi2_sf(observed + unseen, (k - 1) as f64)
+        };
+        let pass = p_value >= SIGNIFICANCE && counts.len() > 1;
+        if pass {
+            passed += 1;
+            entropy += h;
+        }
+        detail.push(CharPosition {
+            pos,
+            samples,
+            distinct: counts.len(),
+            entropy_bits: round3(h),
+            p_value: round_p(p_value),
+            pass,
+        });
+    }
+    let positions = detail.len();
+    detail.sort_by_key(|p| (p.pass, p.pos));
+    detail.truncate(MAX_LISTED);
+    CharLevel {
+        entropy_bits: round3(entropy),
+        positions,
+        passed,
+        reliable,
+        detail,
+    }
+}
+
+fn round_p(p: f64) -> f64 {
+    if p < 1e-6 {
+        0.0
+    } else {
+        (p * 1e6).round() / 1e6
+    }
+}
+
+/// The bits of one token.
+fn token_bits(t: &[char], enc: Encoding, alphabet: &[char]) -> Vec<bool> {
+    let push = |out: &mut Vec<bool>, v: u32, width: u32| {
+        for i in (0..width).rev() {
+            out.push((v >> i) & 1 == 1);
+        }
+    };
+    let mut out = Vec::with_capacity(t.len() * 6);
+    match enc {
+        Encoding::Hex => {
+            for c in t {
+                if let Some(v) = c.to_digit(16) {
+                    push(&mut out, v, 4);
+                }
+            }
+        }
+        Encoding::Base64 | Encoding::Base64url => {
+            let set = if enc == Encoding::Base64 {
+                B64_STD
+            } else {
+                B64_URL
+            };
+            for c in t.iter().filter(|c| **c != '=') {
+                if let Some(v) = set.find(*c) {
+                    push(&mut out, v as u32, 6);
+                }
+            }
+        }
+        Encoding::Decimal => {
+            for c in t {
+                if let Some(v) = c.to_digit(10) {
+                    push(&mut out, v, 4);
+                }
+            }
+        }
+        Encoding::Raw => {
+            let width = bits_for(alphabet.len());
+            for c in t {
+                if let Ok(i) = alphabet.binary_search(c) {
+                    push(&mut out, i as u32, width);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn bits_for(k: usize) -> u32 {
+    if k <= 1 {
+        1
+    } else {
+        usize::BITS - (k - 1).leading_zeros()
+    }
+}
+
+fn bit_level(toks: &[Vec<char>], enc: Encoding, alphabet: &[char]) -> (BitLevel, Vec<bool>) {
+    let cap = FIPS_BLOCK_BITS * MAX_FIPS_BLOCKS;
+    let mut stream: Vec<bool> = Vec::new();
+    let mut ones: Vec<usize> = Vec::new();
+    let mut flips: Vec<usize> = Vec::new();
+    let mut width = usize::MAX;
+    let mut prev: Option<Vec<bool>> = None;
+    for t in toks {
+        let bits = token_bits(t, enc, alphabet);
+        if stream.len() < cap {
+            let take = (cap - stream.len()).min(bits.len());
+            stream.extend_from_slice(&bits[..take]);
+        }
+        width = width.min(bits.len());
+        if ones.len() < bits.len() {
+            ones.resize(bits.len(), 0);
+            flips.resize(bits.len(), 0);
+        }
+        for (i, b) in bits.iter().enumerate() {
+            if *b {
+                ones[i] += 1;
+            }
+        }
+        if let Some(p) = &prev {
+            for (i, (a, b)) in p.iter().zip(&bits).enumerate() {
+                if a != b {
+                    flips[i] += 1;
+                }
+            }
+        }
+        prev = Some(bits);
+    }
+    if toks.is_empty() {
+        width = 0;
+    }
+    let n = toks.len();
+    let mut effective = 0;
+    let mut failing = Vec::new();
+    for pos in 0..width {
+        let p_count = binomial_p(ones[pos], n);
+        let p_trans = binomial_p(flips[pos], n.saturating_sub(1));
+        if p_count >= SIGNIFICANCE && p_trans >= SIGNIFICANCE {
+            effective += 1;
+        } else if failing.len() < MAX_LISTED {
+            failing.push(BitPosition {
+                pos,
+                ones: round3(ones[pos] as f64 / n.max(1) as f64),
+                p_count: round_p(p_count),
+                p_transitions: round_p(p_trans),
+            });
+        }
+    }
+    (
+        BitLevel {
+            bits: width,
+            effective_bits: effective,
+            exact: enc.exact(alphabet.len()),
+            failing,
+        },
+        stream,
+    )
+}
+
+/// Two-sided p-value of `k` successes in `n` fair coin tosses (normal approximation).
+fn binomial_p(k: usize, n: usize) -> f64 {
+    if n < 2 {
+        return 0.0;
+    }
+    let nf = n as f64;
+    let z = (k as f64 - nf / 2.0).abs() / (nf / 4.0).sqrt();
+    erfc(z / std::f64::consts::SQRT_2)
+}
+
+fn fips(stream: &[bool]) -> Fips {
+    let blocks = stream.as_chunks::<FIPS_BLOCK_BITS>().0;
+    let mut tests = [(0usize, 0.0f64); 4];
+    for (bi, b) in blocks.iter().enumerate() {
+        let b = &b[..];
+        let results = [monobit(b), poker(b), runs(b), long_run(b)];
+        for (t, (stat, pass)) in results.into_iter().enumerate() {
+            if pass {
+                tests[t].0 += 1;
+            }
+            if bi == 0 {
+                tests[t].1 = round3(stat);
+            }
+        }
+    }
+    let nb = blocks.len();
+    let mk = |t: (usize, f64)| FipsTest {
+        passed: t.0,
+        blocks: nb,
+        first: t.1,
+    };
+    Fips {
+        bits: nb * FIPS_BLOCK_BITS,
+        blocks: nb,
+        pass: tests.iter().all(|t| t.0 == nb),
+        monobit: mk(tests[0]),
+        poker: mk(tests[1]),
+        runs: mk(tests[2]),
+        long_run: mk(tests[3]),
+    }
+}
+
+/// Count of ones; passes when `9725 < X < 10275`.
+fn monobit(b: &[bool]) -> (f64, bool) {
+    let x = b.iter().filter(|x| **x).count();
+    (x as f64, 9725 < x && x < 10275)
+}
+
+/// `X = 16/5000 · Σ f(i)² − 5000` over 4-bit nibbles; passes when `2.16 < X < 46.17`.
+fn poker(b: &[bool]) -> (f64, bool) {
+    let mut f = [0u64; 16];
+    for nib in b.as_chunks::<4>().0 {
+        let v = nib
+            .iter()
+            .fold(0usize, |acc, bit| (acc << 1) | usize::from(*bit));
+        f[v] += 1;
+    }
+    let sum: f64 = f.iter().map(|&c| (c * c) as f64).sum();
+    let x = 16.0 / 5000.0 * sum - 5000.0;
+    (x, 2.16 < x && x < 46.17)
+}
+
+/// Runs of each length (1..=5, 6+) of zeros and of ones must fall in the FIPS 140-2 intervals;
+/// the statistic is the number of out-of-range counts.
+fn runs(b: &[bool]) -> (f64, bool) {
+    const RANGES: [(usize, usize); 6] = [
+        (2315, 2685),
+        (1114, 1386),
+        (527, 723),
+        (240, 384),
+        (103, 209),
+        (103, 209),
+    ];
+    let mut counts = [[0usize; 6]; 2];
+    for (bit, len) in run_lengths(b) {
+        counts[usize::from(bit)][len.min(6) - 1] += 1;
+    }
+    let bad = counts
+        .iter()
+        .flat_map(|c| c.iter().zip(RANGES))
+        .filter(|(c, (lo, hi))| **c < *lo || **c > *hi)
+        .count();
+    (bad as f64, bad == 0)
+}
+
+/// The longest run; fails at 26 or more.
+fn long_run(b: &[bool]) -> (f64, bool) {
+    let longest = run_lengths(b).map(|(_, l)| l).max().unwrap_or(0);
+    (longest as f64, longest < 26)
+}
+
+fn run_lengths(b: &[bool]) -> impl Iterator<Item = (bool, usize)> + '_ {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let first = *b.get(i)?;
+        let start = i;
+        while i < b.len() && b[i] == first {
+            i += 1;
+        }
+        Some((first, i - start))
+    })
+}
+
+fn numeric(toks: &[Vec<char>]) -> Option<Numeric> {
+    let nums: Vec<i128> = toks
+        .iter()
+        .map(|t| t.iter().collect::<String>().parse::<i128>().ok())
+        .collect::<Option<_>>()?;
+    if nums.len() < 3 {
+        return None;
+    }
+    let deltas: Vec<i128> = nums.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect();
+    Some(Numeric {
+        increasing: deltas.iter().all(|d| *d > 0),
+        constant_delta: deltas.iter().all(|d| *d == deltas[0]).then_some(deltas[0]),
+    })
+}
+
+/// Survival function of the chi-square distribution: `Q(df/2, x/2)`.
+fn chi2_sf(x: f64, df: f64) -> f64 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    gamma_q(df / 2.0, x / 2.0)
+}
+
+/// `erfc(x)` for `x ≥ 0` as `Q(1/2, x²)`.
+fn erfc(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    gamma_q(0.5, x * x)
+}
+
+/// Regularized upper incomplete gamma function (Numerical Recipes `gammq`).
+fn gamma_q(a: f64, x: f64) -> f64 {
+    if x < 0.0 || a <= 0.0 {
+        return 1.0;
+    }
+    if x < a + 1.0 {
+        1.0 - gamma_p_series(a, x)
+    } else {
+        gamma_q_cf(a, x)
+    }
+}
+
+fn gamma_p_series(a: f64, x: f64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    let mut ap = a;
+    let mut del = 1.0 / a;
+    let mut sum = del;
+    for _ in 0..1000 {
+        ap += 1.0;
+        del *= x / ap;
+        sum += del;
+        if del.abs() < sum.abs() * 1e-15 {
+            break;
+        }
+    }
+    (sum * (-x + a * x.ln() - ln_gamma(a)).exp()).clamp(0.0, 1.0)
+}
+
+fn gamma_q_cf(a: f64, x: f64) -> f64 {
+    const TINY: f64 = 1e-300;
+    let mut b = x + 1.0 - a;
+    let mut c = 1.0 / TINY;
+    let mut d = 1.0 / b;
+    let mut h = d;
+    for i in 1..1000 {
+        let an = -(i as f64) * (i as f64 - a);
+        b += 2.0;
+        d = an * d + b;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = b + an / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        let del = d * c;
+        h *= del;
+        if (del - 1.0).abs() < 1e-15 {
+            break;
+        }
+    }
+    ((-x + a * x.ln() - ln_gamma(a)).exp() * h).clamp(0.0, 1.0)
+}
+
+/// `ln Γ(x)` (Lanczos approximation, g = 7).
+fn ln_gamma(x: f64) -> f64 {
+    const G: f64 = 7.0;
+    const C: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    if x < 0.5 {
+        return (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - ln_gamma(1.0 - x);
+    }
+    let x = x - 1.0;
+    let mut a = C[0];
+    let t = x + G + 0.5;
+    for (i, c) in C.iter().enumerate().skip(1) {
+        a += c / (x + i as f64);
+    }
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A deterministic SplitMix64 stream, good enough to look random to these tests.
+    fn splitmix(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn random_hex(n: usize, chars: usize) -> Vec<String> {
+        let mut s = 42u64;
+        (0..n)
+            .map(|_| {
+                let mut t = String::new();
+                while t.len() < chars {
+                    t.push_str(&format!("{:016x}", splitmix(&mut s)));
+                }
+                t.truncate(chars);
+                t
+            })
+            .collect()
+    }
+
+    #[test]
+    fn math_helpers_match_known_values() {
+        assert!((erfc(0.0) - 1.0).abs() < 1e-12);
+        assert!((erfc(1.0) - 0.157_299_207).abs() < 1e-6);
+        // chi-square 3.841 with 1 df is p = 0.05.
+        assert!((chi2_sf(3.841_458_8, 1.0) - 0.05).abs() < 1e-4);
+        // chi-square 18.307 with 10 df is p = 0.05.
+        assert!((chi2_sf(18.307, 10.0) - 0.05).abs() < 1e-3);
+        assert!((ln_gamma(5.0) - 24f64.ln()).abs() < 1e-10);
+    }
+
+    #[test]
+    fn random_hex_tokens_rate_high_and_pass_fips() {
+        let toks = random_hex(2000, 32);
+        let r = analyze_tokens(&toks);
+        assert_eq!(r.encoding, Encoding::Hex);
+        assert_eq!(r.samples, 2000);
+        assert_eq!(r.duplicates, 0);
+        assert_eq!(r.bit_level.bits, 128);
+        // At 1 % significance a handful of the 128 positions may fail by chance.
+        assert!(
+            r.bit_level.effective_bits >= 118,
+            "{}",
+            r.bit_level.effective_bits
+        );
+        let f = r.fips.as_ref().expect("256000 bits run FIPS");
+        assert_eq!(f.blocks, 12);
+        assert!(f.monobit.passed >= 11 && f.long_run.passed == 12, "{f:?}");
+        assert_eq!(r.rating, "excellent");
+    }
+
+    #[test]
+    fn constant_prefix_and_counter_are_caught() {
+        let mut s = 7u64;
+        let toks: Vec<String> = (0..500)
+            .map(|_| format!("abc0{:08x}", splitmix(&mut s) as u32))
+            .collect();
+        let r = analyze_tokens(&toks);
+        assert_eq!(r.encoding, Encoding::Hex);
+        // 4 constant characters = 16 constant bits out of 48.
+        assert!(
+            r.bit_level.effective_bits <= 32,
+            "{}",
+            r.bit_level.effective_bits
+        );
+        assert!(r.bit_level.failing.iter().any(|p| p.pos == 0));
+        assert_eq!(r.char_level.detail[0].pos, 0);
+        assert!(!r.char_level.detail[0].pass);
+
+        let counter: Vec<String> = (1000..1200).map(|i| i.to_string()).collect();
+        let r = analyze_tokens(&counter);
+        assert_eq!(r.encoding, Encoding::Decimal);
+        assert_eq!(r.numeric.as_ref().and_then(|n| n.constant_delta), Some(1));
+        assert_eq!(r.rating, "extremely poor");
+    }
+
+    #[test]
+    fn fips_tests_reject_biased_streams() {
+        let zeros = vec![false; FIPS_BLOCK_BITS];
+        assert!(!monobit(&zeros).1);
+        assert!(!long_run(&zeros).1);
+        assert!(!poker(&zeros).1);
+        let alt: Vec<bool> = (0..FIPS_BLOCK_BITS).map(|i| i % 2 == 0).collect();
+        assert!(monobit(&alt).1);
+        assert!(!runs(&alt).1);
+    }
+
+    #[test]
+    fn base64_and_duplicates() {
+        let mut s = 3u64;
+        let set: Vec<char> = B64_STD.chars().collect();
+        let toks: Vec<String> = (0..1000)
+            .map(|_| {
+                (0..22)
+                    .map(|_| set[(splitmix(&mut s) % 64) as usize])
+                    .collect()
+            })
+            .collect();
+        let r = analyze_tokens(&toks);
+        assert_eq!(r.encoding, Encoding::Base64);
+        assert!(r.bit_level.exact);
+        assert!(
+            r.bit_level.effective_bits >= 120,
+            "{}",
+            r.bit_level.effective_bits
+        );
+
+        let dup = vec!["same-token".to_owned(); 50];
+        let r = analyze_tokens(&dup);
+        assert_eq!(r.duplicates, 49);
+        assert_eq!(r.rating, "extremely poor");
+        assert_eq!(r.bit_level.effective_bits, 0);
+    }
+}

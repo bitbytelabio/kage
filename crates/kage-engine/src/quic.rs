@@ -33,7 +33,7 @@ use crate::forward::{
     H1DialFn, H1Upstream, H2DialFn, H2Upstream, H3DialFn, H3Upstream, HyperH2Sender, ProxyCore,
     RecvBody, UpstreamTransport, forward_flow, hyper_h2, spawn_upstream_conn,
 };
-use crate::upstream::{UpstreamRequestInfo, build_upstream_tls_config, server_name_for_upstream};
+use crate::upstream::{UpstreamRequestInfo, server_name_for_upstream};
 
 /// Resolves where a QUIC connection's target may be reached (scope-gated for UDP).
 pub type QuicResolveFn =
@@ -452,7 +452,9 @@ impl UpstreamQuic {
         resolve: &QuicResolveFn,
     ) -> Self {
         #[cfg(feature = "browser-fingerprint")]
-        if let Some(m) = crate::fingerprint::quic::mirror_for(conn_ctx, core.ssl_insecure) {
+        if core.mirror_ok(server_name)
+            && let Some(m) = crate::fingerprint::quic::mirror_for(conn_ctx, core.ssl_insecure())
+        {
             return Self {
                 resolve: Arc::clone(resolve),
                 server_name: server_name.to_owned(),
@@ -465,7 +467,7 @@ impl UpstreamQuic {
         Self {
             resolve: Arc::clone(resolve),
             server_name: server_name.to_owned(),
-            crypto: quic::rustls_client_crypto(core.ssl_insecure, vec![b"h3".to_vec()]),
+            crypto: upstream_quic_crypto(core, server_name),
             transport: Arc::new(quinn::TransportConfig::default()),
             endpoint: quinn::EndpointConfig::default(),
             dcid_len: None,
@@ -659,8 +661,8 @@ async fn tcp_upstream_tls(
     };
     #[cfg(feature = "browser-fingerprint")]
     let mirrored = match crate::fingerprint::quic::tcp_mirror_spec(conn_ctx) {
-        Some(spec) => {
-            match crate::fingerprint::tls::connect(tcp, &spec, &host, &alpn, core.ssl_insecure)
+        Some(spec) if core.mirror_ok(authority) => {
+            match crate::fingerprint::tls::connect(tcp, &spec, &host, &alpn, core.ssl_insecure())
                 .await
             {
                 Ok(tls) => {
@@ -673,14 +675,14 @@ async fn tcp_upstream_tls(
                 }
             }
         }
-        None => Err(tcp),
+        _ => Err(tcp),
     };
     #[cfg(not(feature = "browser-fingerprint"))]
     let mirrored: Result<_, crate::upstream::BoxUpstreamIo> = Err(tcp);
     let (io, negotiated): (crate::upstream::BoxUpstreamIo, Option<Vec<u8>>) = match mirrored {
         Ok(pair) => pair,
         Err(tcp) => {
-            let cfg = build_upstream_tls_config(core.ssl_insecure, alpn)?;
+            let cfg = core.upstream_tls_config(authority, alpn)?;
             let name = server_name_for_upstream(sni, &host)?;
             let tls = TlsConnector::from(Arc::new(cfg))
                 .connect(name, tcp)
@@ -694,4 +696,21 @@ async fn tcp_upstream_tls(
         addon.tls_established_server(conn_ctx);
     }
     Ok((io, negotiated))
+}
+
+/// QUIC client crypto for an upstream H3 connection to `server_name`: the upstream TLS policy
+/// (verification, extra CAs, client certificate), else plain rustls.
+fn upstream_quic_crypto(
+    core: &ProxyCore,
+    server_name: &str,
+) -> Arc<dyn quinn::crypto::ClientConfig> {
+    let alpn = vec![b"h3".to_vec()];
+    core.tls_policy()
+        .client_config_tls13(server_name, alpn.clone())
+        .ok()
+        .and_then(|cfg| quinn::crypto::rustls::QuicClientConfig::try_from(cfg).ok())
+        .map_or_else(
+            || quic::rustls_client_crypto(core.ssl_insecure(), alpn),
+            |c| Arc::new(c) as Arc<dyn quinn::crypto::ClientConfig>,
+        )
 }

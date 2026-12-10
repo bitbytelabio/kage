@@ -19,13 +19,14 @@ mod fingerprint;
 mod flow;
 mod forward;
 mod quic;
+mod reverse;
 mod sse;
 mod upstream;
 mod websocket;
 
 pub use addon::{Addon, BodyStream};
 pub use altsvc::UpstreamH3;
-pub use breakpoint::{Breakpoint, BreakpointFuture, Verdict};
+pub use breakpoint::{Breakpoint, BreakpointFuture, Verdict, WsFrame};
 pub use ca::{CA_CERT_FILE, CA_KEY_FILE, SelfSignCa};
 pub use connection::{ClientConn, ConnContext, ServerConn};
 pub use detect::{
@@ -49,12 +50,14 @@ pub use fingerprint::public::{
 };
 pub use flow::{
     Flow, FlowDone, FlowRequest, FlowResponse, Headers, RawRequestInfo, SseData, SseEvent,
-    WebSocketData, WebSocketMessage,
+    WebSocketData, WebSocketMessage, WsInject,
 };
 pub use quic::{QUIC_HELLO_TIMEOUT, QuicClientIo, QuicOutcome, QuicResolveFn};
+pub use reverse::ReverseTarget;
 pub use sse::{MAX_SSE_BUFFER, SseParser, parse_sse_event};
 pub use upstream::{
-    BoxUpstreamIo, PrefixedStream, UpstreamIo, UpstreamProxyFn, UpstreamRequestInfo,
-    build_upstream_tls_config, dial_http_connect_upstream, dial_socks5_upstream, dial_upstream,
+    BoxUpstreamIo, ClientCertRule, PrefixedStream, UpstreamIo, UpstreamProxyFn,
+    UpstreamRequestInfo, UpstreamTlsPolicy, build_upstream_tls_config, dial_http_connect_upstream,
+    dial_socks4_upstream, dial_socks5_upstream, dial_upstream, load_ca_bundle, load_client_cert,
     server_name_for_upstream,
 };

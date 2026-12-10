@@ -11,7 +11,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
-use kage_engine::{Breakpoint, BreakpointFuture, Flow, Headers, Verdict};
+use kage_engine::{Breakpoint, BreakpointFuture, Flow, Headers, Verdict, WsFrame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -35,7 +35,10 @@ pub struct InterceptConfig {
     pub sources: BTreeSet<String>,
     /// Also hold responses of the selected sources.
     pub responses: bool,
-    /// Seconds after which a held item is forwarded unchanged; `0` waits forever.
+    /// Also hold WebSocket messages of the selected sources.
+    pub websocket: bool,
+    /// Seconds after which a held item is forwarded unchanged; `0` waits forever. A hold
+    /// filter (see [`Intercept::set_hold_filter`]) decides per item instead.
     pub timeout_secs: u64,
 }
 
@@ -44,6 +47,7 @@ impl Default for InterceptConfig {
         Self {
             sources: BTreeSet::new(),
             responses: false,
+            websocket: false,
             timeout_secs: 120,
         }
     }
@@ -54,6 +58,8 @@ impl Default for InterceptConfig {
 pub enum InterceptPhase {
     Request,
     Response,
+    /// A WebSocket message.
+    Ws,
 }
 
 /// A held request or response as shown to the operator.
@@ -74,10 +80,16 @@ pub struct InterceptItem {
     pub body: String,
     /// Whether `body` is base64 because the bytes are not UTF-8.
     pub body_base64: bool,
+    /// WebSocket messages: `c2s` or `s2c`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub direction: String,
+    /// WebSocket messages: a binary message.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub binary: bool,
 }
 
 /// Operator changes applied when forwarding; `None` fields stay unchanged. `method` and `url`
-/// apply to requests, `status` to responses.
+/// apply to requests, `status` to responses; a WebSocket message takes `body` only.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct InterceptEdit {
     pub method: Option<String>,
@@ -115,6 +127,8 @@ pub enum InterceptError {
     BadHeader(String),
     #[error("status must be between 100 and 999")]
     BadStatus,
+    #[error("a WebSocket message takes a body edit only")]
+    WsEdit,
 }
 
 /// A validated [`InterceptEdit`].
@@ -194,8 +208,16 @@ impl Edit {
         })
     }
 
+    fn is_body_only(&self) -> bool {
+        self.method.is_none()
+            && self.url.is_none()
+            && self.status.is_none()
+            && self.headers.is_none()
+    }
+
     fn apply(self, flow: &mut Flow, phase: InterceptPhase) {
         match phase {
+            InterceptPhase::Ws => {}
             InterceptPhase::Request => {
                 let r = &mut flow.request;
                 if let Some(m) = self.method {
@@ -276,7 +298,12 @@ struct State {
 
 impl State {
     fn selects(&self, tag: &str, phase: InterceptPhase) -> bool {
-        self.cfg.sources.contains(tag) && (phase == InterceptPhase::Request || self.cfg.responses)
+        self.cfg.sources.contains(tag)
+            && match phase {
+                InterceptPhase::Request => true,
+                InterceptPhase::Response => self.cfg.responses,
+                InterceptPhase::Ws => self.cfg.websocket,
+            }
     }
 
     fn prune_seen(&mut self) {
@@ -292,12 +319,25 @@ pub struct Intercept {
     tags: TagMap,
     /// Called with every newly held item (outside the state lock).
     on_hold: Mutex<Option<HoldHook>>,
-    /// Further narrows what selected sources hold: `(tag, url) -> hold?`.
+    /// Further narrows what selected sources hold and for how long.
     filter: Mutex<Option<HoldFilter>>,
 }
 
-/// Decides per flow whether a selected source's flow is held: `(tag, url) -> hold?`.
-pub type HoldFilter = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// What a [`HoldFilter`] decides on.
+pub struct HoldCtx<'a> {
+    /// The traffic source.
+    pub tag: &'a str,
+    pub phase: InterceptPhase,
+    /// The flow; its response is set in the response phase, and it is the handshake of a
+    /// WebSocket message.
+    pub flow: &'a Flow,
+    /// The WebSocket message ([`InterceptPhase::Ws`]).
+    pub ws: Option<&'a WsFrame>,
+}
+
+/// Decides per item of a selected source whether it is held: `None` forwards it at once,
+/// `Some(secs)` holds it for `secs` (`0` = until released).
+pub type HoldFilter = Arc<dyn Fn(&HoldCtx<'_>) -> Option<u64> + Send + Sync>;
 
 /// Notified of every newly held item (see [`Intercept::set_on_hold`]).
 pub type HoldHook = Arc<dyn Fn(&InterceptItem) + Send + Sync>;
@@ -389,6 +429,16 @@ impl Intercept {
     /// held.
     pub fn forward(&self, id: u64, edit: Option<InterceptEdit>) -> Result<(), InterceptError> {
         let edit = edit.map(Edit::parse).transpose()?;
+        if let Some(e) = &edit
+            && !e.is_body_only()
+            && self
+                .lock()
+                .held
+                .get(&id)
+                .is_some_and(|h| h.item.phase == InterceptPhase::Ws)
+        {
+            return Err(InterceptError::WsEdit);
+        }
         self.release(id, Decision::Forward(edit))
     }
 
@@ -425,13 +475,13 @@ impl Intercept {
             .unwrap_or_default()
     }
 
-    async fn hold(&self, flow: &mut Flow, phase: InterceptPhase) -> Verdict {
-        let tag = self.tag_of(flow);
-        {
+    /// Notes `tag` as seen and decides whether an item of it is held, and for how long.
+    fn admit(&self, ctx: &HoldCtx<'_>) -> Option<u64> {
+        let default_timeout = {
             let mut st = self.lock();
             if st.seen.len() >= SEEN_PRUNE_AT {
                 st.prune_seen();
-                if st.seen.len() >= SEEN_PRUNE_AT && !st.seen.contains_key(&tag) {
+                if st.seen.len() >= SEEN_PRUNE_AT && !st.seen.contains_key(ctx.tag) {
                     // Evict oldest entry so adversarial unique tags cannot grow `seen` unboundedly.
                     if let Some(oldest) = st
                         .seen
@@ -443,21 +493,85 @@ impl Intercept {
                     }
                 }
             }
-            st.seen.insert(tag.clone(), Utc::now());
-            if !st.selects(&tag, phase) {
-                return Verdict::Forward;
+            st.seen.insert(ctx.tag.to_owned(), Utc::now());
+            if !st.selects(ctx.tag, ctx.phase) {
+                return None;
             }
-        }
+            st.cfg.timeout_secs
+        };
         let filter = self
             .filter
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(f) = filter
-            && !f(&tag, &flow.request.url.to_string())
-        {
-            return Verdict::Forward;
+        match filter {
+            Some(f) => f(ctx),
+            None => Some(default_timeout),
         }
+    }
+
+    /// Queues an item built by `item(id)` unless the config stopped selecting it meanwhile, and
+    /// tells the hold hook.
+    fn park(
+        &self,
+        tag: &str,
+        phase: InterceptPhase,
+        item: impl FnOnce(u64) -> InterceptItem,
+    ) -> Option<(u64, oneshot::Receiver<Decision>)> {
+        let (tx, rx) = oneshot::channel();
+        let mut st = self.lock();
+        // The config may have changed while deciding.
+        if !st.selects(tag, phase) {
+            return None;
+        }
+        let id = st.next_id;
+        st.next_id += 1;
+        let item = item(id);
+        let notify = item.clone();
+        st.held.insert(id, Held { item, tx });
+        drop(st);
+        let hook = self
+            .on_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(h) = hook {
+            h(&notify);
+        }
+        Some((id, rx))
+    }
+
+    /// Waits for the operator's decision on item `id`; `None` when it timed out or was
+    /// abandoned (forward unchanged).
+    async fn decision(
+        &self,
+        id: u64,
+        rx: oneshot::Receiver<Decision>,
+        timeout_secs: u64,
+    ) -> Option<Decision> {
+        // Removes the item when the flow is abandoned (client disconnect) or times out.
+        let _guard = HeldGuard { ic: self, id };
+        if timeout_secs > 0 {
+            tokio::time::timeout(Duration::from_secs(timeout_secs), rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            rx.await.ok()
+        }
+    }
+
+    async fn hold(&self, flow: &mut Flow, phase: InterceptPhase) -> Verdict {
+        let tag = self.tag_of(flow);
+        let ctx = HoldCtx {
+            tag: &tag,
+            phase,
+            flow,
+            ws: None,
+        };
+        let Some(timeout_secs) = self.admit(&ctx).map(|t| t.min(MAX_TIMEOUT_SECS)) else {
+            return Verdict::Forward;
+        };
         // The operator edits plaintext; a flow forwarded unchanged gets its encoded body back.
         let mut encoded: Option<Encoded> = None;
         if phase == InterceptPhase::Response
@@ -473,48 +587,54 @@ impl Intercept {
             r.header.del("Content-Encoding");
             encoded = Some(Encoded { body, encoding });
         }
-        let (tx, rx) = oneshot::channel();
-        let (id, timeout_secs) = {
-            let mut st = self.lock();
-            // The config may have changed while decoding.
-            if !st.selects(&tag, phase) {
-                restore_encoding(flow, encoded);
-                return Verdict::Forward;
-            }
-            let id = st.next_id;
-            st.next_id += 1;
-            let timeout_secs = st.cfg.timeout_secs;
-            let item = new_item(id, tag, phase, flow, timeout_secs);
-            let notify = item.clone();
-            st.held.insert(id, Held { item, tx });
-            drop(st);
-            let hook = self
-                .on_hold
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(h) = hook {
-                h(&notify);
-            }
-            (id, timeout_secs)
+        let parked = self.park(&tag, phase, |id| {
+            new_item(id, tag.clone(), phase, flow, timeout_secs)
+        });
+        let Some((id, rx)) = parked else {
+            restore_encoding(flow, encoded);
+            return Verdict::Forward;
         };
-        // Removes the item when the flow is abandoned (client disconnect) or times out.
-        let _guard = HeldGuard { ic: self, id };
-        let decision = if timeout_secs > 0 {
-            tokio::time::timeout(Duration::from_secs(timeout_secs), rx)
-                .await
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            rx.await.ok()
-        };
-        match decision {
+        match self.decision(id, rx, timeout_secs).await {
             None | Some(Decision::Forward(None)) => {
                 restore_encoding(flow, encoded);
                 Verdict::Forward
             }
             Some(Decision::Forward(Some(edit))) => {
                 edit.apply(flow, phase);
+                Verdict::Forward
+            }
+            Some(Decision::Drop) => Verdict::Drop,
+        }
+    }
+
+    async fn hold_ws(&self, flow: &Flow, frame: &mut WsFrame) -> Verdict {
+        let tag = self.tag_of(flow);
+        let phase = InterceptPhase::Ws;
+        let ctx = HoldCtx {
+            tag: &tag,
+            phase,
+            flow,
+            ws: Some(frame),
+        };
+        let Some(timeout_secs) = self.admit(&ctx).map(|t| t.min(MAX_TIMEOUT_SECS)) else {
+            return Verdict::Forward;
+        };
+        let parked = self.park(&tag, phase, |id| {
+            let mut item = new_item(id, tag.clone(), phase, flow, timeout_secs);
+            item.direction = if frame.from_client { "c2s" } else { "s2c" }.to_owned();
+            item.binary = frame.binary;
+            (item.body, item.body_base64) = body_text(&frame.content);
+            item
+        });
+        let Some((id, rx)) = parked else {
+            return Verdict::Forward;
+        };
+        match self.decision(id, rx, timeout_secs).await {
+            None | Some(Decision::Forward(None)) => Verdict::Forward,
+            Some(Decision::Forward(Some(edit))) => {
+                if let Some(b) = edit.body {
+                    frame.content = b;
+                }
                 Verdict::Forward
             }
             Some(Decision::Drop) => Verdict::Drop,
@@ -570,6 +690,7 @@ fn new_item(
         .flatten();
     let req = &flow.request;
     let (status, headers, body) = match (phase, flow.response.as_ref()) {
+        (InterceptPhase::Ws, _) => (0, Vec::new(), &[][..]),
         (InterceptPhase::Response, Some(r)) => (
             r.status_code,
             header_pairs(&r.header, &[]),
@@ -581,22 +702,34 @@ fn new_item(
             req.body.as_slice(),
         ),
     };
-    let (body, body_base64) = match std::str::from_utf8(body) {
-        Ok(s) => (s.to_owned(), false),
-        Err(_) => (STANDARD.encode(body), true),
-    };
+    let (body, body_base64) = body_text(body);
+    let ws_connect = phase == InterceptPhase::Ws && req.method.eq_ignore_ascii_case("CONNECT");
     InterceptItem {
         id,
         tag,
         phase,
         created_at,
         deadline_at,
-        method: req.method.clone(),
-        url: req.url.to_string(),
+        method: if ws_connect {
+            "GET".to_owned()
+        } else {
+            req.method.clone()
+        },
+        url: item_url(flow, phase),
         status,
         headers,
         body,
         body_base64,
+        direction: String::new(),
+        binary: false,
+    }
+}
+
+/// A body as text: UTF-8 as is, else base64 (`true`).
+fn body_text(body: &[u8]) -> (String, bool) {
+    match std::str::from_utf8(body) {
+        Ok(s) => (s.to_owned(), false),
+        Err(_) => (STANDARD.encode(body), true),
     }
 }
 
@@ -623,4 +756,31 @@ impl Breakpoint for Intercept {
     fn response<'a>(&'a self, flow: &'a mut Flow) -> BreakpointFuture<'a> {
         Box::pin(self.hold(flow, InterceptPhase::Response))
     }
+
+    fn websocket_message<'a>(
+        &'a self,
+        flow: &'a Flow,
+        msg: &'a mut WsFrame,
+    ) -> BreakpointFuture<'a> {
+        Box::pin(self.hold_ws(flow, msg))
+    }
+}
+
+/// The URL of an intercepted item as recorded: a WebSocket message shows its `ws://` or
+/// `wss://` URL (a plain WebSocket inside `CONNECT` only knows its authority).
+pub fn item_url(flow: &Flow, phase: InterceptPhase) -> String {
+    let u = &flow.request.url;
+    if phase != InterceptPhase::Ws {
+        return u.to_string();
+    }
+    if flow.request.method.eq_ignore_ascii_case("CONNECT") {
+        return format!("ws://{}/", kage_engine::uri_host_port(u));
+    }
+    let scheme = match u.scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("wss") => "wss",
+        _ => "ws",
+    };
+    let authority = u.authority().map_or("", |a| a.as_str());
+    let pq = u.path_and_query().map_or("/", |p| p.as_str());
+    format!("{scheme}://{authority}{pq}")
 }

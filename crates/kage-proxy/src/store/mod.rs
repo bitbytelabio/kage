@@ -124,6 +124,10 @@ pub struct Traffic {
     pub(crate) sessions: Arc<kage_session::Registry>,
     /// The scope view (`set_scope`); `None` hides nothing.
     pub(crate) scope: ArcSwapOption<agent::ScopeState>,
+    /// Live WebSockets by recorded exchange id (see `ws_live`).
+    pub(crate) ws_live: Mutex<HashMap<String, crate::ws_live::LiveWs>>,
+    /// Operator network rules (passthrough lists, upstream routes).
+    pub(crate) net: RwLock<crate::net_rules::NetRules>,
 }
 
 /// Options of [`Traffic::open`].
@@ -258,15 +262,30 @@ impl Traffic {
             writer,
             sessions: Arc::new(kage_session::Registry::new()),
             scope: ArcSwapOption::empty(),
+            ws_live: Mutex::new(HashMap::new()),
+            net: RwLock::new(crate::net_rules::NetRules::default()),
         });
         traffic.writer.start(Arc::downgrade(&traffic), write_rx);
 
         // Wire upstream selector, passthrough fail-open rule, and recording addon.
         let t_up = Arc::downgrade(&traffic);
-        proxy.set_upstream_proxy(Arc::new(move |_| {
+        proxy.set_upstream_proxy(Arc::new(move |info| {
             let Some(t) = t_up.upgrade() else {
                 return Ok(None);
             };
+            let target = if info.url.scheme().is_some() {
+                info.url.to_string()
+            } else {
+                info.host.clone()
+            };
+            if let Some(route) = t
+                .net
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .route(&target)
+            {
+                return Ok(route);
+            }
             Ok(t.upstream.read().unwrap_or_else(|e| e.into_inner()).clone())
         }));
 
@@ -276,6 +295,10 @@ impl Traffic {
                 return true;
             };
             !t.tunneling(&host_only(&info.host))
+                && t.net
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mitm_allowed(&info.host)
         }));
 
         proxy.add_addon(Arc::new(Sink::new(Arc::downgrade(&traffic), pacer, tags)));
@@ -598,7 +621,8 @@ impl Traffic {
     }
 }
 
-/// Validates a global egress proxy URL (`http`, `https`, or `socks5`, non-empty host).
+/// Validates an egress proxy URL (`http`, `https`, `socks5`, `socks5h`, `socks4` or
+/// `socks4a`, non-empty host).
 pub fn validate_proxy_url(raw: &str) -> Result<url::Url> {
     let raw = raw.trim();
     let u = match url::Url::parse(raw) {
@@ -618,7 +642,7 @@ pub fn validate_proxy_url(raw: &str) -> Result<url::Url> {
         }
     };
     match u.scheme() {
-        "http" | "https" | "socks5" => {}
+        "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a" => {}
         other => {
             return Err(ProxyUrlError::UnsupportedScheme {
                 scheme: other.to_owned(),

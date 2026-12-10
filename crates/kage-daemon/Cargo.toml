@@ -35,6 +35,9 @@ rusqlite = { workspace = true, features = ["bundled"] }
 base64 = { workspace = true }
 kage-engine = { workspace = true }
 kage-proxy = { workspace = true }
+kage-http = { workspace = true }
+kage-hook = { workspace = true }
+kage-rewrite = { workspace = true }
 kage-rpc = { workspace = true }
 kage-scope = { workspace = true }
 kage-script = { workspace = true, features = ["engine"] }

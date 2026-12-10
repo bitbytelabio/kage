@@ -2426,6 +2426,7 @@ fn intercept_cfg(sources: &[&str], responses: bool, timeout_secs: u64) -> Interc
     InterceptConfig {
         sources: sources.iter().map(|s| (*s).to_owned()).collect(),
         responses,
+        websocket: false,
         timeout_secs,
     }
 }
@@ -4085,6 +4086,156 @@ async fn ws_message_hooks_rewrite_and_drop() {
     assert!(payloads.iter().any(|p| p == "pong"), "{payloads:?}");
     assert!(!payloads.iter().any(|p| p == "secret"), "{payloads:?}");
     assert!(!payloads.iter().any(|p| p == "ping"), "{payloads:?}");
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn ws_intercept_holds_edits_drops_and_injects() {
+    use futures_util::SinkExt;
+    use kage_proxy::{InterceptEdit, InterceptPhase};
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let tmp = TempDir::new("ws-intercept");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = ws_echo_origin().await;
+    tr.intercept().set_config(InterceptConfig {
+        sources: [String::new()].into_iter().collect(),
+        responses: false,
+        websocket: true,
+        timeout_secs: 30,
+    });
+
+    let proxy = tr.proxy_addr().trim_start_matches("http://").to_owned();
+    let mut tunnel = TcpStream::connect(&proxy).await.expect("connect proxy");
+    tunnel
+        .write_all(format!("CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n").as_bytes())
+        .await
+        .expect("write connect");
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tunnel.read(&mut chunk).await.expect("read connect");
+        assert!(n > 0, "proxy closed the CONNECT");
+        head.extend_from_slice(&chunk[..n]);
+    }
+    let (mut ws, _) = timeout(
+        TEST_TIMEOUT,
+        tokio_tungstenite::client_async(format!("ws://{origin}/chat"), tunnel),
+    )
+    .await
+    .expect("ws handshake timeout")
+    .expect("ws handshake");
+    let body_edit = |b: &str| InterceptEdit {
+        body: Some(b.to_owned()),
+        ..InterceptEdit::default()
+    };
+
+    // A client message is held, edited, echoed, and the echo is held too.
+    ws.send(WsMsg::Text("hello".into())).await.expect("send");
+    let held = wait_held(&tr, 1).await;
+    assert_eq!(held[0].phase, InterceptPhase::Ws);
+    assert_eq!(
+        (held[0].direction.as_str(), held[0].body.as_str()),
+        ("c2s", "hello")
+    );
+    assert!(held[0].url.starts_with("ws://"), "{}", held[0].url);
+    let no_method = InterceptEdit {
+        method: Some("POST".to_owned()),
+        ..InterceptEdit::default()
+    };
+    assert!(
+        tr.intercept().forward(held[0].id, Some(no_method)).is_err(),
+        "ws takes body edits only"
+    );
+    tr.intercept()
+        .forward(held[0].id, Some(body_edit("HELLO")))
+        .expect("forward edited");
+    let echo = wait_held(&tr, 1).await;
+    assert_eq!(
+        (echo[0].direction.as_str(), echo[0].body.as_str()),
+        ("s2c", "HELLO")
+    );
+    tr.intercept()
+        .forward(echo[0].id, None)
+        .expect("forward echo");
+    assert_eq!(ws_read_text(&mut ws).await, "HELLO");
+
+    // A dropped message never reaches the origin.
+    ws.send(WsMsg::Text("drop-me".into())).await.expect("send");
+    let held = wait_held(&tr, 1).await;
+    tr.intercept().drop_item(held[0].id).expect("drop");
+    ws.send(WsMsg::Text("next".into())).await.expect("send");
+    let held = wait_held(&tr, 1).await;
+    assert_eq!(held[0].body, "next");
+    tr.intercept().forward_all();
+    let echo = wait_held(&tr, 1).await;
+    tr.intercept()
+        .forward(echo[0].id, None)
+        .expect("forward echo");
+    assert_eq!(ws_read_text(&mut ws).await, "next");
+
+    // Injection: listed by exchange id, sent to either peer, never held itself.
+    let live = tr.websockets();
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(live[0].live);
+    let id = live[0].exchange_id.clone();
+    tr.ws_send(&id, false, false, b"to-client".to_vec())
+        .expect("inject to client");
+    assert_eq!(ws_read_text(&mut ws).await, "to-client");
+    tr.ws_send(&id, true, false, b"to-server".to_vec())
+        .expect("inject to server");
+    let echo = wait_held(&tr, 1).await;
+    assert_eq!(
+        (echo[0].direction.as_str(), echo[0].body.as_str()),
+        ("s2c", "to-server")
+    );
+    tr.intercept()
+        .forward(echo[0].id, None)
+        .expect("forward echo");
+    assert_eq!(ws_read_text(&mut ws).await, "to-server");
+    assert!(tr.ws_send("nope", true, false, Vec::new()).is_err());
+
+    tr.ws_close(&id).expect("close");
+    let closed = timeout(TEST_TIMEOUT, async {
+        use futures_util::StreamExt;
+        loop {
+            match ws.next().await {
+                Some(Ok(WsMsg::Close(_))) | None | Some(Err(_)) => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the client saw the close");
+
+    // Recorded: the edit and the injections, not the dropped message.
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    let payloads = loop {
+        let msgs = tr.stream_messages(&id, 0, 50).expect("stream messages").0;
+        let p: Vec<String> = msgs.into_iter().map(|m| m.payload).collect();
+        if p.iter().any(|x| x == "to-server") && p.iter().filter(|x| *x == "to-server").count() >= 2
+            || tokio::time::Instant::now() > deadline
+        {
+            break p;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(payloads.iter().any(|p| p == "HELLO"), "{payloads:?}");
+    assert!(payloads.iter().any(|p| p == "to-client"), "{payloads:?}");
+    assert!(
+        !payloads.iter().any(|p| p == "hello" || p == "drop-me"),
+        "{payloads:?}"
+    );
+    let gone = timeout(TEST_TIMEOUT, async {
+        while !tr.websockets().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(gone.is_ok(), "a closed WebSocket leaves the live list");
 
     origin_task.abort();
     proxy_task.abort();

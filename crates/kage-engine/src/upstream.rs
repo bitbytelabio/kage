@@ -194,35 +194,215 @@ pub fn build_upstream_tls_config(
     ssl_insecure: bool,
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<ClientConfig, ProxyError> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let builder = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| ProxyError::Tls(e.to_string()))?;
-
-    let mut cfg = if ssl_insecure {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerifier))
-            .with_no_client_auth()
+    let policy = if ssl_insecure {
+        UpstreamTlsPolicy::insecure()
     } else {
-        static NATIVE_ROOTS: std::sync::LazyLock<Arc<rustls::RootCertStore>> =
-            std::sync::LazyLock::new(|| {
-                let mut roots = rustls::RootCertStore::empty();
-                let native = rustls_native_certs::load_native_certs();
-                for cert in native.certs {
-                    let _ = roots.add(cert);
-                }
-                Arc::new(roots)
-            });
-        builder
-            .with_root_certificates(Arc::clone(&NATIVE_ROOTS))
-            .with_no_client_auth()
+        UpstreamTlsPolicy::new(true, Vec::new(), Vec::new())
     };
-    cfg.alpn_protocols = alpn_protocols;
-    if std::env::var_os("SSLKEYLOGFILE").is_some() {
-        cfg.key_log = Arc::new(rustls::KeyLogFile::new());
+    policy.client_config("", alpn_protocols)
+}
+
+static NATIVE_ROOTS: std::sync::LazyLock<Arc<rustls::RootCertStore>> =
+    std::sync::LazyLock::new(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            let _ = roots.add(cert);
+        }
+        Arc::new(roots)
+    });
+
+/// A client certificate presented to the upstream hosts a rule matches.
+#[derive(Clone)]
+pub struct ClientCertRule {
+    /// Host rule as the operator wrote it (`host`, `*.suffix`, `host:port`…).
+    pub rule: String,
+    /// Decides whether a `host:port` target matches.
+    pub matches: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    pub key: Arc<rustls::sign::CertifiedKey>,
+}
+
+impl std::fmt::Debug for ClientCertRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientCertRule")
+            .field("rule", &self.rule)
+            .finish()
     }
-    Ok(cfg)
+}
+
+/// How upstream TLS is set up: certificate verification (system roots plus extra CAs) and
+/// client certificates per host.
+#[derive(Clone, Debug)]
+pub struct UpstreamTlsPolicy {
+    verify: bool,
+    /// System roots plus the extra CAs; `None` without extra CAs.
+    roots: Option<Arc<rustls::RootCertStore>>,
+    client_certs: Vec<ClientCertRule>,
+}
+
+impl Default for UpstreamTlsPolicy {
+    fn default() -> Self {
+        Self::insecure()
+    }
+}
+
+impl UpstreamTlsPolicy {
+    /// Accepts any upstream certificate and presents none.
+    pub fn insecure() -> Self {
+        Self {
+            verify: false,
+            roots: None,
+            client_certs: Vec::new(),
+        }
+    }
+
+    /// `verify`: check upstream certificates against the system roots and `extra_roots`.
+    /// `client_certs`: the first rule matching a target presents its certificate.
+    pub fn new(
+        verify: bool,
+        extra_roots: Vec<CertificateDer<'static>>,
+        client_certs: Vec<ClientCertRule>,
+    ) -> Self {
+        let roots = (!extra_roots.is_empty()).then(|| {
+            let mut store = (*NATIVE_ROOTS).as_ref().clone();
+            for c in extra_roots {
+                let _ = store.add(c);
+            }
+            Arc::new(store)
+        });
+        Self {
+            verify,
+            roots,
+            client_certs,
+        }
+    }
+
+    /// Whether upstream certificates are verified.
+    pub fn verifies(&self) -> bool {
+        self.verify
+    }
+
+    /// This policy with verification forced on when `verify` is set (a caller asking for it).
+    #[must_use]
+    pub fn or_verify(&self, verify: bool) -> Self {
+        let mut p = self.clone();
+        p.verify |= verify;
+        p
+    }
+
+    /// The client certificate for `target` (`host:port` or `host`).
+    pub fn client_cert(&self, target: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.client_certs
+            .iter()
+            .find(|r| (r.matches)(target))
+            .map(|r| Arc::clone(&r.key))
+    }
+
+    /// A rustls config for `target` (`host:port`; empty: no client certificate).
+    pub fn client_config(
+        &self,
+        target: &str,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<ClientConfig, ProxyError> {
+        self.config_with(target, alpn_protocols, rustls::DEFAULT_VERSIONS)
+    }
+
+    /// As [`Self::client_config`], TLS 1.3 only (QUIC).
+    pub fn client_config_tls13(
+        &self,
+        target: &str,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<ClientConfig, ProxyError> {
+        self.config_with(target, alpn_protocols, &[&rustls::version::TLS13])
+    }
+
+    fn config_with(
+        &self,
+        target: &str,
+        alpn_protocols: Vec<Vec<u8>>,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Result<ClientConfig, ProxyError> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .map_err(|e| ProxyError::Tls(e.to_string()))?;
+        let builder = if self.verify {
+            builder.with_root_certificates(Arc::clone(self.roots.as_ref().unwrap_or(&NATIVE_ROOTS)))
+        } else {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertificateVerifier))
+        };
+        let mut cfg = match (!target.is_empty())
+            .then(|| self.client_cert(target))
+            .flatten()
+        {
+            Some(key) => builder.with_client_cert_resolver(Arc::new(FixedClientCert(key))),
+            None => builder.with_no_client_auth(),
+        };
+        cfg.alpn_protocols = alpn_protocols;
+        if std::env::var_os("SSLKEYLOGFILE").is_some() {
+            cfg.key_log = Arc::new(rustls::KeyLogFile::new());
+        }
+        Ok(cfg)
+    }
+}
+
+#[derive(Debug)]
+struct FixedClientCert(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::client::ResolvesClientCert for FixedClientCert {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// Loads a client certificate from PEM: the certificate chain (leaf first) and its private
+/// key (PKCS#8, PKCS#1 or SEC1), from one file or two.
+pub fn load_client_cert(
+    cert_pem: &[u8],
+    key_pem: Option<&[u8]>,
+) -> Result<Arc<rustls::sign::CertifiedKey>, ProxyError> {
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::pki_types::pem::PemObject;
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<Result<_, _>>()
+        .map_err(|e| ProxyError::Tls(format!("client certificate PEM: {e}")))?;
+    if chain.is_empty() {
+        return Err(ProxyError::Tls(
+            "no CERTIFICATE block in the client certificate".to_owned(),
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem.unwrap_or(cert_pem))
+        .map_err(|e| ProxyError::Tls(format!("client key PEM: {e}")))?;
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
+        .map_err(|e| ProxyError::Tls(format!("client key: {e}")))?;
+    let ck = rustls::sign::CertifiedKey::new(chain, signer);
+    ck.keys_match()
+        .map_err(|e| ProxyError::Tls(format!("client certificate and key do not match: {e}")))?;
+    Ok(Arc::new(ck))
+}
+
+/// Loads every certificate of a PEM bundle (extra trust anchors).
+pub fn load_ca_bundle(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, ProxyError> {
+    use rustls::pki_types::pem::PemObject;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<_, _>>()
+        .map_err(|e| ProxyError::Tls(format!("CA PEM: {e}")))?;
+    if certs.is_empty() {
+        return Err(ProxyError::Tls(
+            "no CERTIFICATE block in the CA bundle".to_owned(),
+        ));
+    }
+    Ok(certs)
 }
 
 /// Builds a `ServerName` for upstream TLS from SNI or target host (IP literals send no SNI).
@@ -245,7 +425,8 @@ pub fn server_name_for_upstream(
     )))
 }
 
-/// Dials `target_addr` (`host:port`) directly or through `proxy_url` (`http://`, `https://`, `socks5://`).
+/// Dials `target_addr` (`host:port`) directly or through `proxy_url` (`http://`, `https://`,
+/// `socks5://`, `socks5h://`, `socks4://`, `socks4a://`).
 pub async fn dial_upstream(
     proxy_url: Option<&url::Url>,
     target_addr: &str,
@@ -260,7 +441,10 @@ pub async fn dial_upstream(
     };
 
     match proxy.scheme() {
-        "socks5" => dial_socks5_upstream(proxy, target_addr).await,
+        // Domain names always go to the proxy unresolved, so `socks5` and `socks5h` match.
+        "socks5" | "socks5h" => dial_socks5_upstream(proxy, target_addr).await,
+        "socks4" => dial_socks4_upstream(proxy, target_addr, false).await,
+        "socks4a" => dial_socks4_upstream(proxy, target_addr, true).await,
         "http" | "https" => dial_http_connect_upstream(proxy, target_addr, ssl_insecure).await,
         other => Err(ProxyError::UpstreamDial(format!(
             "unsupported proxy scheme {other:?}"
@@ -600,4 +784,172 @@ pub async fn dial_http_connect_upstream(
     tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, handshake)
         .await
         .map_err(|_| ProxyError::UpstreamDial("context deadline exceeded".to_owned()))?
+}
+
+/// SOCKS4 client. `remote_dns` (SOCKS4a) sends the host name for the proxy to resolve;
+/// otherwise the name is resolved here and must give an IPv4 address. The URL's user name is
+/// sent as the SOCKS4 user id.
+pub async fn dial_socks4_upstream(
+    proxy_url: &url::Url,
+    target_addr: &str,
+    remote_dns: bool,
+) -> Result<BoxUpstreamIo, ProxyError> {
+    tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        dial_socks4_inner(proxy_url, target_addr, remote_dns),
+    )
+    .await
+    .map_err(|_| ProxyError::UpstreamDial("context deadline exceeded".to_owned()))?
+}
+
+async fn dial_socks4_inner(
+    proxy_url: &url::Url,
+    target_addr: &str,
+    remote_dns: bool,
+) -> Result<BoxUpstreamIo, ProxyError> {
+    let (host, port_opt) = split_host_port(target_addr);
+    let port: u16 = port_opt
+        .and_then(|p| p.parse().ok())
+        .ok_or_else(|| ProxyError::UpstreamDial(format!("invalid target port in {target_addr}")))?;
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    let user: Vec<u8> = percent_decode_str(proxy_url.username()).collect();
+    if user.contains(&0) {
+        return Err(ProxyError::UpstreamDial(
+            "socks4 user id contains NUL".to_owned(),
+        ));
+    }
+    let mut req = vec![0x04, 0x01];
+    req.extend_from_slice(&port.to_be_bytes());
+    let literal = host.parse::<IpAddr>().ok();
+    let mut trailer = Vec::new();
+    match literal {
+        Some(IpAddr::V4(v4)) => req.extend_from_slice(&v4.octets()),
+        Some(IpAddr::V6(_)) => {
+            return Err(ProxyError::UpstreamDial(
+                "socks4 cannot reach IPv6 targets".to_owned(),
+            ));
+        }
+        None if remote_dns => {
+            if host.is_empty() || host.len() > 255 || host.as_bytes().contains(&0) {
+                return Err(ProxyError::UpstreamDial(format!(
+                    "socks4a invalid host {host:?}"
+                )));
+            }
+            req.extend_from_slice(&[0, 0, 0, 1]);
+            trailer.extend_from_slice(host.as_bytes());
+            trailer.push(0);
+        }
+        None => {
+            let v4 = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|e| ProxyError::UpstreamDial(format!("socks4 resolve {host}: {e}")))?
+                .find_map(|a| match a.ip() {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                })
+                .ok_or_else(|| {
+                    ProxyError::UpstreamDial(format!("socks4: {host} has no IPv4 address"))
+                })?;
+            req.extend_from_slice(&v4.octets());
+        }
+    }
+    req.extend_from_slice(&user);
+    req.push(0);
+    req.extend_from_slice(&trailer);
+
+    let proxy_addr = url_addr(proxy_url);
+    let mut conn = TcpStream::connect(&proxy_addr)
+        .await
+        .map_err(|e| ProxyError::UpstreamDial(format!("socks4 dial {proxy_addr}: {e}")))?;
+    conn.write_all(&req)
+        .await
+        .map_err(|e| ProxyError::UpstreamDial(format!("socks4 request write: {e}")))?;
+    let mut reply = [0u8; 8];
+    conn.read_exact(&mut reply)
+        .await
+        .map_err(|e| ProxyError::UpstreamDial(format!("socks4 reply read: {e}")))?;
+    if reply[0] != 0x00 || reply[1] != 0x5a {
+        return Err(ProxyError::UpstreamDial(format!(
+            "socks4 connect rejected with code {:#x}",
+            reply[1]
+        )));
+    }
+    Ok(Box::new(conn))
+}
+
+#[cfg(test)]
+mod socks4_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// A one-shot SOCKS4 server: returns the request it read and grants it, then echoes.
+    async fn serve_once(ln: TcpListener) -> Vec<u8> {
+        let (mut s, _) = ln.accept().await.expect("accept");
+        let mut buf = vec![0u8; 512];
+        let mut got = Vec::new();
+        // VN CD PORT IP, then NUL-terminated user id (and host for 4a).
+        loop {
+            let n = s.read(&mut buf).await.expect("read");
+            got.extend_from_slice(&buf[..n]);
+            let nuls = got.iter().skip(8).filter(|b| **b == 0).count();
+            let want = if got.get(4..7) == Some(&[0, 0, 0]) && got.get(7) != Some(&0) {
+                2
+            } else {
+                1
+            };
+            if n == 0 || nuls >= want {
+                break;
+            }
+        }
+        s.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0])
+            .await
+            .expect("reply");
+        let n = s.read(&mut buf).await.expect("read payload");
+        s.write_all(&buf[..n]).await.expect("echo");
+        got
+    }
+
+    #[tokio::test]
+    async fn socks4_and_4a_requests() {
+        let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = ln.local_addr().expect("addr");
+        let srv = tokio::spawn(serve_once(ln));
+        let proxy = url::Url::parse(&format!("socks4://bob@{addr}")).expect("url");
+        let mut c = dial_upstream(Some(&proxy), "10.1.2.3:8080", true)
+            .await
+            .expect("dial");
+        c.write_all(b"hi").await.expect("write");
+        let mut echo = [0u8; 2];
+        c.read_exact(&mut echo).await.expect("echo");
+        assert_eq!(&echo, b"hi");
+        let req = srv.await.expect("server");
+        assert_eq!(
+            req,
+            [&[4u8, 1, 0x1f, 0x90, 10, 1, 2, 3][..], b"bob\0"].concat()
+        );
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = ln.local_addr().expect("addr");
+        let srv = tokio::spawn(serve_once(ln));
+        let proxy = url::Url::parse(&format!("socks4a://{addr}")).expect("url");
+        let mut c = dial_upstream(Some(&proxy), "example.test:443", true)
+            .await
+            .expect("dial 4a");
+        c.write_all(b"ok").await.expect("write");
+        let mut echo = [0u8; 2];
+        c.read_exact(&mut echo).await.expect("echo");
+        let req = srv.await.expect("server");
+        assert_eq!(
+            req,
+            [&[4u8, 1, 1, 0xbb, 0, 0, 0, 1, 0][..], b"example.test\0"].concat()
+        );
+
+        let v4_only = url::Url::parse("socks4://127.0.0.1:1").expect("url");
+        assert!(
+            dial_upstream(Some(&v4_only), "[::1]:443", true)
+                .await
+                .is_err(),
+            "SOCKS4 has no IPv6 address type"
+        );
+    }
 }

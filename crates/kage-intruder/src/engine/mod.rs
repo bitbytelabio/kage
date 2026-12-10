@@ -383,6 +383,7 @@ impl EngineCore {
         rt: Handle,
         log: Log,
         resolve: Option<Resolve>,
+        tls_policy: Option<&kage_engine::UpstreamTlsPolicy>,
     ) -> Result<EngineCore, String> {
         let tls = match (cfg.endpoint.scheme, cfg.kind) {
             (Scheme::Http, EngineKind::Http3) => {
@@ -394,9 +395,16 @@ impl EngineCore {
                     EngineKind::Threaded => b"http/1.1".to_vec(),
                     EngineKind::Http2 | EngineKind::Http3 => b"h2".to_vec(),
                 };
-                let mut tls =
-                    kage_engine::build_upstream_tls_config(!cfg.verify_certificates, vec![alpn])
-                        .map_err(|e| format!("request_engine: TLS setup: {e}"))?;
+                let target = format!("{}:{}", cfg.endpoint.host, cfg.endpoint.port);
+                let mut tls = match tls_policy {
+                    Some(p) => p
+                        .or_verify(cfg.verify_certificates)
+                        .client_config(&target, vec![alpn]),
+                    None => {
+                        kage_engine::build_upstream_tls_config(!cfg.verify_certificates, vec![alpn])
+                    }
+                }
+                .map_err(|e| format!("request_engine: TLS setup: {e}"))?;
                 if !cfg.resume_ssl {
                     tls.resumption = rustls::client::Resumption::disabled();
                 }

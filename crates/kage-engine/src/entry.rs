@@ -12,7 +12,7 @@ use http::uri::Authority;
 use http::{Method, Request, Response, StatusCode, Uri};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -124,7 +124,12 @@ impl Proxy {
         };
         let core = Arc::new(ProxyCore {
             ca,
-            ssl_insecure: opts.ssl_insecure,
+            tls: std::sync::RwLock::new(Arc::new(if opts.ssl_insecure {
+                crate::upstream::UpstreamTlsPolicy::insecure()
+            } else {
+                crate::upstream::UpstreamTlsPolicy::new(true, Vec::new(), Vec::new())
+            })),
+            invisible: std::sync::atomic::AtomicBool::new(false),
             stream_large_bodies: opts.stream_large_bodies,
             addons: std::sync::RwLock::new(Vec::new()),
             should_intercept: std::sync::RwLock::new(None),
@@ -180,6 +185,22 @@ impl Proxy {
             .unwrap_or_else(|e| e.into_inner()) = Some(func);
     }
 
+    /// Replaces the upstream TLS policy (verification, extra CAs, client certificates); new
+    /// upstream connections use it.
+    pub fn set_upstream_tls(&self, policy: crate::upstream::UpstreamTlsPolicy) {
+        *self.core.tls.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(policy);
+    }
+
+    /// The upstream TLS policy in force.
+    pub fn upstream_tls(&self) -> Arc<crate::upstream::UpstreamTlsPolicy> {
+        self.core.tls_policy()
+    }
+
+    /// Turns invisible proxying on the main port on or off (see [`ProxyOptions`]).
+    pub fn set_invisible(&self, on: bool) {
+        self.core.invisible.store(on, Ordering::Relaxed);
+    }
+
     /// Sets when HTTP/1 and HTTP/2 clients' requests go upstream over HTTP/3.
     pub fn set_upstream_h3(&self, policy: crate::UpstreamH3) {
         *self
@@ -197,6 +218,10 @@ impl Proxy {
     /// Returns the bound listener address once started.
     pub fn bound_addr(&self) -> Option<SocketAddr> {
         *self.bound_addr.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn shutdown_rx(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
     }
 
     /// Signals the accept loop to stop (used in tests and clean shutdown).
@@ -293,100 +318,81 @@ impl Proxy {
     where
         C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        let core = Arc::clone(&self.core);
-        let client_conn = Arc::new(ClientConn::new(remote));
-        let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
-        let _ = conn_ctx.tunnel_dial.set(TunnelDial(dial));
-        let connect_url = authority_uri(&authority);
-        let intercept = core.should_intercept(&InterceptRequestInfo {
-            method: "CONNECT".to_owned(),
-            host: authority.clone(),
-            url: connect_url.clone(),
-        });
-        conn_ctx.intercept.store(intercept, Ordering::Relaxed);
-        let mut client = client;
-        if !intercept {
-            return TunnelOutcome::Opaque {
-                client: PrefixedStream::new(Vec::new(), client),
-                upstream,
-            };
-        }
+        serve_tunnel_core(
+            Arc::clone(&self.core),
+            client,
+            remote,
+            authority,
+            connect_headers,
+            upstream,
+            dial,
+        )
+        .await
+    }
+}
 
-        let mut initial = Vec::with_capacity(4096);
-        let mut tmp = [0u8; 4096];
-        let peek_until = tokio::time::Instant::now() + TUNNEL_PEEK_TIMEOUT;
-        while initial.len() < 3 {
-            match tokio::time::timeout_at(peek_until, client.read(&mut tmp)).await {
-                Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
-                _ => {
-                    return TunnelOutcome::Opaque {
-                        client: PrefixedStream::new(initial, client),
-                        upstream,
-                    };
-                }
+/// [`Proxy::serve_tunnel`] on the shared proxy state.
+pub(crate) async fn serve_tunnel_core<C>(
+    core: Arc<ProxyCore>,
+    client: C,
+    remote: Option<SocketAddr>,
+    authority: String,
+    connect_headers: Headers,
+    upstream: BoxUpstreamIo,
+    dial: TunnelDialFn,
+) -> TunnelOutcome<C>
+where
+    C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let client_conn = Arc::new(ClientConn::new(remote));
+    let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
+    let _ = conn_ctx.tunnel_dial.set(TunnelDial(dial));
+    let connect_url = authority_uri(&authority);
+    let intercept = core.should_intercept(&InterceptRequestInfo {
+        method: "CONNECT".to_owned(),
+        host: authority.clone(),
+        url: connect_url.clone(),
+    });
+    conn_ctx.intercept.store(intercept, Ordering::Relaxed);
+    let mut client = client;
+    if !intercept {
+        return TunnelOutcome::Opaque {
+            client: PrefixedStream::new(Vec::new(), client),
+            upstream,
+        };
+    }
+
+    let mut initial = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let peek_until = tokio::time::Instant::now() + TUNNEL_PEEK_TIMEOUT;
+    while initial.len() < 3 {
+        match tokio::time::timeout_at(peek_until, client.read(&mut tmp)).await {
+            Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+            _ => {
+                return TunnelOutcome::Opaque {
+                    client: PrefixedStream::new(initial, client),
+                    upstream,
+                };
             }
         }
-        // If client sent only the start of a method name (e.g. "PROP" of "PROPFIND"), read briefly
-        // until a non-uppercase byte arrives before checking `looks_like_http1`.
-        while !is_tls(&initial) && initial.len() <= 16 && initial.iter().all(u8::is_ascii_uppercase)
+    }
+    // If client sent only the start of a method name (e.g. "PROP" of "PROPFIND"), read briefly
+    // until a non-uppercase byte arrives before checking `looks_like_http1`.
+    while !is_tls(&initial) && initial.len() <= 16 && initial.iter().all(u8::is_ascii_uppercase) {
+        match tokio::time::timeout(std::time::Duration::from_millis(25), client.read(&mut tmp))
+            .await
         {
-            match tokio::time::timeout(std::time::Duration::from_millis(25), client.read(&mut tmp))
-                .await
-            {
-                Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
-                _ => break,
-            }
+            Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+            _ => break,
         }
-        let server_conn = Arc::new(ServerConn::new(
-            authority.clone(),
-            upstream.local_addr_opt(),
-            upstream.peer_addr_opt(),
-        ));
+    }
+    let server_conn = Arc::new(ServerConn::new(
+        authority.clone(),
+        upstream.local_addr_opt(),
+        upstream.peer_addr_opt(),
+    ));
 
-        if is_tls(&initial) {
-            for addon in core.addons_snapshot() {
-                addon.client_connected(&client_conn);
-            }
-            let _disconnect_guard = ClientDisconnectGuard {
-                core: Arc::clone(&core),
-                client: client_conn,
-            };
-            run_connect_hooks(&core, &conn_ctx, &authority, connect_url, connect_headers).await;
-            conn_ctx.set_server_conn(server_conn);
-            for addon in core.addons_snapshot() {
-                addon.server_connected(&conn_ctx);
-            }
-            conn_ctx.client_conn.set_tls(true);
-            let target = UpstreamTarget {
-                proxy_url: None,
-                addr: authority.clone(),
-            };
-            let prefixed = PrefixedStream::new(initial, client);
-            handle_https_mitm(core, conn_ctx, authority, prefixed, upstream, target).await;
-            return TunnelOutcome::Handled;
-        }
-
-        if !looks_like_http1(&initial) {
-            return TunnelOutcome::Opaque {
-                client: PrefixedStream::new(initial, client),
-                upstream,
-            };
-        }
-        // A request head split across reads: wait briefly for its end before judging it.
-        while initial.len() < 16 * 1024 && crate::detect::find_header_end(&initial).is_none() {
-            match tokio::time::timeout(std::time::Duration::from_millis(50), client.read(&mut tmp))
-                .await
-            {
-                Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
-                _ => break,
-            }
-        }
-        if is_websocket_plain(&initial) || !is_http1_request_line(&initial) {
-            return TunnelOutcome::Opaque {
-                client: PrefixedStream::new(initial, client),
-                upstream,
-            };
-        }
+    if is_tls(&initial) {
         for addon in core.addons_snapshot() {
             addon.client_connected(&client_conn);
         }
@@ -395,93 +401,133 @@ impl Proxy {
             client: client_conn,
         };
         run_connect_hooks(&core, &conn_ctx, &authority, connect_url, connect_headers).await;
-
-        // Plain HTTP over the connection the front end dialed (and gated): a `Host` naming
-        // another server cannot redirect it.
-        let (sender, h1_conn) = match hyper::client::conn::http1::Builder::new()
-            .title_case_headers(true)
-            .preserve_header_case(true)
-            .handshake(TokioIo::new(upstream))
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                debug!("tunneled upstream h1 handshake failed: {err}");
-                return TunnelOutcome::Handled;
-            }
-        };
         conn_ctx.set_server_conn(server_conn);
         for addon in core.addons_snapshot() {
             addon.server_connected(&conn_ctx);
         }
-        spawn_upstream_conn(&core, &conn_ctx, h1_conn);
-        let redial_fn: Option<H1DialFn> = conn_ctx.tunnel_dial().map(|dial| {
-            let core_r = Arc::clone(&core);
-            let ctx_r = Arc::clone(&conn_ctx);
-            let auth_r = authority.clone();
-            let f: H1DialFn = Arc::new(move || {
-                let dial = Arc::clone(&dial);
-                let core_r = Arc::clone(&core_r);
-                let ctx_r = Arc::clone(&ctx_r);
-                let auth_r = auth_r.clone();
-                Box::pin(async move {
-                    let up = dial().await?;
-                    let sc = Arc::new(ServerConn::new(
-                        auth_r,
-                        up.local_addr_opt(),
-                        up.peer_addr_opt(),
-                    ));
-                    ctx_r.set_server_conn(sc);
-                    for addon in core_r.addons_snapshot() {
-                        addon.server_connected(&ctx_r);
-                    }
-                    let (sender, h1_conn) = hyper::client::conn::http1::Builder::new()
-                        .title_case_headers(true)
-                        .preserve_header_case(true)
-                        .handshake(TokioIo::new(up))
-                        .await
-                        .map_err(|e| {
-                            ProxyError::UpstreamDial(format!("tunneled h1 handshake: {e}"))
-                        })?;
-                    spawn_upstream_conn(&core_r, &ctx_r, h1_conn);
-                    Ok(sender)
-                })
-            });
-            f
-        });
-        let transport = UpstreamTransport::MitmH1(Arc::new(H1Upstream::new(sender, redial_fn)));
-        let service = service_fn(move |req: Request<Incoming>| {
-            let core = Arc::clone(&core);
-            let ctx = Arc::clone(&conn_ctx);
-            let transport = transport.clone();
-            let authority = authority.clone();
-            async move {
-                Ok::<Response<HttpBody>, Infallible>(
-                    forward_flow(
-                        core,
-                        ctx,
-                        transport,
-                        "http",
-                        &authority,
-                        req.map(RecvBody::Hyper),
-                    )
-                    .await,
-                )
-            }
-        });
-        let mut builder = hyper::server::conn::http1::Builder::new();
-        builder
-            .title_case_headers(true)
-            .preserve_header_case(true)
-            .keep_alive(true);
-        if let Err(err) = builder
-            .serve_connection(TokioIo::new(PrefixedStream::new(initial, client)), service)
+        conn_ctx.client_conn.set_tls(true);
+        let target = UpstreamTarget {
+            proxy_url: None,
+            addr: authority.clone(),
+        };
+        let prefixed = PrefixedStream::new(initial, client);
+        handle_https_mitm(core, conn_ctx, authority, prefixed, upstream, target).await;
+        return TunnelOutcome::Handled;
+    }
+
+    if !looks_like_http1(&initial) {
+        return TunnelOutcome::Opaque {
+            client: PrefixedStream::new(initial, client),
+            upstream,
+        };
+    }
+    // A request head split across reads: wait briefly for its end before judging it.
+    while initial.len() < 16 * 1024 && crate::detect::find_header_end(&initial).is_none() {
+        match tokio::time::timeout(std::time::Duration::from_millis(50), client.read(&mut tmp))
             .await
         {
-            debug!("tunneled HTTP connection ended: {err}");
+            Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+            _ => break,
         }
-        TunnelOutcome::Handled
     }
+    if is_websocket_plain(&initial) || !is_http1_request_line(&initial) {
+        return TunnelOutcome::Opaque {
+            client: PrefixedStream::new(initial, client),
+            upstream,
+        };
+    }
+    for addon in core.addons_snapshot() {
+        addon.client_connected(&client_conn);
+    }
+    let _disconnect_guard = ClientDisconnectGuard {
+        core: Arc::clone(&core),
+        client: client_conn,
+    };
+    run_connect_hooks(&core, &conn_ctx, &authority, connect_url, connect_headers).await;
+
+    // Plain HTTP over the connection the front end dialed (and gated): a `Host` naming
+    // another server cannot redirect it.
+    let (sender, h1_conn) = match hyper::client::conn::http1::Builder::new()
+        .title_case_headers(true)
+        .preserve_header_case(true)
+        .handshake(TokioIo::new(upstream))
+        .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            debug!("tunneled upstream h1 handshake failed: {err}");
+            return TunnelOutcome::Handled;
+        }
+    };
+    conn_ctx.set_server_conn(server_conn);
+    for addon in core.addons_snapshot() {
+        addon.server_connected(&conn_ctx);
+    }
+    spawn_upstream_conn(&core, &conn_ctx, h1_conn);
+    let redial_fn: Option<H1DialFn> = conn_ctx.tunnel_dial().map(|dial| {
+        let core_r = Arc::clone(&core);
+        let ctx_r = Arc::clone(&conn_ctx);
+        let auth_r = authority.clone();
+        let f: H1DialFn = Arc::new(move || {
+            let dial = Arc::clone(&dial);
+            let core_r = Arc::clone(&core_r);
+            let ctx_r = Arc::clone(&ctx_r);
+            let auth_r = auth_r.clone();
+            Box::pin(async move {
+                let up = dial().await?;
+                let sc = Arc::new(ServerConn::new(
+                    auth_r,
+                    up.local_addr_opt(),
+                    up.peer_addr_opt(),
+                ));
+                ctx_r.set_server_conn(sc);
+                for addon in core_r.addons_snapshot() {
+                    addon.server_connected(&ctx_r);
+                }
+                let (sender, h1_conn) = hyper::client::conn::http1::Builder::new()
+                    .title_case_headers(true)
+                    .preserve_header_case(true)
+                    .handshake(TokioIo::new(up))
+                    .await
+                    .map_err(|e| ProxyError::UpstreamDial(format!("tunneled h1 handshake: {e}")))?;
+                spawn_upstream_conn(&core_r, &ctx_r, h1_conn);
+                Ok(sender)
+            })
+        });
+        f
+    });
+    let transport = UpstreamTransport::MitmH1(Arc::new(H1Upstream::new(sender, redial_fn)));
+    let service = service_fn(move |req: Request<Incoming>| {
+        let core = Arc::clone(&core);
+        let ctx = Arc::clone(&conn_ctx);
+        let transport = transport.clone();
+        let authority = authority.clone();
+        async move {
+            Ok::<Response<HttpBody>, Infallible>(
+                forward_flow(
+                    core,
+                    ctx,
+                    transport,
+                    "http",
+                    &authority,
+                    req.map(RecvBody::Hyper),
+                )
+                .await,
+            )
+        }
+    });
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .title_case_headers(true)
+        .preserve_header_case(true)
+        .keep_alive(true);
+    if let Err(err) = builder
+        .serve_connection(TokioIo::new(PrefixedStream::new(initial, client)), service)
+        .await
+    {
+        debug!("tunneled HTTP connection ended: {err}");
+    }
+    TunnelOutcome::Handled
 }
 
 /// Shows a front end's tunnel to addons as a CONNECT request with `connect_headers`.
@@ -551,6 +597,13 @@ impl Drop for ClientDisconnectGuard {
 }
 
 async fn handle_client_connection(core: Arc<ProxyCore>, stream: TcpStream, remote: SocketAddr) {
+    let local = stream.local_addr().ok();
+    if core.invisible.load(Ordering::Relaxed)
+        && let Some(sni) = peek_tls_sni(&stream).await
+    {
+        serve_invisible_tls(core, stream, remote, local, sni).await;
+        return;
+    }
     let client_conn = Arc::new(ClientConn::new(Some(remote)));
     let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
 
@@ -574,22 +627,154 @@ async fn handle_client_connection(core: Arc<ProxyCore>, stream: TcpStream, remot
         let guard = Arc::clone(&guard_srv);
         async move {
             Ok::<Response<HttpBody>, Infallible>(
-                serve_entry_http(core, ctx, transport, guard, req).await,
+                serve_entry_http(core, ctx, transport, guard, local, req).await,
             )
         }
     });
 
-    let mut builder = hyper::server::conn::http1::Builder::new();
+    // HTTP/1.1, plus HTTP/2 with prior knowledge (h2c) from clients that start with the h2
+    // preface.
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     builder
+        .http1()
         .title_case_headers(true)
         .preserve_header_case(true)
         .keep_alive(true);
     if let Err(err) = builder
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
+        .serve_connection_with_upgrades(TokioIo::new(stream), service)
         .await
     {
         debug!("client connection ended: {err}");
+    }
+}
+
+/// How long invisible mode waits for a client's first TLS record.
+const PEEK_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The SNI of a client that starts with a TLS ClientHello (`Some(None)`: TLS without SNI),
+/// peeked without consuming; `None` for anything else.
+async fn peek_tls_sni(stream: &TcpStream) -> Option<Option<String>> {
+    let mut buf = vec![0u8; 5 + 16 * 1024];
+    let deadline = tokio::time::Instant::now() + PEEK_HELLO_TIMEOUT;
+    loop {
+        let n = tokio::time::timeout_at(deadline, stream.peek(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 || buf[0] != 0x16 {
+            return None;
+        }
+        if n >= 5 {
+            let len = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+            if n >= 5 + len {
+                return Some(crate::detect::sni_alpn(&buf[5..5 + len]).0);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        // `peek` returns at once while bytes are buffered; wait for the rest of the record.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// Invisible TLS on the main port: the client reached kage instead of `sni:443` (DNS or hosts
+/// override), so the connection is intercepted as a CONNECT to its SNI would be.
+async fn serve_invisible_tls(
+    core: Arc<ProxyCore>,
+    stream: TcpStream,
+    remote: SocketAddr,
+    local: Option<SocketAddr>,
+    sni: Option<String>,
+) {
+    let Some(sni) = sni.filter(|s| !s.is_empty()) else {
+        debug!("invisible TLS client sent no SNI; closing");
+        return;
+    };
+    let authority = crate::detect::join_host_port(&sni, "443");
+    let up_info = UpstreamRequestInfo {
+        method: "CONNECT".to_owned(),
+        host: authority.clone(),
+        url: authority_uri(&authority),
+    };
+    let Ok(proxy_url) = core.resolve_upstream_proxy(&up_info) else {
+        return;
+    };
+    let upstream = match core.dial(proxy_url.as_ref(), &authority).await {
+        Ok(u) => u,
+        Err(err) => {
+            debug!("invisible TLS dial {authority}: {err}");
+            return;
+        }
+    };
+    if proxy_url.is_none() && local.is_some() && upstream.peer_addr_opt() == local {
+        debug!("invisible TLS {authority} resolves to the proxy itself; closing");
+        return;
+    }
+    let dial: TunnelDialFn = {
+        let (core, proxy_url, authority) =
+            (Arc::clone(&core), proxy_url.clone(), authority.clone());
+        Arc::new(move || {
+            let (core, proxy_url, authority) =
+                (Arc::clone(&core), proxy_url.clone(), authority.clone());
+            Box::pin(async move { core.dial(proxy_url.as_ref(), &authority).await })
+        })
+    };
+    let outcome = serve_tunnel_core(
+        core,
+        stream,
+        Some(remote),
+        authority,
+        Headers::new(),
+        upstream,
+        dial,
+    )
+    .await;
+    if let TunnelOutcome::Opaque {
+        mut client,
+        mut upstream,
+    } = outcome
+    {
+        let _ = copy_bidirectional(&mut client, &mut upstream).await;
+    }
+}
+
+/// Whether an origin-form request's `Host` names the proxy itself (a direct request, or a
+/// loop in invisible mode).
+fn host_is_proxy(host: &str, local: Option<SocketAddr>) -> bool {
+    let Some(local) = local else {
+        return false;
+    };
+    let (h, p) = crate::detect::split_host_port(host);
+    let port = p.and_then(|p| p.parse::<u16>().ok()).unwrap_or(80);
+    if port != local.port() {
+        return false;
+    }
+    let h = h.trim_matches(|c| c == '[' || c == ']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip == local.ip() || ip.is_loopback() || ip.is_unspecified())
+}
+
+/// Whether `host` (default port 80) resolves to the address the client reached the proxy on.
+async fn resolves_to_proxy(host: &str, local: Option<SocketAddr>) -> bool {
+    let Some(local) = local else {
+        return false;
+    };
+    let (h, p) = crate::detect::split_host_port(host);
+    let port = p.and_then(|p| p.parse::<u16>().ok()).unwrap_or(80);
+    if port != local.port() {
+        return false;
+    }
+    let h = h.trim_matches(|c| c == '[' || c == ']');
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((h, port)),
+    )
+    .await
+    {
+        Ok(Ok(mut addrs)) => addrs.any(|a| a.ip() == local.ip() || a.ip().is_loopback()),
+        _ => false,
     }
 }
 
@@ -598,20 +783,52 @@ async fn serve_entry_http(
     conn_ctx: Arc<ConnContext>,
     transport: UpstreamTransport,
     disconnect_guard: Arc<ClientDisconnectGuard>,
+    local: Option<SocketAddr>,
     req: Request<Incoming>,
 ) -> Response<HttpBody> {
     if req.method() == Method::CONNECT {
         return handle_connect(core, conn_ctx, disconnect_guard, req).await;
     }
 
-    // Direct non-proxy request (relative URI without scheme/authority) -> 400 with exact Chinese body.
+    // An origin-form request: a non-proxy client in invisible mode goes to its `Host`; a direct
+    // request to the proxy gets a 400 with the exact Chinese body.
     if req.uri().scheme().is_none() || req.uri().authority().is_none() {
-        return Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(full_body(DIRECT_REQUEST_BODY))
-            // INFALLIBLE: static status and header.
-            .expect("direct request 400 response");
+        let host = req
+            .headers()
+            .get(http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let invisible = core.invisible.load(Ordering::Relaxed)
+            && !host.is_empty()
+            && !host_is_proxy(host, local);
+        if !invisible {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(full_body(DIRECT_REQUEST_BODY))
+                // INFALLIBLE: static status and header.
+                .expect("direct request 400 response");
+        }
+        // A name the client was redirected with may resolve to this proxy too (hosts file on
+        // the proxy machine): forwarding would loop.
+        if core
+            .resolve_upstream_proxy(&UpstreamRequestInfo {
+                method: req.method().as_str().to_owned(),
+                host: host.to_owned(),
+                url: req.uri().clone(),
+            })
+            .is_ok_and(|p| p.is_none())
+            && resolves_to_proxy(host, local).await
+        {
+            return Response::builder()
+                .status(StatusCode::LOOP_DETECTED)
+                .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(full_body(
+                    "kage: invisible request loops back to the proxy\n",
+                ))
+                // INFALLIBLE: static status and header.
+                .expect("loop 508 response");
+        }
     }
 
     forward_flow(
@@ -902,7 +1119,16 @@ async fn handle_connect(
 
         if is_websocket_plain(&initial) {
             let addons_ws = core.addons_snapshot();
-            if let Err(err) = handle_plain_ws(upstream, client_io, initial, flow, addons_ws).await {
+            if let Err(err) = handle_plain_ws(
+                upstream,
+                client_io,
+                initial,
+                flow,
+                addons_ws,
+                core.breakpoint_snapshot(),
+            )
+            .await
+            {
                 debug!("plain WebSocket handle error: {err}");
             }
             return;

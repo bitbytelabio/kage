@@ -195,7 +195,13 @@ impl Traffic {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             tokio::time::timeout(
                 remaining,
-                kage_wire::tls_rustls(io, &host, &[b"http/1.1"], false),
+                kage_wire::tls_with_policy(
+                    io,
+                    &host,
+                    &format!("{}:{}", ep.host, ep.port),
+                    &[b"http/1.1"],
+                    &self.upstream_tls(),
+                ),
             )
             .await
             .map_err(|_| fail(ReplayFailure::Timeout))?

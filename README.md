@@ -10,13 +10,15 @@ Kage brings a recording MITM proxy, traffic history, HAR tools, out-of-band inte
 
 | Tool | Purpose |
 | --- | --- |
-| **Capture proxy** | Record HTTP(S) and HTTP/3 traffic, with optional upstream proxy, SOCKS5 and SOCKS5 UDP listeners and a reverse QUIC listener. Linux also supports transparent TCP and UDP listeners. |
+| **Capture proxy** | Record HTTP(S), h2c and HTTP/3 traffic, with upstream proxies (HTTP, SOCKS5/5h, SOCKS4/4a; per-host routes), SOCKS5 and SOCKS5 UDP listeners, reverse HTTP(S) and QUIC listeners, a recording DNS forwarder (DNS mode), and invisible proxying. Upstream TLS verification, extra CAs and client certificates (mTLS) per host; passthrough and intercept-only host lists. Linux also supports transparent TCP and UDP listeners. |
+| **Live traffic control** | Intercept requests, responses and WebSocket messages, narrowed by host, method, URL and Rhai filters; match/replace rules and Rhai tamper hooks on live traffic with a per-exchange trace; live Rhai taps; WebSocket message injection. |
+| **Sequencer** | Token randomness analysis: per-position entropy, per-bit effective entropy and FIPS 140-2 tests over tokens collected by a replay job or from history. |
 | **History & HAR** | Query recorded exchanges and import or export HAR 1.2 files. |
 | **OAST** | Generate a probe domain and poll an Interactsh server for out-of-band interactions. |
 | **Intruder** | Run Turbo Intruder-style request scripts written in Rhai, including HTTP/2, HTTP/3 and gated (single-packet) requests. |
 | **gRPC** | List, describe and call gRPC, gRPC-Web and Connect services through server reflection, a descriptor set or schema-less protobuf; decode captured gRPC bodies. |
 | **GraphQL** | Introspect (with bypass variants), fingerprint the engine, and recover the schema from field suggestions when introspection is off. |
-| **Agent CLI** | `kage` verbs and `kage exec` (Rhai) against a per-project daemon, `kaged`: paged NDJSON views, Repeater with diffs, intercept, personas, background jobs (Intruder, active checks, scripts, authz matrix), live passive scan and issues, events. Built for coding agents; see [`skills/kage/SKILL.md`](skills/kage/SKILL.md). |
+| **Agent CLI** | `kage` verbs and `kage exec` (Rhai) against a per-project daemon, `kaged`: paged NDJSON views, Repeater with diffs, intercept, personas, background jobs (Intruder, active checks, scripts, authz matrix, sequencer), live passive scan and issues, events. Built for coding agents; see [`skills/kage/SKILL.md`](skills/kage/SKILL.md). |
 | **Vault** | Test accounts with roles, secrets, HOTP/TOTP/Steam OTP, recovery codes and a software passkey authenticator with raw access; masked output, audited reveals, `{{acct:…}}` placeholders, optional sealing. |
 | **Browser profiles** | ShardX anti-detect Chrome profiles routed through the proxy with their own source tag, driven over CDP, with a WebAuthn authenticator synced to the vault. |
 | **Assist** | 2Captcha solving with widget detection, test mailboxes (fumi or Interactsh SMTP) with code and link extraction. |
@@ -73,6 +75,24 @@ kage har import traffic.har
 # Add a SOCKS5 listener or forward through an upstream proxy.
 kage proxy --socks5 127.0.0.1:1080
 kage proxy --upstream http://127.0.0.1:8888
+
+# Reverse listener (plain or TLS clients, HTTP/1.1 or HTTP/2) in front of one backend.
+kage proxy --reverse 127.0.0.1:9443=https://api.example.com
+
+# DNS mode: a forwarding resolver recording each query as an exchange (QUERY dns://name/?type=A).
+kage proxy --dns 127.0.0.1:5353
+
+# Network settings, kept in kage-data/kage.toml and applied live.
+kage net cert add '*.mtls.example.com' client.pem --key client.key
+kage net pass add '*.apple.com'             # never MITMed
+kage net route add '*.corp' socks5h://127.0.0.1:1080
+kage net invisible true                     # clients redirected by DNS or a hosts file
+
+# Rewrite live traffic, hold only what a Rhai filter selects, analyse session tokens.
+kage rewrite add --name no-csp --phase response --del-header Content-Security-Policy
+kage hook add --name sign --source @sign.rhai
+kage icpt on --websocket --filter 'f.method == "POST" && f.path.starts_with("/api/")'
+kage job start sequencer --from 1796880000-0000002a --cookie SESSIONID --count 1000
 ```
 
 ## Agent CLI
@@ -83,7 +103,7 @@ kage ref "send as persona"              # search the API; kage ref --dump prints
 kage exec -e 'history.ls(#{host: "t.com", limit: 5}).items'
 kage job start intruder --from ID --marker 1 --payloads @ids.txt && kage job wait 1
 kage account new alice --gen-password 24 --mailbox new --profile new
-kage watch --lines                      # KAGE-EVENT lines: held, oast, mail, job-done, issue…
+kage watch --lines                      # KAGE-EVENT lines: held, tap, oast, mail, job-done, issue…
 ```
 
 Every verb is a registry function (`kage call FUNC '{json}'`, `kage <group> --help`). Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon unavailable or refused, 5 still running, 6 script error, 7 budget, 8 cancelled, 9 vault sealed. `kage mcp` serves the same API as an MCP server over stdio; `kaged --control-tcp 127.0.0.1:P` serves it as gRPC-Web with a bearer token for a browser UI. Projects share data through `kage pack` files and read-only links (`kage link add`, `kage --project NAME`).

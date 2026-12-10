@@ -2670,3 +2670,371 @@ async fn https_mitm_h2_preserves_grpc_trailers() {
     let _ = proxy_task.await;
     origin_task.abort();
 }
+
+/// An HTTP/1.1 origin answering `host=<Host> path=<path>`.
+async fn spawn_echo_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = l.local_addr().expect("origin addr");
+    let h = tokio::spawn(async move {
+        while let Ok((stream, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let host = req
+                                .headers()
+                                .get("host")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let out = format!("host={host} path={}", req.uri().path());
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                Bytes::from(out),
+                            )))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    (addr, h)
+}
+
+async fn body_text(resp: Response<Incoming>) -> String {
+    String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes()
+            .to_vec(),
+    )
+    .expect("utf8 body")
+}
+
+#[tokio::test]
+async fn invisible_mode_h2c_and_reverse_listener() {
+    let (origin, origin_task) = spawn_echo_origin().await;
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+
+    // Invisible: an origin-form request goes to its Host; one naming the proxy stays a 400.
+    let origin_form =
+        |host: String| format!("GET /inv HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let mut s = TcpStream::connect(proxy_addr).await.expect("connect");
+    s.write_all(origin_form(origin.to_string()).as_bytes())
+        .await
+        .expect("write");
+    assert_eq!(
+        read_raw_http_response(&mut s).await.0,
+        400,
+        "invisible mode is off by default"
+    );
+    proxy.set_invisible(true);
+    let mut s = TcpStream::connect(proxy_addr).await.expect("connect");
+    s.write_all(origin_form(origin.to_string()).as_bytes())
+        .await
+        .expect("write");
+    let (status, _, body) = read_raw_http_response(&mut s).await;
+    assert_eq!(
+        (status, String::from_utf8_lossy(&body).into_owned()),
+        (200, format!("host={origin} path=/inv"))
+    );
+    let mut s = TcpStream::connect(proxy_addr).await.expect("connect");
+    s.write_all(origin_form(proxy_addr.to_string()).as_bytes())
+        .await
+        .expect("write");
+    assert_eq!(
+        read_raw_http_response(&mut s).await.0,
+        400,
+        "a request to the proxy itself"
+    );
+    proxy.set_invisible(false);
+
+    // h2c with prior knowledge on the main port.
+    let tcp = TcpStream::connect(proxy_addr).await.expect("connect");
+    let (mut h2, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+            .await
+            .expect("h2c handshake");
+    tokio::spawn(conn);
+    let resp = h2
+        .send_request(
+            Request::get(format!("http://{origin}/h2c"))
+                .body(Full::new(Bytes::new()))
+                .expect("request"),
+        )
+        .await
+        .expect("h2c request");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(body_text(resp).await, format!("host={origin} path=/h2c"));
+
+    // Reverse listener: plain HTTP/1.1 and TLS (h2) clients reach the target, Host rewritten.
+    let rl = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reverse");
+    let raddr = rl.local_addr().expect("reverse addr");
+    let target = kage_engine::ReverseTarget::parse(&format!("http://{origin}")).expect("target");
+    let p = Arc::clone(&proxy);
+    let reverse_task = tokio::spawn(async move {
+        let _ = p.serve_reverse(rl, target).await;
+    });
+    let mut s = TcpStream::connect(raddr).await.expect("connect reverse");
+    s.write_all(
+        format!("GET /rev HTTP/1.1\r\nHost: {raddr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await
+    .expect("write");
+    let (status, _, body) = read_raw_http_response(&mut s).await;
+    assert_eq!(
+        (status, String::from_utf8_lossy(&body).into_owned()),
+        (200, format!("host={origin} path=/rev"))
+    );
+
+    let ca_pem = proxy.ca().root_cert_pem().into_bytes();
+    let mut cfg = (*tls_client_config_for_ca_pem(&ca_pem)).clone();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = TcpStream::connect(raddr)
+        .await
+        .expect("connect reverse tls");
+    let tls = TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("localhost").expect("name"), tcp)
+        .await
+        .expect("reverse TLS with a leaf from the proxy CA");
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    let (mut h2, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .expect("h2 handshake");
+    tokio::spawn(conn);
+    let resp = h2
+        .send_request(
+            Request::get("https://localhost/tls")
+                .body(Full::new(Bytes::new()))
+                .expect("request"),
+        )
+        .await
+        .expect("reverse h2 request");
+    assert_eq!(body_text(resp).await, format!("host={origin} path=/tls"));
+
+    proxy.close();
+    let _ = proxy_task.await;
+    let _ = reverse_task.await;
+    origin_task.abort();
+}
+
+/// Requires a client certificate (any) and records the leaf it got.
+#[derive(Debug)]
+struct RecordingClientVerifier {
+    seen: Mutex<Option<Vec<u8>>>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for RecordingClientVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        *self.seen.lock().unwrap() = Some(end_entity.to_vec());
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// [`tunneled_get`] that reports a failed exchange as `None`.
+async fn try_tunneled_get(proxy_addr: SocketAddr, target: &str, ca_pem: &[u8]) -> Option<String> {
+    let fut = async {
+        let (tunnel, head) = connect_tunnel(proxy_addr, target).await;
+        if !head.starts_with("HTTP/1.1 200") {
+            return None;
+        }
+        let mut cfg = (*tls_client_config_for_ca_pem(ca_pem)).clone();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls = TlsConnector::from(Arc::new(cfg))
+            .connect(ServerName::try_from("localhost").ok()?, tunnel)
+            .await
+            .ok()?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .ok()?;
+        tokio::spawn(conn);
+        let resp = sender
+            .send_request(
+                Request::get("/m")
+                    .header("host", target)
+                    .body(Full::new(Bytes::new()))
+                    .ok()?,
+            )
+            .await
+            .ok()?;
+        if resp.status() != 200 {
+            return None;
+        }
+        Some(body_text(resp).await)
+    };
+    tokio::time::timeout(Duration::from_secs(10), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[tokio::test]
+async fn upstream_tls_policy_verifies_and_presents_client_certs() {
+    use kage_engine::{ClientCertRule, UpstreamTlsPolicy, load_ca_bundle, load_client_cert};
+
+    // An HTTPS origin requiring a client certificate.
+    let origin_ck =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("origin cert");
+    let origin_pem = origin_ck.cert.pem();
+    let verifier = Arc::new(RecordingClientVerifier {
+        seen: Mutex::new(None),
+    });
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut scfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_client_cert_verifier(
+            Arc::clone(&verifier) as Arc<dyn rustls::server::danger::ClientCertVerifier>
+        )
+        .with_single_cert(
+            vec![origin_ck.cert.der().clone()],
+            rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
+                origin_ck.signing_key.serialize_der(),
+            )),
+        )
+        .expect("origin tls");
+    scfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(scfg));
+    let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = l.local_addr().expect("addr").port();
+    let origin_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = l.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tls),
+                        service_fn(|_req: Request<Incoming>| async {
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                Bytes::from("mtls-ok"),
+                            )))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let client_ck =
+        rcgen::generate_simple_self_signed(vec!["kage-client".to_owned()]).expect("client cert");
+    let key = load_client_cert(
+        client_ck.cert.pem().as_bytes(),
+        Some(client_ck.signing_key.serialize_pem().as_bytes()),
+    )
+    .expect("load client cert");
+    assert!(load_client_cert(b"not pem", None).is_err());
+    let rule = |key| ClientCertRule {
+        rule: "localhost".to_owned(),
+        matches: Arc::new(|t: &str| t.starts_with("localhost:")),
+        key,
+    };
+    let roots = load_ca_bundle(origin_pem.as_bytes()).expect("origin as CA");
+
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let ca_pem = proxy.ca().root_cert_pem().into_bytes();
+    let target = format!("localhost:{port}");
+
+    assert_eq!(
+        try_tunneled_get(proxy_addr, &target, &ca_pem).await,
+        None,
+        "no client certificate"
+    );
+    proxy.set_upstream_tls(UpstreamTlsPolicy::new(
+        true,
+        roots.clone(),
+        vec![rule(Arc::clone(&key))],
+    ));
+    assert_eq!(
+        try_tunneled_get(proxy_addr, &target, &ca_pem)
+            .await
+            .as_deref(),
+        Some("mtls-ok")
+    );
+    assert_eq!(
+        verifier.seen.lock().unwrap().as_deref(),
+        Some(client_ck.cert.der().as_ref()),
+        "the origin got the configured client certificate"
+    );
+    proxy.set_upstream_tls(UpstreamTlsPolicy::new(
+        true,
+        Vec::new(),
+        vec![rule(Arc::clone(&key))],
+    ));
+    assert_eq!(
+        try_tunneled_get(proxy_addr, &target, &ca_pem).await,
+        None,
+        "verification rejects an unknown CA"
+    );
+    proxy.set_upstream_tls(UpstreamTlsPolicy::new(false, Vec::new(), vec![rule(key)]));
+    assert_eq!(
+        try_tunneled_get(proxy_addr, &target, &ca_pem)
+            .await
+            .as_deref(),
+        Some("mtls-ok")
+    );
+
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}

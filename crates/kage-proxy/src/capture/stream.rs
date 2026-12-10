@@ -120,6 +120,16 @@ impl Sink {
             "",
         ) {
             Ok(id) => {
+                if kind == "websocket"
+                    && let Some(ws) = &flow.websocket
+                {
+                    t.ws_register(
+                        &id,
+                        flow.request.url.to_string(),
+                        self.conn_tag(flow),
+                        Arc::clone(ws),
+                    );
+                }
                 st.id = id;
                 if kind == "sse" {
                     st.req_bytes = rq.body.len() as i64;
@@ -264,6 +274,7 @@ impl Sink {
             let rows = ws_messages_since(ws, &mut st);
             t.persist_stream(&mut st, rows);
         }
+        t.ws_unregister(&st.id);
         t.finish_stream(&st);
     }
 
