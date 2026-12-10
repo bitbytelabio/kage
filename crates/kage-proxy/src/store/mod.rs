@@ -86,6 +86,8 @@ const PASS_WARNED_CAP: usize = 4096;
 /// SOCKS5 / transparent / WireGuard listeners.
 pub struct Traffic {
     pub(crate) dir: PathBuf,
+    /// Directory of the MITM CA files (`kage_engine::CA_KEY_FILE`, `CA_CERT_FILE`).
+    pub(crate) ca_dir: PathBuf,
     pub(crate) addr: String,
     pub(crate) db: SqlitePool,
     pub(crate) wmu: Arc<WriteLock>,
@@ -135,16 +137,20 @@ pub struct TrafficOptions {
     pub scope_gate: Option<Arc<dyn ScopeGate>>,
     /// When HTTP/1 and HTTP/2 clients' requests go upstream over HTTP/3.
     pub upstream_h3: kage_engine::UpstreamH3,
+    /// Directory of the MITM CA; `None` keeps it in `<dir>/_ca`.
+    pub ca_dir: Option<PathBuf>,
 }
 
 impl TrafficOptions {
-    /// Options listening on `addr` with no pacing ([`NoopPacer`]) and no upstream gate.
+    /// Options listening on `addr` with no pacing ([`NoopPacer`]), no upstream gate and the CA
+    /// in `<dir>/_ca`.
     pub fn new(addr: impl Into<String>) -> Self {
         Self {
             addr: addr.into(),
             pacer: Arc::new(NoopPacer),
             scope_gate: None,
             upstream_h3: kage_engine::UpstreamH3::Off,
+            ca_dir: None,
         }
     }
 }
@@ -168,8 +174,10 @@ impl Traffic {
             pacer,
             scope_gate,
             upstream_h3,
+            ca_dir,
         } = opts;
-        for sub in [dir.clone(), dir.join("_index"), dir.join("_ca")] {
+        let ca_dir = ca_dir.unwrap_or_else(|| dir.join("_ca"));
+        for sub in [dir.clone(), dir.join("_index"), ca_dir.clone()] {
             create_dir_0700(&sub)?;
         }
         let blobs_root = dir.join("_blobs");
@@ -185,14 +193,14 @@ impl Traffic {
         let proxy = Proxy::new(ProxyOptions {
             addr: addr.clone(),
             ssl_insecure: true,
-            ca_root_path: Some(dir.join("_ca")),
+            ca_root_path: Some(ca_dir.clone()),
             scope_gate,
             upstream_h3,
             ..ProxyOptions::default()
         })?;
 
-        // Enforce 0600 on mitmproxy-ca.pem (SelfSignCa already does this, double-check).
-        let ca_key_path = dir.join("_ca").join("mitmproxy-ca.pem");
+        // Enforce 0600 on the CA key (SelfSignCa already does this, double-check).
+        let ca_key_path = ca_dir.join(kage_engine::CA_KEY_FILE);
         enforce_mode_0600(&ca_key_path).map_err(|source| Error::RestrictCaKey { source })?;
 
         let ftsq = if fts {
@@ -218,6 +226,7 @@ impl Traffic {
         let (writer, write_rx) = WriteQueue::new();
         let traffic = Arc::new(Self {
             dir,
+            ca_dir,
             addr,
             db,
             wmu,
@@ -332,7 +341,7 @@ impl Traffic {
 
     /// Returns the PEM CA certificate path clients must trust to verify HTTPS through MITM.
     pub fn ca_cert_path(&self) -> PathBuf {
-        self.dir.join("_ca").join("mitmproxy-ca-cert.pem")
+        self.ca_dir.join(kage_engine::CA_CERT_FILE)
     }
 
     /// Returns the underlying SQLite pool (internal & tests).

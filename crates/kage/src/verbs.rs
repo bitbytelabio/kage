@@ -491,7 +491,7 @@ fn pending_code(v: &Value) -> u8 {
 
 fn cmd_name(c: &Cmd) -> &'static str {
     match c {
-        Cmd::Ca => "ca",
+        Cmd::Ca { .. } => "ca",
         Cmd::Har { .. } => "har",
         Cmd::Proxy(_) => "proxy",
         Cmd::Ref(_) => "ref",

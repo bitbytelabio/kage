@@ -90,14 +90,25 @@ pub fn socket_path(data: &Path) -> PathBuf {
 /// The per-user daemon index: `$XDG_STATE_HOME/kage/kaged`, else
 /// `~/.local/state/kage/kaged` (Linux) or `~/Library/Application Support/kage/kaged` (macOS).
 pub fn user_index_dir() -> Option<PathBuf> {
+    Some(user_kage_dir()?.join("kaged"))
+}
+
+/// The per-user Kage CA shared by every project: `<user kage dir>/ca`.
+pub fn user_ca_dir() -> Option<PathBuf> {
+    Some(user_kage_dir()?.join("ca"))
+}
+
+/// `$XDG_STATE_HOME/kage`, else `~/Library/Application Support/kage` (macOS) or
+/// `~/.local/state/kage`.
+fn user_kage_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(dir).join("kage").join("kaged"));
+        return Some(PathBuf::from(dir).join("kage"));
     }
     let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
     if cfg!(target_os = "macos") {
-        Some(home.join("Library/Application Support/kage/kaged"))
+        Some(home.join("Library/Application Support/kage"))
     } else {
-        Some(home.join(".local/state/kage/kaged"))
+        Some(home.join(".local/state/kage"))
     }
 }
 

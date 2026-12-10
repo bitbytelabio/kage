@@ -375,6 +375,8 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         UpstreamH3Opt::AltSvc => kage_engine::UpstreamH3::AltSvc,
         UpstreamH3Opt::Force => kage_engine::UpstreamH3::Force,
     };
+    let ca = crate::ca::ensure().map_err(|e| start_err("CA", e))?;
+    topts.ca_dir = Some(ca.dir);
     let traffic = Traffic::open(&data, topts).map_err(|e| start_err("open store", e))?;
     start_listeners(&traffic, &opts.listeners).await?;
 

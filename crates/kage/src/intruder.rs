@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use kage_intruder::{RunConfig, TableRow, TableSink};
-use kage_proxy::{Traffic, TrafficOptions};
 
 #[derive(clap::Args)]
 pub(crate) struct IntruderArgs {
@@ -58,7 +57,7 @@ pub(crate) async fn run(data: &Path, args: IntruderArgs) -> CliResult {
         (None, _) => Vec::new(),
     };
     let traffic = if args.record {
-        Some(Traffic::open(data, TrafficOptions::new("127.0.0.1:0"))?)
+        Some(crate::open_traffic(data)?)
     } else {
         None
     };

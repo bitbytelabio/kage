@@ -2,7 +2,7 @@
 //! and send a request as one of them.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,9 +49,9 @@ enum FpCmd {
     Profiles,
 }
 
-pub(crate) async fn run(data: &Path, args: FpArgs) -> CliResult {
+pub(crate) async fn run(args: FpArgs) -> CliResult {
     match args.cmd {
-        FpCmd::Serve { listen, out } => serve(data, listen, out).await,
+        FpCmd::Serve { listen, out } => serve(listen, out).await,
         FpCmd::Send {
             profile,
             http,
@@ -67,8 +67,10 @@ pub(crate) async fn run(data: &Path, args: FpArgs) -> CliResult {
     }
 }
 
-async fn serve(data: &Path, listen: SocketAddr, out: PathBuf) -> CliResult {
-    let ca = Arc::new(kage_engine::SelfSignCa::open(data.join("_ca"))?);
+async fn serve(listen: SocketAddr, out: PathBuf) -> CliResult {
+    let ca = Arc::new(kage_engine::SelfSignCa::open(
+        kage_daemon::ca::ensure()?.dir,
+    )?);
     let ca_path = ca.ca_cert_path().ok_or("CA without a store path")?;
     println!("ca: {}", std::path::absolute(&ca_path)?.display());
     let leaf = ca.get_cert("localhost")?;

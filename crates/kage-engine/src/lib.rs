@@ -26,7 +26,7 @@ mod websocket;
 pub use addon::{Addon, BodyStream};
 pub use altsvc::UpstreamH3;
 pub use breakpoint::{Breakpoint, BreakpointFuture, Verdict};
-pub use ca::SelfSignCa;
+pub use ca::{CA_CERT_FILE, CA_KEY_FILE, SelfSignCa};
 pub use connection::{ClientConn, ConnContext, ServerConn};
 pub use detect::{
     DEFAULT_STREAM_LARGE_BODIES, DIRECT_REQUEST_BODY, canonical_addr, detect_content_type, is_tls,

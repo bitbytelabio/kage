@@ -199,24 +199,25 @@ fn ca_generate_permissions_ekus_pkcs1_and_non_rsa_rejection() {
     let dir = TempDirGuard(unique_temp_dir("ca-gen"));
     let ca = SelfSignCa::open(&dir.0).expect("generate CA");
 
-    let ca_pem_path = dir.0.join("mitmproxy-ca.pem");
-    let cert_pem_path = dir.0.join("mitmproxy-ca-cert.pem");
-    let cert_cer_path = dir.0.join("mitmproxy-ca-cert.cer");
+    let ca_pem_path = dir.0.join("kage-ca.pem");
+    let cert_pem_path = dir.0.join("kage-ca-cert.pem");
 
     assert!(ca_pem_path.exists());
     assert!(cert_pem_path.exists());
-    assert!(cert_cer_path.exists());
+    assert_eq!(
+        fs::read_dir(&dir.0).unwrap().count(),
+        2,
+        "only the key and the cert file"
+    );
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&ca_pem_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "mitmproxy-ca.pem must be 0600");
+        assert_eq!(mode, 0o600, "kage-ca.pem must be 0600");
     }
 
     let cert_pem = fs::read(&cert_pem_path).unwrap();
-    let cert_cer = fs::read(&cert_cer_path).unwrap();
-    assert_eq!(cert_pem, cert_cer, ".cer must contain identical PEM text");
 
     let (_, x509) = x509_parser::parse_x509_certificate(ca.root_cert_der().as_ref())
         .expect("parse generated root cert");
@@ -228,8 +229,8 @@ fn ca_generate_permissions_ekus_pkcs1_and_non_rsa_rejection() {
     assert_eq!(
         rdns,
         vec![
-            ("2.5.4.10".to_owned(), "mitmproxy".to_owned()),
-            ("2.5.4.3".to_owned(), "mitmproxy".to_owned()),
+            ("2.5.4.10".to_owned(), "Kage".to_owned()),
+            ("2.5.4.3".to_owned(), "Kage CA".to_owned()),
         ],
         "DN order must be O before CN"
     );
@@ -280,7 +281,7 @@ fn ca_generate_permissions_ekus_pkcs1_and_non_rsa_rejection() {
     let pkcs1_dir = TempDirGuard(unique_temp_dir("ca-pkcs1"));
     let mut pkcs1_combined = pkcs1_pem;
     pkcs1_combined.push_str(&String::from_utf8_lossy(&cert_pem));
-    fs::write(pkcs1_dir.0.join("mitmproxy-ca.pem"), pkcs1_combined).unwrap();
+    fs::write(pkcs1_dir.0.join("kage-ca.pem"), pkcs1_combined).unwrap();
     let ca_pkcs1 = SelfSignCa::open(&pkcs1_dir.0).expect("PKCS#1 RSA key must load");
     assert_eq!(ca_pkcs1.root_cert_der(), ca.root_cert_der());
     let _ = ca_pkcs1
@@ -292,7 +293,7 @@ fn ca_generate_permissions_ekus_pkcs1_and_non_rsa_rejection() {
     let ecdsa_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut ecdsa_combined = ecdsa_kp.serialize_pem();
     ecdsa_combined.push_str(&String::from_utf8_lossy(&cert_pem));
-    fs::write(ecdsa_dir.0.join("mitmproxy-ca.pem"), ecdsa_combined).unwrap();
+    fs::write(ecdsa_dir.0.join("kage-ca.pem"), ecdsa_combined).unwrap();
     let err = SelfSignCa::open(&ecdsa_dir.0).expect_err("non-RSA CA must be rejected");
     assert!(
         matches!(err, CaError::UnsupportedKey),
@@ -305,24 +306,19 @@ async fn ca_loads_legacy_dir_untouched_and_serves_tls() {
     let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/artex_ca");
     let dir = TempDirGuard(unique_temp_dir("legacy-ca-compat"));
 
-    for name in [
-        "mitmproxy-ca.pem",
-        "mitmproxy-ca-cert.pem",
-        "mitmproxy-ca-cert.cer",
+    for (src, dst) in [
+        ("mitmproxy-ca.pem", "kage-ca.pem"),
+        ("mitmproxy-ca-cert.pem", "kage-ca-cert.pem"),
     ] {
-        fs::copy(fixture_dir.join(name), dir.0.join(name)).expect("copy legacy CA file");
+        fs::copy(fixture_dir.join(src), dir.0.join(dst)).expect("copy legacy CA file");
     }
 
     // First verify mode tightening from 0644 -> 0600 without changing file bytes.
-    let key_file = dir.0.join("mitmproxy-ca.pem");
-    let before_bytes: Vec<Vec<u8>> = [
-        "mitmproxy-ca.pem",
-        "mitmproxy-ca-cert.pem",
-        "mitmproxy-ca-cert.cer",
-    ]
-    .iter()
-    .map(|f| fs::read(dir.0.join(f)).unwrap())
-    .collect();
+    let key_file = dir.0.join("kage-ca.pem");
+    let before_bytes: Vec<Vec<u8>> = ["kage-ca.pem", "kage-ca-cert.pem"]
+        .iter()
+        .map(|f| fs::read(dir.0.join(f)).unwrap())
+        .collect();
 
     #[cfg(unix)]
     {
@@ -338,14 +334,10 @@ async fn ca_loads_legacy_dir_untouched_and_serves_tls() {
     }
 
     // Record mtimes once 0600 is set; reopening must not touch mtime or bytes of any file.
-    let mtimes_before: Vec<_> = [
-        "mitmproxy-ca.pem",
-        "mitmproxy-ca-cert.pem",
-        "mitmproxy-ca-cert.cer",
-    ]
-    .iter()
-    .map(|f| fs::metadata(dir.0.join(f)).unwrap().modified().unwrap())
-    .collect();
+    let mtimes_before: Vec<_> = ["kage-ca.pem", "kage-ca-cert.pem"]
+        .iter()
+        .map(|f| fs::metadata(dir.0.join(f)).unwrap().modified().unwrap())
+        .collect();
 
     std::thread::sleep(Duration::from_millis(20));
 
@@ -356,22 +348,14 @@ async fn ca_loads_legacy_dir_untouched_and_serves_tls() {
     })
     .expect("proxy with legacy CA");
 
-    let after_bytes: Vec<Vec<u8>> = [
-        "mitmproxy-ca.pem",
-        "mitmproxy-ca-cert.pem",
-        "mitmproxy-ca-cert.cer",
-    ]
-    .iter()
-    .map(|f| fs::read(dir.0.join(f)).unwrap())
-    .collect();
-    let mtimes_after: Vec<_> = [
-        "mitmproxy-ca.pem",
-        "mitmproxy-ca-cert.pem",
-        "mitmproxy-ca-cert.cer",
-    ]
-    .iter()
-    .map(|f| fs::metadata(dir.0.join(f)).unwrap().modified().unwrap())
-    .collect();
+    let after_bytes: Vec<Vec<u8>> = ["kage-ca.pem", "kage-ca-cert.pem"]
+        .iter()
+        .map(|f| fs::read(dir.0.join(f)).unwrap())
+        .collect();
+    let mtimes_after: Vec<_> = ["kage-ca.pem", "kage-ca-cert.pem"]
+        .iter()
+        .map(|f| fs::metadata(dir.0.join(f)).unwrap().modified().unwrap())
+        .collect();
 
     assert_eq!(before_bytes, after_bytes, "CA file bytes must not change");
     assert_eq!(
@@ -379,7 +363,7 @@ async fn ca_loads_legacy_dir_untouched_and_serves_tls() {
         "CA file mtimes must not change"
     );
 
-    // Spin up TLS origin and verify rustls client trusting ONLY the legacy mitmproxy-ca-cert.pem
+    // Spin up TLS origin and verify rustls client trusting ONLY the legacy kage-ca-cert.pem
     // accepts our dynamically issued leaf cert through the MITM proxy!
     let (origin_tls, _) = make_self_signed_origin_tls("compat.test", &[b"http/1.1"]);
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -412,7 +396,7 @@ async fn ca_loads_legacy_dir_untouched_and_serves_tls() {
         .expect("connect timeout");
         assert!(head.starts_with("HTTP/1.1 200"), "unexpected head: {head}");
 
-        let ca_cert_pem = fs::read(dir.0.join("mitmproxy-ca-cert.pem")).unwrap();
+        let ca_cert_pem = fs::read(dir.0.join("kage-ca-cert.pem")).unwrap();
         let client_cfg = tls_client_config_for_ca_pem(&ca_cert_pem);
         let connector = TlsConnector::from(client_cfg);
         let tls_stream = tokio::time::timeout(
@@ -486,7 +470,7 @@ fn ca_lru_bounded_singleflight_and_leaf_fields() {
     assert_eq!(
         rdns,
         vec![
-            ("2.5.4.10".to_owned(), "mitmproxy".to_owned()),
+            ("2.5.4.10".to_owned(), "Kage".to_owned()),
             ("2.5.4.3".to_owned(), "singleflight.example".to_owned()),
         ]
     );

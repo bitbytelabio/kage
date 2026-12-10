@@ -490,7 +490,7 @@ fn store_fts_resume_perms_staging_recovery_and_compact() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let ca_key = tmp.path().join("_ca/mitmproxy-ca.pem");
+        let ca_key = tmp.path().join("_ca").join(kage_engine::CA_KEY_FILE);
         let mode = fs::metadata(&ca_key)
             .expect("ca key meta")
             .permissions()

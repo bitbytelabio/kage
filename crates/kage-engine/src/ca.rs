@@ -1,14 +1,15 @@
 //! Self-signed MITM CA and leaf certificate generator.
 //!
-//! Keeps the `_ca` directory format (mitmproxy file names and PEM layout) stable:
-//! - Reads `mitmproxy-ca.pem` (first PEM block = private key regardless of label, PKCS#8 then
+//! A CA directory holds [`CA_KEY_FILE`] (private key, then root cert) and [`CA_CERT_FILE`] (the
+//! root cert alone, what clients trust):
+//! - Reads `kage-ca.pem` (first PEM block = private key regardless of label, PKCS#8 then
 //!   PKCS#1 RSA fallback, rejects non-RSA; second PEM block = root CA cert).
-//! - Never rewrites cert files when `mitmproxy-ca.pem` already exists.
-//! - Chmods `mitmproxy-ca.pem` to `0600` on every open (Unix).
-//! - Generates RSA-2048 CA with `O=mitmproxy, CN=mitmproxy`, serial `unix_nanos / 100_000`,
+//! - Never rewrites cert files when `kage-ca.pem` already exists.
+//! - Chmods `kage-ca.pem` to `0600` on every open (Unix).
+//! - Generates RSA-2048 CA with `O=Kage, CN=Kage CA`, serial `unix_nanos / 100_000`,
 //!   validity `-48h/+3y`, BasicConstraints CA, KeyUsage `CertSign | CRLSign`, all 8 standard EKUs,
-//!   and writes `mitmproxy-ca.pem`, `mitmproxy-ca-cert.pem`, and `mitmproxy-ca-cert.cer` (PEM).
-//! - Issues leaf certificates reusing the CA keypair, `O=mitmproxy, CN=<cn>`, serial
+//!   and writes `kage-ca.pem` and `kage-ca-cert.pem`.
+//! - Issues leaf certificates reusing the CA keypair, `O=Kage, CN=<cn>`, serial
 //!   `unix_nanos / 100_000`, validity `-48h/+1y`, EKU `serverAuth + clientAuth`, no KeyUsage,
 //!   AKI enabled, IP SAN if `cn` parses as IP else DNS SAN (keeping empty DNS SAN for empty SNI
 //!   per ADR-034), behind a 100-entry LRU cache with singleflight deduplication.
@@ -32,9 +33,12 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 
 use crate::error::CaError;
 
-const CA_KEY_CERT_FILE: &str = "mitmproxy-ca.pem";
-const CA_CERT_PEM_FILE: &str = "mitmproxy-ca-cert.pem";
-const CA_CERT_CER_FILE: &str = "mitmproxy-ca-cert.cer";
+/// The CA's private key followed by its root certificate (PEM, mode 0600).
+pub const CA_KEY_FILE: &str = "kage-ca.pem";
+/// The root certificate alone (PEM): the file clients trust.
+pub const CA_CERT_FILE: &str = "kage-ca-cert.pem";
+/// `O=` of the root and of every leaf.
+const CA_ORG: &str = "Kage";
 const LEAF_CACHE_CAPACITY: usize = 100;
 
 struct LruCache {
@@ -142,7 +146,7 @@ impl SelfSignCa {
     /// Loads an existing CA from `store_path` or generates and persists a new one.
     pub fn open(store_path: impl AsRef<Path>) -> Result<Self, CaError> {
         let dir = ensure_store_dir(store_path.as_ref())?;
-        let ca_file = dir.join(CA_KEY_CERT_FILE);
+        let ca_file = dir.join(CA_KEY_FILE);
 
         if ca_file.exists() {
             let meta = fs::metadata(&ca_file)?;
@@ -171,8 +175,7 @@ impl SelfSignCa {
         write_key_file_0600(&ca_file, combined.as_bytes())?;
         enforce_key_mode_0600(&ca_file)?;
 
-        fs::write(dir.join(CA_CERT_PEM_FILE), cert_pem.as_bytes())?;
-        fs::write(dir.join(CA_CERT_CER_FILE), cert_pem.as_bytes())?;
+        fs::write(dir.join(CA_CERT_FILE), cert_pem.as_bytes())?;
 
         Ok(Self {
             store_path: Some(dir),
@@ -189,9 +192,9 @@ impl SelfSignCa {
         self.store_path.as_deref()
     }
 
-    /// Path to `mitmproxy-ca-cert.pem` if disk-backed.
+    /// Path to [`CA_CERT_FILE`] if disk-backed.
     pub fn ca_cert_path(&self) -> Option<PathBuf> {
-        self.store_path.as_ref().map(|d| d.join(CA_CERT_PEM_FILE))
+        self.store_path.as_ref().map(|d| d.join(CA_CERT_FILE))
     }
 
     /// Root CA certificate DER bytes.
@@ -302,7 +305,7 @@ impl SelfSignCa {
 
         let mut dn = DistinguishedName::new();
         // RDN order: O before CN.
-        dn.push(DnType::OrganizationName, "mitmproxy");
+        dn.push(DnType::OrganizationName, CA_ORG);
         dn.push(DnType::CommonName, common_name);
         params.distinguished_name = dn;
 
@@ -442,8 +445,8 @@ fn generate_root_ca() -> Result<GeneratedCa, CaError> {
     params.serial_number = Some(serial_from_now());
 
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::OrganizationName, "mitmproxy");
-    dn.push(DnType::CommonName, "mitmproxy");
+    dn.push(DnType::OrganizationName, CA_ORG);
+    dn.push(DnType::CommonName, "Kage CA");
     params.distinguished_name = dn;
 
     params.not_before = now - TimeDuration::hours(48);

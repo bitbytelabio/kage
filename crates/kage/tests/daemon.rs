@@ -52,6 +52,39 @@ fn spawn_attach_sessions_and_port() {
 }
 
 #[test]
+fn projects_share_the_user_ca() {
+    let p = Project::new("shared-ca");
+    // `ls` spawns kaged; `daemon status` only reads it.
+    p.ok("t", &["ls"]);
+    let a = p.json("t", &["daemon", "status"])["ca"].clone();
+
+    let proj2 = p.root.join("proj2");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::fs::create_dir_all(proj2.join("kage-data/_kaged")).unwrap();
+    std::fs::write(
+        proj2.join("kage-data/_kaged/proxy.addr"),
+        format!("127.0.0.1:{port}"),
+    )
+    .unwrap();
+    let run2 = |args: &[&str]| p.cmd("t", Some(&proj2)).args(args).output().unwrap();
+    let _ = run2(&["ls"]);
+    let out = run2(&["daemon", "status"]);
+    let _ = run2(&["daemon", "stop", "--force"]);
+    let b: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+
+    let want = p.root.join("state/kage/ca/kage-ca-cert.pem");
+    assert_eq!(a.as_str().map(std::path::Path::new), Some(want.as_path()));
+    assert_eq!(b["ca"], a, "both projects use the per-user CA");
+    assert!(!p.data.join("_ca").exists(), "no per-project CA");
+    assert!(!proj2.join("kage-data/_ca").exists(), "no per-project CA");
+}
+
+#[test]
 fn user_run_daemon_is_attached_not_replaced() {
     let p = Project::new("userrun");
     let mut child: Child = Command::new(kaged())

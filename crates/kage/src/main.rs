@@ -18,6 +18,7 @@ mod verbs;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use kage_proxy::{HarExportOptions, HarImportOptions, PageQuery, Traffic, TrafficOptions};
@@ -105,8 +106,12 @@ pub(crate) enum Cmd {
     Daemon(verbs::DaemonCmd),
     /// Run kaged in the foreground (user-run mode) with these listener flags.
     Proxy(verbs::ProxyArgs),
-    /// Print the absolute path of the CA certificate clients must trust.
-    Ca,
+    /// Print the shared Kage CA certificate path; `status`, `trust`, `untrust` manage the OS
+    /// trust store browsers read.
+    Ca {
+        #[command(subcommand)]
+        cmd: Option<CaCmd>,
+    },
     /// Export or import HAR 1.2 documents.
     Har {
         #[command(subcommand)]
@@ -146,6 +151,23 @@ pub(crate) enum HarCmd {
     },
     /// Import a HAR file into the store.
     Import { file: PathBuf },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum CaCmd {
+    /// Where the CA is and whether the OS store browsers read holds it (JSON).
+    Status,
+    /// Trust the CA: Linux → the NSS shared DB; macOS → the login Keychain (needs --keychain).
+    Trust {
+        #[arg(long)]
+        keychain: bool,
+    },
+    /// Remove it: Linux → every kage-ca-* NSS entry; macOS → the Keychain entry (needs
+    /// --keychain).
+    Untrust {
+        #[arg(long)]
+        keychain: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -193,10 +215,7 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
         client::set_read_only();
     }
     match cli.cmd {
-        Cmd::Ca => {
-            let data = client::resolve_data(data_flag.as_deref())?;
-            legacy(ca(&data))
-        }
+        Cmd::Ca { cmd } => ca(cmd),
         Cmd::Har { cmd } => {
             let data = client::resolve_data(data_flag.as_deref())?;
             legacy(har(&data, cmd))
@@ -233,10 +252,7 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
         Cmd::Grpc(args) => legacy(grpc::run(args).await),
         Cmd::Graphql(args) => legacy(graphql::run(args).await),
         #[cfg(feature = "browser-fingerprint")]
-        Cmd::Fp(args) => {
-            let data = client::resolve_data(data_flag.as_deref())?;
-            legacy(fp::run(&data, args).await)
-        }
+        Cmd::Fp(args) => legacy(fp::run(args).await),
         Cmd::Ref(args) => verbs::reference(fmt, args),
         Cmd::Skill(cmd) => skill::run(fmt, cmd),
         Cmd::Mcp => {
@@ -281,18 +297,71 @@ fn read_only_ok(cmd: &Cmd) -> bool {
     }
 }
 
-fn ca(data: &Path) -> CliResult {
-    let path = data.join("_ca").join("mitmproxy-ca-cert.pem");
-    if !path.is_file() {
-        let tr = Traffic::open(data, TrafficOptions::new("127.0.0.1:0"))?;
-        tr.close()?;
+/// `kage ca [status|trust|untrust]`: the per-user CA, no data directory.
+fn ca(cmd: Option<CaCmd>) -> Result<u8, RpcError> {
+    if let Some(CaCmd::Trust { keychain } | CaCmd::Untrust { keychain }) = &cmd {
+        let macos = cfg!(target_os = "macos");
+        let usage = if *keychain && !macos {
+            Some("--keychain is macOS only")
+        } else if macos && !*keychain {
+            Some(
+                "macOS browsers read the login Keychain, which every app of this user trusts: pass --keychain to confirm",
+            )
+        } else if !macos && !cfg!(target_os = "linux") {
+            Some("no supported trust store on this OS; browsers use the SPKI flag")
+        } else {
+            None
+        };
+        if let Some(msg) = usage {
+            return Err(RpcError::new("usage", msg, exit::USAGE));
+        }
     }
-    println!("{}", path.display());
+    legacy(ca_run(cmd))
+}
+
+fn ca_run(cmd: Option<CaCmd>) -> CliResult {
+    use kage_daemon::ca;
+    let user_ca = ca::ensure()?;
+    let nss_db = || ca::nss_db_default().ok_or("HOME is not set: no NSS DB");
+    match cmd {
+        None => println!("{}", user_ca.cert.display()),
+        Some(CaCmd::Status) => println!(
+            "{}",
+            serde_json::json!({"cert": user_ca.cert, "sha256": user_ca.sha256, "store": ca::status(&user_ca)})
+        ),
+        Some(CaCmd::Trust { .. }) => {
+            if cfg!(target_os = "linux") {
+                ca::nss_install(&nss_db()?, &user_ca)?;
+            } else {
+                ca::keychain_install(&user_ca)?;
+            }
+            println!("{}", serde_json::to_string(&ca::status(&user_ca))?);
+        }
+        Some(CaCmd::Untrust { .. }) => {
+            if cfg!(target_os = "linux") {
+                let removed = ca::nss_remove_all(&nss_db()?)?;
+                println!(
+                    "{}",
+                    serde_json::json!({"removed": removed, "store": ca::status(&user_ca)})
+                );
+            } else {
+                ca::keychain_remove(&user_ca)?;
+                println!("{}", serde_json::to_string(&ca::status(&user_ca))?);
+            }
+        }
+    }
     Ok(())
 }
 
+/// The project store at `data`, opened in-process with the shared Kage CA (tools without kaged).
+pub(crate) fn open_traffic(data: &Path) -> Result<Arc<Traffic>, Box<dyn std::error::Error>> {
+    let mut opts = TrafficOptions::new("127.0.0.1:0");
+    opts.ca_dir = Some(kage_daemon::ca::ensure()?.dir);
+    Ok(Traffic::open(data, opts)?)
+}
+
 fn har(data: &Path, cmd: HarCmd) -> CliResult {
-    let tr = Traffic::open(data, TrafficOptions::new("127.0.0.1:0"))?;
+    let tr = open_traffic(data)?;
     let res = match cmd {
         HarCmd::Export { out, hosts } => (|| -> CliResult {
             let q = PageQuery {

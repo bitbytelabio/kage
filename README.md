@@ -45,7 +45,16 @@ Configure your client to use that address as its HTTP proxy. To inspect HTTPS, r
 
 Trust this CA only in a dedicated testing environment. Stop the proxy with `Ctrl-C` and remove trust when it is no longer needed.
 
-Kage stores its index, blobs, CA, vault and daemon state in the nearest `kage-data/` above the working directory (else `./kage-data`). Select another directory with `--data` or `KAGE_DATA`.
+One CA serves every project of the user: `$XDG_STATE_HOME/kage/ca/`, else `~/Library/Application Support/kage/ca/` (macOS) or `~/.local/state/kage/ca/`. Browser profiles trust it through the OS store when it holds the CA, else by SPKI flag:
+
+```sh
+kage ca status              # the cert, its SHA-256, and whether the store holds it
+kage ca trust               # Linux: the NSS shared DB (needs certutil); also done when a profile starts
+kage ca trust --keychain    # macOS: the login Keychain, trusted by every app of this user
+kage ca untrust [--keychain]
+```
+
+Kage stores its index, blobs, vault and daemon state in the nearest `kage-data/` above the working directory (else `./kage-data`). Select another directory with `--data` or `KAGE_DATA`.
 
 ## Work with traffic
 

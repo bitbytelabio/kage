@@ -282,7 +282,21 @@ async fn start(
     let eng = engine(&cx.d).await?;
     let addr = cx.d.traffic.proxy_addr();
     let addr = addr.trim_start_matches("http://");
-    let ca = std::fs::read_to_string(cx.d.traffic.ca_cert_path()).ok();
+    let cert = cx.d.traffic.ca_cert_path();
+    let ca = tokio::task::spawn_blocking(move || {
+        let pem = std::fs::read_to_string(&cert)
+            .map_err(|e| CallError::runtime(format!("read the Kage CA {}: {e}", cert.display())))?;
+        match crate::ca::load(&cert, &pem).and_then(|ca| crate::ca::trusted_for_browsers(&ca)) {
+            Ok(true) => Ok(None),
+            Ok(false) => Ok(Some(pem)),
+            Err(e) => {
+                tracing::warn!(err = %e, "[kaged] CA trust store; falling back to the SPKI flag");
+                Ok(Some(pem))
+            }
+        }
+    })
+    .await
+    .map_err(|e| CallError::runtime(e.to_string()))??;
     let run = eng
         .start(
             &p.shardx_id,
@@ -306,10 +320,24 @@ async fn start(
     cx.d.events.emit(
         "browser",
         &cx.s.id,
-        &format!("profile {name} started pid={} tag={}", run.pid, p.tag),
+        &format!(
+            "profile {name} started pid={} tag={} trust={}",
+            run.pid,
+            p.tag,
+            trust_mode(&run)
+        ),
         json!({"profile": name, "state": "running", "pid": run.pid}),
     );
     Ok(run)
+}
+
+/// How `run` trusts the Kage CA: the OS store ([`crate::ca::STORE`]) or `spki` (the flag).
+fn trust_mode(run: &Running) -> &'static str {
+    if run.ca_by_spki {
+        "spki"
+    } else {
+        crate::ca::STORE
+    }
 }
 
 /// A running profile, for reads (never starts one).
@@ -438,7 +466,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.start", Effect::Mutates)
-            .doc("Starts a profile (headless unless created headed or `headed`), through the capture proxy, QUIC off, WebRTC blocked, Kage CA trusted. Pages get a virtual authenticator with the account's passkeys.")
+            .doc("Starts a profile (headless unless created headed or `headed`), through the capture proxy, QUIC off, WebRTC blocked, Kage CA trusted through the OS store (NSS on Linux, installed automatically; the login Keychain on macOS after `kage ca trust --keychain`), else by SPKI flag; `trust` says which. Pages get a virtual authenticator with the account's passkeys.")
             .arg("name", "string", "profile name")
             .returns("map")
             .opts(&[("headed", "bool", "show a window"), ("geo_auto", "bool", "resolve \"auto\" timezone/locale by a direct geo lookup"), ("widevine", "bool", "add the cached Widevine CDM")]),
@@ -447,7 +475,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let name = a.req_str("name")?;
             let headed = a.get("headed").map(|_| a.bool("headed")).transpose()?;
             let r = start(&cx, &name, headed, a.bool("geo_auto")?, a.bool("widevine")?).await?;
-            Ok(json!({"name": name, "state": "running", "pid": r.pid}))
+            let trust = trust_mode(&r);
+            let mut out = json!({"name": name, "state": "running", "pid": r.pid, "trust": trust});
+            let hint = if trust != "spki" {
+                None
+            } else if cfg!(target_os = "linux") {
+                Some("install certutil (libnss3-tools or nss-tools) so profiles trust the Kage CA from the NSS store; details in kaged.log")
+            } else if cfg!(target_os = "macos") {
+                Some("kage ca trust --keychain trusts the Kage CA in the login Keychain (every app of this user)")
+            } else {
+                None
+            };
+            if let Some(h) = hint {
+                out["hint"] = json!(h);
+            }
+            Ok(out)
         },
     );
     r.register(

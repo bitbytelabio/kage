@@ -1,7 +1,8 @@
 //! Browser profiles for Kage on [`kage_shardx`]: launch a saved ShardX profile through Kage's
-//! capture proxy (its own source tag, Kage CA trusted by SPKI, QUIC off, WebRTC blocked), then
-//! drive it over CDP: pages, JS, screenshots, cookies, DOM storage, raw CDP, and a WebAuthn
-//! virtual authenticator whose credentials sync with the vault (see [`webauthn`]).
+//! capture proxy (its own source tag, Kage CA trusted through the OS store, or by SPKI, QUIC off,
+//! WebRTC blocked), then drive it over CDP: pages, JS, screenshots, cookies, DOM storage, raw
+//! CDP, and a WebAuthn virtual authenticator whose credentials sync with the vault (see
+//! [`webauthn`]).
 
 #![forbid(unsafe_code)]
 
@@ -58,7 +59,8 @@ pub struct StartOptions {
     /// [`forward::TagForwarder`] (Chromium only answers 407s, Kage never sends one).
     pub proxy: Option<String>,
     pub headless: bool,
-    /// Kage's CA (PEM): trusted by SPKI, scoped to this browser.
+    /// Kage's CA (PEM) when no trust store the engine reads holds it: trusted by SPKI flag for
+    /// this browser only; `None` when the OS store trusts it.
     pub ca_pem: Option<String>,
     /// Look up `"auto"` geo fields directly instead of using the host's.
     pub geo_auto: bool,
@@ -185,6 +187,7 @@ impl Engine {
         Ok(Running {
             _forwarder: forwarder,
             pid: session.pid,
+            ca_by_spki: o.ca_pem.is_some(),
             session: Mutex::new(Some(session)),
             cdp,
             page: Mutex::new(None),
@@ -199,6 +202,8 @@ pub struct Running {
     /// Lives as long as the browser.
     _forwarder: Option<forward::TagForwarder>,
     pub pid: u32,
+    /// Kage's CA is trusted by the SPKI flag (`StartOptions::ca_pem` was set).
+    pub ca_by_spki: bool,
     session: Mutex<Option<BrowserSession>>,
     pub cdp: Arc<CdpClient>,
     /// The page target driven by `goto`/`eval`/`shot` and its flattened session.

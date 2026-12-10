@@ -61,8 +61,10 @@ fn inputs(dir: &std::path::Path, script: &str) -> (PathBuf, PathBuf) {
     (script_path, req)
 }
 
-async fn kage(args: &[&std::ffi::OsStr]) -> Output {
+/// Runs `kage` with the per-user state (the shared CA) under `dir`.
+async fn kage(dir: &std::path::Path, args: &[&std::ffi::OsStr]) -> Output {
     let out = Command::new(env!("CARGO_BIN_EXE_kage"))
+        .env("XDG_STATE_HOME", dir.join("state"))
         .args(args)
         .kill_on_drop(true)
         .output();
@@ -79,12 +81,15 @@ async fn prints_table() {
     let endpoint = h1_server().await;
     let dir = temp_dir("table");
     let (script, req) = inputs(&dir, NUMBERS);
-    let out = kage(&[
-        "intruder".as_ref(),
-        script.as_os_str(),
-        req.as_os_str(),
-        endpoint.as_ref(),
-    ])
+    let out = kage(
+        &dir,
+        &[
+            "intruder".as_ref(),
+            script.as_os_str(),
+            req.as_os_str(),
+            endpoint.as_ref(),
+        ],
+    )
     .await;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -112,15 +117,18 @@ async fn records_into_history() {
     let dir = temp_dir("record");
     let (script, req) = inputs(&dir, NUMBERS);
     let data = dir.join("data");
-    let out = kage(&[
-        "--data".as_ref(),
-        data.as_os_str(),
-        "intruder".as_ref(),
-        "--record".as_ref(),
-        script.as_os_str(),
-        req.as_os_str(),
-        endpoint.as_ref(),
-    ])
+    let out = kage(
+        &dir,
+        &[
+            "--data".as_ref(),
+            data.as_os_str(),
+            "intruder".as_ref(),
+            "--record".as_ref(),
+            script.as_os_str(),
+            req.as_os_str(),
+            endpoint.as_ref(),
+        ],
+    )
     .await;
     assert!(
         out.status.success(),
@@ -171,13 +179,16 @@ async fn runs_bundled_example() {
     let endpoint = h1_server().await;
     let dir = temp_dir("example");
     let (_, req) = inputs(&dir, "");
-    let out = kage(&[
-        "intruder".as_ref(),
-        "--example".as_ref(),
-        "numbers".as_ref(),
-        req.as_os_str(),
-        endpoint.as_ref(),
-    ])
+    let out = kage(
+        &dir,
+        &[
+            "intruder".as_ref(),
+            "--example".as_ref(),
+            "numbers".as_ref(),
+            req.as_os_str(),
+            endpoint.as_ref(),
+        ],
+    )
     .await;
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -198,20 +209,26 @@ async fn runs_bundled_example() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_example_fails() {
-    let out = kage(&["intruder".as_ref(), "--example".as_ref(), "nope".as_ref()]).await;
+    let dir = temp_dir("unknown");
+    let out = kage(
+        &dir,
+        &["intruder".as_ref(), "--example".as_ref(), "nope".as_ref()],
+    )
+    .await;
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("available:") && stderr.contains("basic"),
         "{stderr}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn syntax_error_fails() {
     let dir = temp_dir("syntax");
     let (script, _) = inputs(&dir, "fn queue_requests(target, wordlists) { let = ; }");
-    let out = kage(&["intruder".as_ref(), script.as_os_str()]).await;
+    let out = kage(&dir, &["intruder".as_ref(), script.as_os_str()]).await;
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("compile error"), "{stderr}");

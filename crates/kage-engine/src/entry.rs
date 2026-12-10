@@ -56,7 +56,8 @@ pub struct ProxyOptions {
     pub stream_large_bodies: usize,
     /// Skip upstream TLS certificate verification (`true` in kage).
     pub ssl_insecure: bool,
-    /// Directory for `_ca/mitmproxy-ca.pem` etc. `None` creates an in-memory CA.
+    /// Directory of the CA files ([`crate::CA_KEY_FILE`], [`crate::CA_CERT_FILE`]). `None`
+    /// creates an in-memory CA.
     pub ca_root_path: Option<PathBuf>,
     /// Optional static upstream proxy URL (ignored if `set_upstream_proxy` is set).
     pub upstream: Option<String>,
