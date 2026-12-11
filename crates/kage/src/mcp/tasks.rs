@@ -1,11 +1,15 @@
 //! MCP tasks backed by kage jobs: the task id is the job id.
 
+use kage_script::Effect;
 use rmcp::ErrorData as McpError;
+use rmcp::RoleServer;
 use rmcp::model::{DetailedTask, GetTaskResult, JsonObject, Task, TaskPayload, TaskStatus};
+use rmcp::service::RequestContext;
 use serde_json::{Value, json};
 
 use super::Inner;
-use super::tools::call_fn;
+use super::approve;
+use super::tools::{call_fn, call_summary, effect_of};
 
 /// Suggested `tasks/get` polling interval.
 const POLL_MS: u64 = 2000;
@@ -97,9 +101,22 @@ pub(super) async fn get(sh: &Inner, task_id: &str) -> Result<GetTaskResult, McpE
     Ok(GetTaskResult::new(task_of(task_id, &v)))
 }
 
-pub(super) async fn cancel(sh: &Inner, task_id: &str) -> Result<(), McpError> {
+pub(super) async fn cancel(
+    sh: &Inner,
+    task_id: &str,
+    ctx: &RequestContext<RoleServer>,
+) -> Result<(), McpError> {
     let job = job_arg(task_id)?;
-    call_fn(sh, sh.key.clone(), "job.cancel", json!({"job": job}), None)
+    let args = json!({"job": job});
+    approve::confirm(
+        sh,
+        ctx,
+        &call_summary("job.cancel", &args),
+        effect_of("job.cancel", &args).unwrap_or(Effect::Sends),
+    )
+    .await
+    .map_err(|w| McpError::invalid_request(w, None))?;
+    call_fn(sh, sh.key.clone(), "job.cancel", args, None)
         .await
         .map(drop)
         .map_err(|e| kage_err(&e))

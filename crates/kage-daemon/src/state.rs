@@ -245,10 +245,26 @@ impl StateDb {
             .unwrap_or(0)
     }
 
+    /// Records sessions' budget links `(id, parent, cap)` (at open, or when the cap changes):
+    /// the parent is fixed by the first record.
+    pub(crate) fn budget_link(
+        &self,
+        links: &[(String, String, Option<i64>)],
+    ) -> Result<(), CallError> {
+        let mut c = self.conn();
+        let tx = c.transaction().map_err(db_err)?;
+        for (id, parent, cap) in links {
+            tx.execute(LINK, params![id, parent, cap])
+                .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
     /// Spends `n` requests for the caller and every ancestor, all or none. `live` is the chain
     /// of live sessions as `(id, parent, cap)`, caller first; it is recorded, so the walk
-    /// continues through ancestors that have since closed or expired (at most 16 levels).
-    /// Fails closed: a database error refuses the send.
+    /// continues through ancestors that have since closed or expired, along the parents first
+    /// recorded. Fails closed: a database error, an ancestor with no recorded budget, or a
+    /// cyclic or over-deep ([`MAX_CHAIN`]) chain refuses the send.
     pub(crate) fn budget_spend(
         &self,
         live: &[(String, String, Option<i64>)],
@@ -258,28 +274,40 @@ impl StateDb {
         let mut c = self.conn();
         let tx = c.transaction().map_err(db)?;
         for (id, parent, cap) in live {
-            tx.execute(
-                "INSERT INTO budget_chain(session,parent,cap) VALUES(?1,?2,?3) ON CONFLICT(session) DO UPDATE SET parent=?2, cap=?3",
-                params![id, parent, cap],
-            )
-            .map_err(db)?;
+            tx.execute(LINK, params![id, parent, cap]).map_err(db)?;
         }
         let mut chain: Vec<(String, Option<i64>)> =
             live.iter().map(|(id, _, cap)| (id.clone(), *cap)).collect();
-        let mut parent = live.last().map(|l| l.1.clone()).unwrap_or_default();
-        while !parent.is_empty() && chain.len() < 16 {
-            let Some((next, cap)) = tx
+        let mut next = match live.last() {
+            Some((id, _, _)) => tx
+                .query_row(
+                    "SELECT parent FROM budget_chain WHERE session=?",
+                    params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(db)?,
+            None => String::new(),
+        };
+        while !next.is_empty() {
+            if chain.len() >= MAX_CHAIN || chain.iter().any(|(id, _)| *id == next) {
+                return Err(BudgetErr::Db(format!(
+                    "the session chain above {next} is cyclic or deeper than {MAX_CHAIN}"
+                )));
+            }
+            let Some((parent, cap)) = tx
                 .query_row(
                     "SELECT parent,cap FROM budget_chain WHERE session=?",
-                    params![parent],
+                    params![next],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
                 )
                 .optional()
                 .map_err(db)?
             else {
-                break;
+                return Err(BudgetErr::Db(format!(
+                    "ancestor session {next} has no recorded budget"
+                )));
             };
-            chain.push((std::mem::replace(&mut parent, next), cap));
+            chain.push((std::mem::replace(&mut next, parent), cap));
         }
         for (id, cap) in &chain {
             if let Some(cap) = cap {
@@ -360,9 +388,83 @@ impl StateDb {
     }
 }
 
+/// Most sessions in one budget chain.
+pub(crate) const MAX_CHAIN: usize = 256;
+
+/// Records a budget link; the parent is fixed by the first record, the cap follows the session.
+const LINK: &str = "INSERT INTO budget_chain(session,parent,cap) VALUES(?1,?2,?3) ON CONFLICT(session) DO UPDATE SET cap=excluded.cap";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_parent_closed_before_any_send_still_caps_its_child() {
+        let s = db("closedfirst");
+        s.budget_link(&[link("c", "p", None), link("p", "", Some(1))])
+            .expect("link");
+        s.budget_spend(&[link("c", "p", None)], 1).expect("first");
+        assert_eq!(
+            s.budget_spend(&[link("c", "p", None)], 1),
+            Err(BudgetErr::Exhausted {
+                session: "p".to_owned(),
+                sent: 1,
+                cap: 1
+            })
+        );
+    }
+
+    #[test]
+    fn a_deep_chain_is_capped_by_its_root() {
+        let s = db("deep");
+        let mut links = vec![link("s0", "", Some(1))];
+        for i in 1..40 {
+            links.push(link(&format!("s{i}"), &format!("s{}", i - 1), None));
+        }
+        s.budget_link(&links).expect("link");
+        s.budget_spend(&[link("s39", "s38", None)], 1).expect("first");
+        match s.budget_spend(&[link("s39", "s38", None)], 1) {
+            Err(BudgetErr::Exhausted { session, .. }) => assert_eq!(session, "s0"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reopened_session_keeps_its_recorded_parent() {
+        let s = db("reopen");
+        s.budget_spend(&[link("c", "p", None), link("p", "", Some(1))], 1)
+            .expect("first");
+        assert!(matches!(
+            s.budget_spend(&[link("c", "", None)], 1),
+            Err(BudgetErr::Exhausted { ref session, .. }) if session == "p"
+        ));
+    }
+
+    #[test]
+    fn a_cyclic_deep_or_broken_chain_refuses() {
+        let s = db("broken");
+        s.budget_link(&[link("a", "b", None), link("b", "a", None)])
+            .expect("link");
+        assert!(matches!(
+            s.budget_spend(&[link("a", "b", None)], 1),
+            Err(BudgetErr::Db(_))
+        ));
+        let mut links = Vec::new();
+        for i in 0..=MAX_CHAIN {
+            links.push(link(&format!("l{i}"), &format!("l{}", i + 1), None));
+        }
+        links.push(link(&format!("l{}", MAX_CHAIN + 1), "", None));
+        s.budget_link(&links).expect("link");
+        assert!(matches!(
+            s.budget_spend(&[link("l0", "l1", None)], 1),
+            Err(BudgetErr::Db(_))
+        ));
+        assert!(matches!(
+            s.budget_spend(&[link("x", "gone", None)], 1),
+            Err(BudgetErr::Db(_))
+        ));
+        assert_eq!(s.budget_sent("a"), 0);
+    }
 
     fn db(name: &str) -> StateDb {
         let dir = std::env::temp_dir().join(format!("kage-state-{}-{name}", std::process::id()));

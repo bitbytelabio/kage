@@ -254,7 +254,7 @@ pub(super) fn clip(s: &str) -> String {
 }
 
 /// `func` with its arguments, for an approval prompt.
-fn call_summary(func: &str, args: &Value) -> String {
+pub(super) fn call_summary(func: &str, args: &Value) -> String {
     clip(&format!(
         "{func} {}",
         serde_json::to_string_pretty(args).unwrap_or_default()
@@ -263,7 +263,7 @@ fn call_summary(func: &str, args: &Value) -> String {
 
 /// The effect of calling `func` with `args` (raised by options like `reveal`); `None` for a
 /// function this build does not know.
-fn effect_of(func: &str, args: &Value) -> Option<Effect> {
+pub(super) fn effect_of(func: &str, args: &Value) -> Option<Effect> {
     kage_daemon::functions()
         .iter()
         .find(|d| d.name == func)
@@ -289,12 +289,25 @@ fn typed_call(sh: &Inner, d: &FnDesc, a: &Value) -> (String, Value, Option<Strin
     (session, args, idem)
 }
 
+/// A prompt naming the session a call runs as when it is not this client's own.
+fn as_session(sh: &Inner, session: &str, what: String) -> String {
+    if session == sh.key {
+        what
+    } else {
+        format!("{what}\n(as session {session})")
+    }
+}
+
 /// What a call needs approved: its prompt text and effect; `None` for tools that only read.
 fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect)> {
     if let Some(d) = sh.typed.get(name) {
-        let (_, args, _) = typed_call(sh, d, a);
-        return Some((call_summary(&d.name, &args), d.effect_of(&args)));
+        let (session, args, _) = typed_call(sh, d, a);
+        return Some((
+            as_session(sh, &session, call_summary(&d.name, &args)),
+            d.effect_of(&args),
+        ));
     }
+    let session = a["session"].as_str().unwrap_or(&sh.key);
     match name {
         "call" => {
             let func = a["func"].as_str().unwrap_or_default();
@@ -305,15 +318,28 @@ fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect)> {
             };
             // A function this build does not know (a newer daemon) counts as sending.
             Some((
-                call_summary(func, &args),
+                as_session(sh, session, call_summary(func, &args)),
                 effect_of(func, &args).unwrap_or(Effect::Sends),
             ))
         }
         // A script may do anything its session may: it counts as sending.
         "exec" => Some((
+            as_session(
+                sh,
+                session,
+                format!(
+                    "this script:\n{}",
+                    clip(a["code"].as_str().unwrap_or_default())
+                ),
+            ),
+            Effect::Sends,
+        )),
+        "session_open" => Some((call_summary("session_open", a), Effect::Mutates)),
+        // Closing forwards the intercept items the session holds, like icpt.fwd.
+        "session_close" => Some((
             format!(
-                "this script:\n{}",
-                clip(a["code"].as_str().unwrap_or_default())
+                "session_close {} (forwards the intercept items it holds)",
+                a["session"].as_str().unwrap_or(&sh.key)
             ),
             Effect::Sends,
         )),
@@ -517,6 +543,25 @@ mod tests {
 
     fn schema_of(t: &Tool) -> Value {
         Value::Object((*t.input_schema).clone())
+    }
+
+    #[test]
+    fn session_tools_ask_first() {
+        let sh = Inner::for_tests(super::super::Policy::Mutates);
+        let effect = |name: &str, a: Value| approval_of(&sh, name, &a).map(|(_, e)| e);
+        assert_eq!(
+            effect("session_open", json!({"name": "sub"})),
+            Some(Effect::Mutates)
+        );
+        assert_eq!(effect("session_close", json!({})), Some(Effect::Sends));
+        assert_eq!(effect("session_list", json!({})), None);
+        let (what, _) = approval_of(
+            &sh,
+            "call",
+            &json!({"func": "history.ls", "session": "kage://s/other"}),
+        )
+        .expect("call");
+        assert!(what.contains("kage://s/other"), "{what}");
     }
 
     #[test]

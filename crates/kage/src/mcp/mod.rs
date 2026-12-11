@@ -86,6 +86,24 @@ struct Inner {
     legacy_subs: Mutex<HashSet<String>>,
 }
 
+#[cfg(test)]
+impl Inner {
+    /// A server state for unit tests: no tools, no events.
+    fn for_tests(policy: Policy) -> Self {
+        Self {
+            data: PathBuf::new(),
+            key: "mcp:test".to_owned(),
+            typed: HashMap::new(),
+            tools: Vec::new(),
+            policy,
+            no_events: true,
+            approvals: Mutex::new(HashMap::new()),
+            events_started: AtomicBool::new(false),
+            legacy_subs: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
 /// The MCP server: cheap to clone, one per stdio connection.
 #[derive(Clone)]
 pub(crate) struct KageMcp(Arc<Inner>);
@@ -257,9 +275,9 @@ impl ServerHandler for KageMcp {
     async fn cancel_task(
         &self,
         request: CancelTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        tasks::cancel(&self.0, &request.task_id).await
+        tasks::cancel(&self.0, &request.task_id, &context).await
     }
 }
 

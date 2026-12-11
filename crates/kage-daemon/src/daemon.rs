@@ -225,6 +225,8 @@ impl Daemon {
             })
             .map_err(|e| RpcError::new("usage", e, exit::USAGE))?;
         if created {
+            // A failed record leaves a missing row, which budget_spend refuses.
+            let _ = crate::fns::http::budget_record(self, &s);
             self.events.emit(
                 "session",
                 &s.id,

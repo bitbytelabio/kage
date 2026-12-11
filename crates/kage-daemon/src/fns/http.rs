@@ -14,7 +14,8 @@ use serde_json::{Map, Value, json};
 use super::blocking;
 use super::expand::{Probes, expand_text, oast_probes};
 use super::history::ex_id;
-use crate::daemon::Cx;
+use crate::daemon::{Cx, Daemon};
+use crate::sessions::Session;
 use crate::util::proxy_err;
 
 /// Response body bytes compared by `diff` and fingerprinted.
@@ -301,32 +302,52 @@ pub(crate) fn diff_ids(cx: &Cx, a: &str, b: &str) -> Result<Value, CallError> {
     Ok(v)
 }
 
+/// A session's `budget.requests` cap. A cap above i64::MAX is as good as none, but still a
+/// cap: saturated, never dropped.
+pub(crate) fn budget_cap(s: &Session) -> Result<Option<i64>, CallError> {
+    s.setting("budget.requests")
+        .map(|v| {
+            v.trim()
+                .parse::<u64>()
+                .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+                .map_err(|_| CallError::usage(format!("budget.requests is not a number: {v}")))
+        })
+        .transpose()
+}
+
+/// The budget links `(id, parent, cap)` of `s` and its live ancestors, `s` first; a parent
+/// that closed or expired is followed through the recorded chain instead.
+pub(crate) fn budget_links(
+    d: &Daemon,
+    s: &Session,
+) -> Result<Vec<(String, String, Option<i64>)>, CallError> {
+    let mut live: Vec<(String, String, Option<i64>)> =
+        vec![(s.id.clone(), s.parent.clone(), budget_cap(s)?)];
+    let mut parent = s.parent.clone();
+    while !parent.is_empty()
+        && live.len() <= crate::state::MAX_CHAIN
+        && !live.iter().any(|(id, ..)| *id == parent)
+    {
+        let Some(p) = d.sessions.resolve(&parent) else {
+            break;
+        };
+        live.push((p.id.clone(), p.parent.clone(), budget_cap(&p)?));
+        parent = p.parent.clone();
+    }
+    Ok(live)
+}
+
+/// Records `s`'s budget links now (at open, or when its cap changes), so its ancestors' caps
+/// apply even if they close before it sends.
+pub(crate) fn budget_record(d: &Daemon, s: &Session) -> Result<(), CallError> {
+    d.state.budget_link(&budget_links(d, s)?)
+}
+
 /// Checks and counts the request budget (`budget.requests`) of the session and of every
 /// ancestor session: a subagent's requests count against its parents' caps too. Counters live
 /// in the project state, so a daemon restart does not reset them.
 pub(crate) fn spend(cx: &Cx, n: i64) -> Result<(), CallError> {
-    // A cap above i64::MAX is as good as none, but still a cap: saturate, never drop it.
-    let cap = |s: &crate::sessions::Session| -> Result<Option<i64>, CallError> {
-        s.setting("budget.requests")
-            .map(|v| {
-                v.trim()
-                    .parse::<u64>()
-                    .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
-                    .map_err(|_| CallError::usage(format!("budget.requests is not a number: {v}")))
-            })
-            .transpose()
-    };
-    let mut live: Vec<(String, String, Option<i64>)> =
-        vec![(cx.s.id.clone(), cx.s.parent.clone(), cap(&cx.s)?)];
-    let mut parent = cx.s.parent.clone();
-    while !parent.is_empty() && live.len() < 16 {
-        // A parent that closed or expired is followed through the recorded chain.
-        let Some(p) = cx.d.sessions.resolve(&parent) else {
-            break;
-        };
-        live.push((p.id.clone(), p.parent.clone(), cap(&p)?));
-        parent = p.parent.clone();
-    }
+    let live = budget_links(&cx.d, &cx.s)?;
     cx.d.state.budget_spend(&live, n).map_err(|e| match e {
         crate::state::BudgetErr::Db(e) => {
             CallError::runtime(format!("request budget check failed: {e}"))

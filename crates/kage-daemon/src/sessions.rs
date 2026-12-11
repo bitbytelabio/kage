@@ -261,18 +261,6 @@ impl Sessions {
 
     /// Opens a session; with `reuse`, returns the live session `key` names instead.
     pub(crate) fn open(&self, req: OpenReq) -> Result<(Arc<Session>, bool), String> {
-        if req.reuse
-            && let Some(s) = self.resolve(&req.key)
-        {
-            if req.ro && !s.ro {
-                return Err(format!(
-                    "session {} is writable: a read-only open cannot reuse it",
-                    s.handle()
-                ));
-            }
-            self.touch(&s);
-            return Ok((s, false));
-        }
         let parent = if req.parent.trim().is_empty() {
             None
         } else {
@@ -281,6 +269,29 @@ impl Sessions {
                     .ok_or_else(|| format!("parent session {} not found", req.parent))?,
             )
         };
+        // A child of a read-only session is read-only.
+        let ro = req.ro || parent.as_ref().is_some_and(|p| p.ro);
+        if req.reuse
+            && let Some(s) = self.resolve(&req.key)
+        {
+            if ro && !s.ro {
+                return Err(format!(
+                    "session {} is writable: a read-only open cannot reuse it",
+                    s.handle()
+                ));
+            }
+            if let Some(p) = &parent
+                && s.parent != p.id
+            {
+                return Err(format!(
+                    "session {} is not a child of {}: it cannot be reused as one",
+                    s.handle(),
+                    p.handle()
+                ));
+            }
+            self.touch(&s);
+            return Ok((s, false));
+        }
         let mut settings = parent
             .as_ref()
             .map(|p| p.settings.lock().unwrap_or_else(|e| e.into_inner()).clone())
@@ -291,8 +302,7 @@ impl Sessions {
             }
             settings.insert("scope".to_owned(), req.scope.clone());
         }
-        // A child of a read-only session is read-only and never inherits a reveal setting.
-        let ro = req.ro || parent.as_ref().is_some_and(|p| p.ro);
+        // A read-only session never inherits a reveal setting.
         if ro {
             settings.remove("vault.reveal");
         }
@@ -497,5 +507,52 @@ mod tests {
             panic!("a read-only open reused a writable session");
         };
         assert!(err.contains("cannot reuse"), "{err}");
+    }
+
+    #[test]
+    fn reuse_under_a_read_only_parent_stays_read_only() {
+        let ss = Sessions::load(tmp(), Duration::from_secs(60));
+        let (p, _) = ss
+            .open(OpenReq {
+                ro: true,
+                ..OpenReq::default()
+            })
+            .expect("parent");
+        ss.open(OpenReq {
+            key: "w".to_owned(),
+            ..OpenReq::default()
+        })
+        .expect("writable");
+        let err = ss
+            .open(OpenReq {
+                key: "w".to_owned(),
+                parent: p.handle(),
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .map(drop)
+            .expect_err("reused");
+        assert!(err.contains("cannot reuse"), "{err}");
+    }
+
+    #[test]
+    fn reuse_must_match_the_parent() {
+        let ss = Sessions::load(tmp(), Duration::from_secs(60));
+        let (p, _) = ss.open(OpenReq::default()).expect("parent");
+        ss.open(OpenReq {
+            key: "k".to_owned(),
+            ..OpenReq::default()
+        })
+        .expect("root");
+        let err = ss
+            .open(OpenReq {
+                key: "k".to_owned(),
+                parent: p.handle(),
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .map(drop)
+            .expect_err("reused");
+        assert!(err.contains("not a child of"), "{err}");
     }
 }
