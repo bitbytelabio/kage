@@ -199,8 +199,12 @@ kage fp send --profile chrome-158-windows --http 3 https://quic.browserleaks.com
 kage fp serve --listen '[::]:4433' --out profiles  # capture oracle: HTTPS + HTTP/3 on one port
 uv run scripts/fp-capture.py                       # capture Chrome, Firefox, Safari on macOS
 uv run scripts/fp-capture.py --remote pc-wsl --browsers chrome,edge,firefox  # Windows via WSL
+uv run scripts/fp-capture.py --browsers "" --android emulator-5554 --vphone myphone  # Android Chrome, iOS Safari
+uv run scripts/fp-versions.py --vphone myphone      # which profiles trail the stable releases
 uv run scripts/fp-diff.py --quic --profile chrome-158-macos  # live check against Chrome
 ```
+
+Embedded: Chrome 158 (macOS, Windows), Edge 158 (Windows), Firefox 161 (macOS) and 162 (Windows), Safari 27 (macOS), Chrome 159 (Android) and Safari 26 (iOS). A mobile profile serves a client whose hello matches it, or a request that names it; it is never the fallback for an unmatched client. Refreshing them, one major per browser and OS, is a playbook: [docs/browser-profiles.md](docs/browser-profiles.md).
 
 Building the feature needs CMake, a C++17 compiler and libclang (BoringSSL and its bindings). Without the feature, or with `KAGE_BROWSER_FINGERPRINT=0`, upstream connections use rustls and hyper. `KAGE_FP_DUMP_DIR=<dir>` saves each client's raw ClientHello and first HTTP/2 bytes there, for debugging.
 

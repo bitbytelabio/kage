@@ -16,6 +16,7 @@ use super::hello::HelloSpec;
 use super::quicspec::QuicSpec;
 
 /// The embedded profile files, one line per committed profile.
+// Desktop profiles first: identity matches take the first hit, mobile ones are listed last.
 const PROFILE_FILES: &[&str] = &[
     include_str!("../../profiles/chrome-158-macos.json"),
     include_str!("../../profiles/chrome-158-windows.json"),
@@ -23,6 +24,8 @@ const PROFILE_FILES: &[&str] = &[
     include_str!("../../profiles/firefox-161-macos.json"),
     include_str!("../../profiles/firefox-162-windows.json"),
     include_str!("../../profiles/safari-27-macos.json"),
+    include_str!("../../profiles/chrome-159-android.json"),
+    include_str!("../../profiles/safari-26-ios.json"),
 ];
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -110,7 +113,9 @@ fn fallback(grease: bool, require_quic: bool) -> Option<&'static Loaded> {
         all()
             .iter()
             .filter(move |p| {
-                p.profile.browser == browser && (!require_quic || p.quic_hello.is_some())
+                p.profile.browser == browser
+                    && (!require_quic || p.quic_hello.is_some())
+                    && !matches!(p.profile.os.as_str(), "android" | "ios")
             })
             .max_by_key(|p| (major(p), u8::from(p.profile.os == "windows")))
     };
@@ -263,5 +268,36 @@ mod tests {
             }
         }
         assert_eq!(all().len(), PROFILE_FILES.len());
+    }
+
+    #[test]
+    fn fallback_is_desktop() {
+        for (grease, require_quic) in [(true, false), (true, true), (false, false)] {
+            if let Some(p) = fallback(grease, require_quic) {
+                assert!(
+                    ["macos", "windows", "linux"].contains(&p.profile.os.as_str()),
+                    "fallback({grease}, {require_quic}) = {}",
+                    p.profile.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_profile_file_is_embedded() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/profiles");
+        let mut files: Vec<String> = std::fs::read_dir(dir)
+            .expect("profiles dir")
+            .filter_map(|e| {
+                let path = e.expect("dir entry").path();
+                (path.extension()? == "json")
+                    .then(|| path.file_stem()?.to_str().map(str::to_owned))
+                    .flatten()
+            })
+            .collect();
+        files.sort();
+        let mut ids: Vec<String> = all().iter().map(|p| p.profile.id.clone()).collect();
+        ids.sort();
+        assert_eq!(files, ids, "profiles/*.json vs PROFILE_FILES");
     }
 }
