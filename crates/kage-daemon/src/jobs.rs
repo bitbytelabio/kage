@@ -69,21 +69,27 @@ impl JobCtl {
         self.paused.subscribe()
     }
 
-    /// Waits while the job is paused; a cancel while waiting is an error.
+    /// Waits while the job is paused; a cancelled job is an error, also when the cancel
+    /// lifted the pause (`job.cancel` unpauses).
     pub(crate) async fn gate(&self) -> Result<(), CallError> {
+        let cancelled = || {
+            CallError::new(
+                "cancelled",
+                format!("job {} cancelled", self.id),
+                kage_rpc::exit::CANCELLED,
+            )
+        };
         let mut rx = self.paused.subscribe();
         loop {
+            if self.cancel.is_cancelled() {
+                return Err(cancelled());
+            }
             if !*rx.borrow_and_update() {
                 return Ok(());
             }
             tokio::select! {
-                () = self.cancel.cancelled() => {
-                    return Err(CallError::new(
-                        "cancelled",
-                        format!("job {} cancelled", self.id),
-                        kage_rpc::exit::CANCELLED,
-                    ));
-                }
+                biased;
+                () = self.cancel.cancelled() => return Err(cancelled()),
                 // The sender lives as long as `self`.
                 _ = rx.changed() => {}
             }
@@ -92,13 +98,15 @@ impl JobCtl {
 
     /// [`Self::gate`] for blocking threads (polls every 100 ms).
     pub(crate) fn gate_blocking(&self) -> Result<(), String> {
-        while self.is_paused() {
+        loop {
             if self.cancel.is_cancelled() {
                 return Err("cancelled".to_owned());
             }
+            if !self.is_paused() {
+                return Ok(());
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
-        Ok(())
     }
 }
 

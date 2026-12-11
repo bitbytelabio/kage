@@ -314,18 +314,10 @@ impl Drop for RecipeGuard {
     }
 }
 
-/// Ensures a recipe value does not exceed `MAX_DATA_BYTES` (native calls bypass Rhai's own cap).
+/// Ensures a recipe value (maps and arrays included) does not exceed `MAX_DATA_BYTES` (native
+/// calls bypass Rhai's own cap).
 fn check_value_size(value: &Dynamic) -> Fallible<()> {
-    let too_big = value
-        .read_lock::<ImmutableString>()
-        .is_some_and(|s| s.len() > crate::engine::MAX_DATA_BYTES)
-        || value
-            .read_lock::<Blob>()
-            .is_some_and(|b| b.len() > crate::engine::MAX_DATA_BYTES);
-    if too_big {
-        return Err(crate::codec::too_large());
-    }
-    Ok(())
+    crate::stdlib::check_shape(value, "bake").map_err(|_| crate::codec::too_large())
 }
 
 fn bake(ctx: NativeCallContext, data: Dynamic, recipe: Array) -> Fallible<Dynamic> {

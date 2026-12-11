@@ -336,6 +336,13 @@ pub(crate) async fn dial_upstream_wss(
     }
 
     let (hostname, _) = split_host_port(&host_str);
+    // Client certificates follow the peer actually reached: an IP tunnel dials the tunnel's
+    // address whatever the Host says, so without verification only that address may pick one.
+    let cert_key = if !retargeted && conn_ctx.tunnel_dial.get().is_some() {
+        crate::entry::cert_target(core, connect_authority, target_addr.clone())
+    } else {
+        target_addr.clone()
+    };
     let conn = if tls {
         wss_upstream_tls(
             conn_ctx,
@@ -343,6 +350,7 @@ pub(crate) async fn dial_upstream_wss(
             hostname,
             upstream_proxy_url,
             &target_addr,
+            &cert_key,
             core,
             retargeted,
         )
@@ -382,6 +390,7 @@ pub(crate) async fn dial_upstream_wss(
 /// TLS for an upstream `wss://` dial: the client's mirrored fingerprint (ALPN `http/1.1`, as
 /// browsers offer for WebSocket) when its hello is known, else rustls without ALPN. A failed
 /// mirrored handshake re-dials `target_addr` once and falls back to rustls.
+#[allow(clippy::too_many_arguments)]
 async fn wss_upstream_tls(
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
     conn_ctx: &ConnContext,
@@ -389,13 +398,14 @@ async fn wss_upstream_tls(
     hostname: &str,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
     upstream_proxy_url: Option<&url::Url>,
-    target_addr: &str,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] target_addr: &str,
+    cert_key: &str,
     core: &ProxyCore,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] retargeted: bool,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     #[cfg(feature = "browser-fingerprint")]
     let plain_conn = match conn_ctx.client_hello() {
-        Some(spec) if core.mirror_ok(target_addr) => {
+        Some(spec) if core.mirror_ok(cert_key) => {
             let alpn = [b"http/1.1".to_vec()];
             let mirrored = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
@@ -428,7 +438,7 @@ async fn wss_upstream_tls(
         }
         _ => plain_conn,
     };
-    let tls_cfg = core.upstream_tls_config(target_addr, Vec::new())?;
+    let tls_cfg = core.upstream_tls_config(cert_key, Vec::new())?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
     let server_name = server_name_for_upstream(hostname, hostname)?;
     let tls_conn = tokio::time::timeout(

@@ -30,7 +30,7 @@ pub(crate) fn enforced(d: &Daemon, s: &Session) -> bool {
     }
 }
 
-fn blocked(msg: String) -> CallError {
+pub(crate) fn blocked(msg: String) -> CallError {
     CallError::new("scope_blocked", msg, kage_rpc::exit::DAEMON).with_hint(
         "add the target to the scope (kage scope add HOST) or turn enforcement off for this session (kage session set scope.enforce=off)",
     )
@@ -207,55 +207,128 @@ pub(crate) fn check_url(cx: &Cx, url: &str) -> Result<(), CallError> {
     }
 }
 
-/// Every URL interpretation of one HTTP/1 request head: an absolute-form target plus every
-/// distinct `Host` header (or `authority` when none is present), so conflicting `Host` headers
-/// cannot smuggle an out-of-scope host while still allowing in-scope Host testing.
-fn raw_request_urls_one(scheme: &str, authority: &str, raw: &[u8]) -> Option<Vec<String>> {
-    let text = String::from_utf8_lossy(&raw[..raw.len().min(64 << 10)]);
-    let mut lines = text.split('\n').map(|l| l.trim_end_matches('\r'));
-    let mut parts = lines.next()?.split(' ').filter(|p| !p.is_empty());
-    let (_method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+/// Whether a `Host` header value (or an authority-form target) is a plain `host[:port]`:
+/// a DNS name or IPv4 literal of `[A-Za-z0-9._-]`, or a bracketed IPv6 literal, with an optional
+/// decimal port. Anything else (`/`, `?`, `#`, `@`, `%`, whitespace…) could make the checked URL
+/// differ from what the server routes on, so enforcement refuses it.
+pub(crate) fn authority_syntax_ok(h: &str) -> bool {
+    let (host, port) = if let Some(rest) = h.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if v6.is_empty()
+            || !v6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        match after {
+            "" => return true,
+            p => match p.strip_prefix(':') {
+                Some(port) => ("x", port),
+                None => return false,
+            },
+        }
+    } else {
+        match h.rsplit_once(':') {
+            Some((host, port)) => (host, port),
+            None => (h, ""),
+        }
+    };
+    let host_ok = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    let port_ok = port.is_empty() && !h.ends_with(':')
+        || (!port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()));
+    host_ok && port_ok
+}
+
+/// The header fields of a request head (the request line skipped), names lowercased. Lines end
+/// at CR or LF alike (a bare CR ends a line for some parsers), empty lines are skipped (every
+/// header-end reading is covered), and an obs-fold continuation line is both joined to the field
+/// before it and read as a field of its own, so neither reading can hide a field.
+fn head_fields(head: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in head.split(['\r', '\n']).skip(1) {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with([' ', '\t'])
+            && let Some((_, v)) = out.last_mut()
+        {
+            v.push(' ');
+            v.push_str(line.trim());
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            out.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+        }
+    }
+    out
+}
+
+/// Every URL interpretation of one HTTP/1 request head (`head` holds the request line and every
+/// header line any header-end reading may include): an absolute-form target plus every distinct
+/// `Host` header (or `authority` when none is present), so conflicting `Host` headers cannot
+/// smuggle an out-of-scope host while still allowing in-scope Host testing. `None` when there is
+/// no HTTP/1 request line, or a `Host` / target is not a plain authority.
+fn raw_request_urls_one(scheme: &str, authority: &str, head: &[u8]) -> Option<Vec<String>> {
+    let text = String::from_utf8_lossy(head);
+    let line = text.split(['\r', '\n']).next()?;
+    let mut parts = line.split(' ').filter(|p| !p.is_empty());
+    let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
     if !version.starts_with("HTTP/") {
         return None;
     }
-    let hosts: Vec<String> = lines
-        .take_while(|l| !l.is_empty())
-        .filter_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("host")
-                .then(|| v.trim().to_owned())
-        })
-        .filter(|h| !h.is_empty())
-        .collect();
-    let suffix = if target.starts_with('/') { target } else { "/" };
-    let mut urls = Vec::new();
-    if target.contains("://") {
-        urls.push(target.to_owned());
-        // Some servers/proxies still route on Host even with an absolute-form target.
-        for h in &hosts {
-            let path = url::Url::parse(target)
-                .ok()
-                .map(|u| match u.query() {
-                    Some(q) => format!("{}?{q}", u.path()),
-                    None => u.path().to_owned(),
-                })
-                .unwrap_or_else(|| "/".to_owned());
-            let alt = format!("{scheme}://{h}{path}");
-            if !urls.contains(&alt) {
-                urls.push(alt);
+    let mut hosts: Vec<&str> = Vec::new();
+    let fields = head_fields(&text);
+    for (k, v) in &fields {
+        if k == "host" && !v.is_empty() {
+            if !authority_syntax_ok(v) {
+                return None;
+            }
+            if !hosts.contains(&v.as_str()) {
+                hosts.push(v);
             }
         }
-        return Some(urls);
     }
+    let mut urls: Vec<String> = Vec::new();
+    let mut push = |u: String| {
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    };
+    // Origin-form starts with `/`; a `://` inside its query is data, not a scheme.
+    let absolute = !target.starts_with('/') && target.contains("://");
+    let path = if target.starts_with('/') {
+        target.to_owned()
+    } else if target == "*" {
+        "/".to_owned()
+    } else if absolute {
+        // Absolute-form; some servers and proxies still route on Host.
+        let u = url::Url::parse(target).ok()?;
+        push(u.to_string());
+        match u.query() {
+            Some(q) => format!("{}?{q}", u.path()),
+            None => u.path().to_owned(),
+        }
+    } else {
+        // Authority-form (`CONNECT host:port`, or a lenient server reading any bare target
+        // that way): the tunnel's target is checked like a Host.
+        if !method.eq_ignore_ascii_case("CONNECT") || !authority_syntax_ok(target) {
+            return None;
+        }
+        push(format!("{scheme}://{target}/"));
+        "/".to_owned()
+    };
     if hosts.is_empty() {
-        urls.push(format!("{scheme}://{authority}{suffix}"));
+        if !absolute {
+            push(format!("{scheme}://{authority}{path}"));
+        }
     } else {
         for h in hosts {
-            let u = format!("{scheme}://{h}{suffix}");
-            if !urls.contains(&u) {
-                urls.push(u);
-            }
+            push(format!("{scheme}://{h}{path}"));
         }
     }
     Some(urls)
@@ -306,9 +379,10 @@ fn header_ends(raw: &[u8]) -> Vec<usize> {
 }
 
 /// The URL of every request in `raw`, pipelined ones included. Messages are framed by
-/// `Content-Length` and chunked `Transfer-Encoding` (following both when both are present, and
-/// both CRLF and bare-LF delimiters). `None` when a request has no HTTP/1 request line, its
-/// framing cannot be followed, or there are more than [`MAX_PIPELINED`].
+/// `Content-Length` and chunked `Transfer-Encoding` (following both when both are present, both
+/// CRLF and bare-LF delimiters, and a server that ignores the body (CL.0) when the body is itself
+/// a request). `None` when a request has no HTTP/1 request line, a `Host` is not a plain
+/// authority, its framing cannot be followed, or there are more than [`MAX_PIPELINED`].
 pub(crate) fn raw_request_urls(scheme: &str, authority: &str, raw: &[u8]) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut count = 0usize;
@@ -335,26 +409,22 @@ fn walk_requests(
         return None;
     }
     *count += 1;
-    for u in raw_request_urls_one(scheme, authority, rest)? {
+    let head_ends = header_ends(rest);
+    // Every line any header-end reading may treat as a header (an unfinished head: all of it).
+    let widest = head_ends.last().copied().unwrap_or(rest.len());
+    for u in raw_request_urls_one(scheme, authority, &rest[..widest])? {
         if !out.contains(&u) {
             out.push(u);
         }
     }
-    // An unfinished head or body has nothing after it.
-    let head_ends = header_ends(rest);
-    if head_ends.is_empty() {
-        return Some(());
-    }
     for head_end in head_ends {
         let head = String::from_utf8_lossy(&rest[..head_end]);
+        let fields = head_fields(&head);
         let field = |name: &str| -> Vec<String> {
-            head.split('\n')
-                .map(|l| l.trim_end_matches('\r'))
-                .skip(1)
-                .take_while(|l| !l.is_empty())
-                .filter_map(|l| l.split_once(':'))
-                .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.trim().to_ascii_lowercase())
+            fields
+                .iter()
+                .filter(|(k, _)| k == name)
+                .map(|(_, v)| v.to_ascii_lowercase())
                 .collect()
         };
         let body = &rest[head_end..];
@@ -364,9 +434,7 @@ fn walk_requests(
             if !te.iter().any(|v| v.contains("chunked")) {
                 return None;
             }
-            if let Some(end) = chunked_end(body)? {
-                ends.push(end);
-            }
+            ends.extend(chunked_ends(body)?);
         }
         let cl = field("content-length");
         if let Some(first) = cl.first() {
@@ -380,6 +448,12 @@ fn walk_requests(
         } else if te.is_empty() {
             ends.push(0);
         }
+        // CL.0: a server that ignores the body reads it as the next request. Only its request
+        // line decides: whatever follows is then walked (and fails closed when malformed).
+        if !ends.contains(&0) && starts_request(body) {
+            ends.push(0);
+        }
+        ends.sort_unstable();
         ends.dedup();
         for e in ends {
             walk_requests(scheme, authority, &body[e..], out, count)?;
@@ -388,8 +462,48 @@ fn walk_requests(
     Some(())
 }
 
-/// Finds the next line ending (`\r\n` or bare `\n`), returning `(line_end, after_eol)`.
-fn next_eol(b: &[u8]) -> Option<(usize, usize)> {
+/// Whether `b` begins (after the empty lines servers skip) with an HTTP/1 request line.
+fn starts_request(b: &[u8]) -> bool {
+    let start = b
+        .iter()
+        .position(|&c| c != b'\r' && c != b'\n')
+        .unwrap_or(b.len());
+    let rest = &b[start..];
+    let line_end = rest
+        .iter()
+        .position(|&c| c == b'\r' || c == b'\n')
+        .unwrap_or(rest.len());
+    let line = String::from_utf8_lossy(&rest[..line_end]);
+    let mut parts = line.split(' ').filter(|p| !p.is_empty());
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(_), Some(_), Some(v)) if v.starts_with("HTTP/")
+    )
+}
+
+/// Where a chunked body ends under each delimiter reading (strict CRLF, and CRLF-or-bare-LF):
+/// empty when unfinished, `None` when malformed under the lenient reading.
+fn chunked_ends(body: &[u8]) -> Option<Vec<usize>> {
+    let mut ends = Vec::new();
+    if let Some(e) = chunked_end(body, false)? {
+        ends.push(e);
+    }
+    // A strict parser rejecting a bare LF just fails the request: only its end matters.
+    if let Some(Some(e)) = chunked_end(body, true)
+        && !ends.contains(&e)
+    {
+        ends.push(e);
+    }
+    Some(ends)
+}
+
+/// Finds the next line ending, returning `(line_end, after_eol)`: `\r\n`, or with `strict` off
+/// also a bare `\n`.
+fn next_eol(b: &[u8], strict: bool) -> Option<(usize, usize)> {
+    if strict {
+        let i = memchr::memmem::find(b, b"\r\n")?;
+        return Some((i, i + 2));
+    }
     let lf = memchr::memchr(b'\n', b)?;
     if lf > 0 && b[lf - 1] == b'\r' {
         Some((lf - 1, lf + 1))
@@ -399,20 +513,21 @@ fn next_eol(b: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Where a chunked body ends: `Some(None)` when it is unfinished, `None` when malformed.
-/// Accepts both `\r\n` and bare `\n` delimiters so bare-LF chunked smuggling is framed too.
-fn chunked_end(body: &[u8]) -> Option<Option<usize>> {
+/// Without `strict`, accepts both `\r\n` and bare `\n` delimiters so bare-LF chunked smuggling
+/// is framed too.
+fn chunked_end(body: &[u8], strict: bool) -> Option<Option<usize>> {
     let mut at = 0;
     loop {
-        let Some((line_end, after)) = next_eol(&body[at..]) else {
+        let Some((line_end, after)) = next_eol(&body[at..], strict) else {
             return Some(None);
         };
         let line = std::str::from_utf8(&body[at..at + line_end]).ok()?;
         let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
         at += after;
         if size == 0 {
-            // Trailers up to the empty line (`\r\n` or `\n`).
+            // Trailers up to the empty line.
             loop {
-                let Some((t_end, t_after)) = next_eol(&body[at..]) else {
+                let Some((t_end, t_after)) = next_eol(&body[at..], strict) else {
                     return Some(None);
                 };
                 at += t_after;
@@ -427,7 +542,7 @@ fn chunked_end(body: &[u8]) -> Option<Option<usize>> {
         }
         let eol_len = if body[at..].starts_with(b"\r\n") {
             2
-        } else if body[at..].starts_with(b"\n") {
+        } else if !strict && body[at..].starts_with(b"\n") {
             1
         } else {
             return None;
@@ -437,6 +552,24 @@ fn chunked_end(body: &[u8]) -> Option<Option<usize>> {
             return Some(None);
         }
     }
+}
+
+/// The final-bytes check of an enforced session's direct sends: every request in the HTTP/1
+/// bytes about to go out (after persona, probe and macro edits) must be in scope, under every
+/// `Host` and framing reading. `None` when egress is not enforced.
+pub(crate) fn wire_check(cx: &Cx) -> Option<kage_proxy::WireCheck> {
+    let rules = enforced_rules(cx)?;
+    Some(Arc::new(
+        move |scheme: &str, authority: &str, wire: &[u8]| {
+            let urls = raw_request_urls(scheme, authority, wire).ok_or_else(|| {
+            "request has no HTTP/1 request line, a Host that is not host[:port], or pipelined requests that cannot be framed".to_owned()
+        })?;
+            for u in &urls {
+                url_rule_ok(&rules, u)?;
+            }
+            Ok(())
+        },
+    ))
 }
 
 /// A dial gate for jobs of an enforced session: every connection is checked and pinned to the
@@ -627,5 +760,102 @@ mod tests {
             dup_host.contains(&"https://evil.test/x".to_owned()),
             "{dup_host:?}"
         );
+    }
+
+    #[test]
+    fn host_authority_injection_is_refused() {
+        let urls = |raw: &[u8]| raw_request_urls("https", "a.test", raw);
+        for host in [
+            "in.test/api/?",
+            "evil@in.test",
+            "in.test#x",
+            "in.test x",
+            "in.test:",
+            "::1",
+            "in.test%2fapi",
+        ] {
+            let raw = format!("GET /admin HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            assert_eq!(urls(raw.as_bytes()), None, "{host}");
+        }
+        for host in ["in.test", "in.test:8443", "[::1]:8080", "10.0.0.1"] {
+            let raw = format!("GET /admin HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            assert!(urls(raw.as_bytes()).is_some(), "{host}");
+        }
+        // An obs-fold continuation is joined into the Host value: refused.
+        assert_eq!(
+            urls(b"GET / HTTP/1.1\r\nHost: in.test\r\n .evil.test\r\n\r\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn headers_hidden_between_header_end_readings_are_seen() {
+        let urls = |raw: &[u8]| raw_request_urls("https", "a.test", raw);
+        // A Host after a bare-LF blank line but before CRLFCRLF.
+        let hidden = b"GET /x HTTP/1.1\r\nHost: a.test\n\nHost: evil.test\r\n\r\n";
+        let u = raw_request_urls_one("https", "a.test", hidden).expect("parsed");
+        assert!(u.contains(&"https://evil.test/x".to_owned()), "{u:?}");
+        // The bare-LF reading leaves a non-request after the head: refused as a whole.
+        assert_eq!(urls(hidden), None);
+        // A bare CR ends a line for some parsers.
+        let u = urls(b"GET /x HTTP/1.1\r\nX-A: 1\rHost: evil.test\r\n\r\n").expect("framed");
+        assert!(u.contains(&"https://evil.test/x".to_owned()), "{u:?}");
+        // Transfer-Encoding hidden the same way: refused, never framed by Content-Length alone.
+        assert_eq!(
+            urls(
+                b"POST /a HTTP/1.1\r\nContent-Length: 0\n\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /b HTTP/1.1\r\nHost: evil.test\r\n\r\n",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn framing_edges_are_all_checked() {
+        let urls = |raw: &[u8]| raw_request_urls("https", "a.test", raw);
+        // CL.0: a server ignoring Content-Length reads the body as a request.
+        let u = urls(b"POST /a HTTP/1.1\r\nContent-Length: 37\r\n\r\nGET /b HTTP/1.1\r\nHost: evil.test\r\n\r\n")
+            .expect("framed");
+        assert!(u.contains(&"https://evil.test/b".to_owned()), "{u:?}");
+        // ... also after the empty lines servers skip before a request line.
+        let u = urls(b"POST /a HTTP/1.1\r\nContent-Length: 39\r\n\r\n\r\nGET /b HTTP/1.1\r\nHost: evil.test\r\n\r\n")
+            .expect("framed");
+        assert!(u.contains(&"https://evil.test/b".to_owned()), "{u:?}");
+        // A smuggled request followed by junk is refused, not read as one body.
+        assert_eq!(
+            urls(b"POST /a HTTP/1.1\r\nContent-Length: 46\r\n\r\nGET /b HTTP/1.1\r\nHost: evil.test\r\n\r\nHost: a b"),
+            None
+        );
+        // A body that is not a request stays a body.
+        assert_eq!(
+            urls(b"POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc").map(|v| v.len()),
+            Some(1)
+        );
+        // Chunk delimiters: a strict CRLF reading and a lenient bare-LF one end differently.
+        let u = urls(
+            b"POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\nGET /b HTTP/1.1\r\nHost: evil.test\r\n\r\n",
+        );
+        assert!(
+            u.as_ref()
+                .is_some_and(|u| u.contains(&"https://evil.test/b".to_owned())),
+            "{u:?}"
+        );
+        // CONNECT's authority-form target is checked.
+        let u = urls(b"CONNECT evil.test:443 HTTP/1.1\r\nHost: a.test\r\n\r\n").expect("framed");
+        assert!(u.contains(&"https://evil.test:443/".to_owned()), "{u:?}");
+        // Other bare targets are refused.
+        assert_eq!(urls(b"GET evil.test/x HTTP/1.1\r\n\r\n"), None);
+        // `://` in an origin-form query is not an absolute-form target.
+        assert_eq!(
+            urls(b"GET /cb?next=https://evil.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n"),
+            Some(vec!["https://a.test/cb?next=https://evil.test/".to_owned()])
+        );
+        // No head size cap hides a late Host.
+        let mut big = b"GET / HTTP/1.1\r\n".to_vec();
+        for _ in 0..3000 {
+            big.extend_from_slice(b"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+        }
+        big.extend_from_slice(b"Host: evil.test\r\n\r\n");
+        let u = urls(&big).expect("framed");
+        assert!(u.contains(&"https://evil.test/".to_owned()), "{u:?}");
     }
 }

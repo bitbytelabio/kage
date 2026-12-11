@@ -110,7 +110,7 @@ const TYPE_DOCS: &[(&str, &str, &str)] = &[
     (
         "Secret",
         "Secret",
-        "A vault value. Printing shows `‹kind len=N sha256:xxxxxx›`; passing it to a function or header sends the plaintext. `\"Bearer \" + s` stays a Secret. `.reveal()` returns the plaintext and is audited.",
+        "A vault value. Printing shows `‹kind len=N sha256:xxxxxx›`. A request header/body or a function that sends or vaults it (http.send, ws.send, scan.probe, persona.*, grpc/graphql calls, account/secret setters) gets the plaintext; a function that reads returns one derived Secret (`‹derived›`: no length; read a field with `s[\"data\"]`; a failure comes back as a derived Secret too, never thrown); vault setters keep vault values only, not values derived from them; a secret is never compressed; any other function refuses it (it would store or run it readable). `\"Bearer \" + s` stays a Secret. In a recorded request, vault placeholders are filled in only when the caller wrote them outside scripts: pass Secrets instead. `.reveal()` returns the plaintext and is audited.",
     ),
 ];
 

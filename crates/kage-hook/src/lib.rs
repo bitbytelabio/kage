@@ -86,3 +86,16 @@ pub use rpc::{LocalRpc, MAX_IN_FLIGHT, enable_local_rpc, local_rpc_timeout, with
 pub fn register_stdlib(engine: &mut rhai::Engine) {
     stdlib::register(engine)
 }
+
+/// Fails when a script value holds a map over the stdlib's map size or, strings, BLOBs and
+/// entries counted, more than the stdlib's data size: for embedders keeping script values
+/// across calls (native results bypass the engine's own limits).
+pub fn check_value_bounds(v: &rhai::Dynamic, func: &str) -> Result<(), Box<rhai::EvalAltResult>> {
+    stdlib::check_shape(v, func)
+}
+
+/// The bytes a value holds (strings, blobs, keys, plus a few per element), as
+/// [`check_value_bounds`] counts them; fails where it fails.
+pub fn value_bytes(v: &rhai::Dynamic, func: &str) -> Result<usize, Box<rhai::EvalAltResult>> {
+    stdlib::shape_bytes(v, func)
+}

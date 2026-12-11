@@ -80,15 +80,14 @@ pub use listener::wireguard::{
 pub use natural_key::template_path;
 pub use net::{
     AsyncConn, BoxConn, CancellationToken, DialError, DialFn, RouteFn, Udp4ResolverFn,
-    direct_dialer, gated_dialer, gated_udp4_resolver, routed_dialer, routed_gated_dialer,
-    system_udp4_resolver,
+    direct_dialer, gated_dialer, gated_udp4_resolver, routed_dialer, system_udp4_resolver,
 };
 pub use net_rules::UpstreamRoute;
 pub use pace::{NoopPacer, PACE_WAIT_MAX, PaceGuard, Pacer};
 pub use repeater::{
     FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroAdmit,
     MacroBrowser, MacroExpand, MacroGate, REPLAY_NONCE_HEADER, RawEdit, ReplayHeader, ReplayHttp,
-    ReplayMode, ReplayRequest, ReplayResult,
+    ReplayMode, ReplayRequest, ReplayResult, WireCheck,
 };
 pub use rewrite::flow::{RewriteStats, RewriteTraceRow, SnapTable};
 pub use rewrite::hooks::{

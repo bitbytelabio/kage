@@ -70,13 +70,38 @@ fn spill(d: &Daemon, owner_session: &str, v: &Value) -> Value {
     if text.len() <= MAX_EXEC_RESULT {
         return v.clone();
     }
-    let n = (now() * 1000) + d.out_seq.fetch_add(1, Ordering::Relaxed) % 1000;
     let dir = d.paths.dir.join("out");
     let _ = kage_rpc::paths::create_dir_0700(&dir);
-    let _ = kage_rpc::paths::write_atomic_0600(
-        &dir.join(format!("{n}.owner")),
-        owner_session.as_bytes(),
-    );
+    // The owner, then its ancestors at spill time: a parent keeps access after the child
+    // closes. Claimed with create_new, so two spills never share an id.
+    let mut owners = vec![owner_session.to_owned()];
+    owners.extend(d.sessions.ancestors(owner_session));
+    let mut claimed = None;
+    for _ in 0..16 {
+        let seq = d.out_seq.fetch_add(1, Ordering::Relaxed).rem_euclid(1000);
+        let salt = i64::try_from(getrandom::u64().unwrap_or(0) % 1000).unwrap_or(0);
+        let n = now()
+            .saturating_mul(1_000_000)
+            .saturating_add(seq * 1000)
+            .saturating_add(salt);
+        let created = {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(format!("{n}.owner")))
+                .and_then(|mut f| f.write_all(owners.join("\n").as_bytes()))
+        };
+        if created.is_ok() {
+            claimed = Some(n);
+            break;
+        }
+    }
+    let Some(n) = claimed else {
+        return json!({"truncated": true, "bytes": text.len(), "preview": text.chars().take(2048).collect::<String>(), "hint": "the result could not be stored; narrow the script's output"});
+    };
     let _ = kage_rpc::paths::write_atomic_0600(&dir.join(format!("{n}.json")), text.as_bytes());
     let preview: String = text.chars().take(2048).collect();
     json!({
@@ -628,14 +653,11 @@ impl Kage for Service {
                         })
                         .max()
                         .unwrap_or(0) as u64;
-                    let limit = if r.decoded {
-                        offset
-                            .saturating_add(len)
-                            .saturating_add(needle)
-                            .min(MAX_GUARD_SCAN)
-                    } else {
-                        MAX_GUARD_SCAN
-                    };
+                    // A decoded range needs only its own bytes (and the overlap) scanned; when
+                    // they reach past the cap, the stream would hold unscanned bytes.
+                    let wanted = offset.saturating_add(len).saturating_add(needle);
+                    let covered = r.decoded && wanted <= MAX_GUARD_SCAN;
+                    let limit = if covered { wanted } else { MAX_GUARD_SCAN };
                     let part = if side == BodySide::Req {
                         "request"
                     } else {
@@ -664,7 +686,7 @@ impl Kage for Service {
                                 let t = t.trim();
                                 !t.is_empty() && !t.eq_ignore_ascii_case("identity")
                             });
-                            if !r.decoded && has_coding && !meta.decoded {
+                            if has_coding && !meta.decoded {
                                 refuse(format!(
                                     "{part} body of {id} uses undecodable Content-Encoding ({}); cannot verify it holds no vault value (set vault.reveal=always to read raw)",
                                     meta.content_encoding
@@ -678,7 +700,7 @@ impl Kage for Service {
                                     ));
                                     return;
                                 }
-                                Ok(ScanOutcome::Truncated) if !r.decoded => {
+                                Ok(ScanOutcome::Truncated) if !covered => {
                                     refuse(format!(
                                         "{part} body of {id} exceeds the {} MiB vault scan cap; read a decoded range or set vault.reveal=always",
                                         MAX_GUARD_SCAN >> 20

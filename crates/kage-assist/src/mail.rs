@@ -191,7 +191,9 @@ pub enum FumiError {
 pub struct Fumi {
     base: String,
     token: String,
-    http: reqwest::Client,
+    /// `Err` when the client could not be built: every call fails (never a default client,
+    /// which would follow redirects and ignore the pinned addresses).
+    http: Result<reqwest::Client, String>,
 }
 
 /// Most bytes read from one fumi API response (stops unbounded memory growth).
@@ -199,7 +201,7 @@ const MAX_FUMI_BODY: usize = 16 << 20;
 
 /// The fumi HTTP client; with `pin`, `host` resolves only to those addresses. Redirects are
 /// never followed so a 302 from `fumi.url` cannot reach an unpinned or private host (DR-2).
-fn fumi_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> reqwest::Client {
+fn fumi_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
@@ -207,7 +209,7 @@ fn fumi_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> reqwest::Client {
     if let Some((host, addrs)) = pin {
         b = b.resolve_to_addrs(host, addrs);
     }
-    b.build().unwrap_or_default()
+    b.build().map_err(|e| format!("HTTP client: {e}"))
 }
 
 impl Fumi {
@@ -226,6 +228,10 @@ impl Fumi {
         self
     }
 
+    fn client(&self) -> Result<&reqwest::Client, FumiError> {
+        self.http.as_ref().map_err(|e| FumiError::Http(e.clone()))
+    }
+
     async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, FumiError> {
         let mut url = url::Url::parse(&format!("{}{path}", self.base))
             .map_err(|e| FumiError::Http(format!("url: {e}")))?;
@@ -234,7 +240,7 @@ impl Fumi {
                 .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
         }
         let resp = self
-            .http
+            .client()?
             .get(url)
             .bearer_auth(&self.token)
             .send()
@@ -299,7 +305,7 @@ impl Fumi {
     /// Moves this consumer's cursor (spec `POST /v1/ack`; never deletes for others).
     pub async fn ack(&self, up_to_id: i64) -> Result<i64, FumiError> {
         let resp = self
-            .http
+            .client()?
             .post(format!("{}/v1/ack", self.base))
             .bearer_auth(&self.token)
             .json(&serde_json::json!({"up_to_id": up_to_id}))
@@ -313,7 +319,7 @@ impl Fumi {
     /// Sets this consumer's recipient filter (spec `PUT /v1/consumer`); `{}` = all mail.
     pub async fn set_filter(&self, filter: &Value) -> Result<Value, FumiError> {
         let resp = self
-            .http
+            .client()?
             .put(format!("{}/v1/consumer", self.base))
             .bearer_auth(&self.token)
             .json(&serde_json::json!({"to_filter": filter}))

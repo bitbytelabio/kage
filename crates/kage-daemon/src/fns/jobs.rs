@@ -23,6 +23,8 @@ use crate::jobs::{self, ANOMALY_AT, Live, Resume, Row};
 pub(crate) const BYPASS_FROM: f64 = 0.85;
 /// Default request cap of an Intruder job.
 const DEFAULT_MAX_REQUESTS: i64 = 10_000;
+/// Longest an intruder run may take (and its default): `job.start intruder --timeout`.
+const MAX_INTRUDER_SECS: u64 = 86_400;
 
 pub(super) fn job_id(raw: &str) -> Result<i64, CallError> {
     let h = Handle::id_of(raw, Kind::Job).map_err(|e| CallError::usage(e.to_string()))?;
@@ -255,6 +257,15 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             }
             let mut sets: Vec<Vec<String>> = match a.get("sets") {
                 Some(Value::Array(s)) => {
+                    // Checked before any set is built: each may be large.
+                    if s.len() > 1 && s.len() != markers.len() {
+                        return Err(CallError::usage(format!(
+                            "{} markers need 1 or {} payload sets, got {}",
+                            markers.len(),
+                            markers.len(),
+                            s.len()
+                        )));
+                    }
                     let read = super::payloads::file_reader(&cx.d);
                     s.iter()
                         .map(|spec| super::payloads::set_of(spec, &read))
@@ -272,7 +283,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             if !rules.is_empty() {
                 for s in &mut sets {
                     for p in s.iter_mut() {
-                        *p = super::payloads::process(p, &rules);
+                        *p = super::payloads::process(p, &rules)?;
                     }
                 }
             }
@@ -334,6 +345,24 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             r.id
         )));
     }
+    // Every argument is checked before the job row exists: a refused start leaves no job.
+    let rate = rps(cx, a)?;
+    let persona_key = a.str("persona");
+    if let Some(key) = &persona_key
+        && cx.d.traffic.sessions().snapshot(key).is_none()
+    {
+        return Err(CallError::not_found(format!("persona {key:?}")));
+    }
+    let max_ops = u64::try_from(a.i64_or("max_ops", MAX_OPS_CEILING as i64)?)
+        .unwrap_or(MAX_OPS_CEILING)
+        .clamp(1, MAX_OPS_CEILING);
+    let max_duration = Duration::from_secs(
+        u64::try_from(
+            a.i64_or("timeout", MAX_INTRUDER_SECS as i64)?
+                .clamp(1, MAX_INTRUDER_SECS as i64),
+        )
+        .unwrap_or(MAX_INTRUDER_SECS),
+    );
     let spec = json!({"from": draft.parent, "endpoint": endpoint, "attack": attack, "requests": combos.len(), "max_requests": max});
     let job = Resume::or_new(resume, || {
         cx.d.jobs.create(
@@ -358,7 +387,6 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
     let tag = cx.s.tag.clone();
     let session = cx.s.id.clone();
     let parent = draft.parent.clone();
-    let rate = rps(cx, a)?;
     let sent = Arc::new(AtomicI64::new(job.done_count));
     // Why the run was stopped early (request cap or budget).
     let capped: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
@@ -432,22 +460,16 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             },
         )
     };
-    let persona = match a.str("persona") {
-        Some(key) => {
-            if cx.d.traffic.sessions().snapshot(&key).is_none() {
-                return Err(CallError::not_found(format!("persona {key:?}")));
-            }
-            Some(Arc::new(DaemonPersona {
-                cx: cx.clone(),
-                key,
-                rt: tokio::runtime::Handle::current(),
-            }) as Arc<dyn kage_intruder::RunPersona>)
-        }
-        None => None,
-    };
-    let max_ops = u64::try_from(a.i64_or("max_ops", MAX_OPS_CEILING as i64)?)
-        .unwrap_or(MAX_OPS_CEILING)
-        .clamp(1, MAX_OPS_CEILING.saturating_mul(10));
+    let persona = persona_key.map(|key| {
+        // Refreshes run as the job: its pool, pause and cancel.
+        let mut pcx = cx.clone();
+        pcx.job = Some(Arc::clone(&live.ctl));
+        Arc::new(DaemonPersona {
+            cx: pcx,
+            key,
+            rt: tokio::runtime::Handle::current(),
+        }) as Arc<dyn kage_intruder::RunPersona>
+    });
     let cfg = RunConfig {
         script,
         request: request.into_bytes(),
@@ -490,6 +512,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             max_expr_depth: 128,
             max_function_expr_depth: 64,
             max_randstr_len: 1 << 20,
+            max_duration: Some(max_duration),
         },
         ..RunConfig::default()
     };
@@ -501,6 +524,10 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         let stopped = capped.lock().unwrap_or_else(|e| e.into_inner()).take();
         let (state, err) = match out {
             _ if stopped.is_some() => ("done", stopped.unwrap_or_default()),
+            Ok(ref o) if o.timed_out => (
+                "done",
+                format!("stopped at its {}s time limit", max_duration.as_secs()),
+            ),
             _ if cancel.is_cancelled() => ("cancelled", String::new()),
             Ok(o) => match o.script_error {
                 Some(e) => ("failed", e.to_string()),
@@ -652,18 +679,28 @@ impl kage_intruder::RunPersona for DaemonPersona {
             .learn_raw_h1(&self.key, scheme, request, set_cookies);
     }
 
+    /// Each login step is billed by the macro gate (no extra charge here); a cancel of the
+    /// job ends the wait.
     fn refresh(&self) -> Result<(), String> {
-        super::http::spend(&self.cx, 1).map_err(|e| e.message)?;
-        let res = self.rt.block_on(self.cx.d.traffic.refresh_persona(
+        let refresh = self.cx.d.traffic.refresh_persona(
             &self.key,
             Some(super::persona::macro_gate(&self.cx)),
             Some(super::persona::macro_expand(&self.cx)),
             Some(super::browser_login::macro_browser(&self.cx)),
             None,
             Some(tokio::time::Instant::now() + Duration::from_secs(120)),
-        ));
+        );
+        let res = self.rt.block_on(async {
+            match &self.cx.job {
+                Some(j) => tokio::select! {
+                    r = refresh => r.map_err(|e| e.to_string()),
+                    () = j.cancel.cancelled() => Err(format!("job {} cancelled", j.id)),
+                },
+                None => refresh.await.map_err(|e| e.to_string()),
+            }
+        });
         super::persona::persist_dirty(&self.cx.d);
-        res.map(|_| ()).map_err(|e| e.to_string())
+        res.map(|_| ())
     }
 }
 
@@ -705,13 +742,24 @@ impl kage_intruder::SendSlots for PoolSlots {
         })
     }
 
+    /// A pipelined request goes now only when everything a paced send waits for is due: a
+    /// free slot, the host's rate token, pool spacing and the host's back-off spacing.
     fn try_acquire(&self, host: &str) -> Option<kage_intruder::SendSlot> {
         if !host.is_empty() && self.pool.is_backed_off(host) {
             return None;
         }
-        self.pool
-            .try_slot()
-            .map(|p| Box::new(p) as kage_intruder::SendSlot)
+        // Spacing is checked before the rate token is taken, so a refusal spends nothing.
+        if !self.pool.start_ready(host) {
+            return None;
+        }
+        let permit = self.pool.try_slot()?;
+        if !host.is_empty() && !self.d.pacer.try_take(host, self.rate) {
+            return None;
+        }
+        if !self.pool.try_start(host) {
+            return None;
+        }
+        Some(Box::new(permit) as kage_intruder::SendSlot)
     }
 
     fn try_acquire_burst(&self) -> Option<kage_intruder::SendSlot> {
@@ -1221,6 +1269,7 @@ fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, C
                         rps: Some(rate),
                         after_persona: None,
                         raw_verbatim: false,
+                        refresh: true,
                     },
                 )
                 .await;
@@ -1382,7 +1431,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("regex", "string", "sequencer: token = group 1 of this regex"),
                 ("persona", "string", "scan/sequencer/crawl: send as this persona"),
                 ("max_ops", "int", "script: Rhai operation budget (default and cap 50000000)"),
-                ("timeout", "int", "script: seconds (default 3600, max 86400)"),
+                ("timeout", "int", "script: seconds (default 3600, max 86400); intruder: seconds (default and max 86400)"),
                 ("base_input", "string", "intruder: target.base_input of the script"),
                 ("max_pages", "int", "crawl: pages fetched (default 200)"),
                 ("max_depth", "int", "crawl: link depth from the seeds (default 5)"),
@@ -1458,6 +1507,11 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                     if let Some(raw) = draft.raw {
                         v3["req"]["raw"] = json!(raw);
                     }
+                    // A recorded request keeps the target's placeholders unfilled.
+                    if draft.recorded {
+                        v3["req"]["recorded"] = json!(true);
+                        v3["req"]["placeholders"] = json!(draft.placeholders);
+                    }
                     if let Some(m) = v3.as_object_mut() {
                         for k in [
                             "from",
@@ -1471,7 +1525,13 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                             m.remove(k);
                         }
                     }
-                    start_intruder(cx, &Args::new("job.start", &v3), resume)
+                    // Wordlists (up to 64 MiB), combinations and the job row: off the async workers.
+                    let cx3 = cx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        start_intruder(&cx3, &Args::new("job.start", &v3), resume)
+                    })
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))?
                 }
                 "scan" => {
                     let cx2 = cx.clone();
@@ -1672,7 +1732,12 @@ fn register_more(r: &mut Registry<Cx>) {
             let a = Args::new("job.cancel", &v);
             let id = job_id(&a.req_str("job")?)?;
             match cx.d.jobs.live(id) {
-                Some(live) => live.cancel.cancel(),
+                Some(live) => {
+                    live.cancel.cancel();
+                    // A cancelled job is no longer paused: its paused clock stops, so waits
+                    // whose deadlines move with it (browser crawl pages) end.
+                    live.ctl.set_paused(false);
+                }
                 None => {
                     // A paused job of an earlier daemon has no runner: end its row.
                     let n = cx

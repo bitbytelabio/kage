@@ -414,6 +414,7 @@ impl Crawl {
             rps: self.rps,
             after_persona: None,
             raw_verbatim: false,
+            refresh: true,
         };
         let mut row = Row {
             words: if form.is_some() {

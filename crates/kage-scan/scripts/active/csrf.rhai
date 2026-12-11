@@ -60,7 +60,11 @@ fn check(ex) {
     if has_token {
         return found;
     }
-    // No token at all: a foreign Origin must be refused.
+    // No token at all: a foreign Origin must be refused. Only a simple request (a POST a
+    // cross-site form can send) gets there without a preflight; PUT/PATCH/DELETE cannot.
+    if ex.m != "POST" {
+        return found;
+    }
     let ct = kg_req_header(ex, "content-type").to_lower();
     if !(ct.contains("application/x-www-form-urlencoded") || ct.contains("multipart/form-data") || ct.contains("text/plain")) {
         // JSON needs a text/plain request first, which is what a cross-site form can send.

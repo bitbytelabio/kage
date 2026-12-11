@@ -273,10 +273,11 @@ impl Traffic {
                 let stop = udp_stop.clone();
                 tokio::spawn(async move {
                     // A closed listener answers and records nothing more.
+                    let bind = |s: &UdpSocket| tr.bind_upstream_udp(s);
                     let reply = tokio::select! {
                         biased;
                         () = stop.cancelled() => return,
-                        reply = forward_udp(&query, upstream) => reply,
+                        reply = forward_udp(&bind, &query, upstream) => reply,
                     };
                     if let Some(r) = &reply {
                         let _ = sock.send_to(r, client).await;
@@ -366,7 +367,11 @@ impl Traffic {
     }
 }
 
-async fn forward_udp(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
+async fn forward_udp(
+    bind_upstream: &(dyn Fn(&UdpSocket) -> std::io::Result<()> + Send + Sync),
+    query: &[u8],
+    upstream: SocketAddr,
+) -> Option<Vec<u8>> {
     // One deadline for the whole query: stray datagrams do not extend it.
     let deadline = tokio::time::Instant::now() + UPSTREAM_TIMEOUT;
     let bind: SocketAddr = if upstream.is_ipv4() {
@@ -375,6 +380,7 @@ async fn forward_udp(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
         ([0u16; 8], 0).into()
     };
     let sock = UdpSocket::bind(bind).await.ok()?;
+    bind_upstream(&sock).ok()?;
     sock.connect(upstream).await.ok()?;
     sock.send(query).await.ok()?;
     let mut buf = vec![0u8; MAX_MESSAGE];
@@ -413,14 +419,23 @@ pub(crate) async fn relay_tcp_dns<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    // Dials go through the listener dialer (interface-bound under a macOS `--tun`).
+    let dial = tr.direct_dialer();
     while let Ok(Some(query)) =
         tokio::time::timeout(Duration::from_secs(30), read_framed(&mut client)).await
     {
         let reply = async {
-            let mut up = tokio::time::timeout(UPSTREAM_TIMEOUT, TcpStream::connect(upstream))
-                .await
-                .ok()?
-                .ok()?;
+            let mut up = tokio::time::timeout(
+                UPSTREAM_TIMEOUT,
+                dial(
+                    crate::net::CancellationToken::new(),
+                    "tcp".to_owned(),
+                    upstream.to_string(),
+                ),
+            )
+            .await
+            .ok()?
+            .ok()?;
             let len = u16::try_from(query.len()).ok()?;
             tokio::time::timeout(UPSTREAM_TIMEOUT, async {
                 up.write_all(&len.to_be_bytes()).await?;
@@ -560,7 +575,10 @@ mod tests {
             }
         });
         let start = std::time::Instant::now();
-        let (a, b) = tokio::join!(forward_udp(&q, echo_addr), forward_udp(&q, other_addr));
+        let (a, b) = tokio::join!(
+            forward_udp(&|_| Ok(()), &q, echo_addr),
+            forward_udp(&|_| Ok(()), &q, other_addr)
+        );
         assert_eq!((a, b), (None, None));
         assert!(start.elapsed() < Duration::from_secs(6));
     }

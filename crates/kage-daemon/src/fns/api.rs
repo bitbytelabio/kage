@@ -77,6 +77,7 @@ impl Transport for DaemonTransport {
                 rps: None,
                 after_persona: None,
                 raw_verbatim: false,
+                refresh: true,
             };
             let (r, _, _) = send_draft(&self.cx, draft, opts)
                 .await
@@ -166,10 +167,7 @@ type Admitted = (Arc<crate::pools::Pool>, String, crate::pools::Permit);
 /// A slot in the caller's resource pool (its job's, else `default`) for gRPC calls to
 /// `endpoint`; returns the pool and host to report the answer to.
 async fn admit_slot(cx: &Cx, endpoint: &str) -> Result<Admitted, CallError> {
-    let host = url::Url::parse(endpoint)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .unwrap_or_default();
+    let host = host_of(endpoint);
     let pool =
         cx.d.pools
             .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
@@ -187,11 +185,17 @@ async fn pace(cx: &Cx, host: &str) {
     }
 }
 
-/// [`admit_slot`], then the host's pace.
+/// The host's pace, then [`admit_slot`]: a pacer wait never holds a pool slot.
 async fn admit(cx: &Cx, endpoint: &str) -> Result<Admitted, CallError> {
-    let admitted = admit_slot(cx, endpoint).await?;
-    pace(cx, &admitted.1).await;
-    Ok(admitted)
+    pace(cx, &host_of(endpoint)).await;
+    admit_slot(cx, endpoint).await
+}
+
+fn host_of(endpoint: &str) -> String {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 /// URL-prefix scope rules see both reflection paths (v1, then the v1alpha fallback).
@@ -210,11 +214,17 @@ fn check_reflection(cx: &Cx, endpoint: &str) -> Result<(), CallError> {
 type GateErr = Arc<std::sync::Mutex<Option<CallError>>>;
 
 /// Bills and paces each reflection RPC to `host`; stops the session at the first budget error.
-fn reflect_gate(cx: &Cx, host: String, err: GateErr) -> BeforeCall {
+/// With `prepaid`, the first RPC was billed (and paced) before the connection was dialed.
+fn reflect_gate(cx: &Cx, host: String, err: GateErr, prepaid: bool) -> BeforeCall {
     let cx = cx.clone();
+    let prepaid = Arc::new(std::sync::atomic::AtomicBool::new(prepaid));
     Box::new(move || {
         let (cx, host, err) = (cx.clone(), host.clone(), Arc::clone(&err));
+        let first_paid = prepaid.swap(false, std::sync::atomic::Ordering::Relaxed);
         Box::pin(async move {
+            if first_paid {
+                return Ok(());
+            }
             if let Err(e) = spend(&cx, 1) {
                 let m = format!("{}: {}", e.code, e.message);
                 *err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
@@ -299,6 +309,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     query_opts.extend_from_slice(common);
     r.register(
         FnDesc::new("graphql.query", Effect::Sends)
+            .takes_secrets()
             .doc("Sends one GraphQL operation as the session (recorded, origin api; scope, pacer and budget apply). Returns {status, data, errors, x} (x absent when the proxy did not record it).")
             .example("graphql.query(\"https://t/graphql\", \"{ me { id } }\")")
             .arg("url", "string", "GraphQL endpoint")
@@ -336,6 +347,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     introspect_opts.extend_from_slice(common);
     r.register(
         FnDesc::new("graphql.introspect", Effect::Sends)
+            .takes_secrets()
             .doc("Runs the introspection query with bypass variants (newline after __schema, GET, form) until one answers. Returns {used, attempts, summary, sdl}; import=true adds every operation to history for repeater, intruder and scan.")
             .arg("url", "string", "GraphQL endpoint")
             .returns("map")
@@ -369,6 +381,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("graphql.fingerprint", Effect::Sends)
+            .takes_secrets()
             .doc("Identifies the GraphQL engine from its validation errors (at most 8 requests).")
             .arg("url", "string", "GraphQL endpoint")
             .returns("map")
@@ -405,11 +418,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let wire = wire_of(&a)?;
             let metadata = header_pairs(&a)?;
             check_reflection(&cx, &endpoint)?;
-            let (_, host, _slot) = admit_slot(&cx, &endpoint).await?;
+            // The first reflection RPC is billed and paced before anything is dialed.
+            super::http::spend_async(&cx, 1).await?;
+            let (_, host, _slot) = admit(&cx, &endpoint).await?;
             let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
             let err = GateErr::default();
             let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout_of(&a)?)
-                .on_call(reflect_gate(&cx, host, Arc::clone(&err)));
+                .on_call(reflect_gate(&cx, host, Arc::clone(&err), true));
             let names = match refl.list_services(&mut conn).await {
                 Ok(n) => n,
                 Err(e) => {
@@ -464,6 +479,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     call_opts.extend_from_slice(grpc_common);
     r.register(
         FnDesc::new("grpc.call", Effect::Sends)
+            .takes_secrets()
             .doc("Calls a gRPC, gRPC-Web or Connect method with a JSON message (types from reflection or descriptor_set). Recorded as origin api (request and response bodies as sent); scope, pacer and budget apply. Returns {grpc_status, grpc_status_name, messages, trailers, x, …}.")
             .example("grpc.call(\"https://t:443\", \"acme.v1.Users/Get\", #{message: #{id: 7}})")
             .arg("endpoint", "string", "https://host:port")
@@ -487,7 +503,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if reflect {
                 check_reflection(&cx, base)?;
             }
-            spend(&cx, 1)?;
+            super::http::spend_async(&cx, 1).await?;
             let (rpool, host, _slot) = admit(&cx, &endpoint).await?;
             let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
             let pool = match (a.bool("raw")?, a.str("descriptor_set")) {
@@ -496,7 +512,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 (false, None) => {
                     let err = GateErr::default();
                     let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout)
-                        .on_call(reflect_gate(&cx, host.clone(), Arc::clone(&err)));
+                        .on_call(reflect_gate(&cx, host.clone(), Arc::clone(&err), false));
                     let found = refl.pool_for_symbols(&mut conn, &[reflection_symbol(&path).to_owned()]).await;
                     record_calls(&cx, std::mem::take(&mut refl.calls)).await?;
                     Some(found.map_err(|e| {
@@ -552,11 +568,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     let wire = wire_of(&a)?;
                     let metadata = header_pairs(&a)?;
                     check_reflection(&cx, &endpoint)?;
-                    let (_, host, _slot) = admit_slot(&cx, &endpoint).await?;
+                    super::http::spend_async(&cx, 1).await?;
+                    let (_, host, _slot) = admit(&cx, &endpoint).await?;
                     let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
                     let err = GateErr::default();
                     let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout_of(&a)?)
-                        .on_call(reflect_gate(&cx, host, Arc::clone(&err)));
+                        .on_call(reflect_gate(&cx, host, Arc::clone(&err), true));
                     let found = refl
                         .pool_for_symbols(&mut conn, &[reflection_symbol(&symbol).to_owned()])
                         .await;
@@ -629,6 +646,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     recover_opts.extend_from_slice(common);
     r.register(
         FnDesc::new("graphql.recover", Effect::Sends)
+            .takes_secrets()
             .doc("Recovers the schema from field suggestions when introspection is off (each probe sent as the session: recorded, scope, pacer and budget apply). Returns {roots, requests_used, complete, fields_found, types, sdl, error}.")
             .arg("url", "string", "GraphQL endpoint")
             .returns("map")

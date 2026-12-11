@@ -61,6 +61,29 @@ impl Pacer {
         }
     }
 
+    /// Takes one token for `host` at `rps` only when one is there now (never goes into
+    /// debt): `false` means sending now would exceed the rate.
+    pub(crate) fn try_take(&self, host: &str, rps: f64) -> bool {
+        if rps.is_nan() || rps < MIN_RPS {
+            return true;
+        }
+        let rps = rps.min(MAX_RPS);
+        let burst = rps.max(1.0);
+        let now = Instant::now();
+        let mut m = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let b = m.entry(host.to_ascii_lowercase()).or_insert(Bucket {
+            tokens: burst,
+            last: now,
+        });
+        b.tokens = (b.tokens + now.duration_since(b.last).as_secs_f64() * rps).min(burst);
+        b.last = now;
+        if b.tokens < 1.0 {
+            return false;
+        }
+        b.tokens -= 1.0;
+        true
+    }
+
     pub(crate) async fn acquire(&self, host: &str, rps: f64) {
         let w = self.reserve(host, rps);
         if !w.is_zero() {
@@ -86,6 +109,18 @@ mod tests {
         );
         assert_eq!(p.reserve("b.t", 5.0), Duration::ZERO, "per host");
         assert_eq!(p.reserve("a.t", 0.0), Duration::ZERO, "unpaced");
+    }
+
+    #[test]
+    fn try_take_never_goes_into_debt() {
+        let p = Pacer::default();
+        assert!(p.try_take("t.t", 2.0) && p.try_take("t.t", 2.0));
+        assert!(!p.try_take("t.t", 2.0), "the burst is spent");
+        assert!(
+            p.reserve("t.t", 2.0) <= Duration::from_millis(500),
+            "no debt left"
+        );
+        assert!(p.try_take("u.t", 0.0), "unpaced");
     }
 
     #[test]

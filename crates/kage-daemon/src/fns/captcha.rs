@@ -146,6 +146,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let d = Arc::clone(&cx.d);
             let (key, used) = tokio::task::spawn_blocking(move || (api_key(&d), today(&d))).await.map_err(|e| CallError::runtime(e.to_string()))?;
             let key = key.ok_or_else(|| CallError::new("captcha_unconfigured", "no 2Captcha API key", 2).with_hint("kage secret set 2captcha.api_key KEY"))?;
+            // A solve is an outbound request of the session: its request budget covers it.
+            super::http::spend_async(&cx, 1).await?;
             let cap = i64::from(cx.d.config.get().captcha.cap);
             if let Some(max) = cx.s.setting("captcha.max_solves").and_then(|v| v.parse::<i64>().ok()) {
                 let mine: i64 = cx
@@ -265,6 +267,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .ok_or_else(|| CallError::usage("no 2Captcha API key"))?;
             let id = u64::try_from(a.i64_or("task_id", 0)?).unwrap_or(0);
             let correct = a.bool("correct")?;
+            super::http::spend_async(&cx, 1).await?;
             two_captcha(&cx, &key)
                 .await?
                 .report(id, correct)
@@ -314,6 +317,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if a.bool("balance")?
                 && let Some(k) = api_key(&cx.d)
             {
+                super::http::spend_async(&cx, 1).await?;
                 out["meta"]["balance"] = json!(two_captcha(&cx, &k).await?.balance().await.map_err(solve_err)?);
             }
             Ok(out)

@@ -3463,6 +3463,7 @@ async fn replay_persona_refresh_retries_once() {
         Box::pin(async move {
             Ok(kage_proxy::MacroAdmit {
                 resolve,
+                wire_check: None,
                 permit: None,
             })
         })
@@ -4555,6 +4556,7 @@ async fn persona_macros_learn_cookies_expand_and_decode() {
         Box::pin(async move {
             Ok(kage_proxy::MacroAdmit {
                 resolve,
+                wire_check: None,
                 permit: None,
             })
         })

@@ -12,7 +12,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::endpoint::Endpoint;
 use crate::frame::{self, Frame};
-use crate::http1::{ReadError, ResponseReader, decode_body_capped, read_response, split_message};
+use crate::http1::{ReadError, ResponseReader, decode_body_checked, read_response, split_message};
 use crate::{Resolve, WireError};
 use kage_http::hpack;
 
@@ -39,6 +39,8 @@ pub struct H1Response {
     pub body: Vec<u8>,
     /// `raw` or `body` was cut at `max_response`.
     pub truncated: bool,
+    /// A `Content-Encoding` was removed from `body`.
+    pub decoded: bool,
 }
 
 /// A multiplexed (HTTP/2 or HTTP/3) response of a single stream.
@@ -51,6 +53,8 @@ pub struct H2Response {
     pub body: Vec<u8>,
     /// `body` was cut at `max_response`.
     pub truncated: bool,
+    /// A `Content-Encoding` was removed from `body`.
+    pub decoded: bool,
 }
 
 /// Connects TCP to `addrs` in order, or to `host:port` when `addrs` is `None`, with
@@ -235,12 +239,13 @@ async fn h3_exchange(
         head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
     }
     head.extend_from_slice(b"\r\n");
-    let (decoded, truncated) = finish_body(&head, raw.body, raw.truncated, max_response);
+    let (body, truncated, decoded) = finish_body(&head, raw.body, raw.truncated, max_response);
     Ok(H2Response {
         status: raw.status,
         headers: raw.headers,
-        body: decoded,
+        body,
         truncated,
+        decoded,
     })
 }
 
@@ -343,6 +348,7 @@ pub async fn send_h1(
                     .collect()
             })
             .unwrap_or_default();
+        let decoded = resp.decoded;
         let mut body = resp.body;
         if body.len() > max_response {
             body.truncate(max_response);
@@ -354,6 +360,7 @@ pub async fn send_h1(
             headers,
             body,
             truncated,
+            decoded,
         })
     };
     tokio::time::timeout(timeout, exchange)
@@ -456,7 +463,7 @@ async fn h2_exchange(
                     head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
                 }
                 head.extend_from_slice(b"\r\n");
-                let (body, truncated) = finish_body(
+                let (body, truncated, decoded) = finish_body(
                     &head,
                     std::mem::take(&mut st.body),
                     st.truncated,
@@ -467,6 +474,7 @@ async fn h2_exchange(
                     headers: std::mem::take(&mut st.headers),
                     body,
                     truncated,
+                    decoded,
                 });
             }
         }
@@ -509,13 +517,13 @@ fn raw_cap(max: usize) -> usize {
     max.saturating_mul(4).max(max)
 }
 
-/// The body decoded per `head`'s `Content-Encoding` and cut at `max`, and whether anything
-/// was cut (the raw read or the decoded output).
-fn finish_body(head: &[u8], raw: Vec<u8>, raw_trunc: bool, max: usize) -> (Vec<u8>, bool) {
-    let (mut body, dec_trunc) = decode_body_capped(head, raw, max);
+/// The body decoded per `head`'s `Content-Encoding` and cut at `max`, whether anything was
+/// cut (the raw read or the decoded output), and whether a coding was removed.
+fn finish_body(head: &[u8], raw: Vec<u8>, raw_trunc: bool, max: usize) -> (Vec<u8>, bool, bool) {
+    let (mut body, dec_trunc, decoded) = decode_body_checked(head, raw, max);
     let cut = body.len() > max;
     body.truncate(max);
-    (body, raw_trunc || dec_trunc || cut)
+    (body, raw_trunc || dec_trunc || cut, decoded)
 }
 
 /// Applies one received frame; returns the bytes to write back (ACKs, window updates).
@@ -768,7 +776,7 @@ mod tests {
         let head = b"HTTP/2 200\r\ncontent-encoding: gzip\r\n\r\n";
         assert_eq!(
             finish_body(head, raw, false, 1000),
-            (vec![b'a'; 1000], true)
+            (vec![b'a'; 1000], true, true)
         );
         assert!(raw_cap(1000) >= 4000);
     }

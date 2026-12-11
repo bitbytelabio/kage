@@ -404,6 +404,19 @@ fn id_arg(a: &Args<'_>) -> Result<i64, CallError> {
         .map_err(|_| CallError::usage(format!("{}: id must be a number, got {raw:?}", a.func)))
 }
 
+/// `s` with every byte that is not printable ASCII (a mask's `‹ ›` and spaces) percent-encoded.
+fn uri_safe(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_graphic() {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// A recorded exchange as rewrite input: the request as sent and the response as received.
 /// Credential headers are redacted and vault values masked unless `reveal` (or running inside a
 /// normal `exec` session without `vault.reveal=never`).
@@ -443,21 +456,29 @@ fn input_of(
                 "rewrite.test: body over 4 MiB; test against a smaller exchange",
             )),
             Ok(b) => {
-                if let Some(pairs) = &mask_pairs
-                    && !pairs.is_empty()
-                    && let Ok(text) = std::str::from_utf8(&b.data)
+                let Some(pairs) = mask_pairs.as_ref().filter(|p| !p.is_empty()) else {
+                    return Ok(b.data);
+                };
+                // A value inside a Content-Encoding cannot be masked in the bytes a hook sees.
+                if let Ok(d) = cx.d.traffic.read_body(&h.id, side, true, 0, REWRITE_BODY)
+                    && d.decoded
+                    && crate::daemon::mask_bytes(&d.data, pairs) != d.data
                 {
-                    return Ok(crate::daemon::mask_text(text, pairs).into_bytes());
+                    return Err(CallError::new(
+                        "reveal_denied",
+                        "the encoded body holds a vault value that cannot be masked in it",
+                        kage_rpc::exit::DAEMON,
+                    )
+                    .with_hint("test against another exchange, or pass reveal (audited)"));
                 }
-                Ok(b.data)
+                Ok(crate::daemon::mask_bytes(&b.data, pairs))
             }
             Err(_) => Ok(Vec::new()),
         }
     };
-    let raw_url = mask_str(parts.meta.url.clone());
-    let url = raw_url
+    // Masks hold spaces and non-ASCII: percent-encoded so the URL still parses masked.
+    let url = uri_safe(&mask_str(parts.meta.url.clone()))
         .parse::<http::Uri>()
-        .or_else(|_| parts.meta.url.parse::<http::Uri>())
         .map_err(|e| CallError::runtime(format!("stored url: {e}")))?;
     Ok((
         kage_rewrite::Request {
@@ -999,10 +1020,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         };
                         if !reveal && (!cx.exec || cx.s.reveal_never()) && !cx.s.reveal_always() {
                             let pairs = cx.d.mask_pairs(&cx.s);
-                            if !pairs.is_empty()
-                                && let Ok(text) = std::str::from_utf8(&body)
-                            {
-                                body = crate::daemon::mask_text(text, &pairs).into_bytes();
+                            if !pairs.is_empty() {
+                                body = crate::daemon::mask_bytes(&body, &pairs);
                             }
                         }
                         (body, m.direction == "c2s", binary)

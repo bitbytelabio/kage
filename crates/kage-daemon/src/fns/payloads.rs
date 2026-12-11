@@ -7,6 +7,10 @@ use sha2::Digest as _;
 
 /// Payloads one generator may produce.
 const MAX_SET: usize = 1_000_000;
+/// Longest payload a processing chain may produce.
+const MAX_PAYLOAD: usize = 64 << 10;
+/// Longest `date:` FORMAT.
+const MAX_DATE_FORMAT: usize = 64;
 /// Requests one marker attack may plan.
 pub(super) const MAX_COMBOS: usize = 1_000_000;
 /// Zero-padding width of `num:`.
@@ -143,6 +147,9 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
                 .next()
                 .filter(|f| !f.is_empty())
                 .unwrap_or("YYYY-MM-DD");
+            if format.len() > MAX_DATE_FORMAT {
+                return Err(bad("the FORMAT is at most 64 bytes"));
+            }
             let diff = b
                 .checked_sub(a)
                 .and_then(i64::checked_abs)
@@ -297,13 +304,34 @@ pub(super) fn rules(specs: &[String]) -> Result<Vec<Rule>, CallError> {
         .collect()
 }
 
-pub(super) fn process(p: &str, rules: &[Rule]) -> String {
+/// `p` through the processing `rules`; refused when a step would make it longer than
+/// [`MAX_PAYLOAD`] (each step at most multiplies a bounded input by a constant, except
+/// `replace`, checked before it runs).
+pub(super) fn process(p: &str, rules: &[Rule]) -> Result<String, CallError> {
+    let too_long = || {
+        CallError::usage(format!(
+            "processing makes a payload longer than {MAX_PAYLOAD} bytes"
+        ))
+    };
     let mut s = p.to_owned();
     for r in rules {
+        if s.len() > MAX_PAYLOAD {
+            return Err(too_long());
+        }
         s = match r {
             Rule::Prefix(x) => format!("{x}{s}"),
             Rule::Suffix(x) => format!("{s}{x}"),
-            Rule::Replace(a, b) if !a.is_empty() => s.replace(a.as_str(), b),
+            Rule::Replace(a, b) if !a.is_empty() => {
+                let grows = b.len().saturating_sub(a.len());
+                if grows > 0
+                    && s.len()
+                        .saturating_add(s.matches(a.as_str()).count().saturating_mul(grows))
+                        > MAX_PAYLOAD
+                {
+                    return Err(too_long());
+                }
+                s.replace(a.as_str(), b)
+            }
             Rule::Replace(..) => s,
             Rule::Encode(e) => match e.as_str() {
                 // A literal `+` is `%2B`, so every `+` left is a space: `%20` fits any URL part.
@@ -338,7 +366,10 @@ pub(super) fn process(p: &str, rules: &[Rule]) -> String {
             Rule::Reverse => s.chars().rev().collect(),
         };
     }
-    s
+    if s.len() > MAX_PAYLOAD {
+        return Err(too_long());
+    }
+    Ok(s)
 }
 
 /// The payload tuples (one value per position) of an attack, at most `max`.
@@ -470,13 +501,16 @@ mod tests {
     #[test]
     fn processing_chain() {
         let r = rules(&["prefix:a=".into(), "encode:url".into(), "suffix:!".into()]).unwrap();
-        assert_eq!(process("b c&", &r), "a%3Db%20c%26!");
+        assert_eq!(process("b c&", &r).unwrap(), "a%3Db%20c%26!");
         let r = rules(&["encode:url".into()]).unwrap();
-        assert_eq!(process("x y+", &r), "x%20y%2B");
+        assert_eq!(process("x y+", &r).unwrap(), "x%20y%2B");
         let r = rules(&["hash:md5".into()]).unwrap();
-        assert_eq!(process("admin", &r), "21232f297a57a5a743894a0e4a801fc3");
+        assert_eq!(
+            process("admin", &r).unwrap(),
+            "21232f297a57a5a743894a0e4a801fc3"
+        );
         let r = rules(&["encode:base64".into(), "reverse".into()]).unwrap();
-        assert_eq!(process("hi", &r), "=kGa");
+        assert_eq!(process("hi", &r).unwrap(), "=kGa");
         assert!(rules(&["encode:rot13".into()]).is_err());
     }
 

@@ -20,6 +20,8 @@ use crate::{Error, Result};
 
 const MAX_MESSAGE_BYTES: usize = 64 << 20;
 const EVENT_CAPACITY: usize = 1024;
+/// Shortest wait of a paused-aware deadline (paused time moves it as fast as the clock).
+pub(crate) const PAUSED_POLL: Duration = Duration::from_millis(100);
 
 /// A CDP notification.
 #[derive(Clone, Debug, PartialEq)]
@@ -343,7 +345,9 @@ impl CdpClient {
         }
         let (start, p0) = (tokio::time::Instant::now(), paused());
         loop {
-            let deadline = start + timeout + paused().saturating_sub(p0);
+            // While paused the deadline keeps moving with the clock: wait in steps, not a spin.
+            let deadline = (start + timeout + paused().saturating_sub(p0))
+                .max(tokio::time::Instant::now() + PAUSED_POLL);
             match tokio::time::timeout_at(deadline, &mut rx).await {
                 Ok(r) => {
                     return r.unwrap_or_else(|_| Err(Error::Transport("CDP reply dropped".into())));

@@ -23,6 +23,113 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncConn f
 /// Boxed connection returned by a [`DialFn`].
 pub type BoxConn = Box<dyn AsyncConn>;
 
+/// How long a [`LazyConn`] read waits before dialing (a client speaking first has sent its
+/// TLS hello by then).
+pub(crate) const LAZY_DIAL_GRACE: Duration = Duration::from_millis(500);
+
+/// An upstream dialed only when first needed: on the first write, or when a read has waited
+/// `grace` (a server-first protocol). A tunnel to an IP can so learn its client's TLS name,
+/// and follow that name's route, before anything is dialed; dropped unused, it never dials.
+pub(crate) struct LazyConn {
+    state: LazyState,
+    grace: Duration,
+}
+
+enum LazyState {
+    Idle {
+        dial: Option<BoxFuture<'static, Option<BoxConn>>>,
+        wait: Option<Pin<Box<tokio::time::Sleep>>>,
+    },
+    Dialing(BoxFuture<'static, Option<BoxConn>>),
+    Ready(BoxConn),
+    Failed,
+}
+
+impl LazyConn {
+    pub(crate) fn new(dial: BoxFuture<'static, Option<BoxConn>>, grace: Duration) -> Self {
+        Self {
+            state: LazyState::Idle {
+                dial: Some(dial),
+                wait: None,
+            },
+            grace,
+        }
+    }
+
+    /// Drives the state to a connection; `read` waits out the grace period first.
+    fn poll_conn(&mut self, cx: &mut Context<'_>, read: bool) -> Poll<io::Result<&mut BoxConn>> {
+        loop {
+            match &mut self.state {
+                LazyState::Idle { dial, wait } => {
+                    if read {
+                        let grace = self.grace;
+                        let w = wait.get_or_insert_with(|| Box::pin(tokio::time::sleep(grace)));
+                        ready!(w.as_mut().poll(cx));
+                    }
+                    let Some(d) = dial.take() else {
+                        self.state = LazyState::Failed;
+                        continue;
+                    };
+                    self.state = LazyState::Dialing(d);
+                }
+                LazyState::Dialing(f) => {
+                    self.state = match ready!(f.as_mut().poll(cx)) {
+                        Some(c) => LazyState::Ready(c),
+                        None => LazyState::Failed,
+                    };
+                }
+                LazyState::Ready(_) => break,
+                LazyState::Failed => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "upstream dial failed",
+                    )));
+                }
+            }
+        }
+        match &mut self.state {
+            LazyState::Ready(c) => Poll::Ready(Ok(c)),
+            _ => unreachable!("the loop breaks only when ready"),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for LazyConn {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let c = ready!(self.get_mut().poll_conn(cx, true))?;
+        Pin::new(c).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for LazyConn {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let c = ready!(self.get_mut().poll_conn(cx, false))?;
+        Pin::new(c).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().state {
+            LazyState::Ready(c) => Pin::new(c).poll_flush(cx),
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().state {
+            LazyState::Ready(c) => Pin::new(c).poll_shutdown(cx),
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+}
+
 /// Why a dial or resolve failed.
 #[derive(Debug, thiserror::Error)]
 pub enum DialError {
@@ -90,94 +197,6 @@ pub fn routed_dialer(route: RouteFn, direct: DialFn) -> DialFn {
                     res = kage_engine::dial_upstream_with(Some(&proxy), &addr, &tls, Some(&direct_tcp)) => res
                         .map(|io| Box::new(io) as BoxConn)
                         .map_err(|e| DialError::Other(Box::new(e))),
-                }
-            })
-        },
-    )
-}
-
-/// Composes [`routed_dialer`] and [`gated_dialer`] safely: asks `gate` first (so pinned IPs
-/// cannot be bypassed or re-resolved), then routes through `route` (sending pinned IPs to any
-/// matching upstream proxy) or dials pinned IPs via `direct`, all under one deadline.
-pub fn routed_gated_dialer(route: RouteFn, gate: Arc<dyn ScopeGate>, direct: DialFn) -> DialFn {
-    Arc::new(
-        move |cancel: CancellationToken, network: String, addr: String| {
-            let route_fn = Arc::clone(&route);
-            let gate = Arc::clone(&gate);
-            let direct = Arc::clone(&direct);
-            Box::pin(async move {
-                let decision = tokio::select! {
-                    () = cancel.cancelled() => return Err(DialError::Io(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        format!("dial {addr}: cancelled"),
-                    ))),
-                    res = gate.route(network.clone(), addr.clone()) => res.map_err(gate_dial_error)?,
-                };
-                let (proxy, tls) = route_fn(&addr);
-                let direct_tcp = as_direct_tcp(cancel.clone(), Arc::clone(&direct));
-                let deadline = tokio::time::Instant::now() + DIRECT_DIAL_TIMEOUT;
-                match (decision, proxy) {
-                    (Route::System, None) => direct(cancel, network, addr).await,
-                    (Route::System, Some(proxy)) => tokio::select! {
-                        () = cancel.cancelled() => Err(DialError::Io(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            format!("dial {addr}: cancelled"),
-                        ))),
-                        res = tokio::time::timeout_at(
-                            deadline,
-                            kage_engine::dial_upstream_with(Some(&proxy), &addr, &tls, Some(&direct_tcp)),
-                        ) => match res {
-                            Err(_) => Err(DialError::Io(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                format!("dial {addr}: timed out"),
-                            ))),
-                            Ok(Ok(io)) => Ok(Box::new(io) as BoxConn),
-                            Ok(Err(e)) => Err(DialError::Other(Box::new(e))),
-                        }
-                    },
-                    (Route::Pinned(ips), proxy) => {
-                        let port = addr_port(&addr)?;
-                        let mut last = None;
-                        for &ip in &ips {
-                            if (network == "tcp4" && !ip.is_ipv4())
-                                || (network == "tcp6" && !ip.is_ipv6())
-                            {
-                                continue;
-                            }
-                            let target = SocketAddr::new(ip, port).to_string();
-                            let fut = async {
-                                if let Some(proxy) = &proxy {
-                                    kage_engine::dial_upstream_with(
-                                        Some(proxy),
-                                        &target,
-                                        &tls,
-                                        Some(&direct_tcp),
-                                    )
-                                    .await
-                                    .map(|io| Box::new(io) as BoxConn)
-                                    .map_err(|e| DialError::Other(Box::new(e)))
-                                } else {
-                                    direct(cancel.clone(), network.clone(), target).await
-                                }
-                            };
-                            match tokio::time::timeout_at(deadline, fut).await {
-                                Err(_) => {
-                                    return Err(DialError::Io(io::Error::new(
-                                        io::ErrorKind::TimedOut,
-                                        format!("dial {addr}: timed out"),
-                                    )));
-                                }
-                                Ok(Ok(conn)) => return Ok(conn),
-                                Ok(Err(err)) => last = Some(err),
-                            }
-                        }
-                        Err(last.unwrap_or_else(|| {
-                            DialError::Other(Box::new(AddrError {
-                                problem: AddrProblem::NoSuitableAddress,
-                                addr: joined_ips(&ips),
-                            }))
-                        }))
-                    }
                 }
             })
         },

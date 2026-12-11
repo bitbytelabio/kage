@@ -14,6 +14,10 @@ fn check(ex) {
         return found;
     }
     let base = scan.probe(ex.id);
+    // An error page matches an error page: only a POST that works proves anything.
+    if base.status >= 400 {
+        return found;
+    }
     let r = scan.probe(ex.id, "", "", #{method: "GET", path: kg_add_query(kg_target(ex), body), body: "", del_header: ["Content-Type"]});
     if r.status == base.status && kg_similar(base, r) >= 0.95 {
         found.push(kg_req_issue("get-for-post", "State-changing request accepted over GET", "info", "firm", r,

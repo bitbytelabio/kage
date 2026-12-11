@@ -29,7 +29,8 @@ fn check(ex) {
         if u == "" || !kg_under(origin, u) {
             continue;
         }
-        for d in parents(u.sub_string(origin.len())) {
+        let rest = u.sub_string(origin.len()).split("#")[0].split("?")[0];
+        for d in parents(rest) {
             if !dirs.contains(d) {
                 dirs.push(d);
             }

@@ -266,12 +266,23 @@ async fn mitm_tunnel<C>(
         }
         Ok(Err(err)) => {
             debug!("client TLS handshake failed: {err}");
-            // Key auto-passthrough by ClientHello SNI when available so a pinned domain on a
-            // shared CDN IP does not auto-passthrough unrelated domains behind that IP.
-            let pin_host = crate::entry::rule_target(
-                &connect_authority,
-                (!sni.is_empty()).then_some(sni.as_str()),
-            );
+            // Auto-passthrough key: a tunnel to an IP matched by its hello's name pins the
+            // pair `ip|name` (a shared CDN IP keeps intercepting its other names, and a spoofed
+            // name on one IP cannot blind every other client's CONNECT to that name); anything
+            // else pins the authority it was asked for, which is what its next CONNECT checks.
+            let (host, _) = split_host_port(&connect_authority);
+            let pin_host = if conn_ctx.tunnel_dial.get().is_some()
+                && !sni.is_empty()
+                && host.parse::<std::net::IpAddr>().is_ok()
+            {
+                format!(
+                    "{}|{}",
+                    host.trim_matches(['[', ']']),
+                    sni.trim_end_matches('.')
+                )
+            } else {
+                connect_authority.clone()
+            };
             for addon in &core.addons_snapshot() {
                 addon.client_tls_failed(&conn_ctx, &pin_host, &err);
             }
@@ -435,6 +446,19 @@ async fn upstream_h3(
     }
     let (host, port) = split_host_port(authority);
     let port: u16 = port.and_then(|p| p.parse().ok()).unwrap_or(443);
+    // A tunnel to an IP: the hello's name may have a route (an upstream proxy) the IP did
+    // not; QUIC would dial around it, so the TCP path (which routes by SNI) is taken.
+    if !sni.is_empty() && sni != host {
+        let named = crate::altsvc::key(sni, port);
+        let info = crate::upstream::UpstreamRequestInfo {
+            method: "CONNECT".to_owned(),
+            host: named.clone(),
+            url: crate::entry::authority_uri(&named),
+        };
+        if !matches!(core.resolve_upstream_proxy(&info), Ok(None)) {
+            return None;
+        }
+    }
     let key = crate::altsvc::key(host, port);
     if core.alt_svc.in_backoff(&key) {
         return None;

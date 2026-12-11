@@ -43,7 +43,7 @@ const PAGE_OPTS: &[(&str, &str, &str)] = &[
     (
         "regex",
         "string",
-        "regex over URL, heads and decoded bodies (newest first, up to 2000 scanned)",
+        "regex over URL, heads and decoded bodies (newest first, up to 5000 scanned)",
     ),
     ("in", "string", "with regex: any (default), req or resp"),
     (
@@ -57,7 +57,14 @@ const PAGE_OPTS: &[(&str, &str, &str)] = &[
 const MAX_HAR: u64 = 2 << 30;
 
 pub(super) fn register(r: &mut Registry<Cx>) {
-    let mut export_opts: Vec<(&str, &str, &str)> = vec![("max", "int", "entries (default 5000)")];
+    let mut export_opts: Vec<(&str, &str, &str)> = vec![
+        ("max", "int", "entries (default 5000)"),
+        (
+            "cursor",
+            "string",
+            "with regex: go on from a previous export's `next`",
+        ),
+    ];
     export_opts.extend_from_slice(PAGE_OPTS);
     r.register(
         FnDesc::new("export.har", Effect::Mutates)
@@ -65,8 +72,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .arg("out", "path", "the .har file to write (inside the project)")
             .returns("map")
             .opts(&export_opts)
-            .enum_values("scope", &["in", "out", "all"])
-            .enum_values("in", &["any", "req", "resp"]),
+            .enum_values("scope", super::history::SCOPES)
+            .enum_values("in", super::history::SIDES),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("export.har", &v);
@@ -74,10 +81,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let mut q = page_query(&cx, &a)?;
                 q.hosts = a.strings("hosts");
                 let max_entries = usize::try_from(a.i64_or("max", 5000)?.clamp(1, 100_000)).unwrap_or(5000);
+                // Where a regex scan stopped short of the end: the export is not all matches.
+                let mut regex_next = None;
                 if let Some(pat) = a.str("regex") {
                     let re = regex::Regex::new(&pat)
                         .map_err(|e| CallError::usage(format!("regex: {e}")))?;
-                    let ids = super::history::regex_ids(&cx, &a, &q, &re, max_entries)?;
+                    let (ids, next) =
+                        super::history::regex_ids(&cx, &a, &q, &re, a.str("cursor"), max_entries)?;
+                    regex_next = next;
                     if ids.is_empty() {
                         q.match_none = true;
                     } else {
@@ -93,7 +104,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let (doc, meta) = cx.d.traffic.export_har(&q, opts).map_err(proxy_err)?;
                 let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| CallError::runtime(e.to_string()))?;
                 let path = crate::confine::write_confined(&cx.d, &out, &bytes, "out")?;
-                Ok(json!({"out": path.display().to_string(), "exported": meta.exported, "matched": meta.total_matched, "bytes": bytes.len(), "truncated": meta.truncated}))
+                if !cx.exec {
+                    super::vault::audit_reveal(&cx, &format!("export.har/{}", path.display()));
+                }
+                let mut out = json!({"out": path.display().to_string(), "exported": meta.exported, "matched": meta.total_matched, "bytes": bytes.len(), "truncated": meta.truncated || regex_next.is_some()});
+                if let Some(n) = regex_next {
+                    // The rest of the matches: export again with `cursor` set to it.
+                    out["next"] = json!(n);
+                }
+                Ok(out)
             })
         },
     );
@@ -157,7 +176,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .example("export.snippet(\"<id>\", #{format: \"python\"})")
             .arg("id", "string", "exchange id or handle")
             .returns("map")
-            .opts(&[("format", "string", "curl (default), python or http")]),
+            .opts(&[("format", "string", "curl (default), python or http")])
+            .enum_values("format", &["curl", "python", "http"]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("export.snippet", &v);
@@ -169,6 +189,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .export_snippet(&h.id, format)
                     .map_err(proxy_err)?
                     .ok_or_else(|| CallError::not_found(format!("no exchange {}", h.id)))?;
+                if !cx.exec {
+                    super::vault::audit_reveal(&cx, &format!("export.snippet/{}", Handle::exchange(&h.id)));
+                }
                 Ok(json!({"text": text}))
             })
         },

@@ -29,6 +29,38 @@ fn is_paused(shared: &RunShared) -> bool {
     shared.pause.as_ref().is_some_and(|p| *p.borrow())
 }
 
+/// Active (unpaused) time since it started: a tick while paused counts nothing, and neither
+/// does time the script thread spent blocked in a request check (a pause held it there).
+struct ActiveClock {
+    elapsed: Duration,
+    last: Instant,
+    blocked_ms: u64,
+}
+
+impl ActiveClock {
+    fn new(shared: &RunShared) -> Self {
+        Self {
+            elapsed: Duration::ZERO,
+            last: Instant::now(),
+            blocked_ms: shared.blocked_ms.load(Ordering::Relaxed),
+        }
+    }
+
+    fn tick(&mut self, shared: &RunShared) -> Duration {
+        let now = Instant::now();
+        let blocked = shared.blocked_ms.load(Ordering::Relaxed);
+        let held = Duration::from_millis(blocked.saturating_sub(self.blocked_ms));
+        if !is_paused(shared) {
+            self.elapsed += now
+                .saturating_duration_since(self.last)
+                .saturating_sub(held);
+        }
+        self.last = now;
+        self.blocked_ms = blocked;
+        self.elapsed
+    }
+}
+
 fn watchdog(shared: &RunShared) {
     let cancelled = shared.cancel.is_cancelled();
     let paused = is_paused(shared);
@@ -129,15 +161,10 @@ pub(super) fn complete(
         Ordering::SeqCst,
         Ordering::SeqCst,
     );
-    let mut active_elapsed = Duration::ZERO;
-    let mut last_tick = Instant::now();
+    let mut active = ActiveClock::new(shared);
     let limit = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs as u64));
     while !core.is_finished() {
-        let now = Instant::now();
-        if !is_paused(shared) {
-            active_elapsed += now.saturating_duration_since(last_tick);
-        }
-        last_tick = now;
+        let active_elapsed = active.tick(shared);
         let outstanding = core.outstanding.load(Ordering::SeqCst);
         if outstanding == 0 {
             break;
@@ -165,14 +192,9 @@ pub(super) fn complete(
 /// Pumps events until `ms` milliseconds of active (unpaused) time have passed or the run is cancelled.
 pub(super) fn sleep(engine: &Engine, shared: &RunShared, ms: u64) {
     let target = Duration::from_millis(ms);
-    let mut active_elapsed = Duration::ZERO;
-    let mut last_tick = Instant::now();
+    let mut active = ActiveClock::new(shared);
     loop {
-        let now = Instant::now();
-        if !is_paused(shared) {
-            active_elapsed += now.saturating_duration_since(last_tick);
-        }
-        last_tick = now;
+        let active_elapsed = active.tick(shared);
         if active_elapsed >= target || shared.cancel.is_cancelled() {
             return;
         }

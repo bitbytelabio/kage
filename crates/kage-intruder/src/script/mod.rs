@@ -6,7 +6,7 @@ pub(crate) mod http;
 pub(crate) mod insertion;
 
 use std::fs::File;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -165,6 +165,8 @@ pub struct Limits {
     pub max_function_expr_depth: usize,
     /// Longest `randstr(len)` / `randstr(len, allow_digits)`; `randstr()` (12 chars) is unaffected.
     pub max_randstr_len: usize,
+    /// Wall-clock time the whole run may take; past it the run is cancelled.
+    pub max_duration: Option<std::time::Duration>,
 }
 
 #[derive(Debug)]
@@ -175,6 +177,8 @@ pub struct RunOutcome {
     pub script_error: Option<String>,
     /// Callbacks (`handle_response`, `completed`, ...) that threw; the run went on.
     pub callback_errors: u64,
+    /// The run reached [`Limits::max_duration`] and was cancelled for it.
+    pub timed_out: bool,
 }
 
 /// State one run's script handles and dispatcher share.
@@ -204,6 +208,13 @@ pub(crate) struct RunShared {
     pub(crate) slots: Option<Arc<dyn SendSlots>>,
     pub(crate) upstream: Option<UpstreamFor>,
     pub(crate) upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
+    /// `read_lines` files open now.
+    pub(crate) open_lines: Arc<std::sync::atomic::AtomicUsize>,
+    /// Bytes `set_state` holds across the run's engines.
+    pub(crate) state_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Milliseconds the script thread spent blocked in request checks (a paused job holds it
+    /// there): not active time of `complete` or `sleep`.
+    pub(crate) blocked_ms: AtomicU64,
 }
 
 impl RunShared {
@@ -286,6 +297,9 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         slots: config.slots,
         upstream: config.upstream,
         upstream_tls: config.upstream_tls,
+        open_lines: Arc::default(),
+        state_bytes: Arc::default(),
+        blocked_ms: AtomicU64::new(0),
     });
     let target = TargetHandle {
         req: latin1_decode(&request).into(),
@@ -308,11 +322,66 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
     }
     let ast = Arc::new(ast);
     let _ = shared.ast.set(Arc::clone(&ast));
-    let outcome = run_compiled(&engine, &shared, &ast, target);
+    // A deadline cancels like `job.cancel`: every wait (sleep, queue, gates) already ends on it.
+    // Time paused does not count.
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let deadline = shared.limits.max_duration.map(|d| {
+        let cancel = shared.cancel.clone();
+        let log = shared.log.clone();
+        let pause = shared.pause.clone();
+        let hit = Arc::clone(&timed_out);
+        shared.rt.spawn(async move {
+            active_sleep(d, pause).await;
+            hit.store(true, Ordering::Release);
+            log.line(&format!(
+                "Run stopped: past its {}s time limit",
+                d.as_secs()
+            ));
+            cancel.cancel();
+        })
+    });
+    let mut outcome = run_compiled(&engine, &shared, &ast, target);
+    if let Some(t) = deadline {
+        t.abort();
+    }
+    if let Ok(o) = &mut outcome {
+        o.timed_out = timed_out.load(Ordering::Acquire);
+    }
     for core in shared.engines() {
         core.cancel.cancel();
     }
     outcome
+}
+
+/// Sleeps `d` of unpaused time: the clock stops while `pause` is `true`.
+async fn active_sleep(
+    mut left: std::time::Duration,
+    pause: Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    let Some(mut rx) = pause else {
+        tokio::time::sleep(left).await;
+        return;
+    };
+    loop {
+        if *rx.borrow_and_update() {
+            if rx.wait_for(|p| !*p).await.is_err() {
+                // No one can resume the run: it stays paused.
+                std::future::pending::<()>().await;
+            }
+            continue;
+        }
+        let start = tokio::time::Instant::now();
+        tokio::select! {
+            () = tokio::time::sleep(left) => return,
+            r = rx.changed() => {
+                left = left.saturating_sub(start.elapsed());
+                if r.is_err() {
+                    tokio::time::sleep(left).await;
+                    return;
+                }
+            }
+        }
+    }
 }
 
 fn run_compiled(
@@ -392,5 +461,6 @@ fn run_compiled(
         rows,
         script_error,
         callback_errors: shared.callback_errors.load(Ordering::Relaxed),
+        timed_out: false,
     })
 }

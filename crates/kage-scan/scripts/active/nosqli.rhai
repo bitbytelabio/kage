@@ -61,14 +61,15 @@ fn operator_hit(ex, base, p, t) {
         eqo = scan.probe(ex.id, "", "", #{body: rewrite(body, p.name, "%5B%24eq%5D", url_encode(orig))});
     }
     if type_of(ne) != "map" {
-        return "";
+        return ();
     }
     let se = kg_similar(base, eqo);
     let sr = kg_similar(ne, eqr);
     if se >= 0.95 && ne.status < 400 && sr < 0.9 {
-        return "$ne answered like the original (" + se + ") while $eq of a random value did not (" + sr + ")";
+        // The $ne probe is the proof.
+        return #{desc: "$ne answered like the original (" + se + ") while $eq of a random value did not (" + sr + ")", r: ne};
     }
-    ""
+    ()
 }
 
 fn remediation() {
@@ -96,10 +97,10 @@ fn check(ex) {
             continue;
         }
         let t = kg_token();
-        let desc = operator_hit(ex, base, p, t);
-        if desc != "" {
-            found.push(kg_issue("nosqli-operator", "NoSQL injection (query operators)", "high", "firm", p, base,
-                desc,
+        let hit = operator_hit(ex, base, p, t);
+        if hit != () {
+            found.push(kg_issue("nosqli-operator", "NoSQL injection (query operators)", "high", "firm", p, hit.r,
+                hit.desc,
                 "A $ne operator in the value matched where a random $eq did not, so objects written into the value reach the database query.",
                 "943", remediation()));
             continue;

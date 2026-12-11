@@ -87,12 +87,14 @@ fn nonce() -> String {
 }
 
 /// Whether the policy asks before a call with `effect`; `Err` when it must but this client
-/// cannot be asked.
+/// cannot be asked. A `cross`-session call (one acting as a session this client did not open)
+/// is always asked unless the operator chose `--approve none`.
 fn must_ask(
     sh: &Inner,
     ctx: &RequestContext<RoleServer>,
     what: &str,
     effect: Effect,
+    cross: bool,
 ) -> Result<bool, String> {
     let can_prompt = ctx
         .client_capabilities()
@@ -101,7 +103,7 @@ fn must_ask(
         Policy::Auto if can_prompt => Policy::Sends,
         p => p,
     };
-    if !needed(policy, effect) {
+    if !needed(policy, effect) && !(cross && policy != Policy::None) {
         return Ok(false);
     }
     if !can_prompt {
@@ -142,8 +144,9 @@ pub(super) async fn gate(
     ctx: &RequestContext<RoleServer>,
     what: &str,
     effect: Effect,
+    cross: bool,
 ) -> Gate {
-    match must_ask(sh, ctx, what, effect) {
+    match must_ask(sh, ctx, what, effect, cross) {
         Err(why) => Gate::Refuse(why),
         Ok(false) => Gate::Go,
         Ok(true) if mrtr(ctx) => round_trip(sh, request, what, effect),
@@ -162,7 +165,7 @@ pub(super) async fn confirm(
     what: &str,
     effect: Effect,
 ) -> Result<(), String> {
-    if !must_ask(sh, ctx, what, effect)? {
+    if !must_ask(sh, ctx, what, effect, false)? {
         return Ok(());
     }
     if mrtr(ctx) {

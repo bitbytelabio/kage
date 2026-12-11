@@ -28,6 +28,20 @@ pub(crate) fn browser_err(e: kage_browser::Error) -> CallError {
     CallError::runtime(e.to_string()).with_hint(hint)
 }
 
+/// The project's engine for `cx`: a read-only or scope-enforced session never makes it
+/// download or update itself (the engine on disk is used, or the call fails).
+async fn engine_for(cx: &Cx) -> Result<&Engine, CallError> {
+    let e = engine(&cx.d).await?;
+    if cx.s.ro || crate::egress::enforced(&cx.d, &cx.s) {
+        e.use_installed().map_err(|err| {
+            browser_err(err).with_hint(
+                "install it first from a session without scope.enforce: kage browser engine-install",
+            )
+        })?;
+    }
+    Ok(e)
+}
+
 /// The project's engine (created on first use).
 async fn engine(d: &Daemon) -> Result<&Engine, CallError> {
     d.browser
@@ -262,7 +276,6 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
                     let Ok(sid) = run.attach(&target).await else {
                         return;
                     };
-                    armed.insert(target.clone());
                     let (d2, acc) = (Arc::clone(&d), account.clone());
                     let (creds, allowed_now) = tokio::task::spawn_blocking(move || {
                         (account_creds(&d2, &acc), allowed_rps(&d2, &acc))
@@ -270,8 +283,13 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
                     .await
                     .unwrap_or_default();
                     let presence = presence_for(&url, allowed_now.as_deref());
-                    if let Err(e) = webauthn::install(&run, &sid, &creds, presence).await {
-                        tracing::debug!("webauthn on {target}: {e}");
+                    // Armed only once its authenticator is in: a failed install is retried on
+                    // the next event or resync.
+                    match webauthn::install(&run, &sid, &creds, presence).await {
+                        Ok(_) => {
+                            armed.insert(target.clone());
+                        }
+                        Err(e) => tracing::debug!("webauthn on {target}: {e}"),
                     }
                     // Guarded contexts (crawl, browser login) release their own targets after
                     // Fetch.enable; calling runIfWaitingForDebugger here would race ahead of it.
@@ -325,11 +343,12 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
                         // Events were missed: arm what is new, set presence on the rest.
                         BridgeWork::Resync => {
                             if let Ok(pages) = run.pages().await {
-                                for (t, url) in pages {
+                                for (t, url, ctx_id) in pages {
                                     if armed.contains(&t) {
                                         presence(&t, &url, &armed).await;
                                     } else {
-                                        arm(t, url, String::new(), &mut armed).await;
+                                        // Its context decides whether a guard releases it.
+                                        arm(t, url, ctx_id, &mut armed).await;
                                     }
                                 }
                             }
@@ -452,7 +471,7 @@ pub(crate) async fn start(
             .with_hint("kage browser stop NAME, or kage session set browser.max_running=N"));
         }
     }
-    let eng = engine(&cx.d).await?;
+    let eng = engine_for(cx).await?;
     let addr = cx.d.traffic.proxy_addr();
     let addr = addr.trim_start_matches("http://");
     let cert = cx.d.traffic.ca_cert_path();
@@ -553,9 +572,15 @@ pub(crate) async fn stop_all(d: &Daemon) {
         .keys()
         .cloned()
         .collect();
-    for name in names {
-        super::browser_login::end_recording_daemon(d, &name).await;
-    }
+    // All at once, each bounded: the daemon's shutdown waits for this only so long, and one
+    // unresponsive browser must not keep the others running.
+    futures_util::future::join_all(names.iter().map(|name| {
+        tokio::time::timeout(
+            STOP_EACH,
+            super::browser_login::end_recording_daemon(d, name),
+        )
+    }))
+    .await;
     let all: Vec<Arc<Running>> = d
         .browsers
         .lock()
@@ -563,11 +588,15 @@ pub(crate) async fn stop_all(d: &Daemon) {
         .drain()
         .map(|(_, r)| r)
         .collect();
-    for r in all {
-        super::crawl_browser::forget_browser(&r);
-        let _ = r.stop().await;
-    }
+    futures_util::future::join_all(all.iter().map(|r| async move {
+        super::crawl_browser::forget_browser(r);
+        let _ = tokio::time::timeout(STOP_EACH, r.stop()).await;
+    }))
+    .await;
 }
+
+/// Longest one browser (or recording) may take to stop during shutdown.
+const STOP_EACH: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// The HTML of a running profile's page (captcha detection).
 pub(crate) async fn page_html(cx: &Cx, name: &str) -> Result<(String, String), CallError> {
@@ -599,7 +628,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 return Err(CallError::new("exists", format!("profile {name} exists"), 2));
             }
             let template = a.str("template");
-            let id = engine(&cx.d).await?.create(template.as_deref()).await.map_err(browser_err)?;
+            let id = engine_for(&cx).await?.create(template.as_deref()).await.map_err(browser_err)?;
             let account = a.str_or("account", "");
             let tag = format!("profile-{name}");
             cx.d.state
@@ -760,11 +789,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[("wait", "int", "seconds to wait for load (default 30)")]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.open", &v);
-            let (_, r) = need(&cx, &a).await?;
             let wait = Duration::from_secs(u64::try_from(a.i64_or("wait", 30)?.clamp(1, 120)).unwrap_or(30));
             let url = a.req_str("url")?;
+            // Checked and paid for before the profile (and Chrome) starts.
             crate::egress::check(&cx, &url).await?;
-            super::http::spend(&cx, 1)?;
+            super::http::spend_async(&cx, 1).await?;
+            let (_, r) = need(&cx, &a).await?;
             r.goto(&url, wait).await.map_err(browser_err)
         },
     );
@@ -776,8 +806,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("any"),
         |cx: Cx, v| async move {
             let a = Args::new("browser.eval", &v);
+            super::http::spend_async(&cx, 1).await?;
             let (_, r) = need(&cx, &a).await?;
-            super::http::spend(&cx, 1)?;
             let out = r.eval(&a.req_str("js")?).await.map_err(browser_err)?;
             Ok(json!({"value": out}))
         },
@@ -888,6 +918,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.cdp", &v);
+            let method = a.req_str("method")?;
+            super::http::spend_async(&cx, 1).await?;
             let (name, r) = need(&cx, &a).await?;
             let sid = if a.bool("recording")? {
                 Some(super::browser_login::recording_session(&cx.d, &name).ok_or_else(|| CallError::not_found(format!("profile {name} is not recording")))?)
@@ -897,8 +929,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 None
             };
             let params = a.get("params").cloned().unwrap_or(json!({}));
-            super::http::spend(&cx, 1)?;
-            r.call(sid.as_deref(), &a.req_str("method")?, params).await.map_err(browser_err)
+            r.call(sid.as_deref(), &method, params).await.map_err(browser_err)
         },
     );
     r.register(
@@ -939,7 +970,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[("platform", "string", "platform substring")]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.templates", &v);
-            let t = engine(&cx.d).await?.templates(a.str("platform").as_deref()).await.map_err(browser_err)?;
+            let t = engine_for(&cx).await?.templates(a.str("platform").as_deref()).await.map_err(browser_err)?;
             Ok(json!({"items": t.iter().map(|t| json!({"template": t})).collect::<Vec<_>>(), "meta": {"total": t.len()}}))
         },
     );

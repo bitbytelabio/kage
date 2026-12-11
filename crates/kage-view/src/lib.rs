@@ -15,7 +15,7 @@ pub mod text;
 
 pub use exchange::{ExchangeView, HeadersMode, Part, PartView, ViewOptions, render_exchange};
 pub use handle::{Handle, HandleError, Kind};
-pub use redact::{SECRET_SHOWN, mask_secret, redact_head, redact_value};
+pub use redact::{SECRET_SHOWN, is_credential_header, mask_secret, redact_head, redact_value};
 pub use text::{
     DEFAULT_CLIP, MAX_CLIP, WRAP_WIDTH, clip, fence, grep_lines, one_line, parse_range,
     pretty_json, wrap,

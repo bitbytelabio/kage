@@ -209,6 +209,8 @@ pub(crate) struct TransparentServer {
     sem: Arc<Semaphore>,
     stop_tx: watch::Sender<bool>,
     stopped: AtomicBool,
+    /// Dials go through kage's routes (no `dial_context` was given): see `Socks5Server`.
+    own_routes: bool,
 }
 
 impl TransparentServer {
@@ -256,8 +258,9 @@ impl Traffic {
             kage_sys::pf::probe().map_err(|source| TransparentTcpError::Natlook { source })?;
         }
         let mut cfg = cfg;
-        if cfg.dial_context.is_none() {
-            cfg.dial_context = Some(self.routed_dialer(direct_dialer()));
+        let own_routes = cfg.dial_context.is_none();
+        if own_routes {
+            cfg.dial_context = Some(self.routed_dialer(self.direct_dialer()));
         }
         let cfg = cfg.with_defaults();
         let Some((host, _port)) = split_host_port_strict(&cfg.addr) else {
@@ -303,6 +306,7 @@ impl Traffic {
             stopped: AtomicBool::new(false),
             cfg,
             bound_addr,
+            own_routes,
         });
 
         {
@@ -398,8 +402,20 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
 
     let host = orig_ip.to_string();
     let target_addr = join_host_port(&host, &orig_port.to_string());
-    let Some(upstream) = srv.dial(&target_addr).await else {
-        return;
+    // With per-host routes the MITM learns the TLS name first: the dial waits for it, so a
+    // name routed through a proxy is never dialed directly by its IP.
+    let lazy = srv.cfg.mitm && srv.t.upgrade().is_some_and(|t| t.has_routes());
+    let upstream: BoxConn = if lazy {
+        let (s2, target) = (Arc::clone(&srv), target_addr.clone());
+        Box::new(crate::net::LazyConn::new(
+            Box::pin(async move { s2.dial(&target).await }),
+            crate::net::LAZY_DIAL_GRACE,
+        ))
+    } else {
+        let Some(u) = srv.dial(&target_addr).await else {
+            return;
+        };
+        u
     };
 
     let started_at = SystemTime::now();
@@ -415,18 +431,23 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     let redial: kage_engine::TunnelDialFn = {
         let srv = Arc::clone(&srv);
         let target_addr = target_addr.clone();
-        Arc::new(move || {
+        Arc::new(move |hint: Option<kage_engine::RouteHint>| {
             let srv = Arc::clone(&srv);
             let target = target_addr.clone();
             Box::pin(async move {
-                srv.dial(&target)
-                    .await
-                    .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
-                    .ok_or_else(|| {
-                        kage_engine::ProxyError::UpstreamDial(format!(
-                            "tunnel re-dial to {target} failed"
-                        ))
-                    })
+                match hint {
+                    Some(h) if srv.own_routes => {
+                        dial_hinted(&srv.t, srv.pacer.as_ref(), srv.subscribe_stop(), &target, h)
+                            .await
+                    }
+                    _ => srv.dial(&target).await,
+                }
+                .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
+                .ok_or_else(|| {
+                    kage_engine::ProxyError::UpstreamDial(format!(
+                        "tunnel re-dial to {target} failed"
+                    ))
+                })
             })
         })
     };
@@ -463,6 +484,33 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     if let Ok(Err(err)) = res {
         error!(target = %target_addr, err = %err, "[traffic/transparent] failed to record raw TCP stream");
     }
+}
+
+/// A front end's re-dial of `target_addr` the way its TLS name routes (`hint`), not its
+/// address: through the hint's upstream proxy or direct, paced like the front end's own dials.
+pub(crate) async fn dial_hinted(
+    t: &Weak<Traffic>,
+    pacer: &dyn Pacer,
+    stop_rx: watch::Receiver<bool>,
+    target_addr: &str,
+    hint: kage_engine::RouteHint,
+) -> Option<BoxConn> {
+    let t = t.upgrade()?;
+    let tls = t.upstream_tls();
+    let proxy = hint.0;
+    let dial_fn = crate::net::routed_dialer(
+        Arc::new(move |_: &str| (proxy.clone(), Arc::clone(&tls))),
+        t.direct_dialer(),
+    );
+    dial_governed(
+        pacer,
+        &dial_fn,
+        DEFAULT_SOCKS5_PACE_TIMEOUT,
+        DEFAULT_SOCKS5_DIAL_TIMEOUT,
+        stop_rx,
+        target_addr,
+    )
+    .await
 }
 
 /// Dials `target_addr` through the egress governor; `None` when the dial failed or `stop_rx`

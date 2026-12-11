@@ -178,8 +178,9 @@ impl Traffic {
             .into());
         }
         let mut cfg = cfg;
-        if cfg.dial_context.is_none() {
-            cfg.dial_context = Some(self.routed_dialer(direct_dialer()));
+        let own_routes = cfg.dial_context.is_none();
+        if own_routes {
+            cfg.dial_context = Some(self.routed_dialer(self.direct_dialer()));
         }
         let cfg = cfg.with_defaults();
         let bind_err = |source| WireGuardError::Bind {
@@ -217,7 +218,7 @@ impl Traffic {
             }
             .into());
         }
-        let srv = WireGuardServer::spawn(self, cfg, sock, bound, secret)?;
+        let srv = WireGuardServer::spawn(self, cfg, sock, bound, secret, own_routes)?;
         srv.set_peers(&file.peers);
         *slot = Some(srv);
         Ok(bound.to_string())

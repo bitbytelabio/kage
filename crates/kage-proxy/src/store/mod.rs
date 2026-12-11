@@ -315,7 +315,10 @@ impl Traffic {
                 .map(|a| a.as_str())
                 .filter(|a| !a.eq_ignore_ascii_case(&info.host));
             let targets: Vec<&str> = std::iter::once(info.host.as_str()).chain(dialed).collect();
+            // An IP tunnel's name and address together (see `note_client_tls_failure`).
+            let pair = dialed.map(|d| format!("{}|{}", host_only(d), host_only(&info.host)));
             !targets.iter().any(|x| t.tunneling(&host_only(x)))
+                && !pair.is_some_and(|p| t.tunneling(&p))
                 && t.net
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
@@ -565,7 +568,12 @@ impl Traffic {
     /// connection is lost; the next CONNECT to the host is tunneled.
     pub(crate) fn note_client_tls_failure(&self, authority: &str, err: &std::io::Error) {
         use std::io::ErrorKind;
-        let host = host_only(authority);
+        // `ip|name`: an IP tunnel matched by its hello's name, pinned as a pair.
+        let host = if authority.contains('|') {
+            authority.to_ascii_lowercase()
+        } else {
+            host_only(authority)
+        };
         if host.is_empty() || self.tunneling(&host) {
             return;
         }
@@ -624,8 +632,16 @@ impl Traffic {
         err: &dyn fmt::Display,
         msg: &'static str,
     ) {
-        let until = Instant::now() + ttl;
+        let now = Instant::now();
+        let until = now + ttl;
         let mut guard = self.pass.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(&host) && guard.len() >= PASS_WARNED_CAP {
+            guard.retain(|_, u| *u > now);
+            if guard.len() >= PASS_WARNED_CAP {
+                debug!(host = %host, "[traffic] passthrough table full, not adding");
+                return;
+            }
+        }
         if !guard.contains_key(&host) {
             guard.insert(host.clone(), until);
             // A host that keeps failing re-enters passthrough every TTL: warn only the first time.

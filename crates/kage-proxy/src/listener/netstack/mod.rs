@@ -35,38 +35,94 @@ const STACK_TCP_BUFFER: u32 = 64 * 1024;
 /// Most live/closing smoltcp TCP sockets tracked at once (caps total buffer memory).
 const MAX_ACTIVE_TCP_SOCKETS: usize = 128;
 /// Channel carrying internal synthetic RST packets back into smoltcp so dropped flows
-/// release their 256 KiB buffers immediately instead of lingering in `FinWait1` for 2 h.
+/// release their 256 KiB buffers immediately instead of lingering in `FinWait1`, `LastAck` or
+/// `TimeWait`.
 const RST_QUEUE: usize = 256;
+/// How long a SYN's reservation waits for the client to complete the handshake before it is
+/// reset and its permit freed (nothing is dialed before that).
+pub(super) const HALF_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How often half-open and closing entries are swept.
+const HALF_OPEN_SWEEP: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long an ended flow's socket may stay silent before its entry goes (each packet it
+/// sends restarts the wait).
+const CLOSING_LINGER: std::time::Duration = std::time::Duration::from_secs(5);
+/// Most ended flows followed at once (the oldest goes first); not counted against
+/// [`MAX_ACTIVE_TCP_SOCKETS`], so a burst of short connections never blocks new ones.
+const MAX_CLOSING_TCP: usize = 512;
+/// How soon a RST at an ACK already reset is sent again.
+const CLOSING_RST_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Bookkeeping for one TCP 4-tuple inside smoltcp.
 pub(super) struct TcpTrack {
-    /// Next sequence number smoltcp expects from the client (updated from smoltcp's ACK).
+    /// Next sequence number smoltcp expects from the client: the SYN's, then only what
+    /// smoltcp's own ACKs say (client packets cannot move it, so a synthetic RST lands in
+    /// smoltcp's window unless a delayed ACK lags; see `closing`).
     pub(super) client_next_seq: u32,
-    /// True once the client sent FIN or RST (smoltcp will close cleanly on its own).
-    pub(super) peer_closed: bool,
     /// Permit reserved on SYN before smoltcp allocates the socket; taken by `handle_tcp`.
     pub(super) permit: Option<OwnedSemaphorePermit>,
+    /// When the SYN was let in.
+    pub(super) born: std::time::Instant,
+    /// The client acknowledged the handshake.
+    pub(super) established: bool,
+    /// Wakes `handle_tcp`, which waits for the handshake before it takes the permit and dials.
+    pub(super) ready: Arc<tokio::sync::Notify>,
+    /// The flow ended and was reset: when the socket last sent, and the ACK and time of the
+    /// last RST. A packet the socket still sends brings a RST at exactly its ACK (again after
+    /// [`CLOSING_RST_EVERY`] for the same ACK: one queued behind data was out of window),
+    /// until one lands and the socket goes quiet.
+    pub(super) closing: Option<(std::time::Instant, u32, std::time::Instant)>,
 }
 
 pub(super) type TcpKey = (SocketAddrV4, SocketAddrV4);
 pub(super) type TcpTable = Arc<Mutex<HashMap<TcpKey, TcpTrack>>>;
 
-/// Aborts a dropped smoltcp socket if the peer never sent FIN/RST, freeing its buffers now.
+/// Aborts a dropped flow's smoltcp socket, freeing its buffers now. The RST goes whatever the
+/// client sent: a client FIN or RST (spoofed, or never acknowledged) does not close the socket
+/// by itself, and a socket already closed ignores it. The entry stays a while as `closing`
+/// (still counted against [`MAX_ACTIVE_TCP_SOCKETS`]) so a RST that missed a lagging ACK is
+/// sent again at the socket's next packet.
 pub(super) fn finish_tcp_track(
     table: &TcpTable,
     rst_tx: &mpsc::Sender<Vec<u8>>,
     src: SocketAddrV4,
     dst: SocketAddrV4,
 ) {
-    let entry = table
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(src, dst));
-    if let Some(t) = entry
-        && !t.peer_closed
+    let seq = {
+        let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(t) = table.get_mut(&(src, dst)) else {
+            return;
+        };
+        if t.closing.is_some() {
+            return;
+        }
+        t.permit = None;
+        let now = std::time::Instant::now();
+        t.closing = Some((now, t.client_next_seq, now));
+        let seq = t.client_next_seq;
+        let closing: Vec<(TcpKey, std::time::Instant)> = table
+            .iter()
+            .filter_map(|(k, t)| t.closing.map(|(at, ..)| (*k, at)))
+            .collect();
+        if closing.len() > MAX_CLOSING_TCP
+            && let Some((oldest, _)) = closing.iter().min_by_key(|(_, at)| *at)
+        {
+            table.remove(oldest);
+        }
+        seq
+    };
+    send_rst(rst_tx, build_ipv4_tcp_rst(src, dst, seq));
+}
+
+/// Queues a synthetic RST; a full queue waits on a task rather than dropping it (bounded by
+/// the tracked sockets and their RST spacing).
+fn send_rst(rst_tx: &mpsc::Sender<Vec<u8>>, rst: Vec<u8>) {
+    if let Err(mpsc::error::TrySendError::Full(rst)) = rst_tx.try_send(rst)
+        && let Ok(rt) = tokio::runtime::Handle::try_current()
     {
-        let rst = build_ipv4_tcp_rst(src, dst, t.client_next_seq);
-        let _ = rst_tx.try_send(rst);
+        let tx = rst_tx.clone();
+        rt.spawn(async move {
+            let _ = tx.send(rst).await;
+        });
     }
 }
 
@@ -140,6 +196,11 @@ pub(crate) trait StackHost: Send + Sync + 'static {
     fn mitm(&self) -> bool;
     fn dial_context(&self) -> Option<DialFn>;
     fn dial_context_udp(&self) -> Option<Udp4ResolverFn>;
+    /// `dial_context` goes through kage's routes, so a tunnel's TLS name may pick another
+    /// route (`RouteHint`); a caller's own dialer keeps its routing (default: kage's).
+    fn own_routes(&self) -> bool {
+        true
+    }
     /// The host's own address in the network: UDP :53 to it goes to [`Self::dns_upstream`],
     /// TCP :80 serves the CA page.
     fn service_addr(&self) -> Option<Ipv4Addr>;
@@ -148,12 +209,20 @@ pub(crate) trait StackHost: Send + Sync + 'static {
     fn quic_mitm(&self) -> bool {
         self.mitm()
     }
-    /// Prepares a relay's upstream UDP socket (default: nothing).
-    fn bind_udp(&self, _s: &tokio::net::UdpSocket) -> io::Result<()> {
-        Ok(())
+    /// Prepares a relay's upstream UDP socket (default: as every listener's, bound to a
+    /// macOS `--tun` device's interface while one runs).
+    fn bind_udp(&self, s: &tokio::net::UdpSocket) -> io::Result<()> {
+        self.traffic()
+            .upgrade()
+            .map_or(Ok(()), |t| t.bind_upstream_udp(s))
     }
     /// The owner of flows from `src`; `None` drops them.
     fn owner(&self, src: SocketAddrV4) -> Option<FlowOwner>;
+    /// Counts the UDP flows (DNS, QUIC, relays) running now, for a host that waits for them
+    /// (default: not counted).
+    fn udp_active(&self) -> Option<&Arc<std::sync::atomic::AtomicUsize>> {
+        None
+    }
 }
 
 /// A running stack: IP packets go in through `ingress` and come out of `egress`.
@@ -204,6 +273,7 @@ pub(crate) fn spawn(host: Arc<dyn StackHost>, mtu: usize) -> io::Result<Netstack
             stack_stream,
             egress_tx,
             Arc::clone(&tcp_table),
+            rst_tx.clone(),
         )),
         tokio::spawn(tcp_accept(
             Arc::clone(&host),
@@ -242,6 +312,17 @@ fn parse_ipv4_tcp(p: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, u8, u32, u32,
 /// Whether `host` will serve a TCP SYN from `src` to `dst` (drops rejected targets before
 /// netstack-smoltcp allocates 256 KiB of socket buffers for them).
 fn syn_allowed(host: &dyn StackHost, src: SocketAddrV4, dst: SocketAddrV4) -> bool {
+    // A source the stack's IP filter drops (unspecified, broadcast, multicast) would never get
+    // a socket, so its reservation would never be released.
+    let ip = src.ip();
+    if src.port() == 0
+        || ip.is_unspecified()
+        || ip.octets()[0] == 0
+        || ip.is_broadcast()
+        || ip.is_multicast()
+    {
+        return false;
+    }
     if host.owner(src).is_none() {
         return false;
     }
@@ -263,6 +344,7 @@ async fn stack_in<S>(
     S: futures_util::Sink<Vec<u8>, Error = io::Error> + Unpin,
 {
     let mut stop = host.stop();
+    let mut sweep = tokio::time::interval(HALF_OPEN_SWEEP);
     loop {
         // Prioritize synthetic RSTs so aborted sockets free their buffers immediately.
         let p = tokio::select! {
@@ -276,6 +358,31 @@ async fn stack_in<S>(
                 }
                 continue;
             }
+            _ = sweep.tick() => {
+                // Handshakes never completed: reset and released. Ended flows past their
+                // linger: forgotten.
+                let stale: Vec<Vec<u8>> = {
+                    let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut out = Vec::new();
+                    table.retain(|(src, dst), t| match t.closing {
+                        Some((seen, ..)) => seen.elapsed() < CLOSING_LINGER,
+                        None if !t.established && t.born.elapsed() >= HALF_OPEN_TIMEOUT => {
+                            out.push(build_ipv4_tcp_rst(*src, *dst, t.client_next_seq));
+                            false
+                        }
+                        None => true,
+                    });
+                    out
+                };
+                for rst in stale {
+                    if let Err(err) = sink.send(rst).await
+                        && err.kind() == io::ErrorKind::BrokenPipe
+                    {
+                        return;
+                    }
+                }
+                continue;
+            }
             p = ingress.recv() => match p {
                 Some(p) => p,
                 None => return,
@@ -284,45 +391,56 @@ async fn stack_in<S>(
         if !stack_accepts(&p) {
             continue;
         }
-        if let Some((src, dst, flags, seq, _ack, payload_len)) = parse_ipv4_tcp(&p) {
-            let syn = flags & 0x02 != 0;
-            let ack = flags & 0x10 != 0;
-            let fin = flags & 0x01 != 0;
-            let rst = flags & 0x04 != 0;
-            if syn && !ack {
-                if !syn_allowed(host.as_ref(), src, dst) {
-                    continue;
-                }
-                let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
-                if table.contains_key(&(src, dst)) || table.len() >= MAX_ACTIVE_TCP_SOCKETS {
-                    continue;
-                }
-                let Ok(permit) = Arc::clone(host.sem()).try_acquire_owned() else {
-                    continue;
-                };
-                table.insert(
-                    (src, dst),
-                    TcpTrack {
-                        client_next_seq: seq.wrapping_add(1),
-                        peer_closed: false,
-                        permit: Some(permit),
-                    },
-                );
-            } else {
-                let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(t) = table.get_mut(&(src, dst)) {
-                    let advance = payload_len.wrapping_add(u32::from(fin));
-                    let next = seq.wrapping_add(advance);
-                    if (next.wrapping_sub(t.client_next_seq) as i32) > 0 {
-                        t.client_next_seq = next;
-                    }
-                    if fin || rst {
-                        t.peer_closed = true;
-                    }
-                }
+        let mut reserved = None;
+        let tcp = parse_ipv4_tcp(&p);
+        // The client's first ACK completes the handshake: `handle_tcp` may now dial.
+        if let Some((src, dst, flags, ..)) = tcp
+            && flags & 0x12 == 0x10
+        {
+            let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = table.get_mut(&(src, dst))
+                && !t.established
+                && t.closing.is_none()
+            {
+                t.established = true;
+                t.ready.notify_one();
             }
         }
+        if let Some((src, dst, flags, seq, _ack, _len)) = tcp
+            && flags & 0x12 == 0x02
+        {
+            if !syn_allowed(host.as_ref(), src, dst) {
+                continue;
+            }
+            let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
+            let live = table.values().filter(|t| t.closing.is_none()).count();
+            if table.contains_key(&(src, dst)) || live >= MAX_ACTIVE_TCP_SOCKETS {
+                continue;
+            }
+            let Ok(permit) = Arc::clone(host.sem()).try_acquire_owned() else {
+                continue;
+            };
+            table.insert(
+                (src, dst),
+                TcpTrack {
+                    client_next_seq: seq.wrapping_add(1),
+                    permit: Some(permit),
+                    born: std::time::Instant::now(),
+                    established: false,
+                    ready: Arc::default(),
+                    closing: None,
+                },
+            );
+            reserved = Some((src, dst));
+        }
         if let Err(err) = sink.send(p).await {
+            // A SYN the stack refused gets no socket: its reservation goes now.
+            if let Some(key) = reserved {
+                tcp_table
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+            }
             if err.kind() == io::ErrorKind::BrokenPipe {
                 return;
             }
@@ -331,12 +449,14 @@ async fn stack_in<S>(
     }
 }
 
-/// Hands the stack's IPv4 packets to the listener and tracks smoltcp's exact `recv_next` ACK.
+/// Hands the stack's IPv4 packets to the listener and tracks smoltcp's exact `recv_next` ACK;
+/// a packet from an ended flow's socket brings a RST at that ACK.
 async fn stack_out<S>(
     mut stop: watch::Receiver<bool>,
     mut stream: S,
     egress: mpsc::Sender<Vec<u8>>,
     tcp_table: TcpTable,
+    rst_tx: mpsc::Sender<Vec<u8>>,
 ) where
     S: futures_util::Stream<Item = io::Result<Vec<u8>>> + Unpin,
 {
@@ -354,10 +474,27 @@ async fn stack_out<S>(
         }
         if let Some((server, client, flags, _seq, ack, _len)) = parse_ipv4_tcp(&p) {
             let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(t) = table.get_mut(&(client, server))
+            if flags & 0x04 != 0 {
+                // The socket reset itself: nothing is left to abort.
+                if table
+                    .get(&(client, server))
+                    .is_some_and(|t| t.closing.is_some())
+                {
+                    table.remove(&(client, server));
+                }
+            } else if let Some(t) = table.get_mut(&(client, server))
                 && flags & 0x10 != 0
             {
                 t.client_next_seq = ack;
+                if let Some((seen, reset, reset_at)) = &mut t.closing {
+                    let now = std::time::Instant::now();
+                    *seen = now;
+                    if *reset != ack || now.duration_since(*reset_at) >= CLOSING_RST_EVERY {
+                        *reset = ack;
+                        *reset_at = now;
+                        send_rst(&rst_tx, build_ipv4_tcp_rst(client, server, ack));
+                    }
+                }
             }
         }
         if egress.send(p).await.is_err() {
@@ -435,7 +572,85 @@ pub(crate) fn stack_accepts(p: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_ipv4_tcp_rst, is_tcp_syn};
+    use super::{FlowOwner, StackHost, build_ipv4_tcp_rst, is_tcp_syn, syn_allowed};
+    use std::sync::{Arc, Weak};
+    use tokio::sync::{Semaphore, watch};
+
+    struct Host {
+        traffic: Weak<crate::store::Traffic>,
+        pacer: Arc<dyn crate::pace::Pacer>,
+        sem: Arc<Semaphore>,
+        stop: watch::Receiver<bool>,
+    }
+
+    impl StackHost for Host {
+        fn traffic(&self) -> &Weak<crate::store::Traffic> {
+            &self.traffic
+        }
+        fn pacer(&self) -> &Arc<dyn crate::pace::Pacer> {
+            &self.pacer
+        }
+        fn sem(&self) -> &Arc<Semaphore> {
+            &self.sem
+        }
+        fn stop(&self) -> watch::Receiver<bool> {
+            self.stop.clone()
+        }
+        fn mitm(&self) -> bool {
+            false
+        }
+        fn dial_context(&self) -> Option<crate::net::DialFn> {
+            None
+        }
+        fn dial_context_udp(&self) -> Option<crate::net::Udp4ResolverFn> {
+            None
+        }
+        fn service_addr(&self) -> Option<std::net::Ipv4Addr> {
+            None
+        }
+        fn dns_upstream(&self) -> Option<std::net::SocketAddr> {
+            None
+        }
+        fn owner(&self, _src: SocketAddrV4) -> Option<FlowOwner> {
+            Some(FlowOwner {
+                tag: String::new(),
+                stop: self.stop.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn syns_the_stack_would_filter_reserve_nothing() {
+        let (_tx, stop) = watch::channel(false);
+        let host = Host {
+            traffic: Weak::new(),
+            pacer: Arc::new(crate::pace::NoopPacer),
+            sem: Arc::new(Semaphore::new(64)),
+            stop,
+        };
+        let dst = SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 443);
+        for src in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::new(0, 1, 2, 3),
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 1),
+        ] {
+            assert!(
+                !syn_allowed(&host, SocketAddrV4::new(src, 4000), dst),
+                "{src}"
+            );
+        }
+        assert!(!syn_allowed(
+            &host,
+            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 0),
+            dst
+        ));
+        assert!(syn_allowed(
+            &host,
+            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 4000),
+            dst
+        ));
+    }
     use netstack_smoltcp::smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
     use std::net::{Ipv4Addr, SocketAddrV4};
 

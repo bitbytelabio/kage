@@ -357,6 +357,9 @@ pub enum ReplayError {
     /// Persona refresh failed (no macro, the macro failed, or nothing was extracted).
     #[error("persona {key}: {reason}")]
     Persona { key: String, reason: String },
+    /// The request's final bytes failed the [`crate::WireCheck`]; nothing was sent.
+    #[error("scope: {reason}")]
+    Blocked { reason: String },
 }
 
 /// Why a replay request was rejected (rendered after `invalid replay request: `).

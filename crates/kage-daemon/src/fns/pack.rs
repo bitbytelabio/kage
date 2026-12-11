@@ -360,6 +360,11 @@ fn import_from<R: Read + Seek>(
         let mut total = 0u64;
         for i in 0..z.len() {
             let mut f = z.by_index(i).map_err(io)?;
+            // Directory entries (archives made by `zip -r`): the files under them make the
+            // directories.
+            if f.is_dir() {
+                continue;
+            }
             let Some(rel) = f.enclosed_name() else {
                 continue;
             };

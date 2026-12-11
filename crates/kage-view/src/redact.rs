@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 pub const SECRET_SHOWN: usize = 6;
 
 /// Header names whose values are redacted.
-fn is_credential_header(name: &str) -> bool {
+pub fn is_credential_header(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
     matches!(
         n.as_str(),
@@ -55,6 +55,11 @@ pub fn redact_head(head: &str) -> String {
 
 /// `‹kind len=N sha256:xxxxxx›`: a secret's length and digest prefix, never its value.
 pub fn mask_secret(kind: &str, value: &[u8]) -> String {
+    // A value derived from a secret (a script's transform of it) shows neither length nor
+    // digest: the length of a compression of secret + guess spells the secret out.
+    if kind == "derived" {
+        return "‹derived›".to_owned();
+    }
     let d = Sha256::digest(value);
     format!(
         "‹{kind} len={} sha256:{}›",

@@ -59,7 +59,10 @@ pub(crate) fn to_json(d: &Dynamic, mode: Mode) -> Value {
         return Value::Object(x.0);
     }
     if let Some(x) = d.clone().try_cast::<Request>() {
-        return x.to_json();
+        return match mode {
+            Mode::Arg => x.to_json(),
+            Mode::Output => x.to_json_masked(),
+        };
     }
     if let Some(x) = d.clone().try_cast::<Secret>() {
         return match mode {
@@ -95,6 +98,24 @@ pub(crate) fn from_json(v: Value) -> Dynamic {
             Dynamic::from_map(out)
         }
     }
+}
+
+/// `v` as one derived [`Secret`]: the result of a function given a secret is as secret as its
+/// input, numbers, structure and length included (statistics of a secret, or the size of a
+/// compression of secret + guess, spell it out). A string result is the Secret's text, any
+/// other the JSON text; a field reads out of it as a Secret (`s["data"]`, `s.data`).
+pub(crate) fn taint_json(v: Value) -> Value {
+    match v {
+        Value::Object(m) if m.contains_key("$secret") => Value::Object(m),
+        Value::String(s) => derived(s),
+        other => derived(other.to_string()),
+    }
+}
+
+/// A derived secret's JSON form. No length: the length of a transform (a compression of
+/// secret + guess) spells its input out.
+pub(crate) fn derived(text: String) -> Value {
+    serde_json::json!({"$secret": {"masked": "‹derived›", "value": text, "ref": ""}})
 }
 
 /// Wraps a function result by its declared return type.

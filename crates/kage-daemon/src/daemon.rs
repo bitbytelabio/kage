@@ -23,6 +23,11 @@ use crate::service::Service;
 use crate::sessions::{OpenReq, Session, Sessions};
 use crate::util::now;
 
+/// Shortest vault value masked in output (shorter ones would mask common text).
+const MIN_MASKED: usize = 6;
+/// Most derived secrets the vault keeps.
+const MAX_DERIVED_SECRETS: usize = 4096;
+
 /// How `kaged` runs.
 pub struct DaemonOptions {
     pub data: PathBuf,
@@ -212,6 +217,65 @@ pub(crate) fn mask_text(text: &str, pairs: &[(String, String)]) -> String {
     out
 }
 
+/// The `[lo, hi)` window of `ext` with every masked value replaced by its mask, found in all
+/// of `ext` first: a window cutting a value in part masks that part too, so paging a body in
+/// small ranges cannot rebuild a value piece by piece. `ext` must extend the window on both
+/// sides by [`mask_margin`] where the body allows.
+pub(crate) fn mask_window(ext: &[u8], lo: usize, hi: usize, pairs: &[(String, String)]) -> Vec<u8> {
+    let hi = hi.min(ext.len());
+    let lo = lo.min(hi);
+    let mut forms: Vec<(Vec<u8>, &str)> = Vec::new();
+    for (plain, masked) in pairs {
+        forms.push((plain.as_bytes().to_vec(), masked));
+        if let Some(e) = json_escaped(plain) {
+            forms.push((e.into_bytes(), masked));
+        }
+    }
+    forms.sort_by_key(|f| std::cmp::Reverse(f.0.len()));
+    let mut hits: Vec<(usize, usize, &str)> = Vec::new();
+    for (pat, masked) in &forms {
+        if pat.is_empty() {
+            continue;
+        }
+        for at in memchr::memmem::find_iter(ext, pat) {
+            let end = at + pat.len();
+            if end > lo && at < hi && !hits.iter().any(|&(s, e, _)| at < e && s < end) {
+                hits.push((at, end, masked));
+            }
+        }
+    }
+    hits.sort_unstable_by_key(|h| h.0);
+    let mut out = Vec::with_capacity(hi - lo);
+    let mut cur = lo;
+    for (s, e, masked) in hits {
+        if s > cur {
+            out.extend_from_slice(&ext[cur..s]);
+        }
+        out.extend_from_slice(masked.as_bytes());
+        cur = cur.max(e.min(hi));
+    }
+    if cur < hi {
+        out.extend_from_slice(&ext[cur..hi]);
+    }
+    out
+}
+
+/// `b` with every masked value replaced by its mask, byte-wise (any encoding).
+pub(crate) fn mask_bytes(b: &[u8], pairs: &[(String, String)]) -> Vec<u8> {
+    mask_window(b, 0, b.len(), pairs)
+}
+
+/// How far a window read must extend on each side for [`mask_window`] to see every value
+/// that overlaps it.
+pub(crate) fn mask_margin(pairs: &[(String, String)]) -> usize {
+    pairs
+        .iter()
+        .map(|(p, _)| json_escaped(p).map_or(p.len(), |e| e.len().max(p.len())))
+        .max()
+        .unwrap_or(1)
+        .saturating_sub(1)
+}
+
 /// The JSON-escaped form of `plain` (no quotes) when it differs from `plain`.
 pub(crate) fn json_escaped(plain: &str) -> Option<String> {
     let escaped = serde_json::to_string(plain).ok()?;
@@ -308,18 +372,58 @@ impl Daemon {
 
     /// Every `(plaintext, mask)` to hide from `s`: the vault's values and the values `s` sent
     /// through placeholders, longest plaintext first.
-    pub(crate) fn mask_pairs(&self, s: &Session) -> Vec<(String, String)> {
-        let table = {
-            let mut g = self.masks.lock().unwrap_or_else(|e| e.into_inner());
-            let generation = self.vault.mask_generation();
-            if g.0 != generation || g.1.elapsed() > Duration::from_secs(2) {
-                // The vault is small; a short-lived cache keeps every output cheap.
-                g.2 = Arc::new(self.vault.mask_table(6).unwrap_or_default());
-                g.0 = generation;
-                g.1 = std::time::Instant::now();
+    /// Keeps the plaintexts a script sent of its secrets (a hex or a composite of a vault value)
+    /// in the vault as `derived` secrets: masked for every session, across restarts, sealed
+    /// with the vault. At most [`MAX_DERIVED_SECRETS`]; past that the send is refused rather
+    /// than an older value forgotten.
+    pub(crate) fn remember_derived(
+        &self,
+        pairs: &[(String, String)],
+    ) -> Result<(), kage_script::CallError> {
+        use kage_script::CallError;
+        use sha2::Digest as _;
+        let known = self.mask_pairs_vault();
+        // A composite holding a vault value as is ("Bearer " + token, a login body) is masked
+        // where the value sits already: only transforms (a hex, a base64) need keeping.
+        let mut fresh: Vec<&String> = pairs
+            .iter()
+            .map(|(plain, _)| plain)
+            .filter(|p| p.len() >= MIN_MASKED && mask_text(p, &known) == **p)
+            .collect();
+        fresh.dedup();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        for plain in fresh {
+            let label = hex::encode(&sha2::Sha256::digest(plain.as_bytes())[..12]);
+            let kept = self
+                .vault
+                .derived_put(&label, plain.as_bytes(), MAX_DERIVED_SECRETS)
+                .map_err(|e| CallError::runtime(format!("remember a sent secret: {e}")))?;
+            if !kept {
+                return Err(CallError::usage(format!(
+                    "the vault keeps {MAX_DERIVED_SECRETS} values derived from secrets already: send vault values themselves (or placeholders), or forget them (secret.forget_derived)"
+                )));
             }
-            Arc::clone(&g.2)
-        };
+        }
+        Ok(())
+    }
+
+    /// The vault's mask table (cached; see [`Self::mask_pairs`]).
+    fn mask_pairs_vault(&self) -> Arc<Vec<(String, String)>> {
+        let mut g = self.masks.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.vault.mask_generation();
+        if g.0 != generation || g.1.elapsed() > Duration::from_secs(2) {
+            // The vault is small; a short-lived cache keeps every output cheap.
+            g.2 = Arc::new(self.vault.mask_table(MIN_MASKED).unwrap_or_default());
+            g.0 = generation;
+            g.1 = std::time::Instant::now();
+        }
+        Arc::clone(&g.2)
+    }
+
+    pub(crate) fn mask_pairs(&self, s: &Session) -> Vec<(String, String)> {
+        let table = self.mask_pairs_vault();
         let mut pairs: Vec<(String, String)> = table.iter().cloned().collect();
         pairs.extend(
             s.masked
@@ -617,6 +721,17 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     let oast = crate::oast::Oast::new(Arc::clone(&state), Arc::clone(&config), Arc::clone(&vault));
     let (passive, passive_warnings) = crate::fns::issues::Passive::load(&data, &config.get().scan);
     registry.guard(crate::fns::call_guard());
+    registry.gate(crate::fns::call_gate());
+    // What a script sends of its secrets is masked in what the session reads back.
+    registry.on_secrets(std::sync::Arc::new(
+        |cx: &Cx, pairs: &[(String, String)]| {
+            if cx.s.ro {
+                return Ok(());
+            }
+            cx.s.remember_secrets(pairs);
+            cx.d.remember_derived(pairs)
+        },
+    ));
     registry.observe(crate::fns::audit::observer());
     let engine = Engine::new(registry, tokio::runtime::Handle::current());
     let shutdown = CancellationToken::new();
@@ -1017,7 +1132,7 @@ fn job_progress(
 mod tests {
     use serde_json::json;
 
-    use super::{mask_json, mask_text};
+    use super::{mask_json, mask_margin, mask_text, mask_window};
 
     #[test]
     fn masks_values_that_json_escaping_would_hide() {
@@ -1030,5 +1145,24 @@ mod tests {
         );
         let text = json!({"a": "p\"w\\x\n1"}).to_string();
         assert_eq!(mask_text(&text, &pairs), r#"{"a":"‹password…›"}"#);
+    }
+
+    #[test]
+    fn a_window_cutting_a_value_masks_the_cut_part() {
+        let pairs = vec![("hunter2secret".to_owned(), "‹M›".to_owned())];
+        let body = b"token=hunter2secret&x=1";
+        let margin = mask_margin(&pairs);
+        assert_eq!(margin, 12);
+        // Every 4-byte window: no window rebuilds any part of the value.
+        for lo in 0..body.len() {
+            let hi = (lo + 4).min(body.len());
+            let w = String::from_utf8(mask_window(body, lo, hi, &pairs)).unwrap();
+            for part in ["hunt", "ter2", "secr", "cret", "2s"] {
+                assert!(!w.contains(part), "{lo}..{hi}: {w}");
+            }
+        }
+        assert_eq!(mask_window(body, 0, 6, &pairs), b"token=");
+        assert_eq!(mask_window(body, 4, 9, &pairs), "n=‹M›".as_bytes());
+        assert_eq!(mask_window(body, 19, 23, &pairs), b"&x=1");
     }
 }

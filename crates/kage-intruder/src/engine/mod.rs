@@ -320,6 +320,11 @@ impl JobQueue {
         lock(&self.inner).main.len()
     }
 
+    fn is_empty(&self) -> bool {
+        let q = lock(&self.inner);
+        q.retry.is_empty() && q.main.is_empty()
+    }
+
     fn clear(&self) {
         let mut q = lock(&self.inner);
         q.retry.clear();
@@ -404,6 +409,8 @@ pub(crate) struct EngineCore {
     /// Set when a non-streaming run lifted `max_queue_size`.
     pub(crate) unbounded: AtomicBool,
     pub(crate) user_state: Mutex<Map>,
+    /// Bytes held in the `user_state` of every engine of the run.
+    pub(crate) user_state_bytes: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) learner: Mutex<Learner>,
     pub(crate) log: Log,
     resolve: Option<Resolve>,
@@ -487,6 +494,7 @@ impl EngineCore {
             ignore_length: AtomicBool::new(false),
             unbounded: AtomicBool::new(false),
             user_state: Mutex::new(Map::new()),
+            user_state_bytes: Arc::default(),
             learner: Mutex::new(Learner::default()),
             log,
             resolve,
@@ -564,27 +572,47 @@ impl EngineCore {
         if jobs.is_empty() {
             return true;
         }
-        let cap = slots.capacity().max(1);
-        if jobs.len() > cap {
-            let err = format!("gate exceeds pool max_concurrent ({cap})");
-            for job in jobs.split_off(cap) {
-                self.fail_permanently(job, err.clone());
-            }
-        }
-        let need = jobs.len();
+        // Paced (rate, spacing, back-off) once per batch: a retry after contention takes plain
+        // slots, so waiting for room never spends the host's rate tokens.
+        let mut paced = false;
         loop {
             if !self.wait_unpaused().await {
                 return false;
             }
-            let first = tokio::select! {
-                s = slots.acquire(&self.cfg.endpoint.host) => s,
-                () = self.cancel.cancelled() => return false,
-            };
-            let first = match first {
-                Ok(s) => s,
-                Err(e) => {
-                    self.cancel(&format!("Pool: {e}"));
-                    return false;
+            // The pool may shrink while the batch waits: what no longer fits fails.
+            let cap = slots.capacity().max(1);
+            if jobs.len() > cap {
+                let err = format!("gate exceeds pool max_concurrent ({cap})");
+                for job in jobs.split_off(cap) {
+                    self.fail_permanently(job, err.clone());
+                }
+            }
+            let need = jobs.len();
+            let first = if paced {
+                match slots.try_acquire_burst() {
+                    Some(s) => s,
+                    None => {
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_millis(15)) => {}
+                            () = self.cancel.cancelled() => return false,
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                let first = tokio::select! {
+                    s = slots.acquire(&self.cfg.endpoint.host) => s,
+                    () = self.cancel.cancelled() => return false,
+                };
+                match first {
+                    Ok(s) => {
+                        paced = true;
+                        s
+                    }
+                    Err(e) => {
+                        self.cancel(&format!("Pool: {e}"));
+                        return false;
+                    }
                 }
             };
             let mut got = Vec::with_capacity(need);
@@ -617,6 +645,10 @@ impl EngineCore {
         let Some(slots) = &self.slots else {
             return self.queue.try_next();
         };
+        // A slot takes a rate token and a start: only when there is a job to spend them on.
+        if self.queue.is_empty() {
+            return None;
+        }
         let slot = slots.try_acquire(&self.cfg.endpoint.host)?;
         let mut job = self.queue.try_next()?;
         job.slot = Some(slot);
@@ -884,10 +916,14 @@ impl EngineCore {
                     Some(a) => a.iter().map(ToString::to_string).collect(),
                     None => vec![kage_scope::join_host_port(&ep.host, &ep.port.to_string())],
                 };
-                let tls = self
-                    .upstream_tls
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(kage_engine::UpstreamTlsPolicy::insecure()));
+                // An HTTPS upstream proxy is verified like the target when the engine asks to.
+                let tls = Arc::new(
+                    self.upstream_tls
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_else(kage_engine::UpstreamTlsPolicy::insecure)
+                        .or_verify(self.cfg.verify_certificates),
+                );
                 let deadline = tokio::time::Instant::now() + self.cfg.timeout;
                 let mut last = "the route allows no address".to_owned();
                 let mut io = None;

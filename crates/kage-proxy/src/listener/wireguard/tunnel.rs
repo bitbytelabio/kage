@@ -66,6 +66,8 @@ pub(crate) struct WireGuardServer {
     pub(super) sem: Arc<Semaphore>,
     pub(super) stop_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Dials go through kage's routes (no `dial_context` was given).
+    own_routes: bool,
 }
 
 impl WireGuardServer {
@@ -76,6 +78,7 @@ impl WireGuardServer {
         sock: UdpSocket,
         bound_addr: SocketAddr,
         server_secret: StaticSecret,
+        own_routes: bool,
     ) -> Result<Arc<Self>, WireGuardError> {
         let server_public = PublicKey::from(&server_secret);
         let (stop_tx, _) = watch::channel(false);
@@ -92,6 +95,7 @@ impl WireGuardServer {
             sem: Arc::new(Semaphore::new(DEFAULT_SOCKS5_MAX_CONCURRENT)),
             stop_tx,
             tasks: Mutex::new(Vec::new()),
+            own_routes,
         });
 
         let stack = netstack::spawn(Arc::clone(&srv) as Arc<dyn StackHost>, WIREGUARD_MTU)
@@ -365,6 +369,10 @@ impl StackHost for WireGuardServer {
 
     fn dial_context(&self) -> Option<DialFn> {
         self.cfg.dial_context.clone()
+    }
+
+    fn own_routes(&self) -> bool {
+        self.own_routes
     }
 
     fn dial_context_udp(&self) -> Option<Udp4ResolverFn> {

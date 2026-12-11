@@ -365,6 +365,54 @@ fn native_stdlib_and_headers_enforce_memory_limits() {
         "#,
     );
     assert!(res.is_err(), "add_header bomb must fail");
+
+    // 6. text_decode/text_encode doubling chain must throw, not reach GiBs.
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let b = blob(1, 0xff);
+            for i in 0..60 { b = text_encode(text_decode(b, "utf-8"), "utf-16le"); }
+        }
+        "#,
+    );
+    assert!(res.is_err(), "text_encode chain must fail");
+
+    // 7. protobuf_encode_raw over shared 64 KiB strings must throw.
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let s = "a";
+            for i in 0..16 { s += s; } // 64 KiB
+            let a = [];
+            for i in 0..64 { a.push(s); } // 4 MiB
+            protobuf_encode_raw(#{ "1": a });
+        }
+        "#,
+    );
+    assert!(res.is_err(), "protobuf_encode_raw bomb must fail");
+
+    // 8. json_decode / query_parse maps past the map size limit must throw.
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let q = "";
+            for i in 0..1500 { q += `k${i}=1&`; }
+            query_parse(q);
+        }
+        "#,
+    );
+    assert!(res.is_err(), "query_parse map bomb must fail");
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let j = "{";
+            for i in 0..1500 { j += `"k${i}":1,`; }
+            j += "\"z\":1}";
+            json_decode(j);
+        }
+        "#,
+    );
+    assert!(res.is_err(), "json_decode map bomb must fail");
 }
 
 #[test]

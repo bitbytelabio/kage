@@ -55,6 +55,8 @@ pub(crate) struct LocalServer {
     draining: AtomicBool,
     closed: AtomicBool,
     done: Notify,
+    /// UDP flows (DNS, QUIC) running now: the drain waits for them too.
+    udp: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl LocalServer {
@@ -95,7 +97,10 @@ impl LocalServer {
             if now >= deadline {
                 break;
             }
-            if now >= min_grace && self.sem.available_permits() >= DEFAULT_SOCKS5_MAX_CONCURRENT {
+            if now >= min_grace
+                && self.sem.available_permits() >= DEFAULT_SOCKS5_MAX_CONCURRENT
+                && self.udp.load(Ordering::Acquire) == 0
+            {
                 break;
             }
             let step = (deadline - now).min(Duration::from_millis(25));
@@ -129,6 +134,10 @@ impl StackHost for LocalServer {
 
     fn stop(&self) -> watch::Receiver<bool> {
         self.stop_tx.subscribe()
+    }
+
+    fn udp_active(&self) -> Option<&Arc<std::sync::atomic::AtomicUsize>> {
+        Some(&self.udp)
     }
 
     fn mitm(&self) -> bool {
@@ -191,6 +200,7 @@ impl Traffic {
             draining: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             done: Notify::new(),
+            udp: Arc::default(),
         });
         let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
         if local.len() >= MAX_LOCAL_CAPTURES {

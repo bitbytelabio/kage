@@ -70,9 +70,6 @@ pub(crate) struct ProxyCore {
     pub direct_tcp: std::sync::RwLock<Option<crate::upstream::DirectTcpDialFn>>,
     /// Set `false` while macOS `--tun` is active so unbound QUIC sockets do not loop into `utunN`.
     pub allow_tunnel_h3: std::sync::atomic::AtomicBool,
-    /// True when an `--only` (`intercept_only`) host list is active so IP tunnels peek SNI on
-    /// non-443 ports too.
-    pub has_intercept_only: std::sync::atomic::AtomicBool,
 }
 
 impl ProxyCore {
@@ -116,11 +113,6 @@ impl ProxyCore {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn has_intercept_only(&self) -> bool {
-        self.has_intercept_only
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Dials for a flow of `conn_ctx`: a tunnel from `Proxy::serve_tunnel` re-dials its own
     /// target through its front end (`target_addr` is ignored); other connections dial as
     /// [`Self::dial`].
@@ -131,7 +123,7 @@ impl ProxyCore {
         target_addr: &str,
     ) -> Result<crate::upstream::BoxUpstreamIo, ProxyError> {
         match conn_ctx.tunnel_dial.get() {
-            Some(d) => (d.0)().await,
+            Some(d) => (d.0)(None).await,
             None => self.dial(proxy_url, target_addr).await,
         }
     }

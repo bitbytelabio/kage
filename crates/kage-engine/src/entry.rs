@@ -143,7 +143,6 @@ impl Proxy {
             alt_svc: crate::altsvc::AltSvcCache::default(),
             direct_tcp: std::sync::RwLock::new(None),
             allow_tunnel_h3: std::sync::atomic::AtomicBool::new(true),
-            has_intercept_only: std::sync::atomic::AtomicBool::new(false),
         });
         let (shutdown, _) = watch::channel(false);
         Ok(Arc::new(Self {
@@ -231,12 +230,6 @@ impl Proxy {
         self.core.allow_tunnel_h3.store(allow, Ordering::Relaxed);
     }
 
-    /// Tells the proxy whether an intercept-only allow-list is active so IP tunnels peek TLS
-    /// SNI on non-443 ports as well.
-    pub fn set_has_intercept_only(&self, on: bool) {
-        self.core.has_intercept_only.store(on, Ordering::Relaxed);
-    }
-
     /// Returns the CA used for MITM leaf signing.
     pub fn ca(&self) -> &Arc<SelfSignCa> {
         &self.core.ca
@@ -310,7 +303,13 @@ pub type TunnelDialFuture = Pin<Box<dyn Future<Output = Result<BoxUpstreamIo, Pr
 
 /// Dials a tunnel's target again the way its front end dialed it (gate, pacing): used for the
 /// TLS fallback after a failed mirrored handshake and for `wss` upgrades inside the tunnel.
-pub type TunnelDialFn = Arc<dyn Fn() -> TunnelDialFuture + Send + Sync>;
+/// With a [`RouteHint`] the dial goes that route instead of the one the address picks.
+pub type TunnelDialFn = Arc<dyn Fn(Option<RouteHint>) -> TunnelDialFuture + Send + Sync>;
+
+/// The route a tunnel's TLS name picks when it differs from the dialed address's: through
+/// this upstream proxy, or direct (`None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteHint(pub Option<url::Url>);
 
 /// What [`Proxy::serve_tunnel`] did with a connection.
 pub enum TunnelOutcome<C> {
@@ -387,14 +386,12 @@ where
         url: connect_url.clone(),
     });
     // A tunnel to an IP (transparent, TUN, `kage run`) is also matched by the name its client
-    // asks for in the TLS hello. Peek when the IP would be intercepted, on 443, or when an
-    // `--only` list is active (so non-443 TLS still matches host rules). Racing `upstream.read`
-    // avoids stalling server-first protocols (SSH/SMTP/MySQL).
-    let (host, port) = crate::detect::split_host_port(&authority);
+    // asks for in the TLS hello, on any port: host rules (passthrough, `--only`, upstream
+    // routes) apply to TLS wherever it runs. Racing `upstream.read` avoids stalling
+    // server-first protocols (SSH/SMTP/MySQL); a non-TLS first flight ends the peek at once.
+    let (host, _) = crate::detect::split_host_port(&authority);
     let mut server_first = false;
-    let sni = if host.parse::<std::net::IpAddr>().is_ok()
-        && (by_ip || port == Some("443") || core.has_intercept_only())
-    {
+    let sni = if host.parse::<std::net::IpAddr>().is_ok() {
         match read_hello_sni(
             &mut client,
             &mut upstream,
@@ -445,19 +442,20 @@ where
     };
     let mut effective_dial = dial;
     if match_target != authority && proxy_url != ip_proxy {
+        // The front end dials again, through the name's route: its pacing and dialer apply.
         drop(upstream);
-        match core.dial(proxy_url.as_ref(), &authority).await {
+        let hint = RouteHint(proxy_url.clone());
+        match tokio::time::timeout(SNI_REDIAL_TIMEOUT, effective_dial(Some(hint.clone())))
+            .await
+            .unwrap_or_else(|_| {
+                Err(ProxyError::UpstreamDial(format!(
+                    "dial {authority}: timed out"
+                )))
+            }) {
             Ok(routed) => {
                 upstream = routed;
-                let core_r = Arc::clone(&core);
-                let proxy_r = proxy_url.clone();
-                let auth_r = authority.clone();
-                effective_dial = Arc::new(move || {
-                    let core_r = Arc::clone(&core_r);
-                    let proxy_r = proxy_r.clone();
-                    let auth_r = auth_r.clone();
-                    Box::pin(async move { core_r.dial(proxy_r.as_ref(), &auth_r).await })
-                });
+                let front = Arc::clone(&effective_dial);
+                effective_dial = Arc::new(move |_| front(Some(hint.clone())));
             }
             Err(err) => {
                 debug!("sni-routed upstream dial for {match_target} ({authority}) failed: {err}");
@@ -629,7 +627,7 @@ where
             let ctx_r = Arc::clone(&ctx_r);
             let auth_r = auth_r.clone();
             Box::pin(async move {
-                let up = dial().await?;
+                let up = dial(None).await?;
                 let sc = Arc::new(ServerConn::new(
                     auth_r,
                     up.local_addr_opt(),
@@ -806,6 +804,8 @@ async fn handle_client_connection(core: Arc<ProxyCore>, stream: TcpStream, remot
 
 /// How long invisible mode waits for a client's first TLS record.
 pub(crate) const PEEK_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Longest the re-dial of an IP tunnel through its TLS name's route may take.
+const SNI_REDIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The SNI of a client that starts with a TLS ClientHello (`Some(None)`: TLS without SNI),
 /// peeked without consuming (a hello spanning several records included, up to
@@ -907,9 +907,9 @@ async fn serve_invisible_tls(
     let dial: TunnelDialFn = {
         let (core, proxy_url, authority) =
             (Arc::clone(&core), proxy_url.clone(), authority.clone());
-        Arc::new(move || {
-            let (core, proxy_url, authority) =
-                (Arc::clone(&core), proxy_url.clone(), authority.clone());
+        Arc::new(move |hint: Option<RouteHint>| {
+            let (core, authority) = (Arc::clone(&core), authority.clone());
+            let proxy_url = hint.map_or_else(|| proxy_url.clone(), |h| h.0);
             Box::pin(async move { core.dial(proxy_url.as_ref(), &authority).await })
         })
     };
@@ -1325,10 +1325,16 @@ async fn handle_connect(
         // Hold the disconnect guard for the full lifetime of the upgraded tunnel so
         // `Addon::client_disconnected` does not fire prematurely on CONNECT upgrade.
         let _disconnect_guard = disconnect_guard;
-        let upgraded = match on_upgrade.await {
-            Ok(u) => u,
-            Err(err) => {
+        // A client that never completes the upgrade must not hold the dialed upstream forever.
+        let upgraded = match tokio::time::timeout(PEEK_HELLO_TIMEOUT, on_upgrade).await {
+            Ok(Ok(u)) => u,
+            Ok(Err(err)) => {
                 debug!("CONNECT upgrade failed: {err}");
+                flow.finish();
+                return;
+            }
+            Err(_) => {
+                debug!("CONNECT upgrade timed out");
                 flow.finish();
                 return;
             }
@@ -1517,7 +1523,7 @@ mod tunnel_tests {
         let hello = record(&client_hello("a.test"));
         client_end.write_all(&hello).await.expect("hello");
         let dial: TunnelDialFn =
-            Arc::new(|| Box::pin(async { Err(ProxyError::UpstreamDial("no dial".to_owned())) }));
+            Arc::new(|_| Box::pin(async { Err(ProxyError::UpstreamDial("no dial".to_owned())) }));
         let out = proxy
             .serve_tunnel(
                 client,

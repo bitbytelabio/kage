@@ -55,17 +55,19 @@ pub(crate) fn macro_gate(cx: &Cx) -> MacroGate {
             pool.backoff(&host, cx.job.as_deref())
                 .await
                 .map_err(|e| e.message)?;
-            let permit = pool.try_slot();
+            // Paced first: the pacer wait holds no slot.
             let rps = cx.d.config.get().pacer.rps.unwrap_or(10.0);
             if !host.is_empty() && rps > 0.0 {
                 cx.d.pacer.acquire(&host, rps).await;
             }
+            let permit = pool.try_slot();
             let resolve = match crate::egress::EgressGate::for_session(&cx) {
                 Some(g) => kage_intruder::gated_resolve(g),
                 None => open_resolve(),
             };
             Ok(MacroAdmit {
                 resolve,
+                wire_check: crate::egress::wire_check(&cx),
                 permit: permit.map(|p| Box::new(p) as Box<dyn Send>),
             })
         })
@@ -338,6 +340,7 @@ fn macro_arg(a: &Args<'_>) -> Result<Option<RefreshMacro>, CallError> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("persona.set", Effect::Mutates)
+            .vaults_secrets()
             .idempotent()
             .doc("Creates or replaces a persona: headers, cookies, a refresh macro (one recorded login exchange plus extraction rules, or `steps`: a multi-step login with the jar carried between steps and {{var:NAME}} captures) and what triggers it: statuses (`refresh_on`) and logged-in/out indicators. Sends as the persona refresh it once and retry when a response shows it logged out. `tag` makes traffic of that source tag teach the persona (cookies, Authorization).")
             .arg("key", "string", "persona name")
@@ -431,13 +434,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("persona.refresh", Effect::Sends)
+            .takes_secrets()
             .doc("Replays the persona's login macro now and applies its extraction rules.")
             .arg("key", "string", "persona name")
             .returns("map"),
         |cx: Cx, v| async move {
             let a = Args::new("persona.refresh", &v);
             let key = a.req_str("key")?;
-            super::http::spend(&cx, 1)?;
+            super::http::spend_async(&cx, 1).await?;
             let generation =
                 cx.d.traffic
                     .refresh_persona(
@@ -456,6 +460,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("persona.login", Effect::Sends)
+            .takes_secrets()
             .doc("Account-backed login: replays a login request (`from`, with `body`/`set_header` templates using {{acct:NAME.user}}, {{acct:NAME.password}}, {{acct:NAME.totp}}…) as the persona so its jar learns the Set-Cookies, applies `extract` rules (e.g. a JSON token into Authorization), stores the exchange as the refresh macro and links the account to the persona.")
             .arg("account", "string", "account name")
             .returns("map")
@@ -484,7 +489,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let parts = cx2.d.traffic.exchange_parts(&from.id).map_err(crate::util::proxy_err)?;
                 // Only the caller's own overrides (`body`, `set_header`) may expand vault values;
                 // recorded fields stay unexpanded so target-written `{{secret:…}}` cannot leak.
-                let mine = |t: String| -> Result<String, CallError> {
+                let mut placeholders: Vec<String> = Vec::new();
+                let mut mine = |t: String| -> Result<String, CallError> {
                     let e = super::expand::expand_kinds(
                         &cx2,
                         &t,
@@ -492,6 +498,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         super::expand::Kinds::VaultOnly,
                     )?;
                     cx2.s.remember_secrets(&e.secrets);
+                    for p in kage_vault::template::placeholders(&e.text) {
+                        if !placeholders.iter().any(|x| x == p) {
+                            placeholders.push(p.to_owned());
+                        }
+                    }
                     Ok(e.text)
                 };
                 let body = match a.str("body") {
@@ -522,6 +533,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     parent: from.id,
                     raw: None,
                     recorded: true,
+                    placeholders,
                 })
             })
             .await
@@ -530,7 +542,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let (res, _, _) = send_draft(
                 &cx,
                 d,
-                SendOpts { persona: Some(key.clone()), mode: ReplayMode::Proxy, http: None, hooks: false, origin: kage_proxy::origin::MACRO.to_owned(), timeout: Duration::from_secs(60), rps: None, after_persona: None, raw_verbatim: false },
+                SendOpts { persona: Some(key.clone()), mode: ReplayMode::Proxy, http: None, hooks: false, origin: kage_proxy::origin::MACRO.to_owned(), timeout: Duration::from_secs(60), rps: None, after_persona: None, raw_verbatim: false, refresh: true },
             )
             .await?;
             let headers: Vec<(String, String)> = res.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect();

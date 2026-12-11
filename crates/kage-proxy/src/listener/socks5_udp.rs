@@ -187,6 +187,12 @@ pub(crate) async fn handle_udp_associate(
         let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
         return;
     };
+    if let Some(t) = srv.t.upgrade()
+        && t.bind_upstream_udp(&upstream_sock).is_err()
+    {
+        let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
+        return;
+    }
     let Ok(relay_addr) = relay_sock.local_addr() else {
         let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
         return;

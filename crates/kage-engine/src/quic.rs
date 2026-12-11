@@ -156,6 +156,12 @@ impl Proxy {
             }
         };
 
+        // An embedder that cannot dial QUIC upstream safely (a macOS TUN device would carry
+        // the dial back into itself) gets the flow back to relay on its own bound socket.
+        if !core.allow_tunnel_h3() {
+            return QuicOutcome::Opaque { buffered, rx };
+        }
+
         // 2. Its SNI and ALPN.
         let (sni, alpn) = crate::detect::sni_alpn(&initial.client_hello);
 

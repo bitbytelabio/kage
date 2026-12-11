@@ -993,7 +993,12 @@ pub fn item_url(flow: &Flow, phase: InterceptPhase) -> String {
         return u.to_string();
     }
     if flow.request.method.eq_ignore_ascii_case("CONNECT") {
-        return format!("ws://{}/", kage_engine::uri_host_port(u));
+        // A plain WebSocket inside a tunnel: the upgrade's path and query, as history shows it.
+        return format!(
+            "ws://{}{}",
+            kage_engine::uri_host_port(u),
+            kage_rewrite::request_uri(u)
+        );
     }
     let scheme = match u.scheme_str() {
         Some(s) if s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("wss") => "wss",

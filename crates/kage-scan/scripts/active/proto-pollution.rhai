@@ -38,7 +38,7 @@ fn check(ex) {
         // Still 510 after the reset: the value is the parser's own default, not pollution.
         return found;
     }
-    found.push(kg_req_issue("proto-pollution", "Server-side prototype pollution", "high", "firm", r2,
+    found.push(kg_req_issue("proto-pollution", "Server-side prototype pollution", "high", "firm", r1,
         "{\"__proto__\":{\"status\":510}} made an unrelated request answer " + r1.status + ", resetting it did not",
         "A __proto__ key in the JSON body changed a property of a fresh object in a later request, so objects created by the framework inherit attacker-controlled values (privilege and authentication bypasses follow).",
         "1321", "Reject __proto__, constructor and prototype keys in JSON input, and build objects with Object.create(null) or a schema that ignores unknown keys."));

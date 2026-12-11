@@ -20,7 +20,7 @@ use crate::listener::socks5::{
     Relay, Tunnel, mitm_proxy, normalize_bind_addr, tunnel_or_relay, wait_stop,
 };
 use crate::listener::transparent::dial_governed;
-use crate::net::{ConnIo, direct_dialer};
+use crate::net::ConnIo;
 use crate::pace::Pacer;
 use crate::store::{Traffic, split_host_port_strict};
 
@@ -95,7 +95,7 @@ impl Traffic {
             cfg,
             sem: Arc::new(Semaphore::new(DEFAULT_SOCKS5_MAX_CONCURRENT)),
             stop_tx,
-            dial: self.routed_dialer(direct_dialer()),
+            dial: self.routed_dialer(self.direct_dialer()),
         });
         self.tcp_reverse
             .lock()
@@ -148,18 +148,29 @@ async fn handle(srv: Arc<TcpReverseServer>, client: TcpStream) {
     };
     let redial: kage_engine::TunnelDialFn = {
         let srv = Arc::clone(&srv);
-        Arc::new(move || {
+        Arc::new(move |hint: Option<kage_engine::RouteHint>| {
             let srv = Arc::clone(&srv);
             Box::pin(async move {
                 let target = srv.cfg.target.clone();
-                srv.dial()
-                    .await
-                    .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
-                    .ok_or_else(|| {
-                        kage_engine::ProxyError::UpstreamDial(format!(
-                            "tunnel re-dial to {target} failed"
-                        ))
-                    })
+                match hint {
+                    Some(h) => {
+                        crate::listener::transparent::dial_hinted(
+                            &srv.t,
+                            srv.pacer.as_ref(),
+                            srv.stop_tx.subscribe(),
+                            &target,
+                            h,
+                        )
+                        .await
+                    }
+                    None => srv.dial().await,
+                }
+                .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
+                .ok_or_else(|| {
+                    kage_engine::ProxyError::UpstreamDial(format!(
+                        "tunnel re-dial to {target} failed"
+                    ))
+                })
             })
         })
     };

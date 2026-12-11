@@ -137,6 +137,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[("label", "string", "a label shown with hits")]),
         |cx: Cx, v| async move {
             let a = Args::new("oast.new", &v);
+            // Registering a probe is a request to the OAST server, billed to the session.
+            super::http::spend_async(&cx, 1).await?;
             let t = token(&cx).await;
             let (nonce, domain) = cx.d.oast.probe(&cx, &a.str_or("label", ""), "probe", t).await?;
             Ok(json!({"probe": Handle::new(Kind::Oast, &nonce).to_string(), "domain": domain, "nonce": nonce}))
@@ -170,6 +172,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 Duration::from_secs(u64::try_from(a.i64_or("wait", 0)?.clamp(0, 55)).unwrap_or(0))
             };
             let deadline = Instant::now() + wait;
+            // One poll call (however long it waits) is one request of the session's budget.
+            if !cached && !cx.s.ro {
+                super::http::spend_async(&cx, 1).await?;
+            }
             loop {
                 if !cached && !cx.s.ro {
                     poll_and_emit(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await?;

@@ -63,7 +63,8 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
     let mut phase1 = Vec::new();
     let mut finals: BTreeMap<u64, Vec<(u32, Vec<u8>)>> = BTreeMap::new();
     let mut id: u32 = 1;
-    for job in jobs {
+    let mut pending = jobs.into_iter();
+    while let Some(job) = pending.next() {
         let req = match to_h2(&job.bytes, &core.cfg.endpoint, job.kettled) {
             Ok(r) => r,
             Err(e) => {
@@ -101,6 +102,11 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
             .or_default()
             .push((id, frame::data(id, last, true)));
         if !shared.register(id, job, req.body.len(), FinalFrame::Held) {
+            // The connection is going away: the batch's other jobs go back to the queue too
+            // (dropping them would leave the run waiting on them forever).
+            for rest in pending.by_ref() {
+                core.requeue(rest);
+            }
             break;
         }
         id += 2;

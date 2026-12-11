@@ -25,9 +25,118 @@ use serde_json::Value;
 pub use refdoc::{RefEntry, RefIndex};
 pub use types::{Exchange, Message, Namespace, Profile, Request, Secret};
 
-use crate::registry::{CallError, Registry, suggest};
-use convert::{Mode, to_json, wrap_ret};
+use crate::registry::{CallError, Effect, FnDesc, Registry, suggest};
+use convert::{Mode, from_json, taint_json, to_json, wrap_ret};
 use types::{Caller, rhai_err};
+
+/// Whether any of `args` carries a vault [`Secret`] (directly, in a request, array or map).
+fn carries_secret(args: &[&mut Dynamic]) -> bool {
+    let mut found = Vec::new();
+    args.iter().any(|a| {
+        types::collect_secrets(a, &mut found);
+        !found.is_empty()
+    })
+}
+
+/// Whether `v` names a compression step anywhere: `*_compress`, or `*_decompress` (which
+/// `unbake` runs as its inverse, a compression).
+fn compresses(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.ends_with("compress"),
+        Value::Array(a) => a.iter().any(compresses),
+        Value::Object(m) => m.values().any(compresses),
+        _ => false,
+    }
+}
+
+/// Whether any of `args` carries a derived secret (no vault reference: a transform or a
+/// composite of a vault value, or a request holding secrets).
+fn carries_derived(args: &[&mut Dynamic]) -> bool {
+    fn walk(v: &Dynamic) -> bool {
+        if let Some(s) = v.read_lock::<types::Secret>() {
+            return s.reference.is_empty();
+        }
+        if let Some(r) = v.read_lock::<types::Request>() {
+            return !r.secrets.is_empty();
+        }
+        if let Some(a) = v.read_lock::<rhai::Array>() {
+            return a.iter().any(walk);
+        }
+        if let Some(m) = v.read_lock::<rhai::Map>() {
+            return m.values().any(walk);
+        }
+        false
+    }
+    args.iter().any(|a| walk(a))
+}
+
+/// Every secret in `args` with the forms the request setters write it in.
+fn secrets_in(args: &[&mut Dynamic]) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for a in args {
+        types::collect_secrets(a, &mut found);
+    }
+    let mut out = Vec::new();
+    for (plain, mask) in found {
+        for p in types::secret_forms(&plain, &mask) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The caller name under which a run tells the registry's secret hook what it sends.
+const REMEMBER_SECRETS: &str = "\0remember-secrets";
+
+/// A call given a secret fails without its message: a message quoting an argument would
+/// spell out a derived secret.
+fn withheld(name: &str, e: CallError) -> CallError {
+    CallError {
+        message: format!(
+            "{name} failed ({}); the message is withheld because the arguments hold a Secret",
+            e.code
+        ),
+        hint: String::new(),
+        ..e
+    }
+}
+
+/// Where a call's `Secret` arguments may go; `Ok(true)` when its result must come back as a
+/// derived `Secret`. Reads compute on them (tainted result); a call declared
+/// [`FnDesc::takes_secrets`] sends or vaults them; any other call that sends or changes state
+/// is refused: it would store or run the plaintext where the script reads it back.
+fn secret_policy(
+    desc: &FnDesc,
+    args: &Value,
+    carries: bool,
+    derived: bool,
+) -> Result<bool, Box<EvalAltResult>> {
+    if !carries {
+        return Ok(false);
+    }
+    let effect = desc.effect_of(args);
+    if compresses(args) {
+        return Err(rhai_err(CallError::usage(format!(
+            "{}: a secret is not compressed: the compressed length of secret + guess spells the secret out",
+            desc.name
+        ))));
+    }
+    if desc.vaults_secrets && derived {
+        return Err(rhai_err(CallError::usage(format!(
+            "{}: a value derived from a secret cannot be stored in the vault (its length and digest would show); store the vault value itself, or reveal() it",
+            desc.name
+        ))));
+    }
+    if effect != Effect::Reads && !desc.takes_secrets {
+        return Err(rhai_err(CallError::usage(format!(
+            "{}: a Secret cannot be passed here: it would be stored or run as plaintext; use a {{{{secret:…}}}} / {{{{acct:…}}}} placeholder, or reveal() it",
+            desc.name
+        ))));
+    }
+    Ok(effect != Effect::Sends)
+}
 
 /// Default operation budget of one exec.
 pub const DEFAULT_MAX_OPS: u64 = 1_000_000;
@@ -142,6 +251,11 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
         let reg = Arc::clone(&self.registry);
         let rt = self.rt.clone();
         Arc::new(move |name: &str, args: Value| {
+            if name == REMEMBER_SECRETS {
+                let pairs: Vec<(String, String)> = serde_json::from_value(args).unwrap_or_default();
+                reg.remember_secrets(&cx, &pairs)?;
+                return Ok(Value::Null);
+            }
             let res = rt.block_on(reg.call(cx.clone(), name, args));
             if let Err(e) = &res
                 && e.exit == 7
@@ -255,7 +369,30 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
                     };
                     let values = args[1..].iter().map(|a| to_json(a, Mode::Arg)).collect();
                     let obj = desc.bind_positional(values).map_err(rhai_err)?;
-                    let out = c(&full, obj).map_err(rhai_err)?;
+                    let carries = carries_secret(&args[1..]);
+                    let tainted =
+                        secret_policy(desc, &obj, carries, carries && carries_derived(&args[1..]))?;
+                    if carries && desc.takes_secrets {
+                        c(
+                            REMEMBER_SECRETS,
+                            serde_json::to_value(secrets_in(&args[1..])).unwrap_or_default(),
+                        )
+                        .map_err(rhai_err)?;
+                    }
+                    let out = match c(&full, obj) {
+                        Ok(out) => out,
+                        // A computation on a secret never fails visibly: whether it fails
+                        // depends on the secret. Its failure is a derived Secret too (a budget
+                        // stop still stops the run).
+                        Err(e) if tainted && e.exit != 7 => {
+                            return Ok(from_json(taint_json(serde_json::json!({"error": e.code}))));
+                        }
+                        Err(e) if carries => return Err(rhai_err(withheld(&full, e))),
+                        Err(e) => return Err(rhai_err(e)),
+                    };
+                    if tainted {
+                        return Ok(from_json(taint_json(out)));
+                    }
                     Ok(wrap_ret(desc.returns, out))
                 });
             }
@@ -272,7 +409,30 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
                         .ok_or_else(|| rhai_err(CallError::not_found(fname.clone())))?;
                     let values = args.iter().map(|a| to_json(a, Mode::Arg)).collect();
                     let obj = desc.bind_positional(values).map_err(rhai_err)?;
-                    let out = c(&fname, obj).map_err(rhai_err)?;
+                    let carries = carries_secret(args);
+                    let tainted =
+                        secret_policy(desc, &obj, carries, carries && carries_derived(args))?;
+                    if carries && desc.takes_secrets {
+                        c(
+                            REMEMBER_SECRETS,
+                            serde_json::to_value(secrets_in(args)).unwrap_or_default(),
+                        )
+                        .map_err(rhai_err)?;
+                    }
+                    let out = match c(&fname, obj) {
+                        Ok(out) => out,
+                        // A computation on a secret never fails visibly: whether it fails
+                        // depends on the secret. Its failure is a derived Secret too (a budget
+                        // stop still stops the run).
+                        Err(e) if tainted && e.exit != 7 => {
+                            return Ok(from_json(taint_json(serde_json::json!({"error": e.code}))));
+                        }
+                        Err(e) if carries => return Err(rhai_err(withheld(&fname, e))),
+                        Err(e) => return Err(rhai_err(e)),
+                    };
+                    if tainted {
+                        return Ok(from_json(taint_json(out)));
+                    }
                     Ok(wrap_ret(desc.returns, out))
                 });
             }

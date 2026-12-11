@@ -28,6 +28,11 @@ use crate::listener::transparent::dial_governed;
 use crate::net::{BoxConn, ConnIo, direct_dialer};
 
 const MAX_FLOWS: usize = 1024;
+/// UDP flow slots only DNS to the service address may take, so relayed flows cannot starve
+/// name resolution.
+const DNS_RESERVE: usize = 64;
+/// Most relayed UDP flows one device address may hold.
+const MAX_FLOWS_PER_SRC: usize = 256;
 const DNS_IDLE: Duration = Duration::from_secs(10);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const SWEEP_EVERY: Duration = Duration::from_secs(5);
@@ -110,19 +115,31 @@ pub(super) async fn handle_tcp(
         src: src4,
         dst: dst4,
     };
-    let _permit = {
-        let reserved = tcp_table
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&(src4, dst4))
-            .and_then(|t| t.permit.take());
-        match reserved {
-            Some(p) => p,
-            None => match Arc::clone(host.sem()).try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => return,
-            },
-        }
+    // netstack-smoltcp hands the stream over at the SYN: nothing is dialed until the client
+    // completes the handshake (a SYN flood holds only reservations, swept after
+    // `HALF_OPEN_TIMEOUT`).
+    let track = tcp_table
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(src4, dst4))
+        .map(|t| (t.established, Arc::clone(&t.ready)));
+    let Some((established, ready)) = track else {
+        return;
+    };
+    if !established
+        && tokio::time::timeout(super::HALF_OPEN_TIMEOUT, ready.notified())
+            .await
+            .is_err()
+    {
+        return;
+    }
+    let reserved = tcp_table
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&(src4, dst4))
+        .and_then(|t| t.permit.take());
+    let Some(_permit) = reserved else {
+        return;
     };
     let Some(mut owner) = host.owner(src4) else {
         return;
@@ -153,8 +170,20 @@ pub(super) async fn handle_tcp(
     }
 
     let authority = dst4.to_string();
-    let Some(upstream) = dial(host.as_ref(), &authority, owner.stop.clone()).await else {
-        return;
+    // With per-host routes the MITM learns the TLS name first: the dial waits for it, so a
+    // name routed through a proxy is never dialed directly by its IP.
+    let lazy = host.mitm() && host.traffic().upgrade().is_some_and(|t| t.has_routes());
+    let upstream: BoxConn = if lazy {
+        let (h, target, stop) = (Arc::clone(&host), authority.clone(), owner.stop.clone());
+        Box::new(crate::net::LazyConn::new(
+            Box::pin(async move { dial(h.as_ref(), &target, stop).await }),
+            crate::net::LAZY_DIAL_GRACE,
+        ))
+    } else {
+        let Some(u) = dial(host.as_ref(), &authority, owner.stop.clone()).await else {
+            return;
+        };
+        u
     };
     let started_at = SystemTime::now();
     let relay = Relay {
@@ -167,19 +196,30 @@ pub(super) async fn handle_tcp(
         let host = Arc::clone(&host);
         let stop = owner.stop.clone();
         let authority = authority.clone();
-        Arc::new(move || {
+        Arc::new(move |hint: Option<kage_engine::RouteHint>| {
             let host = Arc::clone(&host);
             let stop = stop.clone();
             let target = authority.clone();
             Box::pin(async move {
-                dial(host.as_ref(), &target, stop)
-                    .await
-                    .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
-                    .ok_or_else(|| {
-                        kage_engine::ProxyError::UpstreamDial(format!(
-                            "tunnel re-dial to {target} failed"
-                        ))
-                    })
+                match hint {
+                    Some(h) if host.own_routes() => {
+                        crate::listener::transparent::dial_hinted(
+                            host.traffic(),
+                            host.pacer().as_ref(),
+                            stop,
+                            &target,
+                            h,
+                        )
+                        .await
+                    }
+                    _ => dial(host.as_ref(), &target, stop).await,
+                }
+                .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
+                .ok_or_else(|| {
+                    kage_engine::ProxyError::UpstreamDial(format!(
+                        "tunnel re-dial to {target} failed"
+                    ))
+                })
             })
         })
     };
@@ -281,11 +321,19 @@ pub(super) async fn serve_udp(
                 Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
-        if !has_room(&mut map, MAX_FLOWS) {
-            continue;
-        }
         let dns = host.service_addr() == Some(*dst.ip());
         if (dns && dst.port() != 53) || (!dns && host_local_dst(dst)) {
+            continue;
+        }
+        if !has_room(
+            &mut map,
+            if dns {
+                MAX_FLOWS
+            } else {
+                MAX_FLOWS - DNS_RESERVE
+            },
+        ) || (!dns && map.keys().filter(|k| k.0.ip() == src.ip()).count() >= MAX_FLOWS_PER_SRC)
+        {
             continue;
         }
         let Some(t) = host.traffic().upgrade() else {
@@ -365,7 +413,12 @@ pub(super) async fn serve_udp(
                 }
             }
         };
+        let active = host.udp_active().map(|a| {
+            a.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            UdpActive(Arc::clone(a))
+        });
         tokio::spawn(async move {
+            let _active = active;
             tokio::select! {
                 () = flow => {}
                 // A removed owner's flows end with it.
@@ -376,6 +429,15 @@ pub(super) async fn serve_udp(
                 map.remove(&key);
             }
         });
+    }
+}
+
+/// One running UDP flow in its host's count, until dropped.
+struct UdpActive(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for UdpActive {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 

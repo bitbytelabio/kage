@@ -166,14 +166,21 @@ fn decoding_layer(
             }
         }
         "br" => Ok(Box::new(BrotliDecoder::new(src, 4096))),
-        "zstd" => match zstd::stream::Decoder::new(src) {
-            Ok(mut d) => match d.window_log_max(ZSTD_WINDOW_LOG_MAX) {
-                Ok(()) => Ok(Box::new(d)),
-                // Return the original stream (buffered) instead of silently dropping it.
-                Err(_) => Err(Box::new(d.finish())),
-            },
-            Err(_) => Err(Box::new(std::io::empty())),
-        },
+        "zstd" => {
+            // The decoder takes `src`: whether one can be made is asked first, so a failure
+            // still gives the stream back.
+            if zstd::stream::raw::Decoder::new().is_err() {
+                return Err(src);
+            }
+            match zstd::stream::Decoder::new(src) {
+                Ok(mut d) => match d.window_log_max(ZSTD_WINDOW_LOG_MAX) {
+                    Ok(()) => Ok(Box::new(d)),
+                    // Return the original stream (buffered) instead of silently dropping it.
+                    Err(_) => Err(Box::new(d.finish())),
+                },
+                Err(e) => Ok(Box::new(FailedRead(e.to_string()))),
+            }
+        }
         _ => Err(src),
     }
 }
@@ -202,10 +209,30 @@ pub fn decoding_reader(
         return Err(src);
     }
     // Content-Encoding lists codings in application order: undo outermost (last) first.
-    for layer in layers.iter().rev() {
-        src = decoding_layer(layer, src)?;
+    for (i, layer) in layers.iter().rev().enumerate() {
+        src = match decoding_layer(layer, src) {
+            Ok(s) => s,
+            // Nothing applied yet: `src` is the body as stored.
+            Err(s) if i == 0 => return Err(s),
+            // A later layer failed: what is left is neither raw nor decoded, so reading fails
+            // instead of passing it off as either.
+            Err(_) => {
+                return Ok(Box::new(FailedRead(format!(
+                    "Content-Encoding layer {layer} could not be decoded"
+                ))));
+            }
+        };
     }
     Ok(src)
+}
+
+/// A reader that fails with its message.
+struct FailedRead(String);
+
+impl Read for FailedRead {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other(self.0.clone()))
+    }
 }
 
 #[cfg(test)]

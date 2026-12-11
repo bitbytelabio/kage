@@ -68,6 +68,15 @@ pub struct FnDesc {
     /// checked in `check_args`).
     #[serde(skip)]
     pub enums: Vec<(&'static str, &'static [&'static str])>,
+    /// A script's `Secret` values may be passed as plaintext: the call sends them in a request
+    /// or keeps them in the vault. Other calls that send or change state refuse them (they
+    /// would store or run them where the script can read them back).
+    #[serde(skip)]
+    pub takes_secrets: bool,
+    /// The call keeps its `Secret` arguments in the vault: only vault values themselves (a
+    /// derived value would show its length and digest in the vault's masks).
+    #[serde(skip)]
+    pub vaults_secrets: bool,
 }
 
 impl FnDesc {
@@ -85,7 +94,24 @@ impl FnDesc {
             escalations: Vec::new(),
             effect_fn: None,
             enums: Vec::new(),
+            takes_secrets: false,
+            vaults_secrets: false,
         }
+    }
+
+    /// Declares that `Secret` arguments are sent or vaulted, never stored readable.
+    #[must_use]
+    pub fn takes_secrets(mut self) -> Self {
+        self.takes_secrets = true;
+        self
+    }
+
+    /// Declares that `Secret` arguments are kept in the vault (vault values only).
+    #[must_use]
+    pub fn vaults_secrets(mut self) -> Self {
+        self.takes_secrets = true;
+        self.vaults_secrets = true;
+        self
     }
 
     /// Declares allowed string values for closed-enum parameter or option `name`.
@@ -275,8 +301,15 @@ impl FnDesc {
                     type_phrase(ty)
                 )));
             }
+            // Numbers and booleans are read as their text by handlers: checked the same way.
+            let text = match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            };
             if let Some((_, allowed)) = self.enums.iter().find(|(n, _)| *n == k.as_str())
-                && let Some(s) = v.as_str()
+                && let Some(s) = text.as_deref()
                 && !s.is_empty()
                 && !allowed.iter().any(|a| a.eq_ignore_ascii_case(s))
             {
@@ -288,6 +321,30 @@ impl FnDesc {
             }
         }
         Ok(())
+    }
+
+    /// `args` with every enum argument written as declared (a case-insensitive match takes the
+    /// declared spelling), so handlers comparing exactly see what the check accepted.
+    #[must_use]
+    pub fn normalize_enums(&self, mut args: Value) -> Value {
+        let Some(m) = args.as_object_mut() else {
+            return args;
+        };
+        for (name, allowed) in &self.enums {
+            let Some(v) = m.get_mut(*name) else {
+                continue;
+            };
+            let text = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            if let Some(a) = allowed.iter().find(|a| a.eq_ignore_ascii_case(&text)) {
+                *v = Value::String((*a).to_owned());
+            }
+        }
+        args
     }
 
     /// A JSON Schema (draft 2020-12) of the argument object.
@@ -423,11 +480,24 @@ pub type CallObserver<C> =
 /// Checked before every [`Registry::call`] handler runs (RPC, `exec`, script jobs).
 pub type CallGuard<C> = Arc<dyn Fn(&C, &FnDesc, &Value) -> Result<(), CallError> + Send + Sync>;
 
+/// Told the plaintexts (and their masks) of the secrets a script hands to a function that
+/// sends them, so what that function records is masked like the vault values themselves.
+/// An error stops the send.
+pub type SecretHook<C> =
+    Arc<dyn Fn(&C, &[(String, String)]) -> Result<(), CallError> + Send + Sync>;
+
+/// Awaited before a checked call of the given effect runs when it returns a wait (a paused
+/// job holds its sends here, whichever function sends).
+pub type CallGate<C> =
+    Arc<dyn Fn(&C, Effect) -> Option<BoxFuture<Result<(), CallError>>> + Send + Sync>;
+
 /// Registered functions, by dotted name.
 pub struct Registry<C> {
     fns: BTreeMap<String, Entry<C>>,
     observer: std::sync::OnceLock<CallObserver<C>>,
     guard: std::sync::OnceLock<CallGuard<C>>,
+    gate: std::sync::OnceLock<CallGate<C>>,
+    secrets: std::sync::OnceLock<SecretHook<C>>,
 }
 
 impl<C> Default for Registry<C> {
@@ -436,6 +506,8 @@ impl<C> Default for Registry<C> {
             fns: BTreeMap::new(),
             observer: std::sync::OnceLock::new(),
             guard: std::sync::OnceLock::new(),
+            gate: std::sync::OnceLock::new(),
+            secrets: std::sync::OnceLock::new(),
         }
     }
 }
@@ -487,7 +559,7 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
         let args = if args.is_null() {
             Value::Object(Map::new())
         } else {
-            args
+            desc.normalize_enums(args)
         };
         let check = |cx: &C, args: &Value| -> Result<(), CallError> {
             if let Some(g) = self.guard.get() {
@@ -495,13 +567,23 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
             }
             desc.check_args(args)
         };
+        let wait = |cx: &C, args: &Value| self.gate.get().and_then(|g| g(cx, desc.effect_of(args)));
         let Some(o) = self.observer.get() else {
             check(&cx, &args)?;
+            if let Some(w) = wait(&cx, &args) {
+                w.await?;
+            }
             return h(cx, args).await;
         };
         let started = std::time::Instant::now();
         let res = match check(&cx, &args) {
-            Ok(()) => h(cx.clone(), args.clone()).await,
+            Ok(()) => match wait(&cx, &args) {
+                Some(w) => match w.await {
+                    Ok(()) => h(cx.clone(), args.clone()).await,
+                    Err(e) => Err(e),
+                },
+                None => h(cx.clone(), args.clone()).await,
+            },
             Err(e) => Err(e),
         };
         o(&cx, desc, &args, &res, started.elapsed());
@@ -516,6 +598,25 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
     /// Installs the guard checked before every call (once; later calls are ignored).
     pub fn guard(&self, f: CallGuard<C>) {
         let _ = self.guard.set(f);
+    }
+
+    /// Installs the gate awaited after the checks, before the handler (once; later calls are
+    /// ignored).
+    pub fn gate(&self, f: CallGate<C>) {
+        let _ = self.gate.set(f);
+    }
+
+    /// Installs the hook told about secrets handed to a sending function (once).
+    pub fn on_secrets(&self, f: SecretHook<C>) {
+        let _ = self.secrets.set(f);
+    }
+
+    /// Tells the hook about `pairs` (plaintext, mask).
+    pub fn remember_secrets(&self, cx: &C, pairs: &[(String, String)]) -> Result<(), CallError> {
+        match self.secrets.get() {
+            Some(h) => h(cx, pairs),
+            None => Ok(()),
+        }
     }
 
     /// The registered name closest to `name` (method part or whole name), when close enough.
@@ -753,6 +854,32 @@ mod tests {
             d.effect_of(&json!({"reveal": true, "balance": 1})),
             Effect::Sends
         );
+    }
+
+    #[tokio::test]
+    async fn enums_check_scalars_and_reach_handlers_as_declared() {
+        let mut r: Registry<()> = Registry::new();
+        r.register(
+            FnDesc::new("ws.send", Effect::Sends)
+                .opts(&[("to", "string", "server or client")])
+                .enum_values("to", &["server", "client"]),
+            |(), v| async move { Ok(v) },
+        );
+        for bad in [json!(123), json!(true), json!("browser")] {
+            let err = r.call((), "ws.send", json!({"to": bad})).await.unwrap_err();
+            assert!(
+                err.message.contains("must be one of"),
+                "{bad}: {}",
+                err.message
+            );
+        }
+        let v = r
+            .call((), "ws.send", json!({"to": "SERVER"}))
+            .await
+            .unwrap();
+        assert_eq!(v["to"], json!("server"));
+        let v = r.call((), "ws.send", json!({"to": ""})).await.unwrap();
+        assert_eq!(v["to"], json!(""), "empty is absent: the handler's default");
     }
 
     fn reg() -> Registry<()> {

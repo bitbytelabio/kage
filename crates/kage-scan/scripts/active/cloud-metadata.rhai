@@ -23,8 +23,8 @@ fn check(ex) {
         for h in e[3] {
             set.push(h);
         }
-        let r = scan.probe(ex.id, "", "", #{method: "GET", path: e[2], body: "", del_header: ["Content-Type"], set_header: set});
-        if r.status < 200 || r.status >= 300 || !regex_is_match(e[4], r.body) {
+        let r = kg_probe_scoped(ex.id, "", "", #{method: "GET", path: e[2], body: "", del_header: ["Content-Type"], set_header: set});
+        if r == () || r.status < 200 || r.status >= 300 || !regex_is_match(e[4], r.body) {
             continue;
         }
         let m = regex_find(e[4], r.body);

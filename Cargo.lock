@@ -3119,6 +3119,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "clap",
+ "futures-util",
  "getrandom 0.4.3",
  "hex",
  "http",
@@ -3486,6 +3487,7 @@ version = "3.0.0"
 dependencies = [
  "base64 0.23.1",
  "form_urlencoded",
+ "hex",
  "kage-hook",
  "regex",
  "rhai",

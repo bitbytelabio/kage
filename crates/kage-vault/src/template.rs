@@ -50,6 +50,11 @@ pub struct Expansion {
     pub used: Vec<String>,
 }
 
+/// Every placeholder written in `text` (`{{kind}}` / `{{kind:arg}}`), as written.
+pub fn placeholders(text: &str) -> impl Iterator<Item = &str> {
+    PLACEHOLDER.find_iter(text).map(|m| m.as_str())
+}
+
 /// Expands placeholders in `text`; `resolve(kind, arg)` returns `None` for kinds it does not
 /// know (left as written) and `Some(Err)` for a known kind that failed.
 pub fn expand(

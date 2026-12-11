@@ -37,7 +37,7 @@ pub use detect::{
     url_hostname,
 };
 pub use entry::{
-    InterceptRequestInfo, Proxy, ProxyOptions, ShouldInterceptFn, TUNNEL_PEEK_TIMEOUT,
+    InterceptRequestInfo, Proxy, ProxyOptions, RouteHint, ShouldInterceptFn, TUNNEL_PEEK_TIMEOUT,
     TunnelDialFn, TunnelDialFuture, TunnelOutcome,
 };
 pub use error::{CaError, ProxyError, ProxyErrorKind};

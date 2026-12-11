@@ -344,7 +344,7 @@ pub(crate) async fn run_login(
             }
         }
     }
-    super::http::spend(cx, 1)?;
+    super::http::spend_async(cx, 1).await?;
     let run = start(cx, &login.profile, None, false, false).await?;
     let ctx = BrowserCtx::open(&run).await?;
     // With egress enforced every request the login makes (form posts, redirects, scripts,
@@ -607,17 +607,20 @@ const RECORDER_JS: &str = r#"(() => {
     const secret = el.__kagePw || type === 'password' || ['current-password', 'new-password', 'one-time-code'].includes(auto);
     send({action: el.tagName === 'SELECT' ? 'select' : 'fill', selector: sel(el), value: el.value, input_type: secret ? 'password' : type});
   };
+  // Only the operator's own input is recorded: the page's synthetic events (isTrusted false)
+  // could plant steps.
   document.addEventListener('click', (e) => {
+    if (!e.isTrusted) return;
     const t = e.target && e.target.closest && e.target.closest('button,a,[role=button],input[type=submit],input[type=button],[onclick],label,summary');
     if (!t) return;
     if (t.tagName === 'LABEL' && t.control && ['checkbox', 'radio'].includes((t.control.type || '').toLowerCase())) return;
     send({action: 'click', selector: sel(t)});
   }, true);
   // A field that ever was a password stays secret ("show password" toggles its type).
-  document.addEventListener('focusin', (e) => { if (field(e.target) && (e.target.getAttribute('type') || '').toLowerCase() === 'password') e.target.__kagePw = true; }, true);
-  document.addEventListener('change', (e) => { if (field(e.target)) fill(e.target); }, true);
+  document.addEventListener('focusin', (e) => { if (e.isTrusted && field(e.target) && (e.target.getAttribute('type') || '').toLowerCase() === 'password') e.target.__kagePw = true; }, true);
+  document.addEventListener('change', (e) => { if (e.isTrusted && field(e.target)) fill(e.target); }, true);
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter') return;
+    if (!e.isTrusted || e.key !== 'Enter') return;
     if (field(e.target) && e.target.tagName !== 'SELECT') fill(e.target);
     send({action: 'press', key: 'Enter'});
   }, true);
@@ -671,7 +674,9 @@ fn recorded_value(
             return Ok(format!("{{{{acct:{account}.totp}}}}"));
         }
     }
-    if input_type != "password" {
+    // A value with placeholder syntax may be the page's (it can set a field's value): kept in
+    // the vault, so replay types it as written instead of filling its placeholders in.
+    if input_type != "password" && !value.contains("{{") {
         return Ok(value.to_owned());
     }
     *n_secret += 1;
@@ -718,7 +723,7 @@ fn recorded_step(
         }),
         Some("select") => Some(BrowserStep::Select {
             selector: s("selector"),
-            value: s("value"),
+            value: recorded_value(cx, profile, account, n_secret, &s("value"), "select")?,
         }),
         Some("check") => Some(BrowserStep::Check {
             selector: s("selector"),
@@ -874,7 +879,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let name = a.req_str("name")?;
             let url = a.req_str("url")?;
             crate::egress::check(&cx, &url).await?;
-            super::http::spend(&cx, 1)?;
+            super::http::spend_async(&cx, 1).await?;
             if lock(&cx.d.recordings).contains_key(&name) {
                 return Err(CallError::usage(format!("profile {name} is already recording"))
                     .with_hint(format!("kage browser record_stop {name}")));

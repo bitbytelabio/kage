@@ -748,6 +748,72 @@ async fn limits_cap_rhai_operations() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn limits_stop_a_run_past_its_time_limit() {
+    let srv = serve(Opts::default()).await;
+    let script = r#"
+        fn queue_requests(target, wordlists) { sleep(100000000); }
+        fn handle_response(req, interesting) {}
+    "#;
+    let limits = Limits {
+        max_duration: Some(Duration::from_millis(300)),
+        ..Limits::default()
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_with(script, srv.endpoint("http"), with_limits(limits)),
+    )
+    .await
+    .expect("the time limit ends the run")
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn script_resources_are_bounded() {
+    let srv = serve(Opts::default()).await;
+    let file = std::env::temp_dir().join(format!("kage-lines-{}.txt", std::process::id()));
+    std::fs::write(&file, "a\nb\n").unwrap();
+    let path = file.display().to_string().replace('\\', "/");
+    let run_body = |body: String| {
+        let script = format!(
+            "fn queue_requests(target, wordlists) {{ {body} }}
+             fn handle_response(req, interesting) {{}}"
+        );
+        let endpoint = srv.endpoint("http");
+        async move {
+            run_with(&script, endpoint, RunConfig::default())
+                .await
+                .unwrap()
+        }
+    };
+    // Open files are capped; closed ones free their slot.
+    let out = run_body(format!(
+        "let open = []; for i in 0..17 {{ open.push(read_lines(\"{path}\")); }}"
+    ))
+    .await;
+    let err = out.script_error.expect("the 17th file is refused");
+    assert!(err.contains("files already open"), "{err}");
+    let out = run_body(format!(
+        "for i in 0..40 {{ for l in read_lines(\"{path}\") {{}} }}"
+    ))
+    .await;
+    assert_eq!(out.script_error, None);
+    // bruteforce.generate stays within the array size.
+    let out = run_body("wordlists.bruteforce.generate(0, 1048576);".to_owned()).await;
+    assert!(out.script_error.is_some_and(|e| e.contains("at most")));
+    // set_state refuses a value over the data size.
+    let out = run_body(
+        "let e = request_engine(#{ endpoint: target.endpoint });
+         let s = \"a\"; for i in 0..16 { s += s; }
+         let a = []; for i in 0..32 { a.push(s); }
+         e.set_state(\"k\", a);"
+            .to_owned(),
+    )
+    .await;
+    assert!(out.script_error.is_some(), "a 2 MiB state value is refused");
+    let _ = std::fs::remove_file(&file);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn limits_cap_expression_depth() {
     let srv = serve(Opts::default()).await;
     let nested = format!("{}1{}", "(".repeat(20), ")".repeat(20));

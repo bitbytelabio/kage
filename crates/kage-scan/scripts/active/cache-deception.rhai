@@ -23,10 +23,15 @@ fn check(ex) {
     if path.ends_with("/") {
         path = path.sub_string(0, path.len() - 1);
     }
+    let qs = kg_query(ex);
     for suffix in kg_take(["/kg" + t + ".css", ";kg" + t + ".css", "/kg" + t + ".js", "%2Fkg" + t + ".css", "/kg" + t + ".png"]) {
         let target = path + suffix;
         if !target.starts_with("/") {
             target = "/" + target;
+        }
+        // The page the query selects is the private one.
+        if qs != "" {
+            target += "?" + qs;
         }
         let a = scan.probe(ex.id, "", "", #{path: target});
         if a.status >= 300 || kg_similar(base, a) < 0.8 {

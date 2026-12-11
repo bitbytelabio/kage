@@ -188,15 +188,28 @@ fn kg_url_issue(rule, title, severity, confidence, r, evidence, detail, cwe, rem
     }
 }
 
-// A blind out-of-band probe: skipped (not fatal) when no OAST server is usable, so the
-// check's other findings still land.
+// A blind out-of-band probe: skipped (not fatal) when no OAST server is usable or the
+// session's scope refuses it, so the check's other findings still land.
 fn kg_blind(ex_id, point, payload, opts) {
     try {
         scan.probe(ex_id, point, payload, opts);
     } catch (e) {
-        if !(type_of(e) == "map" && (e.code == "oast_unconfigured" || e.code == "oast_public")) {
+        if !(type_of(e) == "map" && (e.code == "oast_unconfigured" || e.code == "oast_public" || e.code == "scope_blocked")) {
             throw e;
         }
+    }
+}
+
+// A probe the session's scope may refuse (a Host naming another server under
+// scope.enforce): `()` when refused, so the check's other probes still run.
+fn kg_probe_scoped(ex_id, point, payload, opts) {
+    try {
+        return scan.probe(ex_id, point, payload, opts);
+    } catch (e) {
+        if type_of(e) == "map" && e.code == "scope_blocked" {
+            return ();
+        }
+        throw e;
     }
 }
 

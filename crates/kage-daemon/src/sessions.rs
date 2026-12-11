@@ -210,11 +210,6 @@ pub(crate) struct Sessions {
 }
 
 fn key_id(key: &str) -> String {
-    if let Ok(h) = Handle::id_of(key, Kind::Session)
-        && key.starts_with("kage://")
-    {
-        return h.id;
-    }
     hex::encode(&Sha256::digest(key.as_bytes())[..4])
 }
 
@@ -264,6 +259,24 @@ impl Sessions {
         map.values().find(|s| s.key == r).cloned()
     }
 
+    /// The live ancestors of `session_id`, nearest first (bounded at 256 hops).
+    pub(crate) fn ancestors(&self, session_id: &str) -> Vec<String> {
+        let map = self.lock();
+        let mut out = Vec::new();
+        let mut cur = session_id;
+        for _ in 0..256 {
+            let Some(s) = map.get(cur) else {
+                break;
+            };
+            if s.parent.is_empty() || out.contains(&s.parent) {
+                break;
+            }
+            out.push(s.parent.clone());
+            cur = &s.parent;
+        }
+        out
+    }
+
     /// Whether `ancestor_id` is an ancestor of live session `session_id` (bounded at 256 hops).
     pub(crate) fn is_ancestor(&self, ancestor_id: &str, session_id: &str) -> bool {
         let map = self.lock();
@@ -285,7 +298,18 @@ impl Sessions {
 
     /// Opens a session; with `reuse`, returns the live session `key` names instead.
     pub(crate) fn open(&self, req: OpenReq) -> Result<(Arc<Session>, bool), String> {
-        let parent = if req.parent.trim().is_empty() {
+        // `<handle>#ro` (a linked project's read-only view of a session): a read-only child of
+        // that live session, never a session of its own.
+        let ro_view = req
+            .key
+            .trim()
+            .strip_suffix("#ro")
+            .filter(|base| base.starts_with("kage://") && req.ro && req.parent.trim().is_empty())
+            .and_then(|base| self.resolve(base));
+        let is_ro_view = ro_view.is_some();
+        let parent = if let Some(base) = ro_view {
+            Some(base)
+        } else if req.parent.trim().is_empty() {
             None
         } else {
             Some(
@@ -315,6 +339,14 @@ impl Sessions {
             }
             self.touch(&s);
             return Ok((s, false));
+        }
+        // A handle names a session kage opened with its own parent, read-only flag and
+        // settings: recreating it under that name would drop all three.
+        if req.key.trim_start().starts_with("kage://") && !is_ro_view {
+            return Err(format!(
+                "session {} is closed or expired: open a new session",
+                req.key.trim()
+            ));
         }
         let mut settings = parent
             .as_ref()
@@ -476,16 +508,27 @@ mod tests {
         assert_eq!(ss2.resolve("omp:123").unwrap().tag, a.tag);
         assert!(ss2.resolve(&c.handle()).is_some());
         assert!(ss2.touch_tag(&c.tag));
-        // A handle whose session expired reopens with the same id.
-        let (h, created) = ss2
+        // A handle whose session closed or expired is not recreated (it would lose its
+        // parent, read-only flag and settings).
+        let err = ss2
             .open(OpenReq {
                 key: "kage://s/beef0001".into(),
                 reuse: true,
                 ..OpenReq::default()
             })
-            .unwrap();
-        assert!(created);
-        assert_eq!(h.id, "beef0001");
+            .err()
+            .expect("a stale handle is refused");
+        assert!(err.contains("closed or expired"), "{err}");
+        ss2.close(&c.handle());
+        assert!(
+            ss2.open(OpenReq {
+                key: c.handle(),
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .is_err(),
+            "a closed child is not reopened writable and unparented"
+        );
     }
 
     #[test]

@@ -195,6 +195,10 @@ pub struct SecretInfo {
     pub last_revealed: Option<i64>,
 }
 
+/// Kind of the values scripts derived from secrets and sent (kept only so output masks them):
+/// never listed, read, revealed or filled in, only masked (without length or digest).
+pub const DERIVED_KIND: &str = "derived";
+
 /// Secret kinds (free-form values are accepted as `other`-like labels).
 pub const SECRET_KINDS: &[&str] = &[
     "password",
@@ -656,6 +660,32 @@ impl Vault {
             .expect("just written"))
     }
 
+    /// Keeps `value`, derived from a secret, as a [`DERIVED_KIND`] secret labelled `label` so
+    /// output masks it; `false` (nothing written) when `max` are kept already.
+    pub fn derived_put(&self, label: &str, value: &[u8], max: usize) -> Result<bool> {
+        let c = self.db();
+        let held: i64 = c.query_row(
+            "SELECT COUNT(*) FROM secrets WHERE account_id=0 AND kind='derived'",
+            [],
+            |r| r.get(0),
+        )?;
+        if usize::try_from(held).unwrap_or(usize::MAX) >= max {
+            return Ok(false);
+        }
+        self.secret_put(&c, 0, DERIVED_KIND, label, value, &Value::Null)?;
+        Ok(true)
+    }
+
+    /// Forgets every [`DERIVED_KIND`] value; returns how many.
+    pub fn derived_clear(&self) -> Result<usize> {
+        let n = self.db().execute(
+            "DELETE FROM secrets WHERE account_id=0 AND kind='derived'",
+            [],
+        )?;
+        self.bump();
+        Ok(n)
+    }
+
     /// Inserts or replaces one secret row (sealed when the vault is).
     fn secret_put(
         &self,
@@ -690,7 +720,7 @@ impl Vault {
         };
         let row = c
             .query_row(
-                "SELECT id,kind,label,value,meta,created,updated,last_revealed FROM secrets WHERE account_id=? AND label=? AND (?3 IS NULL OR kind=?3) ORDER BY id LIMIT 1",
+                "SELECT id,kind,label,value,meta,created,updated,last_revealed FROM secrets WHERE account_id=? AND label=? AND (?3 IS NULL OR kind=?3) AND kind<>'derived' ORDER BY id LIMIT 1",
                 params![aid, label, kind],
                 |r| {
                     Ok((
@@ -781,7 +811,7 @@ impl Vault {
             None => 0,
         };
         let mut stmt = c.prepare(
-            "SELECT id,kind,label,value,meta,created,updated,last_revealed FROM secrets WHERE account_id=? ORDER BY kind,label",
+            "SELECT id,kind,label,value,meta,created,updated,last_revealed FROM secrets WHERE account_id=? AND kind<>'derived' ORDER BY kind,label",
         )?;
         let rows: Vec<_> = stmt
             .query_map(params![aid], |r| {

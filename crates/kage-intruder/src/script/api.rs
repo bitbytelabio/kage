@@ -126,11 +126,46 @@ impl Iterator for WordlistIter {
 #[derive(Clone)]
 pub(crate) struct BruteforceHandle;
 
+/// Files one run may hold open through `read_lines` at once.
+const MAX_OPEN_LINE_READERS: usize = 16;
+/// Most words one `bruteforce.generate` call returns (the engine's array size).
+const MAX_GENERATE: u64 = 65_536;
+/// Most keys `set_state` keeps per engine.
+const MAX_STATE_KEYS: usize = 10_000;
+/// Most bytes `set_state` keeps across a run's engines (each value is also bounded on its own).
+const MAX_STATE_BYTES: usize = 64 << 20;
+
+/// One of a run's [`MAX_OPEN_LINE_READERS`] open-file slots, freed on drop.
+struct LinesSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl LinesSlot {
+    fn take(open: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        open.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_OPEN_LINE_READERS).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| Self(Arc::clone(open)))
+    }
+}
+
+impl Drop for LinesSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// An open `read_lines` file; closing it (the last reference dropped) frees its slot.
+pub(crate) struct OpenLines {
+    file: Mutex<BufReader<File>>,
+    _slot: LinesSlot,
+}
+
 /// What `read_lines(path)` returns: iterates the file's lines lazily.
 #[derive(Clone)]
-pub(crate) struct LineReader(Arc<Mutex<BufReader<File>>>);
+pub(crate) struct LineReader(Arc<OpenLines>);
 
-pub(crate) struct LineIter(Arc<Mutex<BufReader<File>>>);
+pub(crate) struct LineIter(Arc<OpenLines>);
 
 impl IntoIterator for LineReader {
     type Item = Fallible<String>;
@@ -146,7 +181,7 @@ impl Iterator for LineIter {
 
     fn next(&mut self) -> Option<Fallible<String>> {
         let mut line = Vec::new();
-        let mut guard = lock(&self.0);
+        let mut guard = lock(&self.0.file);
         match guard
             .by_ref()
             .take(MAX_SCRIPT_FILE_BYTES + 1)
@@ -196,6 +231,8 @@ pub(super) fn build(
         64
     };
     engine.set_max_expr_depths(expr_depth, fn_expr_depth);
+    engine.set_max_call_levels(64);
+    engine.set_max_variables(1024);
     engine.set_max_string_size(16 * 1024 * 1024);
     engine.set_max_array_size(65_536);
     engine.set_max_map_size(16_384);
@@ -235,6 +272,7 @@ pub(super) fn build(
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(1800);
 
 fn validate_gate_capacity(
+    shared: &RunShared,
     core: &EngineCore,
     kind: EngineKind,
     name: &str,
@@ -246,14 +284,26 @@ fn validate_gate_capacity(
     {
         return Err(format!("gate '{name}' is already open").into());
     }
-    let unopened_total: usize = gates
-        .values()
-        .filter(|g| !g.is_opening())
-        .map(|g| g.active())
-        .sum();
-    // Gated requests hold their pool slot until the gate opens.
+    let unopened = |gates: &std::collections::HashMap<String, Arc<Gate>>| -> usize {
+        gates
+            .values()
+            .filter(|g| !g.is_opening())
+            .map(|g| g.active())
+            .sum()
+    };
+    let unopened_total = unopened(&gates);
+    drop(gates);
+    // Gated requests hold their pool slot until the gate opens, and the pool is shared by
+    // every engine of the run: their unopened gates count together.
+    let pooled_total: usize = shared
+        .engines()
+        .iter()
+        .filter(|c| !std::ptr::eq(Arc::as_ptr(c), core))
+        .map(|c| unopened(&lock(&c.gates)))
+        .sum::<usize>()
+        + unopened_total;
     if let Some(cap) = slots
-        && unopened_total + 1 > cap
+        && pooled_total + 1 > cap
     {
         return Err(format!(
             "You have queued more gated requests than the pool allows in flight (max_concurrent {cap}), so your run will deadlock"
@@ -275,7 +325,7 @@ fn new_engine(shared: &RunShared, opts: &Map) -> Fallible<EngineHandle> {
     }
     let cfg = EngineConfig::from_map(opts, shared.limits.max_concurrent_connections)?;
     let resolve = shared.resolve_for(cfg.kind);
-    let core = EngineCore::new(
+    let mut core = EngineCore::new(
         cfg,
         shared.events_tx.clone(),
         shared.rt.clone(),
@@ -290,6 +340,7 @@ fn new_engine(shared: &RunShared, opts: &Map) -> Fallible<EngineHandle> {
             upstream_tls: shared.upstream_tls.clone(),
         },
     )?;
+    core.user_state_bytes = Arc::clone(&shared.state_bytes);
     let core = Arc::new(core);
     lock(&shared.engines).push(Arc::clone(&core));
     if core.cfg.auto_start {
@@ -447,6 +498,7 @@ fn queue(
     }
     if let Some(name) = &o.gate {
         validate_gate_capacity(
+            shared,
             core,
             kind,
             name,
@@ -480,7 +532,21 @@ fn queue(
         to_h2(&bytes, &core.cfg.endpoint, true).map_err(|e| format!("{what}: {e}"))?;
     }
     if let Some(check) = &shared.check_request {
-        check(&core.cfg.endpoint, &bytes).map_err(|e| format!("{what}: {e}"))?;
+        let started = Instant::now();
+        let checked = check(&core.cfg.endpoint, &bytes);
+        // The check may have held the script thread through a pause: time spent there is not
+        // idle time of the engines (nothing pumped their watchdog meanwhile), nor active time.
+        let held = started.elapsed();
+        shared.blocked_ms.fetch_add(
+            u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        if held > Duration::from_secs(1) {
+            for c in shared.engines() {
+                c.touch();
+            }
+        }
+        checked.map_err(|e| format!("{what}: {e}"))?;
     }
     let head_request = bytes.starts_with(b"HEAD ");
     let record = ReqRecord {
@@ -810,8 +876,26 @@ fn register_engine(engine: &mut Engine, shared: &Arc<RunShared>) {
     });
     engine.register_fn(
         "set_state",
-        |e: &mut EngineHandle, key: &str, value: Dynamic| {
-            lock(&e.0.user_state).insert(key.into(), value);
+        |e: &mut EngineHandle, key: &str, value: Dynamic| -> Fallible<()> {
+            use std::sync::atomic::Ordering;
+            let cost = kage_hook::value_bytes(&value, "set_state")? + key.len();
+            let mut st = lock(&e.0.user_state);
+            let old = match st.get(key) {
+                Some(v) => kage_hook::value_bytes(v, "set_state").unwrap_or(0) + key.len(),
+                None if st.len() >= MAX_STATE_KEYS => {
+                    return Err(format!("set_state: more than {MAX_STATE_KEYS} keys").into());
+                }
+                None => 0,
+            };
+            // Shared by the run's engines: reserved atomically, only within the cap.
+            e.0.user_state_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |t| {
+                    let n = t.saturating_sub(old) + cost;
+                    (n <= MAX_STATE_BYTES).then_some(n)
+                })
+                .map_err(|_| format!("set_state: state past {} MiB", MAX_STATE_BYTES >> 20))?;
+            st.insert(key.into(), value);
+            Ok(())
         },
     );
     engine.register_get("user_state", |e: &mut EngineHandle| {
@@ -936,6 +1020,11 @@ fn register_values(engine: &mut Engine, extra: &[(String, Arc<str>)]) {
                 let (Ok(seed), Ok(count)) = (u64::try_from(seed), u64::try_from(count)) else {
                     return Err("bruteforce.generate: seed and count must be >= 0".into());
                 };
+                if count > MAX_GENERATE {
+                    return Err(
+                        format!("bruteforce.generate: count is at most {MAX_GENERATE}").into(),
+                    );
+                }
                 let (next, words) = bruteforce::generate(seed, count);
                 let mut map = Map::new();
                 map.insert("next".into(), Dynamic::from_int(next as i64));
@@ -1024,8 +1113,14 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
 
     let s = Arc::clone(shared);
     engine.register_fn("read_lines", move |path: &str| -> Fallible<LineReader> {
+        let slot = LinesSlot::take(&s.open_lines).ok_or_else(|| {
+            format!("read_lines: {MAX_OPEN_LINE_READERS} files already open in this run")
+        })?;
         let file = open(&s, path).map_err(|e| format!("read_lines: {path}: {e}"))?;
-        Ok(LineReader(Arc::new(Mutex::new(BufReader::new(file)))))
+        Ok(LineReader(Arc::new(OpenLines {
+            file: Mutex::new(BufReader::new(file)),
+            _slot: slot,
+        })))
     });
     let s = Arc::clone(shared);
     engine.register_fn("read_file", move |path: &str| -> Fallible<String> {

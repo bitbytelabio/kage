@@ -21,7 +21,11 @@ fn check(ex) {
             "Origin: " + sent + " → Access-Control-Allow-Origin: " + acao + (if cred_of(r) { " (credentials)" } else { "" }),
             "The server reflects any Origin. It lets any site read this endpoint's responses" + (if cred_of(r) { " with the victim's cookies" } else { "" }) + ".",
             "942", remediation));
-        return found;
+        // With credentials nothing worse remains; without, the null origin may still be
+        // trusted with them.
+        if cred_of(r) {
+            return found;
+        }
     }
     let rn = scan.probe(ex.id, "", "", #{set_header: ["Origin: null"]});
     if kg_header(rn, "access-control-allow-origin") == "null" {

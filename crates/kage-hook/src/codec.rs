@@ -126,42 +126,55 @@ pub(crate) fn register(engine: &mut Engine) {
         .register_fn(
             "text_encode",
             |data: Dynamic, charset: &str| -> Fallible<Blob> {
-                with_text(&data, "text_encode", |t| text_encode(t, charset))?
+                capped(with_text(&data, "text_encode", |t| {
+                    text_encode(t, charset)
+                })??)
             },
         )
         .register_fn(
             "text_decode",
             |data: Dynamic, charset: &str| -> Fallible<String> {
-                with_bytes(&data, "text_decode", |b| text_decode(b, charset))?
+                capped(with_bytes(&data, "text_decode", |b| {
+                    text_decode(b, charset)
+                })??)
             },
         );
+}
+
+/// `out` when it is at most `MAX_DATA_BYTES`: native results bypass Rhai's size checks, and a
+/// chain of growing conversions would otherwise double without bound.
+pub(crate) fn capped<T: AsRef<[u8]>>(out: T) -> Fallible<T> {
+    if out.as_ref().len() > MAX_DATA_BYTES {
+        return Err(too_large());
+    }
+    Ok(out)
 }
 
 /// Registers `name(data)` over the bytes of a string or BLOB.
 fn bytes_to_text(engine: &mut Engine, name: &'static str, f: fn(&[u8]) -> Fallible<String>) {
     engine.register_fn(name, move |data: Dynamic| -> Fallible<String> {
-        with_bytes(&data, name, f)?
+        capped(with_bytes(&data, name, f)??)
     });
 }
 
 /// Registers `name(data)` over the bytes of a string or BLOB.
 fn bytes_to_blob(engine: &mut Engine, name: &'static str, f: fn(&[u8]) -> Fallible<Blob>) {
     engine.register_fn(name, move |data: Dynamic| -> Fallible<Blob> {
-        with_bytes(&data, name, f)?
+        capped(with_bytes(&data, name, f)??)
     });
 }
 
 /// Registers `name(text)` over a string or a UTF-8 BLOB.
 fn text_to_text(engine: &mut Engine, name: &'static str, f: fn(&str) -> Fallible<String>) {
     engine.register_fn(name, move |data: Dynamic| -> Fallible<String> {
-        with_text(&data, name, f)?
+        capped(with_text(&data, name, f)??)
     });
 }
 
 /// Registers `name(text)` over a string or a UTF-8 BLOB.
 fn text_to_blob(engine: &mut Engine, name: &'static str, f: fn(&str) -> Fallible<Blob>) {
     engine.register_fn(name, move |data: Dynamic| -> Fallible<Blob> {
-        with_text(&data, name, f)?
+        capped(with_text(&data, name, f)??)
     });
 }
 

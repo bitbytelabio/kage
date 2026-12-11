@@ -338,6 +338,11 @@ enum Side {
     Any,
 }
 
+/// The `in` values [`Side::parse`] takes.
+pub(super) const SIDES: &[&str] = &["any", "req", "res", "resp"];
+/// The `scope` views.
+pub(super) const SCOPES: &[&str] = &["in", "out", "all"];
+
 impl Side {
     fn parse(a: &Args<'_>) -> Result<Self, CallError> {
         match a.str_or("in", "any").as_str() {
@@ -462,8 +467,9 @@ fn regex_scan(
     mut cursor: Option<String>,
     limit: usize,
 ) -> Result<(Vec<(ExchangeMeta, String)>, Option<String>, usize), CallError> {
-    let pairs = (!reveal && (!cx.exec || cx.s.reveal_never()) && !cx.s.reveal_always())
-        .then(|| cx.d.mask_pairs(&cx.s));
+    // Vault values are masked for every caller (scripts included) unless revealed; credential
+    // headers only for direct calls (see `regex_match`).
+    let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
     let mut found = Vec::new();
     let mut scanned = 0usize;
     loop {
@@ -491,23 +497,33 @@ fn regex_scan(
     }
 }
 
-/// Exchange IDs of `q` whose URL, heads or bodies match `re`, for `export.har --regex`.
+/// Exchange IDs of `q` whose URL, heads or bodies match `re`, for `export.har --regex`, and the
+/// cursor where the scan stopped when it did not reach the end (match or scan cap).
 pub(super) fn regex_ids(
     cx: &Cx,
     a: &Args<'_>,
     q: &PageQuery,
     re: &regex::Regex,
+    cursor: Option<String>,
     limit: usize,
-) -> Result<Vec<String>, CallError> {
+) -> Result<(Vec<String>, Option<String>), CallError> {
     let side = Side::parse(a)?;
     // HAR export is `Effect::Mutates` and exports full traffic, so match against raw traffic
     // unless the session enforces `vault.reveal=never`.
     let reveal = !cx.s.reveal_never();
-    let (found, _, _) = regex_scan(cx, q, re, side, reveal, None, limit)?;
-    Ok(found.into_iter().map(|(m, _)| m.id).collect())
+    let (found, next, _) = regex_scan(cx, q, re, side, reveal, cursor, limit)?;
+    Ok((found.into_iter().map(|(m, _)| m.id).collect(), next))
 }
 
 /// A regex page as `{items, meta: {scanned, matched, next}}`.
+/// A case-insensitive regex matching `text` literally.
+fn literal_regex(text: &str) -> Result<regex::Regex, CallError> {
+    regex::RegexBuilder::new(&regex::escape(text))
+        .case_insensitive(true)
+        .build()
+        .map_err(|e| CallError::usage(format!("text: {e}")))
+}
+
 fn regex_page(
     cx: &Cx,
     a: &Args<'_>,
@@ -517,6 +533,12 @@ fn regex_page(
 ) -> Result<Value, CallError> {
     let side = Side::parse(a)?;
     let reveal = a.bool("reveal")?;
+    // A text filter beside the regex would read the unredacted index.
+    if !reveal && (!q.body.is_empty() || !q.query.is_empty()) {
+        return Err(CallError::usage(
+            "text/body filters with regex read the unredacted index: put the text in the regex, or pass reveal",
+        ));
+    }
     if reveal && !cx.exec {
         super::vault::audit_reveal(cx, a.func);
     }
@@ -548,8 +570,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("method", "string", "exact method"),
                 ("status", "string", "200 or 2xx"),
                 ("path", "string", "URL template substring"),
-                ("text", "string", "id, URL, method, content type or body text (FTS)"),
-                ("body", "string", "body text (FTS, ≥ 3 chars)"),
+                ("text", "string", "URL, heads or body text (a scan of the newest rows; with reveal: id, URL, method, content type or body via the unredacted FTS index)"),
+                ("body", "string", "body text (≥ 3 chars; as text)"),
                 ("origin", "string", "proxy, repeater, intruder, authz, macro, import, api"),
                 ("tag", "string", "exact source tag (agent-<session>, profile-<name>)"),
                 ("since", "string", "unix seconds or an age like 10m"),
@@ -562,6 +584,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("exclude_probes", "bool", "hide intruder, authz, sequencer and scanner probes"),
                 ("reveal", "bool", "regex: search unredacted credential headers (audited)"),
             ])
+            .enum_values("in", SIDES)
+            .enum_values("scope", SCOPES)
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -570,6 +594,20 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let limit = usize::try_from(a.i64_or("limit", 20)?.clamp(1, 500)).unwrap_or(20);
                 if let Some(re) = regex_opt(&a)? {
                     return regex_page(&cx, &a, &q, &re, limit);
+                }
+                // Text filters read the unredacted index (see history.search): without `reveal`
+                // they scan the newest rows' view instead.
+                if (!q.body.is_empty() || !q.query.is_empty()) && !a.bool("reveal")? {
+                    if !q.body.is_empty() && !q.query.is_empty() {
+                        return Err(CallError::usage("pass text or body, not both (or reveal)"));
+                    }
+                    let lit = if q.body.is_empty() { &q.query } else { &q.body };
+                    let re = literal_regex(lit)?;
+                    let q = PageQuery { body: String::new(), query: String::new(), ..q };
+                    return regex_page(&cx, &a, &q, &re, limit);
+                }
+                if a.bool("reveal")? && (!q.body.is_empty() || !q.query.is_empty()) && !cx.exec {
+                    super::vault::audit_reveal(&cx, "history.ls");
                 }
                 let page = cx
                     .d
@@ -619,6 +657,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("proto", "path", "FileDescriptorSet (protoc --descriptor_set_out) for typed protobuf/grpc decode"),
                 ("message", "string", "fully-qualified message name for protobuf bodies (with proto)"),
             ])
+            .enum_values("part", &["req", "resp", "both", "request", "response"])
+            .enum_values("headers", &["all", "key", "none"])
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -664,7 +704,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         (None, Some(_)) => (0, GREP_BODY),
                         (None, None) => (0, max as u64),
                     };
-                    let body = cx.d.traffic.read_body(&h.id, side, decode, off, if len == 0 { max as u64 } else { len }).map_err(proxy_err)?;
+                    let body = read_body_masked(&cx, &h.id, side, decode, off, if len == 0 { max as u64 } else { len })?;
                     let head = match side {
                         BodySide::Req => parts.req_head.clone(),
                         BodySide::Resp => parts.resp_head.clone(),
@@ -686,7 +726,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         let schema = pool.as_ref().zip(type_name.as_deref());
                         let encoding = message_encoding(&head, &full.content_type);
                         if let Some((name, text)) = structured_view(&full.content_type, &full.data, complete, schema, encoding.as_deref()) {
-                            let text = format!("[view: {name}]\n{text}").into_bytes();
+                            // Masked whole before `range` pages it.
+                            let text = masked(&cx, format!("[view: {name}]\n{text}")).into_bytes();
                             let body_total = text.len() as u64;
                             let (body_offset, body) = view_window(text, range);
                             let pv = PartView {
@@ -744,7 +785,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.message", Effect::Reads)
-            .doc("One side of an exchange for scripts: head, headers [[name, value]], status, decoded body (≤ 1 MiB), body_total. Unredacted in scripts; credential headers redacted when called directly (CLI/MCP).")
+            .doc("One side of an exchange for scripts: head, headers [[name, value]], status, decoded body (≤ 1 MiB), body_total. Credential headers as recorded in scripts, redacted when called directly (CLI/MCP); vault values masked unless vault.reveal=always.")
             .arg("id", "string", "exchange id or handle")
             .opt_arg("part", "string", "req or resp (default resp)")
             .returns("Message"),
@@ -754,26 +795,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let h = ex_id(&a, "id")?;
                 let side = side_of(&a, &h)?;
                 let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
+                // Scripts get credential headers as recorded; vault values (and what scripts sent
+                // of them) stay masked everywhere unless the session reveals them: reading one
+                // back is a `vault.reveal`, audited.
                 let raw_script = cx.exec && !cx.s.reveal_never();
-                let head = message_head(
-                    match side {
-                        BodySide::Req => parts.req_head,
-                        BodySide::Resp => parts.resp_head,
-                    },
-                    raw_script,
+                let head = masked(
+                    &cx,
+                    message_head(
+                        match side {
+                            BodySide::Req => parts.req_head,
+                            BodySide::Resp => parts.resp_head,
+                        },
+                        raw_script,
+                    ),
                 );
                 let body = cx.d.traffic.read_body(&h.id, side, true, 0, MESSAGE_BODY).map_err(proxy_err)?;
-                let text = String::from_utf8_lossy(&body.data).into_owned();
-                let body_text = if raw_script {
-                    text
-                } else {
-                    let pairs = cx.d.mask_pairs(&cx.s);
-                    if cx.s.reveal_always() || pairs.is_empty() {
-                        masked(&cx, text)
-                    } else {
-                        crate::daemon::mask_text(&masked(&cx, text), &pairs)
-                    }
-                };
+                let body_text = masked(&cx, String::from_utf8_lossy(&body.data).into_owned());
                 Ok(json!({
                     "id": h.id,
                     "part": if side == BodySide::Req { "req" } else { "resp" },
@@ -791,7 +828,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.request", Effect::Reads)
-            .doc("An exchange's request as an editable Request {method, url, headers, body, parent} (Host is taken from the URL when sent). Unredacted in scripts; credential headers redacted when called directly (CLI/MCP).")
+            .doc("An exchange's request as an editable Request {method, url, headers, body, parent} (Host is taken from the URL when sent). Credential headers as recorded in scripts, redacted when called directly (CLI/MCP); a field holding a vault value is sent as recorded and reads back masked.")
             .arg("id", "string", "exchange id or handle")
             .returns("Request"),
         |cx: Cx, v| {
@@ -799,26 +836,23 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("history.request", &v);
                 let h = ex_id(&a, "id")?;
                 let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
+                // As `history.message`: credential headers raw for scripts. A field holding a
+                // vault value is a Secret for scripts (replayed as recorded, read masked) and
+                // masked text for direct calls.
                 let raw_script = cx.exec && !cx.s.reveal_never();
                 let headers: Vec<Value> = headers_of(&message_head(parts.req_head.clone(), raw_script))
                     .into_iter()
                     .filter(|h| !h[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case("host")))
+                    .map(|h| {
+                        let v = h[1].as_str().unwrap_or_default().to_owned();
+                        json!([h[0], script_text(&cx, v)])
+                    })
                     .collect();
                 let body = cx.d.traffic.read_body(&h.id, BodySide::Req, false, 0, 0).map_err(proxy_err)?;
-                let body_str = String::from_utf8_lossy(&body.data).into_owned();
-                let body_text = if raw_script {
-                    body_str
-                } else {
-                    let pairs = cx.d.mask_pairs(&cx.s);
-                    if cx.s.reveal_always() || pairs.is_empty() {
-                        masked(&cx, body_str)
-                    } else {
-                        crate::daemon::mask_text(&masked(&cx, body_str), &pairs)
-                    }
-                };
+                let body_text = script_text(&cx, String::from_utf8_lossy(&body.data).into_owned());
                 Ok(json!({
                     "method": parts.meta.method,
-                    "url": parts.meta.url,
+                    "url": script_text(&cx, parts.meta.url.clone()),
                     "headers": headers,
                     "body": body_text,
                     "parent": h.id,
@@ -847,15 +881,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     Some(r) => parse_range(&r).ok_or_else(|| CallError::usage("range must be A:B"))?,
                     None => h.range.unwrap_or((0, MESSAGE_BODY)),
                 };
-                let b = cx.d.traffic.read_body(&h.id, side, !a.bool("raw")?, off, if len == 0 { MESSAGE_BODY } else { len.min(GREP_BODY) }).map_err(proxy_err)?;
-                Ok(json!({"data": masked(&cx, String::from_utf8_lossy(&b.data).into_owned()), "offset": b.offset, "total": b.total, "binary": b.binary}))
+                let b = read_body_masked(&cx, &h.id, side, !a.bool("raw")?, off, if len == 0 { MESSAGE_BODY } else { len.min(GREP_BODY) })?;
+                Ok(json!({"data": String::from_utf8_lossy(&b.data), "offset": b.offset, "total": b.total, "binary": b.binary}))
             })
         },
     );
 
     r.register(
         FnDesc::new("history.search", Effect::Reads)
-            .doc("Full-text search (trigram FTS over URLs, heads and bodies) returning rows with a snippet around the first match. With `regex`, scans URLs, heads and decoded bodies instead (meta {scanned, matched, next}).")
+            .doc("Search URLs, heads and decoded bodies, newest first, returning rows with a snippet around the first match (meta {scanned, matched, next}; up to 5000 rows scanned per call). `text` is a case-insensitive literal, `regex` a Rust regex. Credentials are redacted for direct calls and vault values masked for everyone; `reveal` (audited) searches the unredacted full-text index instead (meta {total, next}).")
             .opt_arg("text", "string", "at least 3 characters (optional with regex)")
             .returns("Page")
             .opts(&[
@@ -868,6 +902,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("scope", "string", "in (default view), out or all"),
                 ("reveal", "bool", "search unredacted credential headers (audited)"),
             ])
+            .enum_values("in", SIDES)
+            .enum_values("scope", SCOPES)
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -893,28 +929,33 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     return regex_page(&cx, &a, &q, &re, limit);
                 }
                 let reveal = a.bool("reveal")?;
+                if !reveal {
+                    // The FTS index holds credentials and vault values unredacted: any use of it
+                    // (counts, cursors, how far a page reaches) answers a guess. Without `reveal`
+                    // a search scans the newest rows' view instead, as `regex` does (credentials
+                    // redacted for direct calls, vault values masked for everyone).
+                    let re = literal_regex(&text)?;
+                    let q = PageQuery { body: String::new(), ..q };
+                    return regex_page(&cx, &a, &q, &re, limit);
+                }
                 if reveal && !cx.exec {
                     super::vault::audit_reveal(&cx, "history.search");
                 }
-                let redact = !reveal && (!cx.exec || cx.s.reveal_never());
-                let pairs = (redact && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
-                let page = cx.d.traffic.list(&q, a.str("cursor").as_deref(), limit).map_err(proxy_err)?;
+                // `reveal` (audited; refused under vault.reveal=never): the index answers.
                 let where_ = a.str_or("in", "any");
+                let sides: &[BodySide] = match where_.as_str() {
+                    "req" => &[BodySide::Req],
+                    "resp" => &[BodySide::Resp],
+                    _ => &[BodySide::Resp, BodySide::Req],
+                };
+                let page = cx.d.traffic.list(&q, a.str("cursor").as_deref(), limit).map_err(proxy_err)?;
                 let mut items = Vec::with_capacity(page.rows.len());
                 for m in &page.rows {
                     let mut r = row(m);
                     let mut found = None;
-                    let sides: &[BodySide] = match where_.as_str() {
-                        "req" => &[BodySide::Req],
-                        "resp" => &[BodySide::Resp],
-                        _ => &[BodySide::Resp, BodySide::Req],
-                    };
                     for side in sides {
                         if let Ok(b) = cx.d.traffic.read_body(&m.id, *side, true, 0, MESSAGE_BODY)
-                            && let Some(s) = snippet(
-                                &mask_cow(&String::from_utf8_lossy(&b.data), pairs.as_deref()),
-                                &text,
-                            )
+                            && let Some(s) = snippet(&String::from_utf8_lossy(&b.data), &text)
                         {
                             found = Some((side, s));
                             break;
@@ -924,22 +965,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         && let Ok(p) = cx.d.traffic.exchange_parts(&m.id)
                     {
                         if where_ != "resp" {
-                            let req_h = if redact {
-                                kage_view::redact_head(&p.req_head)
-                            } else {
-                                p.req_head
-                            };
-                            found = snippet(&mask_cow(&req_h, pairs.as_deref()), &text)
-                                .map(|s| (&BodySide::Req, s));
+                            found = snippet(&p.req_head, &text).map(|s| (&BodySide::Req, s));
                         }
                         if found.is_none() && where_ != "req" {
-                            let resp_h = if redact {
-                                kage_view::redact_head(&p.resp_head)
-                            } else {
-                                p.resp_head
-                            };
-                            found = snippet(&mask_cow(&resp_h, pairs.as_deref()), &text)
-                                .map(|s| (&BodySide::Resp, s));
+                            found = snippet(&p.resp_head, &text).map(|s| (&BodySide::Resp, s));
                         }
                     }
                     if let Some((side, s)) = found {
@@ -1032,19 +1061,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 }
                 let out_dir = cx.d.paths.dir.join("out");
                 let owner_path = out_dir.join(format!("{}.owner", h.id));
-                match std::fs::read_to_string(&owner_path) {
-                    Ok(owner) => {
-                        let owner = owner.trim();
-                        let allowed = owner == cx.s.id
-                            || (!cx.s.ro && cx.d.sessions.is_ancestor(&cx.s.id, owner));
-                        if !allowed {
-                            return Err(CallError::not_found(format!("no output {}", h)));
-                        }
-                    }
-                    Err(_) if cx.s.ro => {
-                        return Err(CallError::not_found(format!("no output {}", h)));
-                    }
-                    Err(_) => {}
+                // The owner (first line) and its ancestors when it spilled; an unreadable owner
+                // file shows nothing.
+                let owners = std::fs::read_to_string(&owner_path)
+                    .map_err(|_| CallError::not_found(format!("no output {}", h)))?;
+                let mut lines = owners.lines().map(str::trim);
+                let owner = lines.next().unwrap_or_default();
+                let allowed = owner == cx.s.id
+                    || (!cx.s.ro
+                        && (lines.any(|p| p == cx.s.id)
+                            || cx.d.sessions.is_ancestor(&cx.s.id, owner)));
+                if !allowed {
+                    return Err(CallError::not_found(format!("no output {}", h)));
                 }
                 let path = out_dir.join(format!("{}.json", h.id));
                 let text = std::fs::read(&path).map_err(|_| CallError::not_found(format!("no output {}", h)))?;
@@ -1070,13 +1098,69 @@ fn message_head(head: String, exec: bool) -> String {
     }
 }
 
-/// Vault values this session sent, masked unless the session reveals them (`vault.reveal=always`).
+/// `text` with vault values (and values this session sent) masked, unless the session
+/// reveals them (`vault.reveal=always`). Scripts see history this way too, so a script cannot
+/// transform a vault value it was never given.
 fn masked(cx: &Cx, text: String) -> String {
     if cx.s.reveal_always() {
         text
     } else {
-        cx.s.mask(&text)
+        crate::daemon::mask_text(&text, &cx.d.mask_pairs(&cx.s))
     }
+}
+
+/// `text` for the caller: unchanged when it holds no vault value (or the session reveals
+/// them); else, for a script, a Secret that is sent as recorded and reads back masked, and
+/// for a direct call the masked text.
+fn script_text(cx: &Cx, text: String) -> Value {
+    if cx.s.reveal_always() {
+        return json!(text);
+    }
+    let m = crate::daemon::mask_text(&text, &cx.d.mask_pairs(&cx.s));
+    if m == text {
+        json!(text)
+    } else if cx.exec {
+        json!({"$secret": {"masked": m, "value": text, "ref": ""}})
+    } else {
+        json!(m)
+    }
+}
+
+/// [`Traffic::read_body`] of `len` bytes at `off` with vault values masked before the window
+/// is cut (see [`crate::daemon::mask_window`]), unless the session reveals them.
+fn read_body_masked(
+    cx: &Cx,
+    id: &str,
+    side: BodySide,
+    decode: bool,
+    off: u64,
+    len: u64,
+) -> Result<kage_proxy::BodyRead, CallError> {
+    if cx.s.reveal_always() {
+        return cx
+            .d
+            .traffic
+            .read_body(id, side, decode, off, len)
+            .map_err(proxy_err);
+    }
+    let pairs = cx.d.mask_pairs(&cx.s);
+    let margin = crate::daemon::mask_margin(&pairs) as u64;
+    let ext_off = off.saturating_sub(margin);
+    let mut ext =
+        cx.d.traffic
+            .read_body(
+                id,
+                side,
+                decode,
+                ext_off,
+                len.saturating_add(off - ext_off).saturating_add(margin),
+            )
+            .map_err(proxy_err)?;
+    let lo = usize::try_from(off.saturating_sub(ext.offset)).unwrap_or(usize::MAX);
+    let hi = lo.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+    ext.data = crate::daemon::mask_window(&ext.data, lo, hi, &pairs);
+    ext.offset = ext.offset.saturating_add(lo as u64).min(ext.total.max(off));
+    Ok(ext)
 }
 
 /// The `range` window of a decoded view's text: `(offset, bytes)`; `len == 0` means to the end.

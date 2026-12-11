@@ -396,8 +396,9 @@ pub(crate) fn register(engine: &mut Engine) {
         .register_fn(
             "protobuf_encode_raw",
             |message: rhai::Map| -> Fallible<Blob> {
-                let v = dynamic_to_json(&Dynamic::from_map(message), 0)?;
-                encode(&v).map_err(|e| format!("protobuf_encode_raw: {e}").into())
+                let mut budget = crate::engine::MAX_DATA_BYTES;
+                let v = dynamic_to_json(&Dynamic::from_map(message), 0, &mut budget)?;
+                crate::codec::capped(encode(&v).map_err(|e| format!("protobuf_encode_raw: {e}"))?)
             },
         );
 }
@@ -425,9 +426,19 @@ fn json_to_dynamic(v: Value) -> Dynamic {
     }
 }
 
-/// A script value in the codec's grammar; a BLOB becomes `{"$bytes": …}`.
-fn dynamic_to_json(v: &Dynamic, depth: usize) -> Fallible<Value> {
+/// A script value in the codec's grammar; a BLOB becomes `{"$bytes": …}`. `budget` bounds
+/// the bytes of strings and BLOBs taken (a shared string counts each time it appears).
+fn dynamic_to_json(v: &Dynamic, depth: usize, budget: &mut usize) -> Fallible<Value> {
     const F: &str = "protobuf_encode_raw";
+    fn spend(budget: &mut usize, n: usize) -> Fallible<()> {
+        *budget = budget.checked_sub(n).ok_or_else(|| {
+            format!(
+                "{F}: message exceeds {} bytes",
+                crate::engine::MAX_DATA_BYTES
+            )
+        })?;
+        Ok(())
+    }
     // Bounds the recursion only; `encode` enforces the message depth. Each message level may
     // add a map and a repeated-field array, and a typed value one more map, so decoder output
     // always fits.
@@ -454,22 +465,26 @@ fn dynamic_to_json(v: &Dynamic, depth: usize) -> Fallible<Value> {
         return Ok(c.to_string().into());
     }
     if let Some(s) = v.read_lock::<ImmutableString>() {
+        spend(budget, s.len())?;
         return Ok(s.as_str().into());
     }
     if let Some(b) = v.read_lock::<Blob>() {
+        spend(budget, b.len())?;
         return Ok(serde_json::json!({ "$bytes": STANDARD.encode(&*b) }));
     }
     if let Some(items) = v.read_lock::<Array>() {
+        spend(budget, items.len())?;
         return items
             .iter()
-            .map(|item| dynamic_to_json(item, depth + 1))
+            .map(|item| dynamic_to_json(item, depth + 1, budget))
             .collect::<Fallible<Vec<_>>>()
             .map(Value::Array);
     }
     if let Some(m) = v.read_lock::<rhai::Map>() {
+        spend(budget, m.len())?;
         let mut o = Map::new();
         for (k, item) in m.iter() {
-            o.insert(k.to_string(), dynamic_to_json(item, depth + 1)?);
+            o.insert(k.to_string(), dynamic_to_json(item, depth + 1, budget)?);
         }
         return Ok(Value::Object(o));
     }

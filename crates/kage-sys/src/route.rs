@@ -55,10 +55,16 @@ pub fn default_ipv4_ifindex_excluding(exclude_iface: Option<&str>) -> io::Result
             }
         }
     }
-    // Fallback: first UP, RUNNING, non-loopback, non-utun interface with an IPv4 address.
+    // Fallback: first UP, RUNNING, physical-looking interface with a routable IPv4 address
+    // (not a tunnel, loopback, bridge, AirDrop/peer-to-peer or Apple internal link).
     for ifa in &ifaces {
         let name = ifa.interface_name.as_str();
-        if name.starts_with("utun") || name.starts_with("lo") {
+        if [
+            "utun", "lo", "bridge", "awdl", "llw", "anpi", "ap", "gif", "stf", "ipsec", "vmenet",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+        {
             continue;
         }
         let flags = ifa.flags;
@@ -69,7 +75,9 @@ pub fn default_ipv4_ifindex_excluding(exclude_iface: Option<&str>) -> io::Result
             .address
             .as_ref()
             .and_then(|a| a.as_sockaddr_in())
-            .is_some_and(|a| !a.ip().is_loopback() && !a.ip().is_unspecified());
+            .is_some_and(|a| {
+                !a.ip().is_loopback() && !a.ip().is_unspecified() && !a.ip().is_link_local()
+            });
         if active
             && has_v4
             && let Some(idx) = ifindex_of(name)
@@ -81,6 +89,26 @@ pub fn default_ipv4_ifindex_excluding(exclude_iface: Option<&str>) -> io::Result
         io::ErrorKind::NotFound,
         "no active IPv4 outbound interface found",
     ))
+}
+
+/// Whether interface `idx` is still up and running with a routable IPv4 address (the one an
+/// earlier lookup chose can stay chosen).
+#[must_use]
+pub fn ifindex_usable(idx: NonZeroU32) -> bool {
+    let Ok(ifaces) = nix::ifaddrs::getifaddrs() else {
+        return false;
+    };
+    ifaces.into_iter().any(|ifa| {
+        let flags = ifa.flags;
+        nix::net::if_::if_nametoindex(ifa.interface_name.as_str()).ok() == Some(idx.get())
+            && flags.contains(nix::net::if_::InterfaceFlags::IFF_UP)
+            && flags.contains(nix::net::if_::InterfaceFlags::IFF_RUNNING)
+            && ifa
+                .address
+                .as_ref()
+                .and_then(|a| a.as_sockaddr_in())
+                .is_some_and(|a| !a.ip().is_loopback() && !a.ip().is_unspecified())
+    })
 }
 
 /// Binds an IPv4 socket's traffic to interface `idx` (`IP_BOUND_IF`).

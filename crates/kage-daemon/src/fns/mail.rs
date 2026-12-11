@@ -323,7 +323,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("mail.new", Effect::Mutates)
             .doc("A test mailbox: fumi (`k-<random>@<fumi.domain>`, needs secret fumi.token) or oast (Interactsh SMTP on a probe domain). Linked to an account when given. `{{mail:BOX}}` expands to its address.")
             .returns("map")
-            .opts(&[("provider", "string", "fumi or oast (default: fumi when a token is set, else oast)"), ("label", "string", "label"), ("account", "string", "account to link")]),
+            .opts(&[("provider", "string", "fumi or oast (default: fumi when a token is set, else oast)"), ("label", "string", "label"), ("account", "string", "account to link")])
+            .enum_values("provider", &["fumi", "oast"]),
         |cx: Cx, v| async move {
             let a = Args::new("mail.new", &v);
             let d = Arc::clone(&cx.d);
@@ -338,6 +339,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     (format!("{local}@{}", cx.d.config.get().fumi.domain), String::new())
                 }
                 "oast" => {
+                    super::http::spend_async(&cx, 1).await?;
                     let t = super::expand::token(&cx).await;
                     let (nonce, domain) = cx.d.oast.probe(&cx, &a.str_or("label", ""), "mail", t).await?;
                     (format!("{local}@{domain}"), nonce)
@@ -403,6 +405,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let cached = a.bool("cached")?;
             if a.bool("all")? {
                 if !cached && !cx.s.ro {
+                    super::http::spend_async(&cx, 1).await?;
                     let _ = fetch_fumi(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await;
                 }
                 return Ok(json!({"items": messages(&cx.d, "all", a.i64_or("after", 0)?, limit)?}));
@@ -412,6 +415,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 Some(b) => {
                     let (id, _) = box_of(&b)?;
                     if !cached && !cx.s.ro {
+                        super::http::spend_async(&cx, 1).await?;
                         let _ = poll_box(&cx, &id).await;
                     }
                     Ok(json!({"items": messages(&cx.d, &id, a.i64_or("after", 0)?, limit)?}))
@@ -481,6 +485,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             } else {
                 Instant::now() + Duration::from_secs(u64::try_from(a.i64_or("timeout", 50)?.clamp(0, 55)).unwrap_or(50))
             };
+            // One wait call (however many polls) is one request of the session's budget.
+            if !cached && !cx.s.ro {
+                super::http::spend_async(&cx, 1).await?;
+            }
             loop {
                 if !cached && !cx.s.ro {
                     let _ = poll_box(&cx, &id).await;

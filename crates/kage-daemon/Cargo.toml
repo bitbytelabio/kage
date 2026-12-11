@@ -50,6 +50,7 @@ kage-view = { workspace = true }
 md-5 = { workspace = true }
 libc = { workspace = true }
 memchr = { workspace = true }
+futures-util = { workspace = true }
 nix = { workspace = true, features = ["signal", "process", "user"] }
 regex = { workspace = true }
 rmpv = { workspace = true }

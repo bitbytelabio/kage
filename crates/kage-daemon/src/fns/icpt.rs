@@ -424,7 +424,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if !a.bool("reveal")? {
                 head = redact_head(&head);
             } else if !cx.exec {
-                super::vault::audit_reveal(&cx, &Handle::new(Kind::Intercept, i.id.to_string()).to_string());
+                let (cx3, obj) = (cx.clone(), Handle::new(Kind::Intercept, i.id.to_string()).to_string());
+                tokio::task::spawn_blocking(move || super::vault::audit_reveal(&cx3, &obj))
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))?;
             }
             let body: String = if i.body_base64 { format!("[base64 body, {} chars]", i.body.len()) } else { i.body.chars().take(8192).collect() };
             let kind = match i.phase {
@@ -438,6 +441,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("icpt.fwd", Effect::Sends)
+            .takes_secrets()
             .doc("Forwards a held item, optionally edited: method, url (requests), status (responses), headers (replaces all, [[name, value]]), body. A WebSocket message takes body (body_base64 for binary) only. Placeholders expand.")
             .arg("id", "string", "item id or handle")
             .returns("map")
@@ -445,7 +449,6 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("icpt.fwd", &v);
             let i = find(&cx, &a)?;
-            super::http::spend(&cx, 1)?;
             if i.phase == InterceptPhase::Ws && ["method", "url", "status", "headers"].iter().any(|k| a.get(k).is_some()) {
                 return Err(CallError::usage("a WebSocket message takes a body edit only"));
             }
@@ -512,6 +515,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if let Some(u) = &url {
                     crate::egress::check(&cx, u).await?;
                 }
+                // A request goes where its Host says too: an edited Host is checked like a URL.
+                if i.phase == InterceptPhase::Request
+                    && let Some(hs) = &headers
+                    && crate::egress::enforced(&cx.d, &cx.s)
+                {
+                    let target = url.as_deref().unwrap_or(&i.url);
+                    let parsed = url::Url::parse(target)
+                        .map_err(|e| CallError::usage(format!("url: {e}")))?;
+                    let pq = match parsed.query() {
+                        Some(q) => format!("{}?{q}", parsed.path()),
+                        None => parsed.path().to_owned(),
+                    };
+                    for (k, v) in hs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("host")) {
+                        let v = v.trim();
+                        if !crate::egress::authority_syntax_ok(v) {
+                            return Err(CallError::usage(format!("{k}: {v:?} is not host[:port]")));
+                        }
+                        crate::egress::check(&cx, &format!("{}://{v}{pq}", parsed.scheme())).await?;
+                    }
+                }
                 Some(InterceptEdit {
                     method,
                     url,
@@ -523,6 +546,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             } else {
                 None
             };
+            // Spent once the edit is known to be valid and allowed (off the async workers).
+            let cx3 = cx.clone();
+            tokio::task::spawn_blocking(move || super::http::spend(&cx3, 1))
+                .await
+                .map_err(|e| CallError::runtime(e.to_string()))??;
             cx.d.traffic.intercept().forward(i.id, edit).map_err(|e| CallError::usage(e.to_string()))?;
             Ok(json!({"forwarded": i.id, "edited": edited}))
         },

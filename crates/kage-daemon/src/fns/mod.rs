@@ -47,15 +47,35 @@ const REVEALS: &[&str] = &[
     "vault.reveal",
     "passkey.export",
     "pack.export",
+    // Recorded credentials and bodies, unredacted, in a file or a replayable snippet.
+    "export.har",
+    "export.snippet",
+    // Un-masks recorded traffic holding what scripts derived from secrets.
+    "secret.forget_derived",
 ];
 
 /// Whether calling `fn_name` with `args` reveals vault or credential plaintext.
 pub(crate) fn is_reveal(fn_name: &str, args: &Value) -> bool {
     let a = Args::new(fn_name, args);
-    REVEALS.contains(&fn_name) || a.flag("reveal") || a.flag("include_secrets")
+    REVEALS.contains(&fn_name)
+        || a.flag("reveal")
+        || a.flag("include_secrets")
+        || (fn_name == "seq.analyze" && seq::reads_traffic(args))
 }
 
 /// Session policy guard checked before every registry call (RPC, `exec`, `job.start script`).
+/// A paused job's sends wait for it to resume (or fail when it is cancelled), whichever
+/// function sends: `http.send` and the rest alike.
+pub(crate) fn call_gate() -> kage_script::registry::CallGate<Cx> {
+    std::sync::Arc::new(|cx: &Cx, effect: Effect| {
+        if effect != Effect::Sends {
+            return None;
+        }
+        let j = cx.job.as_ref().filter(|j| j.is_paused())?.clone();
+        Some(Box::pin(async move { j.gate().await }))
+    })
+}
+
 pub(crate) fn call_guard() -> CallGuard<Cx> {
     std::sync::Arc::new(|cx: &Cx, desc: &FnDesc, args: &Value| {
         let effect = desc.effect_of(args);

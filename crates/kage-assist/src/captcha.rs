@@ -33,15 +33,20 @@ pub struct Solved {
 pub struct TwoCaptcha {
     key: String,
     base: String,
-    http: reqwest::Client,
+    /// `Err` when the client could not be built: every call fails (never a default client,
+    /// which would follow redirects and ignore the pinned addresses).
+    http: Result<reqwest::Client, String>,
     /// Wait between two `getTaskResult` calls.
     pub poll: Duration,
     /// Longest wait for one task.
     pub deadline: Duration,
 }
 
+/// Most bytes read from one 2Captcha answer.
+const MAX_CAPTCHA_BODY: usize = 1 << 20;
+
 /// The 2Captcha HTTP client; with `pin`, `host` resolves only to those addresses.
-fn captcha_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> reqwest::Client {
+fn captcha_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -49,7 +54,7 @@ fn captcha_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> reqwest::Client
     if let Some((host, addrs)) = pin {
         b = b.resolve_to_addrs(host, addrs);
     }
-    b.build().unwrap_or_default()
+    b.build().map_err(|e| format!("HTTP client: {e}"))
 }
 
 impl TwoCaptcha {
@@ -72,21 +77,29 @@ impl TwoCaptcha {
     }
 
     async fn call(&self, method: &str, body: Value) -> Result<Value, SolveError> {
-        let resp = self
+        let http = self
             .http
+            .as_ref()
+            .map_err(|e| SolveError::Http(e.clone()))?;
+        let mut resp = http
             .post(format!("{}/{method}", self.base))
             .json(&body)
             .send()
             .await
             .map_err(|e| SolveError::Http(e.without_url().to_string()))?;
-        let text = resp
-            .text()
+        // Read up to the cap: a larger answer is refused before it is buffered whole.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| SolveError::Http(e.without_url().to_string()))?;
-        if text.len() > 1 << 20 {
-            return Err(SolveError::Http("response exceeded 1 MiB".to_owned()));
+            .map_err(|e| SolveError::Http(e.without_url().to_string()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_CAPTCHA_BODY {
+                return Err(SolveError::Http("response exceeded 1 MiB".to_owned()));
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        let reply: Value = serde_json::from_str(&text)
+        let reply: Value = serde_json::from_slice(&bytes)
             .map_err(|e| SolveError::Http(format!("response JSON: {e}")))?;
         if reply.get("errorId").and_then(Value::as_i64).unwrap_or(0) != 0 {
             let f = |k: &str, d: &str| reply.get(k).and_then(Value::as_str).unwrap_or(d).to_owned();

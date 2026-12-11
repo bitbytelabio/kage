@@ -46,8 +46,11 @@ fn object(v: Value) -> Arc<JsonObject> {
     }
 }
 
+/// A closed argument object: a misspelled argument is refused by the client, not ignored.
 fn schema(props: Value, req: &[&str]) -> Arc<JsonObject> {
-    object(json!({"type": "object", "properties": props, "required": req}))
+    object(
+        json!({"type": "object", "properties": props, "required": req, "additionalProperties": false}),
+    )
 }
 
 fn generic(
@@ -70,7 +73,7 @@ fn generic_tools() -> Vec<Tool> {
             "Open session",
             "Open a kage session (a lease with its own traffic tag, scope view and persistent exec state). Returns its handle; pass it as `session` to other tools.",
             schema(
-                json!({"name": {"type": "string"}, "parent": {"type": "string", "description": "parent session handle"}, "ro": {"type": "boolean", "description": "read-only session"}}),
+                json!({"name": {"type": "string"}, "parent": {"type": "string", "description": "parent session handle (one this client opened)"}, "ro": {"type": "boolean", "description": "read-only session"}, "session": {"type": "string", "description": "reuse a session this client opened"}}),
                 &[],
             ),
             hints("Open session")
@@ -83,7 +86,7 @@ fn generic_tools() -> Vec<Tool> {
             "session_list",
             "List sessions",
             "Live sessions.",
-            schema(json!({}), &[]),
+            schema(json!({"session": {"type": "string"}}), &[]),
             hints("List sessions").read_only(true).idempotent(true),
         ),
         generic(
@@ -305,7 +308,7 @@ pub(super) fn effect_of(func: &str, args: &Value) -> Option<Effect> {
 fn typed_call(sh: &Inner, d: &FnDesc, a: &Value) -> (String, Value, Option<String>) {
     let own_session = d.declares("session");
     let session = match a["session"].as_str() {
-        Some(s) if !own_session => s.to_owned(),
+        Some(s) if !own_session => sh.canonical_session(s),
         _ => sh.key.clone(),
     };
     let mut args = if a.is_object() { a.clone() } else { json!({}) };
@@ -328,23 +331,33 @@ fn as_session(sh: &Inner, session: &str, what: String) -> String {
     }
 }
 
-/// Raises a read call's effect to `Mutates` when targeting another client's session.
+/// A call acting as a session this client did not open runs with that session's budget,
+/// scope and reveal settings: it counts as sending and is always asked (see `approve::gate`).
 fn session_effect(sh: &Inner, session: &str, effect: Effect) -> Effect {
     if sh.owns_session(session) {
         effect
     } else {
-        effect.max(Effect::Mutates)
+        Effect::Sends
     }
 }
 
-/// What a call needs approved: its prompt text and effect; `None` for tools that only read.
-fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect)> {
+/// What a call needs approved: its prompt text, effect, and whether it acts as another
+/// client's session; `None` for tools that only read their own session.
+fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect, bool)> {
     if let Some(d) = sh.typed.get(name) {
         let (session, args, _) = typed_call(sh, d, a);
         let eff = session_effect(sh, &session, d.effect_of(&args));
-        return Some((as_session(sh, &session, call_summary(&d.name, &args)), eff));
+        let cross = !sh.owns_session(&session);
+        return Some((
+            as_session(sh, &session, call_summary(&d.name, &args)),
+            eff,
+            cross,
+        ));
     }
-    let session = a["session"].as_str().unwrap_or(&sh.key);
+    let session = &a["session"]
+        .as_str()
+        .map_or_else(|| sh.key.clone(), |s| sh.canonical_session(s));
+    let cross = !sh.owns_session(session);
     match name {
         "call" => {
             let func = a["func"].as_str().unwrap_or_default();
@@ -355,7 +368,11 @@ fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect)> {
             };
             // A function this build does not know (a newer daemon) counts as sending.
             let eff = session_effect(sh, session, effect_of(func, &args).unwrap_or(Effect::Sends));
-            Some((as_session(sh, session, call_summary(func, &args)), eff))
+            Some((
+                as_session(sh, session, call_summary(func, &args)),
+                eff,
+                cross,
+            ))
         }
         // A script may do anything its session may: it counts as sending.
         "exec" => Some((
@@ -368,19 +385,20 @@ fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect)> {
                 ),
             ),
             Effect::Sends,
+            cross,
         )),
-        "session_open" => Some((call_summary("session_open", a), Effect::Mutates)),
+        // Opens a child of this client's session (or of a session it opened).
+        "session_open" => Some((call_summary("session_open", a), Effect::Mutates, false)),
         // Closing forwards the intercept items the session holds, like icpt.fwd.
         "session_close" => Some((
-            format!(
-                "session_close {} (forwards the intercept items it holds)",
-                a["session"].as_str().unwrap_or(&sh.key)
-            ),
+            format!("session_close {session} (forwards the intercept items it holds)"),
             Effect::Sends,
+            cross,
         )),
-        "session_list" if !sh.owns_session(session) => Some((
+        "session_list" if cross => Some((
             as_session(sh, session, "session_list".to_owned()),
-            Effect::Mutates,
+            Effect::Sends,
+            true,
         )),
         _ => None,
     }
@@ -395,8 +413,8 @@ pub(super) async fn call(
     let sh = &s.0;
     let name = request.name.to_string();
     let a = Value::Object(request.arguments.clone().unwrap_or_default());
-    if let Some((what, effect)) = approval_of(sh, &name, &a) {
-        match approve::gate(sh, &request, ctx, &what, effect).await {
+    if let Some((what, effect, cross)) = approval_of(sh, &name, &a) {
+        match approve::gate(sh, &request, ctx, &what, effect, cross).await {
             Gate::Go => {}
             Gate::Refuse(why) => return text(why, true).into(),
             Gate::Ask(r) => return CallToolResponse::InputRequired(r),
@@ -433,7 +451,7 @@ async fn run(
 ) -> Result<CallToolResult, RpcError> {
     let session = a["session"]
         .as_str()
-        .map_or_else(|| sh.key.clone(), str::to_owned);
+        .map_or_else(|| sh.key.clone(), |s| sh.canonical_session(s));
     if let Some(d) = sh.typed.get(name) {
         let (session, args, idem) = typed_call(sh, d, a);
         return Ok(value(
@@ -458,14 +476,49 @@ async fn run(
             Ok(text(kage_daemon::reference(q, limit), false))
         }
         "session_open" => {
-            let mut c = connect(&sh.data, session.clone(), true).await?;
+            // Only sessions this client opened can be reused or parented: adopting another
+            // client's session would escape this client's budget, scope and reveal rules.
+            let not_owned = |what: &str, s: &str| {
+                RpcError::new(
+                    "denied",
+                    format!("{what} {s:?} was not opened by this MCP client"),
+                    kage_rpc::exit::USAGE,
+                )
+                .with_hint("pass `session` on each call instead (every such call is approved)")
+            };
+            if !sh.owns_session(&session) {
+                return Err(not_owned("session", &session));
+            }
             let name = a["name"].as_str().unwrap_or_default().to_owned();
-            let parent = a["parent"].as_str().unwrap_or_default().to_owned();
             let ro = a["ro"].as_bool().unwrap_or(false) || crate::client::read_only();
-            let explicit = !name.is_empty() || !parent.is_empty() || ro;
+            let parent = match a["parent"].as_str().filter(|p| !p.trim().is_empty()) {
+                Some(p) if !sh.owns_session(p) => return Err(not_owned("parent", p)),
+                Some(p) => Some(sh.canonical_session(p)),
+                None => None,
+            };
+            let explicit = !name.is_empty() || parent.is_some() || ro;
+            let mut c = connect(&sh.data, session.clone(), true).await?;
+            // By default a new session is a child of the one this call runs as, opened first
+            // when this is the client's first call (read-only: the view `connect` opened).
+            let parent = match parent {
+                Some(p) => p,
+                None if !explicit => String::new(),
+                None if crate::client::read_only() => c.session.clone(),
+                None => {
+                    c.open_session(OpenSessionReq {
+                        key: session.clone(),
+                        reuse: true,
+                        ..OpenSessionReq::default()
+                    })
+                    .await?
+                    .handle
+                }
+            };
             let s = c
                 .open_session(OpenSessionReq {
                     key: if explicit { String::new() } else { session },
+                    // A new session is always a child: it inherits the parent's settings and
+                    // spends from its budget.
                     parent,
                     name,
                     ro,
@@ -494,13 +547,19 @@ async fn run(
                     true,
                 ));
             }
+            check_session_override(sh, &session).await?;
             let mut c = connect(&sh.data, session.clone(), true).await?;
             let r = c
                 .api
-                .close_session(SessionRef { session })
+                .close_session(SessionRef {
+                    session: session.clone(),
+                })
                 .await
                 .map_err(|s| RpcError::from_status(&s))?
                 .into_inner();
+            if r.closed && session != sh.key {
+                sh.forget_owned_session(&session);
+            }
             Ok(text(json!({"closed": r.closed}).to_string(), !r.closed))
         }
         "call" => {
@@ -590,20 +649,40 @@ mod tests {
     #[test]
     fn session_tools_ask_first() {
         let sh = Inner::for_tests(super::super::Policy::Mutates);
-        let effect = |name: &str, a: Value| approval_of(&sh, name, &a).map(|(_, e)| e);
+        let effect = |name: &str, a: Value| approval_of(&sh, name, &a).map(|(_, e, _)| e);
         assert_eq!(
             effect("session_open", json!({"name": "sub"})),
             Some(Effect::Mutates)
         );
         assert_eq!(effect("session_close", json!({})), Some(Effect::Sends));
         assert_eq!(effect("session_list", json!({})), None);
-        let (what, _) = approval_of(
+        let (what, eff, cross) = approval_of(
             &sh,
             "call",
             &json!({"func": "history.ls", "session": "kage://s/other"}),
         )
         .expect("call");
         assert!(what.contains("kage://s/other"), "{what}");
+        assert_eq!(
+            (eff, cross),
+            (Effect::Sends, true),
+            "another session's read is asked"
+        );
+        let (_, eff, cross) =
+            approval_of(&sh, "call", &json!({"func": "history.ls"})).expect("call");
+        assert_eq!((eff, cross), (Effect::Reads, false));
+        assert_eq!(
+            approval_of(&sh, "session_close", &json!({"session": "kage://s/other"}))
+                .map(|(_, _, c)| c),
+            Some(true)
+        );
+        sh.record_owned_session("kage://s/ab12", "ab12");
+        assert!(sh.owns_session("ab12"));
+        // A bare id reaches the daemon as the handle: closed, it is refused, not recreated.
+        assert_eq!(sh.canonical_session("ab12"), "kage://s/ab12");
+        assert_eq!(sh.canonical_session("zz99"), "zz99");
+        sh.forget_owned_session("kage://s/ab12");
+        assert!(!sh.owns_session("ab12") && !sh.owns_session("kage://s/ab12"));
     }
 
     #[test]

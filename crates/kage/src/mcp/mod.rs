@@ -90,25 +90,59 @@ struct Inner {
 
 impl Inner {
     fn owns_session(&self, s: &str) -> bool {
+        let s = self.canonical_session(s);
         s == self.key
             || self
                 .owned_sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(s)
+                .contains(&s)
     }
 
-    fn record_owned_session(&self, handle: &str, id: &str) {
+    /// `s` as the daemon must see it: an owned session's bare id becomes its handle, so a
+    /// closed one is refused instead of reopened as a new unparented session.
+    fn canonical_session(&self, s: &str) -> String {
+        let s = s.trim();
+        if s.contains("://") || s.starts_with("mcp:") {
+            return s.to_owned();
+        }
+        let handle = format!("kage://s/{s}");
+        if self
+            .owned_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&handle)
+        {
+            handle
+        } else {
+            s.to_owned()
+        }
+    }
+
+    /// Forgets a closed session: a later call naming it must not reopen it as owned.
+    fn forget_owned_session(&self, r: &str) {
+        let r = r.trim();
+        let id = r.strip_prefix("kage://s/").unwrap_or(r);
         let mut owned = self
             .owned_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !handle.is_empty() {
-            owned.insert(handle.to_owned());
-        }
-        if !id.is_empty() {
-            owned.insert(id.to_owned());
-        }
+        owned.remove(r);
+        owned.remove(id);
+        owned.remove(&format!("kage://s/{id}"));
+    }
+
+    /// Remembers a session this client opened, by handle (its bare id resolves to it).
+    fn record_owned_session(&self, handle: &str, id: &str) {
+        let key = if handle.is_empty() {
+            format!("kage://s/{id}")
+        } else {
+            handle.to_owned()
+        };
+        self.owned_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
     }
 }
 

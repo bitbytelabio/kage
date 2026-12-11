@@ -70,6 +70,12 @@ pub struct StartOptions {
 }
 
 impl Engine {
+    /// Uses the installed engine as is: no download or update check from now on (until an
+    /// explicit [`Self::install`]). Fails when no engine is installed.
+    pub fn use_installed(&self) -> Result<()> {
+        self.sdk.runtime.use_installed().map_err(engine_err)
+    }
+
     /// Profiles live under `profiles_dir`; the engine cache is per user.
     pub fn new(profiles_dir: PathBuf, provider: &str) -> Result<Self> {
         let sdk = ShardX::new(ShardXOptions {
@@ -243,19 +249,16 @@ impl Running {
     }
 
     /// Page targets: `(target id, url)`.
-    pub async fn pages(&self) -> Result<Vec<(String, String)>> {
+    /// Page targets as `(target id, url, browserContextId)`.
+    pub async fn pages(&self) -> Result<Vec<(String, String, String)>> {
         let r = self.call(None, "Target.getTargets", json!({})).await?;
+        let s = |t: &Value, k: &str| t[k].as_str().unwrap_or_default().to_owned();
         Ok(r["targetInfos"]
             .as_array()
             .map(|ts| {
                 ts.iter()
                     .filter(|t| t["type"] == "page")
-                    .map(|t| {
-                        (
-                            t["targetId"].as_str().unwrap_or_default().to_owned(),
-                            t["url"].as_str().unwrap_or_default().to_owned(),
-                        )
-                    })
+                    .map(|t| (s(t, "targetId"), s(t, "url"), s(t, "browserContextId")))
                     .collect()
             })
             .unwrap_or_default())
@@ -295,7 +298,7 @@ impl Running {
             self.drop_target(&t).await;
         }
         let target = match self.pages().await?.into_iter().next() {
-            Some((t, _)) => t,
+            Some((t, _, _)) => t,
             None => self
                 .call(None, "Target.createTarget", json!({"url": "about:blank"}))
                 .await?["targetId"]
@@ -347,7 +350,8 @@ impl Running {
         }
         let (start, p0) = (tokio::time::Instant::now(), paused());
         let loaded = loop {
-            let deadline = start + wait + paused().saturating_sub(p0);
+            let deadline = (start + wait + paused().saturating_sub(p0))
+                .max(tokio::time::Instant::now() + cdp::PAUSED_POLL);
             match tokio::time::timeout_at(deadline, ev.recv()).await {
                 Ok(Ok(e))
                     if e.method == "Page.loadEventFired"

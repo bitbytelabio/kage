@@ -120,10 +120,7 @@ impl Traffic {
         let only = HostList::parse(intercept_only)?;
         let mut g = self.net.write().unwrap_or_else(|e| e.into_inner());
         g.passthrough = pass;
-        let has_only = only.is_some();
         g.intercept_only = only;
-        drop(g);
-        self.proxy.set_has_intercept_only(has_only);
         Ok(())
     }
 
@@ -151,6 +148,17 @@ impl Traffic {
         self.upstream_for_any(&[target])
     }
 
+    /// Whether any per-host upstream route is set (a tunnel to an IP may then need its TLS
+    /// name before dialing).
+    pub(crate) fn has_routes(&self) -> bool {
+        !self
+            .net
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .routes
+            .is_empty()
+    }
+
     /// Like [`Self::upstream_for`], checking explicit routes against each name in `targets` in
     /// order (e.g. TLS SNI first, then dialed IP) before falling back to the global upstream.
     pub(crate) fn upstream_for_any(&self, targets: &[&str]) -> Option<url::Url> {
@@ -176,6 +184,47 @@ impl Traffic {
     /// The upstream TLS policy in force (for direct sends that should match the proxy).
     pub fn upstream_tls(&self) -> Arc<kage_engine::UpstreamTlsPolicy> {
         self.proxy.upstream_tls()
+    }
+
+    /// A listener's direct dialer, chosen at each dial: while a macOS `--tun` device runs, its
+    /// interface-bound dialer (a dial must not route back into the device), else a plain one.
+    pub(crate) fn direct_dialer(self: &Arc<Self>) -> crate::net::DialFn {
+        #[cfg(target_os = "macos")]
+        {
+            let t = Arc::downgrade(self);
+            let plain = crate::net::direct_dialer();
+            Arc::new(move |cancel, network, addr| {
+                let bound = t.upgrade().and_then(|t| {
+                    t.tun
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|s| s.bound_dial())
+                });
+                match bound {
+                    Some(d) => d(cancel, network, addr),
+                    None => plain(cancel, network, addr),
+                }
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            crate::net::direct_dialer()
+        }
+    }
+
+    /// Prepares a listener's upstream UDP socket: bound to the macOS `--tun` device's
+    /// interface while one runs.
+    pub(crate) fn bind_upstream_udp(&self, s: &tokio::net::UdpSocket) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let srv = self.tun.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(srv) = srv {
+                return crate::listener::netstack::StackHost::bind_udp(srv.as_ref(), s);
+            }
+        }
+        let _ = s;
+        Ok(())
     }
 
     /// A listener dialer through `--upstream`/`net.routes` (the routes read at each dial),

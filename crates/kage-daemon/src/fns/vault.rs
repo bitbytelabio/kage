@@ -34,6 +34,9 @@ fn secret_value(cx: &Cx, kind: &str, reference: &str, value: &[u8], reveal: bool
     let masked = mask(kind, value);
     let plain = String::from_utf8_lossy(value).into_owned();
     if cx.exec {
+        // Anything the script outputs or sends is masked by it, even when the vault's own mask
+        // table skips short values.
+        cx.s.remember_secrets(&[(plain.clone(), masked.clone())]);
         json!({"$secret": {"masked": masked, "value": plain, "ref": reference}})
     } else if reveal {
         json!(plain)
@@ -271,6 +274,7 @@ fn ceremony(a: &Args<'_>) -> Result<Ceremony, CallError> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("account.new", Effect::Mutates)
+            .vaults_secrets()
             .doc("Creates a test account: identity fields, role/tenant (for authz.matrix), an optional generated password, and links to a mailbox (`mailbox: \"new\"` creates one) and a browser profile (`profile: \"new\"`). Values are masked in output.")
             .arg("name", "string", "account name (letters, digits, - _ . @)")
             .returns("map")
@@ -389,6 +393,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.set", Effect::Mutates)
+            .vaults_secrets()
             .idempotent()
             .doc("Changes account fields; `password` replaces the stored password.")
             .arg("name", "string", "account name")
@@ -468,6 +473,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.otp_add", Effect::Mutates)
+            .vaults_secrets()
             .doc("Enrols an OTP seed from an otpauth:// URI, a QR image (file path or base64) or a base32 secret; parameters override (kind totp|hotp|steam, algorithm, digits, period, t0, counter).")
             .arg("name", "string", "account name")
             .returns("map")
@@ -536,6 +542,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.otp_set", Effect::Mutates)
+            .vaults_secrets()
             .idempotent()
             .doc("Edits OTP parameters directly: counter (rollback included), period, digits, algorithm, t0, kind, secret.")
             .arg("name", "string", "account name")
@@ -569,6 +576,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.recovery_add", Effect::Mutates)
+            .vaults_secrets()
             .doc("Stores recovery codes of an account.")
             .arg("name", "string", "account name")
             .arg("codes", "array", "codes")
@@ -607,6 +615,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("secret.set", Effect::Mutates)
+            .vaults_secrets()
             .idempotent()
             .doc("Stores a secret (token, cookie, api_key, tool key such as 2captcha.api_key / fumi.token / oast.token, …), vault-wide or on an account.")
             .arg("label", "string", "label")
@@ -679,6 +688,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .secret_rm(a.str("account").as_deref(), &label)
                     .map_err(vault_err)?;
                 Ok(json!({"removed": label}))
+            })
+        },
+    );
+
+    r.register(
+        FnDesc::new("secret.forget_derived", Effect::Mutates)
+            .destructive()
+            .idempotent()
+            .doc("Forgets the values scripts derived from secrets and sent (a hex or base64 of a vault value), kept so every output masks them. Recorded traffic holding them shows them again: a reveal (audited; refused under vault.reveal=never).")
+            .returns("map"),
+        |cx: Cx, _v| {
+            blocking(cx, move |cx| {
+                let n = cx.d.vault.derived_clear().map_err(vault_err)?;
+                audit_reveal(&cx, "secret.forget_derived");
+                Ok(json!({"forgotten": n}))
             })
         },
     );
@@ -765,6 +789,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("vault.import", Effect::Mutates)
+            .vaults_secrets()
             .doc("Imports accounts from another tool. `fujin`: CSVs exported with psql `\\copy (SELECT * FROM test_accounts) TO 'test_accounts.csv' CSV HEADER` (and task_accounts, mailboxes); sealed `enc:v1:` values open with FUJIN's key (file, hex/base64, or FUJIN_SECRET_KEY). Accounts keep password, TOTP, role and mailbox (fumi addresses; Interactsh mailboxes as restorable sessions). Existing names are skipped.")
             .arg("from", "string", "fujin")
             .returns("map")
@@ -1034,6 +1059,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("passkey.import", Effect::Mutates)
+            .vaults_secrets()
             .doc("Imports a passkey from a PKCS#8 key (base64/hex) with its credential id, user handle and counter.")
             .arg("account", "string", "account name")
             .returns("map")

@@ -63,6 +63,46 @@ struct Shape {
     set_headers: Vec<(String, String)>,
 }
 
+/// Whether a probe writes into the credentials a persona sends (a cookie, `Authorization`, an
+/// API-key header): its 401 is the probe's answer, not a sign the persona logged out.
+fn tampers_credentials((point, set, del): &(String, Vec<(String, String)>, Vec<String>)) -> bool {
+    let cred = |name: &str| kage_view::is_credential_header(name);
+    point.starts_with("cookie:")
+        || point
+            .strip_prefix("header:")
+            .is_some_and(|h| cred(h.split(['>', '#']).next().unwrap_or(h)))
+        || set.iter().any(|(n, _)| cred(n))
+        || del.iter().any(|n| cred(n))
+}
+
+/// Whether `name` can be a cookie name (an RFC 6265 token) written as is.
+fn cookie_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_graphic()
+                && !matches!(
+                    b,
+                    b'(' | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                        | b'#'
+                )
+        })
+}
+
 impl Shape {
     /// Expands placeholders in every string the shape writes, so `Content-Length` counts the
     /// sent bytes.
@@ -171,8 +211,10 @@ fn shape_inner(raw: &str, s: &Shape, cookie_fallback: bool) -> Result<String, St
         out = match kage_intruder::insert_payload(&out, &s.point, &s.payload, s.raw) {
             Ok(v) => v,
             Err(e) if cookie_fallback && s.point.starts_with("cookie:") => {
+                // Only a plain cookie the persona dropped is added back; a nested
+                // (`cookie:a>b64>json:/id`) or numbered (`cookie:a#2`) point is not a name.
                 let name = &s.point["cookie:".len()..];
-                if name.is_empty() {
+                if !cookie_name_ok(name) {
                     return Err(e);
                 }
                 upsert_cookie(&out, name, &encode_cookie_val(&s.payload, s.raw))?
@@ -242,6 +284,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .str("persona")
                     .or_else(|| cx.persona.as_deref().map(str::to_owned));
                 let (draft, mut raw) = base(&cx, &a.req_str("ex")?)?;
+                let recorded_headers = raw_head_headers(&raw, false);
                 if let Some(key) = &persona {
                     let scheme = url::Url::parse(&draft.url)
                         .map(|u| u.scheme().to_owned())
@@ -256,14 +299,51 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     }
                 }
                 let redact = !cx.exec || cx.s.reveal_never();
-                let headers = raw_head_headers(&raw, redact);
+                // Headers the persona set carry its credentials, whatever their names.
+                let persona_set: Vec<String> = raw_head_headers(&raw, false)
+                    .into_iter()
+                    .filter(|h| !recorded_headers.contains(h))
+                    .map(|[k, _]| k.to_ascii_lowercase())
+                    .collect();
+                let pairs = (redact && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+                let mask = |v: &str| match &pairs {
+                    Some(p) => crate::daemon::mask_text(v, p),
+                    None => v.to_owned(),
+                };
+                let headers: Vec<[String; 2]> = raw_head_headers(&raw, redact)
+                    .into_iter()
+                    .map(|[k, v]| {
+                        let v = if redact && persona_set.contains(&k.to_ascii_lowercase()) {
+                            kage_view::redact_value(&v)
+                        } else {
+                            mask(&v)
+                        };
+                        [k, v]
+                    })
+                    .collect();
                 let items: Vec<Value> = kage_intruder::insertion_points(&raw)
                     .into_iter()
                     .map(|p| {
-                        let value: String = if redact && matches!(p.kind, "cookie" | "header") {
+                        // Nested points (`cookie:sid>b64>json:/token`) keep the credential
+                        // of the cookie or header they sit in.
+                        let in_header = p.id.strip_prefix("header:").map(|h| {
+                            h.split(['>', '#']).next().unwrap_or(h).to_ascii_lowercase()
+                        });
+                        let credential = matches!(p.kind, "cookie" | "header")
+                            || p.id.starts_with("cookie:")
+                            || in_header.is_some_and(|h| {
+                                persona_set.contains(&h)
+                                    || kage_view::is_credential_header(&h)
+                            });
+                        let value: String = if redact && credential {
                             kage_view::redact_value(&p.value)
+                        } else if redact {
+                            // Masked whole, then cut: a cut through a vault value would not
+                            // match it.
+                            mask(&p.value).chars().take(200).collect::<String>()
                         } else {
-                            p.value.chars().take(200).collect()
+                            // Scripts get whole values (a long JWT, a padding-oracle token).
+                            p.value
                         };
                         json!({"id": p.id, "kind": p.kind, "name": p.name, "value": value})
                     })
@@ -275,6 +355,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("scan.probe", Effect::Sends)
+            .takes_secrets()
             .doc("Re-sends a recorded request with `payload` written into insertion point `point` (encoded for its place unless raw=true; empty point = unchanged), or with its body replaced (body, content_type). Recorded as origin scanner (hidden from site map and passive scan); placeholders such as {{oast}} expand, so blind hits correlate to the probe. Shapes apply in order: body, point, method/path, del_header, set_header. Returns {status, ms, len, headers, body (≤ 256 KiB), x, url}.")
             .example("let r = scan.probe(ex.id, \"query:id\", \"'\"); r.status")
             .arg("ex", "string", "exchange id or handle")
@@ -304,6 +385,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let path = a.str("path");
             let set_headers = super::http::header_list(&a, "set_header");
             let del_headers = a.strings("del_header");
+            let credential_shape = (point.clone(), set_headers.clone(), del_headers.clone());
             let persona = a.str("persona").or_else(|| cx.persona.as_deref().map(str::to_owned));
             let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
             let cx2 = cx.clone();
@@ -372,31 +454,6 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             } else {
                 shape(&raw, &s).map_err(CallError::usage)?
             };
-            // Check the shaped request under egress scope before send_draft (under --persona
-            // draft.raw carries the pre-persona request until after_persona reapplies shape()).
-            if persona.is_some()
-                && crate::egress::enforced(&cx.d, &cx.s)
-                && let Ok(u) = url::Url::parse(&draft.url)
-            {
-                let auth = match u.port() {
-                    Some(p) => format!("{}:{p}", u.host_str().unwrap_or_default()),
-                    None => u.host_str().unwrap_or_default().to_owned(),
-                };
-                match crate::egress::raw_request_urls(u.scheme(), &auth, shaped.as_bytes()) {
-                    Some(urls) => {
-                        for eff in &urls {
-                            crate::egress::check_url(&cx, eff)?;
-                        }
-                    }
-                    None => {
-                        return Err(CallError::new(
-                            "scope_blocked",
-                            "raw probe request has no HTTP/1 request line, or its pipelined requests cannot be framed",
-                            kage_rpc::exit::DAEMON,
-                        ));
-                    }
-                }
-            }
             // With a persona the shape goes on again after the persona's headers and cookies,
             // so what the probe set or removed wins (with cookie fallback if persona replaced
             // recorded cookies).
@@ -425,6 +482,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     rps: None,
                     after_persona,
                     raw_verbatim: true,
+                    refresh: !tampers_credentials(&credential_shape),
                 },
             )
             .await?;

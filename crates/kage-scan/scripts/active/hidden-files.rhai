@@ -127,6 +127,9 @@ fn check(ex) {
     let host = if ex.host.starts_with("[") {
         let close = ex.host.index_of("]");
         if close > 1 { ex.host.sub_string(1, close - 1) } else { ex.host }
+    } else if ex.host.split(":").len() > 2 {
+        // A bare IPv6 address (hosts are stored unbracketed).
+        ex.host
     } else {
         ex.host.split(":")[0]
     };

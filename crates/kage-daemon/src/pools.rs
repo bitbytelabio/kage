@@ -239,30 +239,46 @@ impl Pool {
         let never = CancellationToken::new();
         let cancel = ctl.map_or(&never, |c| &c.cancel);
         loop {
-            while let Some(wait) = self.host_delay(host) {
+            // Back-off and spacing are waited out without a slot...
+            while let Some(wait) = self.host_delay(host).or_else(|| self.start_delay()) {
                 tokio::select! {
                     () = tokio::time::sleep(wait) => {}
                     () = cancel.cancelled() => return Err(cancelled(ctl)),
                 }
             }
-            let start = self.reserve_start();
-            if start > Instant::now() {
-                tokio::select! {
-                    () = tokio::time::sleep_until(start) => {}
-                    () = cancel.cancelled() => return Err(cancelled(ctl)),
-                }
-            }
-            if self.host_delay(host).is_some() {
-                continue;
-            }
             let permit = self.slot(ctl).await?;
-            // Reserves the host's next start; a 429/503 that landed while queued for the
-            // slot gives the slot back and waits again.
-            if self.host_wait(host).is_none() {
+            // ...and checked again once one is held, when the start is taken: requests that
+            // queued for slots together still start `delay_ms` apart, and a 429/503 that landed
+            // meanwhile gives the slot back.
+            if self.try_start(host) {
                 return Ok(permit);
             }
             drop(permit);
         }
+    }
+
+    /// Takes the pool's next start and `host`'s next slot when both are due now (never
+    /// waiting): `false` when spacing or back-off says not yet.
+    pub(crate) fn try_start(&self, host: &str) -> bool {
+        if !host.is_empty() && self.host_delay(host).is_some() {
+            return false;
+        }
+        if !self.take_start() {
+            return false;
+        }
+        host.is_empty() || self.host_wait(host).is_none()
+    }
+
+    /// Whether a start for `host` is due now (pool and host spacing), reserving nothing.
+    pub(crate) fn start_ready(&self, host: &str) -> bool {
+        self.start_delay().is_none() && (host.is_empty() || self.host_delay(host).is_none())
+    }
+
+    /// How long until the pool's next start is due (reserving nothing).
+    fn start_delay(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let next = *self.next_start.lock().unwrap_or_else(|e| e.into_inner());
+        (next > now).then(|| next - now)
     }
 
     /// Whether `host` is currently backed off or spaced after a 429/503.
@@ -295,15 +311,16 @@ impl Pool {
         }
     }
 
-    /// Reserves the next start time of the pool (`delay_ms` plus jitter apart).
-    fn reserve_start(&self) -> Instant {
+    /// Takes a start when one is due now (the next is then due `delay_ms` plus jitter later);
+    /// `false` when the pool's spacing says not yet.
+    fn take_start(&self) -> bool {
         let now = Instant::now();
         let (delay_ms, jitter_ms) = {
             let c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
             (c.delay_ms, c.jitter_ms)
         };
         if delay_ms == 0 && jitter_ms == 0 {
-            return now;
+            return true;
         }
         let jitter = if jitter_ms == 0 {
             0
@@ -311,9 +328,11 @@ impl Pool {
             getrandom::u64().unwrap_or(0) % (jitter_ms + 1)
         };
         let mut next = self.next_start.lock().unwrap_or_else(|e| e.into_inner());
-        let at = (*next).max(now);
-        *next = at + Duration::from_millis(delay_ms.saturating_add(jitter));
-        at
+        if *next > now {
+            return false;
+        }
+        *next = now + Duration::from_millis(delay_ms.saturating_add(jitter));
+        true
     }
 
     /// Records `host`'s answer. A back-off status adds a strike and returns the wait it set
@@ -518,6 +537,40 @@ mod tests {
             drop(p.acquire("h", None).await.expect("acquire"));
         }
         assert_eq!(t0.elapsed(), Duration::from_millis(750));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_queued_for_slots_still_start_spaced() {
+        let p = pool(PoolConfig {
+            delay_ms: 250,
+            max_concurrent: 1,
+            ..PoolConfig::default()
+        });
+        let held = p.acquire("h", None).await.expect("first");
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let p = Arc::clone(&p);
+                tokio::spawn(async move {
+                    let s = p.acquire("h", None).await.expect("slot");
+                    let at = Instant::now();
+                    drop(s);
+                    at
+                })
+            })
+            .collect();
+        // The slot frees long after both waited out the spacing.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(held);
+        let mut starts = Vec::new();
+        for w in waiters {
+            starts.push(w.await.expect("join"));
+        }
+        starts.sort();
+        assert!(
+            starts[1] - starts[0] >= Duration::from_millis(250),
+            "{:?}",
+            starts[1] - starts[0]
+        );
     }
 
     #[tokio::test(start_paused = true)]

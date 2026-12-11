@@ -8,9 +8,9 @@ fn check(ex) {
     let evil = t + ".example";
     let where_re = "Host header injection";
 
-    let r1 = scan.probe(ex.id, "", "", #{set_header: ["Host: " + evil]});
-    let shown1 = if r1.body.contains(evil) { r1.body } else { kg_header(r1, "location") };
-    if r1.status < 400 && shown1.contains(evil) {
+    let r1 = kg_probe_scoped(ex.id, "", "", #{set_header: ["Host: " + evil]});
+    let shown1 = if r1 == () { "" } else if r1.body.contains(evil) { r1.body } else { kg_header(r1, "location") };
+    if r1 != () && r1.status < 400 && shown1.contains(evil) {
         found.push(kg_req_issue("host-header-injection", where_re, "medium", "firm", r1,
             "Host: " + evil + " → " + kg_around(shown1, evil),
             "The Host header sent by the client ends up in the response, so password-reset links and cache entries can point at an attacker's host.",

@@ -249,6 +249,13 @@ impl CrawlPage {
             .call(Some(&self.ctx.sid), "Fetch.disable", json!({}))
             .await;
         self.guard.abort();
+        // Its in-flight requests end with the page: their slots go back now, and a paused
+        // request decided after this sees a detached session.
+        {
+            let mut s = lock(&self.shared);
+            s.reset_inflight();
+            s.detached_sessions.insert(self.ctx.sid.clone());
+        }
         release_browser(&self.run, &self.targets).await;
         self.ctx.close(&self.run).await;
     }
@@ -395,9 +402,10 @@ fn fetch_patterns() -> Value {
 /// Intercepts a session's requests and attaches its workers and out-of-process frames (paused
 /// until they are intercepted too).
 pub(super) async fn intercept(run: &Running, sid: &str) -> Result<(), kage_browser::Error> {
-    run.call(Some(sid), "Network.enable", json!({})).await?;
+    // Fetch first: from here on every request waits for the guard.
     run.call(Some(sid), "Fetch.enable", fetch_patterns())
         .await?;
+    run.call(Some(sid), "Network.enable", json!({})).await?;
     run.call(
         Some(sid),
         "Target.setAutoAttach",
@@ -595,7 +603,14 @@ pub(super) fn track_target(
                             .await;
                         return;
                     }
-                    let _ = intercept(&run, &child).await;
+                    // A target the guard cannot hold never runs: closed, not released.
+                    if let Err(e) = intercept(&run, &child).await {
+                        tracing::debug!("[crawl] guard on {target} failed, closing it: {e}");
+                        let _ = run
+                            .call(None, "Target.closeTarget", json!({"targetId": target}))
+                            .await;
+                        return;
+                    }
                     let _ = run
                         .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
                         .await;
@@ -785,6 +800,15 @@ async fn paused(
     let raw_url = p["request"]["url"].as_str().unwrap_or_default().to_owned();
     let kind = p["resourceType"].as_str().unwrap_or_default();
     let main = top && kind == "Document" && p["frameId"].as_str() == Some(main_frame.as_str());
+    // A redirect pauses again under its request's network id: the slot of the hop before goes
+    // back first, whatever is decided for this one (refusal, pause, out of scope).
+    let net_key = p["networkId"]
+        .as_str()
+        .filter(|n| !n.is_empty())
+        .map(|n| req_key(&sid, n));
+    if let Some(k) = &net_key {
+        lock(&shared).permits.remove(k);
+    }
     let fail = |why: String| {
         let run = Arc::clone(&run);
         let (sid, id, shared) = (sid.clone(), id.clone(), Arc::clone(&shared));
@@ -843,6 +867,29 @@ async fn paused(
         return fail(format!("{url} is outside the crawl's scope")).await;
     }
     if !(allowed(&url) && PACED.contains(&kind)) {
+        // An event stream is long-lived (no pool slot), but it is still a send of the session:
+        // budgeted, and sent as its persona.
+        if allowed(&url) && kind == "EventSource" {
+            if let Err(e) = super::http::spend(&cx, 1) {
+                return fail(e.message).await;
+            }
+            if let Some(key) = &persona {
+                let mut headers: Vec<(String, String)> = p["request"]["headers"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
+                    .collect();
+                if cx
+                    .d
+                    .traffic
+                    .sessions()
+                    .apply_headers(key, &url, &mut headers)
+                {
+                    return pass(Some(headers), None).await;
+                }
+            }
+        }
         return pass(None, None).await;
     }
     if let Some(j) = &cx.job
@@ -858,15 +905,7 @@ async fn paused(
     }
     let host = url.host_str().unwrap_or_default().to_owned();
     let pool_name = cx.job.as_ref().map_or("default", |j| j.pool.as_str());
-    // The slot is held until the request finishes (`loadingFinished|Failed`); a redirect that
-    // pauses again gives back its own slot first.
-    let net_key = p["networkId"]
-        .as_str()
-        .filter(|n| !n.is_empty())
-        .map(|n| req_key(&sid, n));
-    if let Some(k) = &net_key {
-        lock(&shared).permits.remove(k);
-    }
+    // The slot is held until the request finishes (`loadingFinished|Failed`).
     // Pace before taking the pool slot so pacer waits do not hold a concurrency permit.
     let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
     cx.d.pacer.acquire(&host, rps).await;

@@ -496,6 +496,8 @@ impl Traffic {
         if !self.scope_active() {
             return Ok(None);
         }
+        // Queued writes first: the exchange (and its host) may not be in the table yet.
+        self.flush();
         self.scope_sync()?;
         let n: i64 = self.db.query_row(
             &format!("SELECT COUNT(*) FROM exchanges WHERE id=? AND {IN_SCOPE_SQL}"),
@@ -920,6 +922,8 @@ impl Traffic {
     /// Findings, highest severity first, then newest.
     pub fn issues(&self, q: &IssueQuery) -> Result<Vec<IssueRow>> {
         if q.in_scope && self.scope_active() {
+            // Hosts captured but not yet written must be classified before findings filter.
+            self.flush();
             let _ = self.scope_sync()?;
         }
         let mut sql = format!("SELECT {ISSUE_COLS} FROM issues WHERE id>?1");

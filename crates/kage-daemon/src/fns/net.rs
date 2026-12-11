@@ -260,8 +260,10 @@ pub(crate) fn set_key(d: &Daemon, key: &str, value: &str) -> Result<(), CallErro
     let mut next = prev.clone();
     crate::config::ConfigFile::apply_key(&mut next, key, value)?;
     apply_net(d, &next.net, Some(&prev.net))?;
+    // Only `[net]` is this key's: other sections may have changed meanwhile (`config.set`,
+    // `pool.set`, `scan.*` do not take `net_lock`).
     d.config.update(|c| {
-        *c = next;
+        c.net = next.net;
         Ok(())
     })?;
     Ok(())
@@ -272,6 +274,16 @@ fn edit(
     cx: &Cx,
     f: impl FnOnce(&mut NetConfig) -> Result<(), CallError>,
 ) -> Result<Value, CallError> {
+    edit_then(cx, f, |_, _| {})
+}
+
+/// [`edit`], then `after(previous, saved)` while edits are still held off (file cleanups a
+/// concurrent edit must not race).
+fn edit_then(
+    cx: &Cx,
+    f: impl FnOnce(&mut NetConfig) -> Result<(), CallError>,
+    after: impl FnOnce(&NetConfig, &NetConfig),
+) -> Result<Value, CallError> {
     let _g = cx.d.net_lock.lock().unwrap_or_else(|e| e.into_inner());
     let prev = cx.d.config.raw().net;
     let mut next = prev.clone();
@@ -281,6 +293,7 @@ fn edit(
         c.net = next;
         Ok(())
     })?;
+    after(&prev, &saved.net);
     Ok(show(&cx.d, &saved.net))
 }
 
@@ -756,33 +769,30 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             super::blocking(cx, move |cx| {
                 let a = Args::new("net.cert_rm", &v);
                 let host = a.req_str("host")?;
-                let mut unlinked = Vec::new();
-                let out = edit(&cx, |n| {
-                    let removed: Vec<String> = n
-                        .client_certs
-                        .iter()
-                        .filter(|x| x.host == host)
-                        .map(|x| x.cert.clone())
-                        .collect();
-                    n.client_certs.retain(|x| x.host != host);
-                    if removed.is_empty() {
-                        return Err(CallError::not_found(format!(
-                            "no client certificate for {host:?}"
-                        )));
-                    }
-                    unlinked = removed
-                        .into_iter()
-                        .filter(|cert| {
-                            imported(cert) && !n.client_certs.iter().any(|x| x.cert == *cert)
-                        })
-                        .collect();
-                    Ok(())
-                })?;
-                // A PEM converted from PKCS#12 is removed once no rule references it.
-                for cert in &unlinked {
-                    let _ = std::fs::remove_file(path_of(&cx.d, cert));
-                }
-                Ok(out)
+                edit_then(
+                    &cx,
+                    |n| {
+                        let before = n.client_certs.len();
+                        n.client_certs.retain(|x| x.host != host);
+                        if n.client_certs.len() == before {
+                            return Err(CallError::not_found(format!(
+                                "no client certificate for {host:?}"
+                            )));
+                        }
+                        Ok(())
+                    },
+                    // A PEM converted from PKCS#12 is removed once no rule references it,
+                    // before another edit can add a rule using it again.
+                    |prev, saved| {
+                        for x in &prev.client_certs {
+                            if imported(&x.cert)
+                                && !saved.client_certs.iter().any(|y| y.cert == x.cert)
+                            {
+                                let _ = std::fs::remove_file(path_of(&cx.d, &x.cert));
+                            }
+                        }
+                    },
+                )
             })
             .await
         },
