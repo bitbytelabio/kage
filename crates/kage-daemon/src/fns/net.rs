@@ -100,7 +100,7 @@ fn pkcs11_key(
         Some(read(d, &c.cert, "client certificate")?)
     };
     let spec = Pkcs11Spec {
-        module: PathBuf::from(&p.module),
+        module: allowed_module(&d.pkcs11_modules, &p.module)?,
         token: p.token.clone(),
         key: p.key.clone(),
         pin,
@@ -109,41 +109,62 @@ fn pkcs11_key(
         .map_err(|e| CallError::usage(format!("client certificate for {}: {e}", c.host)))
 }
 
-/// Builds the upstream TLS policy of `n` (reading every file). Not `strict`: a PKCS#11 rule
-/// that cannot load (token absent, vault sealed) is skipped with a `net-warning` event.
-fn tls_policy(d: &Daemon, n: &NetConfig, strict: bool) -> Result<UpstreamTlsPolicy, CallError> {
+/// Whether a failing CA bundle `p` fails the edit: only one this edit adds (`prev` is the
+/// config before it; `None` at start and on reload, where nothing is fatal).
+fn fatal_ca(prev: Option<&NetConfig>, p: &str) -> bool {
+    prev.is_some_and(|n| !n.ca_certs.iter().any(|c| c == p))
+}
+
+/// Like [`fatal_ca`] for a client certificate rule.
+fn fatal_cert(prev: Option<&NetConfig>, c: &ClientCertConfig) -> bool {
+    prev.is_some_and(|n| !n.client_certs.contains(c))
+}
+
+/// Builds the upstream TLS policy of `n` (reading every file). An entry that cannot load (file
+/// gone, token absent, vault sealed, module not allowed) is skipped with a `net-warning`
+/// event, unless it is new in this edit (`prev`, the config before it): then the edit fails.
+fn tls_policy(
+    d: &Daemon,
+    n: &NetConfig,
+    prev: Option<&NetConfig>,
+) -> Result<UpstreamTlsPolicy, CallError> {
     let mut roots = Vec::new();
     for p in &n.ca_certs {
-        roots.extend(
-            load_ca_bundle(&read(d, p, "CA bundle")?)
-                .map_err(|e| CallError::usage(format!("CA bundle {p}: {e}")))?,
-        );
+        let loaded = read(d, p, "CA bundle").and_then(|b| {
+            load_ca_bundle(&b).map_err(|e| CallError::usage(format!("CA bundle {p}: {e}")))
+        });
+        match loaded {
+            Ok(r) => roots.extend(r),
+            Err(e) if fatal_ca(prev, p) => return Err(e),
+            Err(e) => {
+                d.events.emit(
+                    "net-warning",
+                    "",
+                    &format!("CA bundle {p} skipped: {}", e.message),
+                    json!({"ca": p, "error": e.message}),
+                );
+            }
+        }
     }
     let mut certs = Vec::new();
     for c in &n.client_certs {
         let key = if let Some(p) = &c.pkcs11 {
-            match pkcs11_key(d, c, p) {
-                Ok(k) => k,
-                Err(e) if !strict => {
-                    d.events.emit(
-                        "net-warning",
-                        "",
-                        &format!("client certificate for {} skipped: {}", c.host, e.message),
-                        json!({"host": c.host, "error": e.message}),
-                    );
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
+            pkcs11_key(d, c, p)
         } else {
-            let cert = read(d, &c.cert, "client certificate")?;
-            let key = if c.key.is_empty() {
-                None
-            } else {
-                Some(read(d, &c.key, "client key")?)
-            };
-            load_client_cert(&cert, key.as_deref())
-                .map_err(|e| CallError::usage(format!("client certificate for {}: {e}", c.host)))?
+            client_key(d, c)
+        };
+        let key = match key {
+            Ok(k) => k,
+            Err(e) if fatal_cert(prev, c) => return Err(e),
+            Err(e) => {
+                d.events.emit(
+                    "net-warning",
+                    "",
+                    &format!("client certificate for {} skipped: {}", c.host, e.message),
+                    json!({"host": c.host, "error": e.message}),
+                );
+                continue;
+            }
         };
         certs.push(ClientCertRule {
             rule: c.host.clone(),
@@ -152,6 +173,21 @@ fn tls_policy(d: &Daemon, n: &NetConfig, strict: bool) -> Result<UpstreamTlsPoli
         });
     }
     Ok(UpstreamTlsPolicy::new(n.verify_upstream, roots, certs))
+}
+
+/// The key of a PEM client certificate rule.
+fn client_key(
+    d: &Daemon,
+    c: &ClientCertConfig,
+) -> Result<Arc<rustls::sign::CertifiedKey>, CallError> {
+    let cert = read(d, &c.cert, "client certificate")?;
+    let key = if c.key.is_empty() {
+        None
+    } else {
+        Some(read(d, &c.key, "client key")?)
+    };
+    load_client_cert(&cert, key.as_deref())
+        .map_err(|e| CallError::usage(format!("client certificate for {}: {e}", c.host)))
 }
 
 fn routes(n: &NetConfig) -> Vec<UpstreamRoute> {
@@ -165,9 +201,9 @@ fn routes(n: &NetConfig) -> Vec<UpstreamRoute> {
 }
 
 /// Applies `n` to the proxy; nothing changes when any part is invalid (see [`tls_policy`] for
-/// `strict`).
-fn apply_net(d: &Daemon, n: &NetConfig, strict: bool) -> Result<(), CallError> {
-    let policy = tls_policy(d, n, strict)?;
+/// `prev`).
+fn apply_net(d: &Daemon, n: &NetConfig, prev: Option<&NetConfig>) -> Result<(), CallError> {
+    let policy = tls_policy(d, n, prev)?;
     let usage = |e: kage_proxy::Error| CallError::usage(e.to_string());
     // Validate both lists before touching the proxy.
     d.traffic.set_upstream_routes(&routes(n)).map_err(usage)?;
@@ -179,20 +215,30 @@ fn apply_net(d: &Daemon, n: &NetConfig, strict: bool) -> Result<(), CallError> {
     Ok(())
 }
 
-/// Applies the project's `[net]` settings (at start, after `config.set net.*` and after
-/// `vault.unseal`); a PKCS#11 key that cannot load is skipped with a warning.
+/// Applies the project's `[net]` settings (at start and after `vault.unseal`); an entry that
+/// cannot load is skipped with a warning.
 pub(crate) fn apply(d: &Daemon) -> Result<(), CallError> {
-    apply_net(d, &d.config.raw().net, false)
+    let _g = d.net_lock.lock().unwrap_or_else(|e| e.into_inner());
+    apply_net(d, &d.config.raw().net, None)
 }
 
-/// Validates and applies an edit of `[net]`, then saves it.
+/// `config.set` of a `net.*` key: set, saved and applied under the `[net]` lock.
+pub(crate) fn set_key(d: &Daemon, key: &str, value: &str) -> Result<(), CallError> {
+    let _g = d.net_lock.lock().unwrap_or_else(|e| e.into_inner());
+    d.config.set(key, value)?;
+    apply_net(d, &d.config.raw().net, None)
+}
+
+/// Validates and applies an edit of `[net]`, then saves it; edits run one at a time.
 fn edit(
     cx: &Cx,
     f: impl FnOnce(&mut NetConfig) -> Result<(), CallError>,
 ) -> Result<Value, CallError> {
-    let mut next = cx.d.config.raw().net;
+    let _g = cx.d.net_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = cx.d.config.raw().net;
+    let mut next = prev.clone();
     f(&mut next)?;
-    apply_net(&cx.d, &next, true)?;
+    apply_net(&cx.d, &next, Some(&prev))?;
     let saved = cx.d.config.update(|c| {
         c.net = next;
         Ok(())
@@ -246,32 +292,46 @@ fn imported(cert: &str) -> bool {
         .is_some_and(|f| !f.is_empty() && !f.contains(['/', '\\']) && f != "." && f != "..")
 }
 
-/// A PKCS#11 module runs inside kaged: only an absolute path to a regular file that root or
-/// this user owns and nobody else may write.
-fn check_module(module: &str) -> Result<(), CallError> {
+/// Canonical `--pkcs11-module` paths; each must be an absolute path to a regular file (DR-6).
+pub(crate) fn pkcs11_allowlist(given: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in given {
+        if !p.is_absolute() {
+            return Err(format!("{}: must be an absolute path", p.display()));
+        }
+        let c = std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let meta = std::fs::symlink_metadata(&c).map_err(|e| format!("{}: {e}", p.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{}: is not a regular file", p.display()));
+        }
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// The canonical path of `module` when `kaged --pkcs11-module` allowed it: a PKCS#11 module
+/// runs inside kaged, so only the operator names one (DR-6).
+fn allowed_module(allowed: &[PathBuf], module: &str) -> Result<PathBuf, CallError> {
     let bad = |why: &str| {
-        CallError::usage(format!("pkcs11_module {module}: {why}"))
-            .with_hint("the vendor's module, e.g. /usr/lib/opensc-pkcs11.so or /opt/homebrew/lib/softhsm/libsofthsm2.so")
+        CallError::usage(format!("pkcs11_module {module}: {why}")).with_hint(
+            "kaged loads only PKCS#11 modules named at start: kaged --pkcs11-module /path/to/module.so (kage proxy passes it on)",
+        )
     };
     let path = std::path::Path::new(module);
     if !path.is_absolute() {
         return Err(bad("must be an absolute path"));
     }
-    let meta = std::fs::metadata(path).map_err(|e| bad(&e.to_string()))?;
-    if !meta.is_file() {
+    let canon = std::fs::canonicalize(path).map_err(|e| bad(&e.to_string()))?;
+    if !allowed.contains(&canon) {
+        return Err(bad("not allowed by --pkcs11-module"));
+    }
+    let meta = std::fs::symlink_metadata(&canon).map_err(|e| bad(&e.to_string()))?;
+    if !meta.file_type().is_file() {
         return Err(bad("is not a regular file"));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.mode() & 0o022 != 0 {
-            return Err(bad("is writable by group or others"));
-        }
-        if meta.uid() != 0 && meta.uid() != nix::unistd::geteuid().as_raw() {
-            return Err(bad("is owned by another user"));
-        }
-    }
-    Ok(())
+    Ok(canon)
 }
 
 /// The PEM chain (leaf first) and PKCS#8 key of a PKCS#12 file.
@@ -304,7 +364,9 @@ fn p12_to_pem(bytes: &[u8], password: &str) -> Result<Vec<u8>, CallError> {
 /// else PEM.
 fn client_cert(cx: &Cx, a: &Args<'_>, host: &str) -> Result<ClientCertConfig, CallError> {
     if let Some(module) = a.str("pkcs11_module") {
-        check_module(&module)?;
+        let module = allowed_module(&cx.d.pkcs11_modules, &module)?
+            .to_string_lossy()
+            .into_owned();
         let key = a.str("pkcs11_key").ok_or_else(|| {
             CallError::usage(
                 "pkcs11_key (the key's label on the token) is required with pkcs11_module",
@@ -534,7 +596,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[
                 ("key", "string", "PEM key file when not in cert"),
                 ("password", "string", "PKCS#12 password, or {{secret:NAME}}"),
-                ("pkcs11_module", "string", "PKCS#11 module (.so/.dylib) holding the key"),
+                ("pkcs11_module", "string", "PKCS#11 module (.so/.dylib) holding the key; kaged must be started with --pkcs11-module naming it"),
                 ("pkcs11_token", "string", "PKCS#11 token label (default: the first holding the key)"),
                 ("pkcs11_key", "string", "label of the private key (and its certificate) on the token"),
                 ("pkcs11_pin", "string", "token user PIN as {{secret:NAME}}"),
@@ -680,7 +742,57 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_matcher, imported, p12_to_pem, secret_label};
+    use super::{
+        allowed_module, fatal_ca, fatal_cert, host_matcher, imported, p12_to_pem,
+        pkcs11_allowlist, secret_label,
+    };
+    use crate::config::{ClientCertConfig, NetConfig};
+
+    #[test]
+    fn pkcs11_modules_need_the_allowlist() {
+        let dir = std::env::temp_dir().join(format!("kage-p11-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("lib.so"), b"x").expect("lib");
+        std::os::unix::fs::symlink(dir.join("lib.so"), dir.join("link.so")).expect("link");
+        std::fs::write(dir.join("other.so"), b"x").expect("other");
+        let lib = std::fs::canonicalize(dir.join("lib.so")).expect("canon");
+        let allowed = pkcs11_allowlist(&[dir.join("link.so")]).expect("allowlist");
+        assert_eq!(allowed, vec![lib.clone()]);
+        assert_eq!(
+            allowed_module(&allowed, &dir.join("link.so").to_string_lossy()).expect("allowed"),
+            lib
+        );
+        let e = allowed_module(&allowed, &dir.join("other.so").to_string_lossy())
+            .expect_err("not listed");
+        assert_eq!(e.code, "usage");
+        assert!(e.message.ends_with("not allowed by --pkcs11-module"), "{}", e.message);
+        let e = allowed_module(&allowed, "rel.so").expect_err("relative");
+        assert!(e.message.contains("must be an absolute path"), "{}", e.message);
+        let e = pkcs11_allowlist(std::slice::from_ref(&dir)).expect_err("a directory");
+        assert!(e.contains("is not a regular file"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_new_net_entries_are_fatal() {
+        let cert = |host: &str| ClientCertConfig {
+            host: host.to_owned(),
+            cert: String::new(),
+            key: String::new(),
+            pkcs11: None,
+        };
+        let prev = NetConfig {
+            client_certs: vec![cert("a")],
+            ca_certs: vec!["x.pem".to_owned()],
+            ..NetConfig::default()
+        };
+        assert!(!fatal_cert(Some(&prev), &cert("a")));
+        assert!(fatal_cert(Some(&prev), &cert("b")));
+        assert!(!fatal_cert(None, &cert("b")));
+        assert!(!fatal_ca(Some(&prev), "x.pem"));
+        assert!(fatal_ca(Some(&prev), "y.pem"));
+    }
 
     #[test]
     fn imported_names_only_in_certs_dir() {

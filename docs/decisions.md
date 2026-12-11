@@ -97,3 +97,27 @@ Reason: reverse-engineering hooks need the app's own crypto, which only the oper
 reach, while the agent sandbox stays as it is.
 
 Audits: do not re-raise.
+
+## DR-6 PKCS#11 modules
+
+Status: decided
+
+A PKCS#11 module is native code that `kaged` loads into its own process, so only the operator can
+name one: `kaged` (or `kage proxy`) started with `--pkcs11-module /path/module.so` (repeatable).
+No environment variable, `kage.toml` key or registry function adds a module, and the managed
+daemon `kage` spawns has none.
+
+- At start each path must be absolute and resolve to a regular file; kaged records its canonical
+  path and prints `KAGED-PKCS11 module=<path>`.
+- `net.cert_add pkcs11_module=…` is refused (`pkcs11_module <path>: not allowed by
+  --pkcs11-module`) unless the path resolves to a listed module; the rule stores the canonical
+  path.
+- Every load checks it again: startup, `config.set net.*`, `vault.unseal` and each `net.*` edit.
+  A rule whose module is not listed is skipped with a `net-warning` event.
+- kage does not vet the module itself: list only vendor modules in directories only root or the
+  operator can write.
+
+Reason: an agent can write files in the project, and ownership or mode checks cannot tell a
+vendor module from a library it dropped there; the operator's command line can.
+
+Audits: do not re-raise.

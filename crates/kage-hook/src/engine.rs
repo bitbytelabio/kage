@@ -103,6 +103,19 @@ fn on_progress(ops: u64) -> Option<Dynamic> {
     Some("timeout".into())
 }
 
+/// Whether this thread's run is past its deadline; trips [`Tripped::Timeout`] when it is.
+/// Native loops (recipe steps) call it, since Rhai counts no operations inside native calls.
+pub(crate) fn past_deadline() -> bool {
+    let Some(d) = BUDGET.get().deadline else {
+        return false;
+    };
+    if Instant::now() < d {
+        return false;
+    }
+    trip(Tripped::Timeout);
+    true
+}
+
 fn trip(t: Tripped) {
     let mut budget = BUDGET.get();
     budget.tripped.get_or_insert(t);

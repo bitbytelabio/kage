@@ -42,6 +42,10 @@ struct Args {
     /// Longest local_rpc call (1s to 10s); hook budgets grow by this much.
     #[arg(long, default_value = "2s", value_parser = parse_hook_rpc_timeout, requires = "hook_rpc")]
     hook_rpc_timeout: Duration,
+    /// A PKCS#11 module (.so/.dylib) that net.cert_add client keys may load into kaged
+    /// (repeatable). Off by default: without it no PKCS#11 key loads.
+    #[arg(long, value_name = "PATH")]
+    pkcs11_module: Vec<PathBuf>,
     #[command(flatten)]
     listeners: ListenerArgs,
 }
@@ -147,6 +151,7 @@ pub fn main() -> ExitCode {
             socket,
             timeout: args.hook_rpc_timeout,
         }),
+        pkcs11_modules: args.pkcs11_module,
         listeners: ListenerOptions {
             listen: l.listen,
             upstream: l.upstream,
@@ -209,6 +214,17 @@ mod tests {
         assert!(parse_hook_rpc_timeout("0").is_err());
         assert!(parse_hook_rpc_timeout("11s").is_err());
         assert!(Args::try_parse_from(["kaged", "--data", "/d"]).is_ok());
+        let two = Args::try_parse_from([
+            "kaged",
+            "--data",
+            "/d",
+            "--pkcs11-module",
+            "/a.so",
+            "--pkcs11-module",
+            "/b.so",
+        ])
+        .expect("repeatable");
+        assert_eq!(two.pkcs11_module.len(), 2);
         assert!(
             Args::try_parse_from(["kaged", "--data", "/d", "--hook-rpc-timeout", "3s"]).is_err(),
             "the timeout needs --hook-rpc"

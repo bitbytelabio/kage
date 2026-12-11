@@ -15,7 +15,170 @@ use crate::compress::gzip_decompress;
 use crate::stdlib::{BASE64_URL, Fallible, with_bytes};
 
 /// Longest recipe; bounds the work of one native call.
-const MAX_RECIPE_STEPS: usize = 64;
+pub(crate) const MAX_RECIPE_STEPS: usize = 64;
+/// Largest `codec_api` recipe (approximate compact JSON size).
+pub(crate) const MAX_RECIPE_BYTES: usize = 64 << 10;
+/// Deepest `codec_api` recipe: the recipe, a step, an argument, its values.
+const MAX_RECIPE_DEPTH: usize = 4;
+/// Operations a `codec_api` recipe may run: pure, bounded data transforms. Hooks keep calling
+/// any function (they can anyway); `bake`, `unbake`, `smart_decode`, `local_rpc`,
+/// `random_bytes`, `unix_time`, `totp`, handle methods and Rhai built-ins are left out.
+pub(crate) const RECIPE_OPS: &[&str] = &[
+    "as_string",
+    "to_blob",
+    "base64_encode",
+    "base64_decode",
+    "base64url_encode",
+    "base64url_decode",
+    "base32_encode",
+    "base32_decode",
+    "base32hex_encode",
+    "base32hex_decode",
+    "base58_encode",
+    "base58_decode",
+    "base62_encode",
+    "base62_decode",
+    "base85_encode",
+    "base85_decode",
+    "hex_encode",
+    "hex_decode",
+    "binary_encode",
+    "binary_decode",
+    "octal_encode",
+    "octal_decode",
+    "decimal_encode",
+    "decimal_decode",
+    "url_encode",
+    "url_decode",
+    "url_encode_all",
+    "percent_encode",
+    "percent_decode",
+    "query_parse",
+    "query_encode",
+    "html_encode",
+    "html_encode_all",
+    "html_decode",
+    "unicode_escape",
+    "unicode_escape_all",
+    "unicode_unescape",
+    "string_escape",
+    "string_unescape",
+    "punycode_encode",
+    "punycode_decode",
+    "text_encode",
+    "text_decode",
+    "rot13",
+    "rot47",
+    "json_encode",
+    "json_decode",
+    "jwt_decode",
+    "protobuf_decode_raw",
+    "protobuf_encode_raw",
+    "gzip_compress",
+    "gzip_decompress",
+    "zlib_compress",
+    "zlib_decompress",
+    "deflate_compress",
+    "deflate_decompress",
+    "zstd_compress",
+    "zstd_decompress",
+    "brotli_decompress",
+    "md5",
+    "md5_hex",
+    "sha1",
+    "sha1_hex",
+    "sha256",
+    "sha256_hex",
+    "sha512",
+    "sha512_hex",
+    "hash",
+    "hmac_sha1",
+    "hmac_sha1_hex",
+    "hmac_sha256",
+    "hmac_sha256_hex",
+    "hmac_sha512",
+    "hmac_sha512_hex",
+    "hmac",
+    "hkdf",
+    "aes_gcm_encrypt",
+    "aes_gcm_decrypt",
+    "aes_cbc_encrypt",
+    "aes_cbc_decrypt",
+    "aes_ecb_encrypt",
+    "aes_ecb_decrypt",
+    "aes_ctr_encrypt",
+    "aes_ctr_decrypt",
+    "aes_cfb_encrypt",
+    "aes_cfb_decrypt",
+    "des_cbc_encrypt",
+    "des_cbc_decrypt",
+    "des_ecb_encrypt",
+    "des_ecb_decrypt",
+    "chacha20_poly1305_encrypt",
+    "chacha20_poly1305_decrypt",
+    "rc4",
+    "xor",
+    "rsa_encrypt",
+    "rsa_verify",
+    "ecdsa_sign",
+    "ed25519_sign",
+    "jwt_sign",
+    "regex_is_match",
+    "regex_find",
+    "regex_find_all",
+    "regex_captures_all",
+    "regex_replace_all",
+];
+
+/// Charges `v`'s approximate compact JSON size against `left`, refusing nesting past
+/// [`MAX_RECIPE_DEPTH`].
+fn charge(v: &serde_json::Value, depth: usize, left: &mut usize) -> Result<(), String> {
+    use serde_json::Value;
+    if depth > MAX_RECIPE_DEPTH {
+        return Err(format!("recipe nested deeper than {MAX_RECIPE_DEPTH}"));
+    }
+    let cost = match v {
+        Value::String(s) => s.len() + 2,
+        Value::Array(a) => 2 + a.len(),
+        Value::Object(o) => 2 + o.keys().map(|k| k.len() + 3).sum::<usize>(),
+        _ => 8,
+    };
+    *left = left
+        .checked_sub(cost)
+        .ok_or_else(|| "recipe over 64 KiB".to_owned())?;
+    match v {
+        Value::Array(a) => a.iter().try_for_each(|c| charge(c, depth + 1, left)),
+        Value::Object(o) => o.values().try_for_each(|c| charge(c, depth + 1, left)),
+        _ => Ok(()),
+    }
+}
+
+/// Checks a `codec_api` recipe before it becomes a script value: shape, size, depth, and only
+/// [`RECIPE_OPS`] (and their inverses when `reverse`).
+pub(crate) fn check_recipe(recipe: &serde_json::Value, reverse: bool) -> Result<(), String> {
+    let steps = recipe.as_array().ok_or("recipe must be an array")?;
+    if steps.len() > MAX_RECIPE_STEPS {
+        return Err(format!("recipe exceeds {MAX_RECIPE_STEPS} steps"));
+    }
+    let mut left = MAX_RECIPE_BYTES;
+    charge(recipe, 1, &mut left)?;
+    for (i, step) in steps.iter().enumerate() {
+        let n = i + 1;
+        let Some(name) = step.as_str().or_else(|| step.get(0).and_then(|v| v.as_str())) else {
+            continue;
+        };
+        if !RECIPE_OPS.contains(&name) {
+            return Err(format!("step {n}: {name} is not a recipe operation"));
+        }
+        if reverse
+            && let Some((inv, _)) = inverse(name)
+            && !RECIPE_OPS.contains(&inv.as_ref())
+        {
+            return Err(format!("step {n}: {inv} is not a recipe operation"));
+        }
+    }
+    Ok(())
+}
 /// Most encoding layers `smart_decode` peels.
 pub(crate) const SMART_MAX_LAYERS: usize = 8;
 
@@ -152,6 +315,9 @@ fn bake(ctx: NativeCallContext, data: Dynamic, recipe: Array) -> Fallible<Dynami
     let _guard = RecipeGuard::enter("bake")?;
     let mut value = data;
     for step in parse_recipe(recipe, "bake")? {
+        if crate::engine::past_deadline() {
+            return Err("bake: timeout".into());
+        }
         value = call_step(&ctx, "bake", step.n, &step.name, step.args, value)?;
     }
     Ok(value)
@@ -165,6 +331,9 @@ fn unbake(ctx: NativeCallContext, data: Dynamic, recipe: Array) -> Fallible<Dyna
             return Err(format!("unbake: step {} ({}) has no inverse", step.n, step.name).into());
         };
         let args = if keep_args { step.args } else { Array::new() };
+        if crate::engine::past_deadline() {
+            return Err("unbake: timeout".into());
+        }
         value = call_step(&ctx, "unbake", step.n, &name, args, value)?;
     }
     Ok(value)

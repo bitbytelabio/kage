@@ -101,20 +101,85 @@ impl KeyKind {
     }
 }
 
+/// RSA schemes the token's mechanisms allow, PSS first; `true` when PKCS#1 v1.5 goes through
+/// raw `CKM_RSA_PKCS` over a DigestInfo.
+fn rsa_schemes(m: &[MechanismType]) -> (Vec<SignatureScheme>, bool) {
+    let mut out = Vec::new();
+    for (mech, scheme) in [
+        (MechanismType::SHA256_RSA_PKCS_PSS, SignatureScheme::RSA_PSS_SHA256),
+        (MechanismType::SHA384_RSA_PKCS_PSS, SignatureScheme::RSA_PSS_SHA384),
+        (MechanismType::SHA512_RSA_PKCS_PSS, SignatureScheme::RSA_PSS_SHA512),
+        (MechanismType::SHA256_RSA_PKCS, SignatureScheme::RSA_PKCS1_SHA256),
+        (MechanismType::SHA384_RSA_PKCS, SignatureScheme::RSA_PKCS1_SHA384),
+        (MechanismType::SHA512_RSA_PKCS, SignatureScheme::RSA_PKCS1_SHA512),
+    ] {
+        if m.contains(&mech) {
+            out.push(scheme);
+        }
+    }
+    let pkcs1 = |s: &SignatureScheme| {
+        matches!(
+            s,
+            SignatureScheme::RSA_PKCS1_SHA256
+                | SignatureScheme::RSA_PKCS1_SHA384
+                | SignatureScheme::RSA_PKCS1_SHA512
+        )
+    };
+    if !out.iter().any(pkcs1) && m.contains(&MechanismType::RSA_PKCS) {
+        out.extend([
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+        ]);
+        return (out, true);
+    }
+    (out, false)
+}
+
+/// DER `DigestInfo` prefixes (RFC 8017 §9.2) for raw `CKM_RSA_PKCS` signing.
+const DIGESTINFO_SHA256: [u8; 19] = [
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
+];
+const DIGESTINFO_SHA384: [u8; 19] = [
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
+    0x00, 0x04, 0x30,
+];
+const DIGESTINFO_SHA512: [u8; 19] = [
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+    0x00, 0x04, 0x40,
+];
+
+/// Runs blocking token I/O without stalling a multi-thread runtime's worker (rustls signs
+/// synchronously inside handshakes driven on Tokio workers).
+fn token_io<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 #[derive(Debug)]
 struct P11Key {
     session: Arc<Mutex<Session>>,
     key: ObjectHandle,
     kind: KeyKind,
+    /// Schemes this token can sign, preferred first.
+    schemes: Vec<SignatureScheme>,
+    /// PKCS#1 v1.5 goes through raw `CKM_RSA_PKCS`.
+    raw_pkcs1: bool,
 }
 
 impl SigningKey for P11Key {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
-        let scheme = *self.kind.schemes().iter().find(|s| offered.contains(s))?;
+        let scheme = *self.schemes.iter().find(|s| offered.contains(s))?;
         Some(Box::new(P11Signer {
             session: Arc::clone(&self.session),
             key: self.key,
             scheme,
+            raw_pkcs1: self.raw_pkcs1,
         }))
     }
 
@@ -131,6 +196,7 @@ struct P11Signer {
     session: Arc<Mutex<Session>>,
     key: ObjectHandle,
     scheme: SignatureScheme,
+    raw_pkcs1: bool,
 }
 
 fn pss(hash: MechanismType, mgf: PkcsMgfType, len: u64) -> PkcsPssParams {
@@ -144,7 +210,21 @@ fn pss(hash: MechanismType, mgf: PkcsMgfType, len: u64) -> PkcsPssParams {
 impl Signer for P11Signer {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         use aws_lc_rs::digest;
+        let raw = |prefix: &[u8], alg: &'static digest::Algorithm| {
+            let mut v = prefix.to_vec();
+            v.extend_from_slice(digest::digest(alg, message).as_ref());
+            (Mechanism::RsaPkcs, v, false)
+        };
         let (mechanism, input, ecdsa) = match self.scheme {
+            SignatureScheme::RSA_PKCS1_SHA256 if self.raw_pkcs1 => {
+                raw(&DIGESTINFO_SHA256, &digest::SHA256)
+            }
+            SignatureScheme::RSA_PKCS1_SHA384 if self.raw_pkcs1 => {
+                raw(&DIGESTINFO_SHA384, &digest::SHA384)
+            }
+            SignatureScheme::RSA_PKCS1_SHA512 if self.raw_pkcs1 => {
+                raw(&DIGESTINFO_SHA512, &digest::SHA512)
+            }
             SignatureScheme::RSA_PSS_SHA256 => (
                 Mechanism::Sha256RsaPkcsPss(pss(
                     MechanismType::SHA256,
@@ -198,10 +278,12 @@ impl Signer for P11Signer {
                 )));
             }
         };
-        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let sig = session
-            .sign(&mechanism, self.key, &input)
-            .map_err(|e| rustls::Error::General(format!("PKCS#11 sign: {e}")))?;
+        // One signature at a time per session (PKCS#11), off the async workers.
+        let sig = token_io(|| {
+            let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            session.sign(&mechanism, self.key, &input)
+        })
+        .map_err(|e| rustls::Error::General(format!("PKCS#11 sign: {e}")))?;
         Ok(if ecdsa { ecdsa_raw_to_der(&sig) } else { sig })
     }
 
@@ -312,15 +394,21 @@ fn check_match(key: &P11Key, leaf: &CertificateDer<'_>) -> Result<(), ProxyError
     let public = cert.public_key().subject_public_key.data.to_vec();
     let mut msg = [0u8; 32];
     aws_lc_rs::rand::fill(&mut msg[..]).map_err(|_| tls("random test message"))?;
-    let scheme = key.kind.schemes()[0];
+    let scheme = *key.schemes.first().ok_or_else(mismatch)?;
     let signer = key.choose_scheme(&[scheme]).ok_or_else(mismatch)?;
     let sig = signer
         .sign(&msg)
         .map_err(|e| tls(format!("PKCS#11 test signature: {e}")))?;
-    let alg: &dyn signature::VerificationAlgorithm = match key.kind {
-        KeyKind::Rsa => &signature::RSA_PSS_2048_8192_SHA256,
-        KeyKind::P256 => &signature::ECDSA_P256_SHA256_ASN1,
-        KeyKind::P384 => &signature::ECDSA_P384_SHA384_ASN1,
+    let alg: &dyn signature::VerificationAlgorithm = match scheme {
+        SignatureScheme::RSA_PSS_SHA256 => &signature::RSA_PSS_2048_8192_SHA256,
+        SignatureScheme::RSA_PSS_SHA384 => &signature::RSA_PSS_2048_8192_SHA384,
+        SignatureScheme::RSA_PSS_SHA512 => &signature::RSA_PSS_2048_8192_SHA512,
+        SignatureScheme::RSA_PKCS1_SHA256 => &signature::RSA_PKCS1_2048_8192_SHA256,
+        SignatureScheme::RSA_PKCS1_SHA384 => &signature::RSA_PKCS1_2048_8192_SHA384,
+        SignatureScheme::RSA_PKCS1_SHA512 => &signature::RSA_PKCS1_2048_8192_SHA512,
+        SignatureScheme::ECDSA_NISTP256_SHA256 => &signature::ECDSA_P256_SHA256_ASN1,
+        SignatureScheme::ECDSA_NISTP384_SHA384 => &signature::ECDSA_P384_SHA384_ASN1,
+        _ => return Err(mismatch()),
     };
     signature::UnparsedPublicKey::new(alg, &public)
         .verify(&msg, &sig)
@@ -420,6 +508,18 @@ pub fn load_pkcs11_key(
             continue;
         };
         let kind = kind_of(&session, key, &spec.key)?;
+        let (schemes, raw_pkcs1) = match kind {
+            KeyKind::Rsa => match ctx.get_mechanism_list(slot) {
+                Ok(m) => rsa_schemes(&m),
+                Err(_) => (RSA_SCHEMES.to_vec(), false),
+            },
+            KeyKind::P256 | KeyKind::P384 => (kind.schemes().to_vec(), false),
+        };
+        if schemes.is_empty() {
+            return Err(tls(
+                "PKCS#11 token signs neither RSA-PSS nor PKCS#1 v1.5 with SHA-256/384/512",
+            ));
+        }
         let chain: Vec<CertificateDer<'static>> = match chain_pem {
             Some(pem) => CertificateDer::pem_slice_iter(pem)
                 .collect::<Result<_, _>>()
@@ -433,6 +533,8 @@ pub fn load_pkcs11_key(
             session: Arc::new(Mutex::new(session)),
             key,
             kind,
+            schemes,
+            raw_pkcs1,
         };
         check_match(&signer, &leaf)?;
         return Ok(Arc::new(CertifiedKey::new(chain, Arc::new(signer))));
@@ -451,6 +553,36 @@ pub fn load_pkcs11_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rsa_schemes_fall_back_to_pkcs1() {
+        assert_eq!(
+            rsa_schemes(&[MechanismType::RSA_PKCS]),
+            (
+                vec![
+                    SignatureScheme::RSA_PKCS1_SHA256,
+                    SignatureScheme::RSA_PKCS1_SHA384,
+                    SignatureScheme::RSA_PKCS1_SHA512
+                ],
+                true
+            )
+        );
+        assert_eq!(
+            rsa_schemes(&[
+                MechanismType::SHA256_RSA_PKCS_PSS,
+                MechanismType::SHA256_RSA_PKCS
+            ]),
+            (
+                vec![
+                    SignatureScheme::RSA_PSS_SHA256,
+                    SignatureScheme::RSA_PKCS1_SHA256
+                ],
+                false
+            )
+        );
+        assert!(rsa_schemes(&[]).0.is_empty());
+        assert_eq!(DIGESTINFO_SHA256.len(), 19);
+    }
 
     #[test]
     fn raw_ecdsa_signatures_become_der() {

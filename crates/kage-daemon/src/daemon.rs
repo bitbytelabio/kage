@@ -37,6 +37,8 @@ pub struct DaemonOptions {
     pub control_origins: Vec<String>,
     /// `--hook-rpc`: the helper tamper hooks reach with `local_rpc`.
     pub hook_rpc: Option<kage_hook::LocalRpc>,
+    /// `--pkcs11-module`: PKCS#11 modules net.cert_add may load (DR-6).
+    pub pkcs11_modules: Vec<PathBuf>,
 }
 
 /// When HTTP/1 and HTTP/2 client requests go upstream over HTTP/3.
@@ -136,6 +138,10 @@ pub struct Daemon {
     /// Vault values to mask in outputs: (vault mask generation, loaded at, table); reloaded on
     /// a vault write, and every 2 s for writes by another process.
     pub(crate) masks: std::sync::Mutex<(u64, std::time::Instant, MaskTable)>,
+    /// Canonical paths of the `--pkcs11-module` modules (DR-6).
+    pub(crate) pkcs11_modules: Vec<PathBuf>,
+    /// Serializes `[net]` read-modify-apply-save.
+    pub(crate) net_lock: std::sync::Mutex<()>,
     /// Idempotency keys of calls in flight (`session\0key\0fn`).
     pub(crate) idem_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
 }
@@ -556,6 +562,11 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
             warn!("[kaged] local_rpc was already enabled in this process");
         }
     }
+    let pkcs11_modules = crate::fns::net::pkcs11_allowlist(&opts.pkcs11_modules)
+        .map_err(|e| start_err("--pkcs11-module", e))?;
+    for m in &pkcs11_modules {
+        eprintln!("KAGED-PKCS11 module={}", m.display());
+    }
     let std_listener = lifecycle::bind_proxy(&paths, opts.listeners.listen.as_deref())?;
     let local = std_listener
         .local_addr()
@@ -628,6 +639,8 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         recordings: crate::fns::browser_login::recordings(),
         control: std::sync::Mutex::new(None),
         idem_inflight: std::sync::Mutex::default(),
+        pkcs11_modules,
+        net_lock: std::sync::Mutex::new(()),
         masks: std::sync::Mutex::new((
             u64::MAX,
             std::time::Instant::now() - Duration::from_secs(60),

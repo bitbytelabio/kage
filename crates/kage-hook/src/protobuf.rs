@@ -232,50 +232,63 @@ enum Record<'a> {
     I32(u32),
 }
 
-/// Parses every record of `buf`; on failure returns the offset of the bad record.
-fn parse_records(buf: &[u8]) -> Result<Vec<(u64, Record<'_>)>, usize> {
+/// Why [`parse_records`] stopped.
+#[derive(Debug)]
+enum ParseErr {
+    /// A malformed record at this offset.
+    At(usize),
+    /// More records than the field budget allows.
+    TooMany,
+}
+
+/// Parses every record of `buf`, each charged against `left`.
+fn parse_records<'a>(
+    buf: &'a [u8],
+    left: &mut usize,
+) -> Result<Vec<(u64, Record<'a>)>, ParseErr> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < buf.len() {
         let start = i;
-        let tag = read_varint(buf, &mut i).ok_or(start)?;
-        let field = tag >> 3;
-        if !(1..=MAX_FIELD_NUMBER).contains(&field) {
-            return Err(start);
+        let rec = parse_record(buf, &mut i).ok_or(ParseErr::At(start))?;
+        if *left == 0 {
+            return Err(ParseErr::TooMany);
         }
-        let rec = match (tag & 7) as u8 {
-            WT_VARINT => Record::Varint(read_varint(buf, &mut i).ok_or(start)?),
-            WT_I64 => {
-                let b: [u8; 8] = buf
-                    .get(i..i + 8)
-                    .ok_or(start)?
-                    .try_into()
-                    .map_err(|_| start)?;
-                i += 8;
-                Record::I64(u64::from_le_bytes(b))
-            }
-            WT_LEN => {
-                let n =
-                    usize::try_from(read_varint(buf, &mut i).ok_or(start)?).map_err(|_| start)?;
-                let end = i.checked_add(n).ok_or(start)?;
-                let b = buf.get(i..end).ok_or(start)?;
-                i = end;
-                Record::Len(b)
-            }
-            WT_I32 => {
-                let b: [u8; 4] = buf
-                    .get(i..i + 4)
-                    .ok_or(start)?
-                    .try_into()
-                    .map_err(|_| start)?;
-                i += 4;
-                Record::I32(u32::from_le_bytes(b))
-            }
-            _ => return Err(start),
-        };
-        out.push((field, rec));
+        *left -= 1;
+        out.push(rec);
     }
     Ok(out)
+}
+
+/// The record at `*i`, advancing past it; `None` when it is malformed.
+fn parse_record<'a>(buf: &'a [u8], i: &mut usize) -> Option<(u64, Record<'a>)> {
+    let tag = read_varint(buf, i)?;
+    let field = tag >> 3;
+    if !(1..=MAX_FIELD_NUMBER).contains(&field) {
+        return None;
+    }
+    let rec = match (tag & 7) as u8 {
+        WT_VARINT => Record::Varint(read_varint(buf, i)?),
+        WT_I64 => {
+            let b: [u8; 8] = buf.get(*i..i.checked_add(8)?)?.try_into().ok()?;
+            *i += 8;
+            Record::I64(u64::from_le_bytes(b))
+        }
+        WT_LEN => {
+            let n = usize::try_from(read_varint(buf, i)?).ok()?;
+            let end = i.checked_add(n)?;
+            let b = buf.get(*i..end)?;
+            *i = end;
+            Record::Len(b)
+        }
+        WT_I32 => {
+            let b: [u8; 4] = buf.get(*i..i.checked_add(4)?)?.try_into().ok()?;
+            *i += 4;
+            Record::I32(u32::from_le_bytes(b))
+        }
+        _ => return None,
+    };
+    Some((field, rec))
 }
 
 fn read_varint(buf: &[u8], i: &mut usize) -> Option<u64> {
@@ -294,18 +307,31 @@ fn read_varint(buf: &[u8], i: &mut usize) -> Option<u64> {
     None
 }
 
+/// Most fields `protobuf_decode_raw` decodes (all nesting levels).
+pub(crate) const MAX_HOOK_FIELDS: usize = 16_384;
+
 /// Decodes protobuf bytes into the JSON grammar of [`encode`], guessing LEN payloads:
 /// empty → `""`, printable UTF-8 → string, a well-formed message → object, else `$bytes`.
 pub fn decode(bytes: &[u8]) -> Result<Value, String> {
-    decode_fields(bytes).map(Value::Object)
+    decode_bounded(bytes, usize::MAX).map(Value::Object)
 }
 
-fn decode_fields(bytes: &[u8]) -> Result<Map<String, Value>, String> {
-    let records = parse_records(bytes).map_err(|at| format!("malformed protobuf at byte {at}"))?;
-    Ok(records_to_map(records, 0))
+/// [`decode`] of at most `max` fields in all.
+fn decode_bounded(bytes: &[u8], max: usize) -> Result<Map<String, Value>, String> {
+    let mut left = max;
+    let err = |e: ParseErr| match e {
+        ParseErr::At(at) => format!("malformed protobuf at byte {at}"),
+        ParseErr::TooMany => format!("more than {max} protobuf fields"),
+    };
+    let records = parse_records(bytes, &mut left).map_err(err)?;
+    records_to_map(records, 0, &mut left).map_err(err)
 }
 
-fn records_to_map(records: Vec<(u64, Record<'_>)>, depth: usize) -> Map<String, Value> {
+fn records_to_map(
+    records: Vec<(u64, Record<'_>)>,
+    depth: usize,
+    left: &mut usize,
+) -> Result<Map<String, Value>, ParseErr> {
     let mut m = Map::new();
     for (field, rec) in records {
         let v = match rec {
@@ -314,7 +340,7 @@ fn records_to_map(records: Vec<(u64, Record<'_>)>, depth: usize) -> Map<String, 
             Record::I32(n) => {
                 serde_json::json!({"$fixed32": n, "$as_float": f64::from(f32::from_bits(n))})
             }
-            Record::Len(b) => decode_len(b, depth),
+            Record::Len(b) => decode_len(b, depth, left)?,
         };
         match m.get_mut(&field.to_string()) {
             Some(Value::Array(items)) => items.push(v),
@@ -327,26 +353,32 @@ fn records_to_map(records: Vec<(u64, Record<'_>)>, depth: usize) -> Map<String, 
             }
         }
     }
-    m
+    Ok(m)
 }
 
-fn decode_len(b: &[u8], depth: usize) -> Value {
+fn decode_len(b: &[u8], depth: usize, left: &mut usize) -> Result<Value, ParseErr> {
     if b.is_empty() {
-        return Value::String(String::new());
+        return Ok(Value::String(String::new()));
     }
     if let Ok(s) = std::str::from_utf8(b)
         && s.chars()
             .all(|c| c >= ' ' || matches!(c, '\t' | '\n' | '\r'))
     {
-        return Value::String(s.to_owned());
+        return Ok(Value::String(s.to_owned()));
     }
-    if depth + 1 < MAX_DEPTH
-        && let Ok(records) = parse_records(b)
-        && !records.is_empty()
-    {
-        return Value::Object(records_to_map(records, depth + 1));
+    if depth + 1 < MAX_DEPTH {
+        let saved = *left;
+        match parse_records(b, left) {
+            Ok(records) if !records.is_empty() => {
+                return records_to_map(records, depth + 1, left).map(Value::Object);
+            }
+            Ok(_) => {}
+            Err(ParseErr::TooMany) => return Err(ParseErr::TooMany),
+            // Not a message after all: the fields it charged come back.
+            Err(ParseErr::At(_)) => *left = saved,
+        }
     }
-    serde_json::json!({ "$bytes": STANDARD.encode(b) })
+    Ok(serde_json::json!({ "$bytes": STANDARD.encode(b) }))
 }
 
 pub(crate) fn register(engine: &mut Engine) {
@@ -354,7 +386,9 @@ pub(crate) fn register(engine: &mut Engine) {
         .register_fn(
             "protobuf_decode_raw",
             |data: Dynamic| -> Fallible<rhai::Map> {
-                let fields = with_bytes(&data, "protobuf_decode_raw", decode_fields)?
+                let fields = with_bytes(&data, "protobuf_decode_raw", |b| {
+                    decode_bounded(b, MAX_HOOK_FIELDS)
+                })?
                     .map_err(|e| format!("protobuf_decode_raw: {e}"))?;
                 Ok(fields
                     .into_iter()
@@ -489,6 +523,19 @@ mod tests {
         assert_eq!(
             encode(&json!({"1": {"$fixed64": -1}})).unwrap(),
             [0x09, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        );
+    }
+
+    #[test]
+    fn hook_decode_is_bounded() {
+        let b = [0x08u8, 0x00].repeat(20_000);
+        assert_eq!(
+            decode_bounded(&b, MAX_HOOK_FIELDS).unwrap_err(),
+            "more than 16384 protobuf fields"
+        );
+        assert_eq!(
+            decode(&b).unwrap()["1"].as_array().unwrap().len(),
+            20_000
         );
     }
 

@@ -25,9 +25,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("config.set", &v);
             let key = a.req_str("key")?;
-            cx.d.config.set(&key, &a.str_or("value", ""))?;
             if key.starts_with("net.") {
-                super::net::apply(&cx.d)?;
+                super::net::set_key(&cx.d, &key, &a.str_or("value", ""))?;
+            } else {
+                cx.d.config.set(&key, &a.str_or("value", ""))?;
             }
             if key.starts_with("scan.") {
                 super::issues::reload_policy(&cx.d)?;

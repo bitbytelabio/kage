@@ -235,5 +235,5 @@ fn filters_and_recipes_cannot_call_it() {
     }
     let err = codec_api::run_recipe(b"x", &json!([["local_rpc", "echo"]]), false)
         .expect_err("recipes cannot call local_rpc");
-    assert!(err.contains("only tamper hooks"), "{err}");
+    assert!(err.contains("local_rpc is not a recipe operation"), "{err}");
 }

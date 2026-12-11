@@ -91,9 +91,14 @@ fn zstd_compress(input: &[u8]) -> Fallible<Vec<u8>> {
     zstd::stream::encode_all(input, 3).map_err(|e| format!("zstd_compress: {e}").into())
 }
 
+/// Largest zstd window a frame may ask for (8 MiB, RFC 9659's HTTP limit).
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+
 fn zstd_decompress(input: &[u8]) -> Fallible<Vec<u8>> {
-    let dec =
+    let mut dec =
         zstd::stream::read::Decoder::new(input).map_err(|e| format!("zstd_decompress: {e}"))?;
+    dec.window_log_max(ZSTD_WINDOW_LOG_MAX)
+        .map_err(|e| format!("zstd_decompress: {e}"))?;
     read_bounded(dec, "zstd_decompress")
 }
 
@@ -102,4 +107,22 @@ fn brotli_decompress(input: &[u8]) -> Fallible<Vec<u8>> {
         brotli_decompressor::Decompressor::new(input, 4096),
         "brotli_decompress",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zstd_refuses_huge_windows() {
+        let mut e = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        e.set_parameter(zstd::stream::raw::CParameter::WindowLog(24))
+            .unwrap();
+        e.include_contentsize(false).unwrap();
+        e.write_all(&[b'a'; 1024]).unwrap();
+        let f = e.finish().unwrap();
+        let err = zstd_decompress(&f).unwrap_err().to_string();
+        assert!(err.contains("zstd_decompress:"), "{err}");
+        assert_eq!(zstd_decompress(&zstd_compress(b"hi").unwrap()).unwrap(), b"hi");
+    }
 }
