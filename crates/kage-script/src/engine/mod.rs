@@ -81,6 +81,8 @@ pub struct ExecOptions {
     pub timeout: Option<Duration>,
     /// Cancels the run at the next operation.
     pub cancel: Arc<AtomicBool>,
+    /// Time the run spent paused (a paused job); the deadline moves by it.
+    pub paused: Option<Arc<dyn Fn() -> Duration + Send + Sync>>,
 }
 
 impl Default for ExecOptions {
@@ -89,6 +91,7 @@ impl Default for ExecOptions {
             max_ops: DEFAULT_MAX_OPS,
             timeout: Some(DEFAULT_TIMEOUT),
             cancel: Arc::new(AtomicBool::new(false)),
+            paused: None,
         }
     }
 }
@@ -174,6 +177,8 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
         engine.on_print(move |s| p(s.to_owned()));
         engine.on_debug(move |s, _, _| print(s.to_owned()));
         let deadline = opts.timeout.map(|t| (Instant::now() + t, t));
+        let paused = opts.paused.clone();
+        let p0 = paused.as_ref().map_or(Duration::ZERO, |f| f());
         let cancel = Arc::clone(&opts.cancel);
         let tr = Arc::clone(&tripped);
         engine.on_progress(move |ops| {
@@ -188,7 +193,8 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
             }
             if ops % DEADLINE_CHECK_INTERVAL == 0
                 && let Some((at, t)) = deadline
-                && Instant::now() >= at
+                && Instant::now()
+                    >= at + paused.as_ref().map_or(Duration::ZERO, |f| f().saturating_sub(p0))
             {
                 tr.lock()
                     .unwrap_or_else(|p| p.into_inner())

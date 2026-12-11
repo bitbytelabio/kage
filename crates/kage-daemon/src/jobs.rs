@@ -22,6 +22,8 @@ pub(crate) struct JobCtl {
     /// The resource pool its requests go through.
     pub pool: String,
     paused: watch::Sender<bool>,
+    /// Time spent paused so far, and since when it is paused now.
+    clock: Mutex<(Duration, Option<std::time::Instant>)>,
 }
 
 impl JobCtl {
@@ -31,6 +33,7 @@ impl JobCtl {
             cancel,
             pool: pool.to_owned(),
             paused: watch::Sender::new(false),
+            clock: Mutex::new((Duration::ZERO, None)),
         }
     }
 
@@ -44,7 +47,21 @@ impl JobCtl {
     }
 
     pub(crate) fn set_paused(&self, p: bool) {
+        {
+            let mut c = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+            if p && c.1.is_none() {
+                c.1 = Some(std::time::Instant::now());
+            } else if !p && let Some(since) = c.1.take() {
+                c.0 += since.elapsed();
+            }
+        }
         self.paused.send_replace(p);
+    }
+
+    /// Time the job spent paused (so far); wall-clock deadlines move by it.
+    pub(crate) fn paused_for(&self) -> Duration {
+        let c = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        c.0 + c.1.map_or(Duration::ZERO, |s| s.elapsed())
     }
 
     /// Watches the paused flag (an intruder run stops taking requests while it is `true`).
@@ -190,6 +207,10 @@ impl Jobs {
         let live = self
             .live(id)
             .ok_or_else(|| CallError::usage(format!("job {id} is not running")))?;
+        // Pausing again changes nothing (and must not resume it below).
+        if live.ctl.is_paused() {
+            return Ok(());
+        }
         live.ctl.set_paused(true);
         // A job that finished meanwhile keeps its final state.
         let changed = db
@@ -577,6 +598,36 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .to_owned()
+    }
+
+    #[test]
+    fn the_pause_clock_counts_only_paused_time() {
+        let c = JobCtl::for_test(1);
+        c.set_paused(true);
+        std::thread::sleep(Duration::from_millis(30));
+        c.set_paused(false);
+        let a = c.paused_for();
+        assert!(a >= Duration::from_millis(30), "{a:?}");
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(c.paused_for(), a);
+        c.set_paused(true);
+        c.set_paused(true);
+        std::thread::sleep(Duration::from_millis(10));
+        c.set_paused(false);
+        assert!(c.paused_for() >= a + Duration::from_millis(10));
+    }
+
+    #[test]
+    fn pausing_twice_stays_paused() {
+        let db = db("pause2");
+        let jobs = Jobs::default();
+        let (id, live) = jobs
+            .create(&db, "intruder", "s", "", 10, &json!({}), "default")
+            .expect("create");
+        jobs.pause(&db, id).expect("pause");
+        jobs.pause(&db, id).expect("pause again");
+        assert!(live.ctl.is_paused());
+        assert_eq!(state(&db, id), "paused");
     }
 
     #[test]

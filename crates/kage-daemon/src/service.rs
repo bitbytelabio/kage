@@ -377,6 +377,7 @@ impl Kage for Service {
             max_ops,
             timeout: Some(timeout),
             cancel: Arc::clone(&cancel),
+            paused: None,
         };
         let (tx, rx) = mpsc::channel::<Result<ExecEvent, Status>>(256);
         let d = Arc::clone(&self.d);

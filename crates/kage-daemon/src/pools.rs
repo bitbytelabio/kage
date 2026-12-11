@@ -3,6 +3,7 @@
 //! send in the pool.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,14 +30,18 @@ pub(crate) struct Pools {
 }
 
 impl Pools {
-    /// Rebuilds pools whose settings changed and drops removed ones; requests in flight keep
-    /// the pool they started in.
+    /// Updates changed pools in place (strikes, slots in flight and spacing kept), adds new
+    /// ones and drops removed ones; requests in flight keep the pool they started in.
     pub(crate) fn sync(&self, cfg: &BTreeMap<String, PoolConfig>) {
         let mut m = self.pools.lock().unwrap_or_else(|e| e.into_inner());
         m.retain(|name, _| cfg.contains_key(name));
         for (name, c) in cfg {
-            if m.get(name).is_none_or(|p| p.cfg != *c) {
-                m.insert(name.clone(), Arc::new(Pool::new(name, c.clone())));
+            match m.get(name) {
+                Some(p) if p.cfg() != *c => p.reconfigure(c.clone()),
+                Some(_) => {}
+                None => {
+                    m.insert(name.clone(), Arc::new(Pool::new(name, c.clone())));
+                }
             }
         }
     }
@@ -92,16 +97,44 @@ impl HostState {
 
 pub(crate) struct Pool {
     pub(crate) name: String,
-    pub(crate) cfg: PoolConfig,
+    cfg: Mutex<PoolConfig>,
     sem: Arc<Semaphore>,
+    /// Slots still to retire after a shrink (taken by permits as they come back).
+    debt: AtomicUsize,
+    /// Slots held right now.
+    in_flight: AtomicUsize,
     /// When the next request may start (`delay_ms` plus jitter after the last start).
     next_start: Mutex<Instant>,
     hosts: Mutex<HashMap<String, HostState>>,
 }
 
-/// A slot in a pool; dropping it frees the slot.
+/// A slot in a pool; dropping it frees the slot (or retires it after a shrink).
 pub(crate) struct Permit {
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
+    pool: Arc<Pool>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.pool.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if let Some(p) = self.permit.take()
+            && self
+                .pool
+                .debt
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |d| d.checked_sub(1))
+                .is_ok()
+        {
+            p.forget();
+        }
+    }
+}
+
+fn cancelled(ctl: Option<&JobCtl>) -> CallError {
+    CallError::new(
+        "cancelled",
+        format!("job {} cancelled", ctl.map_or(0, |c| c.id)),
+        kage_rpc::exit::CANCELLED,
+    )
 }
 
 impl Pool {
@@ -109,53 +142,106 @@ impl Pool {
         Self {
             name: name.to_owned(),
             sem: Arc::new(Semaphore::new(cfg.max_concurrent.max(1) as usize)),
-            cfg,
+            cfg: Mutex::new(cfg),
+            debt: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             next_start: Mutex::new(Instant::now()),
             hosts: Mutex::new(HashMap::new()),
         }
     }
 
-    pub(crate) fn max_concurrent(&self) -> usize {
-        self.cfg.max_concurrent.max(1) as usize
+    /// The pool's settings.
+    pub(crate) fn cfg(&self) -> PoolConfig {
+        self.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Takes a slot, then waits out the host's back-off and the pool's start spacing. A cancel
-    /// of `ctl`'s job while waiting is an error.
+    pub(crate) fn max_concurrent(&self) -> usize {
+        self.cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_concurrent
+            .max(1) as usize
+    }
+
+    /// New settings in place: the slot count grows at once, or shrinks as slots come back.
+    fn reconfigure(&self, c: PoolConfig) {
+        let mut cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
+        let old = cfg.max_concurrent.max(1) as usize;
+        let new = c.max_concurrent.max(1) as usize;
+        if new > old {
+            let grow = new - old;
+            let owed = self
+                .debt
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |d| {
+                    Some(d.saturating_sub(grow))
+                })
+                .unwrap_or(0);
+            let rest = grow - owed.min(grow);
+            if rest > 0 {
+                self.sem.add_permits(rest);
+            }
+        } else if old > new {
+            let shrink = old - new;
+            let gone = self.sem.forget_permits(shrink);
+            self.debt.fetch_add(shrink - gone, Ordering::SeqCst);
+        }
+        *cfg = c;
+    }
+
+    fn permit(self: &Arc<Self>, p: OwnedSemaphorePermit) -> Permit {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        Permit {
+            permit: Some(p),
+            pool: Arc::clone(self),
+        }
+    }
+
+    /// A slot (no back-off or spacing wait); a cancel of `ctl`'s job while waiting is an error.
+    pub(crate) async fn slot(self: &Arc<Self>, ctl: Option<&JobCtl>) -> Result<Permit, CallError> {
+        let never = CancellationToken::new();
+        let cancel = ctl.map_or(&never, |c| &c.cancel);
+        let p = tokio::select! {
+            p = Arc::clone(&self.sem).acquire_owned() => p.map_err(|_| CallError::runtime(format!("pool {} closed", self.name)))?,
+            () = cancel.cancelled() => return Err(cancelled(ctl)),
+        };
+        Ok(self.permit(p))
+    }
+
+    /// Waits out the host's back-off without a slot, takes a slot, then the pool's start
+    /// spacing. A cancel of `ctl`'s job while waiting is an error.
     pub(crate) async fn acquire(
         self: &Arc<Self>,
         host: &str,
         ctl: Option<&JobCtl>,
     ) -> Result<Permit, CallError> {
-        let cancelled = || {
-            CallError::new(
-                "cancelled",
-                format!("job {} cancelled", ctl.map_or(0, |c| c.id)),
-                kage_rpc::exit::CANCELLED,
-            )
-        };
         let never = CancellationToken::new();
         let cancel = ctl.map_or(&never, |c| &c.cancel);
-        let permit = tokio::select! {
-            p = Arc::clone(&self.sem).acquire_owned() => p.map_err(|_| CallError::runtime(format!("pool {} closed", self.name)))?,
-            () = cancel.cancelled() => return Err(cancelled()),
-        };
-        while let Some(wait) = self.host_wait(host) {
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = cancel.cancelled() => return Err(cancelled()),
+        let permit = loop {
+            while let Some(wait) = self.host_delay(host) {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = cancel.cancelled() => return Err(cancelled(ctl)),
+                }
             }
-        }
+            let permit = self.slot(ctl).await?;
+            // Reserves the host's next start; a 429/503 that landed while queued for the
+            // slot gives the slot back and waits again.
+            if self.host_wait(host).is_none() {
+                break permit;
+            }
+            drop(permit);
+        };
         let start = self.reserve_start();
         tokio::select! {
             () = tokio::time::sleep_until(start) => {}
-            () = cancel.cancelled() => return Err(cancelled()),
+            () = cancel.cancelled() => return Err(cancelled(ctl)),
         }
-        Ok(Permit { _permit: permit })
+        Ok(permit)
     }
 
-    /// [`Self::acquire`]'s back-off and spacing for blocking threads (Intruder, whose own
-    /// connections cap concurrency); sleeps in slices of 100 ms to notice `cancel`.
-    pub(crate) fn acquire_blocking(
+    /// The host's back-off and spacing for blocking threads (Intruder takes its slot per
+    /// request through `PoolSlots`); sleeps in slices of 100 ms to notice `cancel`.
+    pub(crate) fn wait_blocking(
         &self,
         host: &str,
         cancel: &CancellationToken,
@@ -178,6 +264,15 @@ impl Pool {
         sleep(start.saturating_duration_since(Instant::now()))
     }
 
+    /// How long `host` must still wait (reserving nothing).
+    fn host_delay(&self, host: &str) -> Option<Duration> {
+        let now = Instant::now();
+        let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let st = hosts.get(&host.to_ascii_lowercase())?;
+        let at = st.until.max(st.next_at);
+        (now < at).then(|| at - now)
+    }
+
     /// How long `host` must still wait, or `None` (then its next slot is taken).
     fn host_wait(&self, host: &str) -> Option<Duration> {
         let now = Instant::now();
@@ -197,17 +292,21 @@ impl Pool {
     /// Reserves the next start time of the pool (`delay_ms` plus jitter apart).
     fn reserve_start(&self) -> Instant {
         let now = Instant::now();
-        if self.cfg.delay_ms == 0 && self.cfg.jitter_ms == 0 {
+        let (delay_ms, jitter_ms) = {
+            let c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
+            (c.delay_ms, c.jitter_ms)
+        };
+        if delay_ms == 0 && jitter_ms == 0 {
             return now;
         }
-        let jitter = if self.cfg.jitter_ms == 0 {
+        let jitter = if jitter_ms == 0 {
             0
         } else {
-            getrandom::u64().unwrap_or(0) % (self.cfg.jitter_ms + 1)
+            getrandom::u64().unwrap_or(0) % (jitter_ms + 1)
         };
         let mut next = self.next_start.lock().unwrap_or_else(|e| e.into_inner());
         let at = (*next).max(now);
-        *next = at + Duration::from_millis(self.cfg.delay_ms.saturating_add(jitter));
+        *next = at + Duration::from_millis(delay_ms.saturating_add(jitter));
         at
     }
 
@@ -220,13 +319,19 @@ impl Pool {
         retry_after_header: Option<&str>,
     ) -> Option<(Duration, u32)> {
         let now = Instant::now();
-        let max_backoff = Duration::from_secs(self.cfg.max_backoff_secs.max(1));
+        let (backs_off, max_backoff) = {
+            let c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                c.backoff && c.backoff_on.contains(&status),
+                Duration::from_secs(c.max_backoff_secs.max(1)),
+            )
+        };
         let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         let st = hosts
             .entry(host.to_ascii_lowercase())
             .or_insert_with(|| HostState::new(now));
         st.last_status = status;
-        if self.cfg.backoff && self.cfg.backoff_on.contains(&status) {
+        if backs_off {
             st.strikes = (st.strikes + 1).min(MAX_STRIKES);
             st.ok_streak = 0;
             let exp = Duration::from_secs(1u64 << (st.strikes - 1));
@@ -274,10 +379,9 @@ impl Pool {
                 })
                 .collect()
         };
-        let mut v = serde_json::to_value(&self.cfg).unwrap_or_else(|_| json!({}));
+        let mut v = serde_json::to_value(self.cfg()).unwrap_or_else(|_| json!({}));
         v["name"] = json!(self.name);
-        v["in_flight"] =
-            json!(self.max_concurrent() - self.sem.available_permits().min(self.max_concurrent()));
+        v["in_flight"] = json!(self.in_flight.load(Ordering::SeqCst));
         v["hosts"] = json!(hosts);
         v
     }
@@ -408,6 +512,65 @@ mod tests {
             drop(p.acquire("h", None).await.expect("acquire"));
         }
         assert_eq!(t0.elapsed(), Duration::from_millis(750));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slot_counts_in_flight() {
+        let p = pool(PoolConfig::default());
+        let s = p.slot(None).await.expect("slot");
+        assert_eq!(p.snapshot()["in_flight"], 1);
+        drop(s);
+        assert_eq!(p.snapshot()["in_flight"], 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backed_off_host_holds_no_slot() {
+        let p = pool(PoolConfig {
+            max_concurrent: 1,
+            ..PoolConfig::default()
+        });
+        p.observe("bad", 503, Some("60"));
+        let bad = tokio::spawn({
+            let p = Arc::clone(&p);
+            async move { p.acquire("bad", None).await.map(drop) }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(p.snapshot()["in_flight"], 0);
+        let good = tokio::time::timeout(Duration::from_millis(10), p.acquire("good", None))
+            .await
+            .expect("not starved")
+            .expect("slot");
+        drop(good);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        bad.await.expect("join").expect("the backed-off host goes later");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pool_set_keeps_strikes_and_resizes() {
+        let pools = Pools::default();
+        let cfg = |n: u32| {
+            BTreeMap::from([(
+                "t".to_owned(),
+                PoolConfig {
+                    max_concurrent: n,
+                    ..PoolConfig::default()
+                },
+            )])
+        };
+        pools.sync(&cfg(2));
+        let p = pools.get("t").expect("pool");
+        p.observe("h", 429, Some("5"));
+        let a = p.slot(None).await.expect("a");
+        let b = p.slot(None).await.expect("b");
+        pools.sync(&cfg(1));
+        assert!(Arc::ptr_eq(&p, &pools.get("t").expect("pool")));
+        assert_eq!(p.hosts.lock().expect("lock")["h"].strikes, 1);
+        drop(a);
+        assert_eq!(p.sem.available_permits(), 0, "the shrink retired a");
+        drop(b);
+        assert_eq!(p.sem.available_permits(), 1);
+        pools.sync(&cfg(3));
+        assert_eq!(p.sem.available_permits(), 3);
     }
 
     #[tokio::test(start_paused = true)]

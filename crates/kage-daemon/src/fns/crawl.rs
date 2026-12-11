@@ -310,6 +310,39 @@ struct Crawl {
     avoid: Regex,
     /// Actions queued per state.
     max_actions: usize,
+    /// A send was refused for the request budget: the crawl stops.
+    budget_out: std::sync::atomic::AtomicBool,
+}
+
+/// The first queue of a crawl: every seed, then (`meta`) each new origin's robots.txt and
+/// sitemap.xml, so those never use up `max_pages` before the seeds.
+fn initial_queue(seeds: &[Url], meta: bool, seen: &mut HashSet<String>) -> VecDeque<(Url, usize)> {
+    let mut queue = VecDeque::new();
+    for s in seeds {
+        if seen.insert(shape(s)) {
+            queue.push_back((s.clone(), 0));
+        }
+    }
+    if meta {
+        let mut origins = HashSet::new();
+        for s in seeds {
+            if origins.insert(s.origin().ascii_serialization())
+                && let (Ok(robots), Ok(sitemap)) = (s.join("/robots.txt"), s.join("/sitemap.xml"))
+            {
+                for u in [robots, sitemap] {
+                    if seen.insert(shape(&u)) {
+                        queue.push_back((u, 0));
+                    }
+                }
+            }
+        }
+    }
+    queue
+}
+
+/// Whether `e` is the request budget running out (its exit code, not its text).
+fn budget_spent(e: &CallError) -> bool {
+    e.exit == kage_rpc::exit::BUDGET
 }
 
 /// Whether `u` is in the crawl's reach: the scope's includes, else the seeds' hosts.
@@ -423,10 +456,20 @@ impl Crawl {
                 (row, found, posts)
             }
             Err(e) => {
+                if budget_spent(&e) {
+                    self.budget_out
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 row.error = e.message;
                 (row, Vec::new(), Vec::new())
             }
         }
+    }
+
+    /// Whether the request budget ran out (a static send, or a browser page's request).
+    fn spent(&self, page: Option<&CrawlPage>) -> bool {
+        self.budget_out.load(std::sync::atomic::Ordering::Relaxed)
+            || page.is_some_and(CrawlPage::budget_spent)
     }
 
     /// Loads `u` in the crawl page and reads the DOM's links (and POST forms).
@@ -572,18 +615,7 @@ impl Crawl {
             }
         };
         if pages == 0 && queue.is_empty() {
-            let mut origins = HashSet::new();
-            for s in seeds {
-                if origins.insert(s.origin().ascii_serialization())
-                    && let (Ok(robots), Ok(sitemap)) =
-                        (s.join("/robots.txt"), s.join("/sitemap.xml"))
-                    && self.profile.is_none()
-                {
-                    enqueue(&mut seen, &mut queue, robots, 0);
-                    enqueue(&mut seen, &mut queue, sitemap, 0);
-                }
-                enqueue(&mut seen, &mut queue, s, 0);
-            }
+            queue = initial_queue(&seeds, self.profile.is_none(), &mut seen);
         }
         let snapshot = |queue: &VecDeque<(Url, usize)>,
                         posts: &VecDeque<(Url, String, usize)>,
@@ -656,7 +688,7 @@ impl Crawl {
                 continue;
             }
             errors += usize::from(!row.error.is_empty());
-            let budget_out = row.error.contains("budget");
+            let budget_out = self.spent(page);
             self.add_row(row).await;
             if budget_out {
                 break;
@@ -948,7 +980,7 @@ impl Crawl {
                 continue;
             }
             errors += usize::from(!row.error.is_empty());
-            let budget_out = row.error.contains("budget");
+            let budget_out = self.spent(Some(page));
             self.add_row(row).await;
             if budget_out {
                 break;
@@ -1035,6 +1067,7 @@ pub(super) fn start_crawl(
         submit_forms: a.bool("submit_forms")?,
         avoid,
         max_actions: usize::try_from(max_actions).unwrap_or(30),
+        budget_out: std::sync::atomic::AtomicBool::new(false),
     };
     let spec = json!({"seeds": seeds.iter().map(Url::as_str).collect::<Vec<_>>(), "max_pages": max_pages, "browser": crawl.profile, "spa": spa});
     let job = jobs::Resume::or_new(resume, || {
@@ -1065,7 +1098,10 @@ pub(super) fn start_crawl(
         } else {
             "failed"
         };
-        finish(&d, id, &session, state, &error, result);
+        let _ = tokio::task::spawn_blocking(move || {
+            finish(&d, id, &session, state, &error, result);
+        })
+        .await;
     });
     Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": max_pages}))
 }
@@ -1073,6 +1109,32 @@ pub(super) fn start_crawl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_budget_code_stops_a_crawl() {
+        assert!(!budget_spent(&CallError::runtime(
+            "send: connect budget.example.com: refused"
+        )));
+        assert!(budget_spent(&CallError::budget(
+            "request budget exhausted (1/1)"
+        )));
+    }
+
+    #[test]
+    fn seeds_come_before_robots_and_sitemaps() {
+        let seeds = [
+            Url::parse("https://t.test/a").unwrap(),
+            Url::parse("https://t.test/b").unwrap(),
+        ];
+        let order = |meta: bool| -> Vec<String> {
+            initial_queue(&seeds, meta, &mut HashSet::new())
+                .into_iter()
+                .map(|(u, _)| u.path().to_owned())
+                .collect()
+        };
+        assert_eq!(order(true), ["/a", "/b", "/robots.txt", "/sitemap.xml"]);
+        assert_eq!(order(false), ["/a", "/b"]);
+    }
 
     fn strs(v: Vec<Url>) -> Vec<String> {
         v.into_iter().map(|u| u.to_string()).collect()

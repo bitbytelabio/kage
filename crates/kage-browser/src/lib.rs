@@ -319,6 +319,18 @@ impl Running {
     /// Navigates the page of session `sid` (attached, `Page` enabled) and waits for its load
     /// event (≤ `wait`).
     pub async fn goto_session(&self, sid: &str, url: &str, wait: Duration) -> Result<Value> {
+        self.goto_session_ext(sid, url, wait, &|| Duration::ZERO)
+            .await
+    }
+
+    /// [`Self::goto_session`] whose `wait` does not count time `paused` reports (a paused job).
+    pub async fn goto_session_ext(
+        &self,
+        sid: &str,
+        url: &str,
+        wait: Duration,
+        paused: &(dyn Fn() -> Duration + Send + Sync),
+    ) -> Result<Value> {
         let mut ev = self.cdp.subscribe();
         let nav = self
             .call(Some(sid), "Page.navigate", json!({"url": url}))
@@ -326,29 +338,29 @@ impl Running {
         if let Some(e) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
             return Err(Error::Page(format!("navigate {url}: {e}")));
         }
-        let loaded = tokio::time::timeout(wait, async {
-            loop {
-                match ev.recv().await {
-                    Ok(e)
-                        if e.method == "Page.loadEventFired"
-                            && e.session_id.as_deref() == Some(sid) =>
-                    {
-                        return true;
-                    }
-                    Ok(_) => {}
-                    // A busy page overflowed the event buffer, maybe past the load event: ask.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let state = self.eval_session(sid, "document.readyState").await.ok();
-                        if state.as_ref().and_then(Value::as_str) == Some("complete") {
-                            return true;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+        let (start, p0) = (tokio::time::Instant::now(), paused());
+        let loaded = loop {
+            let deadline = start + wait + paused().saturating_sub(p0);
+            match tokio::time::timeout_at(deadline, ev.recv()).await {
+                Ok(Ok(e))
+                    if e.method == "Page.loadEventFired" && e.session_id.as_deref() == Some(sid) =>
+                {
+                    break true;
                 }
+                Ok(Ok(_)) => {}
+                // A busy page overflowed the event buffer, maybe past the load event: ask.
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let state = self.eval_session(sid, "document.readyState").await.ok();
+                    if state.as_ref().and_then(Value::as_str) == Some("complete") {
+                        break true;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break false,
+                // Paused meanwhile: the deadline moved.
+                Err(_) if tokio::time::Instant::now() < start + wait + paused().saturating_sub(p0) => {}
+                Err(_) => break false,
             }
-        })
-        .await
-        .unwrap_or(false);
+        };
         let href = self
             .eval_session(sid, "location.href")
             .await

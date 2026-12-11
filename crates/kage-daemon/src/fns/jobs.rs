@@ -442,7 +442,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                 cancel.cancel();
                 return Err(e.message);
             }
-            pool.acquire_blocking(host, &cancel)?;
+            pool.wait_blocking(host, &cancel)?;
             d.pacer.acquire_blocking(host, rate);
             Ok(())
         })
@@ -463,6 +463,10 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         tls_policy: Some((*cx.d.traffic.upstream_tls()).clone()),
         scope_gate: crate::egress::EgressGate::for_session(cx),
         on_response: Some(pool_observer(&d, &session, &pool)),
+        slots: Some(Arc::new(PoolSlots {
+            pool: Arc::clone(&pool),
+            ctl: Arc::clone(&live.ctl),
+        })),
         limits: kage_intruder::Limits {
             max_concurrent_connections: pool.max_concurrent(),
             ..kage_intruder::Limits::default()
@@ -590,6 +594,40 @@ fn check_scripts(cx: &Cx, a: &Args<'_>, strength: &str) -> Result<Vec<ScanCheck>
     Ok(checks)
 }
 
+/// [`jobs::ranked`] on a blocking thread (it scores every row).
+async fn ranked_async(cx: &Cx, id: i64) -> Result<Vec<jobs::Ranked>, CallError> {
+    let s = Arc::clone(&cx.d.state);
+    tokio::task::spawn_blocking(move || jobs::ranked(&s, id))
+        .await
+        .map_err(|e| CallError::runtime(e.to_string()))?
+}
+
+/// A pool's slots as an Intruder run's shared cap: each request holds one while it is out.
+struct PoolSlots {
+    pool: Arc<crate::pools::Pool>,
+    ctl: Arc<crate::jobs::JobCtl>,
+}
+
+impl kage_intruder::SendSlots for PoolSlots {
+    fn capacity(&self) -> usize {
+        self.pool.max_concurrent()
+    }
+
+    fn acquire(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<kage_intruder::SendSlot, String>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            self.pool
+                .slot(Some(&self.ctl))
+                .await
+                .map(|p| Box::new(p) as kage_intruder::SendSlot)
+                .map_err(|e| e.message)
+        })
+    }
+}
+
 /// Largest `--checks` script.
 const MAX_CHECK_SCRIPT: u64 = 1 << 20;
 
@@ -684,10 +722,12 @@ fn exec_opts(live: &Live, max_ops: u64, timeout: Option<Duration>) -> ExecOption
             _ = done.wait_for(|d| *d) => {}
         }
     });
+    let ctl = Arc::clone(&live.ctl);
     ExecOptions {
         max_ops,
         timeout,
         cancel: flag,
+        paused: Some(Arc::new(move || ctl.paused_for())),
     }
 }
 
@@ -1185,7 +1225,7 @@ async fn wait(cx: &Cx, id: i64, secs: u64) -> Result<Value, CallError> {
         jobs::get(&cx.d.state, id)?.ok_or_else(|| CallError::not_found(format!("no job {id}")))?;
     if v["state"] == "running" || v["state"] == "paused" {
         v["pending"] = json!(true);
-    } else if let Ok(r) = jobs::ranked(&cx.d.state, id) {
+    } else if let Ok(r) = ranked_async(cx, id).await {
         v["rows"] = json!(r.len());
         v["anomalies"] = json!(r.iter().filter(|x| x.anomaly >= ANOMALY_AT).count());
     }
@@ -1437,7 +1477,7 @@ fn register_more(r: &mut Registry<Cx>) {
             let a = Args::new("job.show", &v);
             let id = job_id(&a.req_str("job")?)?;
             let mut out = jobs::get(&cx.d.state, id)?.ok_or_else(|| CallError::not_found(format!("no job {id}")))?;
-            let mut r = jobs::ranked(&cx.d.state, id)?;
+            let mut r = ranked_async(&cx, id).await?;
             out["rows"] = json!(r.len());
             out["anomalies"] = json!(r.iter().filter(|x| x.anomaly >= ANOMALY_AT).count());
             r.sort_by(|x, y| y.anomaly.total_cmp(&x.anomaly));
@@ -1469,10 +1509,7 @@ fn register_more(r: &mut Registry<Cx>) {
             if after.is_some() && sort == "anomaly" {
                 return Err(CallError::usage("after needs sort n, status, len or time (anomaly scores change while a job runs); use offset"));
             }
-            let state = Arc::clone(&cx.d.state);
-            let mut r = tokio::task::spawn_blocking(move || jobs::ranked(&state, id))
-                .await
-                .map_err(|e| CallError::runtime(e.to_string()))??;
+            let mut r = ranked_async(&cx, id).await?;
             let total = r.len();
             // The cursor row's key, from the unfiltered rows (it may be filtered away now).
             let cursor = after.map(|n| (n, r.iter().find(|x| x.n == n).map(|x| sort_key(&sort, x)).or((sort == "n").then_some(0))));
@@ -1660,7 +1697,7 @@ fn register_more(r: &mut Registry<Cx>) {
             jobs::set_args(&cx.d.state, id, &args);
             let mut out = wait(&cx, id, secs).await?;
             if out.get("pending").is_none() {
-                let rows = jobs::ranked(&cx.d.state, id)?;
+                let rows = ranked_async(&cx, id).await?;
                 out["matrix"] = rows
                     .iter()
                     .map(|r| {

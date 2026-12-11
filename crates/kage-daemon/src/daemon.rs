@@ -130,6 +130,8 @@ pub struct Daemon {
     pub(crate) passive: crate::fns::issues::Passive,
     /// The browser engine (created on first use) and the running profiles.
     pub(crate) browser: tokio::sync::OnceCell<kage_browser::Engine>,
+    /// Held while a browser profile starts (`browser.max_running` and the map stay exact).
+    pub(crate) browser_start: tokio::sync::Mutex<()>,
     pub(crate) browsers:
         std::sync::Mutex<std::collections::HashMap<String, Arc<kage_browser::Running>>>,
     /// Login recordings in progress, by profile (`browser.record_*`).
@@ -638,6 +640,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         passive,
         browser: tokio::sync::OnceCell::new(),
         browsers: std::sync::Mutex::new(std::collections::HashMap::new()),
+        browser_start: tokio::sync::Mutex::new(()),
         recordings: crate::fns::browser_login::recordings(),
         control: std::sync::Mutex::new(None),
         idem_inflight: std::sync::Mutex::default(),

@@ -212,6 +212,15 @@ fn sync_vault(d: &Daemon, account: &str, profile: &str, allowed: Option<&[String
     }
 }
 
+/// Work the browser bridge's worker does in order.
+enum BridgeWork {
+    Arm { target: String, url: String },
+    Presence { target: String, url: String },
+    Destroyed(String),
+    Sync(VaultSync),
+    Resync,
+}
+
 /// Arms every page target (existing and new) with a virtual authenticator carrying the
 /// account's passkeys, and syncs authenticator events back to the vault. In account-bound
 /// profiles user presence follows the page's host (the account's RPs only).
@@ -224,96 +233,127 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
     );
     tokio::spawn(async move {
         let mut ev = run.cdp.subscribe();
-        let mut armed: HashSet<String> = HashSet::new();
-        let (d2, acc) = (Arc::clone(&d), account.clone());
-        let allowed: Option<Arc<[String]>> =
-            tokio::task::spawn_blocking(move || allowed_rps(&d2, &acc))
-                .await
-                .ok()
-                .flatten()
-                .map(Arc::from);
-        let arm = |target: String, url: String, armed: &mut HashSet<String>| {
-            let fresh = armed.insert(target.clone());
-            let (d, run, account, allowed) = (
+        // The event loop only queues work; one worker does it in order, so a slow attach or
+        // vault write never makes the loop lag (and miss a navigation it must gate).
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BridgeWork>();
+        let worker = {
+            let (d, run, name, account) = (
                 Arc::clone(&d),
                 Arc::clone(&run),
+                name.clone(),
                 account.clone(),
-                allowed.clone(),
             );
-            async move {
-                if !fresh {
-                    return;
-                }
-                let Ok(sid) = run.attach(&target).await else {
-                    return;
+            tokio::spawn(async move {
+                let mut armed: HashSet<String> = HashSet::new();
+                let (d2, acc) = (Arc::clone(&d), account.clone());
+                let allowed: Option<Arc<[String]>> =
+                    tokio::task::spawn_blocking(move || allowed_rps(&d2, &acc))
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(Arc::from);
+                let arm = async |target: String, url: String, armed: &mut HashSet<String>| {
+                    if !armed.insert(target.clone()) {
+                        return;
+                    }
+                    let Ok(sid) = run.attach(&target).await else {
+                        return;
+                    };
+                    let (d2, acc) = (Arc::clone(&d), account.clone());
+                    let creds = tokio::task::spawn_blocking(move || account_creds(&d2, &acc))
+                        .await
+                        .unwrap_or_default();
+                    let presence = presence_for(&url, allowed.as_deref());
+                    if let Err(e) = webauthn::install(&run, &sid, &creds, presence).await {
+                        tracing::debug!("webauthn on {target}: {e}");
+                    }
+                    let _ = run
+                        .call(Some(&sid), "Runtime.runIfWaitingForDebugger", json!({}))
+                        .await;
                 };
-                let d2 = Arc::clone(&d);
-                let acc = account.clone();
-                let creds = tokio::task::spawn_blocking(move || account_creds(&d2, &acc))
-                    .await
-                    .unwrap_or_default();
-                let presence = presence_for(&url, allowed.as_deref());
-                if let Err(e) = webauthn::install(&run, &sid, &creds, presence).await {
-                    tracing::debug!("webauthn on {target}: {e}");
+                let presence = async |target: &str, url: &str, armed: &HashSet<String>| {
+                    if allowed.is_none() || !armed.contains(target) {
+                        return;
+                    }
+                    if let Ok(sid) = run.attach(target).await {
+                        let on = presence_for(url, allowed.as_deref());
+                        if let Err(err) = webauthn::set_presence(&run, &sid, on).await {
+                            tracing::debug!("webauthn presence on {target}: {err}");
+                        }
+                    }
+                };
+                while let Some(w) = rx.recv().await {
+                    match w {
+                        BridgeWork::Arm { target, url } => arm(target, url, &mut armed).await,
+                        BridgeWork::Presence { target, url } => {
+                            presence(&target, &url, &armed).await;
+                        }
+                        BridgeWork::Destroyed(target) => {
+                            armed.remove(&target);
+                            run.forget(&target).await;
+                        }
+                        BridgeWork::Sync(s) => {
+                            let (d2, acc, n, al) = (
+                                Arc::clone(&d),
+                                account.clone(),
+                                name.clone(),
+                                allowed.clone(),
+                            );
+                            let _ = tokio::task::spawn_blocking(move || {
+                                sync_vault(&d2, &acc, &n, al.as_deref(), s);
+                            })
+                            .await;
+                        }
+                        // Events were missed: arm what is new, set presence on the rest.
+                        BridgeWork::Resync => {
+                            if let Ok(pages) = run.pages().await {
+                                for (t, url) in pages {
+                                    if armed.contains(&t) {
+                                        presence(&t, &url, &armed).await;
+                                    } else {
+                                        arm(t, url, &mut armed).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                let _ = run
-                    .call(Some(&sid), "Runtime.runIfWaitingForDebugger", json!({}))
-                    .await;
-            }
+            })
         };
         let _ = run
             .call(None, "Target.setDiscoverTargets", json!({"discover": true}))
             .await;
-        if let Ok(pages) = run.pages().await {
-            for (t, url) in pages {
-                arm(t, url, &mut armed).await;
-            }
-        }
+        let _ = tx.send(BridgeWork::Resync);
         loop {
             let e = match ev.recv().await {
                 Ok(e) => e,
-                // A slow arm() let events pile up: skip them, the browser still runs.
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let _ = tx.send(BridgeWork::Resync);
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
             let info = &e.params["targetInfo"];
             let target = info["targetId"].as_str().unwrap_or_default().to_owned();
             let url = info["url"].as_str().unwrap_or_default().to_owned();
-            match e.method.as_str() {
+            let work = match e.method.as_str() {
                 "Target.targetCreated" if info["type"] == "page" => {
-                    arm(target, url, &mut armed).await;
+                    Some(BridgeWork::Arm { target, url })
                 }
-                "Target.targetInfoChanged" if info["type"] == "page" && allowed.is_some() => {
-                    if armed.contains(&target)
-                        && let Ok(sid) = run.attach(&target).await
-                    {
-                        let on = presence_for(&url, allowed.as_deref());
-                        if let Err(err) = webauthn::set_presence(&run, &sid, on).await {
-                            tracing::debug!("webauthn presence on {target}: {err}");
-                        }
-                    }
+                "Target.targetInfoChanged" if info["type"] == "page" => {
+                    Some(BridgeWork::Presence { target, url })
                 }
-                "Target.targetDestroyed" => {
-                    let target = e.params["targetId"].as_str().unwrap_or_default();
-                    armed.remove(target);
-                    run.forget(target).await;
-                }
-                _ => {
-                    if let Some(s) = webauthn::sync_of(&e) {
-                        let (d2, acc, n, al) = (
-                            Arc::clone(&d),
-                            account.clone(),
-                            name.clone(),
-                            allowed.clone(),
-                        );
-                        let _ = tokio::task::spawn_blocking(move || {
-                            sync_vault(&d2, &acc, &n, al.as_deref(), s);
-                        })
-                        .await;
-                    }
-                }
+                "Target.targetDestroyed" => Some(BridgeWork::Destroyed(
+                    e.params["targetId"].as_str().unwrap_or_default().to_owned(),
+                )),
+                _ => webauthn::sync_of(&e).map(BridgeWork::Sync),
+            };
+            if let Some(w) = work {
+                let _ = tx.send(w);
             }
         }
+        drop(tx);
+        let _ = worker.await;
         // Forget it only if the map still holds this browser (a restart may have replaced it).
         let ours = {
             let mut m = d.browsers.lock().unwrap_or_else(|e| e.into_inner());
@@ -342,6 +382,11 @@ pub(crate) async fn start(
     geo_auto: bool,
     widevine: bool,
 ) -> Result<Arc<Running>, CallError> {
+    if let Some(r) = running(&cx.d, name) {
+        return Ok(r);
+    }
+    // One start at a time: the check, the cap and the insert below see each other.
+    let _starting = cx.d.browser_start.lock().await;
     if let Some(r) = running(&cx.d, name) {
         return Ok(r);
     }
@@ -426,7 +471,6 @@ fn trust_mode(run: &Running) -> &'static str {
     }
 }
 
-/// A running profile, for reads (never starts one).
 /// Redacts the stored values of a `browser.storage` result (`{local: {k: v}, session: {k: v}}`);
 /// keys stay.
 fn redact_leaves(v: &mut Value) {
@@ -441,6 +485,7 @@ fn redact_leaves(v: &mut Value) {
     }
 }
 
+/// A running profile, for reads (never starts one).
 fn need_running(cx: &Cx, a: &Args<'_>) -> Result<(String, Arc<Running>), CallError> {
     let name = a.req_str("name")?;
     let r = running(&cx.d, &name).ok_or_else(|| {

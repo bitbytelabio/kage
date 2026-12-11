@@ -38,6 +38,20 @@ pub use kage_wire::Resolve;
 pub type CheckRequest =
     Arc<dyn Fn(&kage_wire::endpoint::Endpoint, &[u8]) -> Result<(), String> + Send + Sync>;
 
+/// A slot in a shared cap on requests in flight; dropping it frees the slot.
+pub type SendSlot = Box<dyn Send + Sync>;
+
+/// A shared cap on requests in flight (a kage resource pool): engines take a slot before
+/// sending a job and hold it until the job completes or goes back to the queue.
+pub trait SendSlots: Send + Sync {
+    /// Slots in total (more unopened gated requests would deadlock).
+    fn capacity(&self) -> usize;
+    /// Waits for a slot; an error cancels the engine.
+    fn acquire(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SendSlot, String>> + Send + '_>>;
+}
+
 /// Sees every response as it arrives: the engine endpoint's host and the response head (status
 /// line and headers), e.g. to back off a host that answers 429.
 pub type OnResponse = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
@@ -92,6 +106,8 @@ pub struct RunConfig {
     pub pause: Option<tokio::sync::watch::Receiver<bool>>,
     /// `None` lets responses pass unobserved.
     pub on_response: Option<OnResponse>,
+    /// `None` sends without a shared cap.
+    pub slots: Option<Arc<dyn SendSlots>>,
     /// Wordlists added to the bundled ones as `wordlists.<name>`, iterated line by line like
     /// them. A name must match `[a-z][a-z0-9_]*` and differ from every bundled wordlist and from
     /// `observed_words`, `clipboard`, `bruteforce`; otherwise `run` fails with `Error::Wordlist`.
@@ -169,6 +185,7 @@ pub(crate) struct RunShared {
     cancel: CancellationToken,
     pause: Option<tokio::sync::watch::Receiver<bool>>,
     on_response: Option<OnResponse>,
+    pub(crate) slots: Option<Arc<dyn SendSlots>>,
 }
 
 impl RunShared {
@@ -248,6 +265,7 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         cancel: config.cancel,
         pause: config.pause,
         on_response: config.on_response,
+        slots: config.slots,
     });
     let target = TargetHandle {
         req: latin1_decode(&request).into(),

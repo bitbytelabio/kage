@@ -3,7 +3,7 @@
 //! and the state model of the SPA crawl (`spa`): a page state is its path plus its visible
 //! interactive elements; actions are clicks and form submissions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -165,9 +165,34 @@ struct Shared {
     main_error: Option<String>,
     /// `METHOD url` of XHR/fetch requests since the last take.
     requests: Vec<String>,
-    /// XHR/fetch requests in flight.
+    /// XHR/fetch requests in flight, as `session \u{1f} requestId`.
     inflight: HashSet<String>,
     last_change: Option<Instant>,
+    /// Pool slots of paced requests until they finish, by `session \u{1f} networkId`.
+    permits: HashMap<String, crate::pools::Permit>,
+    /// A send was refused for the request budget.
+    budget_out: bool,
+}
+
+impl Shared {
+    /// Drops what a detached session left in flight.
+    fn forget_session(&mut self, sid: &str) {
+        let prefix = format!("{sid}\u{1f}");
+        self.inflight.retain(|k| !k.starts_with(&prefix));
+        self.permits.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    /// Forgets every request in flight (missed events, a new page).
+    fn reset_inflight(&mut self) {
+        self.inflight.clear();
+        self.permits.clear();
+        self.last_change = None;
+    }
+}
+
+/// The key of request `id` of session `sid` in [`Shared`].
+fn req_key(sid: &str, id: &str) -> String {
+    format!("{sid}\u{1f}{id}")
 }
 
 /// A crawl's browser page.
@@ -177,6 +202,8 @@ pub(super) struct CrawlPage {
     shared: Arc<Mutex<Shared>>,
     targets: Arc<Mutex<Targets>>,
     guard: JoinHandle<()>,
+    /// The crawl job: its paused time does not count against page waits.
+    job: Option<Arc<crate::jobs::JobCtl>>,
 }
 
 impl CrawlPage {
@@ -208,6 +235,7 @@ impl CrawlPage {
             shared,
             targets,
             guard,
+            job: cx.job.clone(),
         })
     }
 
@@ -223,17 +251,27 @@ impl CrawlPage {
 
     /// Waits until no XHR/fetch has been in flight for 500 ms (≤ 5 s).
     async fn settle(&self) {
-        let cap = Instant::now() + SETTLE_CAP;
+        let (cap, p0) = (Instant::now() + SETTLE_CAP, self.paused_for());
         loop {
             let quiet = {
                 let s = lock(&self.shared);
                 s.inflight.is_empty() && s.last_change.is_none_or(|t| t.elapsed() >= QUIET)
             };
-            if quiet || Instant::now() >= cap {
+            if quiet || Instant::now() >= cap + self.paused_for().saturating_sub(p0) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Time the crawl job spent paused.
+    fn paused_for(&self) -> Duration {
+        self.job.as_ref().map_or(Duration::ZERO, |j| j.paused_for())
+    }
+
+    /// Whether a send was refused for the request budget.
+    pub(super) fn budget_spent(&self) -> bool {
+        lock(&self.shared).budget_out
     }
 
     /// Navigates to `url` and settles; the final URL, main-document status and title.
@@ -253,8 +291,14 @@ impl CrawlPage {
             s.main_status = None;
             s.main_error = None;
             s.requests.clear();
+            s.reset_inflight();
         }
-        let nav = self.run.goto_session(&self.ctx.sid, url, LOAD_WAIT).await;
+        let job = self.job.clone();
+        let paused = move || job.as_ref().map_or(Duration::ZERO, |j| j.paused_for());
+        let nav = self
+            .run
+            .goto_session_ext(&self.ctx.sid, url, LOAD_WAIT, &paused)
+            .await;
         if let Some(e) = lock(&self.shared).main_error.take() {
             return Err(e);
         }
@@ -536,6 +580,8 @@ fn spawn_guard(
             let e = match events.recv().await {
                 Ok(e) => e,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // The finish events of requests in flight may be among the missed ones.
+                    lock(&shared).reset_inflight();
                     // Missed events may include paused requests, which would wait forever.
                     tokio::spawn(release_stuck(
                         cx.clone(),
@@ -547,6 +593,11 @@ fn spawn_guard(
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
+            if e.method == "Target.detachedFromTarget"
+                && let Some(child) = e.params["sessionId"].as_str()
+            {
+                lock(&shared).forget_session(child);
+            }
             if track_target(&run, &e, &mut sessions, &targets, enforced) {
                 continue;
             }
@@ -579,14 +630,14 @@ fn spawn_guard(
                         p["request"]["url"].as_str().unwrap_or_default()
                     ));
                     s.inflight
-                        .insert(p["requestId"].as_str().unwrap_or_default().to_owned());
+                        .insert(req_key(&from, p["requestId"].as_str().unwrap_or_default()));
                     s.last_change = Some(Instant::now());
                 }
                 "Network.loadingFinished" | "Network.loadingFailed" => {
+                    let key = req_key(&from, p["requestId"].as_str().unwrap_or_default());
                     let mut s = lock(&shared);
-                    if s.inflight
-                        .remove(p["requestId"].as_str().unwrap_or_default())
-                    {
+                    s.permits.remove(&key);
+                    if s.inflight.remove(&key) {
                         s.last_change = Some(Instant::now());
                     }
                 }
@@ -709,17 +760,37 @@ async fn paused(
         return fail(e.message).await;
     }
     if let Err(e) = super::http::spend(&cx, 1) {
+        if e.exit == kage_rpc::exit::BUDGET {
+            lock(&shared).budget_out = true;
+        }
         return fail(e.message).await;
     }
     let host = url.host_str().unwrap_or_default().to_owned();
     let pool_name = cx.job.as_ref().map_or("default", |j| j.pool.as_str());
-    match cx.d.pools.get(pool_name) {
+    // The slot is held until the request finishes (`loadingFinished|Failed`); a redirect that
+    // pauses again gives back its own slot first.
+    let net_key = p["networkId"]
+        .as_str()
+        .filter(|n| !n.is_empty())
+        .map(|n| req_key(&sid, n));
+    if let Some(k) = &net_key {
+        lock(&shared).permits.remove(k);
+    }
+    let permit = match cx.d.pools.get(pool_name) {
         Ok(pool) => match pool.acquire(&host, cx.job.as_deref()).await {
-            Ok(permit) => drop(permit),
+            Ok(permit) => permit,
             Err(e) => return fail(e.message).await,
         },
         Err(e) => return fail(e.message).await,
-    }
+    };
+    // Without a network id, held until the request is let go below.
+    let _held = match &net_key {
+        Some(k) => {
+            lock(&shared).permits.insert(k.clone(), permit);
+            None
+        }
+        None => Some(permit),
+    };
     let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
     cx.d.pacer.acquire(&host, rps).await;
     let Some(key) = persona else {
@@ -756,5 +827,19 @@ async fn release_stuck(cx: Cx, run: Arc<Running>, top: String, sessions: Vec<Str
     for s in sessions {
         let _ = run.call(Some(&s), "Fetch.disable", json!({})).await;
         let _ = run.call(Some(&s), "Fetch.enable", fetch_patterns()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_detached_session_leaves_nothing_in_flight() {
+        let mut s = Shared::default();
+        s.inflight.insert(req_key("s1", "1"));
+        s.inflight.insert(req_key("s2", "1"));
+        s.forget_session("s1");
+        assert_eq!(s.inflight, HashSet::from([req_key("s2", "1")]));
     }
 }

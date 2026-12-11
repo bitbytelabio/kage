@@ -271,6 +271,8 @@ pub(crate) struct Job {
     pub(crate) head_request: bool,
     /// Translate to HTTP/2 the kettled way (`to_h2`).
     pub(crate) kettled: bool,
+    /// The run's shared slot while the job is out for sending.
+    pub(crate) slot: Option<crate::script::SendSlot>,
 }
 
 pub(crate) enum Event {
@@ -324,6 +326,27 @@ impl JobQueue {
         q.main.clear();
     }
 
+    /// Waits until a job is queued, without taking it; `false` once `cancel` fires.
+    pub(crate) async fn ready(&self, cancel: &CancellationToken) -> bool {
+        loop {
+            let mut notified = pin!(self.notify.notified());
+            notified.as_mut().enable();
+            if cancel.is_cancelled() {
+                return false;
+            }
+            {
+                let q = lock(&self.inner);
+                if !(q.retry.is_empty() && q.main.is_empty()) {
+                    return true;
+                }
+            }
+            tokio::select! {
+                () = notified => {}
+                () = cancel.cancelled() => return false,
+            }
+        }
+    }
+
     /// Waits for the next job; `None` once `cancel` fires. Cancel-safe.
     pub(crate) async fn next_job(&self, cancel: &CancellationToken) -> Option<Job> {
         loop {
@@ -353,6 +376,7 @@ pub(crate) type BoxIo = Box<dyn Io>;
 pub(crate) struct RunHooks {
     pub(crate) pause: Option<watch::Receiver<bool>>,
     pub(crate) on_response: Option<crate::script::OnResponse>,
+    pub(crate) slots: Option<Arc<dyn crate::script::SendSlots>>,
 }
 
 pub(crate) struct EngineCore {
@@ -386,6 +410,8 @@ pub(crate) struct EngineCore {
     /// While `true`, workers take no new job (a paused run).
     pause: Option<watch::Receiver<bool>>,
     on_response: Option<crate::script::OnResponse>,
+    /// The run's shared cap on requests in flight.
+    slots: Option<Arc<dyn crate::script::SendSlots>>,
 }
 
 impl EngineCore {
@@ -462,6 +488,7 @@ impl EngineCore {
             addrs: OnceCell::new(),
             pause: hooks.pause,
             on_response: hooks.on_response,
+            slots: hooks.slots,
         })
     }
 
@@ -472,17 +499,41 @@ impl EngineCore {
         }
     }
 
-    /// The next job to send, once the run is not paused; `None` when cancelled.
+    /// The next job to send, once the run is not paused and (with shared slots) a slot is
+    /// free; `None` when cancelled. Cancel-safe: dropping it can only drop a slot, never a job.
     pub(crate) async fn next_job(&self) -> Option<Job> {
-        if let Some(p) = &self.pause {
-            let mut p = p.clone();
-            tokio::select! {
-                // A dropped sender cannot pause any more: go on.
-                _ = p.wait_for(|paused| !*paused) => {}
+        loop {
+            if let Some(p) = &self.pause {
+                let mut p = p.clone();
+                tokio::select! {
+                    // A dropped sender cannot pause any more: go on.
+                    _ = p.wait_for(|paused| !*paused) => {}
+                    () = self.cancel.cancelled() => return None,
+                }
+            }
+            let Some(slots) = &self.slots else {
+                return self.queue.next_job(&self.cancel).await;
+            };
+            if !self.queue.ready(&self.cancel).await {
+                return None;
+            }
+            let slot = tokio::select! {
+                s = slots.acquire() => s,
                 () = self.cancel.cancelled() => return None,
+            };
+            let slot = match slot {
+                Ok(s) => s,
+                Err(e) => {
+                    self.cancel(&format!("Pool: {e}"));
+                    return None;
+                }
+            };
+            // Another worker may have taken the job meanwhile: the slot goes back.
+            if let Some(mut job) = self.queue.try_next() {
+                job.slot = Some(slot);
+                return Some(job);
             }
         }
-        self.queue.next_job(&self.cancel).await
     }
 
     pub(crate) fn state(&self) -> u8 {
@@ -590,6 +641,7 @@ impl EngineCore {
             return self.fail_permanently(job, "not processed by the server".to_owned());
         }
         unreach_gate(&mut job);
+        job.slot = None;
         self.queue.push_retry(job);
     }
 
@@ -631,6 +683,7 @@ impl EngineCore {
                 "Autorecovering error ({err}); retrying request {id}"
             ));
             unreach_gate(&mut job);
+            job.slot = None;
             self.queue.push_retry(job);
             return;
         }

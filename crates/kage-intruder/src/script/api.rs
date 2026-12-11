@@ -219,25 +219,40 @@ pub(super) fn build(
     engine
 }
 
-fn validate_gate_capacity(core: &EngineCore, kind: EngineKind, name: &str) -> Fallible<()> {
+/// Longest a `queue` call waits for room in a full queue (paused time not counted).
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(1800);
+
+fn validate_gate_capacity(
+    core: &EngineCore,
+    kind: EngineKind,
+    name: &str,
+    slots: Option<usize>,
+) -> Fallible<()> {
     let gates = lock(&core.gates);
     if let Some(gate) = gates.get(name)
         && gate.is_opening()
     {
         return Err(format!("gate '{name}' is already open").into());
     }
-    if kind == EngineKind::Threaded {
-        let unopened_total: usize = gates
-            .values()
-            .filter(|g| !g.is_opening())
-            .map(|g| g.active())
-            .sum();
-        if unopened_total + 1 > core.cfg.concurrent_connections {
-            return Err(
-                "You have queued more gated requests than concurrent_connections, so your run will deadlock"
-                    .into(),
-            );
-        }
+    let unopened_total: usize = gates
+        .values()
+        .filter(|g| !g.is_opening())
+        .map(|g| g.active())
+        .sum();
+    // Gated requests hold their pool slot until the gate opens.
+    if let Some(cap) = slots
+        && unopened_total + 1 > cap
+    {
+        return Err(format!(
+            "You have queued more gated requests than the pool allows in flight (max_concurrent {cap}), so your run will deadlock"
+        )
+        .into());
+    }
+    if kind == EngineKind::Threaded && unopened_total + 1 > core.cfg.concurrent_connections {
+        return Err(
+            "You have queued more gated requests than concurrent_connections, so your run will deadlock"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -258,6 +273,7 @@ fn new_engine(shared: &RunShared, opts: &Map) -> Fallible<EngineHandle> {
         crate::engine::RunHooks {
             pause: shared.pause.clone(),
             on_response: shared.on_response.clone(),
+            slots: shared.slots.clone(),
         },
     )?;
     let core = Arc::new(core);
@@ -416,7 +432,7 @@ fn queue(
         return Err("kettled needs the http2 or http3 engine".into());
     }
     if let Some(name) = &o.gate {
-        validate_gate_capacity(core, kind, name)?;
+        validate_gate_capacity(core, kind, name, shared.slots.as_ref().map(|s| s.capacity()))?;
     }
 
     let words: Vec<String> = payload_words(payloads)
@@ -480,12 +496,16 @@ fn queue(
                 .line("Looks like a non-streaming run, unlimiting the queue");
             core.unbounded.store(true, Ordering::Relaxed);
         } else {
-            let began = Instant::now();
+            let mut began = Instant::now();
             while core.queue.main_len() >= max {
                 if core.is_finished() {
                     return Err(FINISHED.into());
                 }
-                if began.elapsed() > Duration::from_secs(1800) {
+                // A paused run is not stuck: its wait starts over when it resumes.
+                if shared.pause.as_ref().is_some_and(|p| *p.borrow()) {
+                    began = Instant::now();
+                }
+                if began.elapsed() > QUEUE_TIMEOUT {
                     let msg = "Timeout queuing request. Aborting.";
                     core.cancel(msg);
                     return Err(msg.into());
@@ -545,6 +565,7 @@ fn queue(
         attempts: 0,
         head_request,
         kettled: o.kettled,
+        slot: None,
     };
     core.outstanding.fetch_add(1, Ordering::SeqCst);
     match gate {
