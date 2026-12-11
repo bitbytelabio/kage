@@ -1,8 +1,12 @@
+<p align="center">
+  <img src="assets/brand/kage-banner.gif" alt="KAGE — HTTP capture and testing toolkit" width="100%">
+</p>
+
 # Kage
 
 **A Rust toolkit for capturing and testing HTTP traffic.**
 
-Kage brings a recording MITM proxy, traffic history, HAR tools, out-of-band interaction monitoring, and scripted request testing together in one workspace. Use the CLI on its own or embed its libraries in another application.
+Kage (影, "shadow") brings a recording MITM proxy, traffic history, HAR tools, out-of-band interaction monitoring, and scripted request testing together in one workspace. Use the CLI on its own or embed its libraries in another application.
 
 > Use Kage only against systems you own or are authorized to test. Captured traffic and the proxy CA's private key are sensitive; protect the data directory.
 
