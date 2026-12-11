@@ -387,19 +387,28 @@ async fn forward_udp(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
     }
 }
 
-async fn read_framed(s: &mut TcpStream) -> Option<Vec<u8>> {
+async fn read_framed<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Option<Vec<u8>> {
     let len = usize::from(s.read_u16().await.ok()?);
     let mut msg = vec![0u8; len];
     s.read_exact(&mut msg).await.ok()?;
     Some(msg)
 }
 
-async fn serve_tcp(
+async fn serve_tcp(tr: Arc<Traffic>, client: TcpStream, addr: SocketAddr, upstream: SocketAddr) {
+    relay_tcp_dns(tr, client, addr, upstream).await;
+}
+
+/// Answers a client's DNS-over-TCP queries through `upstream` (a new upstream connection per
+/// query), recording each; every read and write is bounded, so a client that stops reading
+/// ends the connection.
+pub(crate) async fn relay_tcp_dns<S>(
     tr: Arc<Traffic>,
-    mut client: TcpStream,
+    mut client: S,
     addr: SocketAddr,
     upstream: SocketAddr,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     while let Ok(Some(query)) =
         tokio::time::timeout(Duration::from_secs(30), read_framed(&mut client)).await
     {
@@ -409,8 +418,13 @@ async fn serve_tcp(
                 .ok()?
                 .ok()?;
             let len = u16::try_from(query.len()).ok()?;
-            up.write_all(&len.to_be_bytes()).await.ok()?;
-            up.write_all(&query).await.ok()?;
+            tokio::time::timeout(UPSTREAM_TIMEOUT, async {
+                up.write_all(&len.to_be_bytes()).await?;
+                up.write_all(&query).await
+            })
+            .await
+            .ok()?
+            .ok()?;
             tokio::time::timeout(UPSTREAM_TIMEOUT, read_framed(&mut up))
                 .await
                 .ok()?
@@ -420,9 +434,12 @@ async fn serve_tcp(
             let Ok(len) = u16::try_from(r.len()) else {
                 break;
             };
-            if client.write_all(&len.to_be_bytes()).await.is_err()
-                || client.write_all(r).await.is_err()
-            {
+            let wrote = tokio::time::timeout(UPSTREAM_TIMEOUT, async {
+                client.write_all(&len.to_be_bytes()).await?;
+                client.write_all(r).await
+            })
+            .await;
+            if !matches!(wrote, Ok(Ok(()))) {
                 break;
             }
         }
@@ -635,6 +652,39 @@ mod tests {
                 .is_err(),
             "no reply after close"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tcp_client_that_stops_reading_is_dropped() {
+        let (q, _) = messages();
+        let up = TcpListener::bind("127.0.0.1:0").await.expect("up");
+        let up_addr = up.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = up.accept().await {
+                let _ = read_framed(&mut s).await;
+                let big = vec![0u8; 60_000];
+                let _ = s.write_all(&60_000u16.to_be_bytes()).await;
+                let _ = s.write_all(&big).await;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("kage-dns-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let (mut client, server) = tokio::io::duplex(64);
+        client
+            .write_all(&u16::try_from(q.len()).expect("len").to_be_bytes())
+            .await
+            .expect("len");
+        client.write_all(&q).await.expect("query");
+        // The client never reads the reply: the relay gives up instead of hanging.
+        tokio::time::timeout(
+            UPSTREAM_TIMEOUT + Duration::from_secs(5),
+            relay_tcp_dns(Arc::clone(&tr), server, "127.0.0.1:1".parse().expect("addr"), up_addr),
+        )
+        .await
+        .expect("relay ended");
+        drop(tr);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

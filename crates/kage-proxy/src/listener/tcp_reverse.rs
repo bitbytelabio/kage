@@ -183,23 +183,26 @@ async fn handle(srv: Arc<TcpReverseServer>, client: TcpStream) {
     let Some((host, port)) = split_host_port_strict(&target) else {
         return;
     };
-    if let Some(t) = srv.t.upgrade()
-        && let Err(err) = t.record_raw_tcp_stream(
-            RawTcpCapture {
-                host: host.trim_matches(|c| c == '[' || c == ']').to_owned(),
-                port: port.parse().unwrap_or(0),
-                started_at: Some(started_at),
-                ended_at: Some(SystemTime::now()),
-                c2s_bytes: c2s.total,
-                s2c_bytes: s2c.total,
-                c2s_data: c2s.buf,
-                s2c_data: s2c.buf,
-                truncated: c2s.truncated || s2c.truncated,
-                paced: false,
-            },
-            DEFAULT_SOCKS5_PREVIEW_BYTES,
-        )
-    {
+    let Some(t) = srv.t.upgrade() else {
+        return;
+    };
+    let cap = RawTcpCapture {
+        host: host.trim_matches(|c| c == '[' || c == ']').to_owned(),
+        port: port.parse().unwrap_or(0),
+        started_at: Some(started_at),
+        ended_at: Some(SystemTime::now()),
+        c2s_bytes: c2s.total,
+        s2c_bytes: s2c.total,
+        c2s_data: c2s.buf,
+        s2c_data: s2c.buf,
+        truncated: c2s.truncated || s2c.truncated,
+        paced: false,
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        t.record_raw_tcp_stream(cap, DEFAULT_SOCKS5_PREVIEW_BYTES)
+    })
+    .await;
+    if let Ok(Err(err)) = res {
         error!(target = %target, err = %err, "[traffic/tcp-reverse] failed to record raw TCP stream");
     }
 }

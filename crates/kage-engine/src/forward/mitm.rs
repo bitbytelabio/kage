@@ -267,7 +267,7 @@ async fn mitm_tunnel<C>(
         Ok(Err(err)) => {
             debug!("client TLS handshake failed: {err}");
             for addon in &core.addons_snapshot() {
-                addon.client_tls_failed(&conn_ctx, &connect_authority, &err);
+                addon.client_tls_failed(&conn_ctx, &target.addr, &err);
             }
             return;
         }

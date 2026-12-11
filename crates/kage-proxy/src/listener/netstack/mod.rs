@@ -27,6 +27,10 @@ const INGRESS_QUEUE: usize = 1024;
 const EGRESS_QUEUE: usize = 1024;
 /// UDP replies queued into the stack.
 const UDP_REPLY_QUEUE: usize = 1024;
+/// The stack's own packet and connection queues.
+const STACK_QUEUE: usize = 1024;
+/// Each TCP connection's receive and send windows (allocated per SYN).
+const STACK_TCP_BUFFER: u32 = 64 * 1024;
 
 /// Who a flow belongs to: the `user:tag` credentials tagging its exchanges, and a stop signal
 /// ending its flows (a removed WireGuard peer, a closed listener).
@@ -51,6 +55,14 @@ pub(crate) trait StackHost: Send + Sync + 'static {
     /// TCP :80 serves the CA page.
     fn service_addr(&self) -> Option<Ipv4Addr>;
     fn dns_upstream(&self) -> Option<SocketAddr>;
+    /// Serve QUIC flows through the MITM proxy (default: `mitm()`).
+    fn quic_mitm(&self) -> bool {
+        self.mitm()
+    }
+    /// Prepares a relay's upstream UDP socket (default: nothing).
+    fn bind_udp(&self, _s: &tokio::net::UdpSocket) -> io::Result<()> {
+        Ok(())
+    }
     /// The owner of flows from `src`; `None` drops them.
     fn owner(&self, src: SocketAddrV4) -> Option<FlowOwner>;
 }
@@ -68,6 +80,11 @@ pub(crate) fn spawn(host: Arc<dyn StackHost>, mtu: usize) -> io::Result<Netstack
         .enable_tcp(true)
         .enable_udp(true)
         .enable_icmp(true)
+        .stack_buffer_size(STACK_QUEUE)
+        .udp_buffer_size(STACK_QUEUE)
+        .tcp_buffer_size(STACK_QUEUE)
+        .tcp_recv_buffer_size(STACK_TCP_BUFFER)
+        .tcp_send_buffer_size(STACK_TCP_BUFFER)
         .mtu(mtu)
         .build()?;
     let (Some(runner), Some(udp), Some(tcp)) = (runner, udp, tcp) else {
@@ -84,7 +101,7 @@ pub(crate) fn spawn(host: Arc<dyn StackHost>, mtu: usize) -> io::Result<Netstack
                 tracing::debug!("[traffic/netstack] runner ended: {err}");
             }
         }),
-        tokio::spawn(stack_in(host.stop(), stack_sink, ingress_rx)),
+        tokio::spawn(stack_in(Arc::clone(&host), stack_sink, ingress_rx)),
         tokio::spawn(stack_out(host.stop(), stack_stream, egress_tx)),
         tokio::spawn(tcp_accept(Arc::clone(&host), tcp)),
         tokio::spawn(flows::serve_udp(Arc::clone(&host), udp_read, udp_tx)),
@@ -97,14 +114,13 @@ pub(crate) fn spawn(host: Arc<dyn StackHost>, mtu: usize) -> io::Result<Netstack
     })
 }
 
-/// Feeds packets the stack can parse into it.
-async fn stack_in<S>(
-    mut stop: watch::Receiver<bool>,
-    mut sink: S,
-    mut ingress: mpsc::Receiver<Vec<u8>>,
-) where
+/// Feeds packets the stack can parse into it; a SYN while every flow permit is taken is
+/// dropped before the stack allocates a socket for it.
+async fn stack_in<S>(host: Arc<dyn StackHost>, mut sink: S, mut ingress: mpsc::Receiver<Vec<u8>>)
+where
     S: futures_util::Sink<Vec<u8>, Error = io::Error> + Unpin,
 {
+    let mut stop = host.stop();
     loop {
         let p = tokio::select! {
             () = wait_stop(&mut stop) => return,
@@ -113,7 +129,7 @@ async fn stack_in<S>(
                 None => return,
             },
         };
-        if !stack_accepts(&p) {
+        if !stack_accepts(&p) || (is_tcp_syn(&p) && host.sem().available_permits() == 0) {
             continue;
         }
         if let Err(err) = sink.send(p).await {
@@ -181,6 +197,12 @@ where
     }
 }
 
+/// Whether `p` (an IPv4 packet [`stack_accepts`]) opens a TCP connection: SYN without ACK.
+fn is_tcp_syn(p: &[u8]) -> bool {
+    let ihl = usize::from(p[0] & 0x0f) * 4;
+    p.len() > ihl + 13 && p[9] == 6 && p[ihl + 13] & 0x12 == 0x02
+}
+
 /// Whether the stack can parse `p`: a well-formed IPv4 packet whose TCP or UDP header is
 /// intact. The stack's UDP stream ends at the first malformed datagram, so a device must not
 /// be able to send one.
@@ -193,5 +215,24 @@ pub(crate) fn stack_accepts(p: &[u8]) -> bool {
         IpProtocol::Tcp => TcpPacket::new_checked(ip.payload()).is_ok(),
         IpProtocol::Icmp => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_tcp_syn;
+
+    #[test]
+    fn is_tcp_syn_flags() {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[9] = 6;
+        p[33] = 0x02;
+        assert!(is_tcp_syn(&p));
+        p[33] = 0x12;
+        assert!(!is_tcp_syn(&p));
+        p[33] = 0x02;
+        p[9] = 17;
+        assert!(!is_tcp_syn(&p));
     }
 }

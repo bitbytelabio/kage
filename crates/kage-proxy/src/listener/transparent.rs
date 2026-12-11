@@ -250,6 +250,11 @@ impl Traffic {
         if !TRANSPARENT_TCP_SUPPORTED && cfg.orig_dst.is_none() {
             return Err(TransparentTcpError::Unsupported.into());
         }
+        // Every connection's lookup needs /dev/pf (root): fail now, not per connection.
+        #[cfg(target_os = "macos")]
+        if cfg.orig_dst.is_none() {
+            kage_sys::pf::probe().map_err(|source| TransparentTcpError::Natlook { source })?;
+        }
         let mut cfg = cfg;
         if cfg.dial_context.is_none() {
             cfg.dial_context = Some(self.routed_dialer(direct_dialer()));
@@ -360,13 +365,28 @@ async fn serve_transparent(srv: Arc<TransparentServer>, listener: TcpListener) {
     }
 }
 
+/// Runs a blocking OS lookup (`/dev/pf` ioctl, `getsockopt`) without stalling other tasks
+/// on a multi-threaded runtime.
+fn blocking_io<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream) {
     let orig_fn = srv
         .cfg
         .orig_dst
         .clone()
         .unwrap_or_else(|| Arc::new(original_dst_ipv4));
-    let Ok((orig_ip, orig_port)) = orig_fn(&client) else {
+    // The permit first: a flood of connections cannot queue lookups past the limit.
+    let Ok(_permit) = srv.sem.clone().try_acquire_owned() else {
+        return;
+    };
+    let Ok((orig_ip, orig_port)) = blocking_io(|| orig_fn(&client)) else {
         return;
     };
     if orig_ip.is_unspecified() || !(1..=65535).contains(&orig_port) {
@@ -375,10 +395,6 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     if is_self_redirect(orig_ip, orig_port, srv.bound_addr) {
         return;
     }
-
-    let Ok(_permit) = srv.sem.clone().try_acquire_owned() else {
-        return;
-    };
 
     let host = orig_ip.to_string();
     let target_addr = join_host_port(&host, &orig_port.to_string());
@@ -427,23 +443,24 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     };
     let ended_at = SystemTime::now();
 
-    if let Some(t) = srv.t.upgrade()
-        && let Err(err) = t.record_raw_tcp_stream(
-            RawTcpCapture {
-                host,
-                port: orig_port,
-                started_at: Some(started_at),
-                ended_at: Some(ended_at),
-                c2s_bytes: c2s_cap.total,
-                s2c_bytes: s2c_cap.total,
-                c2s_data: c2s_cap.buf,
-                s2c_data: s2c_cap.buf,
-                truncated: c2s_cap.truncated || s2c_cap.truncated,
-                paced: false,
-            },
-            srv.cfg.preview_bytes,
-        )
-    {
+    let Some(t) = srv.t.upgrade() else {
+        return;
+    };
+    let cap = RawTcpCapture {
+        host,
+        port: orig_port,
+        started_at: Some(started_at),
+        ended_at: Some(ended_at),
+        c2s_bytes: c2s_cap.total,
+        s2c_bytes: s2c_cap.total,
+        c2s_data: c2s_cap.buf,
+        s2c_data: s2c_cap.buf,
+        truncated: c2s_cap.truncated || s2c_cap.truncated,
+        paced: false,
+    };
+    let preview = srv.cfg.preview_bytes;
+    let res = tokio::task::spawn_blocking(move || t.record_raw_tcp_stream(cap, preview)).await;
+    if let Ok(Err(err)) = res {
         error!(target = %target_addr, err = %err, "[traffic/transparent] failed to record raw TCP stream");
     }
 }

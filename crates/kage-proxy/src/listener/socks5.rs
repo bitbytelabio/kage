@@ -207,16 +207,20 @@ impl Socks5Server {
         self.stopped.load(Ordering::Acquire)
     }
 
-    pub(crate) fn record_capture(&self, rec: RawTcpCapture) {
-        if let Some(t) = self.t.upgrade()
-            && let Err(err) = t.record_raw_tcp_stream(rec.clone(), self.cfg.preview_bytes)
-        {
-            error!(
-                host = %rec.host,
-                port = rec.port,
-                err = %err,
-                "[traffic/socks5] failed to record raw tcp stream"
-            );
+    /// Records a stream off the async workers (the store write is blocking).
+    pub(crate) async fn record_capture(&self, rec: RawTcpCapture) {
+        if let Some(t) = self.t.upgrade() {
+            let (copy, preview) = (rec.clone(), self.cfg.preview_bytes);
+            let res =
+                tokio::task::spawn_blocking(move || t.record_raw_tcp_stream(copy, preview)).await;
+            if let Ok(Err(err)) = res {
+                error!(
+                    host = %rec.host,
+                    port = rec.port,
+                    err = %err,
+                    "[traffic/socks5] failed to record raw tcp stream"
+                );
+            }
         }
         if let Some(cb) = &self.cfg.on_record {
             cb(rec);
@@ -448,7 +452,8 @@ async fn handle_socks5_conn(
         s2c_data: s2c_cap.buf,
         truncated: c2s_cap.truncated || s2c_cap.truncated,
         paced,
-    });
+    })
+    .await;
 }
 
 /// What the SOCKS5 handshake authenticated.

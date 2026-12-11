@@ -217,7 +217,7 @@ async fn serve(
                     tokio::select! {
                         biased;
                         () = sess_stop.cancelled() => {}
-                        () = relay_opaque(&addrs, buffered, rx, reply, DEFAULT_QUIC_REVERSE_IDLE) => {}
+                        () = relay_opaque(&addrs, buffered, rx, reply, DEFAULT_QUIC_REVERSE_IDLE, &|_| Ok(())) => {}
                     }
                 }
             }
@@ -237,18 +237,22 @@ pub(crate) async fn relay_opaque(
     mut rx: mpsc::Receiver<Bytes>,
     reply: Arc<dyn Fn(Bytes) + Send + Sync>,
     idle: Duration,
+    bind: &(dyn Fn(&UdpSocket) -> std::io::Result<()> + Send + Sync),
 ) {
     let Some(target) = addrs.first().copied() else {
         return;
     };
-    let bind: SocketAddr = if target.is_ipv4() {
+    let local: SocketAddr = if target.is_ipv4() {
         ([0, 0, 0, 0], 0).into()
     } else {
         (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let Ok(up) = UdpSocket::bind(bind).await else {
+    let Ok(up) = UdpSocket::bind(local).await else {
         return;
     };
+    if bind(&up).is_err() {
+        return;
+    }
     if up.connect(target).await.is_err() {
         return;
     }

@@ -31,6 +31,25 @@ const PF_OUT: u8 = 2;
 
 nix::ioctl_readwrite!(diocnatlook, b'D', 23, PfiocNatlook);
 
+/// Checks that `/dev/pf` can be opened, as [`natlook`] does for every connection.
+///
+/// # Errors
+///
+/// `PermissionDenied` when `/dev/pf` cannot be read (it needs root), else the open's error.
+pub fn probe() -> io::Result<()> {
+    open_pf().map(drop)
+}
+
+fn open_pf() -> io::Result<std::fs::File> {
+    std::fs::File::open("/dev/pf").map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reading /dev/pf needs root",
+        ),
+        _ => e,
+    })
+}
+
 /// The original destination of the TCP connection from `client` to `local` (the listener's
 /// side), as pf's redirect state recorded it.
 ///
@@ -39,13 +58,7 @@ nix::ioctl_readwrite!(diocnatlook, b'D', 23, PfiocNatlook);
 /// `NotFound` without pf state for the connection (no `rdr` rule matched it),
 /// `PermissionDenied` when `/dev/pf` cannot be read (it needs root), else the ioctl's error.
 pub fn natlook(client: SocketAddrV4, local: SocketAddrV4) -> io::Result<SocketAddrV4> {
-    let dev = std::fs::File::open("/dev/pf").map_err(|e| match e.kind() {
-        io::ErrorKind::PermissionDenied => io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "reading /dev/pf needs root",
-        ),
-        _ => e,
-    })?;
+    let dev = open_pf()?;
     let mut nl = PfiocNatlook {
         af: AF_INET,
         proto: IPPROTO_TCP,

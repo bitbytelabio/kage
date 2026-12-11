@@ -94,11 +94,16 @@ pub(super) async fn handle_tcp(
         return;
     };
     if host.service_addr() == Some(*dst4.ip()) {
-        let ca_path = match host.traffic().upgrade() {
-            Some(t) if dst4.port() == 80 => t.ca_cert_path(),
-            _ => return,
+        let Some(t) = host.traffic().upgrade() else {
+            return;
         };
-        onboard::serve(stream, ca_path).await;
+        match (dst4.port(), host.dns_upstream()) {
+            (80, _) => onboard::serve(stream, t.ca_cert_path()).await,
+            (53, Some(up)) => {
+                crate::listener::dns::relay_tcp_dns(t, stream, SocketAddr::V4(src4), up).await;
+            }
+            _ => {}
+        }
         return;
     }
     if host_local_dst(dst4) {
@@ -149,23 +154,26 @@ pub(super) async fn handle_tcp(
     };
     let ended_at = SystemTime::now();
 
-    if let Some(t) = host.traffic().upgrade()
-        && let Err(err) = t.record_raw_tcp_stream(
-            RawTcpCapture {
-                host: dst4.ip().to_string(),
-                port: i32::from(dst4.port()),
-                started_at: Some(started_at),
-                ended_at: Some(ended_at),
-                c2s_bytes: c2s_cap.total,
-                s2c_bytes: s2c_cap.total,
-                c2s_data: c2s_cap.buf,
-                s2c_data: s2c_cap.buf,
-                truncated: c2s_cap.truncated || s2c_cap.truncated,
-                paced: false,
-            },
-            DEFAULT_SOCKS5_PREVIEW_BYTES,
-        )
-    {
+    let Some(t) = host.traffic().upgrade() else {
+        return;
+    };
+    let cap = RawTcpCapture {
+        host: dst4.ip().to_string(),
+        port: i32::from(dst4.port()),
+        started_at: Some(started_at),
+        ended_at: Some(ended_at),
+        c2s_bytes: c2s_cap.total,
+        s2c_bytes: s2c_cap.total,
+        c2s_data: c2s_cap.buf,
+        s2c_data: s2c_cap.buf,
+        truncated: c2s_cap.truncated || s2c_cap.truncated,
+        paced: false,
+    };
+    let recorded = tokio::task::spawn_blocking(move || {
+        t.record_raw_tcp_stream(cap, DEFAULT_SOCKS5_PREVIEW_BYTES)
+    })
+    .await;
+    if let Ok(Err(err)) = recorded {
         error!(target = %authority, err = %err, "[traffic/netstack] failed to record raw TCP stream");
     }
 }
@@ -183,6 +191,14 @@ struct Flow {
 
 type FlowKey = (SocketAddrV4, SocketAddrV4);
 type Flows = Arc<Mutex<HashMap<FlowKey, Flow>>>;
+
+/// Whether `map` can take another flow, after dropping ended ones when it is full.
+fn has_room(map: &mut HashMap<FlowKey, Flow>, cap: usize) -> bool {
+    if map.len() >= cap {
+        map.retain(|_, f| !f.tx.is_closed());
+    }
+    map.len() < cap
+}
 
 /// Groups the devices' UDP datagrams into `(device, destination)` flows: DNS to the service
 /// address goes to the upstream resolver, QUIC through the MITM proxy (with `mitm`), anything
@@ -223,7 +239,7 @@ pub(super) async fn serve_udp(
                 Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
-        if map.len() >= MAX_FLOWS {
+        if !has_room(&mut map, MAX_FLOWS) {
             continue;
         }
         let dns = host.service_addr() == Some(*dst.ip());
@@ -239,7 +255,7 @@ pub(super) async fn serve_udp(
         next_id += 1;
         let id = next_id;
         let idle = if dns { DNS_IDLE } else { UDP_IDLE };
-        let quic = !dns && host.mitm() && d.len() >= 1200 && d[0] & 0x80 != 0;
+        let quic = !dns && host.quic_mitm() && d.len() >= 1200 && d[0] & 0x80 != 0;
         let (tx, rx) = mpsc::channel(FLOW_QUEUE_CAP);
         let _ = tx.try_send(d);
         map.insert(
@@ -271,10 +287,12 @@ pub(super) async fn serve_udp(
         let proxy = quic.then(|| Arc::clone(&t.proxy));
         let tag = owner.tag;
         let mut peer_stop = owner.stop;
+        let bind_host = Arc::clone(&host);
+        let bind = move |s: &tokio::net::UdpSocket| bind_host.bind_udp(s);
         let flow = async move {
             if dns {
                 if let Some(up) = dns_upstream {
-                    relay_opaque(&[up], Vec::new(), rx, reply, idle).await;
+                    relay_opaque(&[up], Vec::new(), rx, reply, idle, &bind).await;
                 }
             } else {
                 let outcome = match proxy {
@@ -301,7 +319,7 @@ pub(super) async fn serve_udp(
                 if let QuicOutcome::Opaque { buffered, rx } = outcome
                     && let Ok(addrs) = resolve().await
                 {
-                    relay_opaque(&addrs, buffered, rx, reply, idle).await;
+                    relay_opaque(&addrs, buffered, rx, reply, idle, &bind).await;
                 }
             }
         };
@@ -321,7 +339,33 @@ pub(super) async fn serve_udp(
 
 #[cfg(test)]
 mod tests {
-    use super::host_local_dst;
+    use super::*;
+
+    #[test]
+    fn dead_udp_flows_are_pruned_at_cap() {
+        let mut map = HashMap::new();
+        let mut live = Vec::new();
+        for i in 0..4u16 {
+            let (tx, rx) = mpsc::channel(1);
+            if i < 2 {
+                live.push(rx);
+            }
+            let a: SocketAddrV4 = format!("10.0.0.1:{}", 1000 + i).parse().unwrap();
+            map.insert(
+                (a, a),
+                Flow {
+                    id: u64::from(i),
+                    tx,
+                    last: Instant::now(),
+                    idle: UDP_IDLE,
+                },
+            );
+        }
+        assert!(has_room(&mut map, 4));
+        assert_eq!(map.len(), 2);
+        assert!(!has_room(&mut map, 2));
+        drop(live);
+    }
 
     #[test]
     fn host_local_destinations_are_refused_and_lan_is_not() {

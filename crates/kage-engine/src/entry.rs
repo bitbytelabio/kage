@@ -350,23 +350,35 @@ where
     let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
     let _ = conn_ctx.tunnel_dial.set(TunnelDial(dial));
     let connect_url = authority_uri(&authority);
+    let mut client = client;
+    let mut initial = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let peek_until = tokio::time::Instant::now() + TUNNEL_PEEK_TIMEOUT;
+    // A tunnel to an IP (transparent, TUN, `kage run`) is matched by the name its client asks
+    // for in the TLS hello, as a CONNECT by name would be.
+    let sni = if crate::detect::split_host_port(&authority)
+        .0
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+    {
+        read_hello_sni(&mut client, &mut initial, peek_until).await
+    } else {
+        None
+    };
+    let match_target = rule_target(&authority, sni.as_deref());
     let intercept = core.should_intercept(&InterceptRequestInfo {
         method: "CONNECT".to_owned(),
-        host: authority.clone(),
-        url: connect_url.clone(),
+        host: match_target.clone(),
+        url: authority_uri(&match_target),
     });
     conn_ctx.intercept.store(intercept, Ordering::Relaxed);
-    let mut client = client;
     if !intercept {
         return TunnelOutcome::Opaque {
-            client: PrefixedStream::new(Vec::new(), client),
+            client: PrefixedStream::new(initial, client),
             upstream,
         };
     }
 
-    let mut initial = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let peek_until = tokio::time::Instant::now() + TUNNEL_PEEK_TIMEOUT;
     while initial.len() < 3 {
         match tokio::time::timeout_at(peek_until, client.read(&mut tmp)).await {
             Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
@@ -410,7 +422,7 @@ where
         conn_ctx.client_conn.set_tls(true);
         let target = UpstreamTarget {
             proxy_url: None,
-            addr: authority.clone(),
+            addr: match_target,
         };
         let prefixed = PrefixedStream::new(initial, client);
         handle_https_mitm(core, conn_ctx, authority, prefixed, upstream, target).await;
@@ -925,6 +937,47 @@ async fn serve_entry_request(
 
 /// `host:port` as an authority-form target; the default target `/` when it is no valid
 /// authority (the dial then fails on the address itself).
+/// The `host:port` interception, passthrough and client-certificate rules match for a tunnel
+/// to `authority`: `sni:port` when `authority` is an IP literal and the client named a host,
+/// else `authority`.
+pub(crate) fn rule_target(authority: &str, sni: Option<&str>) -> String {
+    let (host, port) = crate::detect::split_host_port(authority);
+    let name = sni
+        .map(|s| s.trim().trim_end_matches('.'))
+        .filter(|s| !s.is_empty() && s.parse::<std::net::IpAddr>().is_err());
+    match name {
+        Some(n) if host.parse::<std::net::IpAddr>().is_ok() => {
+            kage_scope::join_host_port(&n.to_ascii_lowercase(), port.unwrap_or("443"))
+        }
+        _ => authority.to_owned(),
+    }
+}
+
+/// Reads the client's first bytes into `initial` until `deadline`; when they start a TLS
+/// handshake, reads on until the whole ClientHello (at most `MAX_HELLO_RECORDS`) and returns
+/// its SNI.
+async fn read_hello_sni<C: AsyncRead + Unpin>(
+    client: &mut C,
+    initial: &mut Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> Option<String> {
+    let mut tmp = [0u8; 4096];
+    loop {
+        if !initial.is_empty() {
+            match scan_client_hello(initial) {
+                HelloScan::Hello(m) => return crate::detect::sni_alpn(&m).0,
+                HelloScan::NotTls => return None,
+                HelloScan::Incomplete if initial.len() >= MAX_HELLO_RECORDS => return None,
+                HelloScan::Incomplete => {}
+            }
+        }
+        match tokio::time::timeout_at(deadline, client.read(&mut tmp)).await {
+            Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+            _ => return None,
+        }
+    }
+}
+
 pub(crate) fn authority_uri(host_port: &str) -> Uri {
     host_port
         .parse::<Authority>()
@@ -1233,6 +1286,58 @@ async fn handle_connect(
 #[cfg(test)]
 mod tunnel_tests {
     use super::*;
+
+    #[test]
+    fn rule_target_prefers_sni_for_ip_literals() {
+        assert_eq!(
+            rule_target("93.184.216.34:443", Some("Example.com.")),
+            "example.com:443"
+        );
+        assert_eq!(rule_target("[2001:db8::1]:8443", Some("a.test")), "a.test:8443");
+        assert_eq!(rule_target("example.org:443", Some("a.test")), "example.org:443");
+        assert_eq!(rule_target("1.2.3.4:443", Some("5.6.7.8")), "1.2.3.4:443");
+        assert_eq!(rule_target("1.2.3.4:443", None), "1.2.3.4:443");
+        assert_eq!(rule_target("1.2.3.4:443", Some("")), "1.2.3.4:443");
+    }
+
+    impl crate::upstream::UpstreamIo for tokio::io::DuplexStream {}
+
+    #[tokio::test]
+    async fn ip_tunnel_rules_see_sni() {
+        use crate::detect::hello_fixtures::{client_hello, record};
+        use tokio::io::AsyncWriteExt as _;
+        let proxy = crate::Proxy::new(crate::ProxyOptions::default()).expect("proxy");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let s2 = Arc::clone(&seen);
+        proxy.set_should_intercept_rule(Arc::new(move |info: &InterceptRequestInfo| {
+            s2.lock().expect("lock").push(info.host.clone());
+            false
+        }));
+        let (mut client_end, client) = tokio::io::duplex(1 << 16);
+        let (up, _up_peer) = tokio::io::duplex(1 << 16);
+        let hello = record(&client_hello("a.test"));
+        client_end.write_all(&hello).await.expect("hello");
+        let dial: TunnelDialFn = Arc::new(|| {
+            Box::pin(async { Err(ProxyError::UpstreamDial("no dial".to_owned())) })
+        });
+        let out = proxy
+            .serve_tunnel(
+                client,
+                None,
+                "127.0.0.1:443".to_owned(),
+                Headers::new(),
+                Box::new(up),
+                dial,
+            )
+            .await;
+        assert_eq!(*seen.lock().expect("lock"), ["a.test:443"]);
+        let TunnelOutcome::Opaque { mut client, .. } = out else {
+            panic!("not opaque");
+        };
+        let mut got = vec![0u8; hello.len()];
+        client.read_exact(&mut got).await.expect("replayed");
+        assert_eq!(got, hello);
+    }
 
     #[test]
     fn a_dial_back_to_the_listener_is_a_loop() {

@@ -457,7 +457,18 @@ async fn local_open(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         cx.d.paths.socket.display(),
         hex::encode(nonce)
     ));
+    if socket.as_os_str().len() >= 108 {
+        return Err(CallError::usage(format!(
+            "socket path {} exceeds the 107-byte Unix socket limit; use a shorter --data dir",
+            socket.display()
+        )));
+    }
     let tag = a.str("tag").unwrap_or_else(|| cx.s.tag.clone());
+    if !valid_local_tag(&tag) {
+        return Err(CallError::usage(
+            "tag must be 1-64 chars of [A-Za-z0-9._:-]",
+        ));
+    }
     let id =
         cx.d.traffic
             .start_local(kage_proxy::LocalConfig {
@@ -474,6 +485,15 @@ async fn local_open(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         "gateway": kage_proxy::LOCAL_GATEWAY.to_string(),
         "ca": cx.d.traffic.ca_cert_path(),
     }))
+}
+
+/// A `kage run` exchange tag: 1-64 chars of `[A-Za-z0-9._:-]`.
+#[cfg(target_os = "linux")]
+fn valid_local_tag(tag: &str) -> bool {
+    (1..=64).contains(&tag.len())
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -742,6 +762,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_tags_are_checked() {
+        assert!(super::valid_local_tag("a:b"));
+        assert!(super::valid_local_tag("user.run-1_x"));
+        assert!(!super::valid_local_tag(""));
+        assert!(!super::valid_local_tag("a b"));
+        assert!(!super::valid_local_tag(&"a".repeat(65)));
+    }
     use super::{
         allowed_module, fatal_ca, fatal_cert, host_matcher, imported, p12_to_pem,
         pkcs11_allowlist, secret_label,

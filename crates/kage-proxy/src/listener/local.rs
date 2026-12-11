@@ -29,6 +29,11 @@ pub const LOCAL_ADDRESS: &str = "10.0.85.2/24";
 const LOCAL_MTU: usize = 1500;
 /// How long the socket waits for `kage run` to connect.
 const CONNECT_WAIT: Duration = Duration::from_secs(30);
+/// Most `kage run` captures open at once.
+pub const MAX_LOCAL_CAPTURES: usize = 16;
+/// How long flows outlive the connection, so ones still in the tunnel peek get recorded.
+const LOCAL_EXIT_DRAIN: Duration =
+    kage_engine::TUNNEL_PEEK_TIMEOUT.saturating_add(Duration::from_secs(1));
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -117,6 +122,14 @@ impl Traffic {
     pub async fn start_local(self: &Arc<Self>, cfg: LocalConfig) -> Result<u64> {
         use std::os::unix::fs::PermissionsExt as _;
         let io = |what: &str, e: std::io::Error| Error::Local(format!("{what}: {e}"));
+        let full = || {
+            Error::Local(format!(
+                "too many `kage run` captures open (max {MAX_LOCAL_CAPTURES})"
+            ))
+        };
+        if self.local.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_LOCAL_CAPTURES {
+            return Err(full());
+        }
         let _ = std::fs::remove_file(&cfg.socket);
         let listener = UnixListener::bind(&cfg.socket).map_err(|e| io("bind", e))?;
         std::fs::set_permissions(&cfg.socket, std::fs::Permissions::from_mode(0o600))
@@ -131,8 +144,18 @@ impl Traffic {
             cfg,
             tasks: Mutex::new(Vec::new()),
         });
-        let stack = netstack::spawn(Arc::clone(&srv) as Arc<dyn StackHost>, LOCAL_MTU)
-            .map_err(|e| io("netstack", e))?;
+        let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        if local.len() >= MAX_LOCAL_CAPTURES {
+            let _ = std::fs::remove_file(&srv.cfg.socket);
+            return Err(full());
+        }
+        let stack = match netstack::spawn(Arc::clone(&srv) as Arc<dyn StackHost>, LOCAL_MTU) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_file(&srv.cfg.socket);
+                return Err(io("netstack", e));
+            }
+        };
         let mut tasks = stack.tasks;
         tasks.push(tokio::spawn(relay(
             Arc::downgrade(self),
@@ -143,10 +166,7 @@ impl Traffic {
             stack.egress,
         )));
         *srv.tasks.lock().unwrap_or_else(|e| e.into_inner()) = tasks;
-        self.local
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, srv);
+        local.insert(id, srv);
         Ok(id)
     }
 
@@ -215,8 +235,12 @@ async fn relay(
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
     }
-    // Ends the stack's tasks (this one included) and removes the socket.
+    // Ends the stack's tasks (this one included) and removes the socket; flows the client
+    // left behind get a moment to be recorded first.
     let _ = std::fs::remove_file(&srv.cfg.socket);
+    if !*srv.stop_tx.borrow() {
+        tokio::time::sleep(LOCAL_EXIT_DRAIN).await;
+    }
     let _ = srv.stop_tx.send(true);
     let tasks: Vec<JoinHandle<()>> = srv
         .tasks

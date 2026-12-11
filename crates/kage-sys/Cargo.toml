@@ -8,7 +8,7 @@ repository.workspace = true
 description = "The few OS calls kage needs that take unsafe code (macOS pf state lookup)"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nix = { workspace = true, features = ["ioctl"] }
+nix = { workspace = true, features = ["ioctl", "net"] }
 
 # The workspace denies unsafe code; this crate is where the documented exceptions live.
 [lints.rust]

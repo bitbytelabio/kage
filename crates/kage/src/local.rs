@@ -300,18 +300,84 @@ async fn serve(a: &NetnsArgs) -> Result<u8, Failure> {
         .ok_or_else(|| Failure::runtime("command", "none given"))?;
     let mut cmd = std::process::Command::new(prog);
     cmd.args(rest);
-    for var in [
-        "SSL_CERT_FILE",
-        "CURL_CA_BUNDLE",
-        "REQUESTS_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-    ] {
-        cmd.env(var, &a.ca);
+    // OpenSSL-style variables replace the trust store: give them the system roots plus the
+    // kage CA, so hosts kage passes through still verify. Node adds its extra certs on top.
+    let bundle = ca_bundle(&a.ca).map_err(|e| Failure::runtime("CA bundle", e))?;
+    for var in ["SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"] {
+        cmd.env(var, &bundle);
     }
-    let mut child = cmd.spawn().map_err(|e| Failure::runtime(prog, e))?;
-    let status = tokio::task::spawn_blocking(move || child.wait())
-        .await
-        .map_err(|e| Failure::runtime("wait", e))?
-        .map_err(|e| Failure::runtime("wait", e))?;
-    Ok(code_of(status))
+    cmd.env("NODE_EXTRA_CA_CERTS", &a.ca);
+    let waited = match cmd.spawn() {
+        Ok(mut child) => tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .map_err(|e| Failure::runtime("wait", e))
+            .and_then(|r| r.map_err(|e| Failure::runtime("wait", e))),
+        Err(e) => Err(Failure::runtime(prog, e)),
+    };
+    if bundle != a.ca {
+        let _ = std::fs::remove_file(&bundle);
+    }
+    Ok(code_of(waited?))
+}
+
+/// System trust bundles, in the order they are looked for.
+#[cfg(target_os = "linux")]
+const SYSTEM_BUNDLES: [&str; 5] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// A temporary bundle (0600) of the system roots (`$SSL_CERT_FILE`, else the first readable
+/// system bundle) and the kage CA; the kage CA alone when there are no system roots.
+#[cfg(target_os = "linux")]
+fn ca_bundle(kage_ca: &Path) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let system = std::env::var_os("SSL_CERT_FILE")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(SYSTEM_BUNDLES.iter().map(PathBuf::from))
+        .find_map(|p| std::fs::read(p).ok());
+    let Some(system) = system else {
+        return Ok(kage_ca.to_path_buf());
+    };
+    let ca = std::fs::read(kage_ca)?;
+    let path = std::env::temp_dir().join(format!("kage-run-{}-ca.pem", std::process::id()));
+    // A stale file (or a planted link) is removed, then the name is created exclusively.
+    let _ = std::fs::remove_file(&path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?
+        .write_all(&build_bundle(Some(&system), &ca))?;
+    Ok(path)
+}
+
+/// `system` roots, then the kage CA.
+#[cfg(any(target_os = "linux", test))]
+fn build_bundle(system: Option<&[u8]>, ca: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(s) = system {
+        out.extend_from_slice(s);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(ca);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_bundle;
+
+    #[test]
+    fn ca_bundle_appends_kage_ca() {
+        let b = build_bundle(Some(b"SYSTEM"), b"KAGE");
+        assert!(b.starts_with(b"SYSTEM"));
+        assert!(b.ends_with(b"KAGE"));
+        assert_eq!(build_bundle(None, b"KAGE"), b"KAGE");
+    }
 }

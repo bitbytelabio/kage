@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::net::{CancellationToken, system_udp4_resolver};
 use crate::pace::addr_host_key;
@@ -32,6 +32,8 @@ use kage_scope::join_host_port;
 
 static FALLBACK_UDP_ASSOC_SEQ: AtomicI64 = AtomicI64::new(0);
 /// Client datagrams resolving or sending at once per association; more are dropped.
+/// An opaque (not intercepted) QUIC-looking flow ends after this long without a datagram.
+const QUIC_FLOW_IDLE: Duration = Duration::from_secs(60);
 const MAX_PENDING_UDP_SENDS: usize = 32;
 /// QUIC flows one association may hold; datagrams opening more are dropped.
 const MAX_QUIC_FLOWS_PER_ASSOC: usize = 64;
@@ -726,9 +728,9 @@ async fn quic_flow(cx: QuicFlowCtx) {
         let d = tokio::select! {
             biased;
             () = assoc_ctx.cancelled() => return,
-            msg = rx.recv() => match msg {
-                Some(d) => d,
-                None => return,
+            msg = tokio::time::timeout(QUIC_FLOW_IDLE, rx.recv()) => match msg {
+                Ok(Some(d)) => d,
+                _ => return,
             },
         };
         send(d).await;
@@ -801,20 +803,26 @@ async fn resolve_and_pace_udp4(
     Some(dst_v4)
 }
 
+/// Records a datagram off the async workers (the store write is blocking); not awaited.
 fn record_udp_capture(srv: &Socks5Server, rec: RawUdpCapture) {
     if let Some(cb) = &srv.cfg.on_record_udp {
         cb(rec);
         return;
     }
-    if let Some(t) = srv.t.upgrade()
-        && let Err(err) = t.record_raw_udp_datagram(rec.clone(), srv.cfg.udp_preview_bytes)
-    {
-        error!(
-            assoc = %rec.association_id,
-            dst_host = %rec.host,
-            dst_port = rec.port,
-            err = %err,
-            "[traffic/socks5-udp] failed to record UDP datagram"
-        );
-    }
+    let Some(t) = srv.t.upgrade() else {
+        return;
+    };
+    let preview = srv.cfg.udp_preview_bytes;
+    tokio::task::spawn_blocking(move || {
+        let (assoc, host, port) = (rec.association_id.clone(), rec.host.clone(), rec.port);
+        if let Err(err) = t.record_raw_udp_datagram(rec, preview) {
+            error!(
+                assoc = %assoc,
+                dst_host = %host,
+                dst_port = port,
+                err = %err,
+                "[traffic/socks5-udp] failed to record UDP datagram"
+            );
+        }
+    });
 }
