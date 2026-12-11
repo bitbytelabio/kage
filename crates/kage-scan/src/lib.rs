@@ -1085,6 +1085,12 @@ pub const BLIND_RULES: &[BlindRule] = &[
     },
 ];
 
+/// The active check that files issue rule `rule` (blind labels included).
+#[must_use]
+pub fn check_of_rule(rule: &str) -> Option<&'static ActiveCheck> {
+    ACTIVE_CHECKS.iter().find(|c| c.rules.contains(&rule))
+}
+
 /// The blind rule of an OAST label `rule` or `rule.detail`.
 #[must_use]
 pub fn blind_rule(label: &str) -> Option<&'static BlindRule> {
@@ -2396,6 +2402,122 @@ mod tests {
                 &rest[..rest.find(['}', '.']).unwrap_or(rest.len())]
             })
             .collect()
+    }
+
+    /// The prelude plus `name`'s script, compiled as the daemon does.
+    fn check_ast(name: &str) -> (rhai::Engine, rhai::AST) {
+        let mut engine = rhai::Engine::new();
+        engine.set_max_expr_depths(128, 64);
+        let src = ACTIVE_CHECKS
+            .iter()
+            .find(|c| c.name == name)
+            .map_or("", |c| c.src);
+        let ast = engine
+            .compile(format!(
+                "fn kg_strength() {{ \"medium\" }}\n{ACTIVE_PRELUDE}\n{src}"
+            ))
+            .expect("compiles");
+        (engine, ast)
+    }
+
+    #[test]
+    fn kg_under_is_exact_origin() {
+        let (engine, ast) = check_ast("");
+        let under = |url: &str| {
+            engine
+                .call_fn::<bool>(
+                    &mut rhai::Scope::new(),
+                    &ast,
+                    "kg_under",
+                    ("https://a.test".to_owned(), url.to_owned()),
+                )
+                .expect("call")
+        };
+        assert!(under("https://a.test/x?q"));
+        assert!(under("https://a.test"));
+        assert!(!under("https://a.test:8443/"));
+        assert!(!under("https://a.test.evil/"));
+    }
+
+    #[test]
+    fn crlf_unicode_payload_truncates_to_crlf() {
+        let (engine, ast) = check_ast("crlf");
+        let list = engine
+            .call_fn::<rhai::Array>(&mut rhai::Scope::new(), &ast, "payloads", ("T".to_owned(),))
+            .expect("payloads");
+        let p = list[2].clone().cast::<rhai::Array>()[0].clone().cast::<String>();
+        let mut bytes = Vec::new();
+        let mut rest = p.as_str();
+        while let Some(i) = rest.find('%') {
+            bytes.push(u8::from_str_radix(&rest[i + 1..i + 3], 16).expect("hex"));
+            rest = &rest[i + 3..];
+            if !rest.starts_with('%') {
+                break;
+            }
+        }
+        let lows: Vec<u8> = String::from_utf8(bytes)
+            .expect("utf8")
+            .chars()
+            .map(|c| (u32::from(c) & 0xff) as u8)
+            .collect();
+        assert_eq!(&lows[..2], &[0x0D, 0x0A]);
+    }
+
+    #[test]
+    fn suspect_transforms_carry_fresh_tokens() {
+        let (engine, ast) = check_ast("suspect-transform");
+        let rows = engine
+            .call_fn::<rhai::Array>(
+                &mut rhai::Scope::new(),
+                &ast,
+                "transforms",
+                ("kgL".to_owned(), "kgR".to_owned(), 3_i64, 4_i64),
+            )
+            .expect("transforms");
+        let row = |i: usize| -> Vec<String> {
+            rows[i]
+                .clone()
+                .cast::<rhai::Array>()
+                .into_iter()
+                .map(|v| v.cast::<String>())
+                .collect()
+        };
+        for i in [0, 5, 6, 7, 8, 9] {
+            let r = row(i);
+            for s in &r[1..] {
+                assert!(s.contains("kgL") && s.contains("kgR"), "{i}: {r:?}");
+            }
+        }
+        assert!(row(9)[1].contains(">\u{338}"));
+    }
+
+    #[test]
+    fn proto_inject_trims() {
+        let (engine, ast) = check_ast("proto-pollution");
+        let inject = |b: &str, v: &str| {
+            engine
+                .call_fn::<String>(
+                    &mut rhai::Scope::new(),
+                    &ast,
+                    "inject",
+                    (b.to_owned(), v.to_owned()),
+                )
+                .expect("inject")
+        };
+        let a = inject("{\"a\":1}\n", "510");
+        assert_eq!(a, r#"{"a":1,"__proto__":{"status":510}}"#);
+        assert!(serde_json::from_str::<serde_json::Value>(&a).is_ok());
+        assert_eq!(inject("{ }", "1"), r#"{ "__proto__":{"status":1}}"#);
+    }
+
+    #[test]
+    fn blind_rules_map_to_their_check() {
+        for b in BLIND_RULES {
+            assert!(check_of_rule(b.rule).is_some(), "{}", b.rule);
+        }
+        assert_eq!(check_of_rule("xxe-oob").expect("xxe").name, "xxe");
+        assert_eq!(check_of_rule("ssrf-host").expect("host").name, "host-header");
+        assert!(check_of_rule("nope").is_none());
     }
 
     #[test]

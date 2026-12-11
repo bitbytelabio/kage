@@ -35,12 +35,18 @@ fn check(ex) {
         return found;
     }
     let proxy = [["X-Original-URL", path], ["X-Rewrite-URL", path]];
+    // The header probes ask for `/`: a site whose `/` answers on its own proves nothing.
+    let root = scan.probe(ex.id, "", "", #{path: "/"});
+    let root_ok = root.status >= 200 && root.status < 300;
     for h in proxy {
         let r = scan.probe(ex.id, "", "", #{path: "/", set_header: [h[0] + ": " + h[1]]});
         if r.status < 200 || r.status >= 300 || r.len == 0 {
             continue;
         }
         if ctrl_ok && kg_similar(ctrl, r) >= 0.9 {
+            continue;
+        }
+        if root_ok && kg_similar(root, r) >= 0.9 {
             continue;
         }
         found.push(kg_req_issue("forbidden-bypass", "Access control bypass by URL header", "medium", "firm", r,

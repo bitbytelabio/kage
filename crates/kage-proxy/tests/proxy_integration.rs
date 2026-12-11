@@ -3297,6 +3297,88 @@ fn scan_view_decodes_and_finds_probe_carriers() {
 }
 
 #[tokio::test]
+async fn persona_after_edit_wins() {
+    use kage_session::{Persona, PersonaState};
+
+    let tmp = TempDir::new("persona-edit");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tcp),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let h = |n: &str| {
+                                req.headers()
+                                    .get(n)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("-")
+                                    .to_owned()
+                            };
+                            let body = format!("cookie={} auth={}", h("cookie"), h("authorization"));
+                            Ok::<_, std::convert::Infallible>(build_resp(
+                                "text/plain",
+                                None,
+                                Bytes::from(body),
+                            ))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    tr.sessions().upsert(Persona {
+        key: "t1/user".into(),
+        state: PersonaState {
+            headers: vec![
+                ("Authorization".into(), "Bearer A".into()),
+                ("Cookie".into(), "sid=persona".into()),
+            ],
+            cookies: Vec::new(),
+        },
+        ..Persona::default()
+    });
+    let edit: kage_proxy::RawEdit = Arc::new(|b: &[u8]| {
+        let text = String::from_utf8_lossy(b);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let mut out: Vec<&str> = head
+            .split("\r\n")
+            .filter(|l| {
+                let n = l.split(':').next().unwrap_or_default().to_ascii_lowercase();
+                n != "cookie" && n != "authorization"
+            })
+            .collect();
+        out.push("Cookie: probe=1");
+        Ok(format!("{}\r\n\r\n{body}", out.join("\r\n")).into_bytes())
+    });
+    let res = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: format!("http://{addr}/echo"),
+                mode: ReplayMode::Raw,
+                raw: Some(format!("GET /echo HTTP/1.1\r\nHost: {addr}\r\n\r\n").into_bytes()),
+                persona: Some("t1/user".into()),
+                after_persona: Some(edit),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("replay");
+    assert_eq!(
+        String::from_utf8_lossy(&res.body),
+        "cookie=probe=1 auth=-",
+        "{}",
+        res.raw
+    );
+    tr.close().expect("close");
+}
+
+#[tokio::test]
 async fn replay_persona_refresh_retries_once() {
     use kage_session::{ExtractFrom, ExtractTo, Extraction, Persona, PersonaState, RefreshMacro};
 

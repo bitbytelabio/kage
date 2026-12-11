@@ -73,6 +73,8 @@ impl Transport for DaemonTransport {
                 origin: kage_proxy::origin::API.to_owned(),
                 timeout: self.timeout,
                 rps: None,
+                after_persona: None,
+                raw_verbatim: false,
             };
             let (r, _, _) = send_draft(&self.cx, draft, opts)
                 .await
@@ -166,7 +168,7 @@ async fn admit(
             .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
     let permit = pool.acquire(&host, cx.job.as_deref()).await?;
     if !host.is_empty() {
-        let rps = cx.d.config.get().pacer.rps.unwrap_or(10.0);
+        let rps = cx.rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
         cx.d.pacer.acquire(&host, rps).await;
     }
     Ok((pool, host, permit))

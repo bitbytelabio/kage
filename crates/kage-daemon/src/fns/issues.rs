@@ -151,6 +151,12 @@ pub(crate) fn file_from(
     }
 }
 
+/// Whether a finding of confidence `c` is below the project's `scan.threshold`.
+pub(crate) fn below_threshold(d: &Daemon, c: kage_scan::Confidence) -> bool {
+    c < kage_scan::Confidence::parse(&d.config.get().scan.threshold)
+        .unwrap_or(kage_scan::Confidence::Tentative)
+}
+
 /// Rebuilds the policy from `kage.toml` (after an edit of `[scan]`).
 pub(crate) fn reload_policy(d: &Daemon) -> Result<(), CallError> {
     let p = ScanPolicy::build(&d.config.get().scan)?;
@@ -183,8 +189,6 @@ impl Passive {
     /// Scans exchanges and files new issues; returns their ids.
     pub(crate) fn scan(&self, d: &Daemon, ids: &[String]) -> Vec<i64> {
         let mut out = Vec::new();
-        let threshold = kage_scan::Confidence::parse(&d.config.get().scan.threshold)
-            .unwrap_or(kage_scan::Confidence::Tentative);
         for id in ids {
             let Ok(Some(v)) = d.traffic.scan_view(id, SCAN_BODY) else {
                 continue;
@@ -205,7 +209,7 @@ impl Passive {
                 content_type: &v.content_type,
             });
             for i in res.issues {
-                if i.confidence < threshold {
+                if below_threshold(d, i.confidence) {
                     continue;
                 }
                 let ni = NewIssue {

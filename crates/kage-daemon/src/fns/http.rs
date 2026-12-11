@@ -394,8 +394,12 @@ pub(crate) struct SendOpts {
     /// Recorded origin (empty = repeater).
     pub(crate) origin: String,
     pub(crate) timeout: Duration,
-    /// Sends per second per host (None: config `pacer.rps`).
+    /// Sends per second per host (None: the job's rate, else config `pacer.rps`).
     pub(crate) rps: Option<f64>,
+    /// Reapplied to the raw request after the persona's lines (a scan probe's shape wins).
+    pub(crate) after_persona: Option<kage_proxy::RawEdit>,
+    /// `draft.raw` is final: sent without placeholder expansion or newline rewriting.
+    pub(crate) raw_verbatim: bool,
 }
 
 /// Sends a draft as the session (placeholders expanded, budget spent) and returns the
@@ -413,10 +417,15 @@ pub(crate) async fn send_draft(
         origin,
         timeout,
         rps,
+        after_persona,
+        raw_verbatim,
     } = o;
+    let rps = rps.or(cx.rps);
     let mut texts: Vec<&str> = vec![&d.url, &d.body];
     texts.extend(d.headers.iter().map(|(_, v)| v.as_str()));
-    if let Some(r) = &d.raw {
+    if let Some(r) = &d.raw
+        && !raw_verbatim
+    {
         texts.push(r);
     }
     let probes = oast_probes(cx, &texts).await?;
@@ -439,6 +448,7 @@ pub(crate) async fn send_draft(
             });
         }
         let raw = match &d.raw {
+            Some(r) if raw_verbatim => Some(r.clone().into_bytes()),
             Some(r) => Some(
                 ex(r)?
                     .replace("\r\n", "\n")
@@ -473,6 +483,7 @@ pub(crate) async fn send_draft(
                 parent_id: d.parent.clone(),
                 tag: cx2.s.tag.clone(),
                 origin,
+                after_persona,
                 ..ReplayRequest::default()
             },
             secrets,
@@ -636,7 +647,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let d = Draft::from_json(&draft);
             let parent = d.parent.clone();
             let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
-            let (res, probes, url) = send_draft(&cx, d, SendOpts { persona: a.str("persona"), mode: mode_of(&a)?, http: http_of(&a)?, hooks: a.bool("hooks")?, origin: String::new(), timeout, rps: None }).await?;
+            let (res, probes, url) = send_draft(&cx, d, SendOpts { persona: a.str("persona"), mode: mode_of(&a)?, http: http_of(&a)?, hooks: a.bool("hooks")?, origin: String::new(), timeout, rps: None, after_persona: None, raw_verbatim: false }).await?;
             let diff_base = a.str("diff").or_else(|| (!parent.is_empty()).then(|| parent.clone()));
             let headers: Vec<(String, String)> = res.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect();
             let id = res.exchange_id.clone();

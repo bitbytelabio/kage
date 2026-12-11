@@ -11,11 +11,11 @@ fn transforms(l, r, a, b) {
         ["Expression evaluation", "${" + e + "}", n],
         ["Template evaluation", "@(" + e + ")", n],
         ["EL evaluation", "%{" + e + "}", n],
-        ["Unicode normalisation", "l\u212ar", "lKr"],
-        ["URL decoding error", "l\u0391r", "lN\u0011r"],
-        ["Unicode byte truncation", "l\uCF7Br", "l{r"],
-        ["Unicode case conversion", "l\u0131r", "lIr"],
-        ["Unicode combining diacritic", "\u0338r", "\u226Fr"]
+        ["Unicode normalisation", l + "\u212a" + r, l + "K" + r],
+        ["URL decoding error", l + "\u0391" + r, l + "N\u0011" + r],
+        ["Unicode byte truncation", l + "\uCF7B" + r, l + "{" + r],
+        ["Unicode case conversion", l + "\u0131" + r, l + "I" + r],
+        ["Unicode combining diacritic", l + ">\u0338" + r, l + "\u226F" + r]
     ]
 }
 

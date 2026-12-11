@@ -29,6 +29,7 @@ fn check(ex) {
             tokens.push(p);
         }
     }
+    let has_token = tokens.len() > 0;
     for p in tokens {
         let garbage = "kg" + kg_token() + kg_token();
         let r = scan.probe(ex.id, p.id, garbage);
@@ -45,6 +46,7 @@ fn check(ex) {
         if kg_req_header(ex, name) == "" {
             continue;
         }
+        has_token = true;
         let r = scan.probe(ex.id, "", "", #{del_header: [name]});
         if accepted(base, r) {
             found.push(kg_req_issue("csrf-token-not-verified", "Anti-CSRF header not verified", "medium", "firm", r,
@@ -53,6 +55,10 @@ fn check(ex) {
                 "352", remediation));
             return found;
         }
+    }
+    // A token that is verified protects the request; the probes below would carry it.
+    if has_token {
+        return found;
     }
     // No token at all: a foreign Origin must be refused.
     let ct = kg_req_header(ex, "content-type").to_lower();

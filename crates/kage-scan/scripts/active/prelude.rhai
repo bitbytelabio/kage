@@ -196,3 +196,12 @@ fn kg_blind(ex_id, point, payload, opts) {
         }
     }
 }
+
+// Whether `url` is on exactly `origin` (no longer host, no other port).
+fn kg_under(origin, url) {
+    if !url.starts_with(origin) {
+        return false;
+    }
+    let rest = url.sub_string(origin.len());
+    rest == "" || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#")
+}

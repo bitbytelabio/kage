@@ -14,10 +14,10 @@ fn sinks(ex, max) {
         seen.push(ex.url);
     }
     let origin = kg_origin(ex);
-    for r in history.ls(#{host: ex.host, method: "GET", status: "2xx", exclude_probes: true, scope: "all", limit: 200}).items {
+    for r in history.ls(#{host: ex.host, method: "GET", status: "2xx", exclude_probes: true, limit: 200}).items {
         let u = r.url ?? "";
         let ct = (r.ct ?? "").to_lower();
-        if u == "" || !u.starts_with(origin) || !ct.contains("html") || seen.contains(u) {
+        if u == "" || !kg_under(origin, u) || !ct.contains("html") || seen.contains(u) {
             continue;
         }
         seen.push(u);

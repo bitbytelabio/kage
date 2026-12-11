@@ -24,9 +24,9 @@ fn check(ex) {
     let found = [];
     let origin = kg_origin(ex);
     let dirs = parents(kg_path(ex));
-    for r in history.ls(#{host: ex.host, exclude_probes: true, scope: "all", limit: 200}).items {
+    for r in history.ls(#{host: ex.host, exclude_probes: true, limit: 200}).items {
         let u = r.url ?? "";
-        if u == "" || !u.starts_with(origin) {
+        if u == "" || !kg_under(origin, u) {
             continue;
         }
         for d in parents(u.sub_string(origin.len())) {

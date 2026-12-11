@@ -52,7 +52,8 @@ pub(crate) async fn poll_and_emit(
 /// An out-of-band hit from an active-scan probe is a finding: the injected payload made the
 /// target (or something behind it) reach the probe domain.
 fn file_blind_hit(d: &Daemon, h: &crate::oast::Hit) {
-    if h.exchange.is_empty() {
+    // The job's own --threshold is gone by the time a hit arrives: the project's applies.
+    if h.exchange.is_empty() || super::issues::below_threshold(d, kage_scan::Confidence::Firm) {
         return;
     }
     let Ok(meta) = d.traffic.meta(&h.exchange) else {
@@ -105,7 +106,11 @@ fn file_blind_hit(d: &Daemon, h: &crate::oast::Hit) {
             remediation: "Find which payload in the probe triggered the lookup; block server-side fetches of user-supplied hosts, avoid shells and disable XML external entities.".to_owned(),
         },
     };
-    if let Ok(Some(id)) = super::issues::file(d, issue) {
+    // A built-in check's rule also answers to the check's name in the policy.
+    let check = kage_scan::blind_rule(&h.label)
+        .and_then(|b| kage_scan::check_of_rule(b.rule))
+        .map(|c| c.name);
+    if let Ok(Some(id)) = super::issues::file_from(d, issue, check) {
         super::issues::announce(d, id);
     }
 }

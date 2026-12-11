@@ -238,6 +238,8 @@ pub(crate) fn start_job(
                             origin: kage_proxy::origin::SEQUENCER.to_owned(),
                             timeout: Duration::from_secs(30),
                             rps: rate,
+                            after_persona: None,
+                            raw_verbatim: false,
                         },
                     )
                     .await;

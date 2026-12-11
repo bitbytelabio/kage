@@ -780,6 +780,7 @@ fn start_scan(
         .sum();
     let planned = planned as i64;
     let spec = json!({"targets": ids.len(), "checks": checks.iter().map(|c| &c.name).collect::<Vec<_>>(), "persona": persona});
+    let rate = rps(cx, a)?;
     let job = Resume::or_new(resume, || {
         cx.d.jobs.create(
             &cx.d.state,
@@ -796,6 +797,7 @@ fn start_scan(
     let mut cx2 = cx.clone();
     cx2.persona = persona.map(Arc::from);
     cx2.job = Some(Arc::clone(&live.ctl));
+    cx2.rps = Some(rate);
     tokio::task::spawn_blocking(move || {
         let d = Arc::clone(&cx2.d);
         let mut filed = 0;
@@ -1076,6 +1078,8 @@ fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, C
                         origin: kage_proxy::origin::AUTHZ.to_owned(),
                         timeout: Duration::from_secs(30),
                         rps: Some(rate),
+                        after_persona: None,
+                        raw_verbatim: false,
                     },
                 )
                 .await;
@@ -1647,6 +1651,13 @@ fn register_more(r: &mut Registry<Cx>) {
             }
             let started = start_authz_resolved(&cx, &v3, None)?;
             let id = job_id(started["job"].as_str().unwrap_or_default())?;
+            // Recorded so job.restart / job.resume can run it again.
+            let mut args = v3.clone();
+            args["kind"] = json!("authz");
+            if let Some(m) = args.as_object_mut() {
+                m.remove("wait");
+            }
+            jobs::set_args(&cx.d.state, id, &args);
             let mut out = wait(&cx, id, secs).await?;
             if out.get("pending").is_none() {
                 let rows = jobs::ranked(&cx.d.state, id)?;

@@ -376,6 +376,8 @@ impl Crawl {
             origin: kage_proxy::origin::SPIDER.to_owned(),
             timeout: Duration::from_secs(30),
             rps: self.rps,
+            after_persona: None,
+            raw_verbatim: false,
         };
         let mut row = Row {
             words: if form.is_some() {

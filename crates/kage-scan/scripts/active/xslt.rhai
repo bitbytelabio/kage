@@ -13,8 +13,11 @@ fn check(ex) {
     }
     for p in kg_points(ex, 30) {
         let raw = p.kind == "xml";
-        for q in kg_take(["<xsl:value-of select=\"system-property('xsl:vendor')\"/>", "\"/><xsl:value-of select=\"system-property('xsl:vendor')\"/><!--", "system-property('xsl:vendor')"]) {
-            let r = scan.probe(ex.id, p.id, p.value + q, #{raw: raw});
+        // `[payload, appended to the value]`: an XPath expression replaces the value instead.
+        for e in kg_take([["<xsl:value-of select=\"system-property('xsl:vendor')\"/>", true], ["\"/><xsl:value-of select=\"system-property('xsl:vendor')\"/><!--", true], ["system-property('xsl:vendor')", false]]) {
+            let q = e[0];
+            let sent = if e[1] { p.value + q } else { q };
+            let r = scan.probe(ex.id, p.id, sent, #{raw: raw});
             let m = regex_find(vendors(), r.body);
             if m == () {
                 continue;
@@ -22,7 +25,7 @@ fn check(ex) {
             // The control names a vendor function that does not exist: it prints nothing.
             let q2 = q;
             q2.replace("xsl:vendor", "xsl:vedor");
-            let c = scan.probe(ex.id, p.id, p.value + q2, #{raw: raw});
+            let c = scan.probe(ex.id, p.id, if e[1] { p.value + q2 } else { q2 }, #{raw: raw});
             if regex_find(vendors(), c.body) == () {
                 found.push(kg_issue("xslt-injection", "XSLT injection", "high", "firm", p, r,
                     "payload " + q + " → " + kg_around(r.body, m),

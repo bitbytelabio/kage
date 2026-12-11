@@ -33,13 +33,17 @@ fn check(ex) {
     let t = kg_token();
     for p in kg_points(ex, 30) {
         let raw = p.kind == "xml";
-        let bad = scan.probe(ex.id, p.id, p.value + "<" + t + ">]]>", #{raw: raw});
+        // An attribute value breaks on a quote; its well-formed control is the entity.
+        let attr = raw && p.name.contains("/@");
+        let bad_q = if attr { "\"" + t } else { "<" + t + ">]]>" };
+        let good_q = if attr { "&quot;" + t } else { "<" + t + ">x</" + t + ">" };
+        let bad = scan.probe(ex.id, p.id, p.value + bad_q, #{raw: raw});
         let e = xml_error(bad.body);
         if e != "" {
-            let good = scan.probe(ex.id, p.id, p.value + "<" + t + ">x</" + t + ">", #{raw: raw});
+            let good = scan.probe(ex.id, p.id, p.value + good_q, #{raw: raw});
             if xml_error(good.body) == "" {
                 found.push(kg_issue("xml-injection", "XML injection", "medium", "firm", p, bad,
-                    "payload <" + t + ">]]> → " + kg_around(bad.body, e),
+                    "payload " + bad_q + " → " + kg_around(bad.body, e),
                     "Markup in the value reached the XML document the server builds: an unbalanced tag made its parser fail.",
                     "91", "Build XML with a serializer or DOM API, never by string concatenation, and validate the value against its schema."));
                 continue;

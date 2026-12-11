@@ -196,6 +196,10 @@ pub type MacroBrowser = Arc<
         + Sync,
 >;
 
+/// Edits a raw HTTP/1 request after the persona's lines are applied (a scan probe's shape: it
+/// wins over the persona).
+pub type RawEdit = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct ReplayRequest {
     pub method: String,
@@ -233,6 +237,8 @@ pub struct ReplayRequest {
     pub tag: String,
     /// `exchanges.origin` of the recorded replay; empty records `repeater`.
     pub origin: String,
+    /// Reapplied to `raw` after every persona application (refresh retries too).
+    pub after_persona: Option<RawEdit>,
 }
 
 impl std::fmt::Debug for ReplayRequest {
@@ -405,13 +411,16 @@ impl Traffic {
             if self.sessions.snapshot(key).is_none() {
                 return Err(missing());
             }
-            req.raw = Some(
-                self.sessions
-                    .apply_raw_h1(key, url.scheme(), raw)
-                    .ok_or_else(|| InvalidReplay::RawRequest {
-                        reason: "no blank line ends the request head".to_owned(),
-                    })?,
-            );
+            let applied = self
+                .sessions
+                .apply_raw_h1(key, url.scheme(), raw)
+                .ok_or_else(|| InvalidReplay::RawRequest {
+                    reason: "no blank line ends the request head".to_owned(),
+                })?;
+            req.raw = Some(match &req.after_persona {
+                Some(edit) => edit(&applied).map_err(|reason| InvalidReplay::RawRequest { reason })?,
+                None => applied,
+            });
             return Ok(());
         }
         let mut headers: Vec<(String, String)> =

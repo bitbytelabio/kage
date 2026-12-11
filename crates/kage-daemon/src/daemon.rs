@@ -88,6 +88,8 @@ pub(crate) struct Cx {
     pub persona: Option<Arc<str>>,
     /// The job this call runs for: its requests wait while it is paused.
     pub job: Option<Arc<crate::jobs::JobCtl>>,
+    /// Send rate of the job this call runs for (None: `pacer.rps`).
+    pub rps: Option<f64>,
 }
 
 /// Everything `kaged` owns.

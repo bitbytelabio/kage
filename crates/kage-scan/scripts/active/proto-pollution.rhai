@@ -2,8 +2,12 @@
 // response reflects, and setting it back changes the response again.
 
 fn inject(body, v) {
-    let head = body.sub_string(0, body.len() - 1);
-    let sep = if body == "{}" { "" } else { "," };
+    let b = body;
+    b.trim();
+    let head = b.sub_string(0, b.len() - 1);
+    let inner = head.sub_string(1);
+    inner.trim();
+    let sep = if inner == "" { "" } else { "," };
     head + sep + "\"__proto__\":{\"status\":" + v + "}}"
 }
 

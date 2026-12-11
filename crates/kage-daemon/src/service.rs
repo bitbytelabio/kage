@@ -319,6 +319,7 @@ impl Kage for Service {
                         exec: false,
                         persona: None,
                         job: None,
+                        rps: None,
                     },
                     &r.r#fn,
                     args,
@@ -411,6 +412,7 @@ impl Kage for Service {
                 exec: true,
                 persona: None,
                 job: None,
+                rps: None,
             };
             let res = d.engine.exec(st, cx, &r.source, &opts, print);
             drop(state);

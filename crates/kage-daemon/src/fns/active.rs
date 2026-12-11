@@ -63,6 +63,31 @@ struct Shape {
     set_headers: Vec<(String, String)>,
 }
 
+impl Shape {
+    /// Expands placeholders in every string the shape writes, so `Content-Length` counts the
+    /// sent bytes.
+    fn expand_with(
+        &mut self,
+        mut ex: impl FnMut(&str) -> Result<String, CallError>,
+    ) -> Result<(), CallError> {
+        if self.payload.contains("{{") {
+            self.payload = ex(&self.payload)?;
+        }
+        if let Some(b) = self.body.as_mut().filter(|b| b.contains("{{")) {
+            *b = ex(b)?;
+        }
+        if let Some(p) = self.path.as_mut().filter(|p| p.contains("{{")) {
+            *p = ex(p)?;
+        }
+        for (_, v) in &mut self.set_headers {
+            if v.contains("{{") {
+                *v = ex(v)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Methods whose empty body needs no `Content-Length`.
 const BODYLESS: [&str; 5] = ["GET", "HEAD", "OPTIONS", "TRACE", "TRACK"];
 
@@ -176,20 +201,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let (mut draft, raw) = tokio::task::spawn_blocking(move || base(&cx2, &ex))
                 .await
                 .map_err(|e| CallError::runtime(e.to_string()))??;
-            // Placeholders ({{oast}}, {{secret:…}}) expand before the payload is encoded into its
-            // place, or `{` `}` would be percent-encoded and never recognised.
-            let payload = if payload.contains("{{") {
-                let probes = super::expand::oast_probes(&cx, &[&payload]).await?;
-                let e = super::expand::expand_text(&cx, &payload, &probes)?;
-                cx.s.remember_secrets(&e.secrets);
-                e.text
-            } else {
-                payload
-            };
-            if let Some(p) = &path {
-                draft.url = format!("{}{p}", origin_of(&draft.url));
-            }
-            let s = Shape {
+            let mut s = Shape {
                 body,
                 content_type,
                 point,
@@ -200,7 +212,40 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 del_headers,
                 set_headers,
             };
-            draft.raw = Some(shape(&raw, &s).map_err(CallError::usage)?);
+            // Placeholders ({{oast}}, {{secret:…}}) in what the probe writes expand first: before
+            // the payload is encoded into its place (or `{` `}` would be percent-encoded and
+            // never recognised) and before `Content-Length` is counted. The recorded request
+            // itself is sent verbatim (its `{{…}}` text is the target's, not ours).
+            let probes = {
+                let mut texts: Vec<&str> = vec![&s.payload];
+                texts.extend(s.body.as_deref());
+                texts.extend(s.path.as_deref());
+                texts.extend(s.set_headers.iter().map(|(_, v)| v.as_str()));
+                super::expand::oast_probes(&cx, &texts).await?
+            };
+            s.expand_with(|t| {
+                let e = super::expand::expand_text(&cx, t, &probes)?;
+                cx.s.remember_secrets(&e.secrets);
+                Ok(e.text)
+            })?;
+            if let Some(p) = &s.path {
+                draft.url = format!("{}{p}", origin_of(&draft.url));
+            }
+            let shaped = shape(&raw, &s).map_err(CallError::usage)?;
+            // With a persona the shape goes on again after the persona's headers and cookies,
+            // so what the probe set or removed wins.
+            let after_persona: Option<kage_proxy::RawEdit> = match &persona {
+                Some(_) => {
+                    draft.raw = Some(raw);
+                    Some(std::sync::Arc::new(move |b: &[u8]| {
+                        shape(&String::from_utf8_lossy(b), &s).map(String::into_bytes)
+                    }))
+                }
+                None => {
+                    draft.raw = Some(shaped);
+                    None
+                }
+            };
             let (r, _, url) = send_draft(
                 &cx,
                 draft,
@@ -212,6 +257,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     origin: kage_proxy::origin::SCANNER.to_owned(),
                     timeout,
                     rps: None,
+                    after_persona,
+                    raw_verbatim: true,
                 },
             )
             .await?;
@@ -233,6 +280,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expanded_body_sets_content_length() {
+        let mut s = Shape {
+            body: Some("<a>{{oast:xxe-oob}}</a>".into()),
+            ..Shape::default()
+        };
+        s.expand_with(|t| Ok(t.replace("{{oast:xxe-oob}}", "abcdefghij.oast.example")))
+            .expect("expand");
+        let out = shape("POST / HTTP/1.1\r\nHost: h\r\n\r\n", &s).expect("shape");
+        assert!(
+            out.ends_with("Content-Length: 30\r\n\r\n<a>abcdefghij.oast.example</a>"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn body_replacement_fixes_length_and_type() {
