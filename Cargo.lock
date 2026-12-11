@@ -469,7 +469,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -777,10 +777,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -3011,13 +3009,13 @@ dependencies = [
 
 [[package]]
 name = "kage"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
- "chrono",
  "clap",
  "http",
+ "jiff 1.1.1",
  "kage-daemon",
  "kage-engine",
  "kage-oast",
@@ -3048,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "kage-api"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3082,7 +3080,7 @@ dependencies = [
 
 [[package]]
 name = "kage-assist"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mail-parser",
  "regex",
@@ -3096,7 +3094,7 @@ dependencies = [
 
 [[package]]
 name = "kage-browser"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3114,15 +3112,15 @@ dependencies = [
 
 [[package]]
 name = "kage-daemon"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
- "chrono",
  "clap",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
  "http",
+ "jiff 1.1.1",
  "kage-api",
  "kage-assist",
  "kage-browser",
@@ -3170,7 +3168,7 @@ dependencies = [
 
 [[package]]
 name = "kage-diff"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "regex",
  "serde",
@@ -3180,7 +3178,7 @@ dependencies = [
 
 [[package]]
 name = "kage-engine"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3229,7 +3227,7 @@ dependencies = [
 
 [[package]]
 name = "kage-hook"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3273,14 +3271,14 @@ dependencies = [
 
 [[package]]
 name = "kage-http"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "loona-hpack",
 ]
 
 [[package]]
 name = "kage-intruder"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3316,18 +3314,18 @@ dependencies = [
 
 [[package]]
 name = "kage-oast"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "aes",
  "base64 0.23.1",
  "bytes",
  "cfb-mode",
- "chrono",
  "ctr",
  "getrandom 0.4.3",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jiff 1.1.1",
  "kage-oast",
  "reqwest",
  "rsa",
@@ -3342,14 +3340,13 @@ dependencies = [
 
 [[package]]
 name = "kage-proxy"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
  "boringtun",
  "brotli-decompressor",
  "bytes",
- "chrono",
  "etherparse 0.21.1",
  "flate2",
  "form_urlencoded",
@@ -3360,6 +3357,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jiff 1.1.1",
  "kage-engine",
  "kage-hook",
  "kage-http",
@@ -3398,7 +3396,7 @@ dependencies = [
 
 [[package]]
 name = "kage-quic"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -3423,12 +3421,12 @@ dependencies = [
 
 [[package]]
 name = "kage-rewrite"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
- "chrono",
  "hmac 0.13.0",
  "http",
+ "jiff 1.1.1",
  "kage-http",
  "regex",
  "serde",
@@ -3439,7 +3437,7 @@ dependencies = [
 
 [[package]]
 name = "kage-rpc"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "hex",
  "hyper-util",
@@ -3458,7 +3456,7 @@ dependencies = [
 
 [[package]]
 name = "kage-scan"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "kage-hook",
  "regex",
@@ -3469,12 +3467,12 @@ dependencies = [
 
 [[package]]
 name = "kage-scope"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
- "chrono",
  "futures-util",
  "hickory-resolver",
  "idna",
+ "jiff 1.1.1",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -3483,7 +3481,7 @@ dependencies = [
 
 [[package]]
 name = "kage-script"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
  "form_urlencoded",
@@ -3499,7 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "kage-session"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "cookie",
  "regex",
@@ -3512,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "kage-shardx"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3530,14 +3528,14 @@ dependencies = [
 
 [[package]]
 name = "kage-sys"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "nix 0.32.0",
 ]
 
 [[package]]
 name = "kage-vault"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "age",
  "aws-lc-rs",
@@ -3566,7 +3564,7 @@ dependencies = [
 
 [[package]]
 name = "kage-view"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "hex",
  "regex",
@@ -3578,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "kage-wire"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "brotli-decompressor",
  "bytes",
@@ -5606,9 +5604,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -5636,18 +5634,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5667,9 +5665,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

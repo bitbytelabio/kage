@@ -20,7 +20,7 @@ rustls = { workspace = true }
 p12-keystore = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 getrandom = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 hex = { workspace = true }
 kage-oast = { workspace = true }
 kage-intruder = { workspace = true, features = ["proxy"] }

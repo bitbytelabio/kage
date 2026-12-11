@@ -50,7 +50,6 @@ base64 = "0.23"
 bytes = "1"
 # Userspace WireGuard (kage-proxy WireGuard listener).
 boringtun = { version = "0.7.1", default-features = false }
-chrono = "0.4"
 flate2 = "1.1"
 form_urlencoded = "1.2.3"
 futures-util = "0.3"
@@ -66,6 +65,7 @@ hyper-util = "0.1"
 etherparse = "0.21"
 idna = "1.1"
 infer = "0.22"
+jiff = "1.1"
 loona-hpack = "0.4.3"
 nix = { version = "0.32", default-features = false }
 netstack-smoltcp = "0.2.5"

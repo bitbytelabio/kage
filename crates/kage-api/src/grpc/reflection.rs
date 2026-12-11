@@ -84,7 +84,7 @@ pub type BeforeCall =
     Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
 /// Reflection session against one endpoint; every HTTP exchange it made is kept in `calls`
-/// (the first [`MAX_KEPT_CALLS`]).
+/// (the first `MAX_KEPT_CALLS`).
 pub struct Reflector {
     base_url: String,
     wire: Wire,

@@ -182,7 +182,7 @@ struct PoolInner {
 
 /// Thread-safe, grow-on-demand SQLite connection pool (`database/sql`-style).
 ///
-/// Always keeps at least [`MIN_POOL_CONNS`] reusable connections and opens additional
+/// Always keeps at least `MIN_POOL_CONNS` reusable connections and opens additional
 /// connections on demand so nested queries (`archive.rs`), pinned connections (`init_index`,
 /// `reclaim`), and open transactions (`HostDeleteStage`) never deadlock.
 #[derive(Clone)]

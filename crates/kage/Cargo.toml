@@ -43,7 +43,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "
 tracing-subscriber = { workspace = true }
 rmcp = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
-chrono = { workspace = true }
+jiff = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # `kage run`: the user + network namespace, its TUN device and routes.

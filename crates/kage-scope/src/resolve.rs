@@ -6,7 +6,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{
@@ -15,6 +14,7 @@ use hickory_resolver::config::{
 };
 use hickory_resolver::net::NetError;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use jiff::Timestamp;
 use tokio::sync::watch;
 
 use crate::gate::Route;
@@ -187,7 +187,7 @@ pub const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub struct Resolution {
     pub ips: Vec<String>,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 type FlightResult = Result<Resolution, LookupError>;
@@ -203,14 +203,14 @@ struct CacheState {
 
 /// Single-flight positive-only DNS cache.
 pub struct ResolveCache {
-    now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
     state: Mutex<CacheState>,
 }
 
 impl ResolveCache {
     pub fn new(resolver: Arc<dyn Resolver>) -> Self {
         Self {
-            now: Arc::new(Utc::now),
+            now: Arc::new(Timestamp::now),
             state: Mutex::new(CacheState {
                 resolver,
                 entries: HashMap::new(),

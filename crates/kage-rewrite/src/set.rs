@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::rule::{CompiledRule, PHASE_REQUEST, RewriteRule, compile_rule};
@@ -103,7 +103,7 @@ impl Set {
 #[derive(Debug, Clone, Serialize)]
 pub struct LastError {
     pub class: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub count: i64,
 }
 
@@ -118,7 +118,7 @@ impl ErrorLog {
         self.m
             .lock()
             // INFALLIBLE: nothing that runs under the lock panics (a map insert/get/remove and
-            // `Utc::now`), so the lock is never poisoned.
+            // `Timestamp::now`), so the lock is never poisoned.
             .expect("rewrite error log lock poisoned")
     }
 
@@ -129,7 +129,7 @@ impl ErrorLog {
             id,
             LastError {
                 class: class.to_owned(),
-                at: Utc::now(),
+                at: Timestamp::now(),
                 count,
             },
         );

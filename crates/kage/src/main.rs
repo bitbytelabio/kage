@@ -1,6 +1,9 @@
 //! `kage`: the agent-facing client of `kaged` (sessions, traffic views, exec, events), plus
 //! standalone tools (`ca`, `fp`, `oast listen`).
 
+// Doc comments on clap types are the CLI help text, where `<verb>` and `[ARGS]` are literal.
+#![allow(rustdoc::broken_intra_doc_links, rustdoc::invalid_html_tags)]
+
 mod client;
 mod client_blob;
 mod domain;

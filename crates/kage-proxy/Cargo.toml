@@ -17,7 +17,7 @@ base64 = { workspace = true }
 boringtun = { workspace = true }
 brotli-decompressor = { workspace = true }
 bytes = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
 flate2 = { workspace = true }
 form_urlencoded = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }

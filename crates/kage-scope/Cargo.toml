@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Target scope primitives for kage embedders: normalized targets, reserved addresses, DNS resolver and cache, and the ScopeGate policy trait"
 
 [dependencies]
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true }
 futures-util = { workspace = true }
 hickory-resolver = { workspace = true, features = ["system-config", "tokio"] }
 idna = { workspace = true }

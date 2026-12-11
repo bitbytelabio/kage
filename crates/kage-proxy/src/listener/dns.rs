@@ -3,6 +3,7 @@
 //! so clients pointed at kage for DNS show which names they resolve.
 
 use std::fmt::Write as _;
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -221,6 +222,28 @@ pub(crate) fn summarize(msg: &[u8]) -> Option<DnsSummary> {
     })
 }
 
+/// Binds UDP on `listen` and TCP on the UDP socket's address. With port 0 the kernel picks a UDP
+/// port that may be taken for TCP, so a fresh pair is tried up to `BIND_ATTEMPTS` times.
+async fn bind_udp_tcp(listen: &str) -> io::Result<(UdpSocket, TcpListener)> {
+    const BIND_ATTEMPTS: usize = 16;
+    let ephemeral = tokio::net::lookup_host(listen)
+        .await?
+        .all(|a| a.port() == 0);
+    let mut attempt = 1;
+    loop {
+        let udp = UdpSocket::bind(listen).await?;
+        match TcpListener::bind(udp.local_addr()?).await {
+            Ok(tcp) => return Ok((udp, tcp)),
+            Err(e)
+                if ephemeral && e.kind() == io::ErrorKind::AddrInUse && attempt < BIND_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 impl Traffic {
     /// Starts DNS mode on `cfg.listen` (UDP and TCP); returns the bound address. One DNS
     /// listener runs at a time; [`Traffic::close`] stops it.
@@ -234,9 +257,9 @@ impl Traffic {
             return Err(Error::DnsAlreadyRunning);
         }
         // Bound (and resolved) without the lock held; claimed under it.
-        let udp = Arc::new(UdpSocket::bind(&cfg.listen).await.map_err(listen_err)?);
+        let (udp, tcp) = bind_udp_tcp(&cfg.listen).await.map_err(listen_err)?;
+        let udp = Arc::new(udp);
         let bound = udp.local_addr().map_err(listen_err)?;
-        let tcp = TcpListener::bind(bound).await.map_err(listen_err)?;
         let stop = CancellationToken::new();
         {
             let mut slot = self.dns.lock().unwrap_or_else(|e| e.into_inner());
@@ -587,9 +610,8 @@ mod tests {
     async fn forwards_udp_and_tcp_and_records() {
         let (q, r) = messages();
         // A fake upstream resolver answering `r` over UDP and TCP.
-        let up_udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let (up_udp, up_tcp) = bind_udp_tcp("127.0.0.1:0").await.expect("bind upstream");
         let up_addr = up_udp.local_addr().expect("addr");
-        let up_tcp = TcpListener::bind(up_addr).await.expect("bind tcp");
         let r2 = r.clone();
         tokio::spawn(async move {
             let mut b = [0u8; 512];

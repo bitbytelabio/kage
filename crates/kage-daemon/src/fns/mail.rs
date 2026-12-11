@@ -620,9 +620,7 @@ async fn poll_imported(cx: &Cx, id: &str) -> Result<(), CallError> {
                 &format!(
                     "oast:{}:{}",
                     i.unique_id,
-                    i.timestamp
-                        .map(|t| t.timestamp_millis())
-                        .unwrap_or_default()
+                    i.timestamp.map(|t| t.as_millisecond()).unwrap_or_default()
                 ),
                 &from,
                 &m.to,

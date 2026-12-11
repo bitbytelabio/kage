@@ -293,7 +293,7 @@ impl Traffic {
                 name: name.to_owned(),
                 private_key: keys::encode_secret(&keys::gen_secret()?),
                 address,
-                created_at: chrono::Utc::now().timestamp(),
+                created_at: jiff::Timestamp::now().as_second(),
             };
             let view = peer_view(&peer);
             file.peers.push(peer);

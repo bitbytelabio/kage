@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use kage_engine::uri_hostname;
 use kage_hook::{
     Headers as VmHeaders, Program, Request as VmRequest, Response as VmResponse,
@@ -76,7 +76,7 @@ impl HookErrorTable {
             id,
             LastError {
                 class: class.to_owned(),
-                at: Utc::now(),
+                at: Timestamp::now(),
                 count,
             },
         );

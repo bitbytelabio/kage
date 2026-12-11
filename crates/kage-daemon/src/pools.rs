@@ -418,8 +418,10 @@ pub(crate) fn retry_after(v: &str) -> Option<Duration> {
     if let Ok(secs) = v.parse::<u64>() {
         return Some(Duration::from_secs(secs));
     }
-    let at = chrono::DateTime::parse_from_rfc2822(v).ok()?;
-    let ms = (at.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_milliseconds();
+    let at = jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(v)
+        .ok()?;
+    let ms = at.duration_since(jiff::Timestamp::now()).as_millis();
     Some(Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
 }
 
@@ -465,7 +467,9 @@ mod tests {
     #[test]
     fn retry_after_parses_seconds_and_dates() {
         assert_eq!(retry_after(" 7 "), Some(Duration::from_secs(7)));
-        let later = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
+        let later = jiff::fmt::rfc2822::DateTimePrinter::new()
+            .timestamp_to_string(&(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(30)))
+            .expect("rfc2822");
         let d = retry_after(&later).expect("an HTTP-date");
         assert!(
             d > Duration::from_secs(25) && d <= Duration::from_secs(30),

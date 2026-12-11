@@ -162,7 +162,7 @@ fn print_all(batch: &PollBatch, json: bool) -> CliResult {
         if json {
             println!("{}", serde_json::to_string(it)?);
         } else {
-            let when = it.timestamp.map(|t| t.to_rfc3339()).unwrap_or_default();
+            let when = it.timestamp.map(|t| t.to_string()).unwrap_or_default();
             let qtype = if it.q_type.is_empty() {
                 String::new()
             } else {

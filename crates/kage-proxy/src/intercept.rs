@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use kage_engine::{Breakpoint, BreakpointFuture, Flow, Headers, Verdict, WsFrame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -22,7 +22,7 @@ use crate::encoding::decode_body_exact;
 pub(crate) type TagMap = Arc<Mutex<HashMap<[u8; 16], String>>>;
 
 /// How long a source stays listed after its last flow.
-const SEEN_TTL: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+const SEEN_TTL: SignedDuration = SignedDuration::from_mins(10);
 /// Seen-source count above which stale entries are pruned on insert.
 const SEEN_PRUNE_AT: usize = 4096;
 /// Cap on a decompressed response body shown to the operator.
@@ -69,9 +69,9 @@ pub struct InterceptItem {
     pub id: u64,
     pub tag: String,
     pub phase: InterceptPhase,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// When the item is forwarded unchanged; `None` when it waits forever.
-    pub deadline_at: Option<DateTime<Utc>>,
+    pub deadline_at: Option<Timestamp>,
     pub method: String,
     pub url: String,
     /// Response status; `0` for requests.
@@ -109,7 +109,7 @@ pub struct InterceptEdit {
 pub struct InterceptSource {
     pub tag: String,
     /// Last flow from the source within the last 10 minutes; `None` when only configured.
-    pub last_seen: Option<DateTime<Utc>>,
+    pub last_seen: Option<Timestamp>,
     /// Items of the source currently held.
     pub held: usize,
 }
@@ -349,7 +349,7 @@ struct State {
     held: BTreeMap<u64, Held>,
     /// Counts [`Intercept::disown`] calls: a filter decision made before one is stale.
     disowns: u64,
-    seen: HashMap<String, DateTime<Utc>>,
+    seen: HashMap<String, Timestamp>,
 }
 
 impl State {
@@ -363,7 +363,7 @@ impl State {
     }
 
     fn prune_seen(&mut self) {
-        let cutoff = Utc::now() - SEEN_TTL;
+        let cutoff = Timestamp::now() - SEEN_TTL;
         self.seen.retain(|_, t| *t >= cutoff);
     }
 }
@@ -591,7 +591,7 @@ impl Intercept {
                 }
             }
         }
-        st.seen.insert(tag.to_owned(), Utc::now());
+        st.seen.insert(tag.to_owned(), Timestamp::now());
         st.selects(tag, phase)
             .then_some((st.cfg.timeout_secs, st.disowns))
     }
@@ -889,7 +889,7 @@ impl Drop for HeldGuard<'_> {
     }
 }
 
-/// Maximum allowed intercept hold timeout (1 year), avoiding `chrono::TimeDelta` / `Instant` overflow.
+/// Maximum allowed intercept hold timeout (1 year), avoiding `jiff::Timestamp` / `Instant` overflow.
 const MAX_TIMEOUT_SECS: u64 = 365 * 86_400;
 
 fn new_item(
@@ -899,12 +899,13 @@ fn new_item(
     flow: &Flow,
     timeout_secs: u64,
 ) -> InterceptItem {
-    let created_at = Utc::now();
+    let created_at = Timestamp::now();
     let timeout_secs = timeout_secs.min(MAX_TIMEOUT_SECS);
     let deadline_at = (timeout_secs > 0)
         .then(|| {
-            chrono::TimeDelta::try_seconds(timeout_secs as i64)
-                .and_then(|d| created_at.checked_add_signed(d))
+            created_at
+                .checked_add(SignedDuration::from_secs(timeout_secs as i64))
+                .ok()
         })
         .flatten();
     let req = &flow.request;
