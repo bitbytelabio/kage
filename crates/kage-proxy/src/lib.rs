@@ -53,7 +53,7 @@ pub use kage_engine::{
 pub use kage_wire::Resolve;
 pub use listener::dns::DnsConfig;
 #[cfg(target_os = "linux")]
-pub use listener::local::{LOCAL_ADDRESS, LOCAL_GATEWAY, LocalConfig};
+pub use listener::local::{LOCAL_ADDRESS, LOCAL_GATEWAY, LocalConfig, MAX_LOCAL_CAPTURES};
 pub use listener::quic_reverse::{DEFAULT_QUIC_REVERSE_IDLE, QuicReverseConfig};
 pub use listener::raw_tcp::{RawTcpCapture, RawTcpFilter, RawTcpStream};
 pub use listener::raw_udp::{RawUdpCapture, RawUdpDatagram, RawUdpFilter};

@@ -189,6 +189,35 @@ async fn reflection_list_describe_and_calls() {
 }
 
 #[tokio::test]
+async fn reflection_gate_runs_once_per_rpc() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let addr = start_server().await;
+    let (base, mut conn) = connect(addr, Wire::Grpc).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    let mut refl = Reflector::new(&base, Wire::Grpc, &[], TIMEOUT).on_call(Box::new(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }));
+    let services = refl.list_services(&mut conn).await.expect("list services");
+    refl.pool_for_symbols(&mut conn, &services[..1])
+        .await
+        .expect("describe");
+    let n = count.load(Ordering::SeqCst);
+    assert_eq!(n, refl.calls.len());
+    assert!(n >= 2, "{n}");
+
+    // A failing gate stops the session before any RPC.
+    let mut refl = Reflector::new(&base, Wire::Grpc, &[], TIMEOUT)
+        .on_call(Box::new(|| Box::pin(async { Err("stop".to_owned()) })));
+    let err = refl.list_services(&mut conn).await.expect_err("gated");
+    assert!(err.contains("stop"), "{err}");
+    assert!(refl.calls.is_empty());
+}
+
+#[tokio::test]
 async fn call_json_encodes_with_reflection_and_decodes_replies() {
     let addr = start_server().await;
     let (base, mut conn) = connect(addr, Wire::Grpc).await;

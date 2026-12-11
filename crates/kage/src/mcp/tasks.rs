@@ -55,13 +55,24 @@ fn task_of(id: &str, job: &Value) -> DetailedTask {
             TaskPayload::Working
         }
         // The result has the shape of the call that started the task: a tool result.
-        "done" | "partial" => TaskPayload::Completed {
+        "done" => TaskPayload::Completed {
             result: object(json!({
                 "content": [{"type": "text", "text": serde_json::to_string_pretty(job).unwrap_or_default()}],
                 "structuredContent": job,
                 "isError": false,
             })),
         },
+        // Finished, but degraded: a tool result flagged as an error.
+        "partial" => {
+            task = task.with_status_message("partial");
+            TaskPayload::Completed {
+                result: object(json!({
+                    "content": [{"type": "text", "text": format!("partial: {}", serde_json::to_string_pretty(job).unwrap_or_default())}],
+                    "structuredContent": job,
+                    "isError": true,
+                })),
+            }
+        }
         "failed" | "interrupted" => {
             let message = match job["error"].as_str() {
                 Some(e) if !e.is_empty() => e.to_owned(),
@@ -136,10 +147,12 @@ mod tests {
             (TaskStatus::Working, Some("paused"))
         );
         assert_eq!(task_of("1", &job("done")).status(), TaskStatus::Completed);
-        assert_eq!(
-            task_of("1", &job("partial")).status(),
-            TaskStatus::Completed
-        );
+        let partial = task_of("1", &job("partial"));
+        assert_eq!(partial.status(), TaskStatus::Completed);
+        assert!(matches!(
+            &partial.payload,
+            TaskPayload::Completed { result } if result["isError"] == json!(true)
+        ));
         let interrupted = task_of("1", &job("interrupted"));
         assert_eq!(interrupted.status(), TaskStatus::Failed);
         assert!(matches!(

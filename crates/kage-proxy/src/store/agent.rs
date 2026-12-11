@@ -419,6 +419,31 @@ impl Traffic {
             }
         }
 
+        (page.rows, page.next) = self.page_rows(&where_clause, args, cursor, limit)?;
+        Ok(page)
+    }
+
+    /// One keyset page of rows without totals: [`Self::list`] minus its COUNT queries.
+    pub fn list_rows(
+        &self,
+        q: &PageQuery,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ExchangeMeta>, Option<String>)> {
+        self.flush();
+        self.scope_sync()?;
+        let (w, args) = self.page_where(q);
+        self.page_rows(&w, args, cursor, limit.clamp(1, 500))
+    }
+
+    /// The rows of one keyset page under `where_clause` and the next page's cursor.
+    fn page_rows(
+        &self,
+        where_clause: &str,
+        args: Vec<Box<dyn ToSql>>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ExchangeMeta>, Option<String>)> {
         let mut sql =
             format!("SELECT {META_COLS},{REWRITTEN_EXISTS_SQL} FROM exchanges{where_clause}");
         let mut qargs: Vec<Box<dyn ToSql>> = args;
@@ -446,12 +471,12 @@ impl Traffic {
             }
             Ok(out)
         })?;
+        let mut next = None;
         if rows.len() > limit {
             rows.truncate(limit);
-            page.next = rows.last().map(|m| format!("{}:{}", m.ts, m.id));
+            next = rows.last().map(|m| format!("{}:{}", m.ts, m.id));
         }
-        page.rows = rows;
-        Ok(page)
+        Ok((rows, next))
     }
 
     /// Whether exchange `id` is in the scope view (`None` while the scope is unset).

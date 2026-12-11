@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use kage_api::graphql::{GqlTransport, Operation, build_request, send};
 use kage_api::grpc::frame::Compression;
-use kage_api::grpc::reflection::{Reflector, reflection_symbol};
+use kage_api::grpc::reflection::{BeforeCall, Reflector, reflection_symbol};
 use kage_api::grpc::schema::DescriptorPool;
 use kage_api::grpc::{Wire, call_json, normalize_path};
 use kage_api::http::{ClientConfig, Connection, HttpRequest, HttpResponse, Transport, Version};
@@ -50,6 +50,8 @@ struct DaemonTransport {
     cx: Cx,
     persona: Option<String>,
     timeout: Duration,
+    /// The recorded exchange of the last request (proxy mode records it).
+    exchange: std::sync::Mutex<Option<String>>,
 }
 
 impl Transport for DaemonTransport {
@@ -79,6 +81,10 @@ impl Transport for DaemonTransport {
             let (r, _, _) = send_draft(&self.cx, draft, opts)
                 .await
                 .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            if !r.exchange_id.is_empty() {
+                *self.exchange.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(r.exchange_id.clone());
+            }
             let truncated = r.body.len() > MAX_REPLY;
             let mut body = r.body;
             body.truncate(MAX_REPLY);
@@ -102,6 +108,7 @@ fn transport(cx: &Cx, a: &Args<'_>) -> Result<DaemonTransport, CallError> {
         cx: cx.clone(),
         persona: a.str("persona"),
         timeout: timeout_of(a)?,
+        exchange: std::sync::Mutex::new(None),
     })
 }
 
@@ -154,12 +161,11 @@ fn wire_of(a: &Args<'_>) -> Result<Wire, CallError> {
     Wire::from_str(&a.str_or("wire", "grpc")).map_err(CallError::usage)
 }
 
-/// A slot in the caller's resource pool (its job's, else `default`) and the host's pace, for
-/// gRPC calls to `endpoint`; returns the pool and host to report the answer to.
-async fn admit(
-    cx: &Cx,
-    endpoint: &str,
-) -> Result<(Arc<crate::pools::Pool>, String, crate::pools::Permit), CallError> {
+type Admitted = (Arc<crate::pools::Pool>, String, crate::pools::Permit);
+
+/// A slot in the caller's resource pool (its job's, else `default`) for gRPC calls to
+/// `endpoint`; returns the pool and host to report the answer to.
+async fn admit_slot(cx: &Cx, endpoint: &str) -> Result<Admitted, CallError> {
     let host = url::Url::parse(endpoint)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
@@ -168,11 +174,88 @@ async fn admit(
         cx.d.pools
             .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
     let permit = pool.acquire(&host, cx.job.as_deref()).await?;
-    if !host.is_empty() {
-        let rps = cx.rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
-        cx.d.pacer.acquire(&host, rps).await;
-    }
     Ok((pool, host, permit))
+}
+
+/// Waits for `host`'s pace (the call's rate, else the configured one).
+async fn pace(cx: &Cx, host: &str) {
+    if !host.is_empty() {
+        let rps = cx
+            .rps
+            .unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
+        cx.d.pacer.acquire(host, rps).await;
+    }
+}
+
+/// [`admit_slot`], then the host's pace.
+async fn admit(cx: &Cx, endpoint: &str) -> Result<Admitted, CallError> {
+    let admitted = admit_slot(cx, endpoint).await?;
+    pace(cx, &admitted.1).await;
+    Ok(admitted)
+}
+
+/// The first gate error of a reflection session, kept whole (its code survives).
+type GateErr = Arc<std::sync::Mutex<Option<CallError>>>;
+
+/// Bills and paces each reflection RPC to `host`; stops the session at the first budget error.
+fn reflect_gate(cx: &Cx, host: String, err: GateErr) -> BeforeCall {
+    let cx = cx.clone();
+    Box::new(move || {
+        let (cx, host, err) = (cx.clone(), host.clone(), Arc::clone(&err));
+        Box::pin(async move {
+            if let Err(e) = spend(&cx, 1) {
+                let m = format!("{}: {}", e.code, e.message);
+                *err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                return Err(m);
+            }
+            pace(&cx, &host).await;
+            Ok(())
+        })
+    })
+}
+
+/// The gate's error when it stopped the session, else `e`.
+fn gate_or(err: &GateErr, e: String) -> CallError {
+    gate_err(err).unwrap_or_else(|| CallError::runtime(e))
+}
+
+fn gate_err(err: &GateErr) -> Option<CallError> {
+    err.lock().unwrap_or_else(|p| p.into_inner()).take()
+}
+
+/// The recorded form of a gRPC exchange (origin api, the session's tag).
+fn raw_of(cx: &Cx, res: &kage_api::grpc::CallResult) -> RawExchange {
+    let mut response_headers = res.headers.clone();
+    response_headers.extend(res.trailers.iter().cloned());
+    RawExchange {
+        method: res.request.method.clone(),
+        url: res.request.url.clone(),
+        status: i32::from(res.http_status),
+        request_headers: res.request.headers.clone(),
+        request_body: res.request.body.clone(),
+        response_headers,
+        response_body: res.response_body.clone(),
+        origin: kage_proxy::origin::API.to_owned(),
+        tag: cx.s.tag.clone(),
+        ..RawExchange::default()
+    }
+}
+
+/// Records a reflection session's exchanges; their ids.
+async fn record_calls(
+    cx: &Cx,
+    calls: Vec<kage_api::grpc::CallResult>,
+) -> Result<Vec<String>, CallError> {
+    let raws: Vec<RawExchange> = calls.iter().map(|c| raw_of(cx, c)).collect();
+    let d = cx.d.clone();
+    tokio::task::spawn_blocking(move || {
+        raws.into_iter()
+            .map(|r| d.traffic.record_raw(r))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .map_err(|e| CallError::runtime(e.to_string()))?
+    .map_err(proxy_err)
 }
 
 /// The `encoding` option: a gRPC message coding (`gzip`, `deflate`, `zstd`), `None` when absent.
@@ -204,7 +287,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     query_opts.extend_from_slice(common);
     r.register(
         FnDesc::new("graphql.query", Effect::Sends)
-            .doc("Sends one GraphQL operation as the session (recorded, origin api; scope, pacer and budget apply). Returns {status, data, errors, x}.")
+            .doc("Sends one GraphQL operation as the session (recorded, origin api; scope, pacer and budget apply). Returns {status, data, errors, x} (x absent when the proxy did not record it).")
             .example("graphql.query(\"https://t/graphql\", \"{ me { id } }\")")
             .arg("url", "string", "GraphQL endpoint")
             .arg("query", "string", "the operation")
@@ -226,7 +309,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let t = transport(&cx, &a)?;
             let reply = send(&t, req).await.map_err(CallError::runtime)?;
             let data = reply.json.as_ref().map(|j| j.get("data").cloned().unwrap_or_else(|| j.clone()));
-            Ok(json!({"status": reply.status, "data": data, "errors": reply.errors, "errors_truncated": reply.errors_truncated, "truncated": reply.truncated}))
+            let mut out = json!({"status": reply.status, "data": data, "errors": reply.errors, "errors_truncated": reply.errors_truncated, "truncated": reply.truncated});
+            if let Some(id) = t.exchange.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                out["x"] = json!(Handle::exchange(&id));
+            }
+            Ok(out)
         },
     );
     let mut introspect_opts = vec![(
@@ -296,7 +383,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     ];
     r.register(
         FnDesc::new("grpc.ls", Effect::Sends)
-            .doc("Services and methods through server reflection.")
+            .doc("Services and methods through server reflection. Each reflection RPC is paced, counted against the budget and recorded (origin api).")
             .arg("endpoint", "string", "https://host:port")
             .returns("map")
             .opts(grpc_common),
@@ -305,16 +392,23 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let endpoint = a.req_str("endpoint")?;
             let wire = wire_of(&a)?;
             let metadata = header_pairs(&a)?;
-            spend(&cx, 1)?;
-            let _slot = admit(&cx, &endpoint).await?;
+            let (_, host, _slot) = admit_slot(&cx, &endpoint).await?;
             let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
-            let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout_of(&a)?);
-            let names = refl
-                .list_services(&mut conn)
-                .await
-                .map_err(CallError::runtime)?;
+            let err = GateErr::default();
+            let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout_of(&a)?)
+                .on_call(reflect_gate(&cx, host, Arc::clone(&err)));
+            let names = match refl.list_services(&mut conn).await {
+                Ok(n) => n,
+                Err(e) => {
+                    record_calls(&cx, std::mem::take(&mut refl.calls)).await?;
+                    return Err(gate_or(&err, e));
+                }
+            };
             let mut services = Vec::with_capacity(names.len());
             for name in names.iter().take(50) {
+                if err.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                    break;
+                }
                 let mut entry = json!({"name": name});
                 if let Ok(pool) = refl
                     .pool_for_symbols(&mut conn, std::slice::from_ref(name))
@@ -329,7 +423,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 }
                 services.push(entry);
             }
-            Ok(json!({"services": services}))
+            let recorded = record_calls(&cx, std::mem::take(&mut refl.calls)).await?.len();
+            if let Some(e) = gate_err(&err) {
+                return Err(e);
+            }
+            Ok(json!({"services": services, "recorded": recorded}))
         },
     );
     let mut call_opts = vec![
@@ -383,12 +481,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 (true, _) => None,
                 (false, Some(path)) => Some(descriptor_pool(&cx, &path)?),
                 (false, None) => {
-                    let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout);
-                    Some(
-                        refl.pool_for_symbols(&mut conn, &[reflection_symbol(&path).to_owned()])
-                            .await
-                            .map_err(|e| CallError::runtime(e).with_hint("no server reflection? pass descriptor_set, or raw=true"))?,
-                    )
+                    let err = GateErr::default();
+                    let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout)
+                        .on_call(reflect_gate(&cx, host.clone(), Arc::clone(&err)));
+                    let found = refl.pool_for_symbols(&mut conn, &[reflection_symbol(&path).to_owned()]).await;
+                    record_calls(&cx, std::mem::take(&mut refl.calls)).await?;
+                    Some(found.map_err(|e| {
+                        gate_err(&err).unwrap_or_else(|| {
+                            CallError::runtime(e).with_hint("no server reflection? pass descriptor_set, or raw=true")
+                        })
+                    })?)
                 }
             };
             let done = call_json(&mut conn, &endpoint, wire, &path, &metadata, timeout, pool.as_ref(), &message, compression)
@@ -398,21 +500,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if let Some((wait, strikes)) = rpool.observe(&host, res.http_status, kage_api::grpc::first(&res.headers, "retry-after")) {
                 crate::pools::backoff_event(&cx.d, &cx.s.id, &rpool.name, &host, res.http_status, wait, strikes);
             }
-            let mut response_headers = res.headers.clone();
-            response_headers.extend(res.trailers.iter().cloned());
             let d = cx.d.clone();
-            let raw = RawExchange {
-                method: res.request.method.clone(),
-                url: res.request.url.clone(),
-                status: i32::from(res.http_status),
-                request_headers: res.request.headers.clone(),
-                request_body: res.request.body.clone(),
-                response_headers,
-                response_body: res.response_body.clone(),
-                origin: kage_proxy::origin::API.to_owned(),
-                tag: cx.s.tag.clone(),
-                ..RawExchange::default()
-            };
+            let raw = raw_of(&cx, res);
             let x = tokio::task::spawn_blocking(move || d.traffic.record_raw(raw))
                 .await
                 .map_err(|e| CallError::runtime(e.to_string()))?
@@ -437,7 +526,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     describe_opts.extend_from_slice(grpc_common);
     r.register(
         FnDesc::new("grpc.describe", Effect::Sends)
-            .doc("The proto of a symbol (service, pkg.Svc/Method, message or enum), from server reflection or a descriptor set. Returns {symbol, proto, schema}.")
+            .doc("The proto of a symbol (service, pkg.Svc/Method, message or enum), from server reflection or a descriptor set. Each reflection RPC is paced, counted against the budget and recorded (origin api). Returns {symbol, proto, schema}.")
             .arg("symbol", "string", "service, pkg.Svc/Method, message or enum")
             .returns("map")
             .opts(&describe_opts),
@@ -449,15 +538,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 (Some(endpoint), None) => {
                     let wire = wire_of(&a)?;
                     let metadata = header_pairs(&a)?;
-                    spend(&cx, 1)?;
-                    let _slot = admit(&cx, &endpoint).await?;
+                    let (_, host, _slot) = admit_slot(&cx, &endpoint).await?;
                     let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
-                    let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout_of(&a)?);
-                    let pool = refl
+                    let err = GateErr::default();
+                    let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout_of(&a)?)
+                        .on_call(reflect_gate(&cx, host, Arc::clone(&err)));
+                    let found = refl
                         .pool_for_symbols(&mut conn, &[reflection_symbol(&symbol).to_owned()])
-                        .await
-                        .map_err(CallError::runtime)?;
-                    (pool, "reflection")
+                        .await;
+                    record_calls(&cx, std::mem::take(&mut refl.calls)).await?;
+                    (found.map_err(|e| gate_or(&err, e))?, "reflection")
                 }
                 _ => {
                     return Err(CallError::usage(

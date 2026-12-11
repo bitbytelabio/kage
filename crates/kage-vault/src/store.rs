@@ -1021,12 +1021,12 @@ impl Vault {
             OtpKind::Totp => otp::totp(
                 s.algorithm,
                 &s.secret,
-                at + window * i64::try_from(s.period).unwrap_or(30),
+                at.saturating_add(window.saturating_mul(i64::try_from(s.period).unwrap_or(30))),
                 s.period,
                 s.t0,
                 s.digits,
             ),
-            OtpKind::Steam => otp::steam(&s.secret, at + window * 30),
+            OtpKind::Steam => otp::steam(&s.secret, at.saturating_add(window.saturating_mul(30))),
             OtpKind::Hotp => otp::hotp(
                 s.algorithm,
                 &s.secret,
@@ -1527,6 +1527,7 @@ mod tests {
         .unwrap();
         assert_eq!(v.otp_code("bob", None, 59, 0).unwrap(), "94287082");
         assert_eq!(v.otp_code("bob", None, 29, 1).unwrap(), "94287082");
+        assert!(v.otp_code("bob", None, i64::MAX, i64::MAX).is_ok());
         v.otp_set("bob", None, |s| {
             s.kind = OtpKind::Hotp;
             s.digits = 6;

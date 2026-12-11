@@ -237,7 +237,9 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
             } else {
                 fmt
             };
-            let data = client::resolve_data(g.data.as_deref().or(data_flag.as_deref()))?;
+            let data = client::resolve_data(
+                external_data(cli.project.as_deref(), g.data, data_flag)?.as_deref(),
+            )?;
             let key = client::session_key(g.session.as_deref().or(cli.session.as_deref()));
             domain::run(fmt, &data, key, words).await
         }
@@ -350,12 +352,43 @@ fn ca_run(cmd: Option<&CaCmd>) -> CliResult {
     Ok(())
 }
 
+/// The data dir of a domain verb: its own trailing `--data`, else the global one (which
+/// `--project` resolved); a trailing `--data` with `--project` is ambiguous.
+fn external_data(
+    project: Option<&str>,
+    trailing: Option<std::path::PathBuf>,
+    data_flag: Option<std::path::PathBuf>,
+) -> Result<Option<std::path::PathBuf>, RpcError> {
+    if trailing.is_some() && project.is_some() {
+        return Err(RpcError::new(
+            "usage",
+            "--data after the verb cannot be combined with --project (put --data before the verb: it locates links.toml)",
+            exit::USAGE,
+        ));
+    }
+    Ok(trailing.or(data_flag))
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, Cmd};
+    use super::{Cli, Cmd, external_data};
     use crate::verbs::ScopeCmd;
+
+    #[test]
+    fn trailing_data_conflicts_with_project() {
+        let err = external_data(Some("p"), Some("/x".into()), Some("/linked".into())).unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert_eq!(
+            external_data(None, Some("/x".into()), None).unwrap(),
+            Some("/x".into())
+        );
+        assert_eq!(
+            external_data(None, None, Some("/d".into())).unwrap(),
+            Some("/d".into())
+        );
+    }
 
     #[test]
     fn scope_enforce_takes_a_boolish_value() {

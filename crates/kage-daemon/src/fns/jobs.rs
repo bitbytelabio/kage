@@ -249,24 +249,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                     "pass --marker TEXT (the value in the request to replace with each payload; --markers for several positions), --script or --example",
                 ));
             }
-            // Positions in request order: (offset, marker index).
-            let mut at: Vec<(usize, usize)> = Vec::with_capacity(markers.len());
-            for (i, m) in markers.iter().enumerate() {
-                let off = request
-                    .find(m.as_str())
-                    .filter(|_| !m.is_empty())
-                    .ok_or_else(|| {
-                        CallError::usage(format!("marker {m:?} is not in the request"))
-                    })?;
-                at.push((off, i));
-            }
-            at.sort_unstable();
-            if at
-                .windows(2)
-                .any(|w| w[0].0 + markers[w[0].1].len() > w[1].0)
-            {
-                return Err(CallError::usage("markers overlap in the request"));
-            }
+            let at = marker_positions(&request, &markers)?;
             for &(off, i) in at.iter().rev() {
                 request.replace_range(off..off + markers[i].len(), "%s");
             }
@@ -1240,7 +1223,7 @@ async fn wait(cx: &Cx, id: i64, secs: u64) -> Result<Value, CallError> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.start", Effect::Sends)
-            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active checks on --from IDs or --host: every built-in active check by default (--builtin to pick; scan.rules lists them, kind=active), or your Rhai `fn check(ex)` scripts (--checks FILE|DIR, --source) returning issue maps {title, severity, confidence, evidence, detail, cwe, remediation}; blind payloads use {{oast}} and their hits are filed when they arrive), crawl (a breadth-first spider from --url/--from over the scope, or the seeds' hosts without one: links, GET forms, script paths, robots.txt and sitemap.xml; pages recorded as origin spider; --browser PROFILE reads links from the live DOM and captures XHR; --max-pages, --max-depth), script (--source, no op/time budget; prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
+            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active checks on --from IDs or --host: every built-in active check by default (--builtin to pick; scan.rules lists them, kind=active), or your Rhai `fn check(ex)` scripts (--checks FILE|DIR, --source) returning issue maps {title, severity, confidence, evidence, detail, cwe, remediation}; blind payloads use {{oast}} and their hits are filed when they arrive), crawl (a breadth-first spider from --url/--from over the scope, or the seeds' hosts without one: links, GET forms, script paths, robots.txt and sitemap.xml; pages recorded as origin spider; --browser PROFILE reads links from the live DOM and captures XHR; --max-pages, --max-depth), script (--source; --max_ops caps Rhai operations (default and max 50000000), --timeout caps wall-clock seconds (default 3600, max 86400); prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
             .arg("kind", "string", "intruder, scan, crawl, script, authz or sequencer")
             .returns("map")
             .opts(&[
@@ -1722,9 +1705,50 @@ fn start_authz_resolved(cx: &Cx, v: &Value, resume: Option<Resume>) -> Result<Va
     start_authz(cx, &Args::new("job.start", v), resume)
 }
 
+/// Each marker's offset in request order, as `(offset, marker index)`; a repeated marker
+/// text takes its next occurrence.
+fn marker_positions(request: &str, markers: &[String]) -> Result<Vec<(usize, usize)>, CallError> {
+    let mut next: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut at = Vec::with_capacity(markers.len());
+    for (i, m) in markers.iter().enumerate() {
+        let from = next.get(m.as_str()).copied().unwrap_or(0);
+        let off = request
+            .get(from..)
+            .and_then(|r| r.find(m.as_str()))
+            .map(|o| o + from)
+            .filter(|_| !m.is_empty())
+            .ok_or_else(|| {
+                let nth = markers[..=i].iter().filter(|x| *x == m).count();
+                CallError::usage(format!(
+                    "marker {m:?} is not in the request (occurrence {nth})"
+                ))
+            })?;
+        next.insert(m.as_str(), off + m.len());
+        at.push((off, i));
+    }
+    at.sort_unstable();
+    if at
+        .windows(2)
+        .any(|w| w[0].0 + markers[w[0].1].len() > w[1].0)
+    {
+        return Err(CallError::usage("markers overlap in the request"));
+    }
+    Ok(at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_markers_take_successive_occurrences() {
+        let ones = |n: usize| vec!["1".to_owned(); n];
+        assert_eq!(
+            marker_positions("GET /?a=1&b=1", &ones(2)).unwrap(),
+            [(8, 0), (12, 1)]
+        );
+        assert!(marker_positions("GET /?a=1&b=1", &ones(3)).is_err());
+    }
 
     fn row(n: i64, status: i64) -> jobs::Ranked {
         jobs::Ranked {

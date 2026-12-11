@@ -15,9 +15,8 @@ use crate::client::connect;
 
 /// `kage://events` stops reading after this long without an event…
 const EVENTS_QUIET: Duration = Duration::from_millis(300);
-/// …or after this many events, and keeps the newest [`EVENTS_KEPT`].
-const EVENTS_READ: usize = 5000;
-const EVENTS_KEPT: usize = 200;
+/// …or after this many events (oldest first; `more` asks to read on from `next`).
+const EVENTS_PAGE: usize = 200;
 
 fn json_resource(uri: &str, name: &str, description: &str) -> Resource {
     Resource::new(uri, name)
@@ -30,7 +29,7 @@ pub(super) fn list() -> Vec<Resource> {
         json_resource(
             "kage://events",
             "events",
-            "Watch events since ?since=SEQ (default: every kept one): held, oast, job, issue, pool-backoff…, credentials redacted. Returns {events, next}.",
+            "Watch events after ?since=SEQ (default: every kept one), oldest first, at most 200 per read: held, oast, job, issue, pool-backoff…, credentials redacted. Returns {events, next, more}; read again with since=next while more.",
         ),
         json_resource(
             "kage://issues",
@@ -128,29 +127,35 @@ fn contents(uri: &str, v: &Value) -> ReadResourceResult {
 
 pub(super) async fn read(sh: &Inner, uri: &str) -> Result<ReadResourceResult, McpError> {
     if let Some(since) = events_since(uri) {
-        let v = recent_events(sh, since)
-            .await
-            .map_err(|e| McpError::internal_error(format!("{}: {}", e.code, e.message), None))?;
+        let v = recent_events(sh, since).await.map_err(|e| read_err(&e))?;
         return Ok(contents(uri, &v));
     }
     let (func, args) = resource_call(uri)
         .ok_or_else(|| McpError::resource_not_found(format!("unknown resource {uri}"), None))?;
     match call_fn(sh, sh.key.clone(), func, args, None).await {
         Ok(v) => Ok(contents(uri, &v)),
-        Err(e) => Err(McpError::internal_error(
-            format!("{}: {}", e.code, e.message),
-            None,
-        )),
+        Err(e) => Err(read_err(&e)),
     }
 }
 
-/// Events after `since` (every kept one when negative), redacted: `{events, next}`.
+/// The MCP error of a failed resource read.
+fn read_err(e: &kage_rpc::RpcError) -> McpError {
+    match e.code.as_str() {
+        "not_found" => McpError::resource_not_found(e.message.clone(), None),
+        "usage" => McpError::invalid_params(e.message.clone(), None),
+        _ => McpError::internal_error(format!("{}: {}", e.code, e.message), None),
+    }
+}
+
+/// Up to [`EVENTS_PAGE`] events after `since` (every kept one when negative), oldest first,
+/// redacted: `{events, next, more}`.
 async fn recent_events(sh: &Inner, since: i64) -> Result<Value, kage_rpc::RpcError> {
     let c = connect(&sh.data, sh.key.clone(), true).await?;
     let mut api = c.api.clone();
     let mut stream = api
         .watch(WatchReq {
-            session: sh.key.clone(),
+            // The connection's own handle: `#ro` for a read-only client.
+            session: c.session.clone(),
             since_seq: since,
             types: Vec::new(),
             scope: String::new(),
@@ -159,9 +164,9 @@ async fn recent_events(sh: &Inner, since: i64) -> Result<Value, kage_rpc::RpcErr
         .await
         .map_err(|s| kage_rpc::RpcError::from_status(&s))?
         .into_inner();
-    let mut events: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+    let mut events: Vec<Value> = Vec::with_capacity(EVENTS_PAGE);
     let mut next = since.max(0);
-    for _ in 0..EVENTS_READ {
+    while events.len() < EVENTS_PAGE {
         let Ok(Some(Ok(ev))) = tokio::time::timeout(EVENTS_QUIET, stream.next()).await else {
             break;
         };
@@ -172,19 +177,26 @@ async fn recent_events(sh: &Inner, since: i64) -> Result<Value, kage_rpc::RpcErr
         next = ev.seq;
         let mut data: Value = serde_json::from_str(&ev.json).unwrap_or(Value::Null);
         redact_event(&mut data);
-        events.push_back(
+        events.push(
             json!({"seq": ev.seq, "kind": ev.kind, "line": redact_text(&ev.line), "data": data}),
         );
-        if events.len() > EVENTS_KEPT {
-            events.pop_front();
-        }
     }
-    Ok(json!({"events": Vec::from(events), "next": next}))
+    let more = events.len() == EVENTS_PAGE;
+    Ok(json!({"events": events, "next": next, "more": more}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_errors_map_to_mcp_codes() {
+        use rmcp::model::ErrorCode;
+        let e = |code: &str| read_err(&kage_rpc::RpcError::new(code, "x", 1)).code;
+        assert_eq!(e("not_found"), ErrorCode::RESOURCE_NOT_FOUND);
+        assert_eq!(e("usage"), ErrorCode::INVALID_PARAMS);
+        assert_eq!(e("runtime"), ErrorCode::INTERNAL_ERROR);
+    }
 
     #[test]
     fn resource_uris_map_to_functions() {

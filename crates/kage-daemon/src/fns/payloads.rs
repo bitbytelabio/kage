@@ -277,7 +277,10 @@ pub(super) fn process(p: &str, rules: &[Rule]) -> String {
             Rule::Replace(a, b) if !a.is_empty() => s.replace(a.as_str(), b),
             Rule::Replace(..) => s,
             Rule::Encode(e) => match e.as_str() {
-                "url" => url::form_urlencoded::byte_serialize(s.as_bytes()).collect(),
+                // A literal `+` is `%2B`, so every `+` left is a space: `%20` fits any URL part.
+                "url" => url::form_urlencoded::byte_serialize(s.as_bytes())
+                    .collect::<String>()
+                    .replace('+', "%20"),
                 "urlall" => s.bytes().map(|b| format!("%{b:02X}")).collect(),
                 "base64" => base64::engine::general_purpose::STANDARD.encode(s.as_bytes()),
                 "base64url" => {
@@ -434,7 +437,9 @@ mod tests {
     #[test]
     fn processing_chain() {
         let r = rules(&["prefix:a=".into(), "encode:url".into(), "suffix:!".into()]).unwrap();
-        assert_eq!(process("b c&", &r), "a%3Db+c%26!");
+        assert_eq!(process("b c&", &r), "a%3Db%20c%26!");
+        let r = rules(&["encode:url".into()]).unwrap();
+        assert_eq!(process("x y+", &r), "x%20y%2B");
         let r = rules(&["hash:md5".into()]).unwrap();
         assert_eq!(process("admin", &r), "21232f297a57a5a743894a0e4a801fc3");
         let r = rules(&["encode:base64".into(), "reverse".into()]).unwrap();

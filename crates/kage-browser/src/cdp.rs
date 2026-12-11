@@ -75,6 +75,18 @@ struct FrameError {
     message: String,
 }
 
+/// A call's pending entry, removed on drop (a no-op once its reply took it).
+struct PendingGuard<'a> {
+    pending: &'a Mutex<Pending>,
+    id: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.pending).remove(&self.id);
+    }
+}
+
 fn lock(m: &Mutex<Pending>) -> std::sync::MutexGuard<'_, Pending> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -303,16 +315,17 @@ impl CdpClient {
         }
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(id, tx);
+        // Removes the entry however this call ends, a dropped future included.
+        let _pending = PendingGuard {
+            pending: &self.pending,
+            id,
+        };
         if self.tx.send(Value::Object(msg).to_string()).is_err() {
-            lock(&self.pending).remove(&id);
             return Err(Error::Transport("CDP writer closed".into()));
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(r) => r.unwrap_or_else(|_| Err(Error::Transport("CDP reply dropped".into()))),
-            Err(_) => {
-                lock(&self.pending).remove(&id);
-                Err(Error::Timeout(format!("CDP {method}")))
-            }
+            Err(_) => Err(Error::Timeout(format!("CDP {method}"))),
         }
     }
 

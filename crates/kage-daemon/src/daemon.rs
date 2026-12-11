@@ -121,6 +121,8 @@ pub struct Daemon {
     pub(crate) icpt: std::sync::Mutex<std::collections::BTreeMap<String, crate::fns::icpt::Owner>>,
     /// Run-time errors of rewrite rules, kept across rule reloads.
     pub(crate) rewrite_errors: crate::fns::rewrite::RuleErrors,
+    /// Serializes rewrite/hook snapshot reloads so the last install is the newest read.
+    pub(crate) rewrite_reload: std::sync::Mutex<()>,
     /// Live Rhai filters over recorded traffic (`tap.*`).
     pub(crate) taps: crate::fns::tap::Taps,
     pub(crate) jobs: crate::jobs::Jobs,
@@ -633,6 +635,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         oast,
         icpt: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         rewrite_errors: Arc::default(),
+        rewrite_reload: std::sync::Mutex::new(()),
         taps: crate::fns::tap::Taps::default(),
         jobs: crate::jobs::Jobs::default(),
         pacer: crate::pacer::Pacer::default(),

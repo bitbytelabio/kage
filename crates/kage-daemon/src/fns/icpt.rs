@@ -134,6 +134,17 @@ fn apply(d: &Daemon) {
     d.traffic.intercept().set_config(cfg);
 }
 
+/// `timeout` seconds (default 120; 0 = until released); negative is a usage error.
+fn timeout_of(a: &Args<'_>) -> Result<u64, CallError> {
+    let timeout = a.i64_or("timeout", 120)?;
+    if timeout < 0 {
+        return Err(CallError::usage(format!(
+            "timeout must be >= 0 seconds (0 = until released), got {timeout}"
+        )));
+    }
+    Ok(timeout.unsigned_abs())
+}
+
 /// The hold timeout when several owners hold an item: the shortest finite one, else forever.
 fn merge_timeout(acc: Option<u64>, t: u64) -> Option<u64> {
     Some(match (acc, t) {
@@ -292,7 +303,7 @@ fn owner_of(cx: &Cx, a: &Args<'_>) -> Result<Owner, CallError> {
         requests,
         responses,
         websocket,
-        timeout_secs: u64::try_from(a.i64_or("timeout", 120)?.max(0)).unwrap_or(120),
+        timeout_secs: timeout_of(a)?,
         scope_all: scope == "all",
         hosts: a
             .strings("host")
@@ -524,6 +535,17 @@ pub(crate) fn forget(d: &Daemon, session: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_timeout_is_usage_error() {
+        let err = timeout_of(&Args::new("icpt.on", &json!({"timeout": -1}))).unwrap_err();
+        assert!(err.message.contains("got -1"), "{}", err.message);
+        assert_eq!(timeout_of(&Args::new("icpt.on", &json!({}))).ok(), Some(120));
+        assert_eq!(
+            timeout_of(&Args::new("icpt.on", &json!({"timeout": 0}))).ok(),
+            Some(0)
+        );
+    }
 
     #[test]
     fn timeouts_merge_to_shortest_finite_else_forever() {

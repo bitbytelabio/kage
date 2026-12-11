@@ -507,7 +507,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let spec = cx.d.vault.otp_get(&name, a.str("label").as_deref()).map_err(vault_err)?;
                 let code = cx.d.vault.otp_code(&name, a.str("label").as_deref(), at, a.i64_or("window", 0)?).map_err(vault_err)?;
                 let period = i64::try_from(spec.period.max(1)).unwrap_or(30);
-                let valid_for = period - (at - spec.t0).rem_euclid(period);
+                let valid_for = period - at.saturating_sub(spec.t0).rem_euclid(period);
                 Ok(json!({"code": code, "kind": spec.kind.as_str(), "valid_for": valid_for, "counter": spec.counter}))
             })
         },

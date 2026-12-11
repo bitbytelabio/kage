@@ -126,6 +126,7 @@ fn get_hook(d: &Daemon, id: i64) -> Result<HookDef, CallError> {
 /// Compiles the stored rules and hooks and installs them on the proxy; returns the load error
 /// of each enabled rule and hook left out.
 pub(crate) fn reload(d: &Daemon) -> Result<(LoadErrors, LoadErrors), CallError> {
+    let _g = d.rewrite_reload.lock().unwrap_or_else(|e| e.into_inner());
     let key = trace_key(d);
     let rules = load_rules(d)?;
     let set = Set::compile(
@@ -168,20 +169,38 @@ fn header_matchers(items: Vec<String>) -> Vec<HeaderMatcher> {
 }
 
 fn matchers_of(a: &Args<'_>) -> Matchers {
-    Matchers {
-        methods: a.strings("methods"),
-        host: a.str_or("host", ""),
-        url_regex: a.str_or("url_regex", ""),
-        headers: header_matchers(a.strings("header")),
-        body_regex: a.str_or("body_regex", ""),
-        status: a.strings("status"),
-        resp_headers: header_matchers(a.strings("resp_header")),
-        resp_body_regex: a.str_or("resp_body_regex", ""),
-    }
+    let mut m = Matchers::default();
+    merge_matchers(&mut m, a);
+    m
 }
 
-fn has_match_opts(a: &Args<'_>) -> bool {
-    MATCH_OPTS.iter().any(|(k, _, _)| a.get(k).is_some())
+/// Overwrites each matcher given in `a`, keeping the others.
+fn merge_matchers(m: &mut Matchers, a: &Args<'_>) {
+    let has = |k: &str| a.get(k).is_some();
+    if has("methods") {
+        m.methods = a.strings("methods");
+    }
+    if has("host") {
+        m.host = a.str_or("host", "");
+    }
+    if has("url_regex") {
+        m.url_regex = a.str_or("url_regex", "");
+    }
+    if has("header") {
+        m.headers = header_matchers(a.strings("header"));
+    }
+    if has("body_regex") {
+        m.body_regex = a.str_or("body_regex", "");
+    }
+    if has("status") {
+        m.status = a.strings("status");
+    }
+    if has("resp_header") {
+        m.resp_headers = header_matchers(a.strings("resp_header"));
+    }
+    if has("resp_body_regex") {
+        m.resp_body_regex = a.str_or("resp_body_regex", "");
+    }
 }
 
 /// Largest stored body `rewrite.test` runs a rule against.
@@ -534,9 +553,7 @@ fn hook_from_args(a: &Args<'_>, base: Option<HookDef>) -> Result<HookDef, CallEr
     if let Some(n) = a.str("note") {
         h.note = n;
     }
-    if has_match_opts(a) {
-        h.matchers = matchers_of(a);
-    }
+    merge_matchers(&mut h.matchers, a);
     validate_hook_def(&h).map_err(|e| CallError::usage(e.to_string()))?;
     Ok(h)
 }
@@ -819,7 +836,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("hook.add", Effect::Mutates)
-            .doc("Adds a Rhai tamper hook run on live traffic (fail-open, 100 ms per phase; kaged --hook-rpc adds its timeout). request: fn on_request(req); response: fn on_response(req, resp); ws_message: fn on_ws_message(req, msg) — msg.body/text, msg.from_client, msg.drop() — on every WebSocket message. Matchers narrow which flows run it. The hook stdlib (codecs, hashes, HMAC, AES, ChaCha20-Poly1305, HKDF, RSA, ECDSA, Ed25519, JWT, TOTP, raw protobuf, regex, JSON) is available; local_rpc(method, params) reaches the operator's helper when kaged runs with --hook-rpc.")
+            .doc("Adds a Rhai tamper hook run on live traffic (fail-open, 100 ms per phase; kaged --hook-rpc adds its timeout). request: fn on_request(req); response: fn on_response(req, resp); ws_message: fn on_ws_message(req, msg) — msg.body (blob) / msg.body_text (read/write), msg.direction (\"c2s\"/\"s2c\"), msg.kind (\"text\"/\"binary\"), msg.drop() — on every WebSocket message. Matchers narrow which flows run it. The hook stdlib (codecs, hashes, HMAC, AES, ChaCha20-Poly1305, HKDF, RSA, ECDSA, Ed25519, JWT, TOTP, raw protobuf, regex, JSON) is available; local_rpc(method, params) reaches the operator's helper when kaged runs with --hook-rpc.")
             .example("hook.add(#{name: \"sign\", source: \"fn on_request(req) { req.set_header(\\\"X-Sig\\\", hmac_sha256_hex(\\\"k\\\", req.body_text)); }\"})")
             .returns("map")
             .opts(hook_opts),
@@ -961,6 +978,28 @@ mod tests {
 
     fn no_files(p: &str) -> Result<Vec<u8>, CallError> {
         Err(CallError::not_found(p.to_owned()))
+    }
+
+    #[test]
+    fn hook_set_merges_matchers() {
+        let base = HookDef {
+            id: 1,
+            name: "x".into(),
+            enabled: true,
+            phase: PHASE_REQUEST.into(),
+            version: 1,
+            source: "fn on_request(req) {}".into(),
+            matchers: Matchers {
+                methods: vec!["POST".into()],
+                host: "a.com".into(),
+                ..Matchers::default()
+            },
+            ..HookDef::default()
+        };
+        let h = hook_from_args(&Args::new("hook.set", &json!({"host": "b.com"})), Some(base))
+            .unwrap();
+        assert_eq!(h.matchers.methods, ["POST"]);
+        assert_eq!(h.matchers.host, "b.com");
     }
 
     #[test]

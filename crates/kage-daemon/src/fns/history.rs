@@ -436,23 +436,24 @@ fn regex_scan(
     let mut found = Vec::new();
     let mut scanned = 0usize;
     loop {
-        let page =
+        // Rows only: the page totals would cost COUNT queries per page.
+        let (rows, next) =
             cx.d.traffic
-                .list(q, cursor.as_deref(), 200)
+                .list_rows(q, cursor.as_deref(), 200)
                 .map_err(proxy_err)?;
-        let n = page.rows.len();
-        for (i, m) in page.rows.into_iter().enumerate() {
+        let n = rows.len();
+        for (i, m) in rows.into_iter().enumerate() {
             scanned += 1;
             let at = format!("{}:{}", m.ts, m.id);
             if let Some(s) = regex_match(cx, &m, re, side) {
                 found.push((m, s));
             }
             if found.len() >= limit || scanned >= MAX_REGEX_SCAN {
-                let last = i + 1 == n && page.next.is_none();
+                let last = i + 1 == n && next.is_none();
                 return Ok((found, (!last).then_some(at), scanned));
             }
         }
-        match page.next {
+        match next {
             Some(n) => cursor = Some(n),
             None => return Ok((found, None, scanned)),
         }
@@ -551,7 +552,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("part", "string", "req, resp or both (default both)"),
                 ("grep", "string", "regex: print only matching lines (with line numbers)"),
                 ("context", "int", "context lines around grep matches (default 2)"),
-                ("range", "string", "A:B byte range of the body (pages through big bodies)"),
+                ("range", "string", "A:B byte range of the body, or of its decoded view when one applies (pages through big bodies)"),
                 ("max", "int", "body bytes shown per side (default 2048, max 65536)"),
                 ("headers", "string", "all (default), key or none"),
                 ("raw", "bool", "do not undo Content-Encoding (and no decoded view)"),
@@ -605,26 +606,36 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         (None, Some(_)) => (0, GREP_BODY),
                         (None, None) => (0, max as u64),
                     };
-                    let mut body = cx.d.traffic.read_body(&h.id, side, decode, off, if len == 0 { max as u64 } else { len }).map_err(proxy_err)?;
+                    let body = cx.d.traffic.read_body(&h.id, side, decode, off, if len == 0 { max as u64 } else { len }).map_err(proxy_err)?;
                     let head = match side {
                         BodySide::Req => parts.req_head.clone(),
                         BodySide::Resp => parts.resp_head.clone(),
                     };
-                    if views && range.is_none() && has_view(&body.content_type) {
-                        if body.offset == 0 && (body.data.len() as u64) < body.total && body.total <= MESSAGE_BODY {
-                            body = cx.d.traffic.read_body(&h.id, side, decode, 0, MESSAGE_BODY).map_err(proxy_err)?;
-                        }
-                        let complete = body.offset == 0 && body.data.len() as u64 == body.total;
-                        let type_name = pool.as_ref().and_then(|p| schema_type(p, &parts.meta.url, &body.content_type, side, message.as_deref()));
+                    if views && has_view(&body.content_type) {
+                        // The view decodes from offset 0; `range` then pages its text. `body`
+                        // stays as read, for the raw fallback.
+                        let whole = body.offset == 0 && body.data.len() as u64 == body.total;
+                        let reread = !whole && (body.total <= MESSAGE_BODY || body.offset != 0);
+                        let full_owned;
+                        let full = if reread {
+                            full_owned = cx.d.traffic.read_body(&h.id, side, decode, 0, MESSAGE_BODY).map_err(proxy_err)?;
+                            &full_owned
+                        } else {
+                            &body
+                        };
+                        let complete = full.offset == 0 && full.data.len() as u64 == full.total;
+                        let type_name = pool.as_ref().and_then(|p| schema_type(p, &parts.meta.url, &full.content_type, side, message.as_deref()));
                         let schema = pool.as_ref().zip(type_name.as_deref());
-                        let encoding = message_encoding(&head, &body.content_type);
-                        if let Some((name, text)) = structured_view(&body.content_type, &body.data, complete, schema, encoding.as_deref()) {
-                            let text = format!("[view: {name}]\n{text}");
+                        let encoding = message_encoding(&head, &full.content_type);
+                        if let Some((name, text)) = structured_view(&full.content_type, &full.data, complete, schema, encoding.as_deref()) {
+                            let text = format!("[view: {name}]\n{text}").into_bytes();
+                            let body_total = text.len() as u64;
+                            let (body_offset, body) = view_window(text, range);
                             let pv = PartView {
                                 head,
-                                body_total: text.len() as u64,
-                                body: text.into_bytes(),
-                                body_offset: 0,
+                                body_total,
+                                body,
+                                body_offset,
                                 binary: None,
                             };
                             match side {
@@ -940,9 +951,37 @@ fn masked(cx: &Cx, text: String) -> String {
     }
 }
 
+/// The `range` window of a decoded view's text: `(offset, bytes)`; `len == 0` means to the end.
+fn view_window(mut text: Vec<u8>, range: Option<(u64, u64)>) -> (u64, Vec<u8>) {
+    let Some((off, len)) = range else {
+        return (0, text);
+    };
+    let total = text.len();
+    let start = usize::try_from(off).unwrap_or(usize::MAX).min(total);
+    let end = if len == 0 {
+        total
+    } else {
+        usize::try_from(off.saturating_add(len))
+            .unwrap_or(usize::MAX)
+            .min(total)
+    };
+    text.truncate(end);
+    text.drain(..start);
+    (start as u64, text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_window_pages_decoded_text() {
+        let t = || b"0123456789".to_vec();
+        assert_eq!(view_window(t(), Some((4, 3))), (4, b"456".to_vec()));
+        assert_eq!(view_window(t(), Some((4, 0))), (4, b"456789".to_vec()));
+        assert_eq!(view_window(t(), Some((20, 0))), (10, Vec::new()));
+        assert_eq!(view_window(t(), None), (0, t()));
+    }
 
     #[test]
     fn direct_message_head_is_redacted() {

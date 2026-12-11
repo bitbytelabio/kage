@@ -4720,6 +4720,96 @@ async fn persona_macros_learn_cookies_expand_and_decode() {
     tr.close().expect("close");
 }
 
+#[tokio::test]
+async fn intercept_url_edit_rewrites_host_and_body_edit_drops_encoding() {
+    let tmp = TempDir::new("intercept-host");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (first, first_task) = spawn_echo_origin(false).await;
+    let (second, second_task) = spawn_echo_origin(false).await;
+    let mine = tagged(&tr, "t1-h");
+    let ic = Arc::clone(tr.intercept());
+
+    // A URL edit to another authority goes there: its `Host` follows the URL.
+    ic.set_config(intercept_cfg(&["t1-h"], false, 0));
+    let req = tokio::spawn(mine.get(format!("http://{first}/a")).send());
+    let items = wait_held(&tr, 1).await;
+    first_task.abort();
+    let edit = InterceptEdit {
+        url: Some(format!("http://{second}/b")),
+        ..InterceptEdit::default()
+    };
+    ic.forward(items[0].id, Some(edit)).expect("forward");
+    assert_eq!(body_of(req).await, (200, "path=/b edit=".to_owned()));
+
+    // A new body for a gzip response is sent as is, without the stale encoding.
+    ic.set_config(intercept_cfg(&["t1-h"], true, 0));
+    let req = tokio::spawn(mine.get(format!("http://{second}/gz")).send());
+    let items = wait_held(&tr, 1).await;
+    ic.forward(items[0].id, None).expect("forward request");
+    let items = wait_held_response(&tr).await;
+    assert!(
+        !items[0]
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding")),
+        "{:?}",
+        items[0].headers
+    );
+    let edit = InterceptEdit {
+        body: Some("x".to_owned()),
+        ..InterceptEdit::default()
+    };
+    ic.forward(items[0].id, Some(edit)).expect("forward response");
+    let resp = timeout(TEST_TIMEOUT, req)
+        .await
+        .expect("request timeout")
+        .expect("join")
+        .expect("request ok");
+    assert!(resp.headers().get("content-encoding").is_none());
+    assert_eq!(resp.text().await.expect("body"), "x");
+
+    second_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn intercept_owner_disowned_during_filter_is_not_orphaned() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use kage_proxy::{Hold, HoldCtx, Intercept};
+
+    let tmp = TempDir::new("intercept-disown-race");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = spawn_echo_origin(false).await;
+    let ic = Arc::clone(tr.intercept());
+    let weak: Arc<std::sync::OnceLock<std::sync::Weak<Intercept>>> = Arc::default();
+    let _ = weak.set(Arc::downgrade(&ic));
+    let alive = Arc::new(AtomicBool::new(true));
+    // The first decision names owner `a`, who is disowned before the item is parked.
+    ic.set_hold_filter(Some(Arc::new(move |ctx: &HoldCtx<'_>| {
+        if ctx.phase != InterceptPhase::Request || !alive.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        if let Some(ic) = weak.get().and_then(std::sync::Weak::upgrade) {
+            ic.disown("a");
+        }
+        Some(Hold {
+            timeout_secs: 0,
+            owners: ["a"].map(str::to_owned).into(),
+        })
+    })));
+    ic.set_config(intercept_cfg(&["t1-x"], false, 0));
+    let req = tokio::spawn(tagged(&tr, "t1-x").get(format!("http://{origin}/r")).send());
+    assert_eq!(body_of(req).await.0, 200);
+    assert!(ic.items().is_empty());
+
+    ic.set_hold_filter(None);
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn intercept_filters_on_plaintext_and_releases_by_owner() {
     use kage_proxy::{Hold, HoldCtx};
@@ -4743,6 +4833,7 @@ async fn intercept_filters_on_plaintext_and_releases_by_owner() {
                 .flow
                 .response
                 .as_ref()
+                .filter(|r| r.header.has("Content-Encoding"))
                 .and_then(|r| r.body.as_deref())
                 .is_some_and(|b| b == b"plain-gz")
                 .then_some(Hold {

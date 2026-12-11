@@ -131,7 +131,8 @@ async fn watch(sh: &Inner) -> Option<tonic::Streaming<Event>> {
     let c = connect(&sh.data, sh.key.clone(), true).await.ok()?;
     let mut api = c.api.clone();
     api.watch(WatchReq {
-        session: sh.key.clone(),
+        // The connection's own handle: `#ro` for a read-only client.
+        session: c.session.clone(),
         since_seq: 0,
         types: Vec::new(),
         scope: String::new(),
