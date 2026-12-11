@@ -1,8 +1,8 @@
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { useDelayRender } from "remotion";
 import { cjkFont, fontsReady, monoFont, wordFont } from "./fonts";
-import { CHEVRON, CHEVRON_BASE, CHEVRON_TOP, INK_LEFT, PALETTE } from "./mark/geometry";
-import { chevrons, type MarkProgress, MarkShapes } from "./mark/mark";
+import { MARK_BASE, MARK_LEFT_EDGE, MARK_RIGHT_EDGE, MARK_TOP, PALETTE } from "./mark/geometry";
+import { markPieces, type MarkProgress, MarkShapes } from "./mark/mark";
 import { ROWS } from "./traffic";
 
 /** Scene size; the 16:9 intro letterboxes it by under 1%. */
@@ -13,16 +13,16 @@ const WORD = "KAGE";
 const FLOOR = 474;
 const TEXT_X = 560;
 const WORD_SIZE = 236;
-/** Archivo Narrow cap height, em. */
-const CAP = 0.7;
+/** Archivo Narrow 700 cap height, em (optically flush with KAGE cap line). */
+const CAP = 0.722;
 const TITLE_Y = 238;
 /** Tagline start after 影; the tagline is spread to end flush with the wordmark. */
 const TAGLINE_INDENT = 86;
-/** Mark units to px: the chevrons stand on the floor, as tall as the capitals. */
-const MARK_UNIT = (CAP * WORD_SIZE) / (CHEVRON_BASE - CHEVRON_TOP);
-const MARK_LEFT = TEXT_X - 72 - 23.1 * MARK_UNIT;
-const MARK_TOP = FLOOR - CHEVRON_BASE * MARK_UNIT;
-const markAt = `translate(${MARK_LEFT} ${MARK_TOP}) scale(${MARK_UNIT})`;
+/** Mark units to px: the K-Shadow monogram stands on the floor, as tall as the capitals. */
+const MARK_UNIT = (CAP * WORD_SIZE) / (MARK_BASE - MARK_TOP);
+const MARK_LEFT = TEXT_X - 96 - MARK_RIGHT_EDGE * MARK_UNIT;
+const MARK_TOP_Y = FLOOR - MARK_BASE * MARK_UNIT;
+const markAt = `translate(${MARK_LEFT} ${MARK_TOP_Y}) scale(${MARK_UNIT})`;
 const ROW_LEAD = 15;
 const ROW_SIZE = 11.5;
 /** Length of the packet trail on the floor line. */
@@ -72,8 +72,8 @@ export function Lockup(props: { state: LockupState }) {
       .catch(cancelRender);
   }, [handle, continueRender, cancelRender]);
 
-  // Centre the ink: from the farthest clone's left end to the wordmark's right edge (the tagline is justified to it).
-  const inkLeft = MARK_LEFT + INK_LEFT * MARK_UNIT;
+  // Centre the ink: from the mark's left edge to the wordmark's right edge (the tagline is justified to it).
+  const inkLeft = MARK_LEFT + MARK_LEFT_EDGE * MARK_UNIT;
   const right = wordRight ?? TEXT_X + 520;
   const shift = (WIDTH - inkLeft - right) / 2;
 
@@ -113,7 +113,7 @@ export function Lockup(props: { state: LockupState }) {
           <tspan x={x + 150} fill={PALETTE.ink}>
             {method}
           </tspan>
-          <tspan x={x + 206} fill={Number(status) >= 400 ? PALETTE.accent : PALETTE.muted}>
+          <tspan x={x + 206} fill={Number(status) >= 400 ? PALETTE.ink : PALETTE.muted}>
             {status}
           </tspan>
           <tspan x={x + 240} fill={PALETTE.muted}>
@@ -156,8 +156,8 @@ export function Lockup(props: { state: LockupState }) {
         </mask>
         <clipPath id="kage-shadow-shape">
           {wordText({ transform: flip })}
-          {chevrons(s.mark).map((c, i) =>
-            c.opacity > 0 ? <path key={i} d={CHEVRON} transform={`${flip} ${markAt} translate(${c.dx} 0)`} /> : null,
+          {markPieces(s.mark).map((p, i) =>
+            p.opacity > 0 ? <path key={i} d={p.d} transform={`${flip} ${markAt} translate(${p.dx} ${p.dy})`} /> : null,
           )}
         </clipPath>
         <clipPath id="kage-above-floor">
@@ -202,7 +202,7 @@ export function Lockup(props: { state: LockupState }) {
         <MarkShapes progress={s.mark} transform={markAt} />
 
         <g opacity={s.title}>
-          <text x={TEXT_X} y={TITLE_Y} fill={PALETTE.accent} style={{ fontFamily: cjkFont, fontSize: 64 }}>
+          <text x={TEXT_X} y={TITLE_Y} fill={PALETTE.silver} style={{ fontFamily: cjkFont, fontSize: 64 }}>
             影
           </text>
           <text

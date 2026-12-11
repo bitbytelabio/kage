@@ -1,6 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
   <title>KAGE</title>
-  <path d="M10.9 4H15.1L23.1 12L15.1 20H10.9L18.9 12Z" fill="#ff5a3c" fill-opacity="0.38" transform="translate(-10 0)" />
-  <path d="M10.9 4H15.1L23.1 12L15.1 20H10.9L18.9 12Z" fill="#ff5a3c" fill-opacity="0.75" transform="translate(-5 0)" />
-  <path d="M10.9 4H15.1L23.1 12L15.1 20H10.9L18.9 12Z" fill="#ecebe6" />
+  <style>
+    .kage-ink { fill: #09090b; }
+    @media (prefers-color-scheme: dark) {
+      .kage-ink { fill: #fafafa; }
+    }
+  </style>
+  <path class="kage-ink" d="M6.45 2H9.25V8.6L15.85 2H21.25L3.55 19.7V4.9Z" />
+  <path class="kage-ink" d="M19.55 5.2V8.1L15.2 12.45L20.85 18.1L16.95 22L9.85 14.9Z" />
+  <path class="kage-ink" d="M9.25 15.5V19.4L6.65 22H2.75Z" />
 </svg>

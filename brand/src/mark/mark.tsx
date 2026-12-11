@@ -1,23 +1,24 @@
 import type { CSSProperties } from "react";
-import { CHEVRON, CLONES, MARK_SIZE, PALETTE } from "./geometry";
+import { MARK_BLADE, MARK_FOOT, MARK_LEG, MARK_SIZE, PALETTE } from "./geometry";
 
 /** Animation state; omitted = the finished mark. */
 export type MarkProgress = {
-  /** Front chevron sliding in from the left, 0–1. */
+  /** Whole mark entering along the diagonal axis, 0–1. */
   enter: number;
-  /** How far each clone has split off the front chevron, 0–1 (nearest first). */
-  split: number[];
-  /** Extra horizontal offset per chevron (front first), mark units: the loop's trailing wave. */
-  nudge?: number[];
+  /** How far the shadow cut has separated (0 = sealed, 1 = full razor gap). */
+  split: number;
+  /** Subtle diagonal shear pulse (in mark units) for seamless loop motion. */
+  drift?: number;
 };
 
 export interface MarkProps {
   size: number;
   progress?: MarkProgress;
+  fill?: string;
   style?: CSSProperties;
 }
 
-/** Standalone mark: the shadow-clone chevron in its own SVG. */
+/** Standalone mark: the monochrome K-Shadow monogram in its own SVG. */
 export function Mark(props: MarkProps) {
   return (
     <svg
@@ -26,33 +27,36 @@ export function Mark(props: MarkProps) {
       viewBox={`0 0 ${MARK_SIZE} ${MARK_SIZE}`}
       style={{ overflow: "visible", display: "block", ...props.style }}
     >
-      <MarkShapes progress={props.progress} />
+      <MarkShapes progress={props.progress} fill={props.fill} />
     </svg>
   );
 }
 
-/** Offset of each chevron (front first, then the clones) at `progress`, in mark units, with its paint. */
-export function chevrons(progress?: MarkProgress) {
+/** Per-piece transform & paint for the 3-plane K-Shadow mark at `progress`. */
+export function markPieces(progress?: MarkProgress, fill: string = PALETTE.ink) {
   const enter = progress?.enter ?? 1;
-  const front = (enter - 1) * 6 + (progress?.nudge?.[0] ?? 0);
+  const split = progress?.split ?? 1;
+  const drift = progress?.drift ?? 0;
+
+  // Before the slash opens, the lower planes sit 0.75u closer across the 45° cut; opening separates them cleanly.
+  const sep = (1 - split) * -0.75;
+  const bladeShift = (1 - enter) * -2.2 - drift * 0.45;
+  const shadowShift = sep + drift * 0.55;
+
   return [
-    { dx: front, fill: PALETTE.ink, opacity: enter },
-    ...CLONES.map((c, i) => {
-      const split = progress?.split[i] ?? 1;
-      const nudge = (progress?.nudge?.[i + 1] ?? 0) - (progress?.nudge?.[0] ?? 0);
-      return { dx: front + nudge + c.dx * split, fill: PALETTE.accent, opacity: split <= 0 ? 0 : c.opacity * Math.min(1, split * 1.5) };
-    }),
+    { d: MARK_BLADE, dx: bladeShift, dy: bladeShift, fill, opacity: enter },
+    { d: MARK_LEG, dx: bladeShift + shadowShift, dy: bladeShift + shadowShift, fill, opacity: enter },
+    { d: MARK_FOOT, dx: bladeShift + shadowShift, dy: bladeShift + shadowShift, fill, opacity: enter },
   ];
 }
 
-/** The chevrons in mark units, for use inside another SVG: the request in ink, its two clones in vermilion behind it. */
-export function MarkShapes(props: { progress?: MarkProgress; transform?: string }) {
-  // Farthest clone first, so nearer ones paint over it while they split.
-  const shapes = chevrons(props.progress).reverse();
+/** The three geometric planes in mark units, for embedding inside another SVG. */
+export function MarkShapes(props: { progress?: MarkProgress; transform?: string; fill?: string }) {
+  const pieces = markPieces(props.progress, props.fill);
   return (
     <g transform={props.transform}>
-      {shapes.map((c, i) => (
-        <path key={i} d={CHEVRON} fill={c.fill} fillOpacity={c.opacity} transform={`translate(${c.dx} 0)`} />
+      {pieces.map((p, i) => (
+        <path key={i} d={p.d} fill={p.fill} fillOpacity={p.opacity} transform={`translate(${p.dx} ${p.dy})`} />
       ))}
     </g>
   );

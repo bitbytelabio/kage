@@ -16,8 +16,8 @@ function tween(f: number, start: number, duration: number, from = 0, to = 1, eas
 
 /**
  * 5 s intro: the lamp swings from left to right, so the shadow swings with it; KAGE rises letter by letter
- * out of its own shadow, the chevron draws on and throws off its two clones, then 影 and the tagline settle.
- * Traffic keeps scrolling through the shadow. Scales to any 16:9 size.
+ * out of its own shadow, the K-Shadow monogram enters and splits along its diagonal intercept cut, then 影
+ * and the tagline settle. Traffic keeps scrolling through the shadow. Scales to any 16:9 size.
  */
 export function Intro() {
   const f = useCurrentFrame();
@@ -31,7 +31,7 @@ export function Intro() {
     skew: interpolate(lamp, [0, 1], [42, FINAL.skew]),
     length: interpolate(lamp, [0, 0.5, 1], [0.9, 0.45, FINAL.length]),
     scroll: f * 0.9,
-    mark: { enter: tween(f, 40, 22), split: [pop(60), pop(68)] },
+    mark: { enter: tween(f, 40, 22), split: pop(60) },
     title: tween(f, 92, 20),
     floor: tween(f, 0, 24),
   };
