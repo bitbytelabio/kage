@@ -590,7 +590,14 @@ fn read_only_oast_poll_files_nothing() {
         .ok("t", &["session", "open", "--ro", "--quiet"])
         .trim()
         .to_owned();
-    p.ok("t", &["--session", &ro, "oast", "poll"]);
+    // Polling the server mutates, so a read-only session gets only the stored hits.
+    let denied = p.kage("t", &["--session", &ro, "oast", "poll"]);
+    assert_eq!(denied.status.code(), Some(4), "{denied:?}");
+    assert!(
+        String::from_utf8_lossy(&denied.stdout).contains("\"read_only\""),
+        "{denied:?}"
+    );
+    p.ok("t", &["--session", &ro, "oast", "poll", "--cached"]);
     assert_eq!(oast_issues(), 0, "a read-only poll files nothing");
     p.ok("t", &["oast", "poll", "--wait", "10"]);
     assert_eq!(oast_issues(), 1, "the hit stays for a writing poll");
