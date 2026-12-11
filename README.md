@@ -4,6 +4,8 @@
 
 # Kage
 
+[![CI](https://github.com/bitbytelabio/kage/actions/workflows/ci.yml/badge.svg)](https://github.com/bitbytelabio/kage/actions/workflows/ci.yml) [![License](https://img.shields.io/github/license/bitbytelabio/kage)](LICENSE)
+
 **A Rust toolkit for capturing and testing HTTP traffic.**
 
 Kage (影, "shadow") brings a recording MITM proxy, traffic history, HAR tools, out-of-band interaction monitoring, and scripted request testing together in one workspace. Use the CLI on its own or embed its libraries in another application.
