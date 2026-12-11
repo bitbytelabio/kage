@@ -499,7 +499,9 @@ mod tests {
     #[tokio::test]
     async fn open_uses_upstream_proxy() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let proxy_addr = ln.local_addr().expect("addr");
         let srv = tokio::spawn(async move {
             let (mut s, _) = ln.accept().await.expect("accept");

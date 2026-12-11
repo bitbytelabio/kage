@@ -3318,7 +3318,8 @@ async fn persona_after_edit_wins() {
                                     .unwrap_or("-")
                                     .to_owned()
                             };
-                            let body = format!("cookie={} auth={}", h("cookie"), h("authorization"));
+                            let body =
+                                format!("cookie={} auth={}", h("cookie"), h("authorization"));
                             Ok::<_, std::convert::Infallible>(build_resp(
                                 "text/plain",
                                 None,
@@ -4759,7 +4760,8 @@ async fn intercept_url_edit_rewrites_host_and_body_edit_drops_encoding() {
         body: Some("x".to_owned()),
         ..InterceptEdit::default()
     };
-    ic.forward(items[0].id, Some(edit)).expect("forward response");
+    ic.forward(items[0].id, Some(edit))
+        .expect("forward response");
     let resp = timeout(TEST_TIMEOUT, req)
         .await
         .expect("request timeout")

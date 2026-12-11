@@ -542,7 +542,9 @@ mod tests {
             .expect("slot");
         drop(good);
         tokio::time::sleep(Duration::from_secs(60)).await;
-        bad.await.expect("join").expect("the backed-off host goes later");
+        bad.await
+            .expect("join")
+            .expect("the backed-off host goes later");
     }
 
     #[tokio::test(start_paused = true)]

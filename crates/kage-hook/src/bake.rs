@@ -164,7 +164,10 @@ pub(crate) fn check_recipe(recipe: &serde_json::Value, reverse: bool) -> Result<
     charge(recipe, 1, &mut left)?;
     for (i, step) in steps.iter().enumerate() {
         let n = i + 1;
-        let Some(name) = step.as_str().or_else(|| step.get(0).and_then(|v| v.as_str())) else {
+        let Some(name) = step
+            .as_str()
+            .or_else(|| step.get(0).and_then(|v| v.as_str()))
+        else {
             continue;
         };
         if !RECIPE_OPS.contains(&name) {

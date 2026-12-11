@@ -752,7 +752,9 @@ mod pooled_h1_tests {
                         let mut buf = vec![0u8; 4096];
                         let mut head = Vec::new();
                         while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                            let Ok(n) = s.read(&mut buf).await else { return };
+                            let Ok(n) = s.read(&mut buf).await else {
+                                return;
+                            };
                             if n == 0 {
                                 return;
                             }

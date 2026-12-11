@@ -540,7 +540,10 @@ mod tests {
     fn negative_timeout_is_usage_error() {
         let err = timeout_of(&Args::new("icpt.on", &json!({"timeout": -1}))).unwrap_err();
         assert!(err.message.contains("got -1"), "{}", err.message);
-        assert_eq!(timeout_of(&Args::new("icpt.on", &json!({}))).ok(), Some(120));
+        assert_eq!(
+            timeout_of(&Args::new("icpt.on", &json!({}))).ok(),
+            Some(120)
+        );
         assert_eq!(
             timeout_of(&Args::new("icpt.on", &json!({"timeout": 0}))).ok(),
             Some(0)

@@ -161,7 +161,10 @@ impl Traffic {
 
     /// A listener dialer through `--upstream`/`net.routes` (the routes read at each dial),
     /// `direct` for targets without a route.
-    pub(crate) fn routed_dialer(self: &Arc<Self>, direct: crate::net::DialFn) -> crate::net::DialFn {
+    pub(crate) fn routed_dialer(
+        self: &Arc<Self>,
+        direct: crate::net::DialFn,
+    ) -> crate::net::DialFn {
         let t = Arc::downgrade(self);
         crate::net::routed_dialer(
             Arc::new(move |addr: &str| match t.upgrade() {

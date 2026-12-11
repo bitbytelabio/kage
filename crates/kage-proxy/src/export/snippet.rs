@@ -298,7 +298,10 @@ mod tests {
             headers: Vec::new(),
         };
         let out = render_curl(&p, "http://h/[a]", b"a\0b%'\\");
-        assert!(out.starts_with("printf 'a\\000b%%'\\''\\\\' | curl -g "), "{out}");
+        assert!(
+            out.starts_with("printf 'a\\000b%%'\\''\\\\' | curl -g "),
+            "{out}"
+        );
         assert!(out.contains("--data-binary @-"), "{out}");
         assert!(render_curl(&p, "http://h/", b"x").starts_with("curl -g -i -s -k"));
     }

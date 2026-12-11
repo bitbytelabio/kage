@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::net::SocketAddr;
 
 use kage_oast::{
-    Config as OastCfg, Endpoint, Interaction, PUBLIC_POOL, ResolveOverride, Session,
-    SessionState, is_known_public_server,
+    Config as OastCfg, Endpoint, Interaction, PUBLIC_POOL, ResolveOverride, Session, SessionState,
+    is_known_public_server,
 };
 use kage_scope::ScopeRules;
 use kage_script::CallError;
@@ -579,7 +579,12 @@ mod tests {
         f.config
             .set("oast.server", "http://127.0.0.1:9")
             .expect("server");
-        assert!(o.poll(None, |_| String::new()).await.expect("poll").is_empty());
+        assert!(
+            o.poll(None, |_| String::new())
+                .await
+                .expect("poll")
+                .is_empty()
+        );
         assert!(!o.active().await);
     }
 

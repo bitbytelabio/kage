@@ -1293,8 +1293,14 @@ mod tunnel_tests {
             rule_target("93.184.216.34:443", Some("Example.com.")),
             "example.com:443"
         );
-        assert_eq!(rule_target("[2001:db8::1]:8443", Some("a.test")), "a.test:8443");
-        assert_eq!(rule_target("example.org:443", Some("a.test")), "example.org:443");
+        assert_eq!(
+            rule_target("[2001:db8::1]:8443", Some("a.test")),
+            "a.test:8443"
+        );
+        assert_eq!(
+            rule_target("example.org:443", Some("a.test")),
+            "example.org:443"
+        );
         assert_eq!(rule_target("1.2.3.4:443", Some("5.6.7.8")), "1.2.3.4:443");
         assert_eq!(rule_target("1.2.3.4:443", None), "1.2.3.4:443");
         assert_eq!(rule_target("1.2.3.4:443", Some("")), "1.2.3.4:443");
@@ -1317,9 +1323,8 @@ mod tunnel_tests {
         let (up, _up_peer) = tokio::io::duplex(1 << 16);
         let hello = record(&client_hello("a.test"));
         client_end.write_all(&hello).await.expect("hello");
-        let dial: TunnelDialFn = Arc::new(|| {
-            Box::pin(async { Err(ProxyError::UpstreamDial("no dial".to_owned())) })
-        });
+        let dial: TunnelDialFn =
+            Arc::new(|| Box::pin(async { Err(ProxyError::UpstreamDial("no dial".to_owned())) }));
         let out = proxy
             .serve_tunnel(
                 client,

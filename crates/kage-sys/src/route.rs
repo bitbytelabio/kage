@@ -18,7 +18,10 @@ pub fn default_ipv4_ifindex() -> io::Result<NonZeroU32> {
     // A UDP connect only picks the route and source address; nothing is sent.
     probe.connect("1.1.1.1:53")?;
     let SocketAddr::V4(local) = probe.local_addr()? else {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "no IPv4 source address"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no IPv4 source address",
+        ));
     };
     let ip = *local.ip();
     for ifa in nix::ifaddrs::getifaddrs().map_err(io::Error::from)? {

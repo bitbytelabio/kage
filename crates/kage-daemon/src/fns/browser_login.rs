@@ -423,15 +423,15 @@ fn spawn_egress_guard(
                 tokio::spawn(async move {
                     let web = url.starts_with("http://") || url.starts_with("https://");
                     // Under enforcement (this guard's only use) a non-web scheme is refused.
-                    let (method, params) =
-                        if !web || crate::egress::check(&cx, &url).await.is_err() {
-                            (
-                                "Fetch.failRequest",
-                                json!({"requestId": id, "errorReason": "BlockedByClient"}),
-                            )
-                        } else {
-                            ("Fetch.continueRequest", json!({"requestId": id}))
-                        };
+                    let (method, params) = if !web || crate::egress::check(&cx, &url).await.is_err()
+                    {
+                        (
+                            "Fetch.failRequest",
+                            json!({"requestId": id, "errorReason": "BlockedByClient"}),
+                        )
+                    } else {
+                        ("Fetch.continueRequest", json!({"requestId": id}))
+                    };
                     let _ = run.call(Some(&from), method, params).await;
                 });
             }

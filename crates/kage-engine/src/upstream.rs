@@ -742,9 +742,7 @@ pub async fn dial_http_connect_upstream(
             Box::new(tcp)
         };
 
-        let mut req = format!(
-            "CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n"
-        );
+        let mut req = format!("CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n");
         if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
             // The credentials are sent percent-encoded as in the URL (`user[:pass]`).
             let mut userinfo = proxy_url.username().to_owned();

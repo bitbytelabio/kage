@@ -80,9 +80,8 @@ struct ErrorResponse {
 }
 
 /// Runs before every reflection RPC (billing, pacing); an error aborts the session.
-pub type BeforeCall = Box<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync,
->;
+pub type BeforeCall =
+    Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
 /// Reflection session against one endpoint; every HTTP exchange it made is kept in `calls`
 /// (the first [`MAX_KEPT_CALLS`]).

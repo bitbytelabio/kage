@@ -773,8 +773,8 @@ mod tests {
         assert!(!super::valid_local_tag(&"a".repeat(65)));
     }
     use super::{
-        allowed_module, fatal_ca, fatal_cert, host_matcher, imported, p12_to_pem,
-        pkcs11_allowlist, secret_label,
+        allowed_module, fatal_ca, fatal_cert, host_matcher, imported, p12_to_pem, pkcs11_allowlist,
+        secret_label,
     };
     use crate::config::{ClientCertConfig, NetConfig};
 
@@ -796,9 +796,17 @@ mod tests {
         let e = allowed_module(&allowed, &dir.join("other.so").to_string_lossy())
             .expect_err("not listed");
         assert_eq!(e.code, "usage");
-        assert!(e.message.ends_with("not allowed by --pkcs11-module"), "{}", e.message);
+        assert!(
+            e.message.ends_with("not allowed by --pkcs11-module"),
+            "{}",
+            e.message
+        );
         let e = allowed_module(&allowed, "rel.so").expect_err("relative");
-        assert!(e.message.contains("must be an absolute path"), "{}", e.message);
+        assert!(
+            e.message.contains("must be an absolute path"),
+            "{}",
+            e.message
+        );
         let e = pkcs11_allowlist(std::slice::from_ref(&dir)).expect_err("a directory");
         assert!(e.contains("is not a regular file"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);

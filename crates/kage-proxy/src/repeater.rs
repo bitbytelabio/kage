@@ -418,7 +418,9 @@ impl Traffic {
                     reason: "no blank line ends the request head".to_owned(),
                 })?;
             req.raw = Some(match &req.after_persona {
-                Some(edit) => edit(&applied).map_err(|reason| InvalidReplay::RawRequest { reason })?,
+                Some(edit) => {
+                    edit(&applied).map_err(|reason| InvalidReplay::RawRequest { reason })?
+                }
                 None => applied,
             });
             return Ok(());

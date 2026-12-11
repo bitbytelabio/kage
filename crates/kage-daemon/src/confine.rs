@@ -177,13 +177,7 @@ impl Bounds {
     /// A `file_or_text` value: the bytes of the confined file it names, `None` when it names
     /// nothing (the value is the data itself).
     fn file_or_text(&self, p: &str, max: u64, what: &str) -> Result<Option<Vec<u8>>, CallError> {
-        match confine_check(
-            &self.root,
-            &self.data,
-            &self.user_dirs,
-            Path::new(p),
-            false,
-        ) {
+        match confine_check(&self.root, &self.data, &self.user_dirs, Path::new(p), false) {
             Err(Refusal::Io(_)) => Ok(None),
             Err(r) => Err(self.refusal(r, p, what)),
             Ok(path) => Ok(Some(read_all(
@@ -420,8 +414,15 @@ mod tests {
     #[test]
     fn file_or_text_tells_values_from_files() {
         let (_t, b) = project("fot");
-        assert_eq!(b.file_or_text("iVBORw0KGgo=", 100, "image").expect("b64"), None);
-        assert_eq!(b.file_or_text(&"a".repeat(400), 100, "image").expect("long"), None);
+        assert_eq!(
+            b.file_or_text("iVBORw0KGgo=", 100, "image").expect("b64"),
+            None
+        );
+        assert_eq!(
+            b.file_or_text(&"a".repeat(400), 100, "image")
+                .expect("long"),
+            None
+        );
         assert_eq!(
             b.file_or_text("notes.txt", 100, "image").expect("file"),
             Some(b"hello".to_vec())
@@ -439,7 +440,10 @@ mod tests {
     #[test]
     fn open_confined_applies_the_same_rules() {
         let (_t, b) = project("open");
-        assert!(b.open("kage-data/_kaged/control.token", "f", false).is_err());
+        assert!(
+            b.open("kage-data/_kaged/control.token", "f", false)
+                .is_err()
+        );
         let (_, mut f) = b.open("notes.txt", "f", false).expect("open");
         let mut s = String::new();
         f.read_to_string(&mut s).expect("read");

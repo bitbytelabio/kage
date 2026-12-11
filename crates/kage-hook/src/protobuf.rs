@@ -242,10 +242,7 @@ enum ParseErr {
 }
 
 /// Parses every record of `buf`, each charged against `left`.
-fn parse_records<'a>(
-    buf: &'a [u8],
-    left: &mut usize,
-) -> Result<Vec<(u64, Record<'a>)>, ParseErr> {
+fn parse_records<'a>(buf: &'a [u8], left: &mut usize) -> Result<Vec<(u64, Record<'a>)>, ParseErr> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < buf.len() {
@@ -389,7 +386,7 @@ pub(crate) fn register(engine: &mut Engine) {
                 let fields = with_bytes(&data, "protobuf_decode_raw", |b| {
                     decode_bounded(b, MAX_HOOK_FIELDS)
                 })?
-                    .map_err(|e| format!("protobuf_decode_raw: {e}"))?;
+                .map_err(|e| format!("protobuf_decode_raw: {e}"))?;
                 Ok(fields
                     .into_iter()
                     .map(|(k, v)| (k.into(), json_to_dynamic(v)))
@@ -533,10 +530,7 @@ mod tests {
             decode_bounded(&b, MAX_HOOK_FIELDS).unwrap_err(),
             "more than 16384 protobuf fields"
         );
-        assert_eq!(
-            decode(&b).unwrap()["1"].as_array().unwrap().len(),
-            20_000
-        );
+        assert_eq!(decode(&b).unwrap()["1"].as_array().unwrap().len(), 20_000);
     }
 
     #[test]

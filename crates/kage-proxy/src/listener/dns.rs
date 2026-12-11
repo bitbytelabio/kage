@@ -680,7 +680,12 @@ mod tests {
         // The client never reads the reply: the relay gives up instead of hanging.
         tokio::time::timeout(
             UPSTREAM_TIMEOUT + Duration::from_secs(5),
-            relay_tcp_dns(Arc::clone(&tr), server, "127.0.0.1:1".parse().expect("addr"), up_addr),
+            relay_tcp_dns(
+                Arc::clone(&tr),
+                server,
+                "127.0.0.1:1".parse().expect("addr"),
+                up_addr,
+            ),
         )
         .await
         .expect("relay ended");

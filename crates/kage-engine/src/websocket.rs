@@ -769,8 +769,14 @@ mod plain_ws_tests {
     #[test]
     fn plain_ws_url_is_absolute() {
         let u = |a: &str, t: &str| plain_ws_url(a, t).expect("url").to_string();
-        assert_eq!(u("example.com:8080", "/chat?x=1"), "ws://example.com:8080/chat?x=1");
-        assert_eq!(u("example.com:80", "http://other/p"), "ws://example.com:80/p");
+        assert_eq!(
+            u("example.com:8080", "/chat?x=1"),
+            "ws://example.com:8080/chat?x=1"
+        );
+        assert_eq!(
+            u("example.com:80", "http://other/p"),
+            "ws://example.com:80/p"
+        );
         assert_eq!(u("h:1", "*"), "ws://h:1/");
         let parsed = url::Url::parse(&u("example.com:8080", "/chat")).expect("parse");
         assert_eq!(parsed.host_str(), Some("example.com"));

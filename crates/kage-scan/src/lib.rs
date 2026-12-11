@@ -2445,7 +2445,9 @@ mod tests {
         let list = engine
             .call_fn::<rhai::Array>(&mut rhai::Scope::new(), &ast, "payloads", ("T".to_owned(),))
             .expect("payloads");
-        let p = list[2].clone().cast::<rhai::Array>()[0].clone().cast::<String>();
+        let p = list[2].clone().cast::<rhai::Array>()[0]
+            .clone()
+            .cast::<String>();
         let mut bytes = Vec::new();
         let mut rest = p.as_str();
         while let Some(i) = rest.find('%') {
@@ -2516,7 +2518,10 @@ mod tests {
             assert!(check_of_rule(b.rule).is_some(), "{}", b.rule);
         }
         assert_eq!(check_of_rule("xxe-oob").expect("xxe").name, "xxe");
-        assert_eq!(check_of_rule("ssrf-host").expect("host").name, "host-header");
+        assert_eq!(
+            check_of_rule("ssrf-host").expect("host").name,
+            "host-header"
+        );
         assert!(check_of_rule("nope").is_none());
     }
 

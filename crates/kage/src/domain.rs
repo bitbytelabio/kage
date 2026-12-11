@@ -552,7 +552,8 @@ async fn share(fmt: Fmt, data: &Path, key: String, words: &[String]) -> Result<u
     let target = crate::links::resolve(data, &to)?;
     let mut c = connect(data, key.clone(), true).await?;
     // Inline: each daemon only touches files inside its own project.
-    let mut args = serde_json::json!({"inline": true, "accounts": [name], "include_secrets": secrets});
+    let mut args =
+        serde_json::json!({"inline": true, "accounts": [name], "include_secrets": secrets});
     if let Some(p) = &pass {
         args["passphrase"] = Value::String(p.clone());
     }

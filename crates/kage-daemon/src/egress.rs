@@ -156,7 +156,10 @@ pub(crate) fn infra_addrs_ok(
 /// Resolves operator infrastructure `url` once (always) and, with `rules`, vets the addresses
 /// (DR-2: it need not be in scope, but may not reach a non-public address outside it). The
 /// caller must dial only the returned addresses.
-pub(crate) async fn infra_pin(rules: Option<&ScopeRules>, url: &str) -> Result<InfraPin, CallError> {
+pub(crate) async fn infra_pin(
+    rules: Option<&ScopeRules>,
+    url: &str,
+) -> Result<InfraPin, CallError> {
     let u = url::Url::parse(url).map_err(|e| CallError::usage(format!("url {url:?}: {e}")))?;
     let (host, port) = host_port(&u);
     let fail = |e: String| {
@@ -170,7 +173,10 @@ pub(crate) async fn infra_pin(rules: Option<&ScopeRules>, url: &str) -> Result<I
     if ips.is_empty() {
         return Err(fail(format!("{host} has no address")));
     }
-    let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
+    let addrs: Vec<SocketAddr> = ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect();
     if let Some(r) = rules {
         infra_addrs_ok(r, &host, &addrs)?;
     }
@@ -331,7 +337,12 @@ mod tests {
     #[test]
     fn raw_request_url_uses_target_and_host() {
         assert_eq!(
-            raw_request_url("https", "a.test", b"GET /admin HTTP/1.1\r\nHost: b.test\r\n\r\n").as_deref(),
+            raw_request_url(
+                "https",
+                "a.test",
+                b"GET /admin HTTP/1.1\r\nHost: b.test\r\n\r\n"
+            )
+            .as_deref(),
             Some("https://b.test/admin")
         );
         assert_eq!(

@@ -254,8 +254,7 @@ impl StateDb {
         let mut c = self.conn();
         let tx = c.transaction().map_err(db_err)?;
         for (id, parent, cap) in links {
-            tx.execute(LINK, params![id, parent, cap])
-                .map_err(db_err)?;
+            tx.execute(LINK, params![id, parent, cap]).map_err(db_err)?;
         }
         tx.commit().map_err(db_err)
     }
@@ -422,7 +421,8 @@ mod tests {
             links.push(link(&format!("s{i}"), &format!("s{}", i - 1), None));
         }
         s.budget_link(&links).expect("link");
-        s.budget_spend(&[link("s39", "s38", None)], 1).expect("first");
+        s.budget_spend(&[link("s39", "s38", None)], 1)
+            .expect("first");
         match s.budget_spend(&[link("s39", "s38", None)], 1) {
             Err(BudgetErr::Exhausted { session, .. }) => assert_eq!(session, "s0"),
             other => panic!("{other:?}"),

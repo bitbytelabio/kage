@@ -30,9 +30,8 @@ use crate::entry::{
 use crate::error::ProxyError;
 use crate::flow::Headers;
 use crate::forward::{
-    H1DialFn, H1Key, H1Pool, H2DialFn, H2Upstream, H3DialFn, H3Upstream, HyperH2Sender,
-    PooledH1, ProxyCore, RecvBody, UpstreamTransport, forward_flow, hyper_h2,
-    spawn_upstream_conn,
+    H1DialFn, H1Key, H1Pool, H2DialFn, H2Upstream, H3DialFn, H3Upstream, HyperH2Sender, PooledH1,
+    ProxyCore, RecvBody, UpstreamTransport, forward_flow, hyper_h2, spawn_upstream_conn,
 };
 use crate::upstream::{UpstreamRequestInfo, server_name_for_upstream};
 
@@ -697,8 +696,11 @@ async fn tcp_upstream_tls(
                 crate::fingerprint::tls::connect(tcp, &spec, &host, &alpn, &core.tls_policy()),
             )
             .await
-            .unwrap_or_else(|_| Err(ProxyError::Tls("upstream tls handshake: timed out".to_owned())))
-            {
+            .unwrap_or_else(|_| {
+                Err(ProxyError::Tls(
+                    "upstream tls handshake: timed out".to_owned(),
+                ))
+            }) {
                 Ok(tls) => {
                     let negotiated = tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
                     Ok((Box::new(tls) as crate::upstream::BoxUpstreamIo, negotiated))

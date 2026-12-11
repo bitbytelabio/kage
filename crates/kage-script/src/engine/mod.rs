@@ -194,7 +194,10 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
             if ops % DEADLINE_CHECK_INTERVAL == 0
                 && let Some((at, t)) = deadline
                 && Instant::now()
-                    >= at + paused.as_ref().map_or(Duration::ZERO, |f| f().saturating_sub(p0))
+                    >= at
+                        + paused
+                            .as_ref()
+                            .map_or(Duration::ZERO, |f| f().saturating_sub(p0))
             {
                 tr.lock()
                     .unwrap_or_else(|p| p.into_inner())

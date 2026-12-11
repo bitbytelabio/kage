@@ -53,9 +53,8 @@ pub type Udp4ResolverFn = Arc<
 pub(crate) const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The upstream proxy (and TLS policy for an `https://` proxy) a TCP target goes through.
-pub type RouteFn = Arc<
-    dyn Fn(&str) -> (Option<url::Url>, Arc<kage_engine::UpstreamTlsPolicy>) + Send + Sync,
->;
+pub type RouteFn =
+    Arc<dyn Fn(&str) -> (Option<url::Url>, Arc<kage_engine::UpstreamTlsPolicy>) + Send + Sync>;
 
 /// A dialer honoring `--upstream`/`net.routes`: `direct` when `route` names no proxy.
 pub fn routed_dialer(route: RouteFn, direct: DialFn) -> DialFn {
@@ -388,7 +387,9 @@ mod tests {
     #[tokio::test]
     async fn routed_dialer_uses_the_route_proxy() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let proxy_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy_ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let proxy_addr = proxy_ln.local_addr().expect("addr");
         let srv = tokio::spawn(async move {
             let (mut s, _) = proxy_ln.accept().await.expect("accept");
@@ -431,7 +432,9 @@ mod tests {
             "CONNECT example.test:443 HTTP/1.1"
         );
         // No route: straight to the target.
-        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let direct = routed_dialer(
             Arc::new(move |_: &str| (None, Arc::clone(&insecure))),
             direct_dialer(),

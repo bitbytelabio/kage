@@ -119,7 +119,11 @@ fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
     let out = match (a.str("out"), a.bool("inline")?) {
         (Some(o), false) => Some(o),
         (None, true) => None,
-        _ => return Err(CallError::usage("pack.export needs out PATH or inline=true")),
+        _ => {
+            return Err(CallError::usage(
+                "pack.export needs out PATH or inline=true",
+            ));
+        }
     };
     let d = &cx.d;
     let hosts = a.strings("hosts");
@@ -510,7 +514,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("pack.show", &v);
-                let (z, m) = open_pack(crate::confine::open_confined(&cx.d, &a.req_str("file")?, "file", false)?.1)?;
+                let (z, m) = open_pack(
+                    crate::confine::open_confined(&cx.d, &a.req_str("file")?, "file", false)?.1,
+                )?;
                 let entries: Vec<String> = z
                     .file_names()
                     .filter_map(Result::ok)

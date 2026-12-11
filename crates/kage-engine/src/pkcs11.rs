@@ -106,12 +106,30 @@ impl KeyKind {
 fn rsa_schemes(m: &[MechanismType]) -> (Vec<SignatureScheme>, bool) {
     let mut out = Vec::new();
     for (mech, scheme) in [
-        (MechanismType::SHA256_RSA_PKCS_PSS, SignatureScheme::RSA_PSS_SHA256),
-        (MechanismType::SHA384_RSA_PKCS_PSS, SignatureScheme::RSA_PSS_SHA384),
-        (MechanismType::SHA512_RSA_PKCS_PSS, SignatureScheme::RSA_PSS_SHA512),
-        (MechanismType::SHA256_RSA_PKCS, SignatureScheme::RSA_PKCS1_SHA256),
-        (MechanismType::SHA384_RSA_PKCS, SignatureScheme::RSA_PKCS1_SHA384),
-        (MechanismType::SHA512_RSA_PKCS, SignatureScheme::RSA_PKCS1_SHA512),
+        (
+            MechanismType::SHA256_RSA_PKCS_PSS,
+            SignatureScheme::RSA_PSS_SHA256,
+        ),
+        (
+            MechanismType::SHA384_RSA_PKCS_PSS,
+            SignatureScheme::RSA_PSS_SHA384,
+        ),
+        (
+            MechanismType::SHA512_RSA_PKCS_PSS,
+            SignatureScheme::RSA_PSS_SHA512,
+        ),
+        (
+            MechanismType::SHA256_RSA_PKCS,
+            SignatureScheme::RSA_PKCS1_SHA256,
+        ),
+        (
+            MechanismType::SHA384_RSA_PKCS,
+            SignatureScheme::RSA_PKCS1_SHA384,
+        ),
+        (
+            MechanismType::SHA512_RSA_PKCS,
+            SignatureScheme::RSA_PKCS1_SHA512,
+        ),
     ] {
         if m.contains(&mech) {
             out.push(scheme);

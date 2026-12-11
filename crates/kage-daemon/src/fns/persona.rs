@@ -47,11 +47,10 @@ pub(crate) fn macro_gate(cx: &Cx) -> MacroGate {
             crate::egress::check_url(&cx, url.as_str()).map_err(|e| e.message)?;
             super::http::spend(&cx, 1).map_err(|e| e.message)?;
             let host = url.host_str().unwrap_or_default().to_owned();
-            let pool = cx
-                .d
-                .pools
-                .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))
-                .map_err(|e| e.message)?;
+            let pool =
+                cx.d.pools
+                    .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))
+                    .map_err(|e| e.message)?;
             let permit = pool
                 .acquire(&host, cx.job.as_deref())
                 .await

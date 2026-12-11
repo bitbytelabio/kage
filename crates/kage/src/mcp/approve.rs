@@ -119,7 +119,11 @@ fn mrtr(ctx: &RequestContext<RoleServer>) -> bool {
 }
 
 /// Asks with a server-initiated elicitation request (before 2026-07-28).
-async fn elicit(ctx: &RequestContext<RoleServer>, what: &str, effect: Effect) -> Result<(), String> {
+async fn elicit(
+    ctx: &RequestContext<RoleServer>,
+    what: &str,
+    effect: Effect,
+) -> Result<(), String> {
     match ctx
         .peer
         .create_elicitation_with_timeout(prompt(what, effect), Some(PROMPT_TTL))
@@ -285,14 +289,34 @@ mod tests {
     fn an_approval_covers_only_the_call_it_was_asked_for() {
         let sh = Inner::for_tests(Policy::Sends);
         let call = json!({"func": "http.send", "args": {"url": "https://a.test/"}});
-        let n = ask_state(round_trip(&sh, &request(call.clone(), None), "x", Effect::Sends));
+        let n = ask_state(round_trip(
+            &sh,
+            &request(call.clone(), None),
+            "x",
+            Effect::Sends,
+        ));
         let mut other = call.clone();
         other["session"] = json!("kage://s/other");
-        let n2 = ask_state(round_trip(&sh, &request(other, Some(&n)), "x", Effect::Sends));
+        let n2 = ask_state(round_trip(
+            &sh,
+            &request(other, Some(&n)),
+            "x",
+            Effect::Sends,
+        ));
         // The first nonce was spent on the mismatched retry.
-        ask_state(round_trip(&sh, &request(call.clone(), Some(&n)), "x", Effect::Sends));
+        ask_state(round_trip(
+            &sh,
+            &request(call.clone(), Some(&n)),
+            "x",
+            Effect::Sends,
+        ));
         let _ = n2;
-        let fresh = ask_state(round_trip(&sh, &request(call.clone(), None), "x", Effect::Sends));
+        let fresh = ask_state(round_trip(
+            &sh,
+            &request(call.clone(), None),
+            "x",
+            Effect::Sends,
+        ));
         assert!(matches!(
             round_trip(&sh, &request(call, Some(&fresh)), "x", Effect::Sends),
             Gate::Go

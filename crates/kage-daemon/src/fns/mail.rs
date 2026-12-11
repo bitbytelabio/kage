@@ -608,7 +608,9 @@ async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
     }
     // `all` is the fumi catch-all (sink forwards), not a `mail_boxes` row.
     if id == "all" {
-        return fetch_fumi(&cx.d, crate::egress::enforced_rules(cx).as_ref()).await.map(drop);
+        return fetch_fumi(&cx.d, crate::egress::enforced_rules(cx).as_ref())
+            .await
+            .map(drop);
     }
     let provider: String =
         cx.d.state
@@ -622,11 +624,15 @@ async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
             .map_err(db_err)?
             .ok_or_else(|| CallError::not_found(format!("no mailbox {id}")))?;
     if provider == "fumi" {
-        fetch_fumi(&cx.d, crate::egress::enforced_rules(cx).as_ref()).await.map(drop)
+        fetch_fumi(&cx.d, crate::egress::enforced_rules(cx).as_ref())
+            .await
+            .map(drop)
     } else if provider == "oast-import" {
         poll_imported(cx, id).await
     } else {
-        super::oast::poll_and_emit(&cx.d, crate::egress::enforced_rules(cx).as_ref()).await.map(drop)
+        super::oast::poll_and_emit(&cx.d, crate::egress::enforced_rules(cx).as_ref())
+            .await
+            .map(drop)
     }
 }
 

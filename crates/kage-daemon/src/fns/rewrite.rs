@@ -996,8 +996,11 @@ mod tests {
             },
             ..HookDef::default()
         };
-        let h = hook_from_args(&Args::new("hook.set", &json!({"host": "b.com"})), Some(base))
-            .unwrap();
+        let h = hook_from_args(
+            &Args::new("hook.set", &json!({"host": "b.com"})),
+            Some(base),
+        )
+        .unwrap();
         assert_eq!(h.matchers.methods, ["POST"]);
         assert_eq!(h.matchers.host, "b.com");
     }

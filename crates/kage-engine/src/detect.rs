@@ -418,7 +418,6 @@ pub(crate) mod hello_fixtures {
         r.extend_from_slice(payload);
         r
     }
-
 }
 
 #[cfg(test)]

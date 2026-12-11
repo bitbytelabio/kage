@@ -434,7 +434,12 @@ fn queue(
         return Err("kettled needs the http2 or http3 engine".into());
     }
     if let Some(name) = &o.gate {
-        validate_gate_capacity(core, kind, name, shared.slots.as_ref().map(|s| s.capacity()))?;
+        validate_gate_capacity(
+            core,
+            kind,
+            name,
+            shared.slots.as_ref().map(|s| s.capacity()),
+        )?;
     }
 
     let words: Vec<String> = payload_words(payloads)

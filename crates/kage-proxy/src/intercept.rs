@@ -231,11 +231,7 @@ impl Edit {
                     && u != r.url
                 {
                     if let Some(auth) = u.authority() {
-                        if !auth
-                            .as_str()
-                            .as_bytes()
-                            .eq_ignore_ascii_case(&old_host)
-                        {
+                        if !auth.as_str().as_bytes().eq_ignore_ascii_case(&old_host) {
                             new_auth = Some(auth.as_str().to_owned());
                         }
                         r.raw.host = auth.as_str().to_owned();

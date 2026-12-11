@@ -891,9 +891,11 @@ async fn assist_loop(d: Arc<Daemon>) {
             }
             if live
                 && active
-                && let Err(e) =
-                    crate::fns::oast::poll_and_emit(&d, crate::egress::background_rules(&d).as_ref())
-                        .await
+                && let Err(e) = crate::fns::oast::poll_and_emit(
+                    &d,
+                    crate::egress::background_rules(&d).as_ref(),
+                )
+                .await
             {
                 tracing::debug!("oast poll: {e}");
             }

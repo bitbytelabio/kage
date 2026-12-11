@@ -397,38 +397,41 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         let (sent, capped) = (Arc::clone(&sent), Arc::clone(&capped));
         let cx3 = cx.clone();
         let rules = crate::egress::enforced_rules(cx);
-        Arc::new(move |ep: &kage_intruder::Endpoint, req: &[u8]| -> Result<(), String> {
-            // URL-prefix scope rules see each generated request (the dial gate sees only the
-            // authority).
-            if let Some(r) = &rules {
-                let u = crate::egress::raw_request_url(ep.scheme.as_str(), &ep.authority(), req)
-                    .ok_or("not an HTTP/1 request")?;
-                crate::egress::url_rule_ok(r, &u)?;
-            }
-            let host = ep.host.as_str();
-            ctl.gate_blocking()?;
-            if sent.fetch_add(1, Ordering::Relaxed) >= max {
-                let why = format!("stopped at max_requests {max}");
-                capped
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_or_insert(why.clone());
-                cancel.cancel();
-                return Err(why);
-            }
-            // The session's request budget (budget.requests) covers job requests too.
-            if let Err(e) = super::http::spend(&cx3, 1) {
-                capped
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_or_insert(format!("stopped: {}", e.message));
-                cancel.cancel();
-                return Err(e.message);
-            }
-            pool.wait_blocking(host, &cancel)?;
-            d.pacer.acquire_blocking(host, rate);
-            Ok(())
-        })
+        Arc::new(
+            move |ep: &kage_intruder::Endpoint, req: &[u8]| -> Result<(), String> {
+                // URL-prefix scope rules see each generated request (the dial gate sees only the
+                // authority).
+                if let Some(r) = &rules {
+                    let u =
+                        crate::egress::raw_request_url(ep.scheme.as_str(), &ep.authority(), req)
+                            .ok_or("not an HTTP/1 request")?;
+                    crate::egress::url_rule_ok(r, &u)?;
+                }
+                let host = ep.host.as_str();
+                ctl.gate_blocking()?;
+                if sent.fetch_add(1, Ordering::Relaxed) >= max {
+                    let why = format!("stopped at max_requests {max}");
+                    capped
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert(why.clone());
+                    cancel.cancel();
+                    return Err(why);
+                }
+                // The session's request budget (budget.requests) covers job requests too.
+                if let Err(e) = super::http::spend(&cx3, 1) {
+                    capped
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert(format!("stopped: {}", e.message));
+                    cancel.cancel();
+                    return Err(e.message);
+                }
+                pool.wait_blocking(host, &cancel)?;
+                d.pacer.acquire_blocking(host, rate);
+                Ok(())
+            },
+        )
     };
     let cfg = RunConfig {
         script,
@@ -634,9 +637,12 @@ fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<ScanCheck>, CallError> {
     let path = crate::confine::resolve_confined(&cx.d, &p, "checks")?;
     let read = |f: &std::path::Path| {
         let f = f.to_string_lossy();
-        crate::confine::read_confined(&cx.d, &f, MAX_CHECK_SCRIPT, "check script").and_then(|(_, b)| {
-            String::from_utf8(b).map_err(|_| CallError::usage(format!("check script {f}: not UTF-8")))
-        })
+        crate::confine::read_confined(&cx.d, &f, MAX_CHECK_SCRIPT, "check script").and_then(
+            |(_, b)| {
+                String::from_utf8(b)
+                    .map_err(|_| CallError::usage(format!("check script {f}: not UTF-8")))
+            },
+        )
     };
     if path.is_dir() {
         let mut files: Vec<_> = std::fs::read_dir(&path)

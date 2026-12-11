@@ -743,8 +743,7 @@ async fn paused(
         }
         return pass(None).await;
     }
-    if enforced && let Err(e) = crate::egress::check(&cx, url.as_str()).await
-    {
+    if enforced && let Err(e) = crate::egress::check(&cx, url.as_str()).await {
         return fail(e.message).await;
     }
     // The crawl never takes the page itself out of its scope (redirects, links, scripts).

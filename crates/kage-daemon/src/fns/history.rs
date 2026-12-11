@@ -939,7 +939,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 /// A recorded head as a direct (CLI/MCP) call sees it: credential headers redacted; scripts
 /// (`exec`) get it as recorded.
 fn message_head(head: String, exec: bool) -> String {
-    if exec { head } else { kage_view::redact_head(&head) }
+    if exec {
+        head
+    } else {
+        kage_view::redact_head(&head)
+    }
 }
 
 /// Vault values this session sent, masked unless the session reveals them (`vault.reveal=always`).

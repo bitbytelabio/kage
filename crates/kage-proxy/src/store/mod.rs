@@ -17,12 +17,12 @@ pub use agent::{
     BlobLocation, BodyRead, BodySide, ExchangeParts, IssueQuery, IssueRow, ListPage, NewHost,
     NewIssue, ScopeAuditRow, StoredEvent, severity_rank,
 };
+pub use agent::{MAX_DECODED_TOTAL, clamp_range};
 pub(crate) use perms::{
     create_dir_0700, enforce_mode_0600, enforce_mode_0700, tighten_blob_perms, write_file_0600,
 };
 pub(crate) use query::{BLOB_REF_RE, is_valid_blob_hash};
 pub use query::{REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL, REWRITE_FILTER_REWRITTEN};
-pub use agent::{MAX_DECODED_TOTAL, clamp_range};
 pub use schema::MAX_BLOB_READ;
 pub(crate) use schema::{
     AUTO_VACUUM_INCREMENTAL, BLOB_PREVIEW, MAX_INDEX_BODY, MAX_STREAM_BYTES, MAX_STREAM_MESSAGES,

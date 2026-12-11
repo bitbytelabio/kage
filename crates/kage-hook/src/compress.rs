@@ -123,6 +123,9 @@ mod tests {
         let f = e.finish().unwrap();
         let err = zstd_decompress(&f).unwrap_err().to_string();
         assert!(err.contains("zstd_decompress:"), "{err}");
-        assert_eq!(zstd_decompress(&zstd_compress(b"hi").unwrap()).unwrap(), b"hi");
+        assert_eq!(
+            zstd_decompress(&zstd_compress(b"hi").unwrap()).unwrap(),
+            b"hi"
+        );
     }
 }

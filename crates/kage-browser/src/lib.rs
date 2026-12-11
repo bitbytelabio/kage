@@ -343,7 +343,8 @@ impl Running {
             let deadline = start + wait + paused().saturating_sub(p0);
             match tokio::time::timeout_at(deadline, ev.recv()).await {
                 Ok(Ok(e))
-                    if e.method == "Page.loadEventFired" && e.session_id.as_deref() == Some(sid) =>
+                    if e.method == "Page.loadEventFired"
+                        && e.session_id.as_deref() == Some(sid) =>
                 {
                     break true;
                 }
@@ -357,7 +358,9 @@ impl Running {
                 }
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break false,
                 // Paused meanwhile: the deadline moved.
-                Err(_) if tokio::time::Instant::now() < start + wait + paused().saturating_sub(p0) => {}
+                Err(_)
+                    if tokio::time::Instant::now() < start + wait + paused().saturating_sub(p0) => {
+                }
                 Err(_) => break false,
             }
         };

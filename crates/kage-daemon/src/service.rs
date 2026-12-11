@@ -254,8 +254,8 @@ impl Kage for Service {
         // same arguments; a repeat while the first is still running is told to wait (exit 5).
         // Revealing calls are never cached: the stored result would hold plaintext secrets and
         // a replay would skip the reveal audit.
-        let idem = (!r.idempotency_key.is_empty() && effect != Effect::Reads && !reveals)
-            .then(|| {
+        let idem =
+            (!r.idempotency_key.is_empty() && effect != Effect::Reads && !reveals).then(|| {
                 use sha2::Digest as _;
                 let hash = hex::encode(sha2::Sha256::digest(args.to_string().as_bytes()));
                 (format!("{}\0{}\0{}", s.id, r.idempotency_key, r.r#fn), hash)
@@ -626,7 +626,8 @@ impl Kage for Service {
                     .body_reader(&id, side, true)
                     .map_err(|e| call_status(crate::util::proxy_err(e)))
                     .and_then(|(reader, _)| {
-                        holds_any(reader, &pairs, limit).map_err(|e| Status::internal(e.to_string()))
+                        holds_any(reader, &pairs, limit)
+                            .map_err(|e| Status::internal(e.to_string()))
                     });
                 match hit {
                     Ok(false) => {}
