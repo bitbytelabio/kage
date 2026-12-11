@@ -52,6 +52,8 @@ pub struct ProbeResponse {
     pub status: i32,
     pub length: i64,
     pub body_hash: String,
+    /// The `Location` response header, empty when absent.
+    pub location: String,
 }
 
 impl Traffic {
@@ -301,17 +303,20 @@ impl Traffic {
         };
 
         let body_row = self.db.query_row(
-            "SELECT resp_body, resp_blob FROM exchange_bodies WHERE id=?",
+            "SELECT resp_body, resp_blob, resp_head FROM exchange_bodies WHERE id=?",
             params![match_id],
-            |r| Ok((row_bytes(r, 0)?, row_opt_string(r, 1)?)),
+            |r| Ok((row_bytes(r, 0)?, row_opt_string(r, 1)?, row_string(r, 2)?)),
         );
-        let Ok((resp, resp_blob)) = body_row else {
+        let Ok((resp, resp_blob, head)) = body_row else {
             return Ok(Some(ProbeResponse {
                 status,
                 length,
                 body_hash: String::new(),
+                location: String::new(),
             }));
         };
+        let (_, _, headers) = crate::export::har::parse_stored_response_head(&head);
+        let location = crate::export::har::find_header_value(&headers, "Location");
         if let Some(h) = resp_blob.filter(|s| !s.is_empty())
             && let Ok((mut f, _)) = self.blob(&h)
         {
@@ -327,12 +332,14 @@ impl Traffic {
                 status,
                 length,
                 body_hash: hex::encode(hasher.finalize()),
+                location,
             }));
         }
         Ok(Some(ProbeResponse {
             status,
             length,
             body_hash: sha256_hex(&resp),
+            location,
         }))
     }
 }
