@@ -366,6 +366,8 @@ pub struct Vault {
     db: Mutex<Connection>,
     dir: PathBuf,
     key: Mutex<Option<SealKey>>,
+    /// Bumped on every write that can change the mask table.
+    mask_gen: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Vault {
@@ -421,6 +423,7 @@ impl Vault {
             db: Mutex::new(conn),
             dir: dir.to_path_buf(),
             key: Mutex::new(None),
+            mask_gen: std::sync::atomic::AtomicU64::new(0),
         };
         if let Some(k) = v.find_key()? {
             *v.key.lock().unwrap_or_else(|e| e.into_inner()) = Some(k);
@@ -611,7 +614,18 @@ impl Vault {
             c.execute(&format!("DELETE FROM {t} WHERE account_id=?"), params![id])?;
         }
         c.execute("DELETE FROM accounts WHERE id=?", params![id])?;
+        self.bump();
         Ok(())
+    }
+
+    /// Changes whenever a secret value may have changed (callers cache [`Self::mask_table`]).
+    pub fn mask_generation(&self) -> u64 {
+        self.mask_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn bump(&self) {
+        self.mask_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     // ---- secrets ----
@@ -659,6 +673,7 @@ impl Vault {
              ON CONFLICT(account_id,kind,label) DO UPDATE SET value=excluded.value, meta=excluded.meta, updated=excluded.updated",
             params![aid, kind, label, stored, meta.to_string(), t, t],
         )?;
+        self.bump();
         Ok(())
     }
 
@@ -822,6 +837,7 @@ impl Vault {
         {
             return Err(VaultError::NotFound(format!("secret {label}")));
         }
+        self.bump();
         Ok(())
     }
 
@@ -877,6 +893,7 @@ impl Vault {
             .ok_or_else(|| VaultError::NotFound(format!("unused recovery code of {account}")))?;
         let value = self.get(sealed, "secrets.value", &stored)?;
         tx.commit()?;
+        self.bump();
         Ok(String::from_utf8_lossy(&value).into_owned())
     }
 
@@ -1400,6 +1417,7 @@ impl Vault {
         }
         drop(key);
         tx.commit()?;
+        self.bump();
         Ok(())
     }
 }
@@ -1408,6 +1426,19 @@ impl Vault {
 mod tests {
     use super::*;
     use crate::seal::is_sealed;
+
+    #[test]
+    fn mask_generation_bumps_on_secret_writes() {
+        let (d, v) = vault("maskgen");
+        let g0 = v.mask_generation();
+        v.secret_set(None, "token", "t1", b"abcdefgh", &json!({}))
+            .unwrap();
+        assert!(v.mask_generation() > g0);
+        let g1 = v.mask_generation();
+        v.secret_rm(None, "t1").unwrap();
+        assert!(v.mask_generation() > g1);
+        let _ = fs::remove_dir_all(d);
+    }
 
     fn vault(name: &str) -> (PathBuf, Vault) {
         let d = std::env::temp_dir().join(format!("kage-vault-{name}-{}", std::process::id()));

@@ -427,6 +427,20 @@ fn trust_mode(run: &Running) -> &'static str {
 }
 
 /// A running profile, for reads (never starts one).
+/// Redacts the stored values of a `browser.storage` result (`{local: {k: v}, session: {k: v}}`);
+/// keys stay.
+fn redact_leaves(v: &mut Value) {
+    for area in ["local", "session"] {
+        if let Some(m) = v.get_mut(area).and_then(Value::as_object_mut) {
+            for val in m.values_mut() {
+                if let Some(s) = val.as_str() {
+                    *val = json!(kage_view::redact_value(s));
+                }
+            }
+        }
+    }
+}
+
 fn need_running(cx: &Cx, a: &Args<'_>) -> Result<(String, Arc<Running>), CallError> {
     let name = a.req_str("name")?;
     let r = running(&cx.d, &name).ok_or_else(|| {
@@ -680,13 +694,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.cookies", Effect::Reads)
-            .doc("The running profile's cookies (all origins, or of a domain).")
+            .doc("The running profile's cookies (all origins, or of a domain); values redacted unless reveal (audited).")
             .arg("name", "string", "profile name")
             .returns("map")
-            .opts(&[("domain", "string", "only cookies of this domain (suffix)")]),
+            .opts(&[("domain", "string", "only cookies of this domain (suffix)"), ("reveal", "bool", "show cookie values (audited)")])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("browser.cookies", &v);
-            let (_, r) = need_running(&cx, &a)?;
+            let reveal = a.bool("reveal")?;
+            let (name, r) = need_running(&cx, &a)?;
             let mut all = r.cookies().await.map_err(browser_err)?;
             if let (Some(dom), Some(arr)) = (a.str("domain"), all.as_array_mut()) {
                 let dom = dom.trim_start_matches('.').to_ascii_lowercase();
@@ -697,6 +713,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                             .ends_with(&dom)
                     })
                 });
+            }
+            if !cx.exec {
+                if reveal {
+                    super::vault::audit_reveal(&cx, &format!("browser:{name}/cookies"));
+                } else if let Some(arr) = all.as_array_mut() {
+                    for c in arr {
+                        if let Some(v) = c["value"].as_str() {
+                            c["value"] = json!(kage_view::redact_value(v));
+                        }
+                    }
+                }
             }
             Ok(json!({"items": all}))
         },
@@ -719,14 +746,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.storage", Effect::Reads)
-            .doc("localStorage and sessionStorage of an origin in the profile's page.")
+            .doc("localStorage and sessionStorage of an origin in the profile's page: {local, session}; values redacted unless reveal (audited).")
             .arg("name", "string", "profile name")
             .arg("origin", "string", "https://… origin")
-            .returns("map"),
+            .returns("map")
+            .opts(&[("reveal", "bool", "show stored values (audited)")])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("browser.storage", &v);
-            let (_, r) = need_running(&cx, &a)?;
-            r.storage(&a.req_str("origin")?).await.map_err(browser_err)
+            let reveal = a.bool("reveal")?;
+            let (name, r) = need_running(&cx, &a)?;
+            let origin = a.req_str("origin")?;
+            let mut v = r.storage(&origin).await.map_err(browser_err)?;
+            if !cx.exec {
+                if reveal {
+                    super::vault::audit_reveal(&cx, &format!("browser:{name}/storage/{origin}"));
+                } else {
+                    redact_leaves(&mut v);
+                }
+            }
+            Ok(v)
         },
     );
     r.register(

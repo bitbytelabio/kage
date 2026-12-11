@@ -90,8 +90,16 @@ const META_COLS: &str =
 const SYNC_BATCH: i64 = 5000;
 /// Hosts named in a page's `hidden_hosts`.
 const HIDDEN_HOSTS: i64 = 5;
-/// Most decoded bytes one read returns.
-const MAX_DECODED_TOTAL: u64 = 512 << 20;
+/// Most decoded bytes one read returns, and the furthest offset a read starts at.
+pub const MAX_DECODED_TOTAL: u64 = 512 << 20;
+
+/// `(offset, len)` clamped to [`MAX_DECODED_TOTAL`]; `len == 0` means to the cap.
+#[must_use]
+pub fn clamp_range(offset: u64, len: u64) -> (u64, u64) {
+    let offset = offset.min(MAX_DECODED_TOTAL);
+    let room = MAX_DECODED_TOTAL - offset;
+    (offset, if len == 0 { room } else { len.min(room) })
+}
 /// Decoded bytes past a read drained to measure the body; past this the total is a lower bound.
 const MAX_DECODED_MEASURE: u64 = 16 << 20;
 
@@ -571,6 +579,7 @@ impl Traffic {
         offset: u64,
         len: u64,
     ) -> Result<BodyRead> {
+        let (offset, want) = clamp_range(offset, len);
         let (mut reader, meta) = self.body_reader(id, side, decode)?;
         let BodyRead {
             decoded,
@@ -579,9 +588,20 @@ impl Traffic {
             content_encoding,
             ..
         } = meta;
+        if want == 0 {
+            return Ok(BodyRead {
+                data: Vec::new(),
+                offset,
+                total: if decoded { offset } else { stored },
+                total_exact: !decoded,
+                decoded,
+                content_type,
+                content_encoding,
+                binary: false,
+            });
+        }
         io::copy(&mut reader.by_ref().take(offset), &mut io::sink())?;
         let mut data = Vec::new();
-        let want = if len == 0 { MAX_DECODED_TOTAL } else { len };
         reader
             .by_ref()
             .take(want)
@@ -966,4 +986,17 @@ pub(crate) fn ensure_issue_columns(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_DECODED_TOTAL, clamp_range};
+
+    #[test]
+    fn clamp_range_caps_offset_and_len() {
+        assert_eq!(clamp_range(0, 0), (0, MAX_DECODED_TOTAL));
+        assert_eq!(clamp_range(u64::MAX, 5), (MAX_DECODED_TOTAL, 0));
+        assert_eq!(clamp_range(10, u64::MAX), (10, MAX_DECODED_TOTAL - 10));
+        assert_eq!(clamp_range(3, 4), (3, 4));
+    }
 }

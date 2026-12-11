@@ -197,13 +197,6 @@ impl Kage for Service {
         let s = self.d.session_for(&r.session).map_err(|e| e.to_status())?;
         self.d.sessions.touch(&s);
         let (desc, _) = self.d.registry().handler(&r.r#fn).map_err(call_status)?;
-        if s.ro && desc.effect != Effect::Reads {
-            return Err(call_status(CallError::new(
-                "read_only",
-                format!("{} {} in a read-only session", r.r#fn, desc.effect.as_str()),
-                exit::DAEMON,
-            )));
-        }
         let args: Value = if r.args_json.trim().is_empty() {
             json!({})
         } else {
@@ -214,6 +207,14 @@ impl Kage for Service {
         if !args.is_object() {
             return Err(call_status(CallError::usage(
                 "arguments must be a JSON object",
+            )));
+        }
+        let effect = desc.effect_of(&args);
+        if s.ro && effect != Effect::Reads {
+            return Err(call_status(CallError::new(
+                "read_only",
+                format!("{} {} in a read-only session", r.r#fn, effect.as_str()),
+                exit::DAEMON,
             )));
         }
         // `flag` fails closed: any spelling a handler might read as true counts as a reveal.
@@ -232,11 +233,26 @@ impl Kage for Service {
                 exit::DAEMON,
             )));
         }
+        if reveals && s.setting("vault.reveal").as_deref() == Some("never") {
+            return Err(call_status(
+                CallError::new(
+                    "reveal_denied",
+                    format!(
+                        "{} reveals vault values: this session set vault.reveal=never",
+                        r.r#fn
+                    ),
+                    exit::DAEMON,
+                )
+                .with_hint(
+                    "clear it with `kage session set vault.reveal=` to allow audited per-call reveals",
+                ),
+            ));
+        }
         // Idempotent retries: the first result of (session, key, fn) answers a repeat with the
         // same arguments; a repeat while the first is still running is told to wait (exit 5).
         // Revealing calls are never cached: the stored result would hold plaintext secrets and
         // a replay would skip the reveal audit.
-        let idem = (!r.idempotency_key.is_empty() && desc.effect != Effect::Reads && !reveals)
+        let idem = (!r.idempotency_key.is_empty() && effect != Effect::Reads && !reveals)
             .then(|| {
                 use sha2::Digest as _;
                 let hash = hex::encode(sha2::Sha256::digest(args.to_string().as_bytes()));
@@ -550,6 +566,7 @@ impl Kage for Service {
             (0, 0, Some(range)) => range,
             (o, l, _) => (o, l),
         };
+        let (offset, len) = kage_proxy::clamp_range(offset, len);
         let s = self.d.session_for(&r.session).map_err(|e| e.to_status())?;
         self.d.sessions.touch(&s);
         // Raw bytes cannot be masked without changing them: unless the session reveals, a body
@@ -592,12 +609,19 @@ impl Kage for Service {
             use std::io::Read;
             if guard {
                 let pairs = d.mask_pairs(&s);
+                // Only bytes that could be streamed, plus the longest needle's overlap.
+                let needle = pairs
+                    .iter()
+                    .map(|p| crate::daemon::json_escaped(&p.0).map_or(p.0.len(), |e| e.len()))
+                    .max()
+                    .unwrap_or(0) as u64;
+                let limit = offset.saturating_add(len).saturating_add(needle);
                 let hit = d
                     .traffic
                     .body_reader(&id, side, true)
                     .map_err(|e| call_status(crate::util::proxy_err(e)))
                     .and_then(|(reader, _)| {
-                        holds_any(reader, &pairs).map_err(|e| Status::internal(e.to_string()))
+                        holds_any(reader, &pairs, limit).map_err(|e| Status::internal(e.to_string()))
                     });
                 match hit {
                     Ok(false) => {}
@@ -631,7 +655,7 @@ impl Kage for Service {
                 let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
                 return;
             }
-            let mut remaining = if len == 0 { u64::MAX } else { len };
+            let mut remaining = len;
             let mut pos = offset;
             let total = if meta.decoded { 0 } else { meta.total };
             let mut buf = vec![0u8; MAX_CHUNK];
@@ -698,14 +722,24 @@ impl Kage for Service {
 
 /// Whether the stream contains any plaintext of `pairs`, read in chunks with an overlap so a
 /// value split across chunks is still found.
-fn holds_any(mut r: impl std::io::Read, pairs: &[(String, String)]) -> std::io::Result<bool> {
-    let Some(max) = pairs.iter().map(|p| p.0.len()).max() else {
+fn holds_any(
+    r: impl std::io::Read,
+    pairs: &[(String, String)],
+    limit: u64,
+) -> std::io::Result<bool> {
+    let needles: Vec<String> = pairs
+        .iter()
+        .flat_map(|p| std::iter::once(p.0.clone()).chain(crate::daemon::json_escaped(&p.0)))
+        .collect();
+    let Some(max) = needles.iter().map(String::len).max() else {
         return Ok(false);
     };
-    let finders: Vec<memchr::memmem::Finder<'_>> = pairs
+    let finders: Vec<memchr::memmem::Finder<'_>> = needles
         .iter()
-        .map(|p| memchr::memmem::Finder::new(p.0.as_bytes()))
+        .map(|n| memchr::memmem::Finder::new(n.as_bytes()))
         .collect();
+    use std::io::Read as _;
+    let mut r = r.take(limit);
     let mut chunk = vec![0u8; MAX_CHUNK];
     let mut window = Vec::with_capacity(MAX_CHUNK + max);
     loop {
@@ -743,5 +777,17 @@ impl Drop for InflightGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::holds_any;
+
+    #[test]
+    fn holds_any_finds_escaped_and_respects_limit() {
+        let pairs = vec![("p\"w1234".to_owned(), "m".to_owned())];
+        assert!(holds_any(&br#"{"a":"p\"w1234"}"#[..], &pairs, 1 << 20).expect("read"));
+        assert!(!holds_any(&b"xxxxxxxxxxp\"w1234"[..], &pairs, 5).expect("read"));
     }
 }

@@ -261,11 +261,13 @@ fn call_summary(func: &str, args: &Value) -> String {
     ))
 }
 
-fn effect_of(func: &str) -> Option<Effect> {
+/// The effect of calling `func` with `args` (raised by options like `reveal`); `None` for a
+/// function this build does not know.
+fn effect_of(func: &str, args: &Value) -> Option<Effect> {
     kage_daemon::functions()
         .iter()
         .find(|d| d.name == func)
-        .map(|d| d.effect)
+        .map(|d| d.effect_of(args))
 }
 
 /// A typed tool's call: the session it runs as, the function's arguments (without `session`
@@ -291,7 +293,7 @@ fn typed_call(sh: &Inner, d: &FnDesc, a: &Value) -> (String, Value, Option<Strin
 fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect)> {
     if let Some(d) = sh.typed.get(name) {
         let (_, args, _) = typed_call(sh, d, a);
-        return Some((call_summary(&d.name, &args), d.effect));
+        return Some((call_summary(&d.name, &args), d.effect_of(&args)));
     }
     match name {
         "call" => {
@@ -304,7 +306,7 @@ fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect)> {
             // A function this build does not know (a newer daemon) counts as sending.
             Some((
                 call_summary(func, &args),
-                effect_of(func).unwrap_or(Effect::Sends),
+                effect_of(func, &args).unwrap_or(Effect::Sends),
             ))
         }
         // A script may do anything its session may: it counts as sending.

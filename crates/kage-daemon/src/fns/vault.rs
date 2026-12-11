@@ -43,7 +43,7 @@ fn secret_value(cx: &Cx, kind: &str, reference: &str, value: &[u8], reveal: bool
 }
 
 /// Records a reveal (audit row + `vault-reveal` event).
-fn audit_reveal(cx: &Cx, object: &str) {
+pub(crate) fn audit_reveal(cx: &Cx, object: &str) {
     let _ = cx.d.vault.audit(&cx.s.id, "reveal", object, true);
     cx.d.events.emit(
         "vault-reveal",
@@ -629,7 +629,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("A secret: a Secret in scripts (usable without revealing), masked from Call unless `reveal` (audited).")
             .arg("label", "string", "label")
             .returns("any")
-            .opts(&[("account", "string", "account name"), ("reveal", "bool", "show the value (audited)")]),
+            .opts(&[("account", "string", "account name"), ("reveal", "bool", "show the value (audited)")])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("secret.get", &v);

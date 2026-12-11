@@ -21,7 +21,7 @@ pub(crate) const SETTINGS: &[(&str, &str)] = &[
     ),
     (
         "vault.reveal",
-        "`never` (default) or `always`: vault values unmasked in output",
+        "`never` refuses reveal calls, `always` unmasks all output; empty (default) masks output and allows audited per-call reveal",
     ),
     (
         "captcha.max_solves",

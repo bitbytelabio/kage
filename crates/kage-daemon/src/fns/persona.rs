@@ -368,18 +368,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("One persona (values redacted unless reveal).")
             .arg("key", "string", "persona name")
             .returns("map")
-            .opts(&[("reveal", "bool", "show values")]),
+            .opts(&[("reveal", "bool", "show values")])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("persona.show", &v);
             let key = a.req_str("key")?;
             if cx.d.traffic.sessions().snapshot(&key).is_none() {
                 return Err(CallError::not_found(format!("persona {key}")));
             }
-            Ok(summary(
-                &cx.d,
-                &key,
-                a.bool("reveal")? || cx.s.reveal_always(),
-            ))
+            let reveal = a.bool("reveal")?;
+            if reveal && !cx.exec {
+                super::vault::audit_reveal(&cx, &format!("persona:{key}"));
+            }
+            Ok(summary(&cx.d, &key, reveal || cx.s.reveal_always()))
         },
     );
     r.register(

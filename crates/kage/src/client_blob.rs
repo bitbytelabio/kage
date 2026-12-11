@@ -4,9 +4,6 @@ use std::io::{self, Read};
 
 use kage_rpc::v1::BlobRef;
 
-/// Cap on a whole-body (`len == 0`) local decode, so a decompression bomb cannot exhaust memory.
-const MAX_LOCAL_DECODED: u64 = 512 << 20;
-
 /// Reads the plaintext range a `BlobRef` names, undoing its content encoding when set.
 pub(crate) fn read_local(r: &BlobRef) -> io::Result<Vec<u8>> {
     let f = std::fs::File::open(&r.path)?;
@@ -19,15 +16,22 @@ pub(crate) fn read_local(r: &BlobRef) -> io::Result<Vec<u8>> {
         Ok(decoded) => decoded,
         Err(plain) => plain,
     };
+    if r.offset > kage_proxy::MAX_DECODED_TOTAL {
+        return Err(io::Error::other("offset exceeds 512 MiB"));
+    }
+    let (_, len) = kage_proxy::clamp_range(r.offset, r.len);
     io::copy(&mut reader.by_ref().take(r.offset), &mut io::sink())?;
     let mut out = Vec::new();
+    // A decompression bomb cannot exhaust memory: at most 512 MiB decode.
     if r.len == 0 {
-        reader.take(MAX_LOCAL_DECODED + 1).read_to_end(&mut out)?;
-        if out.len() as u64 > MAX_LOCAL_DECODED {
+        reader
+            .take(kage_proxy::MAX_DECODED_TOTAL + 1)
+            .read_to_end(&mut out)?;
+        if out.len() as u64 > kage_proxy::MAX_DECODED_TOTAL {
             return Err(io::Error::other("decoded body exceeds 512 MiB"));
         }
     } else {
-        reader.take(r.len).read_to_end(&mut out)?;
+        reader.take(len).read_to_end(&mut out)?;
     }
     Ok(out)
 }

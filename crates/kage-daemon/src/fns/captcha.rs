@@ -281,7 +281,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("captcha.usage", Effect::Reads)
             .doc("Captcha usage: solves, failures and reports per session and in total, today's count against the cap, and (with `balance`) the 2Captcha balance.")
             .returns("map")
-            .opts(&[("balance", "bool", "ask 2Captcha for the balance")]),
+            .opts(&[("balance", "bool", "ask 2Captcha for the balance")])
+            .escalates("balance", Effect::Sends),
         |cx: Cx, v| async move {
             let a = Args::new("captcha.usage", &v);
             let rows: Vec<Value> = {

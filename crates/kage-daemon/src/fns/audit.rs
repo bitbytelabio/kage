@@ -34,7 +34,8 @@ const KEEP: i64 = 100_000;
 pub(crate) fn observer() -> CallObserver<Cx> {
     std::sync::Arc::new(
         |cx: &Cx, desc: &FnDesc, args: &Value, res: &Result<Value, CallError>, took| {
-            if desc.effect == Effect::Reads {
+            let effect = desc.effect_of(args);
+            if effect == Effect::Reads {
                 return;
             }
             let mut h = Sha256::new();
@@ -53,7 +54,7 @@ pub(crate) fn observer() -> CallObserver<Cx> {
                 now(),
                 cx.s.id,
                 desc.name,
-                desc.effect.as_str(),
+                effect.as_str(),
                 DIRECT.try_with(|_| ()).is_err(),
                 hash,
                 res.is_ok(),
@@ -75,7 +76,7 @@ pub(crate) fn observer() -> CallObserver<Cx> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("audit.ls", Effect::Reads)
-            .doc("The call audit log, newest first: every call that mutates or sends (from the CLI, MCP or a script), with session, effect, exec (from a script), args (a keyed hash of the argument JSON: equal calls of one daemon run hash equal), ok, error code and ms. Reads are not logged.")
+            .doc("The call audit log, newest first: every call that mutates or sends (from the CLI, MCP or a script), with session, effect, exec (from a script), args (a keyed hash of the argument JSON: equal calls of one daemon run hash equal), ok, error code and ms. Reads are not logged; a call raised by an option (reveal, balance) is logged with its raised effect.")
             .returns("map")
             .opts(&[
                 ("session", "string", "session id, or all (default: this session)"),

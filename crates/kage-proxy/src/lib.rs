@@ -104,7 +104,9 @@ pub use store::{
     SiteMapNode, SiteMapQuery, StoredEvent, Traffic, TrafficOptions, severity_rank,
     validate_proxy_url,
 };
-pub use store::{MAX_BLOB_READ, clip_bytes, is_binary_body, truncate_utf8};
+pub use store::{
+    MAX_BLOB_READ, MAX_DECODED_TOTAL, clamp_range, clip_bytes, is_binary_body, truncate_utf8,
+};
 pub use ws_live::{LiveWebSocket, WsSendError};
 pub use ws_replay::{
     DEFAULT_WS_IDLE_MS, MAX_WS_IDLE_MS, MAX_WS_REPLAY_MESSAGES, MAX_WS_REPLAY_RECEIVED,

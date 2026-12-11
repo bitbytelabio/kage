@@ -559,7 +559,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("plain", "bool", "show the binary summary instead of a decoded grpc/protobuf/msgpack view"),
                 ("proto", "path", "FileDescriptorSet (protoc --descriptor_set_out) for typed protobuf/grpc decode"),
                 ("message", "string", "fully-qualified message name for protobuf bodies (with proto)"),
-            ]),
+            ])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.show", &v);
@@ -600,7 +601,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 };
                 for side in sides {
                     let (off, len) = match (range, &grep) {
-                        (Some(r), _) => r,
+                        (Some(r), _) => (r.0, r.1.min(GREP_BODY)),
                         (None, Some(_)) => (0, GREP_BODY),
                         (None, None) => (0, max as u64),
                     };
@@ -650,6 +651,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         BodySide::Resp => view.resp = Some(pv),
                     }
                 }
+                let reveal = a.bool("reveal")?;
                 let headers = match a.str("headers").as_deref() {
                     None | Some("all") => HeadersMode::All,
                     Some("key") => HeadersMode::Key,
@@ -661,8 +663,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     grep,
                     context: usize::try_from(a.i64_or("context", 2)?.clamp(0, 50)).unwrap_or(2),
                     headers,
-                    reveal: a.bool("reveal")?,
+                    reveal,
                 };
+                if reveal && !cx.exec {
+                    super::vault::audit_reveal(&cx, &Handle::exchange(&h.id));
+                }
                 Ok(json!({"text": masked(&cx, render_exchange(&view, &opts))}))
             })
         },
@@ -670,7 +675,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.message", Effect::Reads)
-            .doc("One side of an exchange for scripts: head, headers [[name, value]], status, decoded body (≤ 1 MiB), body_total. Unredacted.")
+            .doc("One side of an exchange for scripts: head, headers [[name, value]], status, decoded body (≤ 1 MiB), body_total. Unredacted in scripts; credential headers redacted when called directly (CLI/MCP).")
             .arg("id", "string", "exchange id or handle")
             .opt_arg("part", "string", "req or resp (default resp)")
             .returns("Message"),
@@ -680,18 +685,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let h = ex_id(&a, "id")?;
                 let side = side_of(&a, &h)?;
                 let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
-                let head = match side {
-                    BodySide::Req => parts.req_head,
-                    BodySide::Resp => parts.resp_head,
-                };
+                let head = message_head(
+                    match side {
+                        BodySide::Req => parts.req_head,
+                        BodySide::Resp => parts.resp_head,
+                    },
+                    cx.exec,
+                );
                 let body = cx.d.traffic.read_body(&h.id, side, true, 0, MESSAGE_BODY).map_err(proxy_err)?;
+                let text = String::from_utf8_lossy(&body.data).into_owned();
                 Ok(json!({
                     "id": h.id,
                     "part": if side == BodySide::Req { "req" } else { "resp" },
                     "status": if side == BodySide::Resp { status_of(&head) } else { 0 },
                     "headers": headers_of(&head),
                     "head": head,
-                    "body": String::from_utf8_lossy(&body.data),
+                    "body": if cx.exec { text } else { masked(&cx, text) },
                     "body_total": body.total,
                     "truncated": (body.data.len() as u64) < body.total,
                     "binary": body.binary,
@@ -702,7 +711,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.request", Effect::Reads)
-            .doc("An exchange's request as an editable Request {method, url, headers, body, parent} (Host is taken from the URL when sent).")
+            .doc("An exchange's request as an editable Request {method, url, headers, body, parent} (Host is taken from the URL when sent). Unredacted in scripts; credential headers redacted when called directly (CLI/MCP).")
             .arg("id", "string", "exchange id or handle")
             .returns("Request"),
         |cx: Cx, v| {
@@ -710,7 +719,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("history.request", &v);
                 let h = ex_id(&a, "id")?;
                 let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
-                let headers: Vec<Value> = headers_of(&parts.req_head)
+                let headers: Vec<Value> = headers_of(&message_head(parts.req_head.clone(), cx.exec))
                     .into_iter()
                     .filter(|h| !h[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case("host")))
                     .collect();
@@ -745,7 +754,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     Some(r) => parse_range(&r).ok_or_else(|| CallError::usage("range must be A:B"))?,
                     None => h.range.unwrap_or((0, MESSAGE_BODY)),
                 };
-                let b = cx.d.traffic.read_body(&h.id, side, !a.bool("raw")?, off, if len == 0 { MESSAGE_BODY } else { len }).map_err(proxy_err)?;
+                let b = cx.d.traffic.read_body(&h.id, side, !a.bool("raw")?, off, if len == 0 { MESSAGE_BODY } else { len.min(GREP_BODY) }).map_err(proxy_err)?;
                 Ok(json!({"data": masked(&cx, String::from_utf8_lossy(&b.data).into_owned()), "offset": b.offset, "total": b.total, "binary": b.binary}))
             })
         },
@@ -916,6 +925,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
 }
 
+/// A recorded head as a direct (CLI/MCP) call sees it: credential headers redacted; scripts
+/// (`exec`) get it as recorded.
+fn message_head(head: String, exec: bool) -> String {
+    if exec { head } else { kage_view::redact_head(&head) }
+}
+
 /// Vault values this session sent, masked unless the session reveals them (`vault.reveal=always`).
 fn masked(cx: &Cx, text: String) -> String {
     if cx.s.reveal_always() {
@@ -928,6 +943,15 @@ fn masked(cx: &Cx, text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_message_head_is_redacted() {
+        let head = "HTTP/1.1 200\nSet-Cookie: sid=AbC123secretvalue\nX-A: 1".to_owned();
+        let out = message_head(head.clone(), false);
+        assert!(!out.contains("secretvalue"), "{out}");
+        assert_eq!(headers_of(&out)[1], json!(["X-A", "1"]));
+        assert_eq!(message_head(head.clone(), true), head);
+    }
 
     #[test]
     fn snippets_find_the_match_when_lowercasing_changes_lengths() {

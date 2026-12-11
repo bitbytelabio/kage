@@ -10,7 +10,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 /// What calling a function does; read-only sessions (project links) may only run `Reads`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Ordered weakest first: `Reads < Mutates < Sends`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effect {
     Reads,
@@ -57,6 +58,9 @@ pub struct FnDesc {
     pub destructive: bool,
     /// Repeating the call with the same arguments has no further effect (MCP `idempotentHint`).
     pub idempotent: bool,
+    /// Options that, when set ([`Args::flag`], fails closed), raise the call's effect.
+    #[serde(skip)]
+    pub escalations: Vec<(&'static str, Effect)>,
 }
 
 impl FnDesc {
@@ -71,7 +75,25 @@ impl FnDesc {
             effect,
             options: Vec::new(),
             destructive: false,
+            escalations: Vec::new(),
         }
+    }
+
+    /// Raises the call's effect to `effect` when option `opt` is set.
+    #[must_use]
+    pub fn escalates(mut self, opt: &'static str, effect: Effect) -> Self {
+        self.escalations.push((opt, effect));
+        self
+    }
+
+    /// The effect of one call: the declared one, raised by every set escalating option.
+    pub fn effect_of(&self, args: &Value) -> Effect {
+        let a = Args::new(&self.name, args);
+        self.escalations
+            .iter()
+            .filter(|(k, _)| a.flag(k))
+            .map(|(_, e)| *e)
+            .fold(self.effect, Effect::max)
     }
 
     /// Marks the function as deleting or overwriting state.
@@ -637,6 +659,22 @@ impl<'a> Args<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn effect_of_raises_on_set_options() {
+        let d = FnDesc::new("x", Effect::Reads)
+            .opts(&[("reveal", "bool", ""), ("balance", "bool", "")])
+            .escalates("reveal", Effect::Mutates)
+            .escalates("balance", Effect::Sends);
+        assert_eq!(d.effect_of(&json!({})), Effect::Reads);
+        assert_eq!(d.effect_of(&json!({"reveal": false})), Effect::Reads);
+        assert_eq!(d.effect_of(&json!({"reveal": true})), Effect::Mutates);
+        assert_eq!(d.effect_of(&json!({"reveal": "bogus"})), Effect::Mutates);
+        assert_eq!(
+            d.effect_of(&json!({"reveal": true, "balance": 1})),
+            Effect::Sends
+        );
+    }
 
     fn reg() -> Registry<()> {
         let mut r = Registry::new();

@@ -52,7 +52,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("session.set", Effect::Mutates)
             .idempotent()
-            .doc("Sets a session setting: scope (in|all), vault.reveal (never|always), captcha.max_solves, budget.requests, browser.max_running. An empty value clears it.")
+            .doc("Sets a session setting: scope (in|all), vault.reveal (never refuses reveal calls, always unmasks all output; empty, the default, masks output and allows audited per-call reveal), captcha.max_solves, budget.requests, browser.max_running. An empty value clears it.")
             .arg("key", "string", "setting name")
             .arg("value", "string", "new value; empty clears")
             .returns("map")

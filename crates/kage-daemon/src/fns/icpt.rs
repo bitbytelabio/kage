@@ -397,7 +397,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("A held item as raw HTTP (or a WebSocket message) in an untrusted fence (credentials redacted unless reveal).")
             .arg("id", "string", "item id or kage://ic/ handle")
             .returns("map")
-            .opts(&[("reveal", "bool", "show credential headers")]),
+            .opts(&[("reveal", "bool", "show credential headers")])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("icpt.show", &v);
             let i = find(&cx, &a)?;
@@ -411,6 +412,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }
             if !a.bool("reveal")? {
                 head = redact_head(&head);
+            } else if !cx.exec {
+                super::vault::audit_reveal(&cx, &Handle::new(Kind::Intercept, i.id.to_string()).to_string());
             }
             let body: String = if i.body_base64 { format!("[base64 body, {} chars]", i.body.len()) } else { i.body.chars().take(8192).collect() };
             let kind = match i.phase {

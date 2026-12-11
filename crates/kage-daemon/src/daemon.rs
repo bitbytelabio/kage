@@ -133,8 +133,9 @@ pub struct Daemon {
         std::sync::Mutex<std::collections::HashMap<String, crate::fns::browser_login::Recording>>,
     /// The bound `--control-tcp` address.
     pub(crate) control: std::sync::Mutex<Option<std::net::SocketAddr>>,
-    /// Vault values to mask in outputs, refreshed every 2 s.
-    pub(crate) masks: std::sync::Mutex<(std::time::Instant, MaskTable)>,
+    /// Vault values to mask in outputs: (vault mask generation, loaded at, table); reloaded on
+    /// a vault write, and every 2 s for writes by another process.
+    pub(crate) masks: std::sync::Mutex<(u64, std::time::Instant, MaskTable)>,
     /// Idempotency keys of calls in flight (`session\0key\0fn`).
     pub(crate) idem_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
 }
@@ -188,16 +189,20 @@ pub(crate) fn mask_text(text: &str, pairs: &[(String, String)]) -> String {
         if out.contains(plain.as_str()) {
             out = out.replace(plain.as_str(), masked);
         }
-        let escaped = serde_json::to_string(plain).unwrap_or_default();
-        let escaped = escaped
-            .strip_prefix('"')
-            .and_then(|e| e.strip_suffix('"'))
-            .unwrap_or_default();
-        if !escaped.is_empty() && escaped != plain && out.contains(escaped) {
-            out = out.replace(escaped, masked);
+        if let Some(escaped) = json_escaped(plain)
+            && out.contains(escaped.as_str())
+        {
+            out = out.replace(escaped.as_str(), masked);
         }
     }
     out
+}
+
+/// The JSON-escaped form of `plain` (no quotes) when it differs from `plain`.
+pub(crate) fn json_escaped(plain: &str) -> Option<String> {
+    let escaped = serde_json::to_string(plain).ok()?;
+    let escaped = escaped.strip_prefix('"')?.strip_suffix('"')?;
+    (!escaped.is_empty() && escaped != plain).then(|| escaped.to_owned())
 }
 
 impl Daemon {
@@ -284,12 +289,14 @@ impl Daemon {
     pub(crate) fn mask_pairs(&self, s: &Session) -> Vec<(String, String)> {
         let table = {
             let mut g = self.masks.lock().unwrap_or_else(|e| e.into_inner());
-            if g.0.elapsed() > Duration::from_secs(2) {
+            let generation = self.vault.mask_generation();
+            if g.0 != generation || g.1.elapsed() > Duration::from_secs(2) {
                 // The vault is small; a short-lived cache keeps every output cheap.
-                g.1 = Arc::new(self.vault.mask_table(6).unwrap_or_default());
-                g.0 = std::time::Instant::now();
+                g.2 = Arc::new(self.vault.mask_table(6).unwrap_or_default());
+                g.0 = generation;
+                g.1 = std::time::Instant::now();
             }
-            Arc::clone(&g.1)
+            Arc::clone(&g.2)
         };
         let mut pairs: Vec<(String, String)> = table.iter().cloned().collect();
         pairs.extend(
@@ -620,6 +627,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         control: std::sync::Mutex::new(None),
         idem_inflight: std::sync::Mutex::default(),
         masks: std::sync::Mutex::new((
+            u64::MAX,
             std::time::Instant::now() - Duration::from_secs(60),
             Arc::new(Vec::new()),
         )),

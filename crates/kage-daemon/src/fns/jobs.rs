@@ -923,6 +923,12 @@ fn start_script(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, 
         let mut state = kage_script::engine::SessionState::default();
         let res = d.engine.exec(&mut state, cx2.clone(), &src, &opts, print);
         let prints = std::mem::take(&mut *prints.lock().unwrap_or_else(|e| e.into_inner()));
+        // The stored row outlives the session's reveal setting: always masked.
+        let pairs = d.mask_pairs(&cx2.s);
+        let masked = |mut v: Value| {
+            crate::daemon::mask_json(&mut v, &pairs);
+            v
+        };
         match res {
             Ok(v) => finish(
                 &d,
@@ -930,7 +936,7 @@ fn start_script(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, 
                 &cx2.s.id,
                 "done",
                 "",
-                json!({"value": v, "prints": prints}),
+                masked(json!({"value": v, "prints": prints})),
             ),
             Err(e) if e.exit == 8 => finish(
                 &d,
@@ -938,15 +944,15 @@ fn start_script(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, 
                 &cx2.s.id,
                 "cancelled",
                 "",
-                json!({"prints": prints}),
+                masked(json!({"prints": prints})),
             ),
             Err(e) => finish(
                 &d,
                 id,
                 &cx2.s.id,
                 "failed",
-                &e.message,
-                json!({"prints": prints, "hint": e.hint}),
+                &crate::daemon::mask_text(&e.message, &pairs),
+                masked(json!({"prints": prints, "hint": e.hint})),
             ),
         }
     });

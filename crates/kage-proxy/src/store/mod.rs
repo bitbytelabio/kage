@@ -22,6 +22,7 @@ pub(crate) use perms::{
 };
 pub(crate) use query::{BLOB_REF_RE, is_valid_blob_hash};
 pub use query::{REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL, REWRITE_FILTER_REWRITTEN};
+pub use agent::{MAX_DECODED_TOTAL, clamp_range};
 pub use schema::MAX_BLOB_READ;
 pub(crate) use schema::{
     AUTO_VACUUM_INCREMENTAL, BLOB_PREVIEW, MAX_INDEX_BODY, MAX_STREAM_BYTES, MAX_STREAM_MESSAGES,
