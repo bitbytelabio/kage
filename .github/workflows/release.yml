@@ -189,7 +189,11 @@ jobs:
           linux_x86=$(sha "kage-$VERSION-x86_64-unknown-linux-gnu.tar.gz")
           ssh_dir="$RUNNER_TEMP/tap-ssh"
           mkdir -m 700 "$ssh_dir"
-          (umask 077; printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > "$ssh_dir/key")
+          (umask 077; printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" | tr -d '\r' > "$ssh_dir/key")
+          if ! ssh-keygen -y -P '' -f "$ssh_dir/key" > /dev/null; then
+            echo "::error::HOMEBREW_TAP_DEPLOY_KEY is not an unencrypted OpenSSH private key (gh secret set HOMEBREW_TAP_DEPLOY_KEY < key)"
+            exit 1
+          fi
           echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
           git clone --depth 1 git@github.com:bitbytelabio/homebrew-tap.git "$RUNNER_TEMP/tap"
