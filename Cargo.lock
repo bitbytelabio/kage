@@ -3011,7 +3011,7 @@ dependencies = [
 
 [[package]]
 name = "kage"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3048,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "kage-api"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "kage-assist"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "mail-parser",
  "regex",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "kage-browser"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3114,7 +3114,7 @@ dependencies = [
 
 [[package]]
 name = "kage-daemon"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "kage-diff"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "regex",
  "serde",
@@ -3179,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "kage-engine"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3228,7 +3228,7 @@ dependencies = [
 
 [[package]]
 name = "kage-hook"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3272,14 +3272,14 @@ dependencies = [
 
 [[package]]
 name = "kage-http"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "loona-hpack",
 ]
 
 [[package]]
 name = "kage-intruder"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3315,7 +3315,7 @@ dependencies = [
 
 [[package]]
 name = "kage-oast"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -3341,7 +3341,7 @@ dependencies = [
 
 [[package]]
 name = "kage-proxy"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -3397,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "kage-quic"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -3422,7 +3422,7 @@ dependencies = [
 
 [[package]]
 name = "kage-rewrite"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3438,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "kage-rpc"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "hex",
  "hyper-util",
@@ -3457,7 +3457,7 @@ dependencies = [
 
 [[package]]
 name = "kage-scan"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "kage-hook",
  "regex",
@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "kage-scope"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3482,7 +3482,7 @@ dependencies = [
 
 [[package]]
 name = "kage-script"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "base64 0.23.1",
  "form_urlencoded",
@@ -3497,7 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "kage-session"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "cookie",
  "regex",
@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "kage-shardx"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3528,14 +3528,14 @@ dependencies = [
 
 [[package]]
 name = "kage-sys"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "nix 0.32.0",
 ]
 
 [[package]]
 name = "kage-vault"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "age",
  "aws-lc-rs",
@@ -3564,7 +3564,7 @@ dependencies = [
 
 [[package]]
 name = "kage-view"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "hex",
  "regex",
@@ -3576,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "kage-wire"
-version = "0.2.1"
+version = "3.0.0"
 dependencies = [
  "brotli-decompressor",
  "bytes",
