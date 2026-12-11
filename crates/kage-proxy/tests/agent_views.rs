@@ -227,3 +227,25 @@ fn events_persist_across_reopen() {
     tr.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn latest_probe_response_reports_location() {
+    let dir = tmp("location");
+    let tr = open(&dir);
+    tr.record_raw(RawExchange {
+        method: "GET".into(),
+        url: "https://r.t/login?x=1".into(),
+        status: 302,
+        response_headers: vec![("Location".into(), "https://r.t/next".into())],
+        ..RawExchange::default()
+    })
+    .unwrap();
+    let p = tr
+        .latest_probe_response("r.t", "/login", 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(p.status, 302);
+    assert_eq!(p.location, "https://r.t/next");
+    tr.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
