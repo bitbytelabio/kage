@@ -146,7 +146,13 @@ impl Kage for Service {
             .map_err(|e| RpcError::new("usage", e, exit::USAGE).to_status())?;
         if created {
             // A failed record leaves a missing row, which budget_spend refuses.
-            let _ = crate::fns::http::budget_record(&self.d, &s);
+            if let Err(e) = crate::fns::http::budget_record(&self.d, &s) {
+                tracing::warn!(
+                    "[kaged] session {} budget not recorded: {}",
+                    s.handle(),
+                    e.message
+                );
+            }
             self.d.events.emit(
                 "session",
                 &s.id,
@@ -620,7 +626,12 @@ impl Kage for Service {
                     .map(|p| crate::daemon::json_escaped(&p.0).map_or(p.0.len(), |e| e.len()))
                     .max()
                     .unwrap_or(0) as u64;
-                let limit = offset.saturating_add(len).saturating_add(needle);
+                // Raw (encoded) positions say nothing about decoded ones: scan it all then.
+                let limit = if r.decoded {
+                    offset.saturating_add(len).saturating_add(needle)
+                } else {
+                    u64::MAX
+                };
                 let hit = d
                     .traffic
                     .body_reader(&id, side, true)

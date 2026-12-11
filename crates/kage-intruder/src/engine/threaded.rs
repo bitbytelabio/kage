@@ -81,7 +81,7 @@ async fn run(core: Arc<EngineCore>) {
             // Never pipeline gated jobs: two jobs on the same worker cannot both wait at a gate.
             if !first_gated {
                 while batch.len() < core.cfg.read_freq.min(room) {
-                    match core.queue.try_next() {
+                    match core.try_next_slotted() {
                         Some(job) if job.gate.is_some() => {
                             held = Some(job);
                             break;

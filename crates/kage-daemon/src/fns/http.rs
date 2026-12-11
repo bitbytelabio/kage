@@ -12,7 +12,7 @@ use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use serde_json::{Map, Value, json};
 
 use super::blocking;
-use super::expand::{Probes, expand_text, oast_probes};
+use super::expand::{Probes, oast_probes};
 use super::history::ex_id;
 use crate::daemon::{Cx, Daemon};
 use crate::sessions::Session;
@@ -30,6 +30,9 @@ pub(crate) struct Draft {
     pub body: String,
     pub parent: String,
     pub raw: Option<String>,
+    /// Built from recorded (target-written) text: its vault placeholders are not filled in;
+    /// the caller's edits had theirs expanded when applied.
+    pub recorded: bool,
 }
 
 impl Draft {
@@ -74,6 +77,7 @@ impl Draft {
             body: s("body"),
             parent: s("parent"),
             raw: v.get("raw").and_then(Value::as_str).map(str::to_owned),
+            recorded: false,
         }
     }
 
@@ -152,6 +156,7 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
             body: String::from_utf8_lossy(&body.data).into_owned(),
             parent: h.id,
             raw: None,
+            recorded: true,
         }
     } else {
         Draft {
@@ -162,13 +167,28 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
             ..Draft::default()
         }
     };
+    // On a recorded request only the caller's edits may name vault values: expanded here.
+    let recorded = d.recorded;
+    let mine = |t: String| -> Result<String, CallError> {
+        if !recorded {
+            return Ok(t);
+        }
+        let e = super::expand::expand_kinds(
+            cx,
+            &t,
+            &super::expand::Probes::default(),
+            super::expand::Kinds::VaultOnly,
+        )?;
+        cx.s.remember_secrets(&e.secrets);
+        Ok(e.text)
+    };
     if let Some(m) = a.str("method") {
         d.method = m.to_uppercase();
     }
     if let Some(u) = a.str("url") {
-        d.url = u;
+        d.url = mine(u)?;
     }
-    if let Some(p) = a.str("path") {
+    if let Some(p) = a.str("path").map(mine).transpose()? {
         let mut u = url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("url: {e}")))?;
         match p.split_once('?') {
             Some((path, q)) => {
@@ -180,16 +200,16 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
         d.url = u.to_string();
     }
     for (k, v) in header_list(a, "set_header") {
-        d.set_header(&k, &v);
+        d.set_header(&k, &mine(v)?);
     }
     for k in a.strings("del_header") {
         d.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&k));
     }
     if let Some(b) = a.get("body") {
-        d.body = b.as_str().map_or_else(|| b.to_string(), str::to_owned);
+        d.body = mine(b.as_str().map_or_else(|| b.to_string(), str::to_owned))?;
     }
     if let Some(r) = a.str("raw") {
-        d.raw = Some(r);
+        d.raw = Some(mine(r)?);
     }
     if d.url.is_empty() {
         return Err(CallError::usage("the request has no URL"));
@@ -433,8 +453,13 @@ pub(crate) async fn send_draft(
     let probes2 = probes.clone();
     let (req, secrets) = tokio::task::spawn_blocking(move || -> Result<_, CallError> {
         let mut secrets = Vec::new();
+        let kinds = if d.recorded {
+            super::expand::Kinds::NoVault
+        } else {
+            super::expand::Kinds::All
+        };
         let mut ex = |t: &str| -> Result<String, CallError> {
-            let e = expand_text(&cx2, t, &probes2)?;
+            let e = super::expand::expand_kinds(&cx2, t, &probes2, kinds)?;
             secrets.extend(e.secrets);
             Ok(e.text)
         };
@@ -502,12 +527,17 @@ pub(crate) async fn send_draft(
             Some(p) => format!("{}:{p}", u.host_str().unwrap_or_default()),
             None => u.host_str().unwrap_or_default().to_owned(),
         };
-        match crate::egress::raw_request_url(u.scheme(), &auth, raw) {
-            Some(eff) => crate::egress::check_url(cx, &eff)?,
+        match crate::egress::raw_request_urls(u.scheme(), &auth, raw) {
+            // Every pipelined request, not only the first.
+            Some(urls) => {
+                for eff in &urls {
+                    crate::egress::check_url(cx, eff)?;
+                }
+            }
             None if crate::egress::enforced(&cx.d, &cx.s) => {
                 return Err(CallError::new(
                     "scope_blocked",
-                    "raw request has no HTTP/1 request line",
+                    "raw request has no HTTP/1 request line, or its pipelined requests cannot be framed",
                     kage_rpc::exit::DAEMON,
                 ));
             }

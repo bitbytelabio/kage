@@ -162,10 +162,12 @@ impl Proxy {
         // 3. Intercept, or relay: rules match the hello's name for a flow to an IP.
         let connect_url = authority_uri(&authority);
         let match_target = crate::entry::rule_target(&authority, sni.as_deref());
+        // The rules see both names (`url` keeps the dialed address): a passthrough of either
+        // wins.
         let intercept = core.should_intercept(&InterceptRequestInfo {
             method: "CONNECT".to_owned(),
             host: match_target.clone(),
-            url: authority_uri(&match_target),
+            url: connect_url.clone(),
         });
         if !intercept || !alpn.iter().any(|p| p == b"h3") {
             return QuicOutcome::Opaque { buffered, rx };
@@ -216,7 +218,8 @@ impl Proxy {
             }
         }
         let mut quic_dial = AbortHandle(if proxy_url.is_none() {
-            let dialer = UpstreamQuic::new(&core, &conn_ctx, &host, &match_target, &resolve);
+            let target = crate::entry::cert_target(&core, &authority, match_target);
+            let dialer = UpstreamQuic::new(&core, &conn_ctx, &host, &target, &resolve);
             Some(tokio::spawn(async move { dialer.connect().await }))
         } else {
             None

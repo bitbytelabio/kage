@@ -393,11 +393,14 @@ impl Crawl {
                     "application/x-www-form-urlencoded".to_owned(),
                 )],
                 body: body.to_owned(),
+                // Found on the target's pages: its `{{…}}` is not ours to fill in.
+                recorded: true,
                 ..Draft::default()
             },
             None => Draft {
                 method: "GET".to_owned(),
                 url: u.to_string(),
+                recorded: true,
                 ..Draft::default()
             },
         };

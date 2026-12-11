@@ -53,6 +53,8 @@ pub trait SendSlots: Send + Sync {
     fn acquire(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SendSlot, String>> + Send + '_>>;
+    /// A slot if one is free now (a pipelined batch takes no more than it gets).
+    fn try_acquire(&self) -> Option<SendSlot>;
 }
 
 /// Sees every response as it arrives: the engine endpoint's host and the response head (status

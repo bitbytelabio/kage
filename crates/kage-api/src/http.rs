@@ -149,32 +149,40 @@ impl Connection {
             format!("{bare}:{port}")
         };
         let connect = async {
+            // Without a gate the proxy resolves the name (socks5h, CONNECT by name): no local
+            // lookup leaks around it.
+            let by_name = cfg.resolve.is_none() && cfg.upstream.is_some();
             let addrs: Vec<SocketAddr> = match &cfg.resolve {
                 Some(resolve) => resolve(bare.clone(), port).await?,
+                None if by_name => Vec::new(),
                 None => tokio::net::lookup_host((bare.as_str(), port))
                     .await
                     .map_err(|e| format!("resolve {bare}: {e}"))?
                     .collect(),
             };
-            if addrs.is_empty() {
+            if addrs.is_empty() && !by_name {
                 return Err(format!("no addresses for {bare}"));
             }
             if version == Version::Http3 {
                 return h3_connect(addrs, &bare, &target, &policy, cfg.timeout).await;
             }
             let tcp: kage_engine::BoxUpstreamIo = match &cfg.upstream {
-                // Each allowed address through the proxy (the whole connect has one deadline).
+                // Each allowed address through the proxy, else the name (the whole connect has
+                // one deadline).
                 Some(proxy) => {
+                    let dests: Vec<String> = if by_name {
+                        vec![target.clone()]
+                    } else {
+                        addrs.iter().map(ToString::to_string).collect()
+                    };
                     let proxy_tls = cfg
                         .tls_policy
                         .clone()
                         .unwrap_or_else(|| Arc::new(kage_engine::UpstreamTlsPolicy::insecure()));
                     let mut last = format!("no addresses for {bare}");
                     let mut io = None;
-                    for a in &addrs {
-                        match kage_engine::dial_upstream(Some(proxy), &a.to_string(), &proxy_tls)
-                            .await
-                        {
+                    for a in &dests {
+                        match kage_engine::dial_upstream(Some(proxy), a, &proxy_tls).await {
                             Ok(c) => {
                                 io = Some(c);
                                 break;
@@ -528,11 +536,12 @@ mod tests {
             upstream: Some(url::Url::parse(&format!("http://{proxy_addr}")).expect("url")),
             ..ClientConfig::default()
         };
-        Connection::open(&cfg, "http://127.0.0.1:9/", Version::Http1)
+        // The proxy gets the name: nothing is looked up locally.
+        Connection::open(&cfg, "http://target.invalid:9/", Version::Http1)
             .await
             .expect("open through the proxy");
         let (line, _keep) = srv.await.expect("server");
-        assert_eq!(line, "CONNECT 127.0.0.1:9 HTTP/1.1");
+        assert_eq!(line, "CONNECT target.invalid:9 HTTP/1.1");
         let err = Connection::open(&cfg, "https://127.0.0.1:9/", Version::Http3)
             .await
             .map(drop)

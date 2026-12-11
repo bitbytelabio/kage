@@ -354,7 +354,7 @@ pub(crate) async fn run_login(
     let guard = if crate::egress::EgressGate::for_session(cx).is_some() {
         let g = spawn_egress_guard(cx, &run, &ctx.sid, &targets);
         let res = match super::crawl_browser::intercept(&run, &ctx.sid).await {
-            Ok(()) => super::crawl_browser::intercept_browser(&run).await,
+            Ok(()) => super::crawl_browser::intercept_browser(&run, &targets).await,
             Err(e) => Err(e),
         };
         if let Err(e) = res {

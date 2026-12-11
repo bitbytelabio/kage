@@ -600,7 +600,7 @@ fn har_spec_and_snippets_through_the_registry() {
             .contains("/v1/items")
     );
 
-    let spec = p.root.join("api.json");
+    let spec = p.root.join("proj/api.json");
     std::fs::write(
         &spec,
         format!(
@@ -836,7 +836,7 @@ fn graphql_through_the_daemon_and_schema_imports() {
     let api = rows(&p.ok("t", &["ls", "--origin", "api", "--limit", "50"]));
     assert!(api.len() >= 2, "{api:?}");
 
-    let sdl = p.root.join("schema.graphql");
+    let sdl = p.root.join("proj/schema.graphql");
     std::fs::write(
         &sdl,
         "type Query { user(id: ID!): User }\ntype User { id: ID! name: String }\n",
@@ -851,7 +851,7 @@ fn graphql_through_the_daemon_and_schema_imports() {
         (Some("graphql"), Some(1)),
         "{imp}"
     );
-    let wsdl = p.root.join("svc.wsdl");
+    let wsdl = p.root.join("proj/svc.wsdl");
     std::fs::write(
         &wsdl,
         format!(

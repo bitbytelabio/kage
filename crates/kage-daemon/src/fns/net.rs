@@ -33,10 +33,19 @@ const MAX_PEM: u64 = 1 << 20;
 /// (DR-3), or one kaged converted itself into `_kaged/certs/`.
 fn read(d: &Daemon, p: &str, what: &str) -> Result<Vec<u8>, CallError> {
     let full = path_of(d, p);
-    if imported(p) {
-        return crate::confine::read_owned(&full, MAX_PEM, what);
-    }
-    crate::confine::read_confined(d, &full.to_string_lossy(), MAX_PEM, what).map(|(_, b)| b)
+    let read = if imported(p) {
+        crate::confine::read_owned(&full, MAX_PEM, what)
+    } else {
+        crate::confine::read_confined(d, &full.to_string_lossy(), MAX_PEM, what).map(|(_, b)| b)
+    };
+    // A missing file is a mistake in the call (usage), as it always was here.
+    read.map_err(|e| {
+        if e.code == "not_found" {
+            CallError::usage(e.message)
+        } else {
+            e
+        }
+    })
 }
 
 /// Decides whether a `host:port` target matches a rule.

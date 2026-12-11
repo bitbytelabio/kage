@@ -37,7 +37,8 @@ fn open_resolve() -> Resolve {
 
 /// The gate login macro steps of `cx`'s sends pass, like any send: the full-URL scope check
 /// when the session's egress is enforced (dialed through the egress gate), the request budget,
-/// a pool slot held for the step, and the host's pace.
+/// the host's back-off and pace, and a pool slot when one is free. A refresh runs inside a send
+/// that already holds a slot of the same pool, so waiting for another could never end.
 pub(crate) fn macro_gate(cx: &Cx) -> MacroGate {
     let cx = cx.clone();
     Arc::new(move |url: &url::Url, _method: &str| {
@@ -51,10 +52,10 @@ pub(crate) fn macro_gate(cx: &Cx) -> MacroGate {
                 cx.d.pools
                     .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))
                     .map_err(|e| e.message)?;
-            let permit = pool
-                .acquire(&host, cx.job.as_deref())
+            pool.backoff(&host, cx.job.as_deref())
                 .await
                 .map_err(|e| e.message)?;
+            let permit = pool.try_slot();
             let rps = cx.d.config.get().pacer.rps.unwrap_or(10.0);
             if !host.is_empty() && rps > 0.0 {
                 cx.d.pacer.acquire(&host, rps).await;
@@ -65,7 +66,7 @@ pub(crate) fn macro_gate(cx: &Cx) -> MacroGate {
             };
             Ok(MacroAdmit {
                 resolve,
-                permit: Some(Box::new(permit) as Box<dyn Send>),
+                permit: permit.map(|p| Box::new(p) as Box<dyn Send>),
             })
         })
     })
@@ -509,6 +510,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 body: draft["body"].as_str().unwrap_or_default().to_owned(),
                 parent: draft["parent"].as_str().unwrap_or_default().to_owned(),
                 raw: None,
+                // The caller's templates fill in the account's credentials.
+                recorded: false,
             };
             let url = url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("login url: {e}")))?;
             let (res, _, _) = send_draft(

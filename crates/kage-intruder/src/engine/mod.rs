@@ -543,6 +543,18 @@ impl EngineCore {
         }
     }
 
+    /// Another queued job for a pipelined batch; with shared slots only while one is free now
+    /// (attached to the job).
+    pub(crate) fn try_next_slotted(&self) -> Option<Job> {
+        let Some(slots) = &self.slots else {
+            return self.queue.try_next();
+        };
+        let slot = slots.try_acquire()?;
+        let mut job = self.queue.try_next()?;
+        job.slot = Some(slot);
+        Some(job)
+    }
+
     pub(crate) fn state(&self) -> u8 {
         self.run_state.load(Ordering::SeqCst)
     }

@@ -238,7 +238,13 @@ impl Daemon {
             .map_err(|e| RpcError::new("usage", e, exit::USAGE))?;
         if created {
             // A failed record leaves a missing row, which budget_spend refuses.
-            let _ = crate::fns::http::budget_record(self, &s);
+            if let Err(e) = crate::fns::http::budget_record(self, &s) {
+                warn!(
+                    "[kaged] session {} budget not recorded: {}",
+                    s.handle(),
+                    e.message
+                );
+            }
             self.events.emit(
                 "session",
                 &s.id,
@@ -666,6 +672,17 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
             "[kaged] network settings in kage.toml not applied: {}",
             e.message
         );
+    }
+    // Sessions restored from disk may predate their budget rows (an older kaged): record them
+    // now, while their ancestors are still live, so their sends are not refused later.
+    for s in d.sessions.live() {
+        if let Err(e) = crate::fns::http::budget_record(&d, &s) {
+            warn!(
+                "[kaged] session {} budget not recorded: {}",
+                s.handle(),
+                e.message
+            );
+        }
     }
     match crate::fns::rewrite::reload(&d) {
         Ok((rules, hooks)) => {

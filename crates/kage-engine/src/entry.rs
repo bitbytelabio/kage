@@ -354,23 +354,32 @@ where
     let mut initial = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let peek_until = tokio::time::Instant::now() + TUNNEL_PEEK_TIMEOUT;
-    // A tunnel to an IP (transparent, TUN, `kage run`) is matched by the name its client asks
-    // for in the TLS hello, as a CONNECT by name would be.
-    let sni = if crate::detect::split_host_port(&authority)
-        .0
-        .parse::<std::net::IpAddr>()
-        .is_ok()
-    {
+    let by_ip = core.should_intercept(&InterceptRequestInfo {
+        method: "CONNECT".to_owned(),
+        host: authority.clone(),
+        url: connect_url.clone(),
+    });
+    // A tunnel to an IP (transparent, TUN, `kage run`) is also matched by the name its client
+    // asks for in the TLS hello. The hello is read when the tunnel would be intercepted anyway
+    // (the peek below waits as long) or on 443, where a name rule may select it: a
+    // server-first protocol to an IP rules leave alone is relayed at once.
+    let (host, port) = crate::detect::split_host_port(&authority);
+    let sni = if host.parse::<std::net::IpAddr>().is_ok() && (by_ip || port == Some("443")) {
         read_hello_sni(&mut client, &mut initial, peek_until).await
     } else {
         None
     };
     let match_target = rule_target(&authority, sni.as_deref());
-    let intercept = core.should_intercept(&InterceptRequestInfo {
-        method: "CONNECT".to_owned(),
-        host: match_target.clone(),
-        url: authority_uri(&match_target),
-    });
+    // The rules see both names (`url` keeps the dialed address): a passthrough of either wins.
+    let intercept = if match_target == authority {
+        by_ip
+    } else {
+        core.should_intercept(&InterceptRequestInfo {
+            method: "CONNECT".to_owned(),
+            host: match_target.clone(),
+            url: connect_url.clone(),
+        })
+    };
     conn_ctx.intercept.store(intercept, Ordering::Relaxed);
     if !intercept {
         return TunnelOutcome::Opaque {
@@ -422,7 +431,7 @@ where
         conn_ctx.client_conn.set_tls(true);
         let target = UpstreamTarget {
             proxy_url: None,
-            addr: match_target,
+            addr: cert_target(&core, &authority, match_target),
         };
         let prefixed = PrefixedStream::new(initial, client);
         handle_https_mitm(core, conn_ctx, authority, prefixed, upstream, target).await;
@@ -953,6 +962,17 @@ pub(crate) fn rule_target(authority: &str, sni: Option<&str>) -> String {
     }
 }
 
+/// The `host:port` client-certificate rules match for a tunnel: the hello's name only when the
+/// upstream certificate is verified (the server proves it is that host before a client
+/// certificate goes out), else the dialed `authority`.
+pub(crate) fn cert_target(core: &ProxyCore, authority: &str, match_target: String) -> String {
+    if core.tls_policy().verifies() {
+        match_target
+    } else {
+        authority.to_owned()
+    }
+}
+
 /// Reads the client's first bytes into `initial` until `deadline`; when they start a TLS
 /// handshake, reads on until the whole ClientHello (at most `MAX_HELLO_RECORDS`) and returns
 /// its SNI.
@@ -1316,7 +1336,9 @@ mod tunnel_tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let s2 = Arc::clone(&seen);
         proxy.set_should_intercept_rule(Arc::new(move |info: &InterceptRequestInfo| {
-            s2.lock().expect("lock").push(info.host.clone());
+            s2.lock()
+                .expect("lock")
+                .push(format!("{} {}", info.host, info.url));
             false
         }));
         let (mut client_end, client) = tokio::io::duplex(1 << 16);
@@ -1335,7 +1357,11 @@ mod tunnel_tests {
                 dial,
             )
             .await;
-        assert_eq!(*seen.lock().expect("lock"), ["a.test:443"]);
+        // The address alone first, then the hello's name with the dialed address.
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            ["127.0.0.1:443 127.0.0.1:443", "a.test:443 127.0.0.1:443"]
+        );
         let TunnelOutcome::Opaque { mut client, .. } = out else {
             panic!("not opaque");
         };

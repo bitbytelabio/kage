@@ -402,10 +402,14 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                 // URL-prefix scope rules see each generated request (the dial gate sees only the
                 // authority).
                 if let Some(r) = &rules {
-                    let u =
-                        crate::egress::raw_request_url(ep.scheme.as_str(), &ep.authority(), req)
-                            .ok_or("not an HTTP/1 request")?;
-                    crate::egress::url_rule_ok(r, &u)?;
+                    let urls =
+                        crate::egress::raw_request_urls(ep.scheme.as_str(), &ep.authority(), req)
+                            .ok_or(
+                            "not an HTTP/1 request (or its pipelined requests cannot be framed)",
+                        )?;
+                    for u in &urls {
+                        crate::egress::url_rule_ok(r, u)?;
+                    }
                 }
                 let host = ep.host.as_str();
                 ctl.gate_blocking()?;
@@ -616,6 +620,12 @@ impl kage_intruder::SendSlots for PoolSlots {
                 .map(|p| Box::new(p) as kage_intruder::SendSlot)
                 .map_err(|e| e.message)
         })
+    }
+
+    fn try_acquire(&self) -> Option<kage_intruder::SendSlot> {
+        self.pool
+            .try_slot()
+            .map(|p| Box::new(p) as kage_intruder::SendSlot)
     }
 }
 
@@ -829,6 +839,8 @@ fn start_scan(
     let (id, live, done) = (job.id, job.live, job.done);
     let opts = exec_opts(&live, MAX_OPS_CEILING, Some(CHECK_TIMEOUT));
     let mut cx2 = cx.clone();
+    // Checks are scripts: they read exchanges as recorded (credentials included).
+    cx2.exec = true;
     cx2.persona = persona.map(Arc::from);
     cx2.job = Some(Arc::clone(&live.ctl));
     cx2.rps = Some(rate);
@@ -954,6 +966,8 @@ fn start_script(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, 
         .clamp(1, SCRIPT_TIMEOUT_MAX);
     let opts = exec_opts(&live, max_ops, Some(Duration::from_secs(timeout)));
     let mut cx2 = cx.clone();
+    // A script job runs as `kage exec` does; its stored output is masked below.
+    cx2.exec = true;
     cx2.job = Some(Arc::clone(&live.ctl));
     tokio::task::spawn_blocking(move || {
         let d = Arc::clone(&cx2.d);

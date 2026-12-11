@@ -207,6 +207,28 @@ impl Pool {
         Ok(self.permit(p))
     }
 
+    /// A free slot now, if any.
+    pub(crate) fn try_slot(self: &Arc<Self>) -> Option<Permit> {
+        Arc::clone(&self.sem)
+            .try_acquire_owned()
+            .ok()
+            .map(|p| self.permit(p))
+    }
+
+    /// Waits out the host's back-off (no slot taken). A cancel of `ctl`'s job while waiting
+    /// is an error.
+    pub(crate) async fn backoff(&self, host: &str, ctl: Option<&JobCtl>) -> Result<(), CallError> {
+        let never = CancellationToken::new();
+        let cancel = ctl.map_or(&never, |c| &c.cancel);
+        while let Some(wait) = self.host_delay(host) {
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = cancel.cancelled() => return Err(cancelled(ctl)),
+            }
+        }
+        Ok(())
+    }
+
     /// Waits out the host's back-off without a slot, takes a slot, then the pool's start
     /// spacing. A cancel of `ctl`'s job while waiting is an error.
     pub(crate) async fn acquire(

@@ -72,12 +72,22 @@ pub(crate) struct NetRules {
 impl NetRules {
     /// Whether a CONNECT (or tunnel) to `target` may be MITMed.
     pub(crate) fn mitm_allowed(&self, target: &str) -> bool {
-        if self.passthrough.as_ref().is_some_and(|l| l.matches(target)) {
+        self.mitm_allowed_any(&[target])
+    }
+
+    /// Whether a tunnel known by all of `targets` (its name and its address) may be MITMed:
+    /// a passthrough of any of them keeps it opaque; `intercept_only` needs one of them.
+    pub(crate) fn mitm_allowed_any(&self, targets: &[&str]) -> bool {
+        if self
+            .passthrough
+            .as_ref()
+            .is_some_and(|l| targets.iter().any(|t| l.matches(t)))
+        {
             return false;
         }
         self.intercept_only
             .as_ref()
-            .is_none_or(|l| l.matches(target))
+            .is_none_or(|l| targets.iter().any(|t| l.matches(t)))
     }
 
     /// The route of `target`: `Some(proxy or None=direct)` when a rule matches.
@@ -227,6 +237,11 @@ mod tests {
         assert!(n.mitm_allowed("app.target.io:443"));
         assert!(n.mitm_allowed("10.1.2.3:8080"));
         assert!(!n.mitm_allowed("example.com:443"));
+        // A tunnel known by its name and its address: a passthrough of either wins, and
+        // intercept_only needs one of them.
+        assert!(n.mitm_allowed_any(&["example.com:443", "10.1.2.3:443"]));
+        assert!(!n.mitm_allowed_any(&["api.apple.com:443", "10.1.2.3:443"]));
+        assert!(!n.mitm_allowed_any(&["app.target.io:8443", "pinned.test:8443"]));
         assert!(HostList::parse(&["10.0.0.0/99".to_owned()]).is_err());
         assert!(HostList::parse(&[String::new()]).unwrap().is_none());
     }

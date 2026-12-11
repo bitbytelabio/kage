@@ -238,6 +238,99 @@ pub(crate) fn raw_request_url(scheme: &str, authority: &str, raw: &[u8]) -> Opti
     }
 }
 
+/// Most requests one raw send is checked for.
+const MAX_PIPELINED: usize = 64;
+
+/// The URL of every request in `raw`, pipelined ones included ([`raw_request_url`] each). The
+/// messages are framed by `Content-Length` and chunked `Transfer-Encoding`; a message with both
+/// is followed both ways (servers disagree on it). `None` when one has no request line, its
+/// framing cannot be followed, or there are more than [`MAX_PIPELINED`].
+pub(crate) fn raw_request_urls(scheme: &str, authority: &str, raw: &[u8]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    walk_requests(scheme, authority, raw, &mut out)?;
+    Some(out)
+}
+
+fn walk_requests(scheme: &str, authority: &str, raw: &[u8], out: &mut Vec<String>) -> Option<()> {
+    let start = raw
+        .iter()
+        .position(|b| !matches!(b, b'\r' | b'\n'))
+        .unwrap_or(raw.len());
+    let rest = &raw[start..];
+    if rest.is_empty() {
+        return Some(());
+    }
+    if out.len() >= MAX_PIPELINED {
+        return None;
+    }
+    out.push(raw_request_url(scheme, authority, rest)?);
+    // An unfinished head or body has nothing after it.
+    let Some(head_end) = memchr::memmem::find(rest, b"\r\n\r\n").map(|i| i + 4) else {
+        return Some(());
+    };
+    let head = String::from_utf8_lossy(&rest[..head_end]);
+    let field = |name: &str| -> Vec<String> {
+        head.split("\r\n")
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .collect()
+    };
+    let body = &rest[head_end..];
+    let mut ends: Vec<usize> = Vec::new();
+    let te = field("transfer-encoding");
+    if !te.is_empty() {
+        if !te.iter().any(|v| v.contains("chunked")) {
+            return None;
+        }
+        if let Some(end) = chunked_end(body)? {
+            ends.push(end);
+        }
+    }
+    let cl = field("content-length");
+    if let Some(first) = cl.first() {
+        if cl.iter().any(|v| v != first) {
+            return None;
+        }
+        let n: usize = first.parse().ok()?;
+        if n <= body.len() {
+            ends.push(n);
+        }
+    } else if te.is_empty() {
+        ends.push(0);
+    }
+    ends.dedup();
+    for e in ends {
+        walk_requests(scheme, authority, &body[e..], out)?;
+    }
+    Some(())
+}
+
+/// Where a chunked body ends: `Some(None)` when it is unfinished, `None` when malformed.
+fn chunked_end(body: &[u8]) -> Option<Option<usize>> {
+    let mut at = 0;
+    loop {
+        let Some(nl) = memchr::memmem::find(&body[at..], b"\r\n") else {
+            return Some(None);
+        };
+        let line = std::str::from_utf8(&body[at..at + nl]).ok()?;
+        let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
+        at += nl + 2;
+        if size == 0 {
+            // Trailers up to the empty line.
+            if body[at..].starts_with(b"\r\n") {
+                return Some(Some(at + 2));
+            }
+            return Some(memchr::memmem::find(&body[at..], b"\r\n\r\n").map(|i| at + i + 4));
+        }
+        at = at.checked_add(size)?.checked_add(2)?;
+        if at > body.len() {
+            return Some(None);
+        }
+    }
+}
+
 /// A dial gate for jobs of an enforced session: every connection is checked and pinned to the
 /// allowed addresses (no re-resolution between check and dial).
 pub(crate) struct EgressGate {
@@ -354,6 +447,40 @@ mod tests {
             Some("http://c.test/x")
         );
         assert_eq!(raw_request_url("https", "a.test", b"garbage"), None);
+    }
+
+    #[test]
+    fn pipelined_raw_requests_are_all_checked() {
+        let urls = |raw: &[u8]| raw_request_urls("https", "a.test", raw);
+        assert_eq!(
+            urls(b"GET /api/x HTTP/1.1\r\nHost: t\r\n\r\nGET /admin HTTP/1.1\r\nHost: t\r\n\r\n"),
+            Some(vec![
+                "https://t/api/x".to_owned(),
+                "https://t/admin".to_owned()
+            ])
+        );
+        // A body is skipped by its length; a chunked one by its chunks.
+        assert_eq!(
+            urls(b"POST /a HTTP/1.1\r\nContent-Length: 5\r\n\r\nGET /bGET /c HTTP/1.1\r\n\r\n"),
+            Some(vec![
+                "https://a.test/a".to_owned(),
+                "https://a.test/c".to_owned()
+            ])
+        );
+        assert_eq!(
+            urls(b"POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /d HTTP/1.1\r\n\r\n"),
+            Some(vec!["https://a.test/a".to_owned(), "https://a.test/d".to_owned()])
+        );
+        // Both framings (smuggling): each reading is checked.
+        let both = urls(b"POST /a HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /e HTTP/1.1\r\n\r\n")
+            .expect("framed");
+        assert!(both.contains(&"https://a.test/e".to_owned()), "{both:?}");
+        // Bytes after a request that are not a request: refused.
+        assert_eq!(urls(b"GET / HTTP/1.1\r\n\r\ngarbage"), None);
+        assert_eq!(
+            urls(b"GET / HTTP/1.1\r\n\r\n\r\n").map(|v| v.len()),
+            Some(1)
+        );
     }
 
     #[test]

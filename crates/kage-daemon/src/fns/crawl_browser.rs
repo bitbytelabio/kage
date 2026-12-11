@@ -4,7 +4,7 @@
 //! interactive elements; actions are clicks and form submissions.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use kage_browser::{CdpEvent, Running};
@@ -220,7 +220,7 @@ impl CrawlPage {
         let targets = Arc::new(Mutex::new(Targets::new(&ctx.target)));
         let guard = spawn_guard(cx, &run, &ctx, allowed, rps, persona, &shared, &targets);
         let res = match intercept(&run, &ctx.sid).await {
-            Ok(()) => intercept_browser(&run).await,
+            Ok(()) => intercept_browser(&run, &targets).await,
             Err(e) => Err(e),
         };
         if let Err(e) = res {
@@ -402,9 +402,27 @@ pub(super) async fn intercept(run: &Running, sid: &str) -> Result<(), kage_brows
     .map(drop)
 }
 
+/// Guards using browser-level auto-attach, per running browser: the last one turns it off.
+static BROWSER_GUARDS: LazyLock<std::sync::Mutex<HashMap<usize, usize>>> =
+    LazyLock::new(Default::default);
+
+fn browser_key(run: &Running) -> usize {
+    std::ptr::from_ref(run) as usize
+}
+
 /// Also attaches the browser's new top-level targets (popups, service and shared workers),
 /// paused until a guard ([`track_target`]) intercepts or releases them.
-pub(super) async fn intercept_browser(run: &Running) -> Result<(), kage_browser::Error> {
+pub(super) async fn intercept_browser(
+    run: &Running,
+    targets: &Mutex<Targets>,
+) -> Result<(), kage_browser::Error> {
+    if !std::mem::replace(&mut lock(targets).guarding, true) {
+        *BROWSER_GUARDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(browser_key(run))
+            .or_default() += 1;
+    }
     run.call(None, "Target.setDiscoverTargets", json!({"discover": true}))
         .await?;
     run.call(
@@ -416,15 +434,35 @@ pub(super) async fn intercept_browser(run: &Running) -> Result<(), kage_browser:
     .map(drop)
 }
 
-/// Undoes [`intercept_browser`]: stops attaching and detaches what the guard attached there.
+/// Undoes [`intercept_browser`]: detaches what the guard attached there, and stops attaching
+/// once no other guard of the browser needs it.
 pub(super) async fn release_browser(run: &Running, targets: &Mutex<Targets>) {
-    let _ = run
-        .call(
-            None,
-            "Target.setAutoAttach",
-            json!({"autoAttach": false, "waitForDebuggerOnStart": false, "flatten": true}),
-        )
-        .await;
+    if !std::mem::take(&mut lock(targets).guarding) {
+        return;
+    }
+    let last = {
+        let mut g = BROWSER_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+        let key = browser_key(run);
+        match g.get_mut(&key) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
+            }
+            _ => {
+                g.remove(&key);
+                true
+            }
+        }
+    };
+    if last {
+        let _ = run
+            .call(
+                None,
+                "Target.setAutoAttach",
+                json!({"autoAttach": false, "waitForDebuggerOnStart": false, "flatten": true}),
+            )
+            .await;
+    }
     let sessions = std::mem::take(&mut lock(targets).browser);
     for s in sessions {
         let _ = run
@@ -439,6 +477,8 @@ pub(super) struct Targets {
     seen: HashSet<String>,
     /// Sessions attached at the browser level, detached on release.
     browser: Vec<String>,
+    /// This guard counts in [`BROWSER_GUARDS`].
+    guarding: bool,
 }
 
 impl Targets {
@@ -446,6 +486,7 @@ impl Targets {
         Self {
             seen: HashSet::from([page.to_owned()]),
             browser: Vec::new(),
+            guarding: false,
         }
     }
 }
@@ -514,16 +555,13 @@ pub(super) fn track_target(
                         .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
                         .await;
                 });
-            } else {
+            } else if e.params["waitingForDebugger"].as_bool() == Some(true) {
+                // Not ours: an auto-attach paused it, so let it run. It may be another job's
+                // or an explicit attach (browser.login, record): never detached from here.
                 tokio::spawn(async move {
                     let _ = run
                         .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
                         .await;
-                    if from_browser {
-                        let _ = run
-                            .call(None, "Target.detachFromTarget", json!({"sessionId": child}))
-                            .await;
-                    }
                 });
             }
             true

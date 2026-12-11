@@ -299,11 +299,19 @@ impl Traffic {
             let Some(t) = t_int.upgrade() else {
                 return true;
             };
-            !t.tunneling(&host_only(&info.host))
+            // A tunnel to an IP matched by its TLS name carries the dialed address in `url`:
+            // rules on either name apply (passthrough of either wins).
+            let dialed = info
+                .url
+                .authority()
+                .map(|a| a.as_str())
+                .filter(|a| !a.eq_ignore_ascii_case(&info.host));
+            let targets: Vec<&str> = std::iter::once(info.host.as_str()).chain(dialed).collect();
+            !targets.iter().any(|x| t.tunneling(&host_only(x)))
                 && t.net
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
-                    .mitm_allowed(&info.host)
+                    .mitm_allowed_any(&targets)
         }));
 
         proxy.add_addon(Arc::new(Sink::new(Arc::downgrade(&traffic), pacer, tags)));

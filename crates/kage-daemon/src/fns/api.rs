@@ -194,6 +194,18 @@ async fn admit(cx: &Cx, endpoint: &str) -> Result<Admitted, CallError> {
     Ok(admitted)
 }
 
+/// URL-prefix scope rules see both reflection paths (v1, then the v1alpha fallback).
+fn check_reflection(cx: &Cx, endpoint: &str) -> Result<(), CallError> {
+    let base = endpoint.trim_end_matches('/');
+    for svc in [
+        "grpc.reflection.v1.ServerReflection",
+        "grpc.reflection.v1alpha.ServerReflection",
+    ] {
+        crate::egress::check_url(cx, &format!("{base}/{svc}/ServerReflectionInfo"))?;
+    }
+    Ok(())
+}
+
 /// The first gate error of a reflection session, kept whole (its code survives).
 type GateErr = Arc<std::sync::Mutex<Option<CallError>>>;
 
@@ -392,6 +404,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let endpoint = a.req_str("endpoint")?;
             let wire = wire_of(&a)?;
             let metadata = header_pairs(&a)?;
+            check_reflection(&cx, &endpoint)?;
             let (_, host, _slot) = admit_slot(&cx, &endpoint).await?;
             let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
             let err = GateErr::default();
@@ -472,7 +485,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             crate::egress::check_url(&cx, &format!("{base}{slash}{path}"))?;
             let reflect = !a.bool("raw")? && a.str("descriptor_set").is_none();
             if reflect {
-                crate::egress::check_url(&cx, &format!("{base}/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"))?;
+                check_reflection(&cx, base)?;
             }
             spend(&cx, 1)?;
             let (rpool, host, _slot) = admit(&cx, &endpoint).await?;
@@ -538,6 +551,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 (Some(endpoint), None) => {
                     let wire = wire_of(&a)?;
                     let metadata = header_pairs(&a)?;
+                    check_reflection(&cx, &endpoint)?;
                     let (_, host, _slot) = admit_slot(&cx, &endpoint).await?;
                     let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
                     let err = GateErr::default();

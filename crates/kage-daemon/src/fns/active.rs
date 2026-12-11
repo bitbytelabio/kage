@@ -212,10 +212,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 del_headers,
                 set_headers,
             };
-            // Placeholders ({{oast}}, {{secret:…}}) in what the probe writes expand first: before
+            // Placeholders ({{oast}}, {{mail:…}}) in what the probe writes expand first: before
             // the payload is encoded into its place (or `{` `}` would be percent-encoded and
             // never recognised) and before `Content-Length` is counted. The recorded request
-            // itself is sent verbatim (its `{{…}}` text is the target's, not ours).
+            // itself is sent verbatim (its `{{…}}` text is the target's, not ours). Payloads
+            // are built from recorded values, so vault placeholders are never filled in: the
+            // target could otherwise name a secret and receive it.
             let probes = {
                 let mut texts: Vec<&str> = vec![&s.payload];
                 texts.extend(s.body.as_deref());
@@ -224,7 +226,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 super::expand::oast_probes(&cx, &texts).await?
             };
             s.expand_with(|t| {
-                let e = super::expand::expand_text(&cx, t, &probes)?;
+                let e = super::expand::expand_kinds(&cx, t, &probes, super::expand::Kinds::NoVault)?;
                 cx.s.remember_secrets(&e.secrets);
                 Ok(e.text)
             })?;
