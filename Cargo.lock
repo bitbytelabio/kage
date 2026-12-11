@@ -122,7 +122,7 @@ checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "once_cell",
  "serde",
  "version_check",
@@ -469,7 +469,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -989,7 +989,7 @@ version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "tiny-keccak",
 ]
 
@@ -1140,7 +1140,7 @@ checksum = "914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82"
 dependencies = [
  "cpubits",
  "ctutils",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
@@ -1166,7 +1166,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -1603,7 +1603,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1662,7 +1662,7 @@ version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
 ]
 
 [[package]]
@@ -2023,9 +2023,9 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "js-sys",
@@ -2405,9 +2405,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2994,7 +2994,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
 ]
 
@@ -3011,7 +3011,7 @@ dependencies = [
 
 [[package]]
 name = "kage"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3048,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "kage-api"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "kage-assist"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mail-parser",
  "regex",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "kage-browser"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3114,13 +3114,13 @@ dependencies = [
 
 [[package]]
 name = "kage-daemon"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
  "clap",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hex",
  "http",
  "kage-api",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "kage-diff"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "regex",
  "serde",
@@ -3180,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "kage-engine"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3229,7 +3229,7 @@ dependencies = [
 
 [[package]]
 name = "kage-hook"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3247,7 +3247,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "form_urlencoded",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hex",
  "hmac 0.13.0",
  "html-escape",
@@ -3273,20 +3273,20 @@ dependencies = [
 
 [[package]]
 name = "kage-http"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "loona-hpack",
 ]
 
 [[package]]
 name = "kage-intruder"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
  "form_urlencoded",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "http",
  "http-body-util",
  "hyper",
@@ -3316,7 +3316,7 @@ dependencies = [
 
 [[package]]
 name = "kage-oast"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -3324,7 +3324,7 @@ dependencies = [
  "cfb-mode",
  "chrono",
  "ctr",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -3342,7 +3342,7 @@ dependencies = [
 
 [[package]]
 name = "kage-proxy"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -3354,7 +3354,7 @@ dependencies = [
  "flate2",
  "form_urlencoded",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hex",
  "http",
  "http-body-util",
@@ -3398,11 +3398,11 @@ dependencies = [
 
 [[package]]
 name = "kage-quic"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "h3",
  "h3-quinn",
  "hex",
@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "kage-rewrite"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3439,7 +3439,7 @@ dependencies = [
 
 [[package]]
 name = "kage-rpc"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "hex",
  "hyper-util",
@@ -3458,7 +3458,7 @@ dependencies = [
 
 [[package]]
 name = "kage-scan"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "kage-hook",
  "regex",
@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "kage-scope"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3483,7 +3483,7 @@ dependencies = [
 
 [[package]]
 name = "kage-script"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "base64 0.23.1",
  "form_urlencoded",
@@ -3499,7 +3499,7 @@ dependencies = [
 
 [[package]]
 name = "kage-session"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "cookie",
  "regex",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "kage-shardx"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3530,14 +3530,14 @@ dependencies = [
 
 [[package]]
 name = "kage-sys"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "nix 0.32.0",
 ]
 
 [[package]]
 name = "kage-vault"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "age",
  "aws-lc-rs",
@@ -3545,7 +3545,7 @@ dependencies = [
  "ciborium",
  "coset",
  "data-encoding",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hex",
  "hmac 0.13.0",
  "image",
@@ -3566,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "kage-view"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "hex",
  "regex",
@@ -3578,7 +3578,7 @@ dependencies = [
 
 [[package]]
 name = "kage-wire"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "brotli-decompressor",
  "bytes",
@@ -3820,9 +3820,9 @@ checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memoffset"
@@ -4348,7 +4348,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "phc",
 ]
 
@@ -4422,7 +4422,7 @@ checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
 dependencies = [
  "base64ct",
  "ctutils",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
 ]
 
 [[package]]
@@ -4857,7 +4857,7 @@ checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "lru-slab",
  "rand 0.10.4",
  "rand_pcg",
@@ -4883,7 +4883,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4897,9 +4897,9 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand"
@@ -4919,7 +4919,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
  "chacha20 0.10.2",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "rand_core 0.10.1",
 ]
 
@@ -4978,9 +4978,9 @@ dependencies = [
 
 [[package]]
 name = "rcgen"
-version = "0.14.11"
+version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83cc7c8e8367375810f3aaec74e67c1eeecbd2a32efabeaaa7fd210dc61f0ceb"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
  "pem 4.0.0",
@@ -5372,7 +5372,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5430,7 +5430,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5667,9 +5667,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -6082,10 +6082,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6781,7 +6781,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "js-sys",
  "serde_core",
  "wasm-bindgen",
@@ -7006,7 +7006,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7512,7 +7512,7 @@ dependencies = [
  "constant_time_eq",
  "crc32fast",
  "flate2",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "indexmap 2.14.2",
  "libc",
  "memchr",
