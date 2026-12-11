@@ -501,12 +501,15 @@ pub(crate) async fn dial_gated(
         let Route::Pinned(ips) = route else {
             return dial_upstream(proxy_url, target_addr, tls).await;
         };
+        // One deadline for every pinned address, as the direct path has.
+        let deadline = tokio::time::Instant::now() + UPSTREAM_CONNECT_TIMEOUT;
         let mut last = dial_err(&"the route allows no address");
         for ip in ips {
             let pinned = kage_scope::join_host_port(&ip.to_string(), port);
-            match dial_upstream(proxy_url, &pinned, tls).await {
-                Ok(io) => return Ok(io),
-                Err(e) => last = e,
+            match tokio::time::timeout_at(deadline, dial_upstream(proxy_url, &pinned, tls)).await {
+                Ok(Ok(io)) => return Ok(io),
+                Ok(Err(e)) => last = e,
+                Err(_) => return Err(dial_err(&"timed out")),
             }
         }
         return Err(last);
@@ -740,7 +743,7 @@ pub async fn dial_http_connect_upstream(
         };
 
         let mut req = format!(
-            "CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\nUser-Agent: Go-http-client/1.1\r\n"
+            "CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n"
         );
         if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
             // The credentials are sent percent-encoded as in the URL (`user[:pass]`).
@@ -1058,6 +1061,83 @@ mod gate_tests {
             "CONNECT 127.0.0.1:443 HTTP/1.1",
             "the proxy must be asked for the pinned IP, not the name"
         );
+    }
+
+    struct PinTwice;
+
+    impl kage_scope::ScopeGate for PinTwice {
+        fn route(
+            &self,
+            _network: String,
+            _addr: String,
+        ) -> kage_scope::BoxFuture<'static, Result<Route, GateError>> {
+            Box::pin(async {
+                Ok(Route::Pinned(vec![
+                    IpAddr::from([127, 0, 0, 1]),
+                    IpAddr::from([127, 0, 0, 1]),
+                ]))
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_ips_share_one_deadline() {
+        let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = ln.local_addr().expect("addr");
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&accepts);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = ln.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(s);
+            }
+        });
+        let proxy = url::Url::parse(&format!("http://{addr}")).expect("url");
+        let t0 = tokio::time::Instant::now();
+        let res = dial_gated(
+            &PinTwice,
+            Some(&proxy),
+            "x.invalid:443",
+            &UpstreamTlsPolicy::insecure(),
+        )
+        .await;
+        assert!(res.is_err());
+        // Two addresses with a timeout each would take twice as long.
+        assert!(t0.elapsed() < UPSTREAM_CONNECT_TIMEOUT + Duration::from_secs(1));
+        assert!(accepts.load(std::sync::atomic::Ordering::SeqCst) <= 1);
+    }
+
+    #[tokio::test]
+    async fn connect_sends_no_user_agent() {
+        let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = ln.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = ln.accept().await.expect("accept");
+            let mut buf = vec![0u8; 1024];
+            let mut got = Vec::new();
+            while find_header_end(&got).is_none() {
+                let n = s.read(&mut buf).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .expect("reply");
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        let proxy = url::Url::parse(&format!("http://{addr}")).expect("url");
+        dial_upstream(
+            Some(&proxy),
+            "example.test:443",
+            &UpstreamTlsPolicy::insecure(),
+        )
+        .await
+        .expect("dial");
+        let head = srv.await.expect("server");
+        assert!(!head.to_ascii_lowercase().contains("user-agent"), "{head}");
     }
 }
 

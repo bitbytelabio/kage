@@ -227,6 +227,10 @@ impl Socks5Server {
 impl Traffic {
     /// Binds and starts the opt-in RFC 1928 SOCKS5 listener on this `Traffic` instance.
     pub async fn start_socks5(self: &Arc<Self>, cfg: Socks5Config) -> Result<String> {
+        let mut cfg = cfg;
+        if cfg.dial_context.is_none() {
+            cfg.dial_context = Some(self.routed_dialer(crate::net::direct_dialer()));
+        }
         let cfg = cfg.with_defaults();
         let bind_addr = normalize_bind_addr(&cfg.addr);
         let listener =

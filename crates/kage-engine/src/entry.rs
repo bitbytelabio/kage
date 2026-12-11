@@ -850,27 +850,6 @@ async fn serve_entry_request(
         return handle_connect(core, conn_ctx, disconnect_guard, req).await;
     }
 
-    // `Upgrade: h2c` on a proxied (absolute-form) or invisible request: the rest of the
-    // connection is HTTP/2, this request its stream 1.
-    let absolute = req.uri().scheme().is_some() && req.uri().authority().is_some();
-    if (absolute || core.invisible.load(Ordering::Relaxed))
-        && let Some(settings) = crate::h2c::wants_upgrade(&req)
-        && let Some(block) = crate::h2c::stream1_block(&req)
-    {
-        let service = service_fn(move |r: Request<Incoming>| -> crate::h2c::ResponseFuture {
-            let (core, ctx, transport, guard) = (
-                Arc::clone(&core),
-                Arc::clone(&conn_ctx),
-                transport.clone(),
-                Arc::clone(&disconnect_guard),
-            );
-            Box::pin(
-                async move { Ok(serve_entry_http(core, ctx, transport, guard, local, r).await) },
-            )
-        });
-        return crate::h2c::upgrade(req, settings, block, service);
-    }
-
     // An origin-form request: a non-proxy client in invisible mode goes to its `Host`; a direct
     // request to the proxy gets a 400 with the exact Chinese body.
     if req.uri().scheme().is_none() || req.uri().authority().is_none() {
@@ -910,6 +889,27 @@ async fn serve_entry_request(
                 // INFALLIBLE: static status and header.
                 .expect("loop 508 response");
         }
+    }
+
+    // `Upgrade: h2c` on a proxied (absolute-form) or invisible request (past the self-loop
+    // checks above): the rest of the connection is HTTP/2, this request its stream 1.
+    let absolute = req.uri().scheme().is_some() && req.uri().authority().is_some();
+    if (absolute || core.invisible.load(Ordering::Relaxed))
+        && let Some(settings) = crate::h2c::wants_upgrade(&req)
+        && let Some(block) = crate::h2c::stream1_block(&req)
+    {
+        let service = service_fn(move |r: Request<Incoming>| -> crate::h2c::ResponseFuture {
+            let (core, ctx, transport, guard) = (
+                Arc::clone(&core),
+                Arc::clone(&conn_ctx),
+                transport.clone(),
+                Arc::clone(&disconnect_guard),
+            );
+            Box::pin(
+                async move { Ok(serve_entry_http(core, ctx, transport, guard, local, r).await) },
+            )
+        });
+        return crate::h2c::upgrade(req, settings, block, service);
     }
 
     forward_flow(

@@ -390,6 +390,7 @@ pub(super) async fn send_on_transport(
                 .await
                 .map_err(|e| map_hyper_error(&e, is_head))
         }
+        UpstreamTransport::PooledH1(up) => up.send(outgoing_req, is_head).await,
         UpstreamTransport::PlainHttp(pool) => {
             // Resolve the dynamic upstream proxy first and key connections by `(scheme,
             // host:port, upstream_proxy_url)`, so a changed upstream proxy or host dials anew.

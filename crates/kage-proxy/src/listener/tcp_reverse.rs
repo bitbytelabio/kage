@@ -38,6 +38,8 @@ pub(crate) struct TcpReverseServer {
     cfg: TcpReverseConfig,
     sem: Arc<Semaphore>,
     stop_tx: watch::Sender<bool>,
+    /// Dials the target through `--upstream`/`net.routes`.
+    dial: crate::net::DialFn,
 }
 
 impl TcpReverseServer {
@@ -48,7 +50,7 @@ impl TcpReverseServer {
     async fn dial(&self) -> Option<crate::net::BoxConn> {
         dial_governed(
             self.pacer.as_ref(),
-            &direct_dialer(),
+            &self.dial,
             DEFAULT_SOCKS5_PACE_TIMEOUT,
             DEFAULT_SOCKS5_DIAL_TIMEOUT,
             self.stop_tx.subscribe(),
@@ -58,11 +60,25 @@ impl TcpReverseServer {
     }
 }
 
+/// A `host:port` target a TCP reverse listener may forward to: a host without whitespace,
+/// control characters, `/` or `@`, and a port 1..=65535.
+fn valid_target(target: &str) -> bool {
+    let Some((host, port)) = split_host_port_strict(target) else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']);
+    !host.is_empty()
+        && !host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'/' || b == b'@')
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
 impl Traffic {
     /// Binds a TCP reverse listener on `cfg.listen` forwarding to `cfg.target`; returns the
     /// bound address.
     pub async fn start_tcp_reverse(self: &Arc<Self>, cfg: TcpReverseConfig) -> Result<String> {
-        if split_host_port_strict(&cfg.target).is_none() {
+        if !valid_target(&cfg.target) {
             return Err(TcpReverseError::InvalidTarget { target: cfg.target }.into());
         }
         let listener = TcpListener::bind(normalize_bind_addr(&cfg.listen))
@@ -79,6 +95,7 @@ impl Traffic {
             cfg,
             sem: Arc::new(Semaphore::new(DEFAULT_SOCKS5_MAX_CONCURRENT)),
             stop_tx,
+            dial: self.routed_dialer(direct_dialer()),
         });
         self.tcp_reverse
             .lock()
@@ -184,5 +201,19 @@ async fn handle(srv: Arc<TcpReverseServer>, client: TcpStream) {
         )
     {
         error!(target = %target, err = %err, "[traffic/tcp-reverse] failed to record raw TCP stream");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_target;
+
+    #[test]
+    fn malformed_targets_are_refused() {
+        assert!(valid_target("example.com:80"));
+        assert!(valid_target("[::1]:443"));
+        for bad in ["a b:80", "host:0", "host", "a/b:80", "u@h:80", ":80"] {
+            assert!(!valid_target(bad), "{bad}");
+        }
     }
 }

@@ -50,7 +50,35 @@ pub type Udp4ResolverFn = Arc<
 >;
 
 /// Connect timeout of [`direct_dialer`] (`http.DefaultTransport`'s 30 s).
-const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The upstream proxy (and TLS policy for an `https://` proxy) a TCP target goes through.
+pub type RouteFn = Arc<
+    dyn Fn(&str) -> (Option<url::Url>, Arc<kage_engine::UpstreamTlsPolicy>) + Send + Sync,
+>;
+
+/// A dialer honoring `--upstream`/`net.routes`: `direct` when `route` names no proxy.
+pub fn routed_dialer(route: RouteFn, direct: DialFn) -> DialFn {
+    Arc::new(
+        move |cancel: CancellationToken, network: String, addr: String| {
+            let (proxy, tls) = route(&addr);
+            let Some(proxy) = proxy else {
+                return direct(cancel, network, addr);
+            };
+            Box::pin(async move {
+                tokio::select! {
+                    () = cancel.cancelled() => Err(DialError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        format!("dial {addr}: cancelled"),
+                    ))),
+                    res = kage_engine::dial_upstream(Some(&proxy), &addr, &tls) => res
+                        .map(|io| Box::new(io) as BoxConn)
+                        .map_err(|e| DialError::Other(Box::new(e))),
+                }
+            })
+        },
+    )
+}
 
 /// A dialer connecting straight to the target with a 30 s timeout.
 pub fn direct_dialer() -> DialFn {
@@ -356,6 +384,67 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for IdleIo<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn routed_dialer_uses_the_route_proxy() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let proxy_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy_addr = proxy_ln.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = proxy_ln.accept().await.expect("accept");
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .expect("reply");
+            String::from_utf8_lossy(&got)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        });
+        let proxy = url::Url::parse(&format!("http://{proxy_addr}")).expect("url");
+        let insecure = Arc::new(kage_engine::UpstreamTlsPolicy::insecure());
+        let via = {
+            let (p, t) = (proxy.clone(), Arc::clone(&insecure));
+            routed_dialer(
+                Arc::new(move |_: &str| (Some(p.clone()), Arc::clone(&t))),
+                direct_dialer(),
+            )
+        };
+        via(
+            CancellationToken::new(),
+            "tcp".into(),
+            "example.test:443".into(),
+        )
+        .await
+        .expect("dial through the route");
+        assert_eq!(
+            srv.await.expect("server"),
+            "CONNECT example.test:443 HTTP/1.1"
+        );
+        // No route: straight to the target.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let direct = routed_dialer(
+            Arc::new(move |_: &str| (None, Arc::clone(&insecure))),
+            direct_dialer(),
+        );
+        direct(
+            CancellationToken::new(),
+            "tcp".into(),
+            target.local_addr().expect("addr").to_string(),
+        )
+        .await
+        .expect("direct dial");
+        target.accept().await.expect("accepted directly");
+    }
 
     #[tokio::test]
     async fn split_idle_halves_each_time_out() {

@@ -86,7 +86,9 @@ impl StackHost for LocalServer {
     }
 
     fn dial_context(&self) -> Option<DialFn> {
-        None
+        self.t
+            .upgrade()
+            .map(|t| t.routed_dialer(crate::net::direct_dialer()))
     }
 
     fn dial_context_udp(&self) -> Option<Udp4ResolverFn> {

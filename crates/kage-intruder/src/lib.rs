@@ -119,6 +119,6 @@ pub use script::http::{remove_header, set_header, set_request_line};
 pub use script::insertion::{InsertionPoint, insert_payload, insertion_points};
 pub use script::{
     CheckRequest, Limits, OnResponse, OpenFile, Resolve, RunConfig, RunOutcome, RunPersona,
-    SendSlot, SendSlots, TableSink, run,
+    SendSlot, SendSlots, TableSink, UpstreamFor, run,
 };
 pub use tokio_util::sync::CancellationToken;

@@ -38,6 +38,9 @@ pub use kage_wire::Resolve;
 pub type CheckRequest =
     Arc<dyn Fn(&kage_wire::endpoint::Endpoint, &[u8]) -> Result<(), String> + Send + Sync>;
 
+/// The upstream proxy for an engine's `host:port` (`--upstream`/`net.routes`); `None`: direct.
+pub type UpstreamFor = Arc<dyn Fn(&str) -> Option<url::Url> + Send + Sync>;
+
 /// A slot in a shared cap on requests in flight; dropping it frees the slot.
 pub type SendSlot = Box<dyn Send + Sync>;
 
@@ -108,6 +111,11 @@ pub struct RunConfig {
     pub on_response: Option<OnResponse>,
     /// `None` sends without a shared cap.
     pub slots: Option<Arc<dyn SendSlots>>,
+    /// Upstream proxy for an engine's `host:port` (`--upstream`/`net.routes`); `None` or a
+    /// `None` answer dials directly; HTTP/3 engines refuse a proxy.
+    pub upstream: Option<UpstreamFor>,
+    /// TLS policy for an `https://` upstream proxy; `None`: insecure.
+    pub upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
     /// Wordlists added to the bundled ones as `wordlists.<name>`, iterated line by line like
     /// them. A name must match `[a-z][a-z0-9_]*` and differ from every bundled wordlist and from
     /// `observed_words`, `clipboard`, `bruteforce`; otherwise `run` fails with `Error::Wordlist`.
@@ -186,6 +194,8 @@ pub(crate) struct RunShared {
     pause: Option<tokio::sync::watch::Receiver<bool>>,
     on_response: Option<OnResponse>,
     pub(crate) slots: Option<Arc<dyn SendSlots>>,
+    pub(crate) upstream: Option<UpstreamFor>,
+    pub(crate) upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
 }
 
 impl RunShared {
@@ -266,6 +276,8 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         pause: config.pause,
         on_response: config.on_response,
         slots: config.slots,
+        upstream: config.upstream,
+        upstream_tls: config.upstream_tls,
     });
     let target = TargetHandle {
         req: latin1_decode(&request).into(),

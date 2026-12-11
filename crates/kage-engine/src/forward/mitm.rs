@@ -677,10 +677,13 @@ pub(crate) async fn hyper_h2(
     conn_ctx: &Arc<ConnContext>,
     io: BoxUpstreamIo,
 ) -> Result<HyperH2Sender, ProxyError> {
-    let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-        .handshake(TokioIo::new(io))
-        .await
-        .map_err(|e| ProxyError::UpstreamDial(format!("upstream h2 handshake: {e}")))?;
+    let (sender, conn) = tokio::time::timeout(
+        crate::upstream::HANDSHAKE_TIMEOUT,
+        hyper::client::conn::http2::Builder::new(TokioExecutor::new()).handshake(TokioIo::new(io)),
+    )
+    .await
+    .map_err(|_| ProxyError::UpstreamDial("upstream h2 handshake: timed out".to_owned()))?
+    .map_err(|e| ProxyError::UpstreamDial(format!("upstream h2 handshake: {e}")))?;
     spawn_upstream_conn(core, conn_ctx, conn);
     Ok(sender)
 }
@@ -694,11 +697,13 @@ async fn mirror_h2(
     spec: &crate::fingerprint::h2tap::H2Spec,
     io: BoxUpstreamIo,
 ) -> Result<MirrorH2Sender, ProxyError> {
-    let (sender, conn) = spec
-        .client_builder()
-        .handshake::<_, bytes::Bytes>(io)
-        .await
-        .map_err(|e| ProxyError::UpstreamDial(format!("upstream h2 handshake: {e}")))?;
+    let (sender, conn) = tokio::time::timeout(
+        crate::upstream::HANDSHAKE_TIMEOUT,
+        spec.client_builder().handshake::<_, bytes::Bytes>(io),
+    )
+    .await
+    .map_err(|_| ProxyError::UpstreamDial("upstream h2 handshake: timed out".to_owned()))?
+    .map_err(|e| ProxyError::UpstreamDial(format!("upstream h2 handshake: {e}")))?;
     spawn_upstream_conn(core, conn_ctx, conn);
     Ok(sender)
 }

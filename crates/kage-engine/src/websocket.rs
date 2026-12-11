@@ -117,6 +117,24 @@ fn extract_101_forward_headers(
     out
 }
 
+/// The `ws://` URL of a plain WebSocket inside a CONNECT tunnel: the dialed CONNECT authority
+/// plus the request's path and query.
+fn plain_ws_url(connect_authority: &str, target: &str) -> Result<Uri, ProxyError> {
+    let path = if target.contains("://") {
+        target
+            .parse::<Uri>()
+            .ok()
+            .and_then(|u| u.path_and_query().map(|p| p.as_str().to_owned()))
+    } else {
+        Some(target.to_owned())
+    }
+    .filter(|p| p.starts_with('/'))
+    .unwrap_or_else(|| "/".to_owned());
+    format!("ws://{connect_authority}{path}")
+        .parse::<Uri>()
+        .map_err(|e| ProxyError::WebSocket(format!("parse ws url: {e}")))
+}
+
 /// Handles a plain `ws://` upgrade inside a `CONNECT` tunnel, reusing the CONNECT `flow`.
 pub(crate) async fn handle_plain_ws<C>(
     server_conn: BoxUpstreamIo,
@@ -180,6 +198,10 @@ where
     } else {
         head.target.clone()
     };
+    // The flow's URL is the dialed CONNECT authority plus the path, so the recorder and
+    // `ws.send` see an absolute ws:// URL (the CONNECT flow's is authority-form).
+    let connect_authority = uri_host_port(&flow.request.url).to_owned();
+    flow.request.url = plain_ws_url(&connect_authority, &head.target)?;
     let server_url = format!("ws://{host}{target_path}");
     let mut upstream_req = server_url
         .into_client_request()
@@ -737,5 +759,20 @@ pub(crate) fn wss_upstream_info(req: &FlowRequest) -> UpstreamRequestInfo {
         method: req.method.clone(),
         host,
         url: req.url.clone(),
+    }
+}
+
+#[cfg(test)]
+mod plain_ws_tests {
+    use super::plain_ws_url;
+
+    #[test]
+    fn plain_ws_url_is_absolute() {
+        let u = |a: &str, t: &str| plain_ws_url(a, t).expect("url").to_string();
+        assert_eq!(u("example.com:8080", "/chat?x=1"), "ws://example.com:8080/chat?x=1");
+        assert_eq!(u("example.com:80", "http://other/p"), "ws://example.com:80/p");
+        assert_eq!(u("h:1", "*"), "ws://h:1/");
+        let parsed = url::Url::parse(&u("example.com:8080", "/chat")).expect("parse");
+        assert_eq!(parsed.host_str(), Some("example.com"));
     }
 }

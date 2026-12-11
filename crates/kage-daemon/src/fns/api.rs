@@ -131,6 +131,7 @@ async fn grpc_conn(
         timeout: timeout_of(a)?,
         verify_certificates: tls_policy.verifies(),
         tls_policy: Some(tls_policy),
+        upstream: cx.d.traffic.upstream_for(endpoint),
     };
     Connection::open(&cfg, endpoint, version)
         .await

@@ -177,6 +177,10 @@ impl Traffic {
             }
             .into());
         }
+        let mut cfg = cfg;
+        if cfg.dial_context.is_none() {
+            cfg.dial_context = Some(self.routed_dialer(direct_dialer()));
+        }
         let cfg = cfg.with_defaults();
         let bind_err = |source| WireGuardError::Bind {
             addr: cfg.addr.clone(),

@@ -18,6 +18,7 @@ kage-proxy = { workspace = true, optional = true }
 kage-hook = { workspace = true }
 kage-engine = { workspace = true }
 kage-scope = { workspace = true }
+url = { workspace = true }
 kage-wire = { workspace = true }
 kage-quic = { workspace = true }
 bytes = { workspace = true }

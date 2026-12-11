@@ -274,6 +274,8 @@ fn new_engine(shared: &RunShared, opts: &Map) -> Fallible<EngineHandle> {
             pause: shared.pause.clone(),
             on_response: shared.on_response.clone(),
             slots: shared.slots.clone(),
+            upstream: shared.upstream.clone(),
+            upstream_tls: shared.upstream_tls.clone(),
         },
     )?;
     let core = Arc::new(core);

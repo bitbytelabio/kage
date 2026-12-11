@@ -467,6 +467,11 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             pool: Arc::clone(&pool),
             ctl: Arc::clone(&live.ctl),
         })),
+        upstream: Some({
+            let t = Arc::clone(&cx.d.traffic);
+            Arc::new(move |a: &str| t.upstream_for(a))
+        }),
+        upstream_tls: Some(cx.d.traffic.upstream_tls()),
         limits: kage_intruder::Limits {
             max_concurrent_connections: pool.max_concurrent(),
             ..kage_intruder::Limits::default()

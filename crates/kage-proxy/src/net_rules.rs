@@ -159,6 +159,19 @@ impl Traffic {
         self.proxy.upstream_tls()
     }
 
+    /// A listener dialer through `--upstream`/`net.routes` (the routes read at each dial),
+    /// `direct` for targets without a route.
+    pub(crate) fn routed_dialer(self: &Arc<Self>, direct: crate::net::DialFn) -> crate::net::DialFn {
+        let t = Arc::downgrade(self);
+        crate::net::routed_dialer(
+            Arc::new(move |addr: &str| match t.upgrade() {
+                Some(t) => (t.upstream_for(addr), t.upstream_tls()),
+                None => (None, Arc::new(kage_engine::UpstreamTlsPolicy::insecure())),
+            }),
+            direct,
+        )
+    }
+
     /// Turns invisible proxying on the main port on or off: origin-form requests go to their
     /// `Host`, TLS is intercepted for its SNI (clients redirected by DNS or a hosts file).
     pub fn set_invisible(&self, on: bool) {

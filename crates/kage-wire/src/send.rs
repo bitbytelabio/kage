@@ -163,7 +163,13 @@ pub async fn dial_quic(
     }
     let crypto = kage_engine::quic_crypto(policy, &ep.target())
         .map_err(|e| WireError::Tls(e.to_string()))?;
-    let addrs = resolve_addrs(ep, resolve).await?;
+    // A caller's resolver may wait on approval; the system resolver may not hang.
+    let addrs = match resolve {
+        Some(_) => resolve_addrs(ep, resolve).await?,
+        None => tokio::time::timeout(timeout, resolve_addrs(ep, None))
+            .await
+            .map_err(|_| WireError::Timeout)??,
+    };
     let host = ep.host.trim_matches(|c| c == '[' || c == ']');
     let opts = kage_quic::quic::DialOptions::new(addrs, host, crypto, timeout);
     kage_quic::quic::dial(opts).await.map_err(|e| match e {

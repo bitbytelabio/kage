@@ -250,6 +250,10 @@ impl Traffic {
         if !TRANSPARENT_TCP_SUPPORTED && cfg.orig_dst.is_none() {
             return Err(TransparentTcpError::Unsupported.into());
         }
+        let mut cfg = cfg;
+        if cfg.dial_context.is_none() {
+            cfg.dial_context = Some(self.routed_dialer(direct_dialer()));
+        }
         let cfg = cfg.with_defaults();
         let Some((host, _port)) = split_host_port_strict(&cfg.addr) else {
             return Err(TransparentTcpError::InvalidListenAddr { addr: cfg.addr }.into());

@@ -79,6 +79,18 @@ pub(crate) fn wants_upgrade(req: &Request<Incoming>) -> Option<Vec<u8>> {
 /// The HPACK block of stream 1: the request's pseudo-headers and its headers minus the
 /// connection-specific ones; `None` when it does not fit one frame.
 pub(crate) fn stream1_block(req: &Request<Incoming>) -> Option<Vec<u8>> {
+    let fields = stream1_fields(req.method().as_str(), req.uri(), req.headers())?;
+    let block = kage_http::hpack::encode(&fields);
+    (block.len() <= MAX_BLOCK).then_some(block)
+}
+
+/// The header fields of stream 1 (see [`stream1_block`]); `:scheme` is the request's own
+/// (`https` for an absolute `https://` target), `http` for origin-form.
+fn stream1_fields(
+    method: &str,
+    uri: &http::Uri,
+    headers: &http::HeaderMap,
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     const DROPPED: &[&str] = &[
         "connection",
         "upgrade",
@@ -88,26 +100,21 @@ pub(crate) fn stream1_block(req: &Request<Incoming>) -> Option<Vec<u8>> {
         "transfer-encoding",
         "host",
     ];
-    let authority = req
-        .uri()
-        .authority()
-        .map(|a| a.as_str().to_owned())
-        .or_else(|| header_str(req, "host").map(str::to_owned))?;
-    let path = req
-        .uri()
-        .path_and_query()
-        .map_or("/", |p| p.as_str())
-        .to_owned();
+    let authority = uri.authority().map(|a| a.as_str().to_owned()).or_else(|| {
+        headers
+            .get(http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    })?;
+    let path = uri.path_and_query().map_or("/", |p| p.as_str()).to_owned();
+    let scheme = uri.scheme_str().unwrap_or("http").to_ascii_lowercase();
     let mut fields: Vec<(Vec<u8>, Vec<u8>)> = vec![
-        (
-            b":method".to_vec(),
-            req.method().as_str().as_bytes().to_vec(),
-        ),
-        (b":scheme".to_vec(), b"http".to_vec()),
+        (b":method".to_vec(), method.as_bytes().to_vec()),
+        (b":scheme".to_vec(), scheme.into_bytes()),
         (b":authority".to_vec(), authority.into_bytes()),
         (b":path".to_vec(), path.into_bytes()),
     ];
-    for (name, value) in req.headers() {
+    for (name, value) in headers {
         let name = name.as_str();
         if DROPPED.contains(&name)
             || (name == "te" && !value.as_bytes().eq_ignore_ascii_case(b"trailers"))
@@ -116,8 +123,7 @@ pub(crate) fn stream1_block(req: &Request<Incoming>) -> Option<Vec<u8>> {
         }
         fields.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
     }
-    let block = kage_http::hpack::encode(&fields);
-    (block.len() <= MAX_BLOCK).then_some(block)
+    Some(fields)
 }
 
 fn frame_header(len: usize, kind: u8, flags: u8, stream: u32) -> [u8; FRAME_HEADER] {
@@ -136,6 +142,8 @@ pub(crate) struct UpgradedIo<I> {
     /// Bytes to hand out before reading on.
     out: Vec<u8>,
     pos: usize,
+    /// When a client that has not sent its preface and SETTINGS is dropped.
+    deadline: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl<I> UpgradedIo<I> {
@@ -146,6 +154,7 @@ impl<I> UpgradedIo<I> {
             head: Vec::new(),
             out: Vec::new(),
             pos: 0,
+            deadline: Box::pin(tokio::time::sleep(crate::upstream::HANDSHAKE_TIMEOUT)),
         }
     }
 
@@ -207,6 +216,12 @@ impl<I: AsyncRead + Unpin> AsyncRead for UpgradedIo<I> {
             }
             if this.pending.is_none() {
                 return Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
+            if this.deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "h2c: no HTTP/2 preface in time",
+                )));
             }
             let mut chunk = [0u8; 4096];
             let mut rb = ReadBuf::new(&mut chunk);
@@ -308,6 +323,31 @@ mod tests {
         want.extend_from_slice(b"BLOCK");
         want.extend_from_slice(b"rest");
         assert_eq!(got, want);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_client_times_out() {
+        let (_keep, srv) = tokio::io::duplex(64);
+        let mut io = UpgradedIo::new(srv, Vec::new(), Vec::new());
+        let mut got = Vec::new();
+        let err = io.read_to_end(&mut got).await.expect_err("timed out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn stream1_keeps_the_request_scheme() {
+        let scheme = |u: &str| -> Vec<u8> {
+            let mut h = http::HeaderMap::new();
+            h.insert(http::header::HOST, "a.test".parse().expect("host"));
+            stream1_fields("GET", &u.parse().expect("uri"), &h)
+                .expect("fields")
+                .into_iter()
+                .find(|(k, _)| k == b":scheme")
+                .expect(":scheme")
+                .1
+        };
+        assert_eq!(scheme("https://a.test/x"), b"https");
+        assert_eq!(scheme("/x"), b"http");
     }
 
     #[tokio::test]

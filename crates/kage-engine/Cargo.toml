@@ -64,5 +64,6 @@ workspace = true
 
 [dev-dependencies]
 serde_json = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 loona-hpack = { workspace = true }
 kage-quic = { workspace = true, features = ["testing"] }

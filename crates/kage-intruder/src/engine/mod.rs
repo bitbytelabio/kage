@@ -377,6 +377,8 @@ pub(crate) struct RunHooks {
     pub(crate) pause: Option<watch::Receiver<bool>>,
     pub(crate) on_response: Option<crate::script::OnResponse>,
     pub(crate) slots: Option<Arc<dyn crate::script::SendSlots>>,
+    pub(crate) upstream: Option<crate::script::UpstreamFor>,
+    pub(crate) upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
 }
 
 pub(crate) struct EngineCore {
@@ -412,6 +414,9 @@ pub(crate) struct EngineCore {
     on_response: Option<crate::script::OnResponse>,
     /// The run's shared cap on requests in flight.
     slots: Option<Arc<dyn crate::script::SendSlots>>,
+    /// The upstream proxy route of the run.
+    upstream: Option<crate::script::UpstreamFor>,
+    upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
 }
 
 impl EngineCore {
@@ -489,6 +494,8 @@ impl EngineCore {
             pause: hooks.pause,
             on_response: hooks.on_response,
             slots: hooks.slots,
+            upstream: hooks.upstream,
+            upstream_tls: hooks.upstream_tls,
         })
     }
 
@@ -744,14 +751,29 @@ impl EngineCore {
     }
 
     /// Opens a QUIC connection to the endpoint offering ALPN `h3` (HTTP/3 engine).
+    /// The upstream proxy this engine's TCP connections go through.
+    fn proxy(&self) -> Option<url::Url> {
+        let ep = &self.cfg.endpoint;
+        self.upstream
+            .as_ref()
+            .and_then(|f| f(&kage_scope::join_host_port(&ep.host, &ep.port.to_string())))
+    }
+
     pub(crate) async fn connect_quic(&self) -> Result<kage_quic::quinn::Connection, String> {
+        if self.proxy().is_some() {
+            return Err("HTTP/3 cannot go through an upstream proxy".to_owned());
+        }
         let ep = &self.cfg.endpoint;
         let addrs = match &self.resolve {
             Some(resolve) => self.allowed_addrs(resolve).await?,
-            None => tokio::net::lookup_host((ep.host.as_str(), ep.port))
-                .await
-                .map_err(|e| format!("resolve {}: {e}", ep.host))?
-                .collect(),
+            None => tokio::time::timeout(
+                self.cfg.timeout,
+                tokio::net::lookup_host((ep.host.as_str(), ep.port)),
+            )
+            .await
+            .map_err(|_| format!("resolve {} timed out", ep.host))?
+            .map_err(|e| format!("resolve {}: {e}", ep.host))?
+            .collect(),
         };
         let crypto = self
             .quic_crypto
@@ -775,15 +797,49 @@ impl EngineCore {
             Some(resolve) => Some(self.allowed_addrs(resolve).await?),
             None => None,
         };
-        let tcp = kage_wire::connect_tcp(addrs.as_deref(), &ep.host, ep.port, self.cfg.timeout)
-            .await
-            .map_err(|e| match e {
-                kage_wire::WireError::Timeout => "connect timed out".to_owned(),
-                kage_wire::WireError::Dial(e) => e,
-                other => other.to_string(),
-            })?;
+        let tcp: BoxIo = match self.proxy() {
+            Some(proxy) => {
+                // Through the route's proxy: each allowed address (or the name), one deadline.
+                let targets: Vec<String> = match &addrs {
+                    Some(a) => a.iter().map(ToString::to_string).collect(),
+                    None => vec![kage_scope::join_host_port(&ep.host, &ep.port.to_string())],
+                };
+                let tls = self
+                    .upstream_tls
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(kage_engine::UpstreamTlsPolicy::insecure()));
+                let deadline = tokio::time::Instant::now() + self.cfg.timeout;
+                let mut last = "the route allows no address".to_owned();
+                let mut io = None;
+                for t in targets {
+                    match tokio::time::timeout_at(
+                        deadline,
+                        kage_engine::dial_upstream(Some(&proxy), &t, &tls),
+                    )
+                    .await
+                    {
+                        Ok(Ok(c)) => {
+                            io = Some(c);
+                            break;
+                        }
+                        Ok(Err(e)) => last = e.to_string(),
+                        Err(_) => return Err("connect timed out".to_owned()),
+                    }
+                }
+                Box::new(io.ok_or(last)?)
+            }
+            None => Box::new(
+                kage_wire::connect_tcp(addrs.as_deref(), &ep.host, ep.port, self.cfg.timeout)
+                    .await
+                    .map_err(|e| match e {
+                        kage_wire::WireError::Timeout => "connect timed out".to_owned(),
+                        kage_wire::WireError::Dial(e) => e,
+                        other => other.to_string(),
+                    })?,
+            ),
+        };
         let Some(tls) = &self.tls else {
-            return Ok((Box::new(tcp), None));
+            return Ok((tcp, None));
         };
         let name =
             kage_engine::server_name_for_upstream("", &ep.host).map_err(|e| e.to_string())?;

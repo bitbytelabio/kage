@@ -557,6 +557,65 @@ async fn check_request_vets_each_queued_request() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_goes_through_upstream() {
+    // A CONNECT proxy that then answers the request itself.
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let proxy = ln.local_addr().expect("addr");
+    let seen = Arc::new(Mutex::new(String::new()));
+    let seen2 = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let (mut s, _) = ln.accept().await.expect("accept");
+        let mut got = Vec::new();
+        let mut buf = [0u8; 2048];
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut buf).await.expect("read");
+            if n == 0 {
+                return;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        *seen2.lock().unwrap() = String::from_utf8_lossy(&got)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await
+            .expect("established");
+        let mut req = Vec::new();
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut buf).await.expect("read");
+            if n == 0 {
+                return;
+            }
+            req.extend_from_slice(&buf[..n]);
+        }
+        let _ = s
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await;
+    });
+    let script = r#"
+        fn queue_requests(target, wordlists) {
+            let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 1 });
+            engine.queue(target.req, "x");
+        }
+        fn handle_response(req, interesting) { table.add(req); }
+    "#;
+    let route = url::Url::parse(&format!("http://{proxy}")).expect("url");
+    let base = RunConfig {
+        upstream: Some(Arc::new(move |_: &str| Some(route.clone()))),
+        ..RunConfig::default()
+    };
+    let out = run_with(script, "http://target.test:8080".to_owned(), base)
+        .await
+        .unwrap();
+    assert_eq!(out.script_error, None);
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.rows[0].status, 200, "{:?}", out.rows[0]);
+    assert_eq!(*seen.lock().unwrap(), "CONNECT target.test:8080 HTTP/1.1");
+}
+
 fn with_extra_wordlist(name: &str, text: &str) -> RunConfig {
     RunConfig {
         extra_wordlists: vec![(name.to_owned(), Arc::from(text))],

@@ -79,8 +79,8 @@ pub use listener::wireguard::{
 };
 pub use natural_key::template_path;
 pub use net::{
-    AsyncConn, BoxConn, CancellationToken, DialError, DialFn, Udp4ResolverFn, direct_dialer,
-    gated_dialer, gated_udp4_resolver, system_udp4_resolver,
+    AsyncConn, BoxConn, CancellationToken, DialError, DialFn, RouteFn, Udp4ResolverFn,
+    direct_dialer, gated_dialer, gated_udp4_resolver, routed_dialer, system_udp4_resolver,
 };
 pub use net_rules::UpstreamRoute;
 pub use pace::{NoopPacer, PACE_WAIT_MAX, PaceGuard, Pacer};
