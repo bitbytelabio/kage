@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["crates/kage-rewrite/fuzz"]
 
 [workspace.package]
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
