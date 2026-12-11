@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kage_proxy::{MacroExpand, MacroGate, ReplayMode, Resolve};
+use kage_proxy::{MacroAdmit, MacroExpand, MacroGate, ReplayMode, Resolve};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_session::{
     BrowserLogin, Extraction, Indicator, MacroStep, Persona, PersonaState, RefreshMacro,
@@ -18,35 +18,58 @@ use super::http::{Draft, SendOpts, send_draft};
 use crate::daemon::{Cx, Daemon};
 
 /// Dials macro targets through the system resolver (the scope view never blocks).
-fn open_gate() -> MacroGate {
-    Arc::new(|_host: &str, _method: &str| {
-        let r: Resolve = Arc::new(|host: String, port: u16| {
-            Box::pin(async move {
-                tokio::net::lookup_host((host.as_str(), port))
-                    .await
-                    .map(|i| i.collect())
-                    .map_err(|e| e.to_string())
-            })
-                as Pin<
-                    Box<
-                        dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, String>>
-                            + Send,
-                    >,
-                >
-        });
-        Ok(r)
+fn open_resolve() -> Resolve {
+    Arc::new(|host: String, port: u16| {
+        Box::pin(async move {
+            tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map(|i| i.collect())
+                .map_err(|e| e.to_string())
+        })
+            as Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, String>>
+                        + Send,
+                >,
+            >
     })
 }
 
-/// The gate login macros of `cx`'s sends dial through: the egress gate when the session's
-/// egress is enforced, else [`open_gate`].
+/// The gate login macro steps of `cx`'s sends pass, like any send: the full-URL scope check
+/// when the session's egress is enforced (dialed through the egress gate), the request budget,
+/// a pool slot held for the step, and the host's pace.
 pub(crate) fn macro_gate(cx: &Cx) -> MacroGate {
-    match crate::egress::EgressGate::for_session(cx) {
-        Some(g) => Arc::new(move |_host: &str, _method: &str| {
-            Ok(kage_intruder::gated_resolve(Arc::clone(&g)))
-        }),
-        None => open_gate(),
-    }
+    let cx = cx.clone();
+    Arc::new(move |url: &url::Url, _method: &str| {
+        let cx = cx.clone();
+        let url = url.clone();
+        Box::pin(async move {
+            crate::egress::check_url(&cx, url.as_str()).map_err(|e| e.message)?;
+            super::http::spend(&cx, 1).map_err(|e| e.message)?;
+            let host = url.host_str().unwrap_or_default().to_owned();
+            let pool = cx
+                .d
+                .pools
+                .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))
+                .map_err(|e| e.message)?;
+            let permit = pool
+                .acquire(&host, cx.job.as_deref())
+                .await
+                .map_err(|e| e.message)?;
+            let rps = cx.d.config.get().pacer.rps.unwrap_or(10.0);
+            if !host.is_empty() && rps > 0.0 {
+                cx.d.pacer.acquire(&host, rps).await;
+            }
+            let resolve = match crate::egress::EgressGate::for_session(&cx) {
+                Some(g) => kage_intruder::gated_resolve(g),
+                None => open_resolve(),
+            };
+            Ok(MacroAdmit {
+                resolve,
+                permit: Some(Box::new(permit) as Box<dyn Send>),
+            })
+        })
+    })
 }
 
 /// Expands vault placeholders in login macro steps as `cx`'s session (values it sends stay

@@ -5,10 +5,11 @@
 //!
 //! The capture proxy stays transparent (DR-1 in `docs/decisions.md`): proxied client traffic is
 //! never gated. Agent entry points that reach the proxy (`browser.open`, `icpt.fwd` URL edits,
-//! `rewrite.add` targets, `ws.send`) call [`check`] / [`check_origin`] at the call site, and the
-//! OAST server is checked as infrastructure by [`check_infra`] (DR-2).
+//! `rewrite.add` targets, `ws.send`) call [`check`] / [`check_url`] at the call site, and
+//! operator infrastructure (the OAST server, fumi, 2Captcha) is resolved once, vetted and
+//! pinned by [`infra_pin`] (DR-2).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -116,38 +117,119 @@ fn host_port(u: &url::Url) -> (String, u16) {
     (host, u.port_or_known_default().unwrap_or(443))
 }
 
-/// Like [`check`] at the authority level only (no path): for targets that receive many paths,
-/// such as a `map_remote` / `set_target` origin.
-pub(crate) async fn check_origin(cx: &Cx, url: &str) -> Result<(), CallError> {
-    if !enforced(&cx.d, &cx.s) {
-        return Ok(());
-    }
-    let u = url::Url::parse(url).map_err(|e| CallError::usage(format!("url {url:?}: {e}")))?;
-    let (host, port) = host_port(&u);
-    allowed(&cx.d.scope.rules(), &host, port)
-        .await
-        .map(drop)
-        .map_err(blocked)
+/// The scope rules when `cx`'s egress is enforced.
+pub(crate) fn enforced_rules(cx: &Cx) -> Option<ScopeRules> {
+    enforced(&cx.d, &cx.s).then(|| cx.d.scope.rules())
 }
 
-/// Checks operator infrastructure (the OAST server, DR-2): it need not be in scope, but with
-/// enforcement on it is refused when it resolves to a non-public address outside the scope.
-pub(crate) async fn check_infra(cx: &Cx, url: &str) -> Result<(), CallError> {
-    if !enforced(&cx.d, &cx.s) {
-        return Ok(());
-    }
-    let u = url::Url::parse(url).map_err(|e| CallError::usage(format!("url {url:?}: {e}")))?;
-    let (host, port) = host_port(&u);
-    let rules = cx.d.scope.rules();
-    for ip in resolve(&host, port).await.map_err(blocked)? {
-        if kage_scope::is_non_public_addr(Some(ip)) && !authority_ok(&rules, &ip.to_string(), port)
+/// The scope rules for background work with no session: scope.toml's `enforce`.
+pub(crate) fn background_rules(d: &Daemon) -> Option<ScopeRules> {
+    d.scope.file().enforce.then(|| d.scope.rules())
+}
+
+/// Infrastructure resolved once: the host and the only addresses it may be dialed at.
+pub(crate) struct InfraPin {
+    pub host: String,
+    pub addrs: Vec<SocketAddr>,
+}
+
+/// Checks already-resolved infrastructure addresses (no DNS): a non-public address the scope
+/// does not include is refused.
+pub(crate) fn infra_addrs_ok(
+    rules: &ScopeRules,
+    host: &str,
+    addrs: &[SocketAddr],
+) -> Result<(), CallError> {
+    for a in addrs {
+        if kage_scope::is_non_public_addr(Some(a.ip()))
+            && !authority_ok(rules, &a.ip().to_string(), a.port())
         {
             return Err(blocked(format!(
-                "{host} resolves to {ip}, a non-public address outside the scope"
+                "{host} resolves to {}, a non-public address outside the scope",
+                a.ip()
             )));
         }
     }
     Ok(())
+}
+
+/// Resolves operator infrastructure `url` once (always) and, with `rules`, vets the addresses
+/// (DR-2: it need not be in scope, but may not reach a non-public address outside it). The
+/// caller must dial only the returned addresses.
+pub(crate) async fn infra_pin(rules: Option<&ScopeRules>, url: &str) -> Result<InfraPin, CallError> {
+    let u = url::Url::parse(url).map_err(|e| CallError::usage(format!("url {url:?}: {e}")))?;
+    let (host, port) = host_port(&u);
+    let fail = |e: String| {
+        if rules.is_some() {
+            blocked(e)
+        } else {
+            CallError::runtime(e)
+        }
+    };
+    let ips = resolve(&host, port).await.map_err(fail)?;
+    if ips.is_empty() {
+        return Err(fail(format!("{host} has no address")));
+    }
+    let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
+    if let Some(r) = rules {
+        infra_addrs_ok(r, &host, &addrs)?;
+    }
+    Ok(InfraPin {
+        host: host.trim_matches(['[', ']']).to_owned(),
+        addrs,
+    })
+}
+
+/// Whether `url` (scheme, host, port and path) is in scope; no DNS.
+pub(crate) fn url_rule_ok(rules: &ScopeRules, url: &str) -> Result<(), String> {
+    let u = url::Url::parse(url).map_err(|e| format!("url {url:?}: {e}"))?;
+    if !rules.has_includes() {
+        return Err(NO_INCLUDES.to_owned());
+    }
+    if !rules.url_in(u.as_str()) {
+        return Err(format!("{u} is out of scope"));
+    }
+    Ok(())
+}
+
+/// Refuses `url` (scheme, host, port and path; no DNS) when `cx`'s egress is enforced and the
+/// URL is out of scope.
+pub(crate) fn check_url(cx: &Cx, url: &str) -> Result<(), CallError> {
+    match enforced_rules(cx) {
+        Some(r) => url_rule_ok(&r, url).map_err(blocked),
+        None => Ok(()),
+    }
+}
+
+/// The URL an HTTP/1 request means: an absolute-form target as is; origin-form `/…` on the
+/// Host header (else `authority`); `*` or authority-form as the origin root. `None` without a
+/// request line.
+pub(crate) fn raw_request_url(scheme: &str, authority: &str, raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(&raw[..raw.len().min(64 << 10)]);
+    let mut lines = text.split('\n').map(|l| l.trim_end_matches('\r'));
+    let mut parts = lines.next()?.split(' ').filter(|p| !p.is_empty());
+    let (_method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    if target.contains("://") {
+        return Some(target.to_owned());
+    }
+    let host = lines
+        .take_while(|l| !l.is_empty())
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("host")
+                .then(|| v.trim().to_owned())
+        })
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| authority.to_owned());
+    if target.starts_with('/') {
+        Some(format!("{scheme}://{host}{target}"))
+    } else {
+        Some(format!("{scheme}://{host}/"))
+    }
 }
 
 /// A dial gate for jobs of an enforced session: every connection is checked and pinned to the
@@ -234,6 +316,41 @@ mod tests {
             allowed(&with_lo, "localhost", 80).await.is_ok(),
             "loopback explicitly in scope"
         );
+    }
+
+    #[test]
+    fn infra_addrs_are_checked_without_dns() {
+        let r = rules(&["*.example.test"]);
+        let a = |s: &str| vec![s.parse::<SocketAddr>().unwrap()];
+        let e = infra_addrs_ok(&r, "h", &a("127.0.0.1:443")).unwrap_err();
+        assert!(e.message.contains("non-public"), "{}", e.message);
+        assert!(infra_addrs_ok(&r, "h", &a("93.184.216.34:443")).is_ok());
+        assert!(infra_addrs_ok(&rules(&["127.0.0.0/8"]), "h", &a("127.0.0.1:80")).is_ok());
+    }
+
+    #[test]
+    fn raw_request_url_uses_target_and_host() {
+        assert_eq!(
+            raw_request_url("https", "a.test", b"GET /admin HTTP/1.1\r\nHost: b.test\r\n\r\n").as_deref(),
+            Some("https://b.test/admin")
+        );
+        assert_eq!(
+            raw_request_url("https", "a.test", b"GET /admin HTTP/1.1\r\n\r\n").as_deref(),
+            Some("https://a.test/admin")
+        );
+        assert_eq!(
+            raw_request_url("https", "a.test", b"GET http://c.test/x HTTP/1.1\r\n\r\n").as_deref(),
+            Some("http://c.test/x")
+        );
+        assert_eq!(raw_request_url("https", "a.test", b"garbage"), None);
+    }
+
+    #[test]
+    fn url_rule_checks_scheme_and_path() {
+        let r = rules(&["https://127.0.0.1/api/"]);
+        assert!(url_rule_ok(&r, "https://127.0.0.1/api/x").is_ok());
+        assert!(url_rule_ok(&r, "https://127.0.0.1/admin").is_err());
+        assert!(url_rule_ok(&r, "http://127.0.0.1:443/api/x").is_err());
     }
 
     #[tokio::test]

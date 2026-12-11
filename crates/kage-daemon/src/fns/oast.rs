@@ -10,11 +10,14 @@ use super::expand::token;
 use crate::daemon::{Cx, Daemon};
 
 /// Polls once, stores hits and emits their events; returns the new hits as JSON.
-pub(crate) async fn poll_and_emit(d: &std::sync::Arc<Daemon>) -> Result<Vec<Value>, CallError> {
+pub(crate) async fn poll_and_emit(
+    d: &std::sync::Arc<Daemon>,
+    rules: Option<&kage_scope::ScopeRules>,
+) -> Result<Vec<Value>, CallError> {
     let traffic = std::sync::Arc::clone(&d.traffic);
     let hits = d
         .oast
-        .poll(move |nonce| {
+        .poll(rules, move |nonce| {
             traffic
                 .find_exchanges_containing(nonce, 1)
                 .ok()
@@ -143,7 +146,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 // A read-only session reads the hits the daemon's pump stored; polling would
                 // store hits and file findings.
                 if !cx.s.ro {
-                    poll_and_emit(&cx.d).await?;
+                    poll_and_emit(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await?;
                 }
                 let hits = cx.d.oast.hits(nonce.as_deref(), after, 200)?;
                 let hits: Vec<_> = hits.iter().filter(|h| h.purpose == "probe").map(super::super::oast::Hit::json).collect();

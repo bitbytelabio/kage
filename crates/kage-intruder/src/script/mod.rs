@@ -33,9 +33,10 @@ pub type OpenFile = Arc<dyn Fn(&str) -> Result<File, String> + Send + Sync>;
 /// to. Called once per engine, before its first connection and outside the connect timeout.
 pub use kage_wire::Resolve;
 
-/// Vets each request as it is queued, with the engine endpoint's host and the request bytes
-/// after payload substitution; an error fails that `queue` call.
-pub type CheckRequest = Arc<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync>;
+/// Vets each request as it is queued, with the engine endpoint and the request bytes after
+/// payload substitution; an error fails that `queue` call.
+pub type CheckRequest =
+    Arc<dyn Fn(&kage_wire::endpoint::Endpoint, &[u8]) -> Result<(), String> + Send + Sync>;
 
 /// Sees every response as it arrives: the engine endpoint's host and the response head (status
 /// line and headers), e.g. to back off a host that answers 429.

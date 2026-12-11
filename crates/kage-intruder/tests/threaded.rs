@@ -522,10 +522,10 @@ async fn check_request_vets_each_queued_request() {
     let srv = serve(Opts::default()).await;
     let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let s = Arc::clone(&seen);
-    let check: CheckRequest = Arc::new(move |host, req| {
+    let check: CheckRequest = Arc::new(move |ep, req| {
         let method = String::from_utf8_lossy(req.split(|b| *b == b' ').next().unwrap_or_default())
             .into_owned();
-        s.lock().unwrap().push((host.to_owned(), method.clone()));
+        s.lock().unwrap().push((ep.host.clone(), method.clone()));
         if method == "POST" {
             Err("mutation lease required".to_owned())
         } else {

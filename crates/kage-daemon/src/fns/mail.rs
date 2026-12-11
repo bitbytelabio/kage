@@ -222,7 +222,10 @@ fn store_batch(
 
 /// Pulls new fumi mail once. Read-only (own cursor, never DELETE) unless the server reports
 /// `api >= 2`, then per-consumer cursor plus `POST /v1/ack`. Returns `(new, degraded)`.
-pub(crate) async fn fetch_fumi(d: &Arc<Daemon>) -> Result<(usize, bool), CallError> {
+pub(crate) async fn fetch_fumi(
+    d: &Arc<Daemon>,
+    rules: Option<&kage_scope::ScopeRules>,
+) -> Result<(usize, bool), CallError> {
     let d2 = Arc::clone(d);
     let token = tokio::task::spawn_blocking(move || fumi_token(&d2))
         .await
@@ -233,7 +236,9 @@ pub(crate) async fn fetch_fumi(d: &Arc<Daemon>) -> Result<(usize, bool), CallErr
             .with_hint("kage secret set fumi.token TOKEN (or KAGE_FUMI_TOKEN)"));
     };
     let cfg = d.config.get().fumi;
-    let f = Fumi::new(&cfg.url, &token);
+    // Operator infrastructure (DR-2): resolved once, vetted, and dialed only there.
+    let pin = crate::egress::infra_pin(rules, &cfg.url).await?;
+    let f = Fumi::new(&cfg.url, &token).pinned(&pin.host, &pin.addrs);
     let api = f.health().await.map(|h| h.api).unwrap_or(0);
     let v2 = api >= 2;
     // A multi-consumer fumi: this consumer sees all mail (the `{}` recipient filter), once.
@@ -364,7 +369,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let mut out = json!({"box": id, "h": format!("kage://mail/{id}"), "address": address, "provider": provider});
             if provider == "fumi" {
                 let d = Arc::clone(&cx.d);
-                if let Ok((_, true)) = fetch_fumi(&d).await {
+                if let Ok((_, true)) = fetch_fumi(&d, crate::egress::enforced_rules(&cx).as_ref()).await {
                     out["warning"] = json!("fumi: api<2, degraded (another consumer may delete mail first)");
                 }
             }
@@ -383,7 +388,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if a.bool("all")? {
                 // A read-only session sees what is stored; fetching would write.
                 if !cx.s.ro {
-                    let _ = fetch_fumi(&cx.d).await;
+                    let _ = fetch_fumi(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await;
                 }
                 return Ok(json!({"items": messages(&cx.d, "all", a.i64_or("after", 0)?, limit)?}));
             }
@@ -533,7 +538,14 @@ async fn poll_imported(cx: &Cx, id: &str) -> Result<(), CallError> {
     let der = base64::engine::general_purpose::STANDARD
         .decode(s("private_key").trim())
         .map_err(|e| CallError::runtime(format!("private key: {e}")))?;
-    let cfg = kage_oast::Config::new(s("endpoint"));
+    let ep = kage_oast::Endpoint::parse(&s("endpoint"))
+        .map_err(|e| CallError::usage(format!("imported Interactsh endpoint: {e}")))?;
+    crate::oast::public_gate(&ep.host, cx.d.config.get().oast.allow_public)?;
+    let (cfg, _) = crate::oast::vetted(
+        &kage_oast::Config::new(s("endpoint")),
+        crate::egress::enforced_rules(cx).as_ref(),
+    )
+    .await?;
     let sess = kage_oast::Session::restore(
         &cfg,
         kage_oast::SessionState {
@@ -596,7 +608,7 @@ async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
     }
     // `all` is the fumi catch-all (sink forwards), not a `mail_boxes` row.
     if id == "all" {
-        return fetch_fumi(&cx.d).await.map(drop);
+        return fetch_fumi(&cx.d, crate::egress::enforced_rules(cx).as_ref()).await.map(drop);
     }
     let provider: String =
         cx.d.state
@@ -610,11 +622,11 @@ async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
             .map_err(db_err)?
             .ok_or_else(|| CallError::not_found(format!("no mailbox {id}")))?;
     if provider == "fumi" {
-        fetch_fumi(&cx.d).await.map(drop)
+        fetch_fumi(&cx.d, crate::egress::enforced_rules(cx).as_ref()).await.map(drop)
     } else if provider == "oast-import" {
         poll_imported(cx, id).await
     } else {
-        super::oast::poll_and_emit(&cx.d).await.map(drop)
+        super::oast::poll_and_emit(&cx.d, crate::egress::enforced_rules(cx).as_ref()).await.map(drop)
     }
 }
 

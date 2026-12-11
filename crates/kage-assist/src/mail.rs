@@ -194,18 +194,31 @@ pub struct Fumi {
     http: reqwest::Client,
 }
 
+/// The fumi HTTP client; with `pin`, `host` resolves only to those addresses.
+fn fumi_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> reqwest::Client {
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .no_proxy();
+    if let Some((host, addrs)) = pin {
+        b = b.resolve_to_addrs(host, addrs);
+    }
+    b.build().unwrap_or_default()
+}
+
 impl Fumi {
     pub fn new(base: &str, token: &str) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .no_proxy()
-            .build()
-            .unwrap_or_default();
         Self {
             base: base.trim_end_matches('/').to_owned(),
             token: token.trim().to_owned(),
-            http,
+            http: fumi_http(None),
         }
+    }
+
+    /// Dials `host` only at `addrs` (vetted by the caller).
+    #[must_use]
+    pub fn pinned(mut self, host: &str, addrs: &[std::net::SocketAddr]) -> Self {
+        self.http = fumi_http(Some((host, addrs)));
+        self
     }
 
     async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, FumiError> {

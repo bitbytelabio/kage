@@ -40,19 +40,32 @@ pub struct TwoCaptcha {
     pub deadline: Duration,
 }
 
+/// The 2Captcha HTTP client; with `pin`, `host` resolves only to those addresses.
+fn captcha_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> reqwest::Client {
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    if let Some((host, addrs)) = pin {
+        b = b.resolve_to_addrs(host, addrs);
+    }
+    b.build().unwrap_or_default()
+}
+
 impl TwoCaptcha {
+    /// Dials `host` only at `addrs` (vetted by the caller).
+    #[must_use]
+    pub fn pinned(mut self, host: &str, addrs: &[std::net::SocketAddr]) -> Self {
+        self.http = captcha_http(Some((host, addrs)));
+        self
+    }
+
     /// A client of `base` (`https://api.2captcha.com`).
     pub fn new(key: &str, base: &str) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .unwrap_or_default();
         Self {
             key: key.trim().to_owned(),
             base: base.trim_end_matches('/').to_owned(),
-            http,
+            http: captcha_http(None),
             poll: Duration::from_secs(5),
             deadline: Duration::from_secs(180),
         }

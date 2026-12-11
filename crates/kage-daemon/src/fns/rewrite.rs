@@ -314,7 +314,7 @@ fn check_targets(cx: &Cx, rule: &RewriteRule) -> Result<(), CallError> {
     }
     tokio::runtime::Handle::current().block_on(async {
         for t in targets {
-            crate::egress::check_origin(cx, t).await?;
+            crate::egress::check(cx, t).await?;
         }
         Ok(())
     })

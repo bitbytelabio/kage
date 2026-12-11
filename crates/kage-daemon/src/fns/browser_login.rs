@@ -348,12 +348,22 @@ pub(crate) async fn run_login(
     let ctx = BrowserCtx::open(&run).await?;
     // With egress enforced every request the login makes (form posts, redirects, scripts,
     // workers) is checked, not only the goto URLs.
+    let targets = Arc::new(std::sync::Mutex::new(super::crawl_browser::Targets::new(
+        &ctx.target,
+    )));
     let guard = if crate::egress::EgressGate::for_session(cx).is_some() {
-        if let Err(e) = super::crawl_browser::intercept(&run, &ctx.sid).await {
+        let g = spawn_egress_guard(cx, &run, &ctx.sid, &targets);
+        let res = match super::crawl_browser::intercept(&run, &ctx.sid).await {
+            Ok(()) => super::crawl_browser::intercept_browser(&run).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = res {
+            g.abort();
+            super::crawl_browser::release_browser(&run, &targets).await;
             ctx.close(&run).await;
             return Err(browser_err(e));
         }
-        Some(spawn_egress_guard(cx, &run, &ctx.sid))
+        Some(g)
     } else {
         None
     };
@@ -362,6 +372,7 @@ pub(crate) async fn run_login(
         .unwrap_or_else(|_| Err(CallError::runtime("browser login: deadline passed")));
     if let Some(g) = guard {
         g.abort();
+        super::crawl_browser::release_browser(&run, &targets).await;
     }
     ctx.close(&run).await;
     out
@@ -369,9 +380,15 @@ pub(crate) async fn run_login(
 
 /// Decides the login page's paused requests by the session's egress scope, for the page and
 /// the workers and frames attached to it.
-fn spawn_egress_guard(cx: &Cx, run: &Arc<Running>, sid: &str) -> JoinHandle<()> {
+fn spawn_egress_guard(
+    cx: &Cx,
+    run: &Arc<Running>,
+    sid: &str,
+    targets: &Arc<std::sync::Mutex<super::crawl_browser::Targets>>,
+) -> JoinHandle<()> {
     let mut events = run.cdp.subscribe();
     let (cx, run, top) = (cx.clone(), Arc::clone(run), sid.to_owned());
+    let targets = Arc::clone(targets);
     let mut sessions: std::collections::HashSet<String> =
         std::collections::HashSet::from([top.clone()]);
     tokio::spawn(async move {
@@ -387,53 +404,36 @@ fn spawn_egress_guard(cx: &Cx, run: &Arc<Running>, sid: &str) -> JoinHandle<()> 
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
+            if super::crawl_browser::track_target(&run, &e, &mut sessions, &targets, true) {
+                continue;
+            }
             let Some(from) = e.session_id.clone().filter(|s| sessions.contains(s)) else {
                 continue;
             };
-            match e.method.as_str() {
-                "Target.attachedToTarget" => {
-                    let Some(child) = e.params["sessionId"].as_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    sessions.insert(child.clone());
-                    let run = Arc::clone(&run);
-                    tokio::spawn(async move {
-                        let _ = super::crawl_browser::intercept(&run, &child).await;
-                        let _ = run
-                            .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
-                            .await;
-                    });
-                }
-                "Target.detachedFromTarget" => {
-                    if let Some(child) = e.params["sessionId"].as_str() {
-                        sessions.remove(child);
-                    }
-                }
-                "Fetch.requestPaused" => {
-                    let (cx, run) = (cx.clone(), Arc::clone(&run));
-                    let id = e.params["requestId"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let url = e.params["request"]["url"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    tokio::spawn(async move {
-                        let web = url.starts_with("http://") || url.starts_with("https://");
-                        let (method, params) =
-                            if web && crate::egress::check(&cx, &url).await.is_err() {
-                                (
-                                    "Fetch.failRequest",
-                                    json!({"requestId": id, "errorReason": "BlockedByClient"}),
-                                )
-                            } else {
-                                ("Fetch.continueRequest", json!({"requestId": id}))
-                            };
-                        let _ = run.call(Some(&from), method, params).await;
-                    });
-                }
-                _ => {}
+            if e.method == "Fetch.requestPaused" {
+                let (cx, run) = (cx.clone(), Arc::clone(&run));
+                let id = e.params["requestId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let url = e.params["request"]["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                tokio::spawn(async move {
+                    let web = url.starts_with("http://") || url.starts_with("https://");
+                    // Under enforcement (this guard's only use) a non-web scheme is refused.
+                    let (method, params) =
+                        if !web || crate::egress::check(&cx, &url).await.is_err() {
+                            (
+                                "Fetch.failRequest",
+                                json!({"requestId": id, "errorReason": "BlockedByClient"}),
+                            )
+                        } else {
+                            ("Fetch.continueRequest", json!({"requestId": id}))
+                        };
+                    let _ = run.call(Some(&from), method, params).await;
+                });
             }
         }
     })

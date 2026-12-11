@@ -3375,7 +3375,15 @@ async fn replay_persona_refresh_retries_once() {
                 .map_err(|e| e.to_string())
         })
     });
-    let gate: kage_proxy::MacroGate = Arc::new(move |_: &str, _: &str| Ok(Arc::clone(&resolve)));
+    let gate: kage_proxy::MacroGate = Arc::new(move |_: &reqwest::Url, _: &str| {
+        let resolve = Arc::clone(&resolve);
+        Box::pin(async move {
+            Ok(kage_proxy::MacroAdmit {
+                resolve,
+                permit: None,
+            })
+        })
+    });
     let res = tr
         .replay(
             ReplayRequest {
@@ -4459,7 +4467,15 @@ async fn persona_macros_learn_cookies_expand_and_decode() {
                 .map_err(|e| e.to_string())
         })
     });
-    let gate: kage_proxy::MacroGate = Arc::new(move |_: &str, _: &str| Ok(Arc::clone(&resolve)));
+    let gate: kage_proxy::MacroGate = Arc::new(move |_: &reqwest::Url, _: &str| {
+        let resolve = Arc::clone(&resolve);
+        Box::pin(async move {
+            Ok(kage_proxy::MacroAdmit {
+                resolve,
+                permit: None,
+            })
+        })
+    });
     let expand: kage_proxy::MacroExpand =
         Arc::new(|t: &str| Ok(t.replace("{{acct:a.user}}", "alice")));
 

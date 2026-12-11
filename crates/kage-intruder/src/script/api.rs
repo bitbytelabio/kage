@@ -445,7 +445,7 @@ fn queue(
         to_h2(&bytes, &core.cfg.endpoint, true).map_err(|e| format!("{what}: {e}"))?;
     }
     if let Some(check) = &shared.check_request {
-        check(&core.cfg.endpoint.host, &bytes).map_err(|e| format!("{what}: {e}"))?;
+        check(&core.cfg.endpoint, &bytes).map_err(|e| format!("{what}: {e}"))?;
     }
     let head_request = bytes.starts_with(b"HEAD ");
     let record = ReqRecord {

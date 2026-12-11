@@ -463,6 +463,25 @@ pub(crate) async fn send_draft(
     let mut req = req;
     let url = req.url.clone();
     crate::egress::check(cx, &url).await?;
+    // A raw request goes where its own request line and Host say: that URL is checked too.
+    if let Some(raw) = &req.raw {
+        let u = url::Url::parse(&url).map_err(|e| CallError::usage(format!("url: {e}")))?;
+        let auth = match u.port() {
+            Some(p) => format!("{}:{p}", u.host_str().unwrap_or_default()),
+            None => u.host_str().unwrap_or_default().to_owned(),
+        };
+        match crate::egress::raw_request_url(u.scheme(), &auth, raw) {
+            Some(eff) => crate::egress::check_url(cx, &eff)?,
+            None if crate::egress::enforced(&cx.d, &cx.s) => {
+                return Err(CallError::new(
+                    "scope_blocked",
+                    "raw request has no HTTP/1 request line",
+                    kage_rpc::exit::DAEMON,
+                ));
+            }
+            None => {}
+        }
+    }
     // Enforced: dial the addresses the gate approves (no re-resolution in between), which
     // takes a direct mode. Rewrite rules and hooks need proxy mode, where the capture proxy
     // resolves and dials itself (and a map-remote rule can change the target): refused.

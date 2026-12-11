@@ -365,6 +365,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let compression = encoding_of(&a)?.unwrap_or(Compression::Identity);
             let timeout = timeout_of(&a)?;
             let message = a.get("message").filter(|m| !m.is_null()).cloned().unwrap_or_else(|| json!({}));
+            // URL-prefix scope rules see the RPC path, not just the authority.
+            let base = endpoint.trim_end_matches('/');
+            let slash = if path.starts_with('/') { "" } else { "/" };
+            crate::egress::check_url(&cx, &format!("{base}{slash}{path}"))?;
+            let reflect = !a.bool("raw")? && a.str("descriptor_set").is_none();
+            if reflect {
+                crate::egress::check_url(&cx, &format!("{base}/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"))?;
+            }
             spend(&cx, 1)?;
             let (rpool, host, _slot) = admit(&cx, &endpoint).await?;
             let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;

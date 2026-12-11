@@ -110,6 +110,7 @@ mod template;
 
 pub use bundled::{EXAMPLES, example, wordlist};
 pub use error::Error;
+pub use kage_wire::endpoint::{Endpoint, Scheme};
 pub use kage_wire::http1::split_message;
 pub use log::LogSink;
 pub use record::TableRow;

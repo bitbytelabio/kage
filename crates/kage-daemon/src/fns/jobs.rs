@@ -413,7 +413,16 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         let ctl = Arc::clone(&live.ctl);
         let (sent, capped) = (Arc::clone(&sent), Arc::clone(&capped));
         let cx3 = cx.clone();
-        Arc::new(move |host: &str, _req: &[u8]| -> Result<(), String> {
+        let rules = crate::egress::enforced_rules(cx);
+        Arc::new(move |ep: &kage_intruder::Endpoint, req: &[u8]| -> Result<(), String> {
+            // URL-prefix scope rules see each generated request (the dial gate sees only the
+            // authority).
+            if let Some(r) = &rules {
+                let u = crate::egress::raw_request_url(ep.scheme.as_str(), &ep.authority(), req)
+                    .ok_or("not an HTTP/1 request")?;
+                crate::egress::url_rule_ok(r, &u)?;
+            }
+            let host = ep.host.as_str();
             ctl.gate_blocking()?;
             if sent.fetch_add(1, Ordering::Relaxed) >= max {
                 let why = format!("stopped at max_requests {max}");

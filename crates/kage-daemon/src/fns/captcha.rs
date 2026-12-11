@@ -30,6 +30,14 @@ fn api_key(d: &Daemon) -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
+/// A 2Captcha client on `captcha.api`, resolved once, vetted as operator infrastructure under
+/// the session's egress enforcement (DR-2) and pinned there.
+async fn two_captcha(cx: &Cx, key: &str) -> Result<TwoCaptcha, CallError> {
+    let api = cx.d.config.get().captcha.api;
+    let p = crate::egress::infra_pin(crate::egress::enforced_rules(cx).as_ref(), &api).await?;
+    Ok(TwoCaptcha::new(key, &api).pinned(&p.host, &p.addrs))
+}
+
 fn solve_err(e: SolveError) -> CallError {
     match e {
         SolveError::Unsupported(m) => CallError::usage(m),
@@ -202,7 +210,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 };
                 (token_task(&w, &url, &ua).map_err(solve_err)?, w.kind, url)
             };
-            let client = TwoCaptcha::new(&key, &cx.d.config.get().captcha.api);
+            let client = two_captcha(&cx, &key).await?;
             let res = client.solve(task).await;
             let d = Arc::clone(&cx.d);
             let sid = cx.s.id.clone();
@@ -257,7 +265,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .ok_or_else(|| CallError::usage("no 2Captcha API key"))?;
             let id = u64::try_from(a.i64_or("task_id", 0)?).unwrap_or(0);
             let correct = a.bool("correct")?;
-            TwoCaptcha::new(&key, &cx.d.config.get().captcha.api)
+            two_captcha(&cx, &key)
+                .await?
                 .report(id, correct)
                 .await
                 .map_err(solve_err)?;
@@ -305,7 +314,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if a.bool("balance")?
                 && let Some(k) = api_key(&cx.d)
             {
-                out["meta"]["balance"] = json!(TwoCaptcha::new(&k, &cx.d.config.get().captcha.api).balance().await.map_err(solve_err)?);
+                out["meta"]["balance"] = json!(two_captcha(&cx, &k).await?.balance().await.map_err(solve_err)?);
             }
             Ok(out)
         },

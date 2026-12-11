@@ -86,7 +86,7 @@ pub use net_rules::UpstreamRoute;
 pub use pace::{NoopPacer, PACE_WAIT_MAX, PaceGuard, Pacer};
 pub use repeater::{
     FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroBrowser,
-    MacroExpand, MacroGate, REPLAY_NONCE_HEADER, ReplayHeader, ReplayHttp, ReplayMode,
+    MacroAdmit, MacroExpand, MacroGate, REPLAY_NONCE_HEADER, ReplayHeader, ReplayHttp, ReplayMode,
     ReplayRequest, ReplayResult,
 };
 pub use rewrite::flow::{RewriteStats, RewriteTraceRow, SnapTable};

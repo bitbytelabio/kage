@@ -163,9 +163,22 @@ pub enum ReplayHttp {
     Http3,
 }
 
-/// Approves a persona's login macro before it is sent: given the macro's host and method,
-/// returns the resolver it is dialed with, or why it may not run.
-pub type MacroGate = Arc<dyn Fn(&str, &str) -> Result<kage_wire::Resolve, String> + Send + Sync>;
+/// Approves a persona's login macro step before it is sent: given the step's full URL and
+/// method, admits it (the resolver it is dialed with, and a permit held while it runs), or
+/// says why it may not run.
+pub type MacroGate = Arc<
+    dyn Fn(&Url, &str) -> std::pin::Pin<Box<dyn Future<Output = Result<MacroAdmit, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What a [`MacroGate`] grants one macro step.
+pub struct MacroAdmit {
+    /// The resolver the step is dialed with.
+    pub resolve: kage_wire::Resolve,
+    /// Held until the step's response is read (a pool slot, say).
+    pub permit: Option<Box<dyn Send>>,
+}
 
 /// Expands placeholders (`{{acct:…}}`, `{{secret:…}}`) in a login macro step's URL, body and
 /// header values at send time. Runs on a blocking thread (vault reads).
@@ -580,10 +593,11 @@ impl Traffic {
         };
         let target = step_url.clone().unwrap_or_else(|| view.url.clone());
         let url = url::Url::parse(&target).map_err(|e| format!("macro url: {e}"))?;
-        let resolve = match gate {
-            Some(gate) => Some(gate(url.host_str().unwrap_or_default(), &view.method)?),
+        let admit = match gate {
+            Some(gate) => Some(gate(&url, &view.method).await?),
             None => None,
         };
+        let resolve = admit.as_ref().map(|a| Arc::clone(&a.resolve));
         let mut headers: Vec<(String, String)> = view
             .req_head
             .lines()
@@ -631,6 +645,7 @@ impl Traffic {
             )
             .await
             .map_err(|e| format!("macro replay: {e}"))?;
+        drop(admit);
         let resp_headers = res
             .headers
             .iter()

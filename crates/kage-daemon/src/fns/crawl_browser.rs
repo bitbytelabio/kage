@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kage_browser::Running;
+use kage_browser::{CdpEvent, Running};
 use kage_script::CallError;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -175,6 +175,7 @@ pub(super) struct CrawlPage {
     run: Arc<Running>,
     ctx: BrowserCtx,
     shared: Arc<Mutex<Shared>>,
+    targets: Arc<Mutex<Targets>>,
     guard: JoinHandle<()>,
 }
 
@@ -189,9 +190,15 @@ impl CrawlPage {
         let run = start(cx, profile, None, false, false).await?;
         let ctx = BrowserCtx::open(&run).await?;
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let guard = spawn_guard(cx, &run, &ctx, allowed, rps, persona, &shared);
-        if let Err(e) = intercept(&run, &ctx.sid).await {
+        let targets = Arc::new(Mutex::new(Targets::new(&ctx.target)));
+        let guard = spawn_guard(cx, &run, &ctx, allowed, rps, persona, &shared, &targets);
+        let res = match intercept(&run, &ctx.sid).await {
+            Ok(()) => intercept_browser(&run).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = res {
             guard.abort();
+            release_browser(&run, &targets).await;
             ctx.close(&run).await;
             return Err(browser_err(e));
         }
@@ -199,6 +206,7 @@ impl CrawlPage {
             run,
             ctx,
             shared,
+            targets,
             guard,
         })
     }
@@ -209,6 +217,7 @@ impl CrawlPage {
             .call(Some(&self.ctx.sid), "Fetch.disable", json!({}))
             .await;
         self.guard.abort();
+        release_browser(&self.run, &self.targets).await;
         self.ctx.close(&self.run).await;
     }
 
@@ -349,8 +358,157 @@ pub(super) async fn intercept(run: &Running, sid: &str) -> Result<(), kage_brows
     .map(drop)
 }
 
+/// Also attaches the browser's new top-level targets (popups, service and shared workers),
+/// paused until a guard ([`track_target`]) intercepts or releases them.
+pub(super) async fn intercept_browser(run: &Running) -> Result<(), kage_browser::Error> {
+    run.call(None, "Target.setDiscoverTargets", json!({"discover": true}))
+        .await?;
+    run.call(
+        None,
+        "Target.setAutoAttach",
+        json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+    )
+    .await
+    .map(drop)
+}
+
+/// Undoes [`intercept_browser`]: stops attaching and detaches what the guard attached there.
+pub(super) async fn release_browser(run: &Running, targets: &Mutex<Targets>) {
+    let _ = run
+        .call(
+            None,
+            "Target.setAutoAttach",
+            json!({"autoAttach": false, "waitForDebuggerOnStart": false, "flatten": true}),
+        )
+        .await;
+    let sessions = std::mem::take(&mut lock(targets).browser);
+    for s in sessions {
+        let _ = run
+            .call(None, "Target.detachFromTarget", json!({"sessionId": s}))
+            .await;
+    }
+}
+
+/// The targets a guard follows beyond its page's sessions.
+pub(super) struct Targets {
+    /// Target ids already intercepted (the page first): duplicates and openers.
+    seen: HashSet<String>,
+    /// Sessions attached at the browser level, detached on release.
+    browser: Vec<String>,
+}
+
+impl Targets {
+    pub(super) fn new(page: &str) -> Self {
+        Self {
+            seen: HashSet::from([page.to_owned()]),
+            browser: Vec::new(),
+        }
+    }
+}
+
+/// Whether a target on `url` may live under enforcement: web schemes only (empty: not
+/// navigated yet).
+fn web_target_url(url: &str) -> bool {
+    let scheme = url.split_once(':').map_or("", |(s, _)| s);
+    url.is_empty()
+        || matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "about" | "data" | "blob"
+        )
+}
+
+/// The target events both browser guards share: a new target of the page (frame, worker,
+/// popup it opened) or a service/shared worker is intercepted before it runs; other tabs are
+/// released; under enforcement a target on a non-web scheme is closed. `true` when `e` was one.
+pub(super) fn track_target(
+    run: &Arc<Running>,
+    e: &CdpEvent,
+    sessions: &mut HashSet<String>,
+    targets: &Mutex<Targets>,
+    enforced: bool,
+) -> bool {
+    let from_browser = e.session_id.is_none();
+    if !from_browser && !e.session_id.as_ref().is_some_and(|s| sessions.contains(s)) {
+        return false;
+    }
+    let info = &e.params["targetInfo"];
+    let target = info["targetId"].as_str().unwrap_or_default().to_owned();
+    let url = info["url"].as_str().unwrap_or_default().to_owned();
+    match e.method.as_str() {
+        "Target.attachedToTarget" => {
+            let Some(child) = e.params["sessionId"].as_str().map(str::to_owned) else {
+                return true;
+            };
+            let ours = {
+                let mut t = lock(targets);
+                let related = !from_browser
+                    || match info["type"].as_str() {
+                        Some("service_worker" | "shared_worker" | "worker") => true,
+                        _ => info["openerId"]
+                            .as_str()
+                            .is_some_and(|o| t.seen.contains(o)),
+                    };
+                let fresh = related && (target.is_empty() || t.seen.insert(target.clone()));
+                if fresh && from_browser {
+                    t.browser.push(child.clone());
+                }
+                fresh
+            };
+            let run = Arc::clone(run);
+            if ours {
+                sessions.insert(child.clone());
+                let close = enforced && !web_target_url(&url);
+                tokio::spawn(async move {
+                    if close {
+                        let _ = run
+                            .call(None, "Target.closeTarget", json!({"targetId": target}))
+                            .await;
+                        return;
+                    }
+                    let _ = intercept(&run, &child).await;
+                    let _ = run
+                        .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
+                        .await;
+                });
+            } else {
+                tokio::spawn(async move {
+                    let _ = run
+                        .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
+                        .await;
+                    if from_browser {
+                        let _ = run
+                            .call(None, "Target.detachFromTarget", json!({"sessionId": child}))
+                            .await;
+                    }
+                });
+            }
+            true
+        }
+        "Target.targetInfoChanged" => {
+            if enforced && !web_target_url(&url) && lock(targets).seen.contains(&target) {
+                let run = Arc::clone(run);
+                tokio::spawn(async move {
+                    let _ = run
+                        .call(None, "Target.closeTarget", json!({"targetId": target}))
+                        .await;
+                });
+            }
+            true
+        }
+        "Target.detachedFromTarget" => {
+            if let Some(child) = e.params["sessionId"].as_str() {
+                sessions.remove(child);
+                lock(targets).browser.retain(|s| s != child);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Handles the page's network events: paused requests (scope, budget, pool, pace, persona),
 /// XHR/fetch bookkeeping and main-document statuses.
+#[allow(clippy::too_many_arguments)]
 fn spawn_guard(
     cx: &Cx,
     run: &Arc<Running>,
@@ -359,7 +517,10 @@ fn spawn_guard(
     rps: Option<f64>,
     persona: Option<String>,
     shared: &Arc<Mutex<Shared>>,
+    targets: &Arc<Mutex<Targets>>,
 ) -> JoinHandle<()> {
+    let enforced = crate::egress::EgressGate::for_session(cx).is_some();
+    let targets = Arc::clone(targets);
     let mut events = run.cdp.subscribe();
     let (cx, run, sid, main_frame, shared) = (
         cx.clone(),
@@ -386,29 +547,14 @@ fn spawn_guard(
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
+            if track_target(&run, &e, &mut sessions, &targets, enforced) {
+                continue;
+            }
             let Some(from) = e.session_id.clone().filter(|s| sessions.contains(s)) else {
                 continue;
             };
             let p = &e.params;
             match e.method.as_str() {
-                "Target.attachedToTarget" => {
-                    let Some(child) = p["sessionId"].as_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    sessions.insert(child.clone());
-                    let run = Arc::clone(&run);
-                    tokio::spawn(async move {
-                        let _ = intercept(&run, &child).await;
-                        let _ = run
-                            .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
-                            .await;
-                    });
-                }
-                "Target.detachedFromTarget" => {
-                    if let Some(child) = p["sessionId"].as_str() {
-                        sessions.remove(child);
-                    }
-                }
                 "Fetch.requestPaused" => {
                     tokio::spawn(paused(
                         cx.clone(),
@@ -533,14 +679,20 @@ async fn paused(
             let _ = run.call(Some(&sid), "Fetch.continueRequest", params).await;
         }
     };
+    let enforced = crate::egress::EgressGate::for_session(&cx).is_some();
     let Ok(url) = Url::parse(&raw_url) else {
+        if enforced {
+            return fail(format!("{raw_url}: not a URL")).await;
+        }
         return pass(None).await;
     };
     if !matches!(url.scheme(), "http" | "https") {
+        if enforced {
+            return fail(format!("{url}: scheme {} is not allowed", url.scheme())).await;
+        }
         return pass(None).await;
     }
-    if crate::egress::EgressGate::for_session(&cx).is_some()
-        && let Err(e) = crate::egress::check(&cx, url.as_str()).await
+    if enforced && let Err(e) = crate::egress::check(&cx, url.as_str()).await
     {
         return fail(e.message).await;
     }

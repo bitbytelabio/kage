@@ -856,14 +856,21 @@ async fn assist_loop(d: Arc<Daemon>) {
             // After a restart the saved session resumes, so hits on live probes still land.
             let mut active = d.oast.active().await;
             if live && !active {
-                match d.oast.resume(crate::fns::expand::token_of(&d).await).await {
+                let rules = crate::egress::background_rules(&d);
+                match d
+                    .oast
+                    .resume(crate::fns::expand::token_of(&d).await, rules.as_ref())
+                    .await
+                {
                     Ok(ok) => active = ok,
                     Err(e) => tracing::debug!("oast resume: {e}"),
                 }
             }
             if live
                 && active
-                && let Err(e) = crate::fns::oast::poll_and_emit(&d).await
+                && let Err(e) =
+                    crate::fns::oast::poll_and_emit(&d, crate::egress::background_rules(&d).as_ref())
+                        .await
             {
                 tracing::debug!("oast poll: {e}");
             }
@@ -877,7 +884,11 @@ async fn assist_loop(d: Arc<Daemon>) {
             })
             .await
             .unwrap_or(false);
-            if fumi && let Err(e) = crate::fns::mail::fetch_fumi(&d).await {
+            if fumi
+                && let Err(e) =
+                    crate::fns::mail::fetch_fumi(&d, crate::egress::background_rules(&d).as_ref())
+                        .await
+            {
                 tracing::debug!("fumi pull: {e}");
             }
         }
