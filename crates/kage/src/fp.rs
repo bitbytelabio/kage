@@ -128,7 +128,7 @@ async fn send(profile: &str, http: &str, insecure: bool, url: &str) -> CliResult
         .ok_or_else(|| format!("unknown browser profile {profile:?}"))?;
     let ua = kage_engine::browser_profiles()
         .into_iter()
-        .find(|p| p.id == profile)
+        .find(|p| fp.id.strip_prefix("profile:") == Some(p.id.as_str()))
         .map(|p| p.user_agent)
         .unwrap_or_default();
     let uri: http::Uri = url.parse()?;

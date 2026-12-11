@@ -1,9 +1,10 @@
 # Refreshing browser profiles
 
-kage embeds one TLS + HTTP/2 + QUIC + HTTP/3 profile per browser and OS
-(`crates/kage-engine/profiles/<browser>-<major>-<os>.json`, listed in `PROFILE_FILES` in
-`crates/kage-engine/src/fingerprint/profiles.rs`). Policy: keep **only the newest major per
-browser and OS**. This playbook is written to be executed top to bottom by an agent or a
+kage embeds a TLS + HTTP/2 + QUIC + HTTP/3 profile per browser, major and OS
+(`crates/kage-engine/profiles/<browser>-<major>-<os>.json`; `crates/kage-engine/build.rs` embeds
+every file there). Policy: keep every captured major; the newest is the default
+(`<browser>-<os>` aliases, fallback, identity ties) and old ones stay selectable by exact id.
+This playbook is written to be executed top to bottom by an agent or a
 person; steps marked **user** need a human at the GUI, so an agent stops there and asks.
 
 ## 1. Cadence
@@ -129,18 +130,19 @@ Steps 4 and 5 can run together: `--android emulator-5554 --vphone myphone`.
 
 ## 6. Register
 
-1. Delete the older file of each refreshed `browser-*-os` (newest-only policy).
-2. Edit `PROFILE_FILES`: desktop profiles first, then `chrome-*-android`, then `safari-*-ios`.
-   Identity matches take the first hit, so a mobile capture identical to a desktop one resolves
-   to the desktop profile.
-3. Update pinned ids:
+1. build.rs embeds every `profiles/*.json`; nothing to register. It orders them desktop first,
+   then per browser newest major first; identity matches take the first hit, so a hello equal
+   to two majors resolves to the newer one and a mobile capture identical to a desktop one
+   resolves to the desktop profile.
+2. Update pinned ids:
 
    ```sh
    rg -n '(chrome|edge|firefox|safari)-[0-9]+-(macos|windows|android|ios)' crates README.md --glob '!*.json'
    ```
 
-   Known pins: the README profile examples and `crates/kage-engine/src/fingerprint/public.rs`
-   (`chrome-<v>-windows`, `profile:chrome-<v>-`). The User-Agent strings in the `oracle.rs`
+   Old majors stay embedded, so pins only break when a file is deleted. Known pins: the README
+   examples, `crates/kage-engine/src/fingerprint/public.rs` (`chrome-<v>-windows`) and the
+   `chrome-<v>-macos` check in `alias_picks_newest_major`. The User-Agent strings in the `oracle.rs`
    tests are independent and stay.
 
 ## 7. Verify
@@ -150,10 +152,10 @@ cargo test -p kage-engine --features browser-fingerprint fingerprint::
 uv run scripts/fp-versions.py --vphone myphone      # refreshed rows read ok
 ```
 
-`every_profile_file_is_embedded` fails when a captured file is missing from `PROFILE_FILES`.
+`file_names_are_ids` fails when a file name differs from the id inside it.
 Live checks:
 
-- Desktop: `uv run scripts/fp-diff.py --quic --profile chrome-<v>-macos`.
+- Desktop: `uv run scripts/fp-diff.py --quic` (default `--profile chrome-macos`, the newest).
 - Mobile: open `https://tls.peet.ws/api/all` in the device browser and compare its `tls.ja4`
   with
   `target/release/kage fp send --profile chrome-<v>-android https://tls.peet.ws/api/all | jq -r .tls.ja4`.

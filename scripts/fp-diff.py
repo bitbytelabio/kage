@@ -13,7 +13,7 @@ ports, connection ids, RTT, timings, packet layout, randomness) and the User-Age
 Chrome reports HeadlessChrome) are left out.
 
 Usage: uv run scripts/fp-diff.py [--proxy http://127.0.0.1:8788] [--browser PATH]
-       uv run scripts/fp-diff.py --quic --profile chrome-158-macos [--kage PATH]
+       uv run scripts/fp-diff.py --quic --profile chrome-macos [--kage PATH]
 Exit status 1 when any field differs. Needs a Chromium-based browser (headless).
 """
 
@@ -114,7 +114,7 @@ def main() -> int:
     ap.add_argument("--proxy", default="http://127.0.0.1:8788")
     ap.add_argument("--browser", default=DEFAULT_BROWSER)
     ap.add_argument("--quic", action="store_true", help="compare HTTP/3 (quic.browserleaks.com)")
-    ap.add_argument("--profile", default="chrome-158-macos", help="kage profile for --quic")
+    ap.add_argument("--profile", default="chrome-macos", help="kage profile for --quic")
     ap.add_argument("--kage", default="target/release/kage")
     a = ap.parse_args()
     if a.quic:

@@ -304,7 +304,7 @@ mod tests {
             ..chrome
         };
         let sent = h3_fingerprint(&tcp_only).expect("a chrome profile matches");
-        assert!(sent.id.starts_with("profile:chrome-158-"), "{}", sent.id);
+        assert!(sent.id.starts_with("profile:chrome-"), "{}", sent.id);
         assert!(sent.quic.is_some_and(|q| q.ja4.starts_with("q13")));
     }
 
