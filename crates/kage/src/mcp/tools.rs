@@ -184,9 +184,13 @@ pub(super) fn typed_tool(name: &str, d: &FnDesc) -> Tool {
     if !reads {
         hints = hints.destructive(d.destructive);
     }
-    Tool::new_with_raw(name.to_owned(), Some(Cow::Owned(description)), object(input))
-        .with_title(d.name.clone())
-        .with_annotations(hints)
+    Tool::new_with_raw(
+        name.to_owned(),
+        Some(Cow::Owned(description)),
+        object(input),
+    )
+    .with_title(d.name.clone())
+    .with_annotations(hints)
 }
 
 /// Every tool in `tools/list` order: the generic six, then the typed ones by name.
@@ -338,7 +342,9 @@ pub(super) async fn call(
     };
     if JOB_TOOLS.contains(&name.as_str())
         && result.is_error != Some(true)
-        && ctx.client_capabilities().is_some_and(|c| c.supports_tasks())
+        && ctx
+            .client_capabilities()
+            .is_some_and(|c| c.supports_tasks())
         && let Some(id) = result
             .structured_content
             .as_ref()
@@ -565,7 +571,11 @@ mod tests {
         );
         let send = hints(find("http_send"));
         assert_eq!(
-            (send.read_only_hint, send.open_world_hint, send.destructive_hint),
+            (
+                send.read_only_hint,
+                send.open_world_hint,
+                send.destructive_hint
+            ),
             (Some(false), Some(true), Some(false))
         );
         let close = hints(find("session_close"));

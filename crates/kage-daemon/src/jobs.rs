@@ -304,9 +304,7 @@ impl Jobs {
     /// shutdown ends `paused` (it was paused) or `interrupted`, both resumable.
     pub(crate) fn finish(&self, db: &StateDb, id: i64, state: &str, error: &str, result: &Value) {
         let state = if state == "cancelled" && self.shutting_down.load(Ordering::Relaxed) {
-            let paused = self
-                .live(id)
-                .is_some_and(|l| l.ctl.is_paused());
+            let paused = self.live(id).is_some_and(|l| l.ctl.is_paused());
             if paused { "paused" } else { "interrupted" }
         } else {
             state
@@ -593,7 +591,11 @@ mod tests {
             .expect("create");
         jobs.pause(&db, paused).expect("pause");
         assert_eq!(state(&db, paused), "paused");
-        assert_eq!(jobs.active(), vec![running], "a paused job does not hold shutdown");
+        assert_eq!(
+            jobs.active(),
+            vec![running],
+            "a paused job does not hold shutdown"
+        );
         jobs.cancel_all();
         jobs.finish(&db, paused, "cancelled", "", &Value::Null);
         jobs.finish(&db, running, "cancelled", "", &Value::Null);
@@ -602,7 +604,10 @@ mod tests {
         let live = jobs.adopt(&db, paused, "default").expect("adopt");
         assert!(!live.ctl.is_paused());
         assert_eq!(state(&db, paused), "running");
-        assert!(jobs.adopt(&db, paused, "default").is_err(), "a running job is not adopted twice");
+        assert!(
+            jobs.adopt(&db, paused, "default").is_err(),
+            "a running job is not adopted twice"
+        );
     }
 
     #[tokio::test]

@@ -6,13 +6,23 @@
 //! Typed objects pick another wire form: `{"$sint": n}`, `{"$varint": "u64"}`,
 //! `{"$fixed64": n}`, `{"$sfixed64": n}`, `{"$double": f}`, `{"$fixed32": n}`,
 //! `{"$sfixed32": n}`, `{"$float": f}`, `{"$bytes": "base64"}`, `{"$hex": "…"}`,
-//! `{"$packed": [ints]}`; keys starting `$as_` are informational and ignored.
+//! `{"$packed": [ints]}`; keys starting `$as_` are informational and ignored. `{"$fixed64": n}`
+//! takes a negative `n` as its two's complement.
 //!
 //! [`decode`] emits the same grammar, so its output re-encodes to the same bytes.
+//!
+//! Hooks reach the codec as `protobuf_decode_raw(data)` (a map) and
+//! `protobuf_encode_raw(message)` (a BLOB). Fields encode in map key order, as in `grpc.*` raw
+//! mode; a BLOB value is a LEN field; an integer above `i64::MAX` reaches a script as the
+//! negative INT with the same bits, and encodes back to them. Decoded output counts toward the
+//! script limits (1 000 map entries), as `json_decode` output does.
 
-use base64::Engine;
+use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use rhai::{Array, Blob, Dynamic, Engine, ImmutableString};
 use serde_json::{Map, Value};
+
+use crate::stdlib::{Fallible, with_bytes};
 
 /// Highest protobuf field number.
 pub const MAX_FIELD_NUMBER: u64 = 536_870_911;
@@ -149,7 +159,7 @@ fn encode_typed(field: u64, o: &Map<String, Value>, out: &mut Vec<u8>) -> Result
             put_varint(out, n);
         }
         "$fixed64" => {
-            let n = v.as_u64().ok_or_else(|| bad("an unsigned integer"))?;
+            let n = int_bits(v).ok_or_else(|| bad("a 64-bit integer"))?;
             put_tag(out, field, WT_I64);
             out.extend_from_slice(&n.to_le_bytes());
         }
@@ -287,8 +297,12 @@ fn read_varint(buf: &[u8], i: &mut usize) -> Option<u64> {
 /// Decodes protobuf bytes into the JSON grammar of [`encode`], guessing LEN payloads:
 /// empty → `""`, printable UTF-8 → string, a well-formed message → object, else `$bytes`.
 pub fn decode(bytes: &[u8]) -> Result<Value, String> {
+    decode_fields(bytes).map(Value::Object)
+}
+
+fn decode_fields(bytes: &[u8]) -> Result<Map<String, Value>, String> {
     let records = parse_records(bytes).map_err(|at| format!("malformed protobuf at byte {at}"))?;
-    Ok(Value::Object(records_to_map(records, 0)))
+    Ok(records_to_map(records, 0))
 }
 
 fn records_to_map(records: Vec<(u64, Record<'_>)>, depth: usize) -> Map<String, Value> {
@@ -335,6 +349,102 @@ fn decode_len(b: &[u8], depth: usize) -> Value {
     serde_json::json!({ "$bytes": STANDARD.encode(b) })
 }
 
+pub(crate) fn register(engine: &mut Engine) {
+    engine
+        .register_fn(
+            "protobuf_decode_raw",
+            |data: Dynamic| -> Fallible<rhai::Map> {
+                let fields = with_bytes(&data, "protobuf_decode_raw", decode_fields)?
+                    .map_err(|e| format!("protobuf_decode_raw: {e}"))?;
+                Ok(fields
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), json_to_dynamic(v)))
+                    .collect())
+            },
+        )
+        .register_fn(
+            "protobuf_encode_raw",
+            |message: rhai::Map| -> Fallible<Blob> {
+                let v = dynamic_to_json(&Dynamic::from_map(message), 0)?;
+                encode(&v).map_err(|e| format!("protobuf_encode_raw: {e}").into())
+            },
+        );
+}
+
+/// Decoder output as a script value. Rhai's serde would turn an integer above `i64::MAX` into
+/// a FLOAT that re-encodes as a double; here it keeps its bits as a negative INT.
+fn json_to_dynamic(v: Value) -> Dynamic {
+    match v {
+        Value::Null => Dynamic::UNIT,
+        Value::Bool(b) => b.into(),
+        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
+            (Some(i), _) => i.into(),
+            (None, Some(u)) => u.cast_signed().into(),
+            (None, None) => n.as_f64().unwrap_or_default().into(),
+        },
+        Value::String(s) => s.into(),
+        Value::Array(items) => {
+            Dynamic::from_array(items.into_iter().map(json_to_dynamic).collect())
+        }
+        Value::Object(o) => Dynamic::from_map(
+            o.into_iter()
+                .map(|(k, v)| (k.into(), json_to_dynamic(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// A script value in the codec's grammar; a BLOB becomes `{"$bytes": …}`.
+fn dynamic_to_json(v: &Dynamic, depth: usize) -> Fallible<Value> {
+    const F: &str = "protobuf_encode_raw";
+    // Bounds the recursion only; `encode` enforces the message depth. Each message level may
+    // add a map and a repeated-field array, and a typed value one more map, so decoder output
+    // always fits.
+    const MAX_VALUE_DEPTH: usize = 2 * MAX_DEPTH + 2;
+    if depth > MAX_VALUE_DEPTH {
+        return Err(format!("{F}: maps and arrays nested deeper than {MAX_VALUE_DEPTH}").into());
+    }
+    if v.is_unit() {
+        // The codec rejects null per field, naming the field.
+        return Ok(Value::Null);
+    }
+    if let Ok(b) = v.as_bool() {
+        return Ok(b.into());
+    }
+    if let Ok(n) = v.as_int() {
+        return Ok(n.into());
+    }
+    if let Ok(f) = v.as_float() {
+        return serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .ok_or_else(|| format!("{F}: {f} is not encodable").into());
+    }
+    if let Ok(c) = v.as_char() {
+        return Ok(c.to_string().into());
+    }
+    if let Some(s) = v.read_lock::<ImmutableString>() {
+        return Ok(s.as_str().into());
+    }
+    if let Some(b) = v.read_lock::<Blob>() {
+        return Ok(serde_json::json!({ "$bytes": STANDARD.encode(&*b) }));
+    }
+    if let Some(items) = v.read_lock::<Array>() {
+        return items
+            .iter()
+            .map(|item| dynamic_to_json(item, depth + 1))
+            .collect::<Fallible<Vec<_>>>()
+            .map(Value::Array);
+    }
+    if let Some(m) = v.read_lock::<rhai::Map>() {
+        let mut o = Map::new();
+        for (k, item) in m.iter() {
+            o.insert(k.to_string(), dynamic_to_json(item, depth + 1)?);
+        }
+        return Ok(Value::Object(o));
+    }
+    Err(format!("{F}: cannot encode a {}", v.type_name()).into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +485,10 @@ mod tests {
         assert_eq!(
             decode(&[0x09, 1, 0, 0, 0, 0, 0, 0, 0]).unwrap()["1"]["$fixed64"],
             json!(1)
+        );
+        assert_eq!(
+            encode(&json!({"1": {"$fixed64": -1}})).unwrap(),
+            [0x09, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
         );
     }
 

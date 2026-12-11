@@ -349,8 +349,14 @@ impl Running {
         })
         .await
         .unwrap_or(false);
-        let href = self.eval_session(sid, "location.href").await.unwrap_or(Value::Null);
-        let title = self.eval_session(sid, "document.title").await.unwrap_or(Value::Null);
+        let href = self
+            .eval_session(sid, "location.href")
+            .await
+            .unwrap_or(Value::Null);
+        let title = self
+            .eval_session(sid, "document.title")
+            .await
+            .unwrap_or(Value::Null);
         Ok(json!({"url": href, "title": title, "loaded": loaded, "frame": nav["frameId"]}))
     }
 

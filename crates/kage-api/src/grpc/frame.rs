@@ -51,7 +51,8 @@ impl Compression {
         match self {
             Self::Identity => Ok(data.to_vec()),
             Self::Gzip => {
-                let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                let mut w =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
                 w.write_all(data).map_err(err)?;
                 w.finish().map_err(err)
             }
@@ -216,7 +217,11 @@ pub fn decode_frames_partial(body: &[u8], encoding: Option<&str>) -> Result<Fram
     decode_frames_with(body, true, encoding)
 }
 
-fn decode_frames_with(body: &[u8], partial: bool, encoding: Option<&str>) -> Result<Frames, String> {
+fn decode_frames_with(
+    body: &[u8],
+    partial: bool,
+    encoding: Option<&str>,
+) -> Result<Frames, String> {
     let mut msgs = Vec::new();
     let mut trailers = Vec::new();
     let mut inflate = budget(encoding);
@@ -334,7 +339,9 @@ mod tests {
             "unsupported grpc-encoding snappy"
         );
         assert_eq!(
-            decode_frames_partial(&[0, 0, 0, 0, 1, 7, 0, 0], None).unwrap().0,
+            decode_frames_partial(&[0, 0, 0, 0, 1, 7, 0, 0], None)
+                .unwrap()
+                .0,
             vec![vec![7]]
         );
     }
@@ -382,7 +389,10 @@ mod tests {
         let err = format!("decompressed gRPC messages exceed {MAX_MESSAGE} bytes");
         assert_eq!(decode_frames(&body, Some("zstd")).unwrap_err(), err);
         // Connect envelopes use the same layout (flag 0x01: compressed data).
-        assert_eq!(decode_connect_envelopes(&body, Some("zstd")).unwrap_err(), err);
+        assert_eq!(
+            decode_connect_envelopes(&body, Some("zstd")).unwrap_err(),
+            err
+        );
         let (ok, _) = decode_frames(
             &encode_frames_with(&msgs[..16], Compression::Zstd).unwrap(),
             Some("zstd"),

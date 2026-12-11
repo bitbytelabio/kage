@@ -113,10 +113,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("pool.rm", &v);
             let name = a.req_str("name")?;
             if name == "default" {
-                return Err(CallError::usage("the default pool cannot be removed; change it with pool.set default …"));
+                return Err(CallError::usage(
+                    "the default pool cannot be removed; change it with pool.set default …",
+                ));
             }
             if cx.d.jobs.pools_in_use().contains(&name) {
-                return Err(CallError::usage(format!("pool {name} is used by running jobs")));
+                return Err(CallError::usage(format!(
+                    "pool {name} is used by running jobs"
+                )));
             }
             let mut removed = false;
             cx.d.config.update(|c| {
@@ -146,7 +150,10 @@ mod tests {
             json!({"backoff_on": [99]}),
             json!({"max_backoff": 0}),
         ] {
-            assert!(merge(&Args::new("pool.set", &bad), &mut c).is_err(), "{bad}");
+            assert!(
+                merge(&Args::new("pool.set", &bad), &mut c).is_err(),
+                "{bad}"
+            );
         }
         assert!(valid_name("api-2_x") && !valid_name("Api") && !valid_name(""));
     }

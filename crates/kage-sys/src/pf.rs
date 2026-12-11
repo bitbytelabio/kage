@@ -40,9 +40,10 @@ nix::ioctl_readwrite!(diocnatlook, b'D', 23, PfiocNatlook);
 /// `PermissionDenied` when `/dev/pf` cannot be read (it needs root), else the ioctl's error.
 pub fn natlook(client: SocketAddrV4, local: SocketAddrV4) -> io::Result<SocketAddrV4> {
     let dev = std::fs::File::open("/dev/pf").map_err(|e| match e.kind() {
-        io::ErrorKind::PermissionDenied => {
-            io::Error::new(io::ErrorKind::PermissionDenied, "reading /dev/pf needs root")
-        }
+        io::ErrorKind::PermissionDenied => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reading /dev/pf needs root",
+        ),
         _ => e,
     })?;
     let mut nl = PfiocNatlook {

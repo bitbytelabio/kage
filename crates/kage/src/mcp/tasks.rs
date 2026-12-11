@@ -37,7 +37,11 @@ fn object(v: Value) -> JsonObject {
 fn task_of(id: &str, job: &Value) -> DetailedTask {
     let created = job["created"].as_i64().unwrap_or(0);
     let finished = job["finished"].as_i64().unwrap_or(0);
-    let updated = if finished > 0 { rfc3339(finished) } else { now() };
+    let updated = if finished > 0 {
+        rfc3339(finished)
+    } else {
+        now()
+    };
     let mut task = Task::new(id, TaskStatus::Working, rfc3339(created), updated)
         .with_poll_interval_ms(POLL_MS);
     let state = job["state"].as_str().unwrap_or_default();
@@ -115,14 +119,23 @@ mod tests {
             (TaskStatus::Working, Some("paused"))
         );
         assert_eq!(task_of("1", &job("done")).status(), TaskStatus::Completed);
-        assert_eq!(task_of("1", &job("partial")).status(), TaskStatus::Completed);
+        assert_eq!(
+            task_of("1", &job("partial")).status(),
+            TaskStatus::Completed
+        );
         let interrupted = task_of("1", &job("interrupted"));
         assert_eq!(interrupted.status(), TaskStatus::Failed);
         assert!(matches!(
             &interrupted.payload,
             TaskPayload::Failed { error } if error["message"].as_str().is_some_and(|m| m.contains("job.resume"))
         ));
-        assert_eq!(task_of("1", &job("cancelled")).status(), TaskStatus::Cancelled);
-        assert_eq!(task_of("1", &job("done")).task.created_at, "2023-11-14T22:13:20Z");
+        assert_eq!(
+            task_of("1", &job("cancelled")).status(),
+            TaskStatus::Cancelled
+        );
+        assert_eq!(
+            task_of("1", &job("done")).task.created_at,
+            "2023-11-14T22:13:20Z"
+        );
     }
 }

@@ -1452,7 +1452,10 @@ mod tests {
     #[test]
     fn xml_soap_points_and_values() {
         let ps = points(&soap_req());
-        let got: Vec<(&str, &str)> = ps.iter().map(|p| (p.id.as_str(), p.value.as_str())).collect();
+        let got: Vec<(&str, &str)> = ps
+            .iter()
+            .map(|p| (p.id.as_str(), p.value.as_str()))
+            .collect();
         let want: Vec<(String, &str)> = [
             ("/@lang", "en"),
             ("/m:id", "42"),
@@ -1465,7 +1468,9 @@ mod tests {
         .collect();
         assert_eq!(
             got,
-            want.iter().map(|(s, v)| (s.as_str(), *v)).collect::<Vec<_>>()
+            want.iter()
+                .map(|(s, v)| (s.as_str(), *v))
+                .collect::<Vec<_>>()
         );
         assert!(
             ps.iter().all(|p| p.kind == "xml"),
@@ -1478,7 +1483,10 @@ mod tests {
     fn xml_insert_escapes_per_form() {
         let id = format!("{USER}/m:id");
         let out = insert(&soap_req(), &id, "1<2&\"", false).expect("insert");
-        assert!(body_checked(&out).contains("<m:id>1&lt;2&amp;\"</m:id>"), "{out}");
+        assert!(
+            body_checked(&out).contains("<m:id>1&lt;2&amp;\"</m:id>"),
+            "{out}"
+        );
         let out = insert(&soap_req(), &id, "1<2&\"", true).expect("raw insert");
         assert!(body_checked(&out).contains("<m:id>1<2&\"</m:id>"), "{out}");
         let out = insert(&soap_req(), &format!("{USER}/@lang"), "a\"b", false).expect("attr");
@@ -1497,7 +1505,11 @@ mod tests {
     fn nested_xml_in_values() {
         let q: String = form_urlencoded::byte_serialize(b"<a><b>1</b></a>").collect();
         let msg = format!("GET /?x={q} HTTP/1.1\r\nHost: t\r\n\r\n");
-        assert!(ids(&msg).contains(&"query:x>xml:/a/b".to_owned()), "{:?}", ids(&msg));
+        assert!(
+            ids(&msg).contains(&"query:x>xml:/a/b".to_owned()),
+            "{:?}",
+            ids(&msg)
+        );
         let out = insert(&msg, "query:x>xml:/a/b", "2", false).expect("insert");
         let value = out
             .split("x=")
@@ -1509,7 +1521,11 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(r#"<r id="7"/>"#);
         let q: String = form_urlencoded::byte_serialize(b64.as_bytes()).collect();
         let msg = format!("GET /?s={q} HTTP/1.1\r\nHost: t\r\n\r\n");
-        assert!(ids(&msg).contains(&"query:s>b64>xml:/r/@id".to_owned()), "{:?}", ids(&msg));
+        assert!(
+            ids(&msg).contains(&"query:s>b64>xml:/r/@id".to_owned()),
+            "{:?}",
+            ids(&msg)
+        );
         let out = insert(&msg, "query:s>b64>xml:/r/@id", "8", false).expect("insert");
         let value = out
             .split("s=")

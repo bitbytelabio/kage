@@ -25,10 +25,9 @@ use kage_proxy::{
     Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter, ReplayError,
     ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, SiteMapQuery, SnippetFormat, Socks5Config,
     Socks5UdpError, SpecImportOptions, SqlitePool, TcpReverseConfig, Traffic, TrafficOptions,
-    TransparentTcpConfig,
-    TransparentTcpError, Udp4ResolverFn, build_socks5_udp_packet, compile_hooks, decode_body,
-    dry_run_hook, index_body, is_self_redirect, parse_original_dst_ipv4, parse_socks5_udp_header,
-    validate_hook_def, validate_proxy_url,
+    TransparentTcpConfig, TransparentTcpError, Udp4ResolverFn, build_socks5_udp_packet,
+    compile_hooks, decode_body, dry_run_hook, index_body, is_self_redirect,
+    parse_original_dst_ipv4, parse_socks5_udp_header, validate_hook_def, validate_proxy_url,
 };
 use kage_rewrite::{
     ACTION_SET_HEADER, Action, Header as RwHeader, Input as RwInput, Matchers, Options,
@@ -4499,9 +4498,16 @@ async fn persona_macros_learn_cookies_expand_and_decode() {
         }),
         ..Persona::default()
     });
-    tr.refresh_persona("tpl", Some(Arc::clone(&gate)), Some(expand), None, None, None)
-        .await
-        .expect("templated refresh");
+    tr.refresh_persona(
+        "tpl",
+        Some(Arc::clone(&gate)),
+        Some(expand),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("templated refresh");
     assert!(
         bodies
             .lock()
@@ -4798,7 +4804,9 @@ async fn tcp_reverse_relays_raw_and_records_http() {
                 let mut buf = vec![0u8; 4096];
                 let _ = s.read(&mut buf).await;
                 let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await;
             });
         }
@@ -4811,16 +4819,22 @@ async fn tcp_reverse_relays_raw_and_records_http() {
         .await
         .expect("start http tcp reverse");
     let mut c = TcpStream::connect(&http_rev).await.expect("connect http");
-    c.write_all(format!("GET /via-reverse HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n").as_bytes())
-        .await
-        .expect("write request");
+    c.write_all(
+        format!("GET /via-reverse HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .expect("write request");
     let mut resp = Vec::new();
     timeout(TEST_TIMEOUT, c.read_to_end(&mut resp))
         .await
         .expect("response timeout")
         .expect("read response");
     let resp = String::from_utf8_lossy(&resp);
-    assert!(resp.starts_with("HTTP/1.1 200") && resp.ends_with("ok"), "{resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 200") && resp.ends_with("ok"),
+        "{resp}"
+    );
 
     let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
     loop {
@@ -4829,10 +4843,12 @@ async fn tcp_reverse_relays_raw_and_records_http() {
             .list_raw_tcp_streams(&RawTcpFilter::default())
             .expect("list raw");
         let (rows, _) = tr.page(&PageQuery::default(), 0, 10).expect("page");
-        let raw_ok = raw.iter().any(|r| {
-            r.c2s_preview == b"reverse-ping" && r.port == i32::from(echo_addr.port())
-        });
-        let http_ok = rows.iter().any(|r| r.url.ends_with("/via-reverse") && r.tag == "tcp-reverse");
+        let raw_ok = raw
+            .iter()
+            .any(|r| r.c2s_preview == b"reverse-ping" && r.port == i32::from(echo_addr.port()));
+        let http_ok = rows
+            .iter()
+            .any(|r| r.url.ends_with("/via-reverse") && r.tag == "tcp-reverse");
         if raw_ok && http_ok {
             break;
         }

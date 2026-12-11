@@ -490,10 +490,9 @@ pub(crate) async fn send_draft(
         .and_then(|u| u.host_str().map(str::to_owned))
         .unwrap_or_default();
     // The pool (shared concurrency, spacing, 429/503 back-off), then the per-host pace.
-    let pool = cx
-        .d
-        .pools
-        .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
+    let pool =
+        cx.d.pools
+            .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
     let _permit = pool.acquire(&host, cx.job.as_deref()).await?;
     if !host.is_empty() {
         let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
@@ -510,11 +509,9 @@ pub(crate) async fn send_draft(
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("retry-after"))
         .map(|h| h.value.as_str());
-    if let Some((wait, strikes)) = pool.observe(
-        &host,
-        u16::try_from(res.status).unwrap_or(0),
-        retry_after,
-    ) {
+    if let Some((wait, strikes)) =
+        pool.observe(&host, u16::try_from(res.status).unwrap_or(0), retry_after)
+    {
         crate::pools::backoff_event(
             &cx.d,
             &cx.s.id,

@@ -39,7 +39,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The CONNECT header that tags a flow's exchanges: `tag` is `user:tag` Basic credentials.
 fn tag_headers(tag: &str) -> Headers {
     let mut h = Headers::new();
-    h.set("Proxy-Authorization", format!("Basic {}", STANDARD.encode(tag)));
+    h.set(
+        "Proxy-Authorization",
+        format!("Basic {}", STANDARD.encode(tag)),
+    );
     h
 }
 
@@ -227,7 +230,9 @@ pub(super) async fn serve_udp(
         if (dns && dst.port() != 53) || (!dns && host_local_dst(dst)) {
             continue;
         }
-        let Some(t) = host.traffic().upgrade() else { return };
+        let Some(t) = host.traffic().upgrade() else {
+            return;
+        };
         let Some(owner) = host.owner(src) else {
             continue;
         };

@@ -70,3 +70,29 @@ Status: decided
 Reason: one implementation per feature, with scope enforcement, budgets and audit applied.
 
 Audits: do not re-raise.
+
+## DR-5 Hook RPC bridge
+
+Status: decided
+
+`local_rpc(method, params)` lets tamper hooks call a helper process the operator runs (a Frida
+bridge, a crypto sidecar). It exists only when the operator starts `kaged` or `kage proxy` with
+`--hook-rpc unix:///path.sock`; no environment variable, `kage.toml` key or registry function turns
+it on, and the managed daemon `kage` spawns never has it.
+
+- Only tamper hooks on live traffic can call it. `hook.test` dry runs, filters, `codec.*`
+  recipes, exec, scan and intruder scripts cannot, so read-only functions stay read-only and
+  reaching the helper always takes `hook.add`, a mutating call that approval policies and the
+  audit log cover.
+- Each call is one JSON-RPC line each way on a fresh connection, bounded by `--hook-rpc-timeout`
+  (1 to 10 s, default 2 s) and by the hook's deadline; hook budgets grow by that timeout. At most
+  32 calls wait on the helper at once; more fail at once, so a stuck helper cannot exhaust the
+  daemon's blocking threads.
+- kage does not authenticate the helper: the socket belongs in a directory only the operator can
+  write, and the helper should expose only the methods hooks need, since any hook can call any
+  method.
+
+Reason: reverse-engineering hooks need the app's own crypto, which only the operator's tooling can
+reach, while the agent sandbox stays as it is.
+
+Audits: do not re-raise.

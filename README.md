@@ -97,6 +97,7 @@ kage net invisible true                     # clients redirected by DNS or a hos
 # Rewrite live traffic, hold only what a Rhai filter selects, analyse session tokens.
 kage rewrite add --name no-csp --phase response --del-header Content-Security-Policy
 kage hook add --name sign --source @sign.rhai
+kage proxy --hook-rpc unix://$HOME/.frida-bridge.sock   # hooks may call local_rpc("sign", #{body: req.body_text}) on your helper
 kage icpt on --websocket --filter 'f.method == "POST" && f.path.starts_with("/api/")'
 kage job start sequencer --from 1796880000-0000002a --cookie SESSIONID --count 1000
 

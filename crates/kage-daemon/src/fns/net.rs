@@ -39,7 +39,9 @@ fn read(d: &Daemon, p: &str, what: &str) -> Result<Vec<u8>, CallError> {
         .read_to_end(&mut out)
         .map_err(err)?;
     if out.len() as u64 > MAX_PEM {
-        return Err(CallError::usage(format!("{what} {p}: larger than {MAX_PEM} bytes")));
+        return Err(CallError::usage(format!(
+            "{what} {p}: larger than {MAX_PEM} bytes"
+        )));
     }
     Ok(out)
 }
@@ -82,7 +84,9 @@ fn expand_secret(d: &Daemon, v: &str) -> Result<String, CallError> {
     match d.vault.resolve("secret", label) {
         Some(Ok(r)) => Ok(r.value),
         Some(Err(e)) => Err(CallError::usage(format!("secret {label}: {e}"))),
-        None => Err(CallError::usage(format!("secret {label} cannot be resolved"))),
+        None => Err(CallError::usage(format!(
+            "secret {label} cannot be resolved"
+        ))),
     }
 }
 
@@ -145,9 +149,8 @@ fn tls_policy(d: &Daemon, n: &NetConfig, strict: bool) -> Result<UpstreamTlsPoli
             } else {
                 Some(read(d, &c.key, "client key")?)
             };
-            load_client_cert(&cert, key.as_deref()).map_err(|e| {
-                CallError::usage(format!("client certificate for {}: {e}", c.host))
-            })?
+            load_client_cert(&cert, key.as_deref())
+                .map_err(|e| CallError::usage(format!("client certificate for {}: {e}", c.host)))?
         };
         certs.push(ClientCertRule {
             rule: c.host.clone(),
@@ -246,9 +249,8 @@ const IMPORTED: &str = "_kaged/certs/";
 /// Whether `cert` is a PEM `net.cert_add` converted (a file directly in [`IMPORTED`]), which
 /// its rule owns.
 fn imported(cert: &str) -> bool {
-    cert.strip_prefix(IMPORTED).is_some_and(|f| {
-        !f.is_empty() && !f.contains(['/', '\\']) && f != "." && f != ".."
-    })
+    cert.strip_prefix(IMPORTED)
+        .is_some_and(|f| !f.is_empty() && !f.contains(['/', '\\']) && f != "." && f != "..")
 }
 
 /// A PKCS#11 module runs inside kaged: only an absolute path to a regular file that root or
@@ -311,12 +313,16 @@ fn client_cert(cx: &Cx, a: &Args<'_>, host: &str) -> Result<ClientCertConfig, Ca
     if let Some(module) = a.str("pkcs11_module") {
         check_module(&module)?;
         let key = a.str("pkcs11_key").ok_or_else(|| {
-            CallError::usage("pkcs11_key (the key's label on the token) is required with pkcs11_module")
+            CallError::usage(
+                "pkcs11_key (the key's label on the token) is required with pkcs11_module",
+            )
         })?;
         let pin = a.str_or("pkcs11_pin", "");
         if !pin.is_empty() && secret_label(&pin).is_none() {
-            return Err(CallError::usage("pkcs11_pin must be a {{secret:NAME}} placeholder")
-                .with_hint("store the PIN first: kage secret set NAME PIN"));
+            return Err(
+                CallError::usage("pkcs11_pin must be a {{secret:NAME}} placeholder")
+                    .with_hint("store the PIN first: kage secret set NAME PIN"),
+            );
         }
         return Ok(ClientCertConfig {
             host: host.to_owned(),
@@ -397,16 +403,15 @@ async fn local_open(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         hex::encode(nonce)
     ));
     let tag = a.str("tag").unwrap_or_else(|| cx.s.tag.clone());
-    let id = cx
-        .d
-        .traffic
-        .start_local(kage_proxy::LocalConfig {
-            socket: socket.clone(),
-            tag,
-            dns_upstream: kage_proxy::system_dns_upstream(),
-        })
-        .await
-        .map_err(|e| CallError::runtime(e.to_string()))?;
+    let id =
+        cx.d.traffic
+            .start_local(kage_proxy::LocalConfig {
+                socket: socket.clone(),
+                tag,
+                dns_upstream: kage_proxy::system_dns_upstream(),
+            })
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))?;
     Ok(json!({
         "id": id,
         "socket": socket,
@@ -572,7 +577,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let host = a.req_str("host")?;
             let mut removed = Vec::new();
             let out = edit(&cx, |n| {
-                removed = n.client_certs.iter().filter(|x| x.host == host).map(|x| x.cert.clone()).collect();
+                removed = n
+                    .client_certs
+                    .iter()
+                    .filter(|x| x.host == host)
+                    .map(|x| x.cert.clone())
+                    .collect();
                 n.client_certs.retain(|x| x.host != host);
                 if removed.is_empty() {
                     return Err(CallError::not_found(format!(
@@ -693,7 +703,10 @@ mod tests {
         let p12 = ks.writer("pw").write().expect("PKCS#12");
         let pem = p12_to_pem(&p12, "pw").expect("import");
         let text = String::from_utf8_lossy(&pem);
-        assert!(text.starts_with("-----BEGIN CERTIFICATE-----"), "leaf first: {text}");
+        assert!(
+            text.starts_with("-----BEGIN CERTIFICATE-----"),
+            "leaf first: {text}"
+        );
         assert!(text.contains("-----BEGIN PRIVATE KEY-----"));
         kage_proxy::load_client_cert(&pem, None).expect("the PEM loads and its key matches");
         let wrong = p12_to_pem(&p12, "nope").expect_err("a wrong password");

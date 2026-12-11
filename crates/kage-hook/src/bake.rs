@@ -39,6 +39,11 @@ const DATA_ARG: &[(&str, usize)] = &[
     ("des_ecb_decrypt", 1),
     ("rc4", 1),
     ("xor", 1),
+    ("rsa_encrypt", 1),
+    ("rsa_verify", 1),
+    ("ecdsa_sign", 1),
+    ("ed25519_sign", 1),
+    ("local_rpc", 1),
     ("aes_cbc_encrypt", 2),
     ("aes_cbc_decrypt", 2),
     ("aes_ctr_encrypt", 2),
@@ -49,6 +54,8 @@ const DATA_ARG: &[(&str, usize)] = &[
     ("des_cbc_decrypt", 2),
     ("aes_gcm_encrypt", 2),
     ("aes_gcm_decrypt", 2),
+    ("chacha20_poly1305_encrypt", 2),
+    ("chacha20_poly1305_decrypt", 2),
 ];
 
 /// Inverses whose arguments do not apply to the inverse (a separator, a prefix, a format).
@@ -73,6 +80,8 @@ const INVERSE_KEEP_ARGS: &[(&str, &str)] = &[
     ("rot47", "rot47"),
     ("xor", "xor"),
     ("rc4", "rc4"),
+    ("protobuf_decode_raw", "protobuf_encode_raw"),
+    ("protobuf_encode_raw", "protobuf_decode_raw"),
 ];
 
 /// Name suffixes swapped to invert any other step, arguments kept.

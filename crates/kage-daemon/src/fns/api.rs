@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kage_api::graphql::{GqlTransport, Operation, build_request, send};
-use kage_api::grpc::reflection::{Reflector, reflection_symbol};
 use kage_api::grpc::frame::Compression;
+use kage_api::grpc::reflection::{Reflector, reflection_symbol};
 use kage_api::grpc::schema::DescriptorPool;
 use kage_api::grpc::{Wire, call_json, normalize_path};
 use kage_api::http::{ClientConfig, Connection, HttpRequest, HttpResponse, Transport, Version};
@@ -161,10 +161,9 @@ async fn admit(
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
         .unwrap_or_default();
-    let pool = cx
-        .d
-        .pools
-        .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
+    let pool =
+        cx.d.pools
+            .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
     let permit = pool.acquire(&host, cx.job.as_deref()).await?;
     if !host.is_empty() {
         let rps = cx.d.config.get().pacer.rps.unwrap_or(10.0);

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use rhai::{Dynamic, Engine};
 
-use crate::{handles, stdlib};
+use crate::{handles, rpc, stdlib};
 
 /// Operations (statements, expressions, calls) one run may evaluate.
 const MAX_OPERATIONS: u64 = 100_000;
@@ -34,6 +34,8 @@ pub(crate) static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
         .on_progress(on_progress);
     handles::register(&mut engine);
     stdlib::register(&mut engine);
+    // Not part of the stdlib: engines built with `register_stdlib` never get it.
+    rpc::register(&mut engine);
     engine
 });
 
@@ -49,6 +51,8 @@ pub(crate) enum Tripped {
 struct Budget {
     deadline: Option<Instant>,
     tripped: Option<Tripped>,
+    /// The run is a tamper hook, the only kind `local_rpc` serves.
+    rpc: bool,
 }
 
 thread_local! {
@@ -58,8 +62,28 @@ thread_local! {
         Cell::new(Budget {
             deadline: None,
             tripped: None,
+            rpc: false,
         })
     };
+}
+
+/// The tamper hook run in progress on this thread.
+#[derive(Clone, Copy)]
+pub(crate) struct HookRun {
+    pub(crate) deadline: Option<Instant>,
+}
+
+/// The tamper hook run in progress on this thread; `None` in filters, recipes and outside runs.
+pub(crate) fn hook_run() -> Option<HookRun> {
+    let budget = BUDGET.get();
+    budget.rpc.then_some(HookRun {
+        deadline: budget.deadline,
+    })
+}
+
+/// Fails the run in progress as timed out, even when the script catches the error at hand.
+pub(crate) fn trip_timeout() {
+    trip(Tripped::Timeout);
 }
 
 fn on_progress(ops: u64) -> Option<Dynamic> {
@@ -92,9 +116,19 @@ pub(crate) struct BudgetGuard {
 
 impl BudgetGuard {
     pub(crate) fn enter(deadline: Option<Instant>) -> BudgetGuard {
+        BudgetGuard::install(deadline, false)
+    }
+
+    /// [`enter`](Self::enter) for a tamper hook run, inside which `local_rpc` works.
+    pub(crate) fn enter_hook(deadline: Option<Instant>) -> BudgetGuard {
+        BudgetGuard::install(deadline, true)
+    }
+
+    fn install(deadline: Option<Instant>, rpc: bool) -> BudgetGuard {
         let outer = BUDGET.replace(Budget {
             deadline,
             tripped: None,
+            rpc,
         });
         BudgetGuard { outer }
     }

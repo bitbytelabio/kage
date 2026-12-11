@@ -873,12 +873,28 @@ macro_rules! check {
 /// send `{{oast:<rule>}}` payloads; their out-of-band hits are filed under that rule by the
 /// daemon when they arrive (see [`BLIND_RULES`]).
 pub const ACTIVE_CHECKS: &[ActiveCheck] = &[
-    check!("sqli", Exchange, ["sqli-error", "sqli-boolean", "sqli-time", "sqli-oob"]),
-    check!("xss", Exchange, ["xss-reflected", "xss-attribute", "xss-script", "xss-url"]),
+    check!(
+        "sqli",
+        Exchange,
+        ["sqli-error", "sqli-boolean", "sqli-time", "sqli-oob"]
+    ),
+    check!(
+        "xss",
+        Exchange,
+        ["xss-reflected", "xss-attribute", "xss-script", "xss-url"]
+    ),
     check!("ssti", Exchange, ["ssti"]),
-    check!("traversal", Exchange, ["path-traversal", "source-disclosure"]),
+    check!(
+        "traversal",
+        Exchange,
+        ["path-traversal", "source-disclosure"]
+    ),
     check!("cmdi", Exchange, ["cmdi-time", "cmdi-output", "cmdi-oob"]),
-    check!("xxe", Exchange, ["xxe", "xinclude", "xml-entity-expansion", "xxe-oob"]),
+    check!(
+        "xxe",
+        Exchange,
+        ["xxe", "xinclude", "xml-entity-expansion", "xxe-oob"]
+    ),
     check!("redirect", Exchange, ["open-redirect"]),
     check!("ssrf", Exchange, ["ssrf-metadata", "ssrf-oob"]),
     check!("crlf", Exchange, ["crlf-injection"]),
@@ -891,7 +907,11 @@ pub const ACTIVE_CHECKS: &[ActiveCheck] = &[
     check!("xml-injection", Exchange, ["xml-injection"]),
     check!("xpath", Exchange, ["xpath-injection"]),
     check!("ldap", Exchange, ["ldap-injection"]),
-    check!("nosqli", Exchange, ["nosqli-error", "nosqli-operator", "nosqli-time"]),
+    check!(
+        "nosqli",
+        Exchange,
+        ["nosqli-error", "nosqli-operator", "nosqli-time"]
+    ),
     check!("smtp", Exchange, ["smtp-injection"]),
     check!("log4shell", Exchange, ["log4shell"]),
     check!("text4shell", Exchange, ["text4shell"]),
@@ -899,23 +919,67 @@ pub const ACTIVE_CHECKS: &[ActiveCheck] = &[
     check!("suspect-transform", Exchange, ["suspect-transform"]),
     check!("param-tamper", Exchange, ["param-tamper"]),
     check!("padding-oracle", Exchange, ["padding-oracle"]),
-    check!("jwt", Exchange, ["jwt-signature-not-verified", "jwt-none-alg", "jwt-weak-secret"]),
-    check!("host-header", Exchange, ["host-header-injection", "client-ip-spoofable", "ssrf-host"]),
+    check!(
+        "jwt",
+        Exchange,
+        [
+            "jwt-signature-not-verified",
+            "jwt-none-alg",
+            "jwt-weak-secret"
+        ]
+    ),
+    check!(
+        "host-header",
+        Exchange,
+        ["host-header-injection", "client-ip-spoofable", "ssrf-host"]
+    ),
     check!("cache-poisoning", Exchange, ["cache-poisoning"]),
     check!("cache-deception", Exchange, ["cache-deception"]),
-    check!("cors", Exchange, ["cors-arbitrary-origin", "cors-null-origin", "cors-origin-bypass", "cors-http-origin"]),
+    check!(
+        "cors",
+        Exchange,
+        [
+            "cors-arbitrary-origin",
+            "cors-null-origin",
+            "cors-origin-bypass",
+            "cors-http-origin"
+        ]
+    ),
     check!("csrf", Exchange, ["csrf-token-not-verified", "csrf"]),
     check!("get-for-post", Exchange, ["get-for-post"]),
     check!("forbidden-bypass", Exchange, ["forbidden-bypass"]),
     check!("user-agent", Exchange, ["user-agent-dependent"]),
     check!("backup-files", Exchange, ["backup-file"]),
-    check!("graphql", Exchange, ["graphql-introspection", "graphql-suggestions", "graphql-get", "graphql-csrf"]),
+    check!(
+        "graphql",
+        Exchange,
+        [
+            "graphql-introspection",
+            "graphql-suggestions",
+            "graphql-get",
+            "graphql-csrf"
+        ]
+    ),
     check!("spring4shell", Exchange, ["spring4shell"]),
     check!("shellshock", Exchange, ["shellshock"]),
     check!("php-cgi", Exchange, ["php-cgi-source", "php-cgi-rce"]),
     check!("fastjson", Exchange, ["fastjson"]),
     check!("proto-pollution", Exchange, ["proto-pollution"]),
-    check!("hidden-files", Host, ["exposed-vcs", "exposed-config", "exposed-key", "exposed-debug", "exposed-actuator", "exposed-api-docs", "exposed-panel", "exposed-backup", "crossdomain-wildcard"]),
+    check!(
+        "hidden-files",
+        Host,
+        [
+            "exposed-vcs",
+            "exposed-config",
+            "exposed-key",
+            "exposed-debug",
+            "exposed-actuator",
+            "exposed-api-docs",
+            "exposed-panel",
+            "exposed-backup",
+            "crossdomain-wildcard"
+        ]
+    ),
     check!("dir-listing", Host, ["directory-listing"]),
     check!("http-methods", Host, ["trace-enabled", "risky-methods"]),
     check!("cloud-metadata", Host, ["cloud-metadata"]),
@@ -2340,7 +2404,10 @@ mod tests {
         // The limits of the daemon's script engine (kage-script).
         engine.set_max_expr_depths(128, 64);
         for c in ACTIVE_CHECKS {
-            let src = format!("fn kg_strength() {{ \"medium\" }}\n{ACTIVE_PRELUDE}\n{}", c.src);
+            let src = format!(
+                "fn kg_strength() {{ \"medium\" }}\n{ACTIVE_PRELUDE}\n{}",
+                c.src
+            );
             let ast = engine
                 .compile(&src)
                 .unwrap_or_else(|e| panic!("{}: {e}", c.name));
@@ -2381,8 +2448,16 @@ mod tests {
     fn blind_labels_are_known() {
         for c in ACTIVE_CHECKS {
             for label in blind_labels(c.src) {
-                assert!(blind_rule(label).is_some(), "{}: unknown blind rule {label}", c.name);
-                assert!(c.rules.contains(&label), "{}: {label} is not in its rules", c.name);
+                assert!(
+                    blind_rule(label).is_some(),
+                    "{}: unknown blind rule {label}",
+                    c.name
+                );
+                assert!(
+                    c.rules.contains(&label),
+                    "{}: {label} is not in its rules",
+                    c.name
+                );
             }
         }
         assert_eq!(

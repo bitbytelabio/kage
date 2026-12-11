@@ -125,7 +125,7 @@ pub async fn call_json(
     for item in items {
         messages.push(match &types {
             Some((p, input, _)) => schema::encode_json(p, input, item)?,
-            None => crate::protobuf::encode(item)?,
+            None => kage_hook::protobuf::encode(item)?,
         });
     }
     let started = std::time::Instant::now();

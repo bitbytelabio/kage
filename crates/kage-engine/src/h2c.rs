@@ -39,7 +39,8 @@ fn header_str<'r>(req: &'r Request<Incoming>, name: &str) -> Option<&'r str> {
 
 /// Whether `list` (a comma-separated header value) holds `token`, ignoring case.
 fn lists(list: &str, token: &str) -> bool {
-    list.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))
+    list.split(',')
+        .any(|t| t.trim().eq_ignore_ascii_case(token))
 }
 
 /// The decoded `HTTP2-Settings` of a request asking to upgrade to h2c; `None` when it does
@@ -98,7 +99,10 @@ pub(crate) fn stream1_block(req: &Request<Incoming>) -> Option<Vec<u8>> {
         .map_or("/", |p| p.as_str())
         .to_owned();
     let mut fields: Vec<(Vec<u8>, Vec<u8>)> = vec![
-        (b":method".to_vec(), req.method().as_str().as_bytes().to_vec()),
+        (
+            b":method".to_vec(),
+            req.method().as_str().as_bytes().to_vec(),
+        ),
         (b":scheme".to_vec(), b"http".to_vec()),
         (b":authority".to_vec(), authority.into_bytes()),
         (b":path".to_vec(), path.into_bytes()),
@@ -248,8 +252,11 @@ pub(crate) fn upgrade<S>(
     service: S,
 ) -> Response<HttpBody>
 where
-    S: hyper::service::Service<Request<Incoming>, Response = Response<HttpBody>, Error = Infallible>
-        + Send
+    S: hyper::service::Service<
+            Request<Incoming>,
+            Response = Response<HttpBody>,
+            Error = Infallible,
+        > + Send
         + 'static,
     S::Future: Send + 'static,
 {
@@ -305,7 +312,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_without_the_preface_is_refused() {
-        let mut io = UpgradedIo::new(&b"GET / HTTP/1.1\r\n\r\nxxxxxxxxxxxxxxxxxxxxx"[..], Vec::new(), Vec::new());
+        let mut io = UpgradedIo::new(
+            &b"GET / HTTP/1.1\r\n\r\nxxxxxxxxxxxxxxxxxxxxx"[..],
+            Vec::new(),
+            Vec::new(),
+        );
         let mut got = Vec::new();
         let err = io.read_to_end(&mut got).await.expect_err("not HTTP/2");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);

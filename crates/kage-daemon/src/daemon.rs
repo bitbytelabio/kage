@@ -35,6 +35,8 @@ pub struct DaemonOptions {
     pub control_tcp: Option<std::net::SocketAddr>,
     /// Browser origins allowed to call the control port.
     pub control_origins: Vec<String>,
+    /// `--hook-rpc`: the helper tamper hooks reach with `local_rpc`.
+    pub hook_rpc: Option<kage_hook::LocalRpc>,
 }
 
 /// When HTTP/1 and HTTP/2 client requests go upstream over HTTP/3.
@@ -127,9 +129,8 @@ pub struct Daemon {
     pub(crate) browsers:
         std::sync::Mutex<std::collections::HashMap<String, Arc<kage_browser::Running>>>,
     /// Login recordings in progress, by profile (`browser.record_*`).
-    pub(crate) recordings: std::sync::Mutex<
-        std::collections::HashMap<String, crate::fns::browser_login::Recording>,
-    >,
+    pub(crate) recordings:
+        std::sync::Mutex<std::collections::HashMap<String, crate::fns::browser_login::Recording>>,
     /// The bound `--control-tcp` address.
     pub(crate) control: std::sync::Mutex<Option<std::net::SocketAddr>>,
     /// Vault values to mask in outputs, refreshed every 2 s.
@@ -535,6 +536,17 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         .ensure_dirs()
         .map_err(|e| start_err("create registry dirs", e))?;
     let _lock = lifecycle::acquire(&paths)?;
+    // Before any hook compiles: hook budgets read the call timeout.
+    if let Some(rpc) = opts.hook_rpc {
+        eprintln!(
+            "KAGED-HOOK-RPC socket={} timeout={}s",
+            rpc.socket.display(),
+            rpc.timeout.as_secs()
+        );
+        if kage_hook::enable_local_rpc(rpc).is_err() {
+            warn!("[kaged] local_rpc was already enabled in this process");
+        }
+    }
     let std_listener = lifecycle::bind_proxy(&paths, opts.listeners.listen.as_deref())?;
     let local = std_listener
         .local_addr()

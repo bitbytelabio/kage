@@ -3,11 +3,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use kage_api::grpc::reflection::{Reflector, reflection_symbol};
 use kage_api::grpc::frame::Compression;
+use kage_api::grpc::reflection::{Reflector, reflection_symbol};
 use kage_api::grpc::{Wire, call, schema};
 use kage_api::http::{ClientConfig, Connection};
-use kage_api::protobuf;
+use kage_hook::protobuf;
 use serde_json::json;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
@@ -105,9 +105,18 @@ async fn reflection_list_describe_and_calls() {
         &json!({"listServices": ""}),
     )
     .expect("encode");
-    let res = call(&mut conn, &base, Wire::Grpc, METHOD, &[], &[req], TIMEOUT, Compression::Identity)
-        .await
-        .expect("call");
+    let res = call(
+        &mut conn,
+        &base,
+        Wire::Grpc,
+        METHOD,
+        &[],
+        &[req],
+        TIMEOUT,
+        Compression::Identity,
+    )
+    .await
+    .expect("call");
     assert_eq!(res.grpc_status, Some(0), "{res:?}");
     let decoded =
         schema::decode_json(&pool, method.output().full_name(), &res.messages[0]).expect("decode");
@@ -273,7 +282,10 @@ async fn compressed_calls_round_trip() {
         "{:?}",
         done.result.request.headers
     );
-    assert_eq!(done.result.request.body[0], 1, "request frame is compressed");
+    assert_eq!(
+        done.result.request.body[0], 1,
+        "request frame is compressed"
+    );
     assert_eq!(
         kage_api::grpc::first(&done.result.headers, "grpc-encoding"),
         Some("gzip"),

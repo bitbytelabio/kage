@@ -94,7 +94,8 @@ fn shape(raw: &str, s: &Shape) -> Result<String, String> {
             .unwrap_or(current.next().unwrap_or("/"))
             .to_owned();
         out = kage_intruder::set_request_line(&out, &method, &target)?;
-        if s.body.as_deref() == Some("") && BODYLESS.iter().any(|m| m.eq_ignore_ascii_case(&method)) {
+        if s.body.as_deref() == Some("") && BODYLESS.iter().any(|m| m.eq_ignore_ascii_case(&method))
+        {
             out = kage_intruder::remove_header(&out, "Content-Length")?;
         }
     }
@@ -266,10 +267,22 @@ mod tests {
             ..Shape::default()
         };
         let out = shape(POST, &s).expect("method only");
-        assert!(out.starts_with("TRACE /a?x=1 HTTP/1.1\r\nHost: h\r\n"), "{out}");
-        assert!(out.ends_with("Content-Length: 16\r\n\r\n<r><a>1</a></r>!"), "{out}");
-        let err = shape(POST, &Shape { path: Some("admin".into()), ..Shape::default() })
-            .expect_err("relative path");
+        assert!(
+            out.starts_with("TRACE /a?x=1 HTTP/1.1\r\nHost: h\r\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("Content-Length: 16\r\n\r\n<r><a>1</a></r>!"),
+            "{out}"
+        );
+        let err = shape(
+            POST,
+            &Shape {
+                path: Some("admin".into()),
+                ..Shape::default()
+            },
+        )
+        .expect_err("relative path");
         assert_eq!(err, "path must start with /");
     }
 

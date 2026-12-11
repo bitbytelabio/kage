@@ -864,9 +864,9 @@ async fn serve_entry_request(
                 transport.clone(),
                 Arc::clone(&disconnect_guard),
             );
-            Box::pin(async move {
-                Ok(serve_entry_http(core, ctx, transport, guard, local, r).await)
-            })
+            Box::pin(
+                async move { Ok(serve_entry_http(core, ctx, transport, guard, local, r).await) },
+            )
         });
         return crate::h2c::upgrade(req, settings, block, service);
     }

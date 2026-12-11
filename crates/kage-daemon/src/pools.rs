@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kage_intruder::CancellationToken;
 use kage_script::CallError;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
-use kage_intruder::CancellationToken;
 
 use crate::config::PoolConfig;
 use crate::daemon::Daemon;
@@ -47,7 +47,9 @@ impl Pools {
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .cloned()
-            .ok_or_else(|| CallError::not_found(format!("no pool {name}")).with_hint("kage pool ls"))
+            .ok_or_else(|| {
+                CallError::not_found(format!("no pool {name}")).with_hint("kage pool ls")
+            })
     }
 
     /// Every pool by name: settings, requests in flight and hosts backing off.
@@ -255,8 +257,10 @@ impl Pool {
         let now = Instant::now();
         let hosts: Vec<Value> = {
             let m = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
-            let mut v: Vec<(&String, &HostState)> =
-                m.iter().filter(|(_, s)| s.strikes > 0 || s.until > now).collect();
+            let mut v: Vec<(&String, &HostState)> = m
+                .iter()
+                .filter(|(_, s)| s.strikes > 0 || s.until > now)
+                .collect();
             v.sort_by(|a, b| a.0.cmp(b.0));
             v.into_iter()
                 .map(|(h, s)| {
@@ -272,7 +276,8 @@ impl Pool {
         };
         let mut v = serde_json::to_value(&self.cfg).unwrap_or_else(|_| json!({}));
         v["name"] = json!(self.name);
-        v["in_flight"] = json!(self.max_concurrent() - self.sem.available_permits().min(self.max_concurrent()));
+        v["in_flight"] =
+            json!(self.max_concurrent() - self.sem.available_permits().min(self.max_concurrent()));
         v["hosts"] = json!(hosts);
         v
     }
@@ -291,15 +296,12 @@ pub(crate) fn retry_after(v: &str) -> Option<Duration> {
 
 /// The `Retry-After` header of a raw response head (its start line skipped).
 pub(crate) fn retry_after_of(head: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(head)
-        .lines()
-        .skip(1)
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("retry-after")
-                .then(|| v.trim().to_owned())
-        })
+    String::from_utf8_lossy(head).lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("retry-after")
+            .then(|| v.trim().to_owned())
+    })
 }
 
 /// Emits `pool-backoff` for a host that answered a back-off status.
@@ -336,7 +338,10 @@ mod tests {
         assert_eq!(retry_after(" 7 "), Some(Duration::from_secs(7)));
         let later = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
         let d = retry_after(&later).expect("an HTTP-date");
-        assert!(d > Duration::from_secs(25) && d <= Duration::from_secs(30), "{d:?}");
+        assert!(
+            d > Duration::from_secs(25) && d <= Duration::from_secs(30),
+            "{d:?}"
+        );
         assert_eq!(
             retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),
             Some(Duration::ZERO),
@@ -386,7 +391,10 @@ mod tests {
         assert!(!third.is_finished(), "the third waits for a slot");
         assert_eq!(p.snapshot()["in_flight"], 2);
         drop(a);
-        third.await.expect("join").expect("third gets the freed slot");
+        third
+            .await
+            .expect("join")
+            .expect("third gets the freed slot");
     }
 
     #[tokio::test(start_paused = true)]

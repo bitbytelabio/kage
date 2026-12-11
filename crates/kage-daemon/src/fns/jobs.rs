@@ -1037,10 +1037,12 @@ fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, C
                     // A resumed job: the unauthenticated verdict still marks what is public.
                     if ident == "none" {
                         let d2 = Arc::clone(&d);
-                        let label = tokio::task::spawn_blocking(move || jobs::row_label(&d2.state, id, &key))
-                            .await
-                            .ok()
-                            .flatten();
+                        let label = tokio::task::spawn_blocking(move || {
+                            jobs::row_label(&d2.state, id, &key)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
                         none_same = matches!(label.as_deref(), Some("public" | "unauth-same"));
                     }
                     continue;

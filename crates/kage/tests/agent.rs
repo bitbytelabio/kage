@@ -928,33 +928,50 @@ fn mcp_2026_needs_no_handshake_and_approves_by_mrtr() {
     });
     // No initialize: the first request carries its metadata and is gated by an
     // input_required round trip instead of a server request.
-    let first = ask(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-        "_meta": meta, "name": "exec", "arguments": {"code": "6 * 7"}}}));
+    let first = ask(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "_meta": meta, "name": "exec", "arguments": {"code": "6 * 7"}}}),
+    );
     let r = &first["result"];
     assert_eq!(r["resultType"], "input_required", "{first}");
-    assert_eq!(r["inputRequests"]["approval"]["method"], "elicitation/create", "{first}");
+    assert_eq!(
+        r["inputRequests"]["approval"]["method"], "elicitation/create",
+        "{first}"
+    );
     let state = r["requestState"].as_str().expect("requestState").to_owned();
-    let declined = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+    let declined = ask(
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
         "_meta": meta, "name": "exec", "arguments": {"code": "6 * 7"}, "requestState": state,
-        "inputResponses": {"approval": {"action": "decline"}}}}));
+        "inputResponses": {"approval": {"action": "decline"}}}}),
+    );
     assert_eq!(declined["result"]["isError"], true, "{declined}");
     // A used prompt cannot be replayed: the next try is asked again.
-    let again = ask(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-        "_meta": meta, "name": "exec", "arguments": {"code": "6 * 7"}}}));
-    let state = again["result"]["requestState"].as_str().expect("asked again").to_owned();
-    let done = ask(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+    let again = ask(
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "_meta": meta, "name": "exec", "arguments": {"code": "6 * 7"}}}),
+    );
+    let state = again["result"]["requestState"]
+        .as_str()
+        .expect("asked again")
+        .to_owned();
+    let done = ask(
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
         "_meta": meta, "name": "exec", "arguments": {"code": "6 * 7"}, "requestState": state,
-        "inputResponses": {"approval": {"action": "accept", "content": {"approve": true}}}}}));
+        "inputResponses": {"approval": {"action": "accept", "content": {"approve": true}}}}}),
+    );
     assert_eq!(done["result"]["content"][0]["text"], "42", "{done}");
 
-    let disc = ask(json!({"jsonrpc": "2.0", "id": 5, "method": "server/discover", "params": {"_meta": meta}}));
+    let disc = ask(
+        json!({"jsonrpc": "2.0", "id": 5, "method": "server/discover", "params": {"_meta": meta}}),
+    );
     assert!(
         disc["result"]["supportedVersions"]
             .as_array()
             .is_some_and(|v| v.contains(&json!("2026-07-28"))),
         "{disc}"
     );
-    let tools = ask(json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {"_meta": meta}}));
+    let tools =
+        ask(json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {"_meta": meta}}));
     assert!(tools["result"]["ttlMs"].as_u64().is_some(), "{tools}");
     let send = tools["result"]["tools"]
         .as_array()
@@ -964,10 +981,14 @@ fn mcp_2026_needs_no_handshake_and_approves_by_mrtr() {
         .expect("http_send");
     assert_eq!(send["annotations"]["openWorldHint"], true, "{send}");
     assert_eq!(send["annotations"]["readOnlyHint"], false, "{send}");
-    let events = ask(json!({"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {
-        "_meta": meta, "uri": "kage://events"}}));
+    let events = ask(
+        json!({"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {
+        "_meta": meta, "uri": "kage://events"}}),
+    );
     let body: Value = serde_json::from_str(
-        events["result"]["contents"][0]["text"].as_str().expect("text"),
+        events["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("text"),
     )
     .expect("JSON");
     assert!(body["events"].is_array() && body["next"].is_i64(), "{body}");

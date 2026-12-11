@@ -209,7 +209,10 @@ pub(crate) fn post_forms(base: &Url, content_type: &str, body: &str) -> Vec<(Url
             let field = |k: &str| a.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
             let kind = field("type").unwrap_or_default().to_ascii_lowercase();
             if let Some(name) = field("name")
-                && !matches!(kind.as_str(), "submit" | "button" | "image" | "reset" | "file")
+                && !matches!(
+                    kind.as_str(),
+                    "submit" | "button" | "image" | "reset" | "file"
+                )
             {
                 let value = field("value")
                     .filter(|v| !v.is_empty())
@@ -342,7 +345,12 @@ impl Crawl {
 
     /// Sends `u` statically (a GET, or a POST of `form`); returns its row, the links in it
     /// and its POST forms.
-    async fn fetch(&self, u: &Url, depth: usize, form: Option<&str>) -> (Row, Vec<Url>, Vec<(Url, String)>) {
+    async fn fetch(
+        &self,
+        u: &Url,
+        depth: usize,
+        form: Option<&str>,
+    ) -> (Row, Vec<Url>, Vec<(Url, String)>) {
         let draft = match form {
             Some(body) => Draft {
                 method: "POST".to_owned(),
@@ -420,7 +428,12 @@ impl Crawl {
     }
 
     /// Loads `u` in the crawl page and reads the DOM's links (and POST forms).
-    async fn browse(&self, page: &CrawlPage, u: &Url, depth: usize) -> (Row, Vec<Url>, Vec<(Url, String)>) {
+    async fn browse(
+        &self,
+        page: &CrawlPage,
+        u: &Url,
+        depth: usize,
+    ) -> (Row, Vec<Url>, Vec<(Url, String)>) {
         let mut row = Row {
             words: u.to_string(),
             label: depth.to_string(),
@@ -467,7 +480,9 @@ impl Crawl {
             _ => Vec::new(),
         };
         row.status = i64::from(status);
-        row.extra = json!({"links": found.len(), "via": "browser", "final": final_url, "title": title}).to_string();
+        row.extra =
+            json!({"links": found.len(), "via": "browser", "final": final_url, "title": title})
+                .to_string();
         (row, found, posts)
     }
 
@@ -493,7 +508,15 @@ impl Crawl {
     ) -> Value {
         let page = match &self.profile {
             Some(p) => {
-                match CrawlPage::open(&self.cx, p, self.allowed_fn(), self.rps, self.persona.clone()).await {
+                match CrawlPage::open(
+                    &self.cx,
+                    p,
+                    self.allowed_fn(),
+                    self.rps,
+                    self.persona.clone(),
+                )
+                .await
+                {
                     Ok(page) => Some(page),
                     Err(e) => {
                         return json!({"pages": 0, "errors": 1, "error": format!("browser profile {p}: {}", e.message)});
@@ -783,8 +806,16 @@ impl Crawl {
         let mut saved_at = pages;
         loop {
             if pages >= saved_at + 25 {
-                self.save_cursor(save(&work, &states, &f.queued, &seen, pages, errors, out_of_scope))
-                    .await;
+                self.save_cursor(save(
+                    &work,
+                    &states,
+                    &f.queued,
+                    &seen,
+                    pages,
+                    errors,
+                    out_of_scope,
+                ))
+                .await;
                 saved_at = pages;
             }
             if let Some(j) = &self.cx.job
@@ -809,7 +840,16 @@ impl Crawl {
                         && states.insert(state.key.clone())
                     {
                         let state_url = state.url.clone();
-                        self.expand_state(&mut f, &mut seen, &mut out_of_scope, &state, &state_url, &[], *depth, true);
+                        self.expand_state(
+                            &mut f,
+                            &mut seen,
+                            &mut out_of_scope,
+                            &state,
+                            &state_url,
+                            &[],
+                            *depth,
+                            true,
+                        );
                     }
                     row
                 }
@@ -823,7 +863,11 @@ impl Crawl {
                         words: format!(
                             "{state_url} → {} {}",
                             action.kind,
-                            if action.text.is_empty() { &action.sel } else { &action.text }
+                            if action.text.is_empty() {
+                                &action.sel
+                            } else {
+                                &action.text
+                            }
                         ),
                         label: depth.to_string(),
                         ..Row::default()
@@ -858,13 +902,31 @@ impl Crawl {
                                 if after.url == *state_url {
                                     let mut path = replay.clone();
                                     path.push(action.clone());
-                                    self.expand_state(&mut f, &mut seen, &mut out_of_scope, &after, state_url, &path, *depth, false);
+                                    self.expand_state(
+                                        &mut f,
+                                        &mut seen,
+                                        &mut out_of_scope,
+                                        &after,
+                                        state_url,
+                                        &path,
+                                        *depth,
+                                        false,
+                                    );
                                 } else {
                                     let url = after.url.clone();
                                     if let Ok(u) = Url::parse(&url) {
                                         seen.insert(shape(&u));
                                     }
-                                    self.expand_state(&mut f, &mut seen, &mut out_of_scope, &after, &url, &[], *depth, true);
+                                    self.expand_state(
+                                        &mut f,
+                                        &mut seen,
+                                        &mut out_of_scope,
+                                        &after,
+                                        &url,
+                                        &[],
+                                        *depth,
+                                        true,
+                                    );
                                 }
                             }
                         }
@@ -890,8 +952,16 @@ impl Crawl {
                 break;
             }
         }
-        self.save_cursor(save(&work, &states, &f.queued, &seen, pages, errors, out_of_scope))
-            .await;
+        self.save_cursor(save(
+            &work,
+            &states,
+            &f.queued,
+            &seen,
+            pages,
+            errors,
+            out_of_scope,
+        ))
+        .await;
         json!({"pages": pages, "errors": errors, "queued": work.len(), "states": states.len(), "shapes": seen.len(), "out_of_scope_links": out_of_scope})
     }
 }
@@ -937,7 +1007,9 @@ pub(super) fn start_crawl(
     let profile = a.str("browser");
     let spa = a.bool("spa")?;
     if spa && profile.is_none() {
-        return Err(CallError::usage("spa explores app states in a browser: add --browser PROFILE"));
+        return Err(CallError::usage(
+            "spa explores app states in a browser: add --browser PROFILE",
+        ));
     }
     let max_actions = a.i64_or("max_actions", 30)?;
     if !(1..=200).contains(&max_actions) {
@@ -1072,7 +1144,14 @@ mod tests {
     #[test]
     fn avoid_default_matches_logout_and_delete() {
         let avoid = Regex::new(DEFAULT_AVOID).unwrap();
-        for t in ["Log out", "logout", "Sign Out", "Delete item", "Remove", "Cancel order"] {
+        for t in [
+            "Log out",
+            "logout",
+            "Sign Out",
+            "Delete item",
+            "Remove",
+            "Cancel order",
+        ] {
             assert!(avoid.is_match(t), "{t}");
         }
         for t in ["Details", "Login", "Sign in", "Load more", "Deleted items"] {

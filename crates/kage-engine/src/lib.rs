@@ -54,8 +54,8 @@ pub use flow::{
     Flow, FlowDone, FlowRequest, FlowResponse, Headers, RawRequestInfo, SseData, SseEvent,
     WebSocketData, WebSocketMessage, WsInject,
 };
-pub use quic::{QUIC_HELLO_TIMEOUT, QuicClientIo, QuicOutcome, QuicResolveFn};
 pub use pkcs11::{Pkcs11Spec, load_pkcs11_key};
+pub use quic::{QUIC_HELLO_TIMEOUT, QuicClientIo, QuicOutcome, QuicResolveFn};
 pub use reverse::ReverseTarget;
 pub use sse::{MAX_SSE_BUFFER, SseParser, parse_sse_event};
 pub use upstream::{

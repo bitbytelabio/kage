@@ -60,15 +60,16 @@ impl BrowserCtx {
             Ok(c) => c,
             Err(e) => {
                 let _ = run
-                    .call(None, "Target.disposeBrowserContext", json!({"browserContextId": context}))
+                    .call(
+                        None,
+                        "Target.disposeBrowserContext",
+                        json!({"browserContextId": context}),
+                    )
                     .await;
                 return Err(browser_err(e));
             }
         };
-        let target = created["targetId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let target = created["targetId"].as_str().unwrap_or_default().to_owned();
         let ctx = Self {
             context,
             target,
@@ -130,14 +131,22 @@ async fn wait_selector(
             return Ok(());
         }
         if Instant::now() >= until {
-            return Err(format!("{selector} not found within {} ms", wait.as_millis()));
+            return Err(format!(
+                "{selector} not found within {} ms",
+                wait.as_millis()
+            ));
         }
         tokio::time::sleep(POLL).await;
     }
 }
 
 /// Waits until the page URL contains `part` (≤ `wait`).
-async fn wait_url(run: &Running, ctx: &BrowserCtx, part: &str, wait: Duration) -> Result<(), String> {
+async fn wait_url(
+    run: &Running,
+    ctx: &BrowserCtx,
+    part: &str,
+    wait: Duration,
+) -> Result<(), String> {
     let until = Instant::now() + wait;
     loop {
         let href = ctx.href(run).await;
@@ -160,7 +169,12 @@ fn wait_of(ms: u64) -> Duration {
 }
 
 /// Runs `expr` on the element `selector` (bound to `el`).
-async fn on_element(run: &Running, ctx: &BrowserCtx, selector: &str, body: &str) -> Result<(), String> {
+async fn on_element(
+    run: &Running,
+    ctx: &BrowserCtx,
+    selector: &str,
+    body: &str,
+) -> Result<(), String> {
     let expr = format!(
         "(() => {{ const el = document.querySelector({}); if (!el) return false; {body}; return true; }})()",
         js(selector)
@@ -225,7 +239,13 @@ async fn step(cx: &Cx, run: &Running, ctx: &BrowserCtx, s: &BrowserStep) -> Resu
         }
         BrowserStep::Click { selector } => {
             wait_selector(run, ctx, selector, STEP_WAIT).await?;
-            on_element(run, ctx, selector, "el.scrollIntoView({block: 'center'}); el.click()").await
+            on_element(
+                run,
+                ctx,
+                selector,
+                "el.scrollIntoView({block: 'center'}); el.click()",
+            )
+            .await
         }
         BrowserStep::Fill { selector, value } => {
             wait_selector(run, ctx, selector, STEP_WAIT).await?;
@@ -239,7 +259,13 @@ async fn step(cx: &Cx, run: &Running, ctx: &BrowserCtx, s: &BrowserStep) -> Resu
         }
         BrowserStep::Check { selector, checked } => {
             wait_selector(run, ctx, selector, STEP_WAIT).await?;
-            on_element(run, ctx, selector, &format!("if (el.checked !== {checked}) el.click()")).await
+            on_element(
+                run,
+                ctx,
+                selector,
+                &format!("if (el.checked !== {checked}) el.click()"),
+            )
+            .await
         }
         BrowserStep::Press { key } => press(run, ctx, key).await,
         BrowserStep::WaitFor {
@@ -310,7 +336,10 @@ pub(crate) async fn run_login(
         if let BrowserStep::Goto { url } = s {
             let url = expand(cx, url).await.map_err(CallError::usage)?;
             crate::egress::check(cx, &url).await?;
-            if let Some(h) = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) {
+            if let Some(h) = url::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            {
                 hosts.push(h);
             }
         }
@@ -382,15 +411,25 @@ fn spawn_egress_guard(cx: &Cx, run: &Arc<Running>, sid: &str) -> JoinHandle<()> 
                 }
                 "Fetch.requestPaused" => {
                     let (cx, run) = (cx.clone(), Arc::clone(&run));
-                    let id = e.params["requestId"].as_str().unwrap_or_default().to_owned();
-                    let url = e.params["request"]["url"].as_str().unwrap_or_default().to_owned();
+                    let id = e.params["requestId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let url = e.params["request"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
                     tokio::spawn(async move {
                         let web = url.starts_with("http://") || url.starts_with("https://");
-                        let (method, params) = if web && crate::egress::check(&cx, &url).await.is_err() {
-                            ("Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"}))
-                        } else {
-                            ("Fetch.continueRequest", json!({"requestId": id}))
-                        };
+                        let (method, params) =
+                            if web && crate::egress::check(&cx, &url).await.is_err() {
+                                (
+                                    "Fetch.failRequest",
+                                    json!({"requestId": id, "errorReason": "BlockedByClient"}),
+                                )
+                            } else {
+                                ("Fetch.continueRequest", json!({"requestId": id}))
+                            };
                         let _ = run.call(Some(&from), method, params).await;
                     });
                 }
@@ -471,7 +510,10 @@ async fn drive(
                 raw.to_owned()
             } else {
                 let doc: Value = serde_json::from_str(raw).map_err(|e| {
-                    CallError::runtime(format!("browser login: {area} {:?} is not JSON: {e}", s.key))
+                    CallError::runtime(format!(
+                        "browser login: {area} {:?} is not JSON: {e}",
+                        s.key
+                    ))
                 })?;
                 match doc.pointer(&s.pointer) {
                     Some(Value::String(t)) => t.clone(),
@@ -653,10 +695,19 @@ fn recorded_step(
 ) -> Result<Option<BrowserStep>, CallError> {
     let s = |k: &str| p[k].as_str().unwrap_or_default().to_owned();
     Ok(match p["action"].as_str() {
-        Some("click") => Some(BrowserStep::Click { selector: s("selector") }),
+        Some("click") => Some(BrowserStep::Click {
+            selector: s("selector"),
+        }),
         Some("fill") => Some(BrowserStep::Fill {
             selector: s("selector"),
-            value: recorded_value(cx, profile, account, n_secret, &s("value"), &s("input_type"))?,
+            value: recorded_value(
+                cx,
+                profile,
+                account,
+                n_secret,
+                &s("value"),
+                &s("input_type"),
+            )?,
         }),
         Some("select") => Some(BrowserStep::Select {
             selector: s("selector"),
@@ -704,7 +755,9 @@ fn spawn_recorder(
             }
             match e.method.as_str() {
                 "Runtime.bindingCalled" if e.params["name"] == "__kageRec" => {
-                    let Ok(p) = serde_json::from_str::<Value>(e.params["payload"].as_str().unwrap_or("")) else {
+                    let Ok(p) =
+                        serde_json::from_str::<Value>(e.params["payload"].as_str().unwrap_or(""))
+                    else {
                         continue;
                     };
                     let cx2 = cx.clone();
@@ -728,7 +781,10 @@ fn spawn_recorder(
                     }
                 }
                 "Page.frameNavigated" if e.params["frame"]["parentId"].is_null() => {
-                    let url = e.params["frame"]["url"].as_str().unwrap_or_default().to_owned();
+                    let url = e.params["frame"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
                     if acted {
                         let path = url::Url::parse(&url)
                             .map(|u| u.path().to_owned())
@@ -834,9 +890,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("browser.record_show", &v);
             let name = a.req_str("name")?;
             let m = lock(&cx.d.recordings);
-            let rec = m.get(&name).ok_or_else(|| {
-                CallError::not_found(format!("profile {name} is not recording"))
-            })?;
+            let rec = m
+                .get(&name)
+                .ok_or_else(|| CallError::not_found(format!("profile {name} is not recording")))?;
             Ok(json!({"profile": name, "url": *lock(&rec.last_url), "steps": *lock(&rec.steps)}))
         },
     );

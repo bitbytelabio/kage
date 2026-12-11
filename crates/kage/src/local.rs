@@ -103,7 +103,13 @@ pub(crate) async fn run(
     let _ = c.call("net.local_close", json!({"id": id})).await;
     let status = status
         .map_err(|e| RpcError::new("runtime", e.to_string(), exit::RUNTIME))?
-        .map_err(|e| RpcError::new("runtime", format!("start the namespace: {e}"), exit::RUNTIME))?;
+        .map_err(|e| {
+            RpcError::new(
+                "runtime",
+                format!("start the namespace: {e}"),
+                exit::RUNTIME,
+            )
+        })?;
     Ok(code_of(status))
 }
 
@@ -159,9 +165,7 @@ fn netns(a: &NetnsArgs) -> Result<u8, Failure> {
         Err(e) => return Err(Failure::runtime("unshare", e)),
     }
     if !uid.is_root() {
-        let write = |f: &str, v: String| {
-            std::fs::write(f, v).map_err(|e| Failure::runtime(f, e))
-        };
+        let write = |f: &str, v: String| std::fs::write(f, v).map_err(|e| Failure::runtime(f, e));
         write("/proc/self/setgroups", "deny".to_owned())?;
         write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
         write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
@@ -226,7 +230,9 @@ async fn serve(a: &NetnsArgs) -> Result<u8, Failure> {
             .build_async()
             .map_err(|e| Failure::runtime("create kage0", e))?,
     );
-    let index = dev.if_index().map_err(|e| Failure::runtime("kage0 index", e))?;
+    let index = dev
+        .if_index()
+        .map_err(|e| Failure::runtime("kage0 index", e))?;
     let (conn, handle, _) =
         rtnetlink::new_connection().map_err(|e| Failure::runtime("netlink", e))?;
     tokio::spawn(conn);

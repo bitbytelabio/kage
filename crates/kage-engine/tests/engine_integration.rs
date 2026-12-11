@@ -2928,7 +2928,12 @@ async fn try_tunneled_get(proxy_addr: SocketAddr, target: &str, ca_pem: &[u8]) -
 
 /// An HTTPS origin on localhost requiring a client certificate (recorded by the verifier);
 /// returns its port, verifier, certificate PEM and task.
-async fn mtls_origin() -> (u16, Arc<RecordingClientVerifier>, String, tokio::task::JoinHandle<()>) {
+async fn mtls_origin() -> (
+    u16,
+    Arc<RecordingClientVerifier>,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
     let origin_ck =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("origin cert");
     let origin_pem = origin_ck.cert.pem();
@@ -3616,8 +3621,14 @@ async fn h2c_upgrade_answers_stream_1_and_keeps_the_connection() {
         ],
     )
     .await;
-    assert_eq!(first, ("200".to_owned(), format!("host={origin} path=/one")));
-    assert_eq!(second, ("200".to_owned(), format!("host={origin} path=/two")));
+    assert_eq!(
+        first,
+        ("200".to_owned(), format!("host={origin} path=/one"))
+    );
+    assert_eq!(
+        second,
+        ("200".to_owned(), format!("host={origin} path=/two"))
+    );
     proxy.close();
     let _ = proxy_task.await;
     origin_task.abort();
@@ -3632,7 +3643,9 @@ async fn reverse_listener_accepts_h2c_upgrade() {
     })
     .expect("proxy");
     let (_proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
-    let rl = TcpListener::bind("127.0.0.1:0").await.expect("bind reverse");
+    let rl = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reverse");
     let raddr = rl.local_addr().expect("reverse addr");
     let target = kage_engine::ReverseTarget::parse(&format!("http://{origin}")).expect("target");
     let p = Arc::clone(&proxy);
@@ -3652,8 +3665,14 @@ async fn reverse_listener_accepts_h2c_upgrade() {
         ],
     )
     .await;
-    assert_eq!(first, ("200".to_owned(), format!("host={origin} path=/one")));
-    assert_eq!(second, ("200".to_owned(), format!("host={origin} path=/two")));
+    assert_eq!(
+        first,
+        ("200".to_owned(), format!("host={origin} path=/one"))
+    );
+    assert_eq!(
+        second,
+        ("200".to_owned(), format!("host={origin} path=/two"))
+    );
     proxy.close();
     let _ = proxy_task.await;
     let _ = reverse_task.await;

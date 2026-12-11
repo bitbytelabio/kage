@@ -4,7 +4,9 @@
 
 mod common;
 
-use std::process::Command;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1060,7 +1062,11 @@ fn job_pause_resume_survives_a_daemon_restart() {
         ],
     );
     let jid = job["job"].as_str().unwrap().to_owned();
-    let count = || p.json("t", &["job", "show", &jid])["done"].as_i64().unwrap();
+    let count = || {
+        p.json("t", &["job", "show", &jid])["done"]
+            .as_i64()
+            .unwrap()
+    };
     eventually(30, || (count() >= 5).then_some(()));
     let paused = p.json("t", &["job", "pause", &jid]);
     assert_eq!(paused["state"], "paused", "{paused}");
@@ -1136,13 +1142,25 @@ fn pool_backs_off_on_429_and_jobs_share_it() {
     });
     let set = p.json(
         "t",
-        &["pool", "set", "slow", "--max-concurrent", "1", "--delay-ms", "100"],
+        &[
+            "pool",
+            "set",
+            "slow",
+            "--max-concurrent",
+            "1",
+            "--delay-ms",
+            "100",
+        ],
     );
     assert_eq!(set["max_concurrent"], 1, "{set}");
     // `watch --since N` replays the events after N.
     let mark = p.json(
         "t",
-        &["call", "session.emit", r#"{"kind":"note","text":"pool test"}"#],
+        &[
+            "call",
+            "session.emit",
+            r#"{"kind":"note","text":"pool test"}"#,
+        ],
     )["seq"]
         .as_i64()
         .unwrap();
@@ -1150,8 +1168,17 @@ fn pool_backs_off_on_429_and_jobs_share_it() {
     let job = p.json(
         "t",
         &[
-            "job", "start", "sequencer", "--from", &ex, "--count", "6", "--header", "X-Token",
-            "--pool", "slow",
+            "job",
+            "start",
+            "sequencer",
+            "--from",
+            &ex,
+            "--count",
+            "6",
+            "--header",
+            "X-Token",
+            "--pool",
+            "slow",
         ],
     );
     let jid = job["job"].as_str().unwrap().to_owned();
@@ -1194,7 +1221,10 @@ fn pool_backs_off_on_429_and_jobs_share_it() {
     let pools = rows(&p.ok("t", &["pool", "ls"]));
     let names: Vec<&str> = pools.iter().filter_map(|p| p["name"].as_str()).collect();
     assert_eq!(names, ["default", "slow"], "{pools:?}");
-    assert_eq!(p.kage("t", &["pool", "rm", "default"]).status.code(), Some(2));
+    assert_eq!(
+        p.kage("t", &["pool", "rm", "default"]).status.code(),
+        Some(2)
+    );
 }
 
 /// `kage run` (Linux, unprivileged user namespaces, curl): the command's plain HTTP to a LAN
@@ -1287,7 +1317,18 @@ fn login_app() -> Target {
 fn browser_login_refreshes_persona() {
     let p = Project::new("browser-login");
     let app = login_app();
-    p.ok("t", &["account", "new", "alice", "--user", "alice", "--password", "pw-alice-1"]);
+    p.ok(
+        "t",
+        &[
+            "account",
+            "new",
+            "alice",
+            "--user",
+            "alice",
+            "--password",
+            "pw-alice-1",
+        ],
+    );
     p.ok("t", &["browser", "new", "p1"]);
     let login = json!({
         "profile": "p1",
@@ -1310,8 +1351,14 @@ fn browser_login_refreshes_persona() {
             &json!({"url": app.url("/private"), "persona": "alice"}).to_string(),
         ],
     );
-    assert_eq!(r["s"], 200, "the 401 refreshed the persona in the browser: {r}");
-    let persona = p.json("t", &["call", "persona.show", r#"{"key":"alice","reveal":true}"#]);
+    assert_eq!(
+        r["s"], 200,
+        "the 401 refreshed the persona in the browser: {r}"
+    );
+    let persona = p.json(
+        "t",
+        &["call", "persona.show", r#"{"key":"alice","reveal":true}"#],
+    );
     assert!(persona.to_string().contains("good"), "{persona}");
     assert!(
         app.requests()
@@ -1325,9 +1372,21 @@ fn browser_login_refreshes_persona() {
 fn browser_record_captures_cdp_driven_login() {
     let p = Project::new("browser-record");
     let app = login_app();
-    p.ok("t", &["account", "new", "alice", "--user", "alice", "--password", "pw-alice-1"]);
+    p.ok(
+        "t",
+        &[
+            "account",
+            "new",
+            "alice",
+            "--user",
+            "alice",
+            "--password",
+            "pw-alice-1",
+        ],
+    );
     p.ok("t", &["browser", "new", "p1"]);
-    let start = json!({"name": "p1", "url": app.url("/login"), "account": "alice", "headed": false});
+    let start =
+        json!({"name": "p1", "url": app.url("/login"), "account": "alice", "headed": false});
     p.json("t", &["call", "browser.record_start", &start.to_string()]);
     let cdp = |method: &str, params: Value| {
         let args = json!({"name": "p1", "method": method, "params": params, "recording": true});
@@ -1340,7 +1399,9 @@ fn browser_record_captures_cdp_driven_login() {
         )["result"]["value"]
             .clone()
     };
-    eventually(15, || (eval("!!document.querySelector('#go')") == json!(true)).then_some(()));
+    eventually(15, || {
+        (eval("!!document.querySelector('#go')") == json!(true)).then_some(())
+    });
     eval("document.querySelector('#u').focus()");
     cdp("Input.insertText", json!({"text": "alice"}));
     eval("document.querySelector('#p').focus()");
@@ -1356,11 +1417,18 @@ fn browser_record_captures_cdp_driven_login() {
     }
     eventually(15, || {
         let shown = p.json("t", &["call", "browser.record_show", r#"{"name":"p1"}"#]);
-        shown["url"].as_str().is_some_and(|u| u.ends_with("/home")).then_some(())
+        shown["url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/home"))
+            .then_some(())
     });
     let stop = p.json(
         "t",
-        &["call", "browser.record_stop", r#"{"name":"p1","persona":"alice"}"#],
+        &[
+            "call",
+            "browser.record_stop",
+            r#"{"name":"p1","persona":"alice"}"#,
+        ],
     );
     let text = stop.to_string();
     assert!(text.contains("{{acct:alice.password}}"), "{text}");
@@ -1369,7 +1437,12 @@ fn browser_record_captures_cdp_driven_login() {
     assert_eq!(stop["login"]["success_url"], "/home", "{text}");
     let steps = stop["login"]["steps"].as_array().unwrap();
     assert_eq!(steps[0]["action"], "goto", "{text}");
-    assert!(steps.iter().any(|s| s["action"] == "click" && s["selector"] == "#go"), "{text}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["action"] == "click" && s["selector"] == "#go"),
+        "{text}"
+    );
     let persona = p.json("t", &["call", "persona.show", r#"{"key":"alice"}"#]);
     assert_eq!(persona["browser_login"]["profile"], "p1", "{persona}");
 }
@@ -1406,8 +1479,16 @@ render();
     let job = p.json(
         "t",
         &[
-            "job", "start", "crawl", "--url", &app.url("/"), "--browser", "p1", "--spa",
-            "--max-pages", "20",
+            "job",
+            "start",
+            "crawl",
+            "--url",
+            &app.url("/"),
+            "--browser",
+            "p1",
+            "--spa",
+            "--max-pages",
+            "20",
         ],
     );
     let jid = job["job"].as_str().unwrap();
@@ -1433,10 +1514,106 @@ render();
         format!("GET {}", app.url("/api/items")),
         format!("GET {}", app.url("/api/items/1")),
     ] {
-        assert!(endpoints.contains(&want), "{want} in {endpoints:?}\n{rows:?}");
+        assert!(
+            endpoints.contains(&want),
+            "{want} in {endpoints:?}\n{rows:?}"
+        );
     }
     assert!(
-        !app.requests().iter().any(|s| s.line.contains("/api/delete")),
+        !app.requests()
+            .iter()
+            .any(|s| s.line.contains("/api/delete")),
         "the Delete button is avoided"
     );
+}
+
+#[test]
+fn hook_rpc_bridges_live_hooks_to_a_helper() {
+    static HELPER_CALLS: AtomicU64 = AtomicU64::new(0);
+    let p = Project::new("hookrpc");
+    let sock = p.root.join("rpc.sock");
+    let helper = UnixListener::bind(&sock).expect("bind the helper socket");
+    std::thread::spawn(move || {
+        for conn in helper.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            HELPER_CALLS.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                if BufReader::new(&conn).read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).expect("a JSON-RPC request line");
+                // Longer than the default 25 ms hook budget: only the --hook-rpc budget fits it.
+                std::thread::sleep(Duration::from_millis(200));
+                let result = format!(
+                    "{}:{}",
+                    req["method"].as_str().unwrap_or_default(),
+                    req["params"]["path"].as_str().unwrap_or_default()
+                );
+                let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                let _ = writeln!(conn, "{reply}");
+            });
+        }
+    });
+    let mut child = Command::new(kaged())
+        .arg("--data")
+        .arg(&p.data)
+        .arg("--hook-rpc")
+        .arg(format!("unix://{}", sock.display()))
+        .env("XDG_RUNTIME_DIR", p.root.join("run"))
+        .env("XDG_STATE_HOME", p.root.join("state"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kaged");
+    let mut err = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut line = String::new();
+    let mut announced = false;
+    while !line.starts_with("KAGED-READY") {
+        announced |= line.starts_with("KAGED-HOOK-RPC socket=");
+        line.clear();
+        assert!(
+            err.read_line(&mut line).expect("kaged stderr") > 0,
+            "kaged exited"
+        );
+    }
+    assert!(announced, "kaged announces the bridge before it is ready");
+
+    let app = Target::start(|r| {
+        (
+            200,
+            "text/plain",
+            format!("sig={}", r.header("x-sig").unwrap_or("-")),
+        )
+    });
+    let tag = p.json("t", &["session", "info"])["tag"]
+        .as_str()
+        .expect("session tag")
+        .to_owned();
+    let hook = p.json(
+        "t",
+        &[
+            "hook",
+            "add",
+            "--name",
+            "rpc",
+            "--source",
+            r#"fn on_request(req) { req.set_header("X-Sig", local_rpc("sign", #{ path: req.path })); }"#,
+        ],
+    );
+    assert_eq!(fetch(&p.proxy(), &tag, &app.url("/pay")), "sig=sign:/pay");
+    assert_eq!(HELPER_CALLS.load(Ordering::SeqCst), 1);
+
+    // A dry run (a read-only function) never reaches the helper.
+    let ex = eventually(10, || {
+        lines(&p.ok("t", &["ls"]))
+            .into_iter()
+            .find(|r| r["url"].as_str().is_some_and(|u| u.ends_with("/pay")))
+            .and_then(|r| r["id"].as_str().map(str::to_owned))
+    });
+    let id = hook["id"].as_i64().expect("hook id").to_string();
+    let dry = p.json("t", &["hook", "test", &ex, "--id", &id]);
+    assert_eq!(dry["changed"], false, "{dry}");
+    assert_eq!(HELPER_CALLS.load(Ordering::SeqCst), 1);
+    p.stop();
+    let _ = child.wait();
 }

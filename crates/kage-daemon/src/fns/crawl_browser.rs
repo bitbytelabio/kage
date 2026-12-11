@@ -218,8 +218,7 @@ impl CrawlPage {
         loop {
             let quiet = {
                 let s = lock(&self.shared);
-                s.inflight.is_empty()
-                    && s.last_change.is_none_or(|t| t.elapsed() >= QUIET)
+                s.inflight.is_empty() && s.last_change.is_none_or(|t| t.elapsed() >= QUIET)
             };
             if quiet || Instant::now() >= cap {
                 return;
@@ -246,10 +245,7 @@ impl CrawlPage {
             s.main_error = None;
             s.requests.clear();
         }
-        let nav = self
-            .run
-            .goto_session(&self.ctx.sid, url, LOAD_WAIT)
-            .await;
+        let nav = self.run.goto_session(&self.ctx.sid, url, LOAD_WAIT).await;
         if let Some(e) = lock(&self.shared).main_error.take() {
             return Err(e);
         }
@@ -342,7 +338,8 @@ fn fetch_patterns() -> Value {
 /// until they are intercepted too).
 pub(super) async fn intercept(run: &Running, sid: &str) -> Result<(), kage_browser::Error> {
     run.call(Some(sid), "Network.enable", json!({})).await?;
-    run.call(Some(sid), "Fetch.enable", fetch_patterns()).await?;
+    run.call(Some(sid), "Fetch.enable", fetch_patterns())
+        .await?;
     run.call(
         Some(sid),
         "Target.setAutoAttach",
@@ -426,19 +423,24 @@ fn spawn_guard(
                         p.clone(),
                     ));
                 }
-                "Network.requestWillBeSent" if matches!(p["type"].as_str(), Some("XHR" | "Fetch")) => {
+                "Network.requestWillBeSent"
+                    if matches!(p["type"].as_str(), Some("XHR" | "Fetch")) =>
+                {
                     let mut s = lock(&shared);
                     s.requests.push(format!(
                         "{} {}",
                         p["request"]["method"].as_str().unwrap_or("GET"),
                         p["request"]["url"].as_str().unwrap_or_default()
                     ));
-                    s.inflight.insert(p["requestId"].as_str().unwrap_or_default().to_owned());
+                    s.inflight
+                        .insert(p["requestId"].as_str().unwrap_or_default().to_owned());
                     s.last_change = Some(Instant::now());
                 }
                 "Network.loadingFinished" | "Network.loadingFailed" => {
                     let mut s = lock(&shared);
-                    if s.inflight.remove(p["requestId"].as_str().unwrap_or_default()) {
+                    if s.inflight
+                        .remove(p["requestId"].as_str().unwrap_or_default())
+                    {
                         s.last_change = Some(Instant::now());
                     }
                 }
@@ -454,7 +456,8 @@ fn spawn_guard(
                     {
                         lock(&shared).main_status = Some(status);
                     }
-                    let Ok(url) = Url::parse(p["response"]["url"].as_str().unwrap_or_default()) else {
+                    let Ok(url) = Url::parse(p["response"]["url"].as_str().unwrap_or_default())
+                    else {
                         continue;
                     };
                     if !matches!(kind, "Document" | "XHR" | "Fetch") || !allowed(&url) {
@@ -468,9 +471,12 @@ fn spawn_guard(
                     });
                     let pool_name = cx.job.as_ref().map_or("default", |j| j.pool.as_str());
                     if let Ok(pool) = cx.d.pools.get(pool_name)
-                        && let Some((wait, strikes)) = pool.observe(&host, status, retry_after.as_deref())
+                        && let Some((wait, strikes)) =
+                            pool.observe(&host, status, retry_after.as_deref())
                     {
-                        crate::pools::backoff_event(&cx.d, &cx.s.id, &pool.name, &host, status, wait, strikes);
+                        crate::pools::backoff_event(
+                            &cx.d, &cx.s.id, &pool.name, &host, status, wait, strikes,
+                        );
                     }
                 }
                 _ => {}
@@ -505,7 +511,11 @@ async fn paused(
                 lock(&shared).main_error = Some(why);
             }
             let _ = run
-                .call(Some(&sid), "Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"}))
+                .call(
+                    Some(&sid),
+                    "Fetch.failRequest",
+                    json!({"requestId": id, "errorReason": "BlockedByClient"}),
+                )
                 .await;
         }
     };
@@ -569,7 +579,12 @@ async fn paused(
         .flatten()
         .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
         .collect();
-    if cx.d.traffic.sessions().apply_headers(&key, &url, &mut headers) {
+    if cx
+        .d
+        .traffic
+        .sessions()
+        .apply_headers(&key, &url, &mut headers)
+    {
         pass(Some(headers)).await;
     } else {
         pass(None).await;

@@ -94,9 +94,7 @@ pub(super) async fn gate(
             effect.as_str()
         ));
     }
-    let mrtr = ctx
-        .protocol_version()
-        .is_some_and(|v| !v.has_initialize());
+    let mrtr = ctx.protocol_version().is_some_and(|v| !v.has_initialize());
     if mrtr {
         return round_trip(sh, request, what, effect);
     }
@@ -173,7 +171,9 @@ mod tests {
 
     #[test]
     fn approval_needs_an_explicit_yes() {
-        assert!(!approved(&answer(json!({"action": "accept", "content": {}}))));
+        assert!(!approved(&answer(
+            json!({"action": "accept", "content": {}})
+        )));
         assert!(!approved(&answer(
             json!({"action": "accept", "content": {"approve": "yes"}})
         )));

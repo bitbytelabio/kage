@@ -29,6 +29,13 @@ use crate::repeater::REPLAY_NONCE_HEADER;
 pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_millis(25);
 pub const DEFAULT_PHASE_HOOK_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// Per-hook and per-phase budgets: the defaults, each grown by the `local_rpc` timeout when
+/// the process enabled it, so one helper call fits.
+fn hook_budgets() -> (Duration, Duration) {
+    let rpc = kage_hook::local_rpc_timeout().unwrap_or_default();
+    (DEFAULT_HOOK_TIMEOUT + rpc, DEFAULT_PHASE_HOOK_TIMEOUT + rpc)
+}
+
 /// Input definition compiled into a [`HookSet`].
 #[derive(Debug, Clone, Default)]
 pub struct HookDef {
@@ -156,14 +163,15 @@ pub fn compile_hooks(defs: &[HookDef], trace_key: &[u8]) -> (HookSet, BTreeMap<i
     let mut sorted = defs.to_vec();
     sorted.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
 
+    let (hook_timeout, phase_timeout) = hook_budgets();
     let mut hs = HookSet {
         req: Vec::new(),
         resp: Vec::new(),
         ws: Vec::new(),
         trace_key: trace_key.to_vec(),
         errors: HookErrorTable::default(),
-        hook_timeout: DEFAULT_HOOK_TIMEOUT,
-        phase_timeout: DEFAULT_PHASE_HOOK_TIMEOUT,
+        hook_timeout,
+        phase_timeout,
     };
     let mut load_errors = BTreeMap::new();
     for d in &sorted {
@@ -191,21 +199,25 @@ pub fn dry_run_hook(
     if phase == PHASE_WS_MESSAGE {
         return Err(HookError::InvalidPhase);
     }
+    let (hook_timeout, phase_timeout) = hook_budgets();
     let mut hs = HookSet {
         req: Vec::new(),
         resp: Vec::new(),
         ws: Vec::new(),
         trace_key: trace_key.to_vec(),
         errors: HookErrorTable::default(),
-        hook_timeout: DEFAULT_HOOK_TIMEOUT,
-        phase_timeout: DEFAULT_PHASE_HOOK_TIMEOUT,
+        hook_timeout,
+        phase_timeout,
     };
     if phase == PHASE_REQUEST {
         hs.req.push(ch);
     } else {
         hs.resp.push(ch);
     }
-    Ok(hs.apply(&phase, input, None))
+    // A dry run sends nothing, so it never reaches the operator's `local_rpc` helper.
+    Ok(kage_hook::without_local_rpc(|| {
+        hs.apply(&phase, input, None)
+    }))
 }
 
 /// Outcome of the `ws_message` hooks on one message.
@@ -234,16 +246,19 @@ pub fn dry_run_ws_hook(
     if ch.phase != PHASE_WS_MESSAGE {
         return Err(HookError::InvalidPhase);
     }
+    let (hook_timeout, phase_timeout) = hook_budgets();
     let hs = HookSet {
         req: Vec::new(),
         resp: Vec::new(),
         ws: vec![ch],
         trace_key: trace_key.to_vec(),
         errors: HookErrorTable::default(),
-        hook_timeout: DEFAULT_HOOK_TIMEOUT,
-        phase_timeout: DEFAULT_PHASE_HOOK_TIMEOUT,
+        hook_timeout,
+        phase_timeout,
     };
-    Ok(hs.apply_ws(handshake, from_client, binary, body))
+    Ok(kage_hook::without_local_rpc(|| {
+        hs.apply_ws(handshake, from_client, binary, body)
+    }))
 }
 
 impl HookSet {

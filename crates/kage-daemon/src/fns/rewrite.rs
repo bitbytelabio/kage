@@ -819,7 +819,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("hook.add", Effect::Mutates)
-            .doc("Adds a Rhai tamper hook run on live traffic (fail-open, 100 ms per phase). request: fn on_request(req); response: fn on_response(req, resp); ws_message: fn on_ws_message(req, msg) — msg.body/text, msg.from_client, msg.drop() — on every WebSocket message. Matchers narrow which flows run it. The hook stdlib (codecs, hashes, HMAC, AES, JWT, TOTP, regex, JSON) is available.")
+            .doc("Adds a Rhai tamper hook run on live traffic (fail-open, 100 ms per phase; kaged --hook-rpc adds its timeout). request: fn on_request(req); response: fn on_response(req, resp); ws_message: fn on_ws_message(req, msg) — msg.body/text, msg.from_client, msg.drop() — on every WebSocket message. Matchers narrow which flows run it. The hook stdlib (codecs, hashes, HMAC, AES, ChaCha20-Poly1305, HKDF, RSA, ECDSA, Ed25519, JWT, TOTP, raw protobuf, regex, JSON) is available; local_rpc(method, params) reaches the operator's helper when kaged runs with --hook-rpc.")
             .example("hook.add(#{name: \"sign\", source: \"fn on_request(req) { req.set_header(\\\"X-Sig\\\", hmac_sha256_hex(\\\"k\\\", req.body_text)); }\"})")
             .returns("map")
             .opts(hook_opts),
@@ -900,7 +900,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("hook.test", Effect::Reads)
-            .doc("Dry-runs one hook (stored --id, or inline --phase/--source) on a recorded exchange: request/response hooks on its request or response, ws_message hooks on --message (or stored message --seq of a WebSocket exchange). Returns what changed and the trace; nothing is sent or stored.")
+            .doc("Dry-runs one hook (stored --id, or inline --phase/--source) on a recorded exchange: request/response hooks on its request or response, ws_message hooks on --message (or stored message --seq of a WebSocket exchange). Returns what changed and the trace; nothing is sent or stored, so local_rpc throws instead of calling the --hook-rpc helper.")
             .arg("from", "string", "exchange id or handle")
             .returns("map")
             .opts(&[

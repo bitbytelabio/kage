@@ -271,7 +271,9 @@ fn soap_xml_points_xxe_and_xml_injection() {
         .find(|(i, _)| i["rule"] == "xxe")
         .map(|(i, _)| i["title"].as_str().unwrap_or_default().to_owned());
     assert!(
-        title.as_deref().is_some_and(|t| t.contains("xml /soap:Envelope/soap:Body/m:GetUser/m:id")),
+        title
+            .as_deref()
+            .is_some_and(|t| t.contains("xml /soap:Envelope/soap:Body/m:GetUser/m:id")),
         "no in-document XXE finding: {found:?}"
     );
     assert!(
@@ -300,11 +302,15 @@ fn stored_xss_found_in_another_page() {
         };
         match (method, path) {
             ("POST", "/comment") => {
-                c2.lock().expect("comments lock").push(form("text").unwrap_or_default());
+                c2.lock()
+                    .expect("comments lock")
+                    .push(form("text").unwrap_or_default());
                 (200, "text/plain", "ok".to_owned())
             }
             ("POST", "/profile") => {
-                n2.lock().expect("names lock").push(form("name").unwrap_or_default());
+                n2.lock()
+                    .expect("names lock")
+                    .push(form("name").unwrap_or_default());
                 (200, "text/plain", "ok".to_owned())
             }
             ("GET", "/board") => {
@@ -327,7 +333,11 @@ fn stored_xss_found_in_another_page() {
                     .iter()
                     .map(|n| format!("<p>{}</p>", html_escape(n)))
                     .collect();
-                (200, "text/html", format!("<html><body>{items}</body></html>"))
+                (
+                    200,
+                    "text/html",
+                    format!("<html><body>{items}</body></html>"),
+                )
             }
             _ => (404, "text/plain", "nope".to_owned()),
         }
@@ -389,7 +399,10 @@ fn stored_xss_found_in_another_page() {
         .iter()
         .find(|(i, _)| {
             i["rule"] == "xss-stored"
-                && i["title"].as_str().unwrap_or_default().contains("form text")
+                && i["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("form text")
         })
         .unwrap_or_else(|| panic!("no stored XSS for form text: {found:?}"));
     assert!(
@@ -399,14 +412,20 @@ fn stored_xss_found_in_another_page() {
     assert!(
         found.iter().any(|(i, _)| {
             i["rule"] == "input-stored"
-                && i["title"].as_str().unwrap_or_default().contains("form name")
+                && i["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("form name")
         }),
         "no information finding for the encoded page: {found:?}"
     );
     assert!(
         !found.iter().any(|(i, _)| {
             i["rule"] == "xss-stored"
-                && i["title"].as_str().unwrap_or_default().contains("form name")
+                && i["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("form name")
         }),
         "an encoded page was reported as stored XSS: {found:?}"
     );
@@ -457,22 +476,16 @@ fn injection_checks_file_their_rules() {
                 template_product(&v).unwrap_or_else(|| "no".to_owned()),
             ),
             "/ssi" => (200, "text/html", ssi(&v)),
-            "/xslt" if v.contains("system-property('xsl:vendor')") => (
-                200,
-                "text/html",
-                "Apache Software Foundation".to_owned(),
-            ),
+            "/xslt" if v.contains("system-property('xsl:vendor')") => {
+                (200, "text/html", "Apache Software Foundation".to_owned())
+            }
             "/xslt" => (200, "text/html", "no".to_owned()),
             "/csti" => (
                 200,
                 "text/html",
                 format!("<html ng-app><body>Hi {}</body></html>", html_escape(&v)),
             ),
-            "/hpp" => (
-                200,
-                "text/html",
-                format!("<a href=\"/next?v={v}\">n</a>"),
-            ),
+            "/hpp" => (200, "text/html", format!("<a href=\"/next?v={v}\">n</a>")),
             "/tamper" if v.is_empty() || v == "@" => (
                 500,
                 "text/html",
@@ -485,34 +498,39 @@ fn injection_checks_file_their_rules() {
                 "text/html",
                 echo_word(&v).unwrap_or_else(|| "no".to_owned()),
             ),
-            "/plain" => (
-                200,
-                "text/html",
-                format!("<p>{}</p>", html_escape(&v)),
-            ),
+            "/plain" => (200, "text/html", format!("<p>{}</p>", html_escape(&v))),
             _ => (404, "text/plain", "nope".to_owned()),
         }
     });
     let (tag, proxy) = (tag(&p), p.proxy());
     let paths = [
-        "nosql", "ldap", "xpath", "code", "tpl", "ssi", "xslt", "csti", "hpp", "tamper",
-        "transform", "cmd", "plain",
+        "nosql",
+        "ldap",
+        "xpath",
+        "code",
+        "tpl",
+        "ssi",
+        "xslt",
+        "csti",
+        "hpp",
+        "tamper",
+        "transform",
+        "cmd",
+        "plain",
     ];
     let mut ids = Vec::new();
     for path in paths {
         fetch(&proxy, &tag, &app.url(&format!("/{path}?v=a")));
-        ids.push(
-            eventually(10, || {
-                rows(&p.ok("t", &["ls", "--scope", "all", "--limit", "100"]))
-                    .into_iter()
-                    .find(|r| {
-                        r["url"]
-                            .as_str()
-                            .is_some_and(|u| u.contains(&format!("/{path}?")))
-                    })
-                    .and_then(|r| r["id"].as_str().map(str::to_owned))
-            }),
-        );
+        ids.push(eventually(10, || {
+            rows(&p.ok("t", &["ls", "--scope", "all", "--limit", "100"]))
+                .into_iter()
+                .find(|r| {
+                    r["url"]
+                        .as_str()
+                        .is_some_and(|u| u.contains(&format!("/{path}?")))
+                })
+                .and_then(|r| r["id"].as_str().map(str::to_owned))
+        }));
     }
     let job = p.json(
         "t",
@@ -550,7 +568,16 @@ fn injection_checks_file_their_rules() {
                 .iter()
                 .any(|(i, url)| i["rule"] == rule && url.contains(path)),
             "no {rule} finding for {path}: {found:?}\nrows: {}",
-            p.ok("t", &["job", "rows", job["job"].as_str().expect("job handle"), "--limit", "500"])
+            p.ok(
+                "t",
+                &[
+                    "job",
+                    "rows",
+                    job["job"].as_str().expect("job handle"),
+                    "--limit",
+                    "500"
+                ]
+            )
         );
     }
     assert!(
@@ -580,7 +607,11 @@ fn request_checks_file_their_rules() {
         let json = |body: String| (200, "application/json", Vec::new(), body);
         match (method, path) {
             ("TRACE", _) => {
-                let echo: String = r.headers.iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
+                let echo: String = r
+                    .headers
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}\n"))
+                    .collect();
                 (200, "text/plain", Vec::new(), echo)
             }
             ("OPTIONS", _) => (
@@ -640,9 +671,9 @@ fn request_checks_file_their_rules() {
             ("GET", "/index.php.bak") => {
                 (200, "text/plain", Vec::new(), "<?php echo 1; ?>".to_owned())
             }
-            ("POST", "/graphql") if r.body.contains("__schema") => json(
-                "{\"data\":{\"__schema\":{\"queryType\":{\"name\":\"Query\"}}}}".to_owned(),
-            ),
+            ("POST", "/graphql") if r.body.contains("__schema") => {
+                json("{\"data\":{\"__schema\":{\"queryType\":{\"name\":\"Query\"}}}}".to_owned())
+            }
             ("GET", "/graphql") if query.contains("__typename") => {
                 json("{\"data\":{\"__typename\":\"Query\"}}".to_owned())
             }
@@ -770,7 +801,16 @@ fn request_checks_file_their_rules() {
         assert!(
             found.iter().any(|(i, _)| i["rule"] == rule),
             "no {rule} finding: {found:?}\nrows: {}",
-            p.ok("t", &["job", "rows", job["job"].as_str().expect("job handle"), "--limit", "500"])
+            p.ok(
+                "t",
+                &[
+                    "job",
+                    "rows",
+                    job["job"].as_str().expect("job handle"),
+                    "--limit",
+                    "500"
+                ]
+            )
         );
     }
     let cors = found
@@ -779,7 +819,16 @@ fn request_checks_file_their_rules() {
         .expect("cors finding");
     assert_eq!(cors.0["sev"], "high", "{cors:?}");
     // A host check runs once per origin, whatever the number of targets.
-    let job_rows = rows(&p.ok("t", &["job", "rows", job["job"].as_str().expect("job handle"), "--limit", "500"]));
+    let job_rows = rows(&p.ok(
+        "t",
+        &[
+            "job",
+            "rows",
+            job["job"].as_str().expect("job handle"),
+            "--limit",
+            "500",
+        ],
+    ));
     let host_runs = job_rows
         .iter()
         .filter(|r| {
@@ -788,7 +837,10 @@ fn request_checks_file_their_rules() {
                 .is_some_and(|w| w.starts_with("hidden-files "))
         })
         .count();
-    assert_eq!(host_runs, 1, "hidden-files ran {host_runs} times: {job_rows:?}");
+    assert_eq!(
+        host_runs, 1,
+        "hidden-files ran {host_runs} times: {job_rows:?}"
+    );
 }
 
 #[test]
@@ -931,11 +983,7 @@ fn every_builtin_check_runs_clean() {
     let forbidden = eventually(10, || {
         rows(&p.ok("t", &["ls", "--scope", "all", "--limit", "100"]))
             .into_iter()
-            .find(|r| {
-                r["url"]
-                    .as_str()
-                    .is_some_and(|u| u.ends_with("/forbidden"))
-            })
+            .find(|r| r["url"].as_str().is_some_and(|u| u.ends_with("/forbidden")))
             .and_then(|r| r["id"].as_str().map(str::to_owned))
     });
     let job = p.json(
@@ -951,7 +999,16 @@ fn every_builtin_check_runs_clean() {
         ],
     );
     let done = wait_job(&p, &job);
-    let rows = rows(&p.ok("t", &["job", "rows", job["job"].as_str().expect("job handle"), "--limit", "500"]));
+    let rows = rows(&p.ok(
+        "t",
+        &[
+            "job",
+            "rows",
+            job["job"].as_str().expect("job handle"),
+            "--limit",
+            "500",
+        ],
+    ));
     assert_eq!(done["state"], "done", "{done}\nrows: {rows:?}");
     assert_eq!(done["result"]["errors"], 0, "{done}\nrows: {rows:?}");
     let failed: Vec<_> = rows

@@ -248,7 +248,8 @@ impl Target {
                     };
                     let (status, ct, extra, body) = route(&req);
                     seen.lock().unwrap().push(req);
-                    let extra: String = extra.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+                    let extra: String =
+                        extra.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
                     let head = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: {ct}\r\nServer: TestApp/1.2.3\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()

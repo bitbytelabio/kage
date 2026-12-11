@@ -186,7 +186,8 @@ pub(crate) fn structured_view(
         } else {
             data.to_vec()
         };
-        let (msgs, trailers) = kage_api::grpc::frame::decode_frames_partial(&framed, encoding).ok()?;
+        let (msgs, trailers) =
+            kage_api::grpc::frame::decode_frames_partial(&framed, encoding).ok()?;
         if msgs.is_empty() && trailers.is_empty() {
             return None;
         }
@@ -223,7 +224,9 @@ pub(crate) fn structured_view(
 fn head_header(head: &str, name: &str) -> Option<String> {
     head.lines().skip(1).find_map(|line| {
         let (k, v) = line.split_once(':')?;
-        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+        k.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().to_owned())
     })
 }
 
@@ -970,8 +973,8 @@ mod tests {
     #[test]
     fn msgpack_map_renders_as_json() {
         let body = [0x81, 0xa1, b'a', 0x01];
-        let (name, text) =
-            structured_view("application/msgpack", &body, true, None, None).expect("a msgpack view");
+        let (name, text) = structured_view("application/msgpack", &body, true, None, None)
+            .expect("a msgpack view");
         assert_eq!(name, "msgpack");
         assert!(text.contains("\"a\": 1"), "{text}");
     }

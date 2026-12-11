@@ -59,7 +59,11 @@ fn file_blind_hit(d: &Daemon, h: &crate::oast::Hit) {
         return;
     }
     let first_line = h.raw_request.lines().next().unwrap_or_default();
-    let evidence = format!("{} from {}: {first_line}", h.protocol, if h.remote.is_empty() { "?" } else { &h.remote });
+    let evidence = format!(
+        "{} from {}: {first_line}",
+        h.protocol,
+        if h.remote.is_empty() { "?" } else { &h.remote }
+    );
     // A labelled probe (`{{oast:<rule>[.<detail>]}}`) of a built-in check files under that rule.
     let issue = match kage_scan::blind_rule(&h.label) {
         Some(b) => {

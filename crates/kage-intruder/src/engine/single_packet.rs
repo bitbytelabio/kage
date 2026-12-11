@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use super::http2::{FinalFrame, H2Conn};
 use super::{EngineCore, Job, lock};
 use crate::h2::translate::to_h2;
-use kage_wire::frame;
 use kage_http::hpack;
+use kage_wire::frame;
 
 /// Sends `jobs` as one batch on a dedicated connection.
 pub(crate) async fn run_batch(core: Arc<EngineCore>, jobs: Vec<Job>) {
@@ -147,8 +147,8 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::{RunConfig, run};
-    use kage_wire::frame::{self, Frame};
     use kage_http::hpack;
+    use kage_wire::frame::{self, Frame};
 
     /// What one server `read()` held: whether the PING ACK had been written before it, and the
     /// (stream, payload length) of every END_STREAM frame completed in it.

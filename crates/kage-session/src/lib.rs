@@ -240,15 +240,21 @@ impl BrowserLogin {
         }
         for (i, s) in self.steps.iter().enumerate() {
             let wait = match s {
-                BrowserStep::WaitFor { timeout_ms, .. } | BrowserStep::WaitUrl { timeout_ms, .. } => *timeout_ms,
+                BrowserStep::WaitFor { timeout_ms, .. }
+                | BrowserStep::WaitUrl { timeout_ms, .. } => *timeout_ms,
                 BrowserStep::Sleep { ms } => *ms,
-                BrowserStep::Press { key } if !matches!(key.as_str(), "Enter" | "Tab" | "Escape") => {
+                BrowserStep::Press { key }
+                    if !matches!(key.as_str(), "Enter" | "Tab" | "Escape") =>
+                {
                     return Err(format!("step {}: press takes Enter, Tab or Escape", i + 1));
                 }
                 _ => 0,
             };
             if wait > MAX_BROWSER_WAIT_MS {
-                return Err(format!("step {}: waits at most {MAX_BROWSER_WAIT_MS} ms", i + 1));
+                return Err(format!(
+                    "step {}: waits at most {MAX_BROWSER_WAIT_MS} ms",
+                    i + 1
+                ));
             }
         }
         for s in &self.storage {
@@ -259,7 +265,10 @@ impl BrowserLogin {
                 return Err(format!("storage area {:?} is local or session", s.area));
             }
             if !s.template.contains("{}") {
-                return Err(format!("storage template {:?} must contain {{}}", s.template));
+                return Err(format!(
+                    "storage template {:?} must contain {{}}",
+                    s.template
+                ));
             }
         }
         Ok(())

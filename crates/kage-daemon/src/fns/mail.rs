@@ -257,11 +257,10 @@ pub(crate) async fn fetch_fumi(d: &Arc<Daemon>) -> Result<(usize, bool), CallErr
         let more = page.has_more;
         let d2 = Arc::clone(d);
         // Only mail durably in `mail_messages` is acked: fumi never returns acked mail.
-        let (stored, last, err) = tokio::task::spawn_blocking(move || {
-            store_batch(page.messages, |m| store_fumi(&d2, m))
-        })
-        .await
-        .map_err(|e| CallError::runtime(e.to_string()))?;
+        let (stored, last, err) =
+            tokio::task::spawn_blocking(move || store_batch(page.messages, |m| store_fumi(&d2, m)))
+                .await
+                .map_err(|e| CallError::runtime(e.to_string()))?;
         n += stored;
         if let Some(last) = last {
             cursor = cursor.max(last);

@@ -61,8 +61,8 @@ fn module(path: &Path) -> Result<Pkcs11, ProxyError> {
     if let Some(p) = m.get(path) {
         return Ok(p.clone());
     }
-    let p = Pkcs11::new(path)
-        .map_err(|e| tls(format!("PKCS#11 module {}: {e}", path.display())))?;
+    let p =
+        Pkcs11::new(path).map_err(|e| tls(format!("PKCS#11 module {}: {e}", path.display())))?;
     match p.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
         Ok(()) | Err(P11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}
         Err(e) => return Err(tls(format!("PKCS#11 module {}: {e}", path.display()))),
@@ -110,11 +110,7 @@ struct P11Key {
 
 impl SigningKey for P11Key {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
-        let scheme = *self
-            .kind
-            .schemes()
-            .iter()
-            .find(|s| offered.contains(s))?;
+        let scheme = *self.kind.schemes().iter().find(|s| offered.contains(s))?;
         Some(Box::new(P11Signer {
             session: Arc::clone(&self.session),
             key: self.key,
@@ -150,23 +146,41 @@ impl Signer for P11Signer {
         use aws_lc_rs::digest;
         let (mechanism, input, ecdsa) = match self.scheme {
             SignatureScheme::RSA_PSS_SHA256 => (
-                Mechanism::Sha256RsaPkcsPss(pss(MechanismType::SHA256, PkcsMgfType::MGF1_SHA256, 32)),
+                Mechanism::Sha256RsaPkcsPss(pss(
+                    MechanismType::SHA256,
+                    PkcsMgfType::MGF1_SHA256,
+                    32,
+                )),
                 message.to_vec(),
                 false,
             ),
             SignatureScheme::RSA_PSS_SHA384 => (
-                Mechanism::Sha384RsaPkcsPss(pss(MechanismType::SHA384, PkcsMgfType::MGF1_SHA384, 48)),
+                Mechanism::Sha384RsaPkcsPss(pss(
+                    MechanismType::SHA384,
+                    PkcsMgfType::MGF1_SHA384,
+                    48,
+                )),
                 message.to_vec(),
                 false,
             ),
             SignatureScheme::RSA_PSS_SHA512 => (
-                Mechanism::Sha512RsaPkcsPss(pss(MechanismType::SHA512, PkcsMgfType::MGF1_SHA512, 64)),
+                Mechanism::Sha512RsaPkcsPss(pss(
+                    MechanismType::SHA512,
+                    PkcsMgfType::MGF1_SHA512,
+                    64,
+                )),
                 message.to_vec(),
                 false,
             ),
-            SignatureScheme::RSA_PKCS1_SHA256 => (Mechanism::Sha256RsaPkcs, message.to_vec(), false),
-            SignatureScheme::RSA_PKCS1_SHA384 => (Mechanism::Sha384RsaPkcs, message.to_vec(), false),
-            SignatureScheme::RSA_PKCS1_SHA512 => (Mechanism::Sha512RsaPkcs, message.to_vec(), false),
+            SignatureScheme::RSA_PKCS1_SHA256 => {
+                (Mechanism::Sha256RsaPkcs, message.to_vec(), false)
+            }
+            SignatureScheme::RSA_PKCS1_SHA384 => {
+                (Mechanism::Sha384RsaPkcs, message.to_vec(), false)
+            }
+            SignatureScheme::RSA_PKCS1_SHA512 => {
+                (Mechanism::Sha512RsaPkcs, message.to_vec(), false)
+            }
             // Tokens sign a digest with plain CKM_ECDSA; the TLS signature is DER.
             SignatureScheme::ECDSA_NISTP256_SHA256 => (
                 Mechanism::Ecdsa,
@@ -198,7 +212,10 @@ impl Signer for P11Signer {
 
 /// A DER `INTEGER` of the big-endian unsigned `n`.
 fn der_uint(n: &[u8]) -> Vec<u8> {
-    let start = n.iter().position(|&b| b != 0).unwrap_or(n.len().saturating_sub(1));
+    let start = n
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(n.len().saturating_sub(1));
     let n = &n[start.min(n.len())..];
     let pad = n.first().is_none_or(|&b| b & 0x80 != 0);
     let mut out = vec![0x02];

@@ -256,7 +256,9 @@ fn macro_arg(a: &Args<'_>) -> Result<Option<RefreshMacro>, CallError> {
         }
         let login: BrowserLogin = serde_json::from_value(raw.clone())
             .map_err(|e| CallError::usage(format!("browser_login: {e}")))?;
-        login.validate().map_err(|e| CallError::usage(format!("browser_login: {e}")))?;
+        login
+            .validate()
+            .map_err(|e| CallError::usage(format!("browser_login: {e}")))?;
         return Ok(Some(RefreshMacro {
             browser: Some(login),
             logged_in: indicator_arg(a, "logged_in")?,
@@ -547,7 +549,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
 /// Makes `login` persona `key`'s refresh macro (creating the persona), keeping its indicators
 /// and refresh statuses.
-pub(crate) fn set_browser_login(d: &Daemon, key: &str, login: BrowserLogin) -> Result<(), CallError> {
+pub(crate) fn set_browser_login(
+    d: &Daemon,
+    key: &str,
+    login: BrowserLogin,
+) -> Result<(), CallError> {
     let prev = stored(d, key);
     let prev_mac = prev.as_ref().and_then(|p| p.refresh.as_ref());
     let refresh = RefreshMacro {

@@ -189,6 +189,8 @@ pub(crate) fn register(engine: &mut Engine) {
             hmac_dyn::<Hmac<Sha256>>(&key, &data, "hmac_sha256_hex").map(hex::encode)
         });
     crate::crypto::register(engine);
+    crate::pubkey::register(engine);
+    crate::protobuf::register(engine);
     crate::codec::register(engine);
     crate::compress::register(engine);
     crate::bake::register(engine);

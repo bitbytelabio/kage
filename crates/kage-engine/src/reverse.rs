@@ -226,9 +226,11 @@ impl ReverseConn {
     + Send
     + 'static {
         let conn = self.clone();
-        service_fn(move |req: Request<Incoming>| -> crate::h2c::ResponseFuture {
-            Box::pin(conn.clone().handle(req))
-        })
+        service_fn(
+            move |req: Request<Incoming>| -> crate::h2c::ResponseFuture {
+                Box::pin(conn.clone().handle(req))
+            },
+        )
     }
 
     async fn handle(self, req: Request<Incoming>) -> Result<Response<HttpBody>, Infallible> {

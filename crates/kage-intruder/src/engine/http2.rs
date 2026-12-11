@@ -14,9 +14,9 @@ use tokio::task::JoinHandle;
 
 use super::{BoxIo, EngineCore, Job, lock, signed_us};
 use crate::h2::translate::{render_head, to_h2};
+use kage_http::hpack;
 use kage_wire::endpoint::Scheme;
 use kage_wire::frame::{self, Frame};
-use kage_http::hpack;
 use kage_wire::http1::{MAX_RESPONSE, decode_body};
 
 const DEFAULT_WINDOW: i64 = 65_535;
@@ -737,9 +737,9 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::{RunConfig, TableRow, run};
+    use kage_http::hpack;
     use kage_wire::bytes::find;
     use kage_wire::frame;
-    use kage_http::hpack;
 
     /// What the HTTP/1 back-end behind the downgrading front-end keeps between requests.
     #[derive(Clone, Copy, PartialEq, Eq)]

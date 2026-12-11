@@ -148,7 +148,11 @@ impl Traffic {
             srv.stop_tx.subscribe(),
             usize::from(cfg.mtu),
         )));
-        tasks.push(tokio::spawn(dev_out(dev, stack.egress, srv.stop_tx.subscribe())));
+        tasks.push(tokio::spawn(dev_out(
+            dev,
+            stack.egress,
+            srv.stop_tx.subscribe(),
+        )));
         *srv.tasks.lock().unwrap_or_else(|e| e.into_inner()) = tasks;
         *self.tun.lock().unwrap_or_else(|e| e.into_inner()) = Some(srv);
         Ok(name)

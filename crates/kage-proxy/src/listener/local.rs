@@ -208,7 +208,10 @@ async fn relay(
         }
     }
     if let Some(t) = t.upgrade() {
-        t.local.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        t.local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
     // Ends the stack's tasks (this one included) and removes the socket.
     let _ = std::fs::remove_file(&srv.cfg.socket);
