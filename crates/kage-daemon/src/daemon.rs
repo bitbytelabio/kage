@@ -90,6 +90,8 @@ pub(crate) struct Cx {
     pub job: Option<Arc<crate::jobs::JobCtl>>,
     /// Send rate of the job this call runs for (None: `pacer.rps`).
     pub rps: Option<f64>,
+    /// Confidence threshold of an active scan job (persisted on OAST probes for blind hits).
+    pub scan_threshold: Option<kage_scan::Confidence>,
 }
 
 /// Everything `kaged` owns.
@@ -614,6 +616,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     let config = Arc::new(crate::config::ConfigFile::load(data.join("kage.toml")));
     let oast = crate::oast::Oast::new(Arc::clone(&state), Arc::clone(&config), Arc::clone(&vault));
     let (passive, passive_warnings) = crate::fns::issues::Passive::load(&data, &config.get().scan);
+    registry.guard(crate::fns::call_guard());
     registry.observe(crate::fns::audit::observer());
     let engine = Engine::new(registry, tokio::runtime::Handle::current());
     let shutdown = CancellationToken::new();

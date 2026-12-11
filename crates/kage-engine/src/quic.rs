@@ -199,7 +199,7 @@ impl Proxy {
         // 7 (started early). Upstream QUIC dial while the client handshakes.
         let info = UpstreamRequestInfo {
             method: "CONNECT".to_owned(),
-            host: authority.clone(),
+            host: match_target.clone(),
             url: authority_uri(&authority),
         };
         let proxy_url = match core.resolve_upstream_proxy(&info) {
@@ -209,6 +209,7 @@ impl Proxy {
                 return QuicOutcome::Handled;
             }
         };
+        let cert_tgt = crate::entry::cert_target(&core, &authority, match_target);
         struct AbortHandle<T>(Option<tokio::task::JoinHandle<T>>);
         impl<T> Drop for AbortHandle<T> {
             fn drop(&mut self) {
@@ -218,8 +219,7 @@ impl Proxy {
             }
         }
         let mut quic_dial = AbortHandle(if proxy_url.is_none() {
-            let target = crate::entry::cert_target(&core, &authority, match_target);
-            let dialer = UpstreamQuic::new(&core, &conn_ctx, &host, &target, &resolve);
+            let dialer = UpstreamQuic::new(&core, &conn_ctx, &host, &cert_tgt, &resolve);
             Some(tokio::spawn(async move { dialer.connect().await }))
         } else {
             None
@@ -274,10 +274,19 @@ impl Proxy {
         };
 
         // 6. HTTP/3 to the client.
-        let mut server = match h3::accept(client_quic, h3::default_server_settings()).await {
-            Ok(s) => s,
-            Err(err) => {
+        let mut server = match tokio::time::timeout(
+            crate::upstream::HANDSHAKE_TIMEOUT,
+            h3::accept(client_quic, h3::default_server_settings()),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
                 debug!("client h3 setup: {err}");
+                return QuicOutcome::Handled;
+            }
+            Err(_) => {
+                debug!("client h3 setup timed out");
                 return QuicOutcome::Handled;
             }
         };
@@ -311,7 +320,7 @@ impl Proxy {
                         .await;
                         let spec = upstream_spec(&conn_ctx, capture.borrow().as_ref());
                         let dialer =
-                            UpstreamQuic::new(&core, &conn_ctx, &host, &authority, &resolve);
+                            UpstreamQuic::new(&core, &conn_ctx, &host, &cert_tgt, &resolve);
                         match h3_upstream(&core, &conn_ctx, &authority, conn, spec, dialer).await {
                             Ok(t) => t,
                             Err(err) => {
@@ -320,17 +329,30 @@ impl Proxy {
                             }
                         }
                     }
-                    None => match tcp_upstream(&core, &conn_ctx, &authority, &host, None).await {
-                        Ok(t) => t,
-                        Err(err) => {
-                            debug!("upstream tcp fallback {authority}: {err}");
-                            return QuicOutcome::Handled;
+                    None => {
+                        match tcp_upstream(&core, &conn_ctx, &authority, &cert_tgt, &host, None)
+                            .await
+                        {
+                            Ok(t) => t,
+                            Err(err) => {
+                                debug!("upstream tcp fallback {authority}: {err}");
+                                return QuicOutcome::Handled;
+                            }
                         }
-                    },
+                    }
                 }
             }
             None => {
-                match tcp_upstream(&core, &conn_ctx, &authority, &host, proxy_url.as_ref()).await {
+                match tcp_upstream(
+                    &core,
+                    &conn_ctx,
+                    &authority,
+                    &cert_tgt,
+                    &host,
+                    proxy_url.as_ref(),
+                )
+                .await
+                {
                     Ok(t) => t,
                     Err(err) => {
                         debug!("upstream tcp {authority}: {err}");
@@ -560,9 +582,13 @@ async fn h3_handshake(
         addon.tls_established_server(conn_ctx);
     }
     let closed = conn.clone();
-    let (sender, driver) = h3::handshake(conn, spec)
-        .await
-        .map_err(|e| ProxyError::UpstreamDial(format!("upstream h3 handshake: {e}")))?;
+    let (sender, driver) = tokio::time::timeout(
+        crate::upstream::HANDSHAKE_TIMEOUT,
+        h3::handshake(conn, spec),
+    )
+    .await
+    .map_err(|_| ProxyError::UpstreamDial("upstream h3 handshake: timed out".to_owned()))?
+    .map_err(|e| ProxyError::UpstreamDial(format!("upstream h3 handshake: {e}")))?;
     tokio::spawn(driver);
     spawn_upstream_conn(core, conn_ctx, async move { closed.closed().await });
     Ok(sender)
@@ -573,30 +599,41 @@ pub(crate) async fn tcp_upstream(
     core: &Arc<ProxyCore>,
     conn_ctx: &Arc<ConnContext>,
     authority: &str,
+    cert_target: &str,
     sni: &str,
     proxy_url: Option<&url::Url>,
 ) -> Result<UpstreamTransport, ProxyError> {
-    let (io, negotiated) = tcp_upstream_tls(core, conn_ctx, authority, sni, proxy_url).await?;
+    let (io, negotiated) =
+        tcp_upstream_tls(core, conn_ctx, authority, cert_target, sni, proxy_url).await?;
     if negotiated.as_deref() == Some(b"h2") {
         let sender = hyper_h2(core, conn_ctx, io).await?;
-        let (core_d, ctx_d, authority_d, sni_d, proxy_url_d) = (
+        let (core_d, ctx_d, authority_d, cert_d, sni_d, proxy_url_d) = (
             Arc::clone(core),
             Arc::clone(conn_ctx),
             authority.to_owned(),
+            cert_target.to_owned(),
             sni.to_owned(),
             proxy_url.cloned(),
         );
         let dial: H2DialFn<HyperH2Sender> = Arc::new(move || {
-            let (core, ctx, authority, sni, proxy_url) = (
+            let (core, ctx, authority, cert_target, sni, proxy_url) = (
                 Arc::clone(&core_d),
                 Arc::clone(&ctx_d),
                 authority_d.clone(),
+                cert_d.clone(),
                 sni_d.clone(),
                 proxy_url_d.clone(),
             );
             Box::pin(async move {
-                let (io, negotiated) =
-                    tcp_upstream_tls(&core, &ctx, &authority, &sni, proxy_url.as_ref()).await?;
+                let (io, negotiated) = tcp_upstream_tls(
+                    &core,
+                    &ctx,
+                    &authority,
+                    &cert_target,
+                    &sni,
+                    proxy_url.as_ref(),
+                )
+                .await?;
                 if negotiated.as_deref() != Some(b"h2") {
                     return Err(ProxyError::UpstreamDial(format!(
                         "redialed upstream {authority} did not negotiate h2"
@@ -616,24 +653,33 @@ pub(crate) async fn tcp_upstream(
         .await
         .map_err(|e| ProxyError::UpstreamDial(format!("upstream h1 handshake: {e}")))?;
     spawn_upstream_conn(core, conn_ctx, conn);
-    let (core_r, ctx_r, auth_r, sni_r, proxy_r) = (
+    let (core_r, ctx_r, auth_r, cert_r, sni_r, proxy_r) = (
         Arc::clone(core),
         Arc::clone(conn_ctx),
         authority.to_owned(),
+        cert_target.to_owned(),
         sni.to_owned(),
         proxy_url.cloned(),
     );
     let dial: H1DialFn = Arc::new(move || {
-        let (core, ctx, authority, sni, proxy_url) = (
+        let (core, ctx, authority, cert_target, sni, proxy_url) = (
             Arc::clone(&core_r),
             Arc::clone(&ctx_r),
             auth_r.clone(),
+            cert_r.clone(),
             sni_r.clone(),
             proxy_r.clone(),
         );
         Box::pin(async move {
-            let (io, negotiated) =
-                tcp_upstream_tls(&core, &ctx, &authority, &sni, proxy_url.as_ref()).await?;
+            let (io, negotiated) = tcp_upstream_tls(
+                &core,
+                &ctx,
+                &authority,
+                &cert_target,
+                &sni,
+                proxy_url.as_ref(),
+            )
+            .await?;
             if negotiated.as_deref() == Some(b"h2") {
                 return Err(ProxyError::UpstreamDial(format!(
                     "redialed upstream {authority} negotiated h2"
@@ -671,6 +717,7 @@ async fn tcp_upstream_tls(
     core: &Arc<ProxyCore>,
     conn_ctx: &Arc<ConnContext>,
     authority: &str,
+    cert_target: &str,
     sni: &str,
     proxy_url: Option<&url::Url>,
 ) -> Result<(crate::upstream::BoxUpstreamIo, Option<Vec<u8>>), ProxyError> {
@@ -693,7 +740,7 @@ async fn tcp_upstream_tls(
     };
     #[cfg(feature = "browser-fingerprint")]
     let mirrored = match crate::fingerprint::quic::tcp_mirror_spec(conn_ctx) {
-        Some(spec) if core.mirror_ok(authority) => {
+        Some(spec) if core.mirror_ok(cert_target) => {
             match tokio::time::timeout(
                 crate::upstream::HANDSHAKE_TIMEOUT,
                 crate::fingerprint::tls::connect(tcp, &spec, &host, &alpn, &core.tls_policy()),
@@ -721,7 +768,7 @@ async fn tcp_upstream_tls(
     let (io, negotiated): (crate::upstream::BoxUpstreamIo, Option<Vec<u8>>) = match mirrored {
         Ok(pair) => pair,
         Err(tcp) => {
-            let cfg = core.upstream_tls_config(authority, alpn)?;
+            let cfg = core.upstream_tls_config(cert_target, alpn)?;
             let name = server_name_for_upstream(sni, &host)?;
             let tls = tokio::time::timeout(
                 crate::upstream::HANDSHAKE_TIMEOUT,

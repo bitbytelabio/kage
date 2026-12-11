@@ -207,10 +207,10 @@ pub(crate) fn check_url(cx: &Cx, url: &str) -> Result<(), CallError> {
     }
 }
 
-/// The URL an HTTP/1 request means: an absolute-form target as is; origin-form `/…` on the
-/// Host header (else `authority`); `*` or authority-form as the origin root. `None` without a
-/// request line.
-pub(crate) fn raw_request_url(scheme: &str, authority: &str, raw: &[u8]) -> Option<String> {
+/// Every URL interpretation of one HTTP/1 request head: an absolute-form target plus every
+/// distinct `Host` header (or `authority` when none is present), so conflicting `Host` headers
+/// cannot smuggle an out-of-scope host while still allowing in-scope Host testing.
+fn raw_request_urls_one(scheme: &str, authority: &str, raw: &[u8]) -> Option<Vec<String>> {
     let text = String::from_utf8_lossy(&raw[..raw.len().min(64 << 10)]);
     let mut lines = text.split('\n').map(|l| l.trim_end_matches('\r'));
     let mut parts = lines.next()?.split(' ').filter(|p| !p.is_empty());
@@ -218,40 +218,111 @@ pub(crate) fn raw_request_url(scheme: &str, authority: &str, raw: &[u8]) -> Opti
     if !version.starts_with("HTTP/") {
         return None;
     }
-    if target.contains("://") {
-        return Some(target.to_owned());
-    }
-    let host = lines
+    let hosts: Vec<String> = lines
         .take_while(|l| !l.is_empty())
-        .find_map(|l| {
+        .filter_map(|l| {
             let (k, v) = l.split_once(':')?;
             k.trim()
                 .eq_ignore_ascii_case("host")
                 .then(|| v.trim().to_owned())
         })
         .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| authority.to_owned());
-    if target.starts_with('/') {
-        Some(format!("{scheme}://{host}{target}"))
-    } else {
-        Some(format!("{scheme}://{host}/"))
+        .collect();
+    let suffix = if target.starts_with('/') { target } else { "/" };
+    let mut urls = Vec::new();
+    if target.contains("://") {
+        urls.push(target.to_owned());
+        // Some servers/proxies still route on Host even with an absolute-form target.
+        for h in &hosts {
+            let path = url::Url::parse(target)
+                .ok()
+                .map(|u| match u.query() {
+                    Some(q) => format!("{}?{q}", u.path()),
+                    None => u.path().to_owned(),
+                })
+                .unwrap_or_else(|| "/".to_owned());
+            let alt = format!("{scheme}://{h}{path}");
+            if !urls.contains(&alt) {
+                urls.push(alt);
+            }
+        }
+        return Some(urls);
     }
+    if hosts.is_empty() {
+        urls.push(format!("{scheme}://{authority}{suffix}"));
+    } else {
+        for h in hosts {
+            let u = format!("{scheme}://{h}{suffix}");
+            if !urls.contains(&u) {
+                urls.push(u);
+            }
+        }
+    }
+    Some(urls)
+}
+
+/// The first URL an HTTP/1 request means (convenience wrapper over [`raw_request_urls_one`]).
+#[cfg(test)]
+pub(crate) fn raw_request_url(scheme: &str, authority: &str, raw: &[u8]) -> Option<String> {
+    raw_request_urls_one(scheme, authority, raw)
+        .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
 }
 
 /// Most requests one raw send is checked for.
 const MAX_PIPELINED: usize = 64;
 
-/// The URL of every request in `raw`, pipelined ones included ([`raw_request_url`] each). The
-/// messages are framed by `Content-Length` and chunked `Transfer-Encoding`; a message with both
-/// is followed both ways (servers disagree on it). `None` when one has no request line, its
+/// Candidate header-end byte offsets (just after the blank line) in `raw`: recognizes both
+/// `\r\n\r\n` and bare-LF `\n\n` (plus mixed `\r\n\n` / `\n\r\n`) so bare-LF pipelined requests
+/// are framed and checked under every server interpretation.
+fn header_ends(raw: &[u8]) -> Vec<usize> {
+    let mut ends = Vec::new();
+    // Strict CRLF terminator.
+    if let Some(i) = memchr::memmem::find(raw, b"\r\n\r\n") {
+        ends.push(i + 4);
+    }
+    // First blank line allowing bare LF or mixed CRLF/LF.
+    let mut i = 0;
+    while i < raw.len() {
+        if let Some(nl) = memchr::memchr(b'\n', &raw[i..]) {
+            let next = i + nl + 1;
+            if next < raw.len() {
+                if raw[next] == b'\n' {
+                    ends.push(next + 1);
+                    break;
+                }
+                if raw[next] == b'\r' && raw.get(next + 1) == Some(&b'\n') {
+                    ends.push(next + 2);
+                    break;
+                }
+            }
+            i = next;
+        } else {
+            break;
+        }
+    }
+    ends.sort_unstable();
+    ends.dedup();
+    ends
+}
+
+/// The URL of every request in `raw`, pipelined ones included. Messages are framed by
+/// `Content-Length` and chunked `Transfer-Encoding` (following both when both are present, and
+/// both CRLF and bare-LF delimiters). `None` when a request has no HTTP/1 request line, its
 /// framing cannot be followed, or there are more than [`MAX_PIPELINED`].
 pub(crate) fn raw_request_urls(scheme: &str, authority: &str, raw: &[u8]) -> Option<Vec<String>> {
     let mut out = Vec::new();
-    walk_requests(scheme, authority, raw, &mut out)?;
+    let mut count = 0usize;
+    walk_requests(scheme, authority, raw, &mut out, &mut count)?;
     Some(out)
 }
 
-fn walk_requests(scheme: &str, authority: &str, raw: &[u8], out: &mut Vec<String>) -> Option<()> {
+fn walk_requests(
+    scheme: &str,
+    authority: &str,
+    raw: &[u8],
+    out: &mut Vec<String>,
+    count: &mut usize,
+) -> Option<()> {
     let start = raw
         .iter()
         .position(|b| !matches!(b, b'\r' | b'\n'))
@@ -260,71 +331,108 @@ fn walk_requests(scheme: &str, authority: &str, raw: &[u8], out: &mut Vec<String
     if rest.is_empty() {
         return Some(());
     }
-    if out.len() >= MAX_PIPELINED {
+    if *count >= MAX_PIPELINED {
         return None;
     }
-    out.push(raw_request_url(scheme, authority, rest)?);
+    *count += 1;
+    for u in raw_request_urls_one(scheme, authority, rest)? {
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
     // An unfinished head or body has nothing after it.
-    let Some(head_end) = memchr::memmem::find(rest, b"\r\n\r\n").map(|i| i + 4) else {
+    let head_ends = header_ends(rest);
+    if head_ends.is_empty() {
         return Some(());
-    };
-    let head = String::from_utf8_lossy(&rest[..head_end]);
-    let field = |name: &str| -> Vec<String> {
-        head.split("\r\n")
-            .skip(1)
-            .filter_map(|l| l.split_once(':'))
-            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.trim().to_ascii_lowercase())
-            .collect()
-    };
-    let body = &rest[head_end..];
-    let mut ends: Vec<usize> = Vec::new();
-    let te = field("transfer-encoding");
-    if !te.is_empty() {
-        if !te.iter().any(|v| v.contains("chunked")) {
-            return None;
-        }
-        if let Some(end) = chunked_end(body)? {
-            ends.push(end);
-        }
     }
-    let cl = field("content-length");
-    if let Some(first) = cl.first() {
-        if cl.iter().any(|v| v != first) {
-            return None;
+    for head_end in head_ends {
+        let head = String::from_utf8_lossy(&rest[..head_end]);
+        let field = |name: &str| -> Vec<String> {
+            head.split('\n')
+                .map(|l| l.trim_end_matches('\r'))
+                .skip(1)
+                .take_while(|l| !l.is_empty())
+                .filter_map(|l| l.split_once(':'))
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim().to_ascii_lowercase())
+                .collect()
+        };
+        let body = &rest[head_end..];
+        let mut ends: Vec<usize> = Vec::new();
+        let te = field("transfer-encoding");
+        if !te.is_empty() {
+            if !te.iter().any(|v| v.contains("chunked")) {
+                return None;
+            }
+            if let Some(end) = chunked_end(body)? {
+                ends.push(end);
+            }
         }
-        let n: usize = first.parse().ok()?;
-        if n <= body.len() {
-            ends.push(n);
+        let cl = field("content-length");
+        if let Some(first) = cl.first() {
+            if cl.iter().any(|v| v != first) {
+                return None;
+            }
+            let n: usize = first.parse().ok()?;
+            if n <= body.len() {
+                ends.push(n);
+            }
+        } else if te.is_empty() {
+            ends.push(0);
         }
-    } else if te.is_empty() {
-        ends.push(0);
-    }
-    ends.dedup();
-    for e in ends {
-        walk_requests(scheme, authority, &body[e..], out)?;
+        ends.dedup();
+        for e in ends {
+            walk_requests(scheme, authority, &body[e..], out, count)?;
+        }
     }
     Some(())
 }
 
+/// Finds the next line ending (`\r\n` or bare `\n`), returning `(line_end, after_eol)`.
+fn next_eol(b: &[u8]) -> Option<(usize, usize)> {
+    let lf = memchr::memchr(b'\n', b)?;
+    if lf > 0 && b[lf - 1] == b'\r' {
+        Some((lf - 1, lf + 1))
+    } else {
+        Some((lf, lf + 1))
+    }
+}
+
 /// Where a chunked body ends: `Some(None)` when it is unfinished, `None` when malformed.
+/// Accepts both `\r\n` and bare `\n` delimiters so bare-LF chunked smuggling is framed too.
 fn chunked_end(body: &[u8]) -> Option<Option<usize>> {
     let mut at = 0;
     loop {
-        let Some(nl) = memchr::memmem::find(&body[at..], b"\r\n") else {
+        let Some((line_end, after)) = next_eol(&body[at..]) else {
             return Some(None);
         };
-        let line = std::str::from_utf8(&body[at..at + nl]).ok()?;
+        let line = std::str::from_utf8(&body[at..at + line_end]).ok()?;
         let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
-        at += nl + 2;
+        at += after;
         if size == 0 {
-            // Trailers up to the empty line.
-            if body[at..].starts_with(b"\r\n") {
-                return Some(Some(at + 2));
+            // Trailers up to the empty line (`\r\n` or `\n`).
+            loop {
+                let Some((t_end, t_after)) = next_eol(&body[at..]) else {
+                    return Some(None);
+                };
+                at += t_after;
+                if t_end == 0 {
+                    return Some(Some(at));
+                }
             }
-            return Some(memchr::memmem::find(&body[at..], b"\r\n\r\n").map(|i| at + i + 4));
         }
-        at = at.checked_add(size)?.checked_add(2)?;
+        at = at.checked_add(size)?;
+        if at >= body.len() {
+            return Some(None);
+        }
+        let eol_len = if body[at..].starts_with(b"\r\n") {
+            2
+        } else if body[at..].starts_with(b"\n") {
+            1
+        } else {
+            return None;
+        };
+        at = at.checked_add(eol_len)?;
         if at > body.len() {
             return Some(None);
         }
@@ -496,5 +604,28 @@ mod tests {
         let r = rules(&["https://127.0.0.1/api/"]);
         assert!(allowed(&r, "127.0.0.1", 443).await.is_ok());
         assert!(allowed(&r, "127.0.0.1", 80).await.is_err());
+    }
+
+    #[test]
+    fn bare_lf_pipelined_and_duplicate_hosts_are_all_extracted() {
+        let urls = |raw: &[u8]| raw_request_urls("https", "a.test", raw);
+        let bare =
+            urls(b"GET /ok HTTP/1.1\nHost: a.test\n\nGET /admin HTTP/1.1\nHost: evil.test\n\n")
+                .expect("bare-lf framed");
+        assert!(bare.contains(&"https://a.test/ok".to_owned()), "{bare:?}");
+        assert!(
+            bare.contains(&"https://evil.test/admin".to_owned()),
+            "{bare:?}"
+        );
+        let dup_host =
+            urls(b"GET /x HTTP/1.1\r\nHost: a.test\r\nHost: evil.test\r\n\r\n").expect("dup host");
+        assert!(
+            dup_host.contains(&"https://a.test/x".to_owned()),
+            "{dup_host:?}"
+        );
+        assert!(
+            dup_host.contains(&"https://evil.test/x".to_owned()),
+            "{dup_host:?}"
+        );
     }
 }

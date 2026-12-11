@@ -23,17 +23,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .arg("value", "string", "value")
             .returns("map"),
         |cx: Cx, v| async move {
-            let a = Args::new("config.set", &v);
-            let key = a.req_str("key")?;
-            if key.starts_with("net.") {
-                super::net::set_key(&cx.d, &key, &a.str_or("value", ""))?;
-            } else {
-                cx.d.config.set(&key, &a.str_or("value", ""))?;
-            }
-            if key.starts_with("scan.") {
-                super::issues::reload_policy(&cx.d)?;
-            }
-            Ok(json!({"effective": cx.d.config.get()}))
+            super::blocking(cx, move |cx| {
+                let a = Args::new("config.set", &v);
+                let key = a.req_str("key")?;
+                let val = a.str_or("value", "");
+                if key.starts_with("net.") {
+                    super::net::set_key(&cx.d, &key, &val)?;
+                } else {
+                    cx.d.config.set(&key, &val)?;
+                }
+                if key.starts_with("scan.") {
+                    super::issues::reload_policy(&cx.d)?;
+                }
+                Ok(json!({"effective": cx.d.config.get()}))
+            })
+            .await
         },
     );
 }

@@ -245,7 +245,7 @@ fn item_row(i: &InterceptItem) -> Value {
     v
 }
 
-fn find(cx: &Cx, a: &Args<'_>) -> Result<InterceptItem, CallError> {
+fn find(cx: &Cx, a: &Args<'_>) -> Result<std::sync::Arc<InterceptItem>, CallError> {
     let raw = a.req_str("id")?;
     let id: u64 = Handle::id_of(&raw, Kind::Intercept)
         .map_err(|e| CallError::usage(e.to_string()))?
@@ -397,7 +397,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .intercept()
                     .items()
                     .iter()
-                    .map(item_row)
+                    .map(|i| item_row(i))
                     .collect();
             let mine = cx.d.icpt.lock().unwrap_or_else(|e| e.into_inner()).get(&cx.s.id).map(owner_json);
             Ok(json!({"items": items, "meta": {"total": items.len(), "settings": mine}}))
@@ -445,43 +445,77 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("icpt.fwd", &v);
             let i = find(&cx, &a)?;
-            let probes = super::expand::Probes::default();
-            let ex = |t: &str| -> Result<String, CallError> {
-                let e = super::expand::expand_text(&cx, t, &probes)?;
-                cx.s.remember_secrets(&e.secrets);
-                Ok(e.text)
-            };
+            super::http::spend(&cx, 1)?;
             if i.phase == InterceptPhase::Ws && ["method", "url", "status", "headers"].iter().any(|k| a.get(k).is_some()) {
                 return Err(CallError::usage("a WebSocket message takes a body edit only"));
             }
             let edited = ["method", "url", "status", "headers", "body"].iter().any(|k| a.get(k).is_some());
             let edit = if edited {
-                let headers = match a.get("headers") {
+                let method = a.str("method");
+                let status = a.i64("status")?.map(|s| u16::try_from(s).unwrap_or(0));
+                let body_base64 = a.bool("body_base64")?;
+                let raw_headers: Option<Vec<(String, String)>> = match a.get("headers") {
                     Some(Value::Array(hs)) => Some(
                         hs.iter()
-                            .filter_map(|h| h.as_array().filter(|kv| kv.len() == 2).map(|kv| (kv[0].as_str().unwrap_or_default().to_owned(), kv[1].as_str().unwrap_or_default().to_owned())))
-                            .map(|(k, v)| ex(&v).map(|v| (k, v)))
-                            .collect::<Result<Vec<_>, _>>()?,
+                            .filter_map(|h| {
+                                h.as_array().filter(|kv| kv.len() == 2).map(|kv| {
+                                    (
+                                        kv[0].as_str().unwrap_or_default().to_owned(),
+                                        kv[1].as_str().unwrap_or_default().to_owned(),
+                                    )
+                                })
+                            })
+                            .collect(),
                     ),
                     _ => None,
                 };
-                let body_base64 = a.bool("body_base64")?;
-                let body = match a.str("body") {
-                    Some(b) if body_base64 => {
-                        base64::engine::general_purpose::STANDARD.decode(b.trim()).map_err(|_| CallError::usage("body is not valid base64"))?;
-                        Some(b)
-                    }
-                    Some(b) => Some(ex(&b)?),
-                    None => None,
-                };
-                let url = a.str("url").map(|u| ex(&u)).transpose()?;
+                let raw_body = a.str("body");
+                if body_base64 && let Some(b) = &raw_body {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b.trim())
+                        .map_err(|_| CallError::usage("body is not valid base64"))?;
+                }
+                let raw_url = a.str("url");
+                // Offload sync vault/SQLite placeholder expansion off Tokio workers.
+                let cx2 = cx.clone();
+                type ExpandedEdit = (
+                    Option<Vec<(String, String)>>,
+                    Option<String>,
+                    Option<String>,
+                );
+                let (headers, body, url) = tokio::task::spawn_blocking(
+                    move || -> Result<ExpandedEdit, CallError> {
+                        let probes = super::expand::Probes::default();
+                        let ex = |t: &str| -> Result<String, CallError> {
+                            let e = super::expand::expand_text(&cx2, t, &probes)?;
+                            cx2.s.remember_secrets(&e.secrets);
+                            Ok(e.text)
+                        };
+                        let headers = raw_headers
+                            .map(|hs| {
+                                hs.into_iter()
+                                    .map(|(k, v)| ex(&v).map(|v| (k, v)))
+                                    .collect::<Result<Vec<_>, _>>()
+                            })
+                            .transpose()?;
+                        let body = match raw_body {
+                            Some(b) if body_base64 => Some(b),
+                            Some(b) => Some(ex(&b)?),
+                            None => None,
+                        };
+                        let url = raw_url.map(|u| ex(&u)).transpose()?;
+                        Ok((headers, body, url))
+                    },
+                )
+                .await
+                .map_err(|e| CallError::runtime(e.to_string()))??;
                 if let Some(u) = &url {
                     crate::egress::check(&cx, u).await?;
                 }
                 Some(InterceptEdit {
-                    method: a.str("method"),
+                    method,
                     url,
-                    status: a.i64("status")?.map(|s| u16::try_from(s).unwrap_or(0)),
+                    status,
                     headers,
                     body,
                     body_base64,

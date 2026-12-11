@@ -53,6 +53,7 @@ pub(crate) struct Hit {
     pub raw_request: String,
     pub smtp_from: String,
     pub exchange: String,
+    pub threshold: String,
 }
 
 impl Hit {
@@ -324,7 +325,11 @@ impl Oast {
         let s = self
             .session(token, crate::egress::enforced_rules(cx).as_ref())
             .await?;
-        self.record_probe(&s, label, &cx.s.id, purpose)
+        let threshold = cx
+            .scan_threshold
+            .map(kage_scan::Confidence::as_str)
+            .unwrap_or("");
+        self.record_probe(&s, label, &cx.s.id, purpose, threshold)
     }
 
     fn record_probe(
@@ -333,13 +338,14 @@ impl Oast {
         label: &str,
         session: &str,
         purpose: &str,
+        threshold: &str,
     ) -> Result<(String, String), CallError> {
         let p = s.next_probe().map_err(oast_err)?;
         self.state
             .conn()
             .execute(
-                "INSERT INTO oast_probes(nonce,domain,label,session,purpose,created) VALUES(?,?,?,?,?,?)",
-                params![p.nonce, p.domain, label, session, purpose, now()],
+                "INSERT INTO oast_probes(nonce,domain,label,session,purpose,created,threshold) VALUES(?,?,?,?,?,?,?)",
+                params![p.nonce, p.domain, label, session, purpose, now(), threshold],
             )
             .map_err(db_err)?;
         Ok((p.nonce, p.domain))
@@ -413,14 +419,14 @@ impl Oast {
         };
         let nonce = nonce.to_ascii_lowercase();
         let c = self.state.conn();
-        let probe: Option<(String, String, String)> = c
+        let probe: Option<(String, String, String, String)> = c
             .query_row(
-                "SELECT label,session,purpose FROM oast_probes WHERE nonce=?",
+                "SELECT label,session,purpose,threshold FROM oast_probes WHERE nonce=?",
                 params![nonce],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .ok();
-        let Some((label, session, purpose)) = probe else {
+        let Some((label, session, purpose, threshold)) = probe else {
             return Ok(None);
         };
         drop(c);
@@ -446,6 +452,7 @@ impl Oast {
             raw_request: i.raw_request.clone(),
             smtp_from: i.smtp_from.clone(),
             exchange,
+            threshold,
         }))
     }
 
@@ -459,7 +466,7 @@ impl Oast {
         let c = self.state.conn();
         let mut stmt = c
             .prepare(
-                "SELECT h.id,h.nonce,h.protocol,h.remote,p.purpose,p.label,p.session,h.raw_request,h.smtp_from,h.exchange FROM oast_hits h JOIN oast_probes p ON p.nonce=h.nonce WHERE (?1 IS NULL OR h.nonce=?1) AND h.id>?2 ORDER BY h.id LIMIT ?3",
+                "SELECT h.id,h.nonce,h.protocol,h.remote,p.purpose,p.label,p.session,h.raw_request,h.smtp_from,h.exchange,p.threshold FROM oast_hits h JOIN oast_probes p ON p.nonce=h.nonce WHERE (?1 IS NULL OR h.nonce=?1) AND h.id>?2 ORDER BY h.id LIMIT ?3",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -475,6 +482,7 @@ impl Oast {
                     raw_request: r.get(7)?,
                     smtp_from: r.get(8)?,
                     exchange: r.get(9)?,
+                    threshold: r.get(10)?,
                 })
             })
             .map_err(db_err)?;
@@ -553,7 +561,7 @@ mod tests {
         let (nonce, domain) = {
             let o = f.oast();
             let s = o.session(None, None).await.expect("register");
-            o.record_probe(&s, "l", "sess", "probe").expect("probe")
+            o.record_probe(&s, "l", "sess", "probe", "").expect("probe")
         };
         assert!(
             f.state.kv_get(SAVED).is_none(),

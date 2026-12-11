@@ -33,10 +33,66 @@ pub(crate) mod tap;
 pub(crate) mod vault;
 mod ws;
 
-use kage_script::{CallError, Registry};
+use kage_rpc::exit;
+use kage_script::{Args, CallError, Effect, FnDesc, Registry, registry::CallGuard};
 use serde_json::Value;
 
 use crate::daemon::Cx;
+
+/// Functions whose purpose is to return vault plaintext (or live OTP secrets).
+const REVEALS: &[&str] = &[
+    "account.reveal",
+    "account.totp",
+    "account.hotp",
+    "vault.reveal",
+    "passkey.export",
+    "pack.export",
+];
+
+/// Whether calling `fn_name` with `args` reveals vault or credential plaintext.
+pub(crate) fn is_reveal(fn_name: &str, args: &Value) -> bool {
+    let a = Args::new(fn_name, args);
+    REVEALS.contains(&fn_name) || a.flag("reveal") || a.flag("include_secrets")
+}
+
+/// Session policy guard checked before every registry call (RPC, `exec`, `job.start script`).
+pub(crate) fn call_guard() -> CallGuard<Cx> {
+    std::sync::Arc::new(|cx: &Cx, desc: &FnDesc, args: &Value| {
+        let effect = desc.effect_of(args);
+        if cx.s.ro && effect != Effect::Reads {
+            return Err(CallError::new(
+                "read_only",
+                format!("{} {} in a read-only session", desc.name, effect.as_str()),
+                exit::DAEMON,
+            ));
+        }
+        let reveals = is_reveal(&desc.name, args);
+        if cx.s.ro && reveals {
+            return Err(CallError::new(
+                "read_only",
+                format!(
+                    "{} reveals vault values: not in a read-only session",
+                    desc.name
+                ),
+                exit::DAEMON,
+            ));
+        }
+        if reveals && cx.s.reveal_never() {
+            return Err(CallError::new(
+                "reveal_denied",
+                format!(
+                    "{} reveals vault values: this session set vault.reveal=never",
+                    desc.name
+                ),
+                exit::DAEMON,
+            )
+            .with_hint(
+                "clear it with `kage session set vault.reveal=` to allow audited per-call reveals",
+            ));
+        }
+        Ok(())
+    })
+}
 
 /// Builds the full registry.
 pub(crate) fn build() -> Registry<Cx> {

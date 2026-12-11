@@ -390,9 +390,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         })
     };
     let check = {
-        let d = Arc::clone(&d);
         let cancel = live.cancel.clone();
-        let pool = Arc::clone(&pool);
         let ctl = Arc::clone(&live.ctl);
         let (sent, capped) = (Arc::clone(&sent), Arc::clone(&capped));
         let cx3 = cx.clone();
@@ -411,7 +409,6 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                         crate::egress::url_rule_ok(r, u)?;
                     }
                 }
-                let host = ep.host.as_str();
                 ctl.gate_blocking()?;
                 if sent.fetch_add(1, Ordering::Relaxed) >= max {
                     let why = format!("stopped at max_requests {max}");
@@ -431,19 +428,42 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                     cancel.cancel();
                     return Err(e.message);
                 }
-                pool.wait_blocking(host, &cancel)?;
-                d.pacer.acquire_blocking(host, rate);
                 Ok(())
             },
         )
     };
+    let persona = match a.str("persona") {
+        Some(key) => {
+            if cx.d.traffic.sessions().snapshot(&key).is_none() {
+                return Err(CallError::not_found(format!("persona {key:?}")));
+            }
+            Some(Arc::new(DaemonPersona {
+                cx: cx.clone(),
+                key,
+                rt: tokio::runtime::Handle::current(),
+            }) as Arc<dyn kage_intruder::RunPersona>)
+        }
+        None => None,
+    };
+    let max_ops = u64::try_from(a.i64_or("max_ops", MAX_OPS_CEILING as i64)?)
+        .unwrap_or(MAX_OPS_CEILING)
+        .clamp(1, MAX_OPS_CEILING.saturating_mul(10));
     let cfg = RunConfig {
         script,
         request: request.into_bytes(),
         endpoint,
         base_input: a.str_or("base_input", ""),
         on_table_add: Some(sink),
+        open_file: Some({
+            let d = Arc::clone(&cx.d);
+            Arc::new(move |path: &str| {
+                crate::confine::open_confined(&d, path, "script file", false)
+                    .map(|(_, f)| f)
+                    .map_err(|e| e.message)
+            })
+        }),
         check_request: Some(check),
+        persona,
         cancel: live.cancel.clone(),
         pause: Some(live.ctl.subscribe()),
         extra_wordlists: vec![
@@ -454,8 +474,10 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         scope_gate: crate::egress::EgressGate::for_session(cx),
         on_response: Some(pool_observer(&d, &session, &pool)),
         slots: Some(Arc::new(PoolSlots {
+            d: Arc::clone(&d),
             pool: Arc::clone(&pool),
             ctl: Arc::clone(&live.ctl),
+            rate,
         })),
         upstream: Some({
             let t = Arc::clone(&cx.d.traffic);
@@ -464,7 +486,10 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         upstream_tls: Some(cx.d.traffic.upstream_tls()),
         limits: kage_intruder::Limits {
             max_concurrent_connections: pool.max_concurrent(),
-            ..kage_intruder::Limits::default()
+            max_operations: max_ops,
+            max_expr_depth: 128,
+            max_function_expr_depth: 64,
+            max_randstr_len: 1 << 20,
         },
         ..RunConfig::default()
     };
@@ -597,10 +622,59 @@ async fn ranked_async(cx: &Cx, id: i64) -> Result<Vec<jobs::Ranked>, CallError> 
         .map_err(|e| CallError::runtime(e.to_string()))?
 }
 
-/// A pool's slots as an Intruder run's shared cap: each request holds one while it is out.
+/// Wires a daemon persona into an Intruder job (`apply`, `persona_learn`, `persona_refresh`).
+struct DaemonPersona {
+    cx: Cx,
+    key: String,
+    rt: tokio::runtime::Handle,
+}
+
+impl kage_intruder::RunPersona for DaemonPersona {
+    fn apply(&self, scheme: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
+        self.cx
+            .d
+            .traffic
+            .sessions()
+            .apply_raw_h1(&self.key, scheme, &request)
+            .ok_or_else(|| {
+                format!(
+                    "persona {:?} not found (or request has no HTTP/1 head)",
+                    self.key
+                )
+            })
+    }
+
+    fn learn(&self, scheme: &str, request: &[u8], set_cookies: &[&str]) {
+        self.cx
+            .d
+            .traffic
+            .sessions()
+            .learn_raw_h1(&self.key, scheme, request, set_cookies);
+    }
+
+    fn refresh(&self) -> Result<(), String> {
+        super::http::spend(&self.cx, 1).map_err(|e| e.message)?;
+        let res = self.rt.block_on(self.cx.d.traffic.refresh_persona(
+            &self.key,
+            Some(super::persona::macro_gate(&self.cx)),
+            Some(super::persona::macro_expand(&self.cx)),
+            Some(super::browser_login::macro_browser(&self.cx)),
+            None,
+            Some(tokio::time::Instant::now() + Duration::from_secs(120)),
+        ));
+        super::persona::persist_dirty(&self.cx.d);
+        res.map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// A pool's slots as an Intruder run's shared cap: waits out per-host pacer, 429/503 back-off,
+/// and pool spacing at send/retry time (without holding a concurrency slot during sleeps), then
+/// holds one slot while the request is in flight.
 struct PoolSlots {
+    d: Arc<Daemon>,
     pool: Arc<crate::pools::Pool>,
     ctl: Arc<crate::jobs::JobCtl>,
+    rate: f64,
 }
 
 impl kage_intruder::SendSlots for PoolSlots {
@@ -608,21 +682,39 @@ impl kage_intruder::SendSlots for PoolSlots {
         self.pool.max_concurrent()
     }
 
-    fn acquire(
-        &self,
+    fn acquire<'a>(
+        &'a self,
+        host: &'a str,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<kage_intruder::SendSlot, String>> + Send + '_>,
+        Box<dyn std::future::Future<Output = Result<kage_intruder::SendSlot, String>> + Send + 'a>,
     > {
         Box::pin(async move {
+            if !host.is_empty() {
+                tokio::select! {
+                    () = self.d.pacer.acquire(host, self.rate) => {}
+                    () = self.ctl.cancel.cancelled() => {
+                        return Err(format!("job {} cancelled", self.ctl.id));
+                    }
+                }
+            }
             self.pool
-                .slot(Some(&self.ctl))
+                .acquire(host, Some(&self.ctl))
                 .await
                 .map(|p| Box::new(p) as kage_intruder::SendSlot)
                 .map_err(|e| e.message)
         })
     }
 
-    fn try_acquire(&self) -> Option<kage_intruder::SendSlot> {
+    fn try_acquire(&self, host: &str) -> Option<kage_intruder::SendSlot> {
+        if !host.is_empty() && self.pool.is_backed_off(host) {
+            return None;
+        }
+        self.pool
+            .try_slot()
+            .map(|p| Box::new(p) as kage_intruder::SendSlot)
+    }
+
+    fn try_acquire_burst(&self) -> Option<kage_intruder::SendSlot> {
         self.pool
             .try_slot()
             .map(|p| Box::new(p) as kage_intruder::SendSlot)
@@ -844,6 +936,7 @@ fn start_scan(
     cx2.persona = persona.map(Arc::from);
     cx2.job = Some(Arc::clone(&live.ctl));
     cx2.rps = Some(rate);
+    cx2.scan_threshold = Some(threshold);
     tokio::task::spawn_blocking(move || {
         let d = Arc::clone(&cx2.d);
         let mut filed = 0;
@@ -1245,6 +1338,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("job.start", Effect::Sends)
             .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active checks on --from IDs or --host: every built-in active check by default (--builtin to pick; scan.rules lists them, kind=active), or your Rhai `fn check(ex)` scripts (--checks FILE|DIR, --source) returning issue maps {title, severity, confidence, evidence, detail, cwe, remediation}; blind payloads use {{oast}} and their hits are filed when they arrive), crawl (a breadth-first spider from --url/--from over the scope, or the seeds' hosts without one: links, GET forms, script paths, robots.txt and sitemap.xml; pages recorded as origin spider; --browser PROFILE reads links from the live DOM and captures XHR; --max-pages, --max-depth), script (--source; --max_ops caps Rhai operations (default and max 50000000), --timeout caps wall-clock seconds (default 3600, max 86400); prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
             .arg("kind", "string", "intruder, scan, crawl, script, authz or sequencer")
+            .enum_values(
+                "kind",
+                &["intruder", "scan", "crawl", "script", "authz", "sequencer"],
+            )
             .returns("map")
             .opts(&[
                 ("from", "string", "exchange id(s), comma-separated"),

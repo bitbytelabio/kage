@@ -214,8 +214,15 @@ fn sync_vault(d: &Daemon, account: &str, profile: &str, allowed: Option<&[String
 
 /// Work the browser bridge's worker does in order.
 enum BridgeWork {
-    Arm { target: String, url: String },
-    Presence { target: String, url: String },
+    Arm {
+        target: String,
+        url: String,
+        ctx_id: String,
+    },
+    Presence {
+        target: String,
+        url: String,
+    },
     Destroyed(String),
     Sync(VaultSync),
     Resync,
@@ -245,38 +252,49 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
             );
             tokio::spawn(async move {
                 let mut armed: HashSet<String> = HashSet::new();
-                let (d2, acc) = (Arc::clone(&d), account.clone());
-                let allowed: Option<Arc<[String]>> =
-                    tokio::task::spawn_blocking(move || allowed_rps(&d2, &acc))
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(Arc::from);
-                let arm = async |target: String, url: String, armed: &mut HashSet<String>| {
-                    if !armed.insert(target.clone()) {
+                let arm = async |target: String,
+                                 url: String,
+                                 ctx_id: String,
+                                 armed: &mut HashSet<String>| {
+                    if armed.contains(&target) {
                         return;
                     }
                     let Ok(sid) = run.attach(&target).await else {
                         return;
                     };
+                    armed.insert(target.clone());
                     let (d2, acc) = (Arc::clone(&d), account.clone());
-                    let creds = tokio::task::spawn_blocking(move || account_creds(&d2, &acc))
-                        .await
-                        .unwrap_or_default();
-                    let presence = presence_for(&url, allowed.as_deref());
+                    let (creds, allowed_now) = tokio::task::spawn_blocking(move || {
+                        (account_creds(&d2, &acc), allowed_rps(&d2, &acc))
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let presence = presence_for(&url, allowed_now.as_deref());
                     if let Err(e) = webauthn::install(&run, &sid, &creds, presence).await {
                         tracing::debug!("webauthn on {target}: {e}");
                     }
-                    let _ = run
-                        .call(Some(&sid), "Runtime.runIfWaitingForDebugger", json!({}))
-                        .await;
+                    // Guarded contexts (crawl, browser login) release their own targets after
+                    // Fetch.enable; calling runIfWaitingForDebugger here would race ahead of it.
+                    if !super::crawl_browser::is_guarded_context(&run, &ctx_id) {
+                        let _ = run
+                            .call(Some(&sid), "Runtime.runIfWaitingForDebugger", json!({}))
+                            .await;
+                    }
                 };
                 let presence = async |target: &str, url: &str, armed: &HashSet<String>| {
-                    if allowed.is_none() || !armed.contains(target) {
+                    if !armed.contains(target) {
+                        return;
+                    }
+                    let (d2, acc) = (Arc::clone(&d), account.clone());
+                    let allowed_now = tokio::task::spawn_blocking(move || allowed_rps(&d2, &acc))
+                        .await
+                        .ok()
+                        .flatten();
+                    if allowed_now.is_none() {
                         return;
                     }
                     if let Ok(sid) = run.attach(target).await {
-                        let on = presence_for(url, allowed.as_deref());
+                        let on = presence_for(url, allowed_now.as_deref());
                         if let Err(err) = webauthn::set_presence(&run, &sid, on).await {
                             tracing::debug!("webauthn presence on {target}: {err}");
                         }
@@ -284,7 +302,11 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
                 };
                 while let Some(w) = rx.recv().await {
                     match w {
-                        BridgeWork::Arm { target, url } => arm(target, url, &mut armed).await,
+                        BridgeWork::Arm {
+                            target,
+                            url,
+                            ctx_id,
+                        } => arm(target, url, ctx_id, &mut armed).await,
                         BridgeWork::Presence { target, url } => {
                             presence(&target, &url, &armed).await;
                         }
@@ -293,13 +315,9 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
                             run.forget(&target).await;
                         }
                         BridgeWork::Sync(s) => {
-                            let (d2, acc, n, al) = (
-                                Arc::clone(&d),
-                                account.clone(),
-                                name.clone(),
-                                allowed.clone(),
-                            );
+                            let (d2, acc, n) = (Arc::clone(&d), account.clone(), name.clone());
                             let _ = tokio::task::spawn_blocking(move || {
+                                let al = allowed_rps(&d2, &acc);
                                 sync_vault(&d2, &acc, &n, al.as_deref(), s);
                             })
                             .await;
@@ -311,7 +329,7 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
                                     if armed.contains(&t) {
                                         presence(&t, &url, &armed).await;
                                     } else {
-                                        arm(t, url, &mut armed).await;
+                                        arm(t, url, String::new(), &mut armed).await;
                                     }
                                 }
                             }
@@ -336,10 +354,16 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
             let info = &e.params["targetInfo"];
             let target = info["targetId"].as_str().unwrap_or_default().to_owned();
             let url = info["url"].as_str().unwrap_or_default().to_owned();
+            let ctx_id = info["browserContextId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
             let work = match e.method.as_str() {
-                "Target.targetCreated" if info["type"] == "page" => {
-                    Some(BridgeWork::Arm { target, url })
-                }
+                "Target.targetCreated" if info["type"] == "page" => Some(BridgeWork::Arm {
+                    target,
+                    url,
+                    ctx_id,
+                }),
                 "Target.targetInfoChanged" if info["type"] == "page" => {
                     Some(BridgeWork::Presence { target, url })
                 }
@@ -364,6 +388,8 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
             same
         };
         if ours {
+            super::browser_login::clear_recording(&d, &name);
+            super::crawl_browser::forget_browser(&run);
             d.events.emit(
                 "browser",
                 "",
@@ -382,11 +408,27 @@ pub(crate) async fn start(
     geo_auto: bool,
     widevine: bool,
 ) -> Result<Arc<Running>, CallError> {
+    if geo_auto && crate::egress::enforced(&cx.d, &cx.s) {
+        return Err(CallError::new(
+            "scope_blocked",
+            "geo_auto performs an external geo lookup outside scope.enforce",
+            kage_rpc::exit::DAEMON,
+        )
+        .with_hint("start without geo_auto while scope.enforce is on"));
+    }
     if let Some(r) = running(&cx.d, name) {
         return Ok(r);
     }
     // One start at a time: the check, the cap and the insert below see each other.
     let _starting = cx.d.browser_start.lock().await;
+    if geo_auto && crate::egress::enforced(&cx.d, &cx.s) {
+        return Err(CallError::new(
+            "scope_blocked",
+            "geo_auto performs an external geo lookup outside scope.enforce",
+            kage_rpc::exit::DAEMON,
+        )
+        .with_hint("start without geo_auto while scope.enforce is on"));
+    }
     if let Some(r) = running(&cx.d, name) {
         return Ok(r);
     }
@@ -503,6 +545,17 @@ async fn need(cx: &Cx, a: &Args<'_>) -> Result<(String, Arc<Running>), CallError
 
 /// Stops every running profile (daemon shutdown).
 pub(crate) async fn stop_all(d: &Daemon) {
+    let _start_guard = d.browser_start.lock().await;
+    let names: Vec<String> = d
+        .recordings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    for name in names {
+        super::browser_login::end_recording_daemon(d, &name).await;
+    }
     let all: Vec<Arc<Running>> = d
         .browsers
         .lock()
@@ -511,6 +564,7 @@ pub(crate) async fn stop_all(d: &Daemon) {
         .map(|(_, r)| r)
         .collect();
     for r in all {
+        super::crawl_browser::forget_browser(&r);
         let _ = r.stop().await;
     }
 }
@@ -647,6 +701,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("browser.stop", &v);
             let name = a.req_str("name")?;
+            let _start_guard = cx.d.browser_start.lock().await;
+            super::browser_login::end_recording_daemon(&cx.d, &name).await;
             let r =
                 cx.d.browsers
                     .lock()
@@ -654,6 +710,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .remove(&name);
             match r {
                 Some(r) => {
+                    super::crawl_browser::forget_browser(&r);
                     r.stop().await.map_err(browser_err)?;
                     Ok(json!({"name": name, "state": "stopped"}))
                 }
@@ -671,13 +728,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("browser.rm", &v);
             let name = a.req_str("name")?;
+            let _start_guard = cx.d.browser_start.lock().await;
             let p = profile(&cx.d, &name)?;
+            super::browser_login::end_recording_daemon(&cx.d, &name).await;
             let r =
                 cx.d.browsers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&name);
             if let Some(r) = r {
+                super::crawl_browser::forget_browser(&r);
                 r.stop().await.map_err(browser_err)?;
             }
             engine(&cx.d)
@@ -704,6 +764,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let wait = Duration::from_secs(u64::try_from(a.i64_or("wait", 30)?.clamp(1, 120)).unwrap_or(30));
             let url = a.req_str("url")?;
             crate::egress::check(&cx, &url).await?;
+            super::http::spend(&cx, 1)?;
             r.goto(&url, wait).await.map_err(browser_err)
         },
     );
@@ -716,6 +777,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("browser.eval", &v);
             let (_, r) = need(&cx, &a).await?;
+            super::http::spend(&cx, 1)?;
             let out = r.eval(&a.req_str("js")?).await.map_err(browser_err)?;
             Ok(json!({"value": out}))
         },
@@ -759,7 +821,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     })
                 });
             }
-            if !cx.exec {
+            if !cx.exec || cx.s.reveal_never() {
                 if reveal {
                     super::vault::audit_reveal(&cx, &format!("browser:{name}/cookies"));
                 } else if let Some(arr) = all.as_array_mut() {
@@ -803,7 +865,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let (name, r) = need_running(&cx, &a)?;
             let origin = a.req_str("origin")?;
             let mut v = r.storage(&origin).await.map_err(browser_err)?;
-            if !cx.exec {
+            if !cx.exec || cx.s.reveal_never() {
                 if reveal {
                     super::vault::audit_reveal(&cx, &format!("browser:{name}/storage/{origin}"));
                 } else {
@@ -835,6 +897,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 None
             };
             let params = a.get("params").cloned().unwrap_or(json!({}));
+            super::http::spend(&cx, 1)?;
             r.call(sid.as_deref(), &a.req_str("method")?, params).await.map_err(browser_err)
         },
     );
@@ -884,7 +947,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("browser.engine_check", Effect::Reads)
             .doc("The browser engine: provider, installed version and binary, this SDK's version, and what the CDN offers (sync_needed: the fork must sync upstream before fresh installs).")
             .returns("map"),
-        |cx: Cx, _v| async move { serde_json::to_value(engine(&cx.d).await?.info(true).await.map_err(browser_err)?).map_err(|e| CallError::runtime(e.to_string())) },
+        |cx: Cx, _v| async move {
+            let remote = !crate::egress::enforced(&cx.d, &cx.s);
+            serde_json::to_value(engine(&cx.d).await?.info(remote).await.map_err(browser_err)?)
+                .map_err(|e| CallError::runtime(e.to_string()))
+        },
     );
     r.register(
         FnDesc::new("browser.engine_install", Effect::Mutates)
@@ -893,6 +960,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[("force", "bool", "reinstall"), ("widevine", "bool", "fetch the Widevine CDM")]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.engine_install", &v);
+            if crate::egress::enforced(&cx.d, &cx.s) {
+                return Err(CallError::new(
+                    "scope_blocked",
+                    "browser.engine_install fetches binaries from external CDNs outside scope.enforce",
+                    kage_rpc::exit::DAEMON,
+                )
+                .with_hint("install the browser engine before enabling scope.enforce"));
+            }
             let info = engine(&cx.d).await?.install(a.bool("force")?, a.bool("widevine")?).await.map_err(browser_err)?;
             serde_json::to_value(info).map_err(|e| CallError::runtime(e.to_string()))
         },

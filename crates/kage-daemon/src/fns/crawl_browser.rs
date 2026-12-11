@@ -170,6 +170,9 @@ struct Shared {
     last_change: Option<Instant>,
     /// Pool slots of paced requests until they finish, by `session \u{1f} networkId`.
     permits: HashMap<String, crate::pools::Permit>,
+    /// Detached CDP session IDs; prevents a racing `paused()` task from leaking a permit after
+    /// `Target.detachedFromTarget` already ran `forget_session`.
+    detached_sessions: HashSet<String>,
     /// A send was refused for the request budget.
     budget_out: bool,
 }
@@ -177,6 +180,7 @@ struct Shared {
 impl Shared {
     /// Drops what a detached session left in flight.
     fn forget_session(&mut self, sid: &str) {
+        self.detached_sessions.insert(sid.to_owned());
         let prefix = format!("{sid}\u{1f}");
         self.inflight.retain(|k| !k.starts_with(&prefix));
         self.permits.retain(|k, _| !k.starts_with(&prefix));
@@ -217,7 +221,7 @@ impl CrawlPage {
         let run = start(cx, profile, None, false, false).await?;
         let ctx = BrowserCtx::open(&run).await?;
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let targets = Arc::new(Mutex::new(Targets::new(&ctx.target)));
+        let targets = Arc::new(Mutex::new(Targets::new(&ctx.target, &ctx.context)));
         let guard = spawn_guard(cx, &run, &ctx, allowed, rps, persona, &shared, &targets);
         let res = match intercept(&run, &ctx.sid).await {
             Ok(()) => intercept_browser(&run, &targets).await,
@@ -380,7 +384,8 @@ impl CrawlPage {
     }
 }
 
-const PACED: &[&str] = &["Document", "XHR", "Fetch", "EventSource"];
+// EventSource (SSE) stays open indefinitely; exclude it from PACED so it cannot starve pools.
+const PACED: &[&str] = &["Document", "XHR", "Fetch"];
 
 /// Every request pauses at the request stage.
 fn fetch_patterns() -> Value {
@@ -402,12 +407,35 @@ pub(super) async fn intercept(run: &Running, sid: &str) -> Result<(), kage_brows
     .map(drop)
 }
 
-/// Guards using browser-level auto-attach, per running browser: the last one turns it off.
-static BROWSER_GUARDS: LazyLock<std::sync::Mutex<HashMap<usize, usize>>> =
+/// Active guarded browserContextIds per running browser: the last guard turns off auto-attach,
+/// and other listeners (`spawn_bridge`, sibling guards) never release a target belonging to a
+/// guarded context before its own guard installs `Fetch.enable`.
+static BROWSER_GUARDS: LazyLock<std::sync::Mutex<HashMap<usize, HashSet<String>>>> =
     LazyLock::new(Default::default);
 
 fn browser_key(run: &Running) -> usize {
     std::ptr::from_ref(run) as usize
+}
+
+/// Whether `browser_context_id` currently has an active egress/crawl guard on `run`.
+pub(super) fn is_guarded_context(run: &Running, browser_context_id: &str) -> bool {
+    if browser_context_id.is_empty() {
+        return false;
+    }
+    BROWSER_GUARDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&browser_key(run))
+        .is_some_and(|set| set.contains(browser_context_id))
+}
+
+/// Purges any guard state for an exited browser so a reused allocation address cannot look
+/// guarded.
+pub(super) fn forget_browser(run: &Running) {
+    BROWSER_GUARDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&browser_key(run));
 }
 
 /// Also attaches the browser's new top-level targets (popups, service and shared workers),
@@ -416,12 +444,16 @@ pub(super) async fn intercept_browser(
     run: &Running,
     targets: &Mutex<Targets>,
 ) -> Result<(), kage_browser::Error> {
-    if !std::mem::replace(&mut lock(targets).guarding, true) {
-        *BROWSER_GUARDS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(browser_key(run))
-            .or_default() += 1;
+    {
+        let mut t = lock(targets);
+        if !std::mem::replace(&mut t.guarding, true) {
+            BROWSER_GUARDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(browser_key(run))
+                .or_default()
+                .insert(t.context.clone());
+        }
     }
     run.call(None, "Target.setDiscoverTargets", json!({"discover": true}))
         .await?;
@@ -437,21 +469,26 @@ pub(super) async fn intercept_browser(
 /// Undoes [`intercept_browser`]: detaches what the guard attached there, and stops attaching
 /// once no other guard of the browser needs it.
 pub(super) async fn release_browser(run: &Running, targets: &Mutex<Targets>) {
-    if !std::mem::take(&mut lock(targets).guarding) {
-        return;
-    }
+    let ctx_id = {
+        let mut t = lock(targets);
+        if !std::mem::take(&mut t.guarding) {
+            return;
+        }
+        t.context.clone()
+    };
     let last = {
         let mut g = BROWSER_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
         let key = browser_key(run);
-        match g.get_mut(&key) {
-            Some(n) if *n > 1 => {
-                *n -= 1;
-                false
-            }
-            _ => {
+        if let Some(set) = g.get_mut(&key) {
+            set.remove(&ctx_id);
+            if set.is_empty() {
                 g.remove(&key);
                 true
+            } else {
+                false
             }
+        } else {
+            true
         }
     };
     if last {
@@ -475,6 +512,8 @@ pub(super) async fn release_browser(run: &Running, targets: &Mutex<Targets>) {
 pub(super) struct Targets {
     /// Target ids already intercepted (the page first): duplicates and openers.
     seen: HashSet<String>,
+    /// The isolated `browserContextId` owned by this guard (catches `rel=noopener` popups).
+    context: String,
     /// Sessions attached at the browser level, detached on release.
     browser: Vec<String>,
     /// This guard counts in [`BROWSER_GUARDS`].
@@ -482,9 +521,10 @@ pub(super) struct Targets {
 }
 
 impl Targets {
-    pub(super) fn new(page: &str) -> Self {
+    pub(super) fn new(page: &str, context: &str) -> Self {
         Self {
             seen: HashSet::from([page.to_owned()]),
+            context: context.to_owned(),
             browser: Vec::new(),
             guarding: false,
         }
@@ -524,11 +564,16 @@ pub(super) fn track_target(
             let Some(child) = e.params["sessionId"].as_str().map(str::to_owned) else {
                 return true;
             };
+            let target_ctx = info["browserContextId"].as_str().unwrap_or_default();
             let ours = {
                 let mut t = lock(targets);
+                let in_ctx = !t.context.is_empty() && target_ctx == t.context;
                 let related = !from_browser
+                    || in_ctx
                     || match info["type"].as_str() {
-                        Some("service_worker" | "shared_worker" | "worker") => true,
+                        Some("service_worker" | "shared_worker" | "worker") => {
+                            target_ctx.is_empty() || in_ctx
+                        }
                         _ => info["openerId"]
                             .as_str()
                             .is_some_and(|o| t.seen.contains(o)),
@@ -555,9 +600,11 @@ pub(super) fn track_target(
                         .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
                         .await;
                 });
-            } else if e.params["waitingForDebugger"].as_bool() == Some(true) {
-                // Not ours: an auto-attach paused it, so let it run. It may be another job's
-                // or an explicit attach (browser.login, record): never detached from here.
+            } else if e.params["waitingForDebugger"].as_bool() == Some(true)
+                && !is_guarded_context(&run, target_ctx)
+            {
+                // Not ours and not owned by another active guard: release it so unguarded tabs
+                // do not hang while browser-level auto-attach is active.
                 tokio::spawn(async move {
                     let _ = run
                         .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
@@ -754,9 +801,9 @@ async fn paused(
                 .await;
         }
     };
-    let pass = |headers: Option<Vec<(String, String)>>| {
+    let pass = |headers: Option<Vec<(String, String)>>, net_key: Option<String>| {
         let run = Arc::clone(&run);
-        let (sid, id) = (sid.clone(), id.clone());
+        let (sid, id, shared) = (sid.clone(), id.clone(), Arc::clone(&shared));
         async move {
             let mut params = json!({"requestId": id});
             if let Some(h) = headers {
@@ -765,7 +812,14 @@ async fn paused(
                     .map(|(name, value)| json!({"name": name, "value": value}))
                     .collect();
             }
-            let _ = run.call(Some(&sid), "Fetch.continueRequest", params).await;
+            if run
+                .call(Some(&sid), "Fetch.continueRequest", params)
+                .await
+                .is_err()
+                && let Some(k) = net_key
+            {
+                lock(&shared).permits.remove(&k);
+            }
         }
     };
     let enforced = crate::egress::EgressGate::for_session(&cx).is_some();
@@ -773,13 +827,13 @@ async fn paused(
         if enforced {
             return fail(format!("{raw_url}: not a URL")).await;
         }
-        return pass(None).await;
+        return pass(None, None).await;
     };
     if !matches!(url.scheme(), "http" | "https") {
         if enforced {
             return fail(format!("{url}: scheme {} is not allowed", url.scheme())).await;
         }
-        return pass(None).await;
+        return pass(None, None).await;
     }
     if enforced && let Err(e) = crate::egress::check(&cx, url.as_str()).await {
         return fail(e.message).await;
@@ -789,7 +843,7 @@ async fn paused(
         return fail(format!("{url} is outside the crawl's scope")).await;
     }
     if !(allowed(&url) && PACED.contains(&kind)) {
-        return pass(None).await;
+        return pass(None, None).await;
     }
     if let Some(j) = &cx.job
         && let Err(e) = j.gate().await
@@ -813,6 +867,9 @@ async fn paused(
     if let Some(k) = &net_key {
         lock(&shared).permits.remove(k);
     }
+    // Pace before taking the pool slot so pacer waits do not hold a concurrency permit.
+    let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
+    cx.d.pacer.acquire(&host, rps).await;
     let permit = match cx.d.pools.get(pool_name) {
         Ok(pool) => match pool.acquire(&host, cx.job.as_deref()).await {
             Ok(permit) => permit,
@@ -820,18 +877,21 @@ async fn paused(
         },
         Err(e) => return fail(e.message).await,
     };
-    // Without a network id, held until the request is let go below.
+    // Without a network id, held until the request is let go below. If the session detached
+    // while we were acquiring the permit, drop it immediately instead of leaking it.
     let _held = match &net_key {
         Some(k) => {
-            lock(&shared).permits.insert(k.clone(), permit);
+            let mut s = lock(&shared);
+            if s.detached_sessions.contains(&sid) {
+                return;
+            }
+            s.permits.insert(k.clone(), permit);
             None
         }
         None => Some(permit),
     };
-    let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
-    cx.d.pacer.acquire(&host, rps).await;
     let Some(key) = persona else {
-        return pass(None).await;
+        return pass(None, net_key).await;
     };
     let mut headers: Vec<(String, String)> = p["request"]["headers"]
         .as_object()
@@ -845,9 +905,9 @@ async fn paused(
         .sessions()
         .apply_headers(&key, &url, &mut headers)
     {
-        pass(Some(headers)).await;
+        pass(Some(headers), net_key).await;
     } else {
-        pass(None).await;
+        pass(None, net_key).await;
     }
 }
 

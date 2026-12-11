@@ -77,7 +77,7 @@ impl Draft {
             body: s("body"),
             parent: s("parent"),
             raw: v.get("raw").and_then(Value::as_str).map(str::to_owned),
-            recorded: false,
+            recorded: v.get("recorded").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 
@@ -357,10 +357,14 @@ pub(crate) fn budget_links(
     Ok(live)
 }
 
-/// Records `s`'s budget links now (at open, or when its cap changes), so its ancestors' caps
-/// apply even if they close before it sends.
+/// Records `s`'s budget links now (at open/startup), never clearing an already-recorded cap.
 pub(crate) fn budget_record(d: &Daemon, s: &Session) -> Result<(), CallError> {
     d.state.budget_link(&budget_links(d, s)?)
+}
+
+/// Applies an explicit `session.set budget.requests=...` edit for live session `s`.
+pub(crate) fn budget_set_cap(d: &Daemon, s: &Session) -> Result<(), CallError> {
+    d.state.budget_set_cap(&budget_links(d, s)?)
 }
 
 /// Checks and counts the request budget (`budget.requests`) of the session and of every
@@ -441,14 +445,19 @@ pub(crate) async fn send_draft(
         raw_verbatim,
     } = o;
     let rps = rps.or(cx.rps);
-    let mut texts: Vec<&str> = vec![&d.url, &d.body];
-    texts.extend(d.headers.iter().map(|(_, v)| v.as_str()));
-    if let Some(r) = &d.raw
-        && !raw_verbatim
-    {
-        texts.push(r);
-    }
-    let probes = oast_probes(cx, &texts).await?;
+    // When `raw_verbatim` is set (e.g. `scan.probe`), `d.raw` is already expanded and sent
+    // verbatim; recorded `d.url`/`d.body`/`d.headers` are not sent, so do not create orphan
+    // OAST probes or expand target-written placeholders in them.
+    let probes = if raw_verbatim {
+        Probes::default()
+    } else {
+        let mut texts: Vec<&str> = vec![&d.url, &d.body];
+        texts.extend(d.headers.iter().map(|(_, v)| v.as_str()));
+        if let Some(r) = &d.raw {
+            texts.push(r);
+        }
+        oast_probes(cx, &texts).await?
+    };
     let cx2 = cx.clone();
     let probes2 = probes.clone();
     let (req, secrets) = tokio::task::spawn_blocking(move || -> Result<_, CallError> {
@@ -463,15 +472,25 @@ pub(crate) async fn send_draft(
             secrets.extend(e.secrets);
             Ok(e.text)
         };
-        let url = ex(&d.url)?;
-        let body = ex(&d.body)?;
-        let mut headers = Vec::with_capacity(d.headers.len());
-        for (k, v) in &d.headers {
-            headers.push(ReplayHeader {
-                name: k.clone(),
-                value: ex(v)?,
-            });
-        }
+        let (url, body, headers) = if raw_verbatim {
+            let headers = d
+                .headers
+                .into_iter()
+                .map(|(name, value)| ReplayHeader { name, value })
+                .collect();
+            (d.url, d.body, headers)
+        } else {
+            let url = ex(&d.url)?;
+            let body = ex(&d.body)?;
+            let mut headers = Vec::with_capacity(d.headers.len());
+            for (k, v) in &d.headers {
+                headers.push(ReplayHeader {
+                    name: k.clone(),
+                    value: ex(v)?,
+                });
+            }
+            (url, body, headers)
+        };
         let raw = match &d.raw {
             Some(r) if raw_verbatim => Some(r.clone().into_bytes()),
             Some(r) => Some(
@@ -570,15 +589,15 @@ pub(crate) async fn send_draft(
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
         .unwrap_or_default();
-    // The pool (shared concurrency, spacing, 429/503 back-off), then the per-host pace.
-    let pool =
-        cx.d.pools
-            .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
-    let _permit = pool.acquire(&host, cx.job.as_deref()).await?;
+    // Pace before taking a pool concurrency permit so pacer sleeps never hold a pool slot.
     if !host.is_empty() {
         let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
         cx.d.pacer.acquire(&host, rps).await;
     }
+    let pool =
+        cx.d.pools
+            .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
+    let _permit = pool.acquire(&host, cx.job.as_deref()).await?;
     let deadline = tokio::time::Instant::now() + timeout;
     let res =
         cx.d.traffic
@@ -664,17 +683,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let (desc, _) = cx.d.registry().handler("http.send")?;
             desc.check_args(&v)?;
             let a = Args::new("http.send", &v);
-            let draft = {
+            let d = {
                 let cx2 = cx.clone();
                 let v2 = v.clone();
-                blocking(cx2, move |cx| {
+                tokio::task::spawn_blocking(move || {
                     let a = Args::new("http.send", &v2);
-                    let d = build_draft(&cx, &a)?;
-                    Ok(json!({"method": d.method, "url": d.url, "headers": d.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(), "body": d.body, "parent": d.parent, "raw": d.raw}))
+                    build_draft(&cx2, &a)
                 })
-                .await?
+                .await
+                .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))??
             };
-            let d = Draft::from_json(&draft);
             let parent = d.parent.clone();
             let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
             let (res, probes, url) = send_draft(&cx, d, SendOpts { persona: a.str("persona"), mode: mode_of(&a)?, http: http_of(&a)?, hooks: a.bool("hooks")?, origin: String::new(), timeout, rps: None, after_persona: None, raw_verbatim: false }).await?;

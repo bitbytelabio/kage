@@ -344,12 +344,14 @@ pub(crate) async fn run_login(
             }
         }
     }
+    super::http::spend(cx, 1)?;
     let run = start(cx, &login.profile, None, false, false).await?;
     let ctx = BrowserCtx::open(&run).await?;
     // With egress enforced every request the login makes (form posts, redirects, scripts,
     // workers) is checked, not only the goto URLs.
     let targets = Arc::new(std::sync::Mutex::new(super::crawl_browser::Targets::new(
         &ctx.target,
+        &ctx.context,
     )));
     let guard = if crate::egress::EgressGate::for_session(cx).is_some() {
         let g = spawn_egress_guard(cx, &run, &ctx.sid, &targets);
@@ -621,6 +623,9 @@ const RECORDER_JS: &str = r#"(() => {
   }, true);
 })()"#;
 
+/// Matches `BrowserLogin::validate`'s maximum recorded step count.
+const MAX_RECORDED_STEPS: usize = 200;
+
 /// A recording in progress.
 pub(crate) struct Recording {
     ctx: BrowserCtx,
@@ -628,6 +633,8 @@ pub(crate) struct Recording {
     last_url: Arc<Mutex<String>>,
     account: String,
     task: JoinHandle<()>,
+    guard: Option<JoinHandle<()>>,
+    targets: Option<Arc<Mutex<super::crawl_browser::Targets>>>,
 }
 
 /// The CDP session of `profile`'s recording.
@@ -744,6 +751,7 @@ fn spawn_recorder(
     tokio::spawn(async move {
         let mut acted = false;
         let mut n_secret = 0u32;
+        let mut warned_cap = false;
         loop {
             let e = match events.recv().await {
                 Ok(e) => e,
@@ -755,6 +763,15 @@ fn spawn_recorder(
             }
             match e.method.as_str() {
                 "Runtime.bindingCalled" if e.params["name"] == "__kageRec" => {
+                    if lock(&steps).len() >= MAX_RECORDED_STEPS {
+                        if !warned_cap {
+                            warned_cap = true;
+                            tracing::warn!(
+                                "[kaged] browser recording reached {MAX_RECORDED_STEPS}-step cap; ignoring further actions"
+                            );
+                        }
+                        continue;
+                    }
                     let Ok(p) =
                         serde_json::from_str::<Value>(e.params["payload"].as_str().unwrap_or(""))
                     else {
@@ -771,7 +788,10 @@ fn spawn_recorder(
                         Ok(Ok((Some(step), n))) => {
                             n_secret = n;
                             acted = true;
-                            lock(&steps).push(step);
+                            let mut st = lock(&steps);
+                            if st.len() < MAX_RECORDED_STEPS {
+                                st.push(step);
+                            }
                         }
                         Ok(Ok((None, _))) => {}
                         Ok(Err(err)) => {
@@ -789,10 +809,13 @@ fn spawn_recorder(
                         let path = url::Url::parse(&url)
                             .map(|u| u.path().to_owned())
                             .unwrap_or_else(|_| url.clone());
-                        lock(&steps).push(BrowserStep::WaitUrl {
-                            contains: path,
-                            timeout_ms: STEP_WAIT.as_millis().try_into().unwrap_or(15_000),
-                        });
+                        let mut st = lock(&steps);
+                        if st.len() < MAX_RECORDED_STEPS {
+                            st.push(BrowserStep::WaitUrl {
+                                contains: path,
+                                timeout_ms: STEP_WAIT.as_millis().try_into().unwrap_or(15_000),
+                            });
+                        }
                         acted = false;
                     }
                     *lock(&last_url) = url;
@@ -803,14 +826,36 @@ fn spawn_recorder(
     })
 }
 
-/// Ends `profile`'s recording: the task, then the context.
-async fn end_recording(cx: &Cx, profile: &str) -> Option<Recording> {
-    let rec = lock(&cx.d.recordings).remove(profile)?;
+/// Drops a profile's recording when its browser exits unexpectedly so `record_start` never
+/// deadlocks on a stale map entry.
+pub(super) fn clear_recording(d: &Daemon, profile: &str) {
+    if let Some(rec) = lock(&d.recordings).remove(profile) {
+        rec.task.abort();
+        if let Some(g) = rec.guard {
+            g.abort();
+        }
+    }
+}
+
+/// Ends `profile`'s recording using `d`: aborts tasks, releases any egress guard, closes ctx.
+pub(super) async fn end_recording_daemon(d: &Daemon, profile: &str) -> Option<Recording> {
+    let rec = lock(&d.recordings).remove(profile)?;
     rec.task.abort();
-    if let Some(run) = super::browser::running(&cx.d, profile) {
+    if let Some(g) = &rec.guard {
+        g.abort();
+    }
+    if let Some(run) = super::browser::running(d, profile) {
+        if let Some(targets) = &rec.targets {
+            super::crawl_browser::release_browser(&run, targets).await;
+        }
         rec.ctx.close(&run).await;
     }
     Some(rec)
+}
+
+/// Ends `profile`'s recording: the task, then the context.
+async fn end_recording(cx: &Cx, profile: &str) -> Option<Recording> {
+    end_recording_daemon(&cx.d, profile).await
 }
 
 pub(super) fn register(r: &mut Registry<Cx>) {
@@ -829,6 +874,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let name = a.req_str("name")?;
             let url = a.req_str("url")?;
             crate::egress::check(&cx, &url).await?;
+            super::http::spend(&cx, 1)?;
             if lock(&cx.d.recordings).contains_key(&name) {
                 return Err(CallError::usage(format!("profile {name} is already recording"))
                     .with_hint(format!("kage browser record_stop {name}")));
@@ -844,11 +890,37 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let headed = a.get("headed").is_none_or(Value::is_null) || a.bool("headed")?;
             let run = start(&cx, &name, Some(headed), false, false).await?;
             let ctx = BrowserCtx::open(&run).await?;
+            let (guard, targets) = if crate::egress::EgressGate::for_session(&cx).is_some() {
+                let targets = Arc::new(Mutex::new(super::crawl_browser::Targets::new(
+                    &ctx.target,
+                    &ctx.context,
+                )));
+                let g = spawn_egress_guard(&cx, &run, &ctx.sid, &targets);
+                let ok = match super::crawl_browser::intercept(&run, &ctx.sid).await {
+                    Ok(()) => super::crawl_browser::intercept_browser(&run, &targets).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = ok {
+                    g.abort();
+                    super::crawl_browser::release_browser(&run, &targets).await;
+                    ctx.close(&run).await;
+                    return Err(browser_err(e));
+                }
+                (Some(g), Some(targets))
+            } else {
+                (None, None)
+            };
             let setup = async {
                 run.call(Some(&ctx.sid), "Runtime.addBinding", json!({"name": "__kageRec", "executionContextName": RECORDER_WORLD})).await?;
                 run.call(Some(&ctx.sid), "Page.addScriptToEvaluateOnNewDocument", json!({"source": RECORDER_JS, "worldName": RECORDER_WORLD})).await
             };
             if let Err(e) = setup.await {
+                if let Some(g) = guard {
+                    g.abort();
+                }
+                if let Some(t) = &targets {
+                    super::crawl_browser::release_browser(&run, t).await;
+                }
                 ctx.close(&run).await;
                 return Err(browser_err(e));
             }
@@ -861,11 +933,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let sid = ctx.sid.clone();
             let raced = lock(&cx.d.recordings).insert(
                 name.clone(),
-                Recording { ctx, steps, last_url, account, task },
+                Recording { ctx, steps, last_url, account, task, guard, targets },
             );
             // A concurrent record_start of the same profile lost: end its recording.
             if let Some(old) = raced {
                 old.task.abort();
+                if let Some(g) = old.guard {
+                    g.abort();
+                }
+                if let Some(t) = &old.targets {
+                    super::crawl_browser::release_browser(&run, t).await;
+                }
                 old.ctx.close(&run).await;
             }
             if let Err(e) = run.goto_session(&sid, &url, Duration::from_secs(30)).await {
@@ -909,16 +987,25 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("browser.record_stop", &v);
             let name = a.req_str("name")?;
-            let rec = end_recording(&cx, &name)
-                .await
-                .ok_or_else(|| CallError::not_found(format!("profile {name} is not recording")))?;
-            let last = lock(&rec.last_url).clone();
+            // Validate before tearing down the recording so a bad `success_url` or argument
+            // never destroys a live recording.
+            let (last, steps, account) = {
+                let m = lock(&cx.d.recordings);
+                let rec = m.get(&name).ok_or_else(|| {
+                    CallError::not_found(format!("profile {name} is not recording"))
+                })?;
+                (
+                    lock(&rec.last_url).clone(),
+                    lock(&rec.steps).clone(),
+                    rec.account.clone(),
+                )
+            };
             let success_url = a.str("success_url").unwrap_or_else(|| {
                 url::Url::parse(&last).map(|u| u.path().to_owned()).unwrap_or_default()
             });
             let login = BrowserLogin {
                 profile: name.clone(),
-                steps: lock(&rec.steps).clone(),
+                steps,
                 success_url,
                 success_selector: a.str("success_selector").unwrap_or_default(),
                 ..BrowserLogin::default()
@@ -927,9 +1014,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let persona = a.str("persona");
             if let Some(key) = &persona {
                 super::persona::set_browser_login(&cx.d, key, login.clone())?;
-                if !rec.account.is_empty() {
+                if !account.is_empty() {
                     let vault = Arc::clone(&cx.d.vault);
-                    let (acct, k2) = (rec.account.clone(), key.clone());
+                    let (acct, k2) = (account.clone(), key.clone());
                     tokio::task::spawn_blocking(move || {
                         vault.account_set(&acct, &kage_vault::AccountPatch { persona: Some(k2), ..kage_vault::AccountPatch::default() })
                     })
@@ -938,6 +1025,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .map_err(super::vault::vault_err)?;
                 }
             }
+            let _ = end_recording(&cx, &name).await;
             cx.d.events.emit(
                 "browser-record",
                 &cx.s.id,

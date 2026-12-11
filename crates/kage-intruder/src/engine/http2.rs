@@ -114,10 +114,13 @@ impl H2Conn {
             (frame::SETTINGS_INITIAL_WINDOW_SIZE, OUR_WINDOW),
         ]));
         hello.extend(frame::window_update(0, OUR_WINDOW - DEFAULT_WINDOW as u32));
-        wr.write_all(&hello)
-            .await
-            .map_err(|e| format!("write: {e}"))?;
-        wr.flush().await.map_err(|e| format!("write: {e}"))?;
+        tokio::time::timeout(core.cfg.timeout, async {
+            wr.write_all(&hello).await?;
+            wr.flush().await
+        })
+        .await
+        .map_err(|_| "write preface: timed out".to_owned())?
+        .map_err(|e| format!("write: {e}"))?;
         let shared = Arc::new(ConnShared {
             core: Arc::clone(core),
             conn_id,

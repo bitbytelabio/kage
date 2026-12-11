@@ -140,13 +140,18 @@ pub async fn fingerprinted_h2_send(
         .map_err(|f| f.err);
     let result = async {
         let (parts, mut body) = resp?.into_parts();
+        let wire_cap = if parts.headers.contains_key(http::header::CONTENT_ENCODING) {
+            max_response.saturating_mul(4)
+        } else {
+            max_response
+        };
         let mut data = Vec::new();
         let mut truncated = false;
         while let Some(frame) = body.frame().await {
             let Ok(chunk) = frame?.into_data() else {
                 continue;
             };
-            let room = max_response.saturating_sub(data.len());
+            let room = wire_cap.saturating_sub(data.len());
             if chunk.len() > room {
                 data.extend_from_slice(&chunk[..room]);
                 truncated = true;
@@ -248,6 +253,11 @@ pub async fn fingerprinted_h3_send(
             .await
             .map_err(|e| crate::ProxyError::UpstreamDial(format!("http/3: {e}")))?;
         let (parts, mut body) = resp.into_parts();
+        let wire_cap = if parts.headers.contains_key(http::header::CONTENT_ENCODING) {
+            max_response.saturating_mul(4)
+        } else {
+            max_response
+        };
         let mut data = Vec::new();
         let mut truncated = false;
         while let Some(frame) = body.frame().await {
@@ -255,7 +265,7 @@ pub async fn fingerprinted_h3_send(
             let Ok(chunk) = frame.into_data() else {
                 continue;
             };
-            let room = max_response.saturating_sub(data.len());
+            let room = wire_cap.saturating_sub(data.len());
             if chunk.len() > room {
                 data.extend_from_slice(&chunk[..room]);
                 truncated = true;

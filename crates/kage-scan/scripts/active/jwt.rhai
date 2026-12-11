@@ -68,7 +68,7 @@ fn check(ex) {
             continue;
         }
         // A dictionary HMAC key signs the token's signing input to the same signature.
-        let alg = "" + d.header.alg;
+        let alg = if "alg" in d.header { "" + d.header.alg } else { "" };
         let digest = "";
         if alg == "HS256" { digest = "sha256"; } else if alg == "HS384" { digest = "sha384"; } else if alg == "HS512" { digest = "sha512"; }
         if digest != "" {
@@ -88,8 +88,9 @@ fn check(ex) {
         }
         let parts = loc.tok.split(".");
         let forged = parts[0] + "." + parts[1] + "." + base64url_encode(random_bytes(32));
-        if accepted(base, send_tok(ex, loc, forged)) {
-            found.push(kg_req_issue("jwt-signature-not-verified", "JWT signature not verified", "high", "firm", base,
+        let r_forged = send_tok(ex, loc, forged);
+        if accepted(base, r_forged) {
+            found.push(kg_req_issue("jwt-signature-not-verified", "JWT signature not verified", "high", "firm", r_forged,
                 "a random signature kept the " + loc.where + " token accepted",
                 "The server accepted the token with a random signature, so it decodes the token without verifying it: any user can be impersonated.",
                 "347", remediation()));
@@ -108,8 +109,9 @@ fn check(ex) {
             if !ok2 {
                 continue;
             }
-            if accepted(base, send_tok(ex, loc, tok2)) {
-                found.push(kg_req_issue("jwt-none-alg", "JWT accepted with alg=none", "high", "firm", base,
+            let r_none = send_tok(ex, loc, tok2);
+            if accepted(base, r_none) {
+                found.push(kg_req_issue("jwt-none-alg", "JWT accepted with alg=none", "high", "firm", r_none,
                     "a token with alg=" + a + " kept the " + loc.where + " token accepted",
                     "The server accepted an unsigned token whose header says alg=none, so tokens need no secret to forge.",
                     "347", remediation()));

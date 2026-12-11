@@ -506,17 +506,25 @@ impl EngineCore {
         }
     }
 
+    /// Waits while the run is paused; returns `false` if cancelled while waiting.
+    async fn wait_unpaused(&self) -> bool {
+        if let Some(p) = &self.pause {
+            let mut p = p.clone();
+            tokio::select! {
+                // A dropped sender cannot pause any more: go on.
+                _ = p.wait_for(|paused| !*paused) => {}
+                () = self.cancel.cancelled() => return false,
+            }
+        }
+        !self.cancel.is_cancelled()
+    }
+
     /// The next job to send, once the run is not paused and (with shared slots) a slot is
     /// free; `None` when cancelled. Cancel-safe: dropping it can only drop a slot, never a job.
     pub(crate) async fn next_job(&self) -> Option<Job> {
         loop {
-            if let Some(p) = &self.pause {
-                let mut p = p.clone();
-                tokio::select! {
-                    // A dropped sender cannot pause any more: go on.
-                    _ = p.wait_for(|paused| !*paused) => {}
-                    () = self.cancel.cancelled() => return None,
-                }
+            if !self.wait_unpaused().await {
+                return None;
             }
             let Some(slots) = &self.slots else {
                 return self.queue.next_job(&self.cancel).await;
@@ -525,7 +533,7 @@ impl EngineCore {
                 return None;
             }
             let slot = tokio::select! {
-                s = slots.acquire() => s,
+                s = slots.acquire(&self.cfg.endpoint.host) => s,
                 () = self.cancel.cancelled() => return None,
             };
             let slot = match slot {
@@ -543,13 +551,73 @@ impl EngineCore {
         }
     }
 
+    /// Acquires one shared send slot per job in a single-packet batch (waiting out pause and
+    /// host back-off first), so gated H2/H3 bursts respect resource pool concurrency without
+    /// deadlocking across concurrent batches. Returns `false` if cancelled/errored.
+    pub(crate) async fn acquire_batch_slots(self: &Arc<Self>, jobs: &mut Vec<Job>) -> bool {
+        if !self.wait_unpaused().await {
+            return false;
+        }
+        let Some(slots) = &self.slots else {
+            return true;
+        };
+        if jobs.is_empty() {
+            return true;
+        }
+        let cap = slots.capacity().max(1);
+        if jobs.len() > cap {
+            let err = format!("gate exceeds pool max_concurrent ({cap})");
+            for job in jobs.split_off(cap) {
+                self.fail_permanently(job, err.clone());
+            }
+        }
+        let need = jobs.len();
+        loop {
+            if !self.wait_unpaused().await {
+                return false;
+            }
+            let first = tokio::select! {
+                s = slots.acquire(&self.cfg.endpoint.host) => s,
+                () = self.cancel.cancelled() => return false,
+            };
+            let first = match first {
+                Ok(s) => s,
+                Err(e) => {
+                    self.cancel(&format!("Pool: {e}"));
+                    return false;
+                }
+            };
+            let mut got = Vec::with_capacity(need);
+            got.push(first);
+            while got.len() < need {
+                match slots.try_acquire_burst() {
+                    Some(s) => got.push(s),
+                    None => break,
+                }
+            }
+            if got.len() == need {
+                for (job, slot) in jobs.iter_mut().zip(got) {
+                    job.slot = Some(slot);
+                }
+                return true;
+            }
+            // Another concurrent job holds some permits: drop ours and retry shortly so two
+            // concurrent batches cannot deadlock each other.
+            drop(got);
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(15)) => {}
+                () = self.cancel.cancelled() => return false,
+            }
+        }
+    }
+
     /// Another queued job for a pipelined batch; with shared slots only while one is free now
-    /// (attached to the job).
+    /// and the host is not backed off (attached to the job).
     pub(crate) fn try_next_slotted(&self) -> Option<Job> {
         let Some(slots) = &self.slots else {
             return self.queue.try_next();
         };
-        let slot = slots.try_acquire()?;
+        let slot = slots.try_acquire(&self.cfg.endpoint.host)?;
         let mut job = self.queue.try_next()?;
         job.slot = Some(slot);
         Some(job)

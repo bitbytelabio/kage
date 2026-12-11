@@ -97,7 +97,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 }
             }
             if key == "budget.requests" {
-                super::http::budget_record(&cx.d, &cx.s)?;
+                super::http::budget_set_cap(&cx.d, &cx.s)?;
             }
             cx.d.sessions.save();
             Ok(info(&cx))

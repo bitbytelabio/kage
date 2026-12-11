@@ -405,18 +405,35 @@ fn id_arg(a: &Args<'_>) -> Result<i64, CallError> {
 }
 
 /// A recorded exchange as rewrite input: the request as sent and the response as received.
+/// Credential headers are redacted and vault values masked unless `reveal` (or running inside a
+/// normal `exec` session without `vault.reveal=never`).
 fn input_of(
     cx: &Cx,
     raw: &str,
+    reveal: bool,
 ) -> Result<(kage_rewrite::Request, kage_rewrite::Response), CallError> {
     let h = Handle::id_of(raw, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
     let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
+    let redact = !reveal && (!cx.exec || cx.s.reveal_never());
+    let mask_pairs = (redact && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+    let mask_str = |s: String| -> String {
+        match &mask_pairs {
+            Some(pairs) if !pairs.is_empty() => crate::daemon::mask_text(&s, pairs),
+            _ => s,
+        }
+    };
     let header = |head: &str| {
+        let head = if redact {
+            kage_view::redact_head(head)
+        } else {
+            head.to_owned()
+        };
         let mut m = kage_rewrite::Header::new();
         for (k, v) in head.lines().skip(1).filter_map(|l| l.split_once(':')) {
+            let val = mask_str(v.trim().to_owned());
             m.entry(canonical_key(k.trim()))
                 .or_default()
-                .push(v.trim().as_bytes().to_vec());
+                .push(val.into_bytes());
         }
         m
     };
@@ -425,14 +442,22 @@ fn input_of(
             Ok(b) if (b.data.len() as u64) < b.total => Err(CallError::usage(
                 "rewrite.test: body over 4 MiB; test against a smaller exchange",
             )),
-            Ok(b) => Ok(b.data),
+            Ok(b) => {
+                if let Some(pairs) = &mask_pairs
+                    && !pairs.is_empty()
+                    && let Ok(text) = std::str::from_utf8(&b.data)
+                {
+                    return Ok(crate::daemon::mask_text(text, pairs).into_bytes());
+                }
+                Ok(b.data)
+            }
             Err(_) => Ok(Vec::new()),
         }
     };
-    let url = parts
-        .meta
-        .url
+    let raw_url = mask_str(parts.meta.url.clone());
+    let url = raw_url
         .parse::<http::Uri>()
+        .or_else(|_| parts.meta.url.parse::<http::Uri>())
         .map_err(|e| CallError::runtime(format!("stored url: {e}")))?;
     Ok((
         kage_rewrite::Request {
@@ -631,11 +656,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     ]);
     let add_opts: &'static [(&'static str, &'static str, &'static str)] =
         Box::leak(add_opts.into_boxed_slice());
-    let mut test_opts = vec![(
-        "id",
-        "int",
-        "stored rule id (else an inline rule from the rewrite.add options)",
-    )];
+    let mut test_opts = vec![
+        (
+            "id",
+            "int",
+            "stored rule id (else an inline rule from the rewrite.add options)",
+        ),
+        (
+            "reveal",
+            "bool",
+            "feed unredacted credential headers and unmasked vault values (audited)",
+        ),
+    ];
     test_opts.extend_from_slice(add_opts);
     let test_opts: &'static [(&'static str, &'static str, &'static str)] =
         Box::leak(test_opts.into_boxed_slice());
@@ -770,7 +802,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 };
                 rule.enabled = true;
                 kage_rewrite::validate(&rule).map_err(|e| CallError::usage(format!("invalid rule: {e}")))?;
-                let (req, resp) = input_of(&cx, &a.req_str("from")?)?;
+                let reveal = a.bool("reveal")?;
+                let from = a.req_str("from")?;
+                if reveal && !cx.exec {
+                    super::vault::audit_reveal(&cx, &format!("rewrite.test/{from}"));
+                }
+                let (req, resp) = input_of(&cx, &from, reveal)?;
                 let set = Set::compile(std::slice::from_ref(&rule), Options { trace_key: trace_key(&cx.d), errors: None });
                 let phase = if rule.phase == PHASE_RESPONSE { PHASE_RESPONSE } else { PHASE_REQUEST };
                 let res = set.apply(phase, Input { request: req.clone(), response: resp.clone(), stream: false, is_binary: None });
@@ -917,7 +954,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("hook.test", Effect::Reads)
-            .doc("Dry-runs one hook (stored --id, or inline --phase/--source) on a recorded exchange: request/response hooks on its request or response, ws_message hooks on --message (or stored message --seq of a WebSocket exchange). Returns what changed and the trace; nothing is sent or stored, so local_rpc throws instead of calling the --hook-rpc helper.")
+            .doc("Dry-runs one hook (stored --id, or inline --phase/--source) on a recorded exchange: request/response hooks on its request or response, ws_message hooks on --message (or stored message --seq of a WebSocket exchange). Credential headers are redacted and vault values masked unless reveal (audited). Returns what changed and the trace; nothing is sent or stored, so local_rpc throws instead of calling the --hook-rpc helper.")
             .arg("from", "string", "exchange id or handle")
             .returns("map")
             .opts(&[
@@ -927,10 +964,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("message", "string", "ws_message: the message text"),
                 ("seq", "int", "ws_message: a stored message of the exchange"),
                 ("from_server", "bool", "ws_message: the message comes from the server"),
-            ]),
+                ("reveal", "bool", "feed unredacted credential headers and unmasked vault values (audited)"),
+            ])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             blocking(cx, move |cx| {
                 let a = Args::new("hook.test", &v);
+                let reveal = a.bool("reveal")?;
                 let def = if a.get("id").is_some() {
                     let mut h = get_hook(&cx.d, id_arg(&a)?)?;
                     h.enabled = true;
@@ -941,18 +981,30 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     hook_from_args(&Args::new("hook.test", &v2), None)?
                 };
                 let key = trace_key(&cx.d);
-                let (req, resp) = input_of(&cx, &a.req_str("from")?)?;
+                let from = a.req_str("from")?;
+                if reveal && !cx.exec {
+                    super::vault::audit_reveal(&cx, &format!("hook.test/{from}"));
+                }
+                let (req, resp) = input_of(&cx, &from, reveal)?;
                 if def.phase == PHASE_WS_MESSAGE {
                     let (body, from_client, binary) = if let Some(seq) = a.i64("seq")? {
-                        let h = Handle::id_of(&a.req_str("from")?, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
+                        let h = Handle::id_of(&from, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
                         let (msgs, _) = cx.d.traffic.stream_messages(&h.id, 0, 200).map_err(proxy_err)?;
                         let m = msgs.into_iter().find(|m| m.seq == seq).ok_or_else(|| CallError::not_found(format!("no message {seq}")))?;
                         let binary = m.encoding == "base64";
-                        let body = if binary {
+                        let mut body = if binary {
                             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, m.payload.as_bytes()).unwrap_or_default()
                         } else {
                             m.payload.into_bytes()
                         };
+                        if !reveal && (!cx.exec || cx.s.reveal_never()) && !cx.s.reveal_always() {
+                            let pairs = cx.d.mask_pairs(&cx.s);
+                            if !pairs.is_empty()
+                                && let Ok(text) = std::str::from_utf8(&body)
+                            {
+                                body = crate::daemon::mask_text(text, &pairs).into_bytes();
+                            }
+                        }
                         (body, m.direction == "c2s", binary)
                     } else {
                         (a.req_str("message")?.into_bytes(), !a.bool("from_server")?, false)

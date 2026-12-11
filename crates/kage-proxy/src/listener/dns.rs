@@ -337,7 +337,11 @@ impl Traffic {
             ),
             None => (504, "TIMEOUT", String::new()),
         };
-        let url = format!("dns://{}/?type={qtype}", name.trim_end_matches('.'));
+        let host = match name.trim_end_matches('.') {
+            "" => ".",
+            h => h,
+        };
+        let url = format!("dns://{host}/?type={qtype}");
         let res = self.record_raw(RawExchange {
             method: "QUERY".to_owned(),
             url,

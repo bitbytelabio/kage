@@ -20,6 +20,9 @@ pub(crate) fn register(engine: &mut Engine) {
     text_to_blob(engine, "octal_decode", octal_decode);
     text_to_blob(engine, "decimal_decode", decimal_decode);
     bytes_to_text(engine, "base32hex_encode", |b| {
+        if data_encoding::BASE32HEX.encode_len(b.len()) > MAX_DATA_BYTES {
+            return Err(too_large());
+        }
         Ok(data_encoding::BASE32HEX.encode(b))
     });
     text_to_blob(engine, "base32hex_decode", |t| {
@@ -37,14 +40,14 @@ pub(crate) fn register(engine: &mut Engine) {
     text_to_blob(engine, "base62_decode", |t| {
         radix_decode(BASE62, t, "base62_decode")
     });
-    bytes_to_text(engine, "base85_encode", |b| Ok(base85_encode(b)));
+    bytes_to_text(engine, "base85_encode", base85_encode);
     text_to_blob(engine, "base85_decode", base85_decode);
-    bytes_to_text(engine, "url_encode_all", |b| Ok(url_encode_all(b)));
-    bytes_to_text(engine, "percent_encode", |b| Ok(percent_encode(b)));
+    bytes_to_text(engine, "url_encode_all", url_encode_all);
+    bytes_to_text(engine, "percent_encode", percent_encode);
     bytes_to_blob(engine, "percent_decode", |b| {
         percent_decode(b, false, "percent_decode")
     });
-    text_to_text(engine, "html_encode", |t| Ok(html_encode(t)));
+    text_to_text(engine, "html_encode", html_encode);
     text_to_text(engine, "html_encode_all", |t| {
         html_encode_all(t, "hex", "html_encode_all")
     });
@@ -56,7 +59,7 @@ pub(crate) fn register(engine: &mut Engine) {
         unicode_escape(t, "\\u", true, "unicode_escape_all")
     });
     text_to_text(engine, "unicode_unescape", |t| Ok(unicode_unescape(t)));
-    text_to_text(engine, "string_escape", |t| Ok(string_escape(t)));
+    text_to_text(engine, "string_escape", string_escape);
     text_to_text(engine, "string_unescape", |t| Ok(string_unescape(t)));
     text_to_text(engine, "punycode_encode", |t| {
         idna::domain_to_ascii(t).map_err(|_| "punycode_encode: invalid domain".into())
@@ -322,9 +325,18 @@ fn radix_decode(alphabet: &[u8], text: &str, func: &str) -> Fallible<Blob> {
     Ok(out)
 }
 
+/// Rhai's `ErrorDataTooLarge` for native encoders whose return values bypass `set_max_string_size`.
+pub(crate) fn too_large() -> Box<EvalAltResult> {
+    EvalAltResult::ErrorDataTooLarge("Length of string".into(), Position::NONE).into()
+}
+
 /// Ascii85 without the `<~ ~>` wrapper; an all-zero group is `z`.
-fn base85_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(4) * 5);
+fn base85_encode(data: &[u8]) -> Fallible<String> {
+    let bound = data.len().div_ceil(4).saturating_mul(5);
+    if bound > MAX_DATA_BYTES {
+        return Err(too_large());
+    }
+    let mut out = String::with_capacity(bound);
     for chunk in data.chunks(4) {
         let mut group = [0u8; 4];
         group[..chunk.len()].copy_from_slice(chunk);
@@ -340,7 +352,7 @@ fn base85_encode(data: &[u8]) -> String {
         }
         out.extend(digits[..=chunk.len()].iter().map(|&d| char::from(b'!' + d)));
     }
-    out
+    Ok(out)
 }
 
 /// Ascii85 with an optional `<~ ~>` wrapper; whitespace ignored.
@@ -390,25 +402,37 @@ fn push_percent(out: &mut String, b: u8) {
     let _ = write!(out, "%{b:02X}");
 }
 
-fn url_encode_all(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len() * 3);
+fn url_encode_all(data: &[u8]) -> Fallible<String> {
+    let bound = data.len().saturating_mul(3);
+    if bound > MAX_DATA_BYTES {
+        return Err(too_large());
+    }
+    let mut out = String::with_capacity(bound);
     for &b in data {
         push_percent(&mut out, b);
     }
-    out
+    Ok(out)
 }
 
 /// RFC 3986: unreserved characters kept, every other byte `%XX`.
-fn percent_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len() * 3);
+fn percent_encode(data: &[u8]) -> Fallible<String> {
+    let mut out = String::with_capacity(data.len().min(MAX_DATA_BYTES));
     for &b in data {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+        let add = if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            1
+        } else {
+            3
+        };
+        if out.len() + add > MAX_DATA_BYTES {
+            return Err(too_large());
+        }
+        if add == 1 {
             out.push(char::from(b));
         } else {
             push_percent(&mut out, b);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Decodes `%XX` escapes, and `+` as a space when `plus_as_space`. A `%` not followed by two
@@ -443,19 +467,27 @@ fn hex_digit(b: u8) -> Option<u8> {
         .and_then(|d| u8::try_from(d).ok())
 }
 
-fn html_encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn html_encode(text: &str) -> Fallible<String> {
+    let mut out = String::with_capacity(text.len().min(MAX_DATA_BYTES));
     for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            c => out.push(c),
+        let piece: Option<&str> = match c {
+            '&' => Some("&amp;"),
+            '<' => Some("&lt;"),
+            '>' => Some("&gt;"),
+            '"' => Some("&quot;"),
+            '\'' => Some("&#x27;"),
+            _ => None,
+        };
+        let add = piece.map_or(c.len_utf8(), str::len);
+        if out.len() + add > MAX_DATA_BYTES {
+            return Err(too_large());
+        }
+        match piece {
+            Some(s) => out.push_str(s),
+            None => out.push(c),
         }
     }
-    out
+    Ok(out)
 }
 
 fn html_encode_all(text: &str, format: &str, func: &str) -> Fallible<String> {
@@ -464,7 +496,7 @@ fn html_encode_all(text: &str, format: &str, func: &str) -> Fallible<String> {
         "dec" => false,
         _ => return Err(format!("{func}: format must be \"hex\" or \"dec\"").into()),
     };
-    let mut out = String::with_capacity(text.len() * 6);
+    let mut out = String::with_capacity(text.len().saturating_mul(6).min(MAX_DATA_BYTES));
     for c in text.chars() {
         // Writing to a String never fails.
         let _ = if hex {
@@ -472,6 +504,9 @@ fn html_encode_all(text: &str, format: &str, func: &str) -> Fallible<String> {
         } else {
             write!(out, "&#{};", u32::from(c))
         };
+        if out.len() > MAX_DATA_BYTES {
+            return Err(too_large());
+        }
     }
     Ok(out)
 }
@@ -486,14 +521,21 @@ fn unicode_escape(text: &str, prefix: &str, all: bool, func: &str) -> Fallible<S
     if prefix != "\\u" && prefix != "%u" {
         return Err(format!("{func}: prefix must be \"\\\\u\" or \"%u\"").into());
     }
-    let mut out = String::with_capacity(text.len() * 2);
+    let mut out = String::with_capacity(text.len().saturating_mul(2).min(MAX_DATA_BYTES));
     let mut units = [0u16; 2];
     for c in text.chars() {
         if !all && c.is_ascii() {
+            if out.len() + 1 > MAX_DATA_BYTES {
+                return Err(too_large());
+            }
             out.push(c);
             continue;
         }
-        for unit in c.encode_utf16(&mut units) {
+        let encoded = c.encode_utf16(&mut units);
+        if out.len() + encoded.len() * (prefix.len() + 4) > MAX_DATA_BYTES {
+            return Err(too_large());
+        }
+        for unit in encoded {
             // Writing to a String never fails.
             let _ = write!(out, "{prefix}{unit:04x}");
         }
@@ -564,8 +606,8 @@ pub(crate) fn unicode_unescape(text: &str) -> String {
     out
 }
 
-fn string_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
+fn string_escape(text: &str) -> Fallible<String> {
+    let mut out = String::with_capacity(text.len().saturating_add(8).min(MAX_DATA_BYTES));
     for c in text.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
@@ -581,8 +623,11 @@ fn string_escape(text: &str) -> String {
             }
             c => out.push(c),
         }
+        if out.len() > MAX_DATA_BYTES {
+            return Err(too_large());
+        }
     }
-    out
+    Ok(out)
 }
 
 /// Decodes C/JavaScript string escapes; an unknown `\c` is `c` and a trailing `\` is kept.

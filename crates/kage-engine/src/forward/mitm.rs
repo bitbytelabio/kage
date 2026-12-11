@@ -266,8 +266,14 @@ async fn mitm_tunnel<C>(
         }
         Ok(Err(err)) => {
             debug!("client TLS handshake failed: {err}");
+            // Key auto-passthrough by ClientHello SNI when available so a pinned domain on a
+            // shared CDN IP does not auto-passthrough unrelated domains behind that IP.
+            let pin_host = crate::entry::rule_target(
+                &connect_authority,
+                (!sni.is_empty()).then_some(sni.as_str()),
+            );
             for addon in &core.addons_snapshot() {
-                addon.client_tls_failed(&conn_ctx, &target.addr, &err);
+                addon.client_tls_failed(&conn_ctx, &pin_host, &err);
             }
             return;
         }
@@ -424,7 +430,7 @@ async fn upstream_h3(
     target: &UpstreamTarget,
 ) -> Option<UpstreamTransport> {
     let policy = core.upstream_h3();
-    if policy == crate::UpstreamH3::Off || target.proxy_url.is_some() {
+    if policy == crate::UpstreamH3::Off || target.proxy_url.is_some() || !core.allow_tunnel_h3() {
         return None;
     }
     let (host, port) = split_host_port(authority);
@@ -441,8 +447,10 @@ async fn upstream_h3(
     let h3_authority = crate::altsvc::key(host, h3_port);
     let resolve = core.udp_resolver(h3_authority.clone());
     let server_name = if sni.is_empty() { host } else { sni };
+    let (cert_host, _) = split_host_port(&target.addr);
+    let h3_cert_target = crate::altsvc::key(cert_host, h3_port);
     let dialer =
-        crate::quic::UpstreamQuic::new(core, conn_ctx, server_name, &h3_authority, &resolve);
+        crate::quic::UpstreamQuic::new(core, conn_ctx, server_name, &h3_cert_target, &resolve);
     let conn = match tokio::time::timeout(QUIC_UPGRADE_TIMEOUT, dialer.connect()).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(err)) => {
@@ -806,6 +814,8 @@ pub(crate) async fn upgrade_websocket(
 ) -> Response<HttpBody> {
     let scheme = if tls { "https" } else { "http" };
     let flow_req = build_flow_request(&req, scheme, authority);
+    let orig_host = crate::detect::uri_host_port(&flow_req.url).to_owned();
+    let orig_scheme = flow_req.url.scheme().cloned();
     let flow = Flow::new(Arc::clone(&conn_ctx), flow_req);
     conn_ctx.flow_count.fetch_add(1, Ordering::Relaxed);
     let addons = core.addons_snapshot();
@@ -820,6 +830,11 @@ pub(crate) async fn upgrade_websocket(
         return build_client_response(&flow.request.method, resp, None, None, None, req.version());
     }
     let base_req = flow.request.clone();
+    let retargeted = crate::detect::uri_host_port(&base_req.url) != orig_host
+        || base_req.url.scheme() != orig_scheme.as_ref();
+    let effective_tls = base_req.url.scheme_str().map_or(tls, |s| {
+        s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("wss")
+    });
 
     // Dial the upstream before upgrading the client.
     let dialed = match core.resolve_upstream_proxy(&wss_upstream_info(&base_req)) {
@@ -831,7 +846,8 @@ pub(crate) async fn upgrade_websocket(
                 proxy_url.as_ref(),
                 &core,
                 &addons,
-                tls,
+                effective_tls,
+                retargeted,
             )
             .await
         }
@@ -856,8 +872,8 @@ pub(crate) async fn upgrade_websocket(
     let on_upgrade = hyper::upgrade::on(&mut req);
     let breakpoint = core.breakpoint_snapshot();
     tokio::spawn(async move {
-        match on_upgrade.await {
-            Ok(upgraded) => {
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, on_upgrade).await {
+            Ok(Ok(upgraded)) => {
                 let _ = run_upgraded_wss(
                     TokioIo::new(upgraded),
                     server_ws,
@@ -869,7 +885,8 @@ pub(crate) async fn upgrade_websocket(
                 )
                 .await;
             }
-            Err(err) => debug!("websocket client upgrade failed: {err}"),
+            Ok(Err(err)) => debug!("websocket client upgrade failed: {err}"),
+            Err(_) => debug!("websocket client upgrade timed out"),
         }
     });
 

@@ -229,8 +229,8 @@ impl Pool {
         Ok(())
     }
 
-    /// Waits out the host's back-off without a slot, takes a slot, then the pool's start
-    /// spacing. A cancel of `ctl`'s job while waiting is an error.
+    /// Waits out the host's back-off and pool start spacing without holding a concurrency slot,
+    /// then takes a slot. A cancel of `ctl`'s job while waiting is an error.
     pub(crate) async fn acquire(
         self: &Arc<Self>,
         host: &str,
@@ -238,52 +238,36 @@ impl Pool {
     ) -> Result<Permit, CallError> {
         let never = CancellationToken::new();
         let cancel = ctl.map_or(&never, |c| &c.cancel);
-        let permit = loop {
+        loop {
             while let Some(wait) = self.host_delay(host) {
                 tokio::select! {
                     () = tokio::time::sleep(wait) => {}
                     () = cancel.cancelled() => return Err(cancelled(ctl)),
                 }
             }
+            let start = self.reserve_start();
+            if start > Instant::now() {
+                tokio::select! {
+                    () = tokio::time::sleep_until(start) => {}
+                    () = cancel.cancelled() => return Err(cancelled(ctl)),
+                }
+            }
+            if self.host_delay(host).is_some() {
+                continue;
+            }
             let permit = self.slot(ctl).await?;
             // Reserves the host's next start; a 429/503 that landed while queued for the
             // slot gives the slot back and waits again.
             if self.host_wait(host).is_none() {
-                break permit;
+                return Ok(permit);
             }
             drop(permit);
-        };
-        let start = self.reserve_start();
-        tokio::select! {
-            () = tokio::time::sleep_until(start) => {}
-            () = cancel.cancelled() => return Err(cancelled(ctl)),
         }
-        Ok(permit)
     }
 
-    /// The host's back-off and spacing for blocking threads (Intruder takes its slot per
-    /// request through `PoolSlots`); sleeps in slices of 100 ms to notice `cancel`.
-    pub(crate) fn wait_blocking(
-        &self,
-        host: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(), String> {
-        let sleep = |mut d: Duration| -> Result<(), String> {
-            while !d.is_zero() {
-                if cancel.is_cancelled() {
-                    return Err("cancelled".to_owned());
-                }
-                let step = d.min(Duration::from_millis(100));
-                std::thread::sleep(step);
-                d -= step;
-            }
-            Ok(())
-        };
-        while let Some(wait) = self.host_wait(host) {
-            sleep(wait)?;
-        }
-        let start = self.reserve_start();
-        sleep(start.saturating_duration_since(Instant::now()))
+    /// Whether `host` is currently backed off or spaced after a 429/503.
+    pub(crate) fn is_backed_off(&self, host: &str) -> bool {
+        self.host_delay(host).is_some()
     }
 
     /// How long `host` must still wait (reserving nothing).

@@ -150,4 +150,14 @@ mod tests {
             "data over 1 MiB"
         );
     }
+
+    #[test]
+    fn recipe_caps_exponential_native_expansion() {
+        let recipe = serde_json::json!(vec!["html_encode_all"; 14]);
+        let err = run_recipe(b"a", &recipe, false).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("too large") || err.contains("1 MiB"),
+            "{err}"
+        );
+    }
 }

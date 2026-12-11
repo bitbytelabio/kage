@@ -6,13 +6,13 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
@@ -52,10 +52,14 @@ pub(crate) struct LocalServer {
     stop_tx: watch::Sender<bool>,
     cfg: LocalConfig,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    draining: AtomicBool,
+    closed: AtomicBool,
+    done: Notify,
 }
 
 impl LocalServer {
     pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         let _ = self.stop_tx.send(true);
         for t in self
             .tasks
@@ -66,6 +70,47 @@ impl LocalServer {
             t.abort();
         }
         let _ = std::fs::remove_file(&self.cfg.socket);
+        self.done.notify_waiters();
+    }
+
+    async fn drain_and_close(self: &Arc<Self>, t: &Weak<Traffic>, id: u64) {
+        if self.draining.swap(true, Ordering::AcqRel) {
+            let notified = self.done.notified();
+            if !self.closed.load(Ordering::Acquire) {
+                notified.await;
+            }
+            return;
+        }
+        let _ = std::fs::remove_file(&self.cfg.socket);
+        let mut stop = self.stop_tx.subscribe();
+        let deadline = tokio::time::Instant::now() + LOCAL_EXIT_DRAIN;
+        // Brief grace so packets already queued in the Unix socket spawn their flow task, then
+        // wait up to `LOCAL_EXIT_DRAIN` until active flows finish recording.
+        let min_grace = tokio::time::Instant::now() + Duration::from_millis(50);
+        loop {
+            if *stop.borrow() {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if now >= min_grace && self.sem.available_permits() >= DEFAULT_SOCKS5_MAX_CONCURRENT {
+                break;
+            }
+            let step = (deadline - now).min(Duration::from_millis(25));
+            tokio::select! {
+                () = wait_stop(&mut stop) => break,
+                () = tokio::time::sleep(step) => {}
+            }
+        }
+        if let Some(tr) = t.upgrade() {
+            tr.local
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+        self.close();
     }
 }
 
@@ -143,6 +188,9 @@ impl Traffic {
             stop_tx,
             cfg,
             tasks: Mutex::new(Vec::new()),
+            draining: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            done: Notify::new(),
         });
         let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
         if local.len() >= MAX_LOCAL_CAPTURES {
@@ -170,7 +218,7 @@ impl Traffic {
         Ok(id)
     }
 
-    /// Ends capture `id`; `false` when it is not running.
+    /// Ends capture `id` immediately; `false` when it is not running.
     pub fn stop_local(&self, id: u64) -> bool {
         let srv = self
             .local
@@ -178,6 +226,22 @@ impl Traffic {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
         srv.map(|s| s.close()).is_some()
+    }
+
+    /// Ends capture `id` after draining active in-flight flows (up to `LOCAL_EXIT_DRAIN`) so
+    /// exchanges still finishing when `kage run` exits are recorded before teardown.
+    pub async fn stop_local_drain(self: &Arc<Self>, id: u64) -> bool {
+        let srv = self
+            .local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned();
+        let Some(srv) = srv else {
+            return false;
+        };
+        srv.drain_and_close(&Arc::downgrade(self), id).await;
+        true
     }
 }
 
@@ -229,29 +293,7 @@ async fn relay(
             () = wait_stop(&mut stop) => {}
         }
     }
-    if let Some(t) = t.upgrade() {
-        t.local
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-    }
-    // Ends the stack's tasks (this one included) and removes the socket; flows the client
-    // left behind get a moment to be recorded first.
-    let _ = std::fs::remove_file(&srv.cfg.socket);
-    if !*srv.stop_tx.borrow() {
-        tokio::time::sleep(LOCAL_EXIT_DRAIN).await;
-    }
-    let _ = srv.stop_tx.send(true);
-    let tasks: Vec<JoinHandle<()>> = srv
-        .tasks
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .drain(..)
-        .collect();
-    drop(srv);
-    for task in tasks {
-        task.abort();
-    }
+    srv.drain_and_close(&t, id).await;
 }
 
 /// The `Traffic` slot of running captures, by id.

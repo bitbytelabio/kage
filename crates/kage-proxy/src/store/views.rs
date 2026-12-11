@@ -127,6 +127,8 @@ pub struct SiteMap {
 pub struct PageQuery {
     pub host: String,
     pub hosts: Vec<String>,
+    /// Exact exchange ID allow-list (empty = no ID filter).
+    pub ids: Vec<String>,
     pub match_none: bool,
     pub method: String,
     pub query: String,
@@ -197,6 +199,7 @@ impl Default for PageQuery {
         Self {
             host: String::new(),
             hosts: Vec::new(),
+            ids: Vec::new(),
             match_none: false,
             method: String::new(),
             query: String::new(),

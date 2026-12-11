@@ -194,10 +194,15 @@ pub struct Fumi {
     http: reqwest::Client,
 }
 
-/// The fumi HTTP client; with `pin`, `host` resolves only to those addresses.
+/// Most bytes read from one fumi API response (stops unbounded memory growth).
+const MAX_FUMI_BODY: usize = 16 << 20;
+
+/// The fumi HTTP client; with `pin`, `host` resolves only to those addresses. Redirects are
+/// never followed so a 302 from `fumi.url` cannot reach an unpinned or private host (DR-2).
 fn fumi_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> reqwest::Client {
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
     if let Some((host, addrs)) = pin {
         b = b.resolve_to_addrs(host, addrs);
@@ -238,12 +243,22 @@ impl Fumi {
         Self::json(resp).await
     }
 
-    async fn json(resp: reqwest::Response) -> Result<Value, FumiError> {
+    async fn json(mut resp: reqwest::Response) -> Result<Value, FumiError> {
         let status = resp.status();
-        let body = resp
-            .text()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| FumiError::Http(e.without_url().to_string()))?;
+            .map_err(|e| FumiError::Http(e.without_url().to_string()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_FUMI_BODY {
+                return Err(FumiError::Http(format!(
+                    "response exceeds {MAX_FUMI_BODY} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&bytes);
         if !status.is_success() {
             return Err(FumiError::Status {
                 status: status.as_u16(),

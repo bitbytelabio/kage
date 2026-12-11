@@ -53,6 +53,8 @@ pub struct Request {
     pub body: String,
     /// The exchange it derives from.
     pub parent: String,
+    /// Derived from a recorded exchange: vault placeholders in its fields stay unexpanded.
+    pub recorded: bool,
 }
 
 /// A vault value: shown masked, sent in plaintext when passed to a function.
@@ -148,17 +150,22 @@ impl Request {
             headers,
             body: s_of(m, &["body"]),
             parent: s_of(m, &["parent", "parent_id"]),
+            recorded: m.get("recorded").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 
     pub(crate) fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "method": self.method,
             "url": self.url,
             "headers": self.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
             "body": self.body,
             "parent": self.parent,
-        })
+        });
+        if self.recorded {
+            v["recorded"] = json!(true);
+        }
+        v
     }
 
     fn set_header(&mut self, name: &str, value: &str) {

@@ -238,14 +238,18 @@ where
         }
     }
     reply.push_str("\r\n");
-    client_conn
-        .write_all(reply.as_bytes())
-        .await
-        .map_err(|e| ProxyError::WebSocket(format!("write client 101: {e}")))?;
-    client_conn
-        .flush()
-        .await
-        .map_err(|e| ProxyError::WebSocket(format!("flush client 101: {e}")))?;
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        client_conn
+            .write_all(reply.as_bytes())
+            .await
+            .map_err(|e| ProxyError::WebSocket(format!("write client 101: {e}")))?;
+        client_conn
+            .flush()
+            .await
+            .map_err(|e| ProxyError::WebSocket(format!("flush client 101: {e}")))
+    })
+    .await
+    .map_err(|_| ProxyError::WebSocket("write client 101 timed out".to_owned()))??;
 
     let client_stream = if trailing.is_empty() {
         WebSocketStream::from_raw_socket(client_conn, Role::Server, Some(ws_config())).await
@@ -265,6 +269,7 @@ where
 /// Dials the upstream `wss://` (`tls`) or `ws://` (honoring upstream proxy and stripping
 /// handshake headers) and returns the upstream WebSocket stream plus the
 /// `Sec-WebSocket-Accept` value for the client 101 reply.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dial_upstream_wss(
     req: &FlowRequest,
     connect_authority: &str,
@@ -273,6 +278,7 @@ pub(crate) async fn dial_upstream_wss(
     core: &ProxyCore,
     addons: &[Arc<dyn Addon>],
     tls: bool,
+    retargeted: bool,
 ) -> Result<
     (
         WebSocketStream<BoxUpstreamIo>,
@@ -313,9 +319,12 @@ pub(crate) async fn dial_upstream_wss(
         .map_err(|e| ProxyError::WebSocket(format!("parse wss url: {e}")))?;
     let target_addr = uri_addr(&parsed_url);
 
-    let plain_conn = core
-        .dial_for(conn_ctx, upstream_proxy_url, &target_addr)
-        .await?;
+    let plain_conn = if retargeted {
+        core.dial(upstream_proxy_url, &target_addr).await?
+    } else {
+        core.dial_for(conn_ctx, upstream_proxy_url, &target_addr)
+            .await?
+    };
     let server_conn = Arc::new(ServerConn::new(
         host_str.clone(),
         plain_conn.local_addr_opt(),
@@ -335,6 +344,7 @@ pub(crate) async fn dial_upstream_wss(
             upstream_proxy_url,
             &target_addr,
             core,
+            retargeted,
         )
         .await?
     } else {
@@ -381,6 +391,7 @@ async fn wss_upstream_tls(
     upstream_proxy_url: Option<&url::Url>,
     target_addr: &str,
     core: &ProxyCore,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] retargeted: bool,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     #[cfg(feature = "browser-fingerprint")]
     let plain_conn = match conn_ctx.client_hello() {
@@ -406,8 +417,12 @@ async fn wss_upstream_tls(
                 Ok(tls) => return Ok(Box::new(tls)),
                 Err(err) => {
                     tracing::debug!("mirrored wss upstream TLS failed, using rustls: {err}");
-                    core.dial_for(conn_ctx, upstream_proxy_url, target_addr)
-                        .await?
+                    if retargeted {
+                        core.dial(upstream_proxy_url, target_addr).await?
+                    } else {
+                        core.dial_for(conn_ctx, upstream_proxy_url, target_addr)
+                            .await?
+                    }
                 }
             }
         }

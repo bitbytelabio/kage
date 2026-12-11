@@ -25,11 +25,21 @@ pub(super) fn pump(engine: &Engine, shared: &RunShared, wait: Duration) -> bool 
     }
 }
 
+fn is_paused(shared: &RunShared) -> bool {
+    shared.pause.as_ref().is_some_and(|p| *p.borrow())
+}
+
 fn watchdog(shared: &RunShared) {
     let cancelled = shared.cancel.is_cancelled();
+    let paused = is_paused(shared);
     for core in shared.engines() {
         if cancelled {
             core.cancel("Run cancelled");
+            continue;
+        }
+        // A paused run is not idle: keep `last_life` fresh so resuming does not trip idle_timeout.
+        if paused {
+            core.touch();
             continue;
         }
         let idle = core.cfg.idle_timeout;
@@ -119,9 +129,15 @@ pub(super) fn complete(
         Ordering::SeqCst,
         Ordering::SeqCst,
     );
-    let began = Instant::now();
+    let mut active_elapsed = Duration::ZERO;
+    let mut last_tick = Instant::now();
     let limit = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs as u64));
     while !core.is_finished() {
+        let now = Instant::now();
+        if !is_paused(shared) {
+            active_elapsed += now.saturating_duration_since(last_tick);
+        }
+        last_tick = now;
         let outstanding = core.outstanding.load(Ordering::SeqCst);
         if outstanding == 0 {
             break;
@@ -132,7 +148,7 @@ pub(super) fn complete(
             core.cancel("Cancelling run due to unopened gate(s) remaining");
             return;
         }
-        if limit.is_some_and(|l| began.elapsed() >= l) {
+        if limit.is_some_and(|l| active_elapsed >= l) {
             core.cancel("Aborting run due to timeout");
             return;
         }
@@ -146,14 +162,21 @@ pub(super) fn complete(
     core.finish_summary();
 }
 
-/// Pumps events until `ms` milliseconds have passed or the run is cancelled.
+/// Pumps events until `ms` milliseconds of active (unpaused) time have passed or the run is cancelled.
 pub(super) fn sleep(engine: &Engine, shared: &RunShared, ms: u64) {
-    let end = Instant::now() + Duration::from_millis(ms);
+    let target = Duration::from_millis(ms);
+    let mut active_elapsed = Duration::ZERO;
+    let mut last_tick = Instant::now();
     loop {
         let now = Instant::now();
-        if now >= end || shared.cancel.is_cancelled() {
+        if !is_paused(shared) {
+            active_elapsed += now.saturating_duration_since(last_tick);
+        }
+        last_tick = now;
+        if active_elapsed >= target || shared.cancel.is_cancelled() {
             return;
         }
-        pump(engine, shared, (end - now).min(Duration::from_millis(100)));
+        let rem = target.saturating_sub(active_elapsed);
+        pump(engine, shared, rem.min(Duration::from_millis(100)));
     }
 }

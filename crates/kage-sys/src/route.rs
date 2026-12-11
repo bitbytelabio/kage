@@ -8,38 +8,78 @@ use std::os::fd::{AsRawFd as _, BorrowedFd};
 
 use nix::libc;
 
-/// Index of the interface that owns this host's default-route IPv4 source address.
+/// Index of the interface that owns this host's default-route IPv4 source address, or the
+/// first active non-loopback non-TUN IPv4 interface in airgapped/private labs.
 ///
 /// # Errors
 ///
-/// No IPv4 default route, or no interface holding its source address.
+/// No usable IPv4 interface.
 pub fn default_ipv4_ifindex() -> io::Result<NonZeroU32> {
-    let probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    // A UDP connect only picks the route and source address; nothing is sent.
-    probe.connect("1.1.1.1:53")?;
-    let SocketAddr::V4(local) = probe.local_addr()? else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no IPv4 source address",
-        ));
+    default_ipv4_ifindex_excluding(None)
+}
+
+/// Like [`default_ipv4_ifindex`], skipping `exclude_iface` (e.g. kage's own `utunN` device)
+/// when looking up or refreshing the outbound interface.
+///
+/// # Errors
+///
+/// No usable IPv4 interface outside `exclude_iface`.
+pub fn default_ipv4_ifindex_excluding(exclude_iface: Option<&str>) -> io::Result<NonZeroU32> {
+    let ifaces: Vec<_> = nix::ifaddrs::getifaddrs()
+        .map_err(io::Error::from)?
+        .collect();
+    let ifindex_of = |name: &str| -> Option<NonZeroU32> {
+        if exclude_iface.is_some_and(|ex| ex == name) {
+            return None;
+        }
+        nix::net::if_::if_nametoindex(name)
+            .ok()
+            .and_then(NonZeroU32::new)
     };
-    let ip = *local.ip();
-    for ifa in nix::ifaddrs::getifaddrs().map_err(io::Error::from)? {
-        let owns = ifa
+    // Probe a public route first, then common private/link-local targets for airgapped labs.
+    for target in ["1.1.1.1:53", "10.255.255.1:53", "192.168.0.1:53"] {
+        if let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && probe.connect(target).is_ok()
+            && let Ok(SocketAddr::V4(local)) = probe.local_addr()
+        {
+            let ip = *local.ip();
+            for ifa in &ifaces {
+                let owns = ifa
+                    .address
+                    .as_ref()
+                    .and_then(|a| a.as_sockaddr_in())
+                    .is_some_and(|a| IpAddr::V4(a.ip()) == IpAddr::V4(ip));
+                if owns && let Some(idx) = ifindex_of(ifa.interface_name.as_str()) {
+                    return Ok(idx);
+                }
+            }
+        }
+    }
+    // Fallback: first UP, RUNNING, non-loopback, non-utun interface with an IPv4 address.
+    for ifa in &ifaces {
+        let name = ifa.interface_name.as_str();
+        if name.starts_with("utun") || name.starts_with("lo") {
+            continue;
+        }
+        let flags = ifa.flags;
+        let active = flags.contains(nix::net::if_::InterfaceFlags::IFF_UP)
+            && flags.contains(nix::net::if_::InterfaceFlags::IFF_RUNNING)
+            && !flags.contains(nix::net::if_::InterfaceFlags::IFF_LOOPBACK);
+        let has_v4 = ifa
             .address
             .as_ref()
             .and_then(|a| a.as_sockaddr_in())
-            .is_some_and(|a| IpAddr::V4(a.ip()) == IpAddr::V4(ip));
-        if owns {
-            let idx = nix::net::if_::if_nametoindex(ifa.interface_name.as_str())
-                .map_err(io::Error::from)?;
-            return NonZeroU32::new(idx)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "interface index 0"));
+            .is_some_and(|a| !a.ip().is_loopback() && !a.ip().is_unspecified());
+        if active
+            && has_v4
+            && let Some(idx) = ifindex_of(name)
+        {
+            return Ok(idx);
         }
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        format!("no interface owns {ip}"),
+        "no active IPv4 outbound interface found",
     ))
 }
 

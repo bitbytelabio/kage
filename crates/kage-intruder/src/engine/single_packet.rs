@@ -27,6 +27,12 @@ fn fail_all(core: &Arc<EngineCore>, jobs: Vec<Job>, err: &str) {
 }
 
 async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
+    if !core.acquire_batch_slots(&mut jobs).await {
+        return fail_all(&core, jobs, "cancelled");
+    }
+    if jobs.is_empty() {
+        return;
+    }
     let conn = match H2Conn::open(&core).await {
         Ok(c) => c,
         Err(e) => return fail_all(&core, jobs, &e),

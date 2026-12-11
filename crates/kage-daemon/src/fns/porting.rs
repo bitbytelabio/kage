@@ -41,6 +41,12 @@ const PAGE_OPTS: &[(&str, &str, &str)] = &[
     ),
     ("scope", "string", "in (default view), out or all"),
     (
+        "regex",
+        "string",
+        "regex over URL, heads and decoded bodies (newest first, up to 2000 scanned)",
+    ),
+    ("in", "string", "with regex: any (default), req or resp"),
+    (
         "exclude_probes",
         "bool",
         "leave out intruder, authz, sequencer and scanner probes",
@@ -58,17 +64,30 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("Writes the exchanges matching the history.ls filters to a HAR 1.2 file, oldest first (bodies included, base64 when binary). Returns {out, exported, matched, bytes, truncated}.")
             .arg("out", "path", "the .har file to write (inside the project)")
             .returns("map")
-            .opts(&export_opts),
+            .opts(&export_opts)
+            .enum_values("scope", &["in", "out", "all"])
+            .enum_values("in", &["any", "req", "resp"]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("export.har", &v);
                 let out = a.req_str("out")?;
                 let mut q = page_query(&cx, &a)?;
                 q.hosts = a.strings("hosts");
+                let max_entries = usize::try_from(a.i64_or("max", 5000)?.clamp(1, 100_000)).unwrap_or(5000);
+                if let Some(pat) = a.str("regex") {
+                    let re = regex::Regex::new(&pat)
+                        .map_err(|e| CallError::usage(format!("regex: {e}")))?;
+                    let ids = super::history::regex_ids(&cx, &a, &q, &re, max_entries)?;
+                    if ids.is_empty() {
+                        q.match_none = true;
+                    } else {
+                        q.ids = ids;
+                    }
+                }
                 let opts = HarExportOptions {
                     creator_name: "kage".to_owned(),
                     creator_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    max_entries: usize::try_from(a.i64_or("max", 5000)?.clamp(1, 100_000)).unwrap_or(5000),
+                    max_entries,
                     ..HarExportOptions::default()
                 };
                 let (doc, meta) = cx.d.traffic.export_har(&q, opts).map_err(proxy_err)?;

@@ -52,8 +52,15 @@ pub(crate) async fn poll_and_emit(
 /// An out-of-band hit from an active-scan probe is a finding: the injected payload made the
 /// target (or something behind it) reach the probe domain.
 fn file_blind_hit(d: &Daemon, h: &crate::oast::Hit) {
-    // The job's own --threshold is gone by the time a hit arrives: the project's applies.
-    if h.exchange.is_empty() || super::issues::below_threshold(d, kage_scan::Confidence::Firm) {
+    if h.exchange.is_empty() {
+        return;
+    }
+    let below = if let Some(job_thr) = kage_scan::Confidence::parse(&h.threshold) {
+        kage_scan::Confidence::Firm < job_thr
+    } else {
+        super::issues::below_threshold(d, kage_scan::Confidence::Firm)
+    };
+    if below {
         return;
     }
     let Ok(meta) = d.traffic.meta(&h.exchange) else {
@@ -136,21 +143,35 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("oast.poll", Effect::Reads)
-            .doc("Polls now and returns the hits of a probe (or of every probe). With `wait`, keeps polling up to that many seconds until a hit arrives; still nothing → {pending: true} (CLI exit 5, not a failure).")
+        FnDesc::new("oast.poll", Effect::Mutates)
+            .dynamic_effect(|args| {
+                if Args::new("oast.poll", args).flag("cached") {
+                    Effect::Reads
+                } else {
+                    Effect::Mutates
+                }
+            })
+            .doc("Polls now and returns the hits of a probe (or of every probe). With `wait`, keeps polling up to that many seconds until a hit arrives; still nothing → {pending: true} (CLI exit 5, not a failure). With `cached=true`, reads stored hits only without polling (read-only).")
             .opt_arg("probe", "string", "kage://oast/<nonce> or nonce")
             .returns("map")
-            .opts(&[("wait", "int", "seconds to wait for a hit (≤ 55)"), ("after", "int", "only hits with id > after")]),
+            .opts(&[
+                ("wait", "int", "seconds to wait for a hit (≤ 55)"),
+                ("after", "int", "only hits with id > after"),
+                ("cached", "bool", "read stored hits only without polling"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("oast.poll", &v);
             let nonce = a.str("probe").map(|p| nonce_of(&p)).transpose()?;
             let after = a.i64_or("after", 0)?;
-            let wait = Duration::from_secs(u64::try_from(a.i64_or("wait", 0)?.clamp(0, 55)).unwrap_or(0));
+            let cached = a.bool("cached")?;
+            let wait = if cached {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(u64::try_from(a.i64_or("wait", 0)?.clamp(0, 55)).unwrap_or(0))
+            };
             let deadline = Instant::now() + wait;
             loop {
-                // A read-only session reads the hits the daemon's pump stored; polling would
-                // store hits and file findings.
-                if !cx.s.ro {
+                if !cached && !cx.s.ro {
                     poll_and_emit(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await?;
                 }
                 let hits = cx.d.oast.hits(nonce.as_deref(), after, 200)?;

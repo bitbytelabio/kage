@@ -479,40 +479,53 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }
             let cx2 = cx.clone();
             let v2 = v.clone();
-            let draft = super::blocking(cx2, move |cx| {
+            let d = tokio::task::spawn_blocking(move || -> Result<Draft, CallError> {
                 let a = Args::new("persona.login", &v2);
-                let parts = cx.d.traffic.exchange_parts(&from.id).map_err(crate::util::proxy_err)?;
-                let body = match a.str("body") {
-                    Some(b) => b,
-                    None => String::from_utf8_lossy(&cx.d.traffic.read_body(&from.id, kage_proxy::BodySide::Req, false, 0, 0).map_err(crate::util::proxy_err)?.data).into_owned(),
+                let parts = cx2.d.traffic.exchange_parts(&from.id).map_err(crate::util::proxy_err)?;
+                // Only the caller's own overrides (`body`, `set_header`) may expand vault values;
+                // recorded fields stay unexpanded so target-written `{{secret:…}}` cannot leak.
+                let mine = |t: String| -> Result<String, CallError> {
+                    let e = super::expand::expand_kinds(
+                        &cx2,
+                        &t,
+                        &super::expand::Probes::default(),
+                        super::expand::Kinds::VaultOnly,
+                    )?;
+                    cx2.s.remember_secrets(&e.secrets);
+                    Ok(e.text)
                 };
-                let mut headers: Vec<Value> = parts
+                let body = match a.str("body") {
+                    Some(b) => mine(b)?,
+                    None => String::from_utf8_lossy(&cx2.d.traffic.read_body(&from.id, kage_proxy::BodySide::Req, false, 0, 0).map_err(crate::util::proxy_err)?.data).into_owned(),
+                };
+                let mut headers: Vec<(String, String)> = parts
                     .req_head
                     .lines()
                     .skip(1)
                     .filter_map(|l| l.split_once(':'))
                     .filter(|(k, _)| !["host", "cookie", "proxy-connection", "content-length"].contains(&k.trim().to_ascii_lowercase().as_str()))
-                    .map(|(k, v)| json!([k.trim(), v.trim()]))
+                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
                     .collect();
                 for l in a.strings("set_header") {
                     if let Some((k, val)) = l.split_once(':') {
-                        headers.retain(|h| !h[0].as_str().is_some_and(|x| x.eq_ignore_ascii_case(k.trim())));
-                        headers.push(json!([k.trim(), val.trim()]));
+                        let k = k.trim();
+                        let val = mine(val.trim().to_owned())?;
+                        headers.retain(|(x, _)| !x.eq_ignore_ascii_case(k));
+                        headers.push((k.to_owned(), val));
                     }
                 }
-                Ok(json!({"method": parts.meta.method, "url": parts.meta.url, "headers": headers, "body": body, "parent": from.id}))
+                Ok(Draft {
+                    method: parts.meta.method,
+                    url: parts.meta.url,
+                    headers,
+                    body,
+                    parent: from.id,
+                    raw: None,
+                    recorded: true,
+                })
             })
-            .await?;
-            let d: Draft = Draft {
-                method: draft["method"].as_str().unwrap_or("POST").to_owned(),
-                url: draft["url"].as_str().unwrap_or_default().to_owned(),
-                headers: draft["headers"].as_array().map(|hs| hs.iter().map(|h| (h[0].as_str().unwrap_or_default().to_owned(), h[1].as_str().unwrap_or_default().to_owned())).collect()).unwrap_or_default(),
-                body: draft["body"].as_str().unwrap_or_default().to_owned(),
-                parent: draft["parent"].as_str().unwrap_or_default().to_owned(),
-                raw: None,
-                // The caller's templates fill in the account's credentials.
-                recorded: false,
-            };
+            .await
+            .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))??;
             let url = url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("login url: {e}")))?;
             let (res, _, _) = send_draft(
                 &cx,

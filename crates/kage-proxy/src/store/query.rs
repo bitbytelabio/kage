@@ -240,6 +240,15 @@ impl Traffic {
                 .collect();
             add(&format!("lower(host) IN ({ph})"), vs);
         }
+        if !f.ids.is_empty() {
+            let ph = vec!["?"; f.ids.len()].join(",");
+            let vs: Vec<Box<dyn ToSql>> = f
+                .ids
+                .iter()
+                .map(|x| Box::new(x.clone()) as Box<dyn ToSql>)
+                .collect();
+            add(&format!("id IN ({ph})"), vs);
+        }
         let m = f.method.trim();
         if !m.is_empty() {
             add("method=?", vec![Box::new(m.to_uppercase())]);
@@ -364,6 +373,9 @@ impl Traffic {
     /// Returns one page of filtered exchange metadata plus total count.
     pub fn page(&self, f: &PageQuery, page: i32, size: i32) -> Result<(Vec<ExchangeMeta>, i32)> {
         self.flush();
+        if f.scope != ScopeFilter::All && self.scope_active() {
+            let _ = self.scope_sync()?;
+        }
         let size = if size <= 0 || size > 500 { 100 } else { size };
         let page = page.max(0);
         let (where_clause, args) = self.page_where(f);

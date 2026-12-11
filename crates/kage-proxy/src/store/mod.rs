@@ -286,12 +286,20 @@ impl Traffic {
             let Some(t) = t_up.upgrade() else {
                 return Ok(None);
             };
-            let target = if info.url.scheme().is_some() {
-                info.url.to_string()
-            } else {
-                info.host.clone()
-            };
-            Ok(t.upstream_for(&target))
+            if info.url.scheme().is_some() {
+                let target = info.url.to_string();
+                return Ok(t.upstream_for(&target));
+            }
+            // A tunnel to an IP matched by its TLS SNI carries SNI in `host` and dialed IP in
+            // `url`: prefer an explicit route on SNI, then an explicit route on the dialed IP
+            // (e.g. CIDR), then the global upstream.
+            let dialed = info
+                .url
+                .authority()
+                .map(|a| a.as_str())
+                .filter(|a| !a.eq_ignore_ascii_case(&info.host));
+            let targets: Vec<&str> = std::iter::once(info.host.as_str()).chain(dialed).collect();
+            Ok(t.upstream_for_any(&targets))
         }));
 
         let t_int = Arc::downgrade(&traffic);

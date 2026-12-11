@@ -48,7 +48,7 @@ fn tag_headers(tag: &str) -> Headers {
 
 /// A destination on the host kage runs on (or no host at all): never dialed for a device, so
 /// a tunnel peer cannot reach kage's own loopback services. LAN addresses stay reachable.
-fn host_local_dst(dst: SocketAddrV4) -> bool {
+pub(super) fn host_local_dst(dst: SocketAddrV4) -> bool {
     let ip = dst.ip();
     dst.port() == 0
         || ip.is_loopback()
@@ -76,6 +76,21 @@ async fn dial(
     .await
 }
 
+/// Ensures a dropped `handle_tcp` task cleans up its tracking entry and aborts the smoltcp
+/// socket (via synthetic RST) if the peer never closed it cleanly.
+struct TcpCleanup {
+    table: super::TcpTable,
+    rst_tx: mpsc::Sender<Vec<u8>>,
+    src: SocketAddrV4,
+    dst: SocketAddrV4,
+}
+
+impl Drop for TcpCleanup {
+    fn drop(&mut self) {
+        super::finish_tcp_track(&self.table, &self.rst_tx, self.src, self.dst);
+    }
+}
+
 /// One TCP connection a device opened: the CA page on the service address, anything else
 /// dialed and served like a transparent-proxy connection.
 pub(super) async fn handle_tcp(
@@ -83,14 +98,33 @@ pub(super) async fn handle_tcp(
     stream: TcpStream,
     src: SocketAddr,
     dst: SocketAddr,
+    tcp_table: super::TcpTable,
+    rst_tx: mpsc::Sender<Vec<u8>>,
 ) {
     let (SocketAddr::V4(src4), SocketAddr::V4(dst4)) = (src, dst) else {
         return;
     };
-    let Some(owner) = host.owner(src4) else {
-        return;
+    let _cleanup = TcpCleanup {
+        table: Arc::clone(&tcp_table),
+        rst_tx,
+        src: src4,
+        dst: dst4,
     };
-    let Ok(_permit) = Arc::clone(host.sem()).try_acquire_owned() else {
+    let _permit = {
+        let reserved = tcp_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&(src4, dst4))
+            .and_then(|t| t.permit.take());
+        match reserved {
+            Some(p) => p,
+            None => match Arc::clone(host.sem()).try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+        }
+    };
+    let Some(mut owner) = host.owner(src4) else {
         return;
     };
     if host.service_addr() == Some(*dst4.ip()) {
@@ -98,9 +132,17 @@ pub(super) async fn handle_tcp(
             return;
         };
         match (dst4.port(), host.dns_upstream()) {
-            (80, _) => onboard::serve(stream, t.ca_cert_path()).await,
+            (80, _) => {
+                tokio::select! {
+                    () = wait_stop(&mut owner.stop) => {}
+                    () = onboard::serve(stream, t.ca_cert_path()) => {}
+                }
+            }
             (53, Some(up)) => {
-                crate::listener::dns::relay_tcp_dns(t, stream, SocketAddr::V4(src4), up).await;
+                tokio::select! {
+                    () = wait_stop(&mut owner.stop) => {}
+                    () = crate::listener::dns::relay_tcp_dns(t, stream, SocketAddr::V4(src4), up) => {}
+                }
             }
             _ => {}
         }

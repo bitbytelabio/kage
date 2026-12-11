@@ -24,14 +24,18 @@ fn check(ex) {
         path = path.sub_string(0, path.len() - 1);
     }
     for suffix in kg_take(["/kg" + t + ".css", ";kg" + t + ".css", "/kg" + t + ".js", "%2Fkg" + t + ".css", "/kg" + t + ".png"]) {
-        let a = scan.probe(ex.id, "", "", #{path: path + suffix});
+        let target = path + suffix;
+        if !target.starts_with("/") {
+            target = "/" + target;
+        }
+        let a = scan.probe(ex.id, "", "", #{path: target});
         if a.status >= 300 || kg_similar(base, a) < 0.8 {
             continue;
         }
-        let b = scan.probe(ex.id, "", "", #{path: path + suffix, del_header: ["Cookie", "Authorization"]});
+        let b = scan.probe(ex.id, "", "", #{path: target, del_header: ["Cookie", "Authorization"]});
         if kg_similar(a, b) >= 0.8 {
             found.push(kg_req_issue("cache-deception", "Web cache deception", "high", "firm", b,
-                path + suffix + " returned the private page to a request without credentials",
+                target + " returned the private page to a request without credentials",
                 "A private page is still served when a static suffix is appended and its credentials are dropped, so a cache (or any user) can store and read it as if it were public.",
                 "525", "Cache only by explicit rule, never by file extension; answer 404 for unknown suffixes and send Cache-Control: no-store on private pages."));
             break;

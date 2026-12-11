@@ -314,20 +314,37 @@ impl Drop for RecipeGuard {
     }
 }
 
+/// Ensures a recipe value does not exceed `MAX_DATA_BYTES` (native calls bypass Rhai's own cap).
+fn check_value_size(value: &Dynamic) -> Fallible<()> {
+    let too_big = value
+        .read_lock::<ImmutableString>()
+        .is_some_and(|s| s.len() > crate::engine::MAX_DATA_BYTES)
+        || value
+            .read_lock::<Blob>()
+            .is_some_and(|b| b.len() > crate::engine::MAX_DATA_BYTES);
+    if too_big {
+        return Err(crate::codec::too_large());
+    }
+    Ok(())
+}
+
 fn bake(ctx: NativeCallContext, data: Dynamic, recipe: Array) -> Fallible<Dynamic> {
     let _guard = RecipeGuard::enter("bake")?;
+    check_value_size(&data)?;
     let mut value = data;
     for step in parse_recipe(recipe, "bake")? {
         if crate::engine::past_deadline() {
             return Err("bake: timeout".into());
         }
         value = call_step(&ctx, "bake", step.n, &step.name, step.args, value)?;
+        check_value_size(&value)?;
     }
     Ok(value)
 }
 
 fn unbake(ctx: NativeCallContext, data: Dynamic, recipe: Array) -> Fallible<Dynamic> {
     let _guard = RecipeGuard::enter("unbake")?;
+    check_value_size(&data)?;
     let mut value = data;
     for step in parse_recipe(recipe, "unbake")?.into_iter().rev() {
         let Some((name, keep_args)) = inverse(&step.name) else {
@@ -338,6 +355,7 @@ fn unbake(ctx: NativeCallContext, data: Dynamic, recipe: Array) -> Fallible<Dyna
             return Err("unbake: timeout".into());
         }
         value = call_step(&ctx, "unbake", step.n, &name, args, value)?;
+        check_value_size(&value)?;
     }
     Ok(value)
 }

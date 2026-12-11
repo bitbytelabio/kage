@@ -49,12 +49,18 @@ pub type SendSlot = Box<dyn Send + Sync>;
 pub trait SendSlots: Send + Sync {
     /// Slots in total (more unopened gated requests would deadlock).
     fn capacity(&self) -> usize;
-    /// Waits for a slot; an error cancels the engine.
-    fn acquire(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SendSlot, String>> + Send + '_>>;
-    /// A slot if one is free now (a pipelined batch takes no more than it gets).
-    fn try_acquire(&self) -> Option<SendSlot>;
+    /// Waits for a slot for `host` (including back-off and spacing); an error cancels the engine.
+    fn acquire<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SendSlot, String>> + Send + 'a>>;
+    /// A slot for `host` if one is free now and `host` is not backed off (pipelined batch).
+    fn try_acquire(&self, host: &str) -> Option<SendSlot>;
+    /// A concurrency slot for an additional request in an already-admitted single-packet burst
+    /// (does not re-apply inter-request spacing between requests in the same packet).
+    fn try_acquire_burst(&self) -> Option<SendSlot> {
+        self.try_acquire("")
+    }
 }
 
 /// Sees every response as it arrives: the engine endpoint's host and the response head (status

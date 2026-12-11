@@ -171,6 +171,11 @@ impl Session {
     pub(crate) fn reveal_always(&self) -> bool {
         !self.ro && self.setting("vault.reveal").as_deref() == Some("always")
     }
+
+    /// Whether vault plaintext reveals are forbidden (`vault.reveal=never`).
+    pub(crate) fn reveal_never(&self) -> bool {
+        self.setting("vault.reveal").as_deref() == Some("never")
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -257,6 +262,25 @@ impl Sessions {
             return Some(Arc::clone(s));
         }
         map.values().find(|s| s.key == r).cloned()
+    }
+
+    /// Whether `ancestor_id` is an ancestor of live session `session_id` (bounded at 256 hops).
+    pub(crate) fn is_ancestor(&self, ancestor_id: &str, session_id: &str) -> bool {
+        let map = self.lock();
+        let mut cur = session_id;
+        for _ in 0..256 {
+            let Some(s) = map.get(cur) else {
+                return false;
+            };
+            if s.parent.is_empty() {
+                return false;
+            }
+            if s.parent == ancestor_id {
+                return true;
+            }
+            cur = &s.parent;
+        }
+        false
     }
 
     /// Opens a session; with `reuse`, returns the live session `key` names instead.

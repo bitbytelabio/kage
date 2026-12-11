@@ -378,16 +378,31 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("mail.ls", Effect::Reads)
-            .doc("Mailboxes, or the messages of one (subject, from, codes, links). `all` lists fumi mail not addressed to a Kage mailbox (sink forwards included).")
+            .dynamic_effect(|args| {
+                let a = Args::new("mail.ls", args);
+                if a.flag("cached") {
+                    Effect::Reads
+                } else if a.flag("all") || a.str("box").is_some() {
+                    Effect::Mutates
+                } else {
+                    Effect::Reads
+                }
+            })
+            .doc("Mailboxes, or the messages of one (subject, from, codes, links). `all` lists fumi mail not addressed to a Kage mailbox (sink forwards included). With `cached=true`, reads stored messages without polling (read-only).")
             .opt_arg("box", "string", "mailbox id or kage://mail/ handle")
             .returns("map")
-            .opts(&[("all", "bool", "fumi mail outside Kage mailboxes"), ("after", "int", "messages with id > after"), ("limit", "int", "rows (default 50)")]),
+            .opts(&[
+                ("all", "bool", "fumi mail outside Kage mailboxes"),
+                ("after", "int", "messages with id > after"),
+                ("limit", "int", "rows (default 50)"),
+                ("cached", "bool", "read stored messages only without polling"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("mail.ls", &v);
             let limit = usize::try_from(a.i64_or("limit", 50)?.clamp(1, 1000)).unwrap_or(50);
+            let cached = a.bool("cached")?;
             if a.bool("all")? {
-                // A read-only session sees what is stored; fetching would write.
-                if !cx.s.ro {
+                if !cached && !cx.s.ro {
                     let _ = fetch_fumi(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await;
                 }
                 return Ok(json!({"items": messages(&cx.d, "all", a.i64_or("after", 0)?, limit)?}));
@@ -396,7 +411,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 None => Ok(json!({"items": boxes(&cx.d)?})),
                 Some(b) => {
                     let (id, _) = box_of(&b)?;
-                    if !cx.s.ro {
+                    if !cached && !cx.s.ro {
                         let _ = poll_box(&cx, &id).await;
                     }
                     Ok(json!({"items": messages(&cx.d, &id, a.i64_or("after", 0)?, limit)?}))
@@ -429,14 +444,28 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("mail.wait", Effect::Reads)
-            .doc("Waits (≤ 55 s) for a new message in a mailbox matching `from`/`subject` regexes; returns {subject, from, codes[≤10], links[≤50]} or {pending: true} (CLI exit 5: wait again).")
+        FnDesc::new("mail.wait", Effect::Mutates)
+            .dynamic_effect(|args| {
+                if Args::new("mail.wait", args).flag("cached") {
+                    Effect::Reads
+                } else {
+                    Effect::Mutates
+                }
+            })
+            .doc("Waits (≤ 55 s) for a new message in a mailbox matching `from`/`subject` regexes; returns {subject, from, codes[≤10], links[≤50]} or {pending: true} (CLI exit 5: wait again). With `cached=true`, checks stored messages once without polling or advancing the session cursor (read-only).")
             .arg("box", "string", "mailbox id or handle")
             .returns("map")
-            .opts(&[("from", "string", "regex on From"), ("subject", "string", "regex on Subject"), ("timeout", "int", "seconds (default 50)"), ("after", "int", "only messages with id > after (default: after the last one this session's waits returned)")]),
+            .opts(&[
+                ("from", "string", "regex on From"),
+                ("subject", "string", "regex on Subject"),
+                ("timeout", "int", "seconds (default 50)"),
+                ("after", "int", "only messages with id > after (default: after the last one this session's waits returned)"),
+                ("cached", "bool", "check stored messages only without polling or updating cursor"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("mail.wait", &v);
             let (id, _) = box_of(&a.req_str("box")?)?;
+            let cached = a.bool("cached")?;
             let re = |k: &str| -> Result<Option<regex::Regex>, CallError> {
                 a.str(k).map(|p| regex::Regex::new(&format!("(?i){p}")).map_err(|e| CallError::usage(format!("{k}: {e}")))).transpose()
             };
@@ -447,9 +476,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 Some(n) => n,
                 None => cx.d.state.kv_get(&seen_key).and_then(|v| v.parse().ok()).unwrap_or(0),
             };
-            let deadline = Instant::now() + Duration::from_secs(u64::try_from(a.i64_or("timeout", 50)?.clamp(0, 55)).unwrap_or(50));
+            let deadline = if cached {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(u64::try_from(a.i64_or("timeout", 50)?.clamp(0, 55)).unwrap_or(50))
+            };
             loop {
-                if !cx.s.ro {
+                if !cached && !cx.s.ro {
                     let _ = poll_box(&cx, &id).await;
                 }
                 let found = messages(&cx.d, &id, after, 500)?.into_iter().find(|m| {
@@ -457,7 +490,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         && subj_re.as_ref().is_none_or(|r| r.is_match(m["subject"].as_str().unwrap_or_default()))
                 });
                 if let Some(m) = found {
-                    if !cx.s.ro {
+                    if !cached && !cx.s.ro {
                         cx.d.state.kv_set(&seen_key, &m["id"].as_i64().unwrap_or(0).to_string())?;
                     }
                     return Ok(m);

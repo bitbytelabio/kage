@@ -124,7 +124,12 @@ fn check(ex) {
     let t = kg_token();
     let b1 = kg_get(ex, "/" + t);
     let b2 = kg_get(ex, "/." + t);
-    let host = ex.host.split(":")[0];
+    let host = if ex.host.starts_with("[") {
+        let close = ex.host.index_of("]");
+        if close > 1 { ex.host.sub_string(1, close - 1) } else { ex.host }
+    } else {
+        ex.host.split(":")[0]
+    };
     for e in entries(host) {
         let path = e[0];
         let r = kg_get(ex, path);

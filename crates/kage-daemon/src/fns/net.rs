@@ -29,23 +29,45 @@ fn path_of(d: &Daemon, p: &str) -> PathBuf {
 /// Largest certificate, key or CA file read.
 const MAX_PEM: u64 = 1 << 20;
 
-/// A certificate, key or CA file, relative to the data directory: confined to the project
-/// (DR-3), or one kaged converted itself into `_kaged/certs/`.
-fn read(d: &Daemon, p: &str, what: &str) -> Result<Vec<u8>, CallError> {
+/// A certificate, key or CA file, relative to the data directory, confined to the project (DR-3).
+fn read_confined(d: &Daemon, p: &str, what: &str) -> Result<Vec<u8>, CallError> {
     let full = path_of(d, p);
-    let read = if imported(p) {
-        crate::confine::read_owned(&full, MAX_PEM, what)
-    } else {
-        crate::confine::read_confined(d, &full.to_string_lossy(), MAX_PEM, what).map(|(_, b)| b)
-    };
-    // A missing file is a mistake in the call (usage), as it always was here.
-    read.map_err(|e| {
-        if e.code == "not_found" {
-            CallError::usage(e.message)
-        } else {
-            e
-        }
-    })
+    crate::confine::read_confined(d, &full.to_string_lossy(), MAX_PEM, what)
+        .map(|(_, b)| b)
+        .map_err(|e| {
+            if e.code == "not_found" {
+                CallError::usage(e.message)
+            } else {
+                e
+            }
+        })
+}
+
+/// A saved client certificate file: confined to the project (DR-3), or a PEM kaged itself
+/// converted from PKCS#12 into `_kaged/certs/`.
+fn read(d: &Daemon, p: &str, what: &str) -> Result<Vec<u8>, CallError> {
+    if imported(p) {
+        let full = path_of(d, p);
+        return crate::confine::read_owned(&full, MAX_PEM, what).map_err(|e| {
+            if e.code == "not_found" {
+                CallError::usage(e.message)
+            } else {
+                e
+            }
+        });
+    }
+    read_confined(d, p, what)
+}
+
+/// Rejects caller-supplied `_kaged/certs/*` paths so rules cannot rebind or delete another
+/// rule's converted PKCS#12 PEM.
+fn reject_imported(p: &str, what: &str) -> Result<(), CallError> {
+    if imported(p) {
+        return Err(CallError::usage(format!(
+            "{what} {p}: kage internal files are off limits"
+        )));
+    }
+    Ok(())
 }
 
 /// Decides whether a `host:port` target matches a rule.
@@ -106,7 +128,7 @@ fn pkcs11_key(
     let chain = if c.cert.is_empty() {
         None
     } else {
-        Some(read(d, &c.cert, "client certificate")?)
+        Some(read_confined(d, &c.cert, "client certificate")?)
     };
     let spec = Pkcs11Spec {
         module: allowed_module(&d.pkcs11_modules, &p.module)?,
@@ -139,7 +161,7 @@ fn tls_policy(
 ) -> Result<UpstreamTlsPolicy, CallError> {
     let mut roots = Vec::new();
     for p in &n.ca_certs {
-        let loaded = read(d, p, "CA bundle").and_then(|b| {
+        let loaded = read_confined(d, p, "CA bundle").and_then(|b| {
             load_ca_bundle(&b).map_err(|e| CallError::usage(format!("CA bundle {p}: {e}")))
         });
         match loaded {
@@ -193,7 +215,7 @@ fn client_key(
     let key = if c.key.is_empty() {
         None
     } else {
-        Some(read(d, &c.key, "client key")?)
+        Some(read_confined(d, &c.key, "client key")?)
     };
     load_client_cert(&cert, key.as_deref())
         .map_err(|e| CallError::usage(format!("client certificate for {}: {e}", c.host)))
@@ -231,11 +253,18 @@ pub(crate) fn apply(d: &Daemon) -> Result<(), CallError> {
     apply_net(d, &d.config.raw().net, None)
 }
 
-/// `config.set` of a `net.*` key: set, saved and applied under the `[net]` lock.
+/// `config.set` of a `net.*` key: validated and applied BEFORE saving `kage.toml` under `net_lock`.
 pub(crate) fn set_key(d: &Daemon, key: &str, value: &str) -> Result<(), CallError> {
     let _g = d.net_lock.lock().unwrap_or_else(|e| e.into_inner());
-    d.config.set(key, value)?;
-    apply_net(d, &d.config.raw().net, None)
+    let prev = d.config.raw();
+    let mut next = prev.clone();
+    crate::config::ConfigFile::apply_key(&mut next, key, value)?;
+    apply_net(d, &next.net, Some(&prev.net))?;
+    d.config.update(|c| {
+        *c = next;
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Validates and applies an edit of `[net]`, then saves it; edits run one at a time.
@@ -368,10 +397,16 @@ fn p12_to_pem(bytes: &[u8], password: &str) -> Result<Vec<u8>, CallError> {
     Ok(pem::encode_many(&blocks).into_bytes())
 }
 
-/// The rule `net.cert_add` stores: PKCS#11 when `pkcs11_module` is set; PKCS#12 for a .p12/.pfx
-/// file, a `password`, or a file without PEM blocks (converted once into `_kaged/certs/`);
-/// else PEM.
-fn client_cert(cx: &Cx, a: &Args<'_>, host: &str) -> Result<ClientCertConfig, CallError> {
+type PendingPem = (String, Vec<u8>);
+
+/// The rule `net.cert_add` stores plus any converted PKCS#12 PEM bytes waiting to be written
+/// inside `net_lock`: PKCS#11 when `pkcs11_module` is set; PKCS#12 for a .p12/.pfx file, a
+/// `password`, or a file without PEM blocks (converted once into `_kaged/certs/`); else PEM.
+fn client_cert(
+    cx: &Cx,
+    a: &Args<'_>,
+    host: &str,
+) -> Result<(ClientCertConfig, Option<PendingPem>), CallError> {
     if let Some(module) = a.str("pkcs11_module") {
         let module = allowed_module(&cx.d.pkcs11_modules, &module)?
             .to_string_lossy()
@@ -388,37 +423,52 @@ fn client_cert(cx: &Cx, a: &Args<'_>, host: &str) -> Result<ClientCertConfig, Ca
                     .with_hint("store the PIN first: kage secret set NAME PIN"),
             );
         }
-        return Ok(ClientCertConfig {
-            host: host.to_owned(),
-            cert: a.str_or("cert", ""),
-            key: String::new(),
-            pkcs11: Some(Pkcs11Config {
-                module,
-                token: a.str_or("pkcs11_token", ""),
-                key,
-                pin,
-            }),
-        });
+        let cert = a.str_or("cert", "");
+        if !cert.is_empty() {
+            reject_imported(&cert, "client certificate")?;
+        }
+        return Ok((
+            ClientCertConfig {
+                host: host.to_owned(),
+                cert,
+                key: String::new(),
+                pkcs11: Some(Pkcs11Config {
+                    module,
+                    token: a.str_or("pkcs11_token", ""),
+                    key,
+                    pin,
+                }),
+            },
+            None,
+        ));
     }
     let cert = a
         .req_str("cert")
         .map_err(|e| e.with_hint("a PEM or PKCS#12 file, or pkcs11_module + pkcs11_key"))?;
+    reject_imported(&cert, "client certificate")?;
+    let key_arg = a.str_or("key", "");
+    if !key_arg.is_empty() {
+        reject_imported(&key_arg, "client key")?;
+    }
     let lower = cert.to_ascii_lowercase();
     let password = a.str("password");
     let p12 = lower.ends_with(".p12")
         || lower.ends_with(".pfx")
         || password.is_some()
-        || read(&cx.d, &cert, "certificate")
+        || read_confined(&cx.d, &cert, "certificate")
             .is_ok_and(|b| !b.windows(10).any(|w| w == b"-----BEGIN"));
     if !p12 {
-        return Ok(ClientCertConfig {
-            host: host.to_owned(),
-            cert,
-            key: a.str_or("key", ""),
-            pkcs11: None,
-        });
+        return Ok((
+            ClientCertConfig {
+                host: host.to_owned(),
+                cert,
+                key: key_arg,
+                pkcs11: None,
+            },
+            None,
+        ));
     }
-    let bytes = read(&cx.d, &cert, "PKCS#12 file")?;
+    let bytes = read_confined(&cx.d, &cert, "PKCS#12 file")?;
     let password = expand_secret(&cx.d, &password.unwrap_or_default())?;
     let pem = p12_to_pem(&bytes, &password)?;
     let digest = {
@@ -436,16 +486,15 @@ fn client_cert(cx: &Cx, a: &Args<'_>, host: &str) -> Result<ClientCertConfig, Ca
         })
         .collect();
     let rel = format!("{IMPORTED}{safe}-{}.pem", &digest[..8]);
-    kage_rpc::paths::create_dir_0700(&path_of(&cx.d, IMPORTED))
-        .map_err(|e| CallError::runtime(format!("create {IMPORTED}: {e}")))?;
-    kage_rpc::paths::write_atomic_0600(&path_of(&cx.d, &rel), &pem)
-        .map_err(|e| CallError::runtime(format!("write {rel}: {e}")))?;
-    Ok(ClientCertConfig {
-        host: host.to_owned(),
-        cert: rel,
-        key: String::new(),
-        pkcs11: None,
-    })
+    Ok((
+        ClientCertConfig {
+            host: host.to_owned(),
+            cert: rel.clone(),
+            key: String::new(),
+            pkcs11: None,
+        },
+        Some((rel, pem)),
+    ))
 }
 
 fn validate_rule(rule: &str) -> Result<(), CallError> {
@@ -511,12 +560,12 @@ async fn local_open(_cx: &Cx, _a: &Args<'_>) -> Result<Value, CallError> {
 }
 
 #[cfg(target_os = "linux")]
-fn local_close(cx: &Cx, id: u64) -> bool {
-    cx.d.traffic.stop_local(id)
+async fn local_close(cx: &Cx, id: u64) -> bool {
+    cx.d.traffic.stop_local_drain(id).await
 }
 
 #[cfg(not(target_os = "linux"))]
-fn local_close(_cx: &Cx, _id: u64) -> bool {
+async fn local_close(_cx: &Cx, _id: u64) -> bool {
     false
 }
 
@@ -544,7 +593,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .i64("id")?
                 .and_then(|n| u64::try_from(n).ok())
                 .ok_or_else(|| CallError::usage("id is a capture id"))?;
-            Ok(json!({"id": id, "closed": local_close(&cx, id)}))
+            Ok(json!({"id": id, "closed": local_close(&cx, id).await}))
         },
     );
     r.register(
@@ -560,12 +609,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .arg("on", "bool", "verify upstream certificates")
             .returns("map"),
         |cx: Cx, v| async move {
-            let a = Args::new("net.verify", &v);
-            let on = a.bool("on")?;
-            edit(&cx, |n| {
-                n.verify_upstream = on;
-                Ok(())
+            super::blocking(cx, move |cx| {
+                let a = Args::new("net.verify", &v);
+                let on = a.bool("on")?;
+                edit(&cx, |n| {
+                    n.verify_upstream = on;
+                    Ok(())
+                })
             })
+            .await
         },
     );
     r.register(
@@ -575,12 +627,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .arg("on", "bool", "invisible mode")
             .returns("map"),
         |cx: Cx, v| async move {
-            let a = Args::new("net.invisible", &v);
-            let on = a.bool("on")?;
-            edit(&cx, |n| {
-                n.invisible = on;
-                Ok(())
+            super::blocking(cx, move |cx| {
+                let a = Args::new("net.invisible", &v);
+                let on = a.bool("on")?;
+                edit(&cx, |n| {
+                    n.invisible = on;
+                    Ok(())
+                })
             })
+            .await
         },
     );
     r.register(
@@ -594,12 +649,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             )
             .returns("map"),
         |cx: Cx, v| async move {
-            let a = Args::new("net.ca_add", &v);
-            let p = a.req_str("path")?;
-            edit(&cx, |n| {
-                add_unique(&mut n.ca_certs, p);
-                Ok(())
+            super::blocking(cx, move |cx| {
+                let a = Args::new("net.ca_add", &v);
+                let p = a.req_str("path")?;
+                reject_imported(&p, "CA bundle")?;
+                edit(&cx, |n| {
+                    add_unique(&mut n.ca_certs, p);
+                    Ok(())
+                })
             })
+            .await
         },
     );
     r.register(
@@ -610,9 +669,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .arg("path", "string", "as added")
             .returns("map"),
         |cx: Cx, v| async move {
-            let a = Args::new("net.ca_rm", &v);
-            let p = a.req_str("path")?;
-            edit(&cx, |n| remove(&mut n.ca_certs, &p, "CA bundle"))
+            super::blocking(cx, move |cx| {
+                let a = Args::new("net.ca_rm", &v);
+                let p = a.req_str("path")?;
+                edit(&cx, |n| remove(&mut n.ca_certs, &p, "CA bundle"))
+            })
+            .await
         },
     );
     r.register(
@@ -631,22 +693,56 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("pkcs11_pin", "string", "token user PIN as {{secret:NAME}}"),
             ]),
         |cx: Cx, v| async move {
-            let a = Args::new("net.cert_add", &v);
-            let host = a.req_str("host")?;
-            validate_rule(&host)?;
-            let c = client_cert(&cx, &a, &host)?;
-            let new_cert = c.cert.clone();
-            let mut replaced = Vec::new();
-            let out = edit(&cx, |n| {
-                replaced = n.client_certs.iter().filter(|x| x.host == host).map(|x| x.cert.clone()).collect();
-                n.client_certs.retain(|x| x.host != host);
-                n.client_certs.push(c);
-                Ok(())
-            })?;
-            for cert in replaced.iter().filter(|c| imported(c) && **c != new_cert) {
-                let _ = std::fs::remove_file(path_of(&cx.d, cert));
-            }
-            Ok(out)
+            super::blocking(cx, move |cx| {
+                let a = Args::new("net.cert_add", &v);
+                let host = a.req_str("host")?;
+                validate_rule(&host)?;
+                let (c, pending_pem) = client_cert(&cx, &a, &host)?;
+                let _g = cx.d.net_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = cx.d.config.raw().net;
+                let mut wrote_new = None;
+                if let Some((rel, pem)) = pending_pem {
+                    let already_referenced = prev.client_certs.iter().any(|x| x.cert == rel);
+                    kage_rpc::paths::create_dir_0700(&path_of(&cx.d, IMPORTED))
+                        .map_err(|e| CallError::runtime(format!("create {IMPORTED}: {e}")))?;
+                    kage_rpc::paths::write_atomic_0600(&path_of(&cx.d, &rel), &pem)
+                        .map_err(|e| CallError::runtime(format!("write {rel}: {e}")))?;
+                    if !already_referenced {
+                        wrote_new = Some(rel);
+                    }
+                }
+                let mut next = prev.clone();
+                let replaced: Vec<String> = next
+                    .client_certs
+                    .iter()
+                    .filter(|x| x.host == host)
+                    .map(|x| x.cert.clone())
+                    .collect();
+                next.client_certs.retain(|x| x.host != host);
+                next.client_certs.push(c);
+                let apply_and_save = apply_net(&cx.d, &next, Some(&prev)).and_then(|()| {
+                    cx.d.config.update(|cfg| {
+                        cfg.net = next.clone();
+                        Ok(())
+                    })
+                });
+                let saved = match apply_and_save {
+                    Ok(saved) => saved,
+                    Err(err) => {
+                        if let Some(rel) = wrote_new {
+                            let _ = std::fs::remove_file(path_of(&cx.d, &rel));
+                        }
+                        return Err(err);
+                    }
+                };
+                for cert in replaced {
+                    if imported(&cert) && !saved.net.client_certs.iter().any(|x| x.cert == cert) {
+                        let _ = std::fs::remove_file(path_of(&cx.d, &cert));
+                    }
+                }
+                Ok(show(&cx.d, &saved.net))
+            })
+            .await
         },
     );
     r.register(
@@ -657,29 +753,38 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .arg("host", "string", "host rule as added")
             .returns("map"),
         |cx: Cx, v| async move {
-            let a = Args::new("net.cert_rm", &v);
-            let host = a.req_str("host")?;
-            let mut removed = Vec::new();
-            let out = edit(&cx, |n| {
-                removed = n
-                    .client_certs
-                    .iter()
-                    .filter(|x| x.host == host)
-                    .map(|x| x.cert.clone())
-                    .collect();
-                n.client_certs.retain(|x| x.host != host);
-                if removed.is_empty() {
-                    return Err(CallError::not_found(format!(
-                        "no client certificate for {host:?}"
-                    )));
+            super::blocking(cx, move |cx| {
+                let a = Args::new("net.cert_rm", &v);
+                let host = a.req_str("host")?;
+                let mut unlinked = Vec::new();
+                let out = edit(&cx, |n| {
+                    let removed: Vec<String> = n
+                        .client_certs
+                        .iter()
+                        .filter(|x| x.host == host)
+                        .map(|x| x.cert.clone())
+                        .collect();
+                    n.client_certs.retain(|x| x.host != host);
+                    if removed.is_empty() {
+                        return Err(CallError::not_found(format!(
+                            "no client certificate for {host:?}"
+                        )));
+                    }
+                    unlinked = removed
+                        .into_iter()
+                        .filter(|cert| {
+                            imported(cert) && !n.client_certs.iter().any(|x| x.cert == *cert)
+                        })
+                        .collect();
+                    Ok(())
+                })?;
+                // A PEM converted from PKCS#12 is removed once no rule references it.
+                for cert in &unlinked {
+                    let _ = std::fs::remove_file(path_of(&cx.d, cert));
                 }
-                Ok(())
-            })?;
-            // A PEM converted from PKCS#12 belongs to its rule.
-            for cert in removed.iter().filter(|c| imported(c)) {
-                let _ = std::fs::remove_file(path_of(&cx.d, cert));
-            }
-            Ok(out)
+                Ok(out)
+            })
+            .await
         },
     );
     r.register(
@@ -690,14 +795,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("map")
             .opts(&[("only", "bool", "add to the intercept-only list")]),
         |cx: Cx, v| async move {
-            let a = Args::new("net.pass_add", &v);
-            let rule = a.req_str("rule")?;
-            validate_rule(&rule)?;
-            let only = a.bool("only")?;
-            edit(&cx, |n| {
-                add_unique(if only { &mut n.intercept_only } else { &mut n.passthrough }, rule);
-                Ok(())
+            super::blocking(cx, move |cx| {
+                let a = Args::new("net.pass_add", &v);
+                let rule = a.req_str("rule")?;
+                validate_rule(&rule)?;
+                let only = a.bool("only")?;
+                edit(&cx, |n| {
+                    add_unique(if only { &mut n.intercept_only } else { &mut n.passthrough }, rule);
+                    Ok(())
+                })
             })
+            .await
         },
     );
     r.register(
@@ -709,16 +817,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("map")
             .opts(&[("only", "bool", "remove from the intercept-only list")]),
         |cx: Cx, v| async move {
-            let a = Args::new("net.pass_rm", &v);
-            let rule = a.req_str("rule")?;
-            let only = a.bool("only")?;
-            edit(&cx, |n| {
-                if only {
-                    remove(&mut n.intercept_only, &rule, "intercept-only rule")
-                } else {
-                    remove(&mut n.passthrough, &rule, "passthrough rule")
-                }
+            super::blocking(cx, move |cx| {
+                let a = Args::new("net.pass_rm", &v);
+                let rule = a.req_str("rule")?;
+                let only = a.bool("only")?;
+                edit(&cx, |n| {
+                    if only {
+                        remove(&mut n.intercept_only, &rule, "intercept-only rule")
+                    } else {
+                        remove(&mut n.passthrough, &rule, "passthrough rule")
+                    }
+                })
             })
+            .await
         },
     );
     r.register(
@@ -730,21 +841,24 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("map")
             .opts(&[("first", "bool", "insert before the other rules")]),
         |cx: Cx, v| async move {
-            let a = Args::new("net.route_add", &v);
-            let host = a.req_str("host")?;
-            validate_rule(&host)?;
-            let proxy = a.req_str("proxy")?;
-            let first = a.bool("first")?;
-            edit(&cx, |n| {
-                n.routes.retain(|r| r.host != host);
-                let r = RouteConfig { host, proxy };
-                if first {
-                    n.routes.insert(0, r);
-                } else {
-                    n.routes.push(r);
-                }
-                Ok(())
+            super::blocking(cx, move |cx| {
+                let a = Args::new("net.route_add", &v);
+                let host = a.req_str("host")?;
+                validate_rule(&host)?;
+                let proxy = a.req_str("proxy")?;
+                let first = a.bool("first")?;
+                edit(&cx, |n| {
+                    n.routes.retain(|r| r.host != host);
+                    let r = RouteConfig { host, proxy };
+                    if first {
+                        n.routes.insert(0, r);
+                    } else {
+                        n.routes.push(r);
+                    }
+                    Ok(())
+                })
             })
+            .await
         },
     );
     r.register(
@@ -755,16 +869,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .arg("host", "string", "host rule as added")
             .returns("map"),
         |cx: Cx, v| async move {
-            let a = Args::new("net.route_rm", &v);
-            let host = a.req_str("host")?;
-            edit(&cx, |n| {
-                let before = n.routes.len();
-                n.routes.retain(|r| r.host != host);
-                if n.routes.len() == before {
-                    return Err(CallError::not_found(format!("no route for {host:?}")));
-                }
-                Ok(())
+            super::blocking(cx, move |cx| {
+                let a = Args::new("net.route_rm", &v);
+                let host = a.req_str("host")?;
+                edit(&cx, |n| {
+                    let before = n.routes.len();
+                    n.routes.retain(|r| r.host != host);
+                    if n.routes.len() == before {
+                        return Err(CallError::not_found(format!("no route for {host:?}")));
+                    }
+                    Ok(())
+                })
             })
+            .await
         },
     );
 }

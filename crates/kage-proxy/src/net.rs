@@ -56,7 +56,23 @@ pub(crate) const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub type RouteFn =
     Arc<dyn Fn(&str) -> (Option<url::Url>, Arc<kage_engine::UpstreamTlsPolicy>) + Send + Sync>;
 
-/// A dialer honoring `--upstream`/`net.routes`: `direct` when `route` names no proxy.
+/// Adapts a [`DialFn`] into a `kage_engine::DirectTcpDialFn` so upstream proxy connects go
+/// through custom transports (e.g. macOS `--tun` `IP_BOUND_IF` sockets).
+fn as_direct_tcp(cancel: CancellationToken, direct: DialFn) -> kage_engine::DirectTcpDialFn {
+    Arc::new(move |addr: String| {
+        let cancel = cancel.clone();
+        let direct = Arc::clone(&direct);
+        Box::pin(async move {
+            let conn = direct(cancel, "tcp".to_owned(), addr)
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            Ok(Box::new(ConnIo(conn)) as kage_engine::BoxUpstreamIo)
+        })
+    })
+}
+
+/// A dialer honoring `--upstream`/`net.routes`: `direct` when `route` names no proxy, and uses
+/// `direct` to reach the upstream proxy itself (preserving e.g. `IP_BOUND_IF` on macOS TUN).
 pub fn routed_dialer(route: RouteFn, direct: DialFn) -> DialFn {
     Arc::new(
         move |cancel: CancellationToken, network: String, addr: String| {
@@ -64,15 +80,104 @@ pub fn routed_dialer(route: RouteFn, direct: DialFn) -> DialFn {
             let Some(proxy) = proxy else {
                 return direct(cancel, network, addr);
             };
+            let direct_tcp = as_direct_tcp(cancel.clone(), Arc::clone(&direct));
             Box::pin(async move {
                 tokio::select! {
                     () = cancel.cancelled() => Err(DialError::Io(io::Error::new(
                         io::ErrorKind::Interrupted,
                         format!("dial {addr}: cancelled"),
                     ))),
-                    res = kage_engine::dial_upstream(Some(&proxy), &addr, &tls) => res
+                    res = kage_engine::dial_upstream_with(Some(&proxy), &addr, &tls, Some(&direct_tcp)) => res
                         .map(|io| Box::new(io) as BoxConn)
                         .map_err(|e| DialError::Other(Box::new(e))),
+                }
+            })
+        },
+    )
+}
+
+/// Composes [`routed_dialer`] and [`gated_dialer`] safely: asks `gate` first (so pinned IPs
+/// cannot be bypassed or re-resolved), then routes through `route` (sending pinned IPs to any
+/// matching upstream proxy) or dials pinned IPs via `direct`, all under one deadline.
+pub fn routed_gated_dialer(route: RouteFn, gate: Arc<dyn ScopeGate>, direct: DialFn) -> DialFn {
+    Arc::new(
+        move |cancel: CancellationToken, network: String, addr: String| {
+            let route_fn = Arc::clone(&route);
+            let gate = Arc::clone(&gate);
+            let direct = Arc::clone(&direct);
+            Box::pin(async move {
+                let decision = tokio::select! {
+                    () = cancel.cancelled() => return Err(DialError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        format!("dial {addr}: cancelled"),
+                    ))),
+                    res = gate.route(network.clone(), addr.clone()) => res.map_err(gate_dial_error)?,
+                };
+                let (proxy, tls) = route_fn(&addr);
+                let direct_tcp = as_direct_tcp(cancel.clone(), Arc::clone(&direct));
+                let deadline = tokio::time::Instant::now() + DIRECT_DIAL_TIMEOUT;
+                match (decision, proxy) {
+                    (Route::System, None) => direct(cancel, network, addr).await,
+                    (Route::System, Some(proxy)) => tokio::select! {
+                        () = cancel.cancelled() => Err(DialError::Io(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            format!("dial {addr}: cancelled"),
+                        ))),
+                        res = tokio::time::timeout_at(
+                            deadline,
+                            kage_engine::dial_upstream_with(Some(&proxy), &addr, &tls, Some(&direct_tcp)),
+                        ) => match res {
+                            Err(_) => Err(DialError::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("dial {addr}: timed out"),
+                            ))),
+                            Ok(Ok(io)) => Ok(Box::new(io) as BoxConn),
+                            Ok(Err(e)) => Err(DialError::Other(Box::new(e))),
+                        }
+                    },
+                    (Route::Pinned(ips), proxy) => {
+                        let port = addr_port(&addr)?;
+                        let mut last = None;
+                        for &ip in &ips {
+                            if (network == "tcp4" && !ip.is_ipv4())
+                                || (network == "tcp6" && !ip.is_ipv6())
+                            {
+                                continue;
+                            }
+                            let target = SocketAddr::new(ip, port).to_string();
+                            let fut = async {
+                                if let Some(proxy) = &proxy {
+                                    kage_engine::dial_upstream_with(
+                                        Some(proxy),
+                                        &target,
+                                        &tls,
+                                        Some(&direct_tcp),
+                                    )
+                                    .await
+                                    .map(|io| Box::new(io) as BoxConn)
+                                    .map_err(|e| DialError::Other(Box::new(e)))
+                                } else {
+                                    direct(cancel.clone(), network.clone(), target).await
+                                }
+                            };
+                            match tokio::time::timeout_at(deadline, fut).await {
+                                Err(_) => {
+                                    return Err(DialError::Io(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        format!("dial {addr}: timed out"),
+                                    )));
+                                }
+                                Ok(Ok(conn)) => return Ok(conn),
+                                Ok(Err(err)) => last = Some(err),
+                            }
+                        }
+                        Err(last.unwrap_or_else(|| {
+                            DialError::Other(Box::new(AddrError {
+                                problem: AddrProblem::NoSuitableAddress,
+                                addr: joined_ips(&ips),
+                            }))
+                        }))
+                    }
                 }
             })
         },
@@ -173,6 +278,8 @@ pub fn gated_dialer(gate: Arc<dyn ScopeGate>, base: DialFn) -> DialFn {
                     Route::Pinned(ips) => ips,
                 };
                 let port = addr_port(&addr)?;
+                // Single deadline across all pinned IPs so multi-A/AAAA hosts cannot multiply timeout.
+                let deadline = tokio::time::Instant::now() + DIRECT_DIAL_TIMEOUT;
                 let mut last = None;
                 for &ip in &ips {
                     if (network == "tcp4" && !ip.is_ipv4()) || (network == "tcp6" && !ip.is_ipv6())
@@ -180,9 +287,20 @@ pub fn gated_dialer(gate: Arc<dyn ScopeGate>, base: DialFn) -> DialFn {
                         continue;
                     }
                     let target = SocketAddr::new(ip, port).to_string();
-                    match base(cancel.clone(), network.clone(), target).await {
-                        Ok(conn) => return Ok(conn),
-                        Err(err) => last = Some(err),
+                    match tokio::time::timeout_at(
+                        deadline,
+                        base(cancel.clone(), network.clone(), target),
+                    )
+                    .await
+                    {
+                        Err(_) => {
+                            return Err(DialError::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("dial {addr}: timed out"),
+                            )));
+                        }
+                        Ok(Ok(conn)) => return Ok(conn),
+                        Ok(Err(err)) => last = Some(err),
                     }
                 }
                 Err(last.unwrap_or_else(|| {

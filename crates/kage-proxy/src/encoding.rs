@@ -140,18 +140,15 @@ pub fn index_body(header: &Headers, body: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&dec).into_owned())
 }
 
-/// A streaming decoder undoing one `Content-Encoding` coding (`gzip`, `x-gzip`, `deflate`
-/// (zlib or raw), `br`, `zstd`) over `src`; gives `src` back for anything else (stacked codings
-/// included).
-pub fn decoding_reader(
+/// Most stacked `Content-Encoding` layers decoded in one stream.
+const MAX_ENCODING_LAYERS: usize = 4;
+
+/// Wraps `src` in a single content decoder; gives `src` back when `coding` is unsupported.
+fn decoding_layer(
     coding: &str,
     src: Box<dyn Read + Send>,
 ) -> Result<Box<dyn Read + Send>, Box<dyn Read + Send>> {
-    let coding = coding.trim().to_ascii_lowercase();
-    if coding.contains(',') {
-        return Err(src);
-    }
-    match coding.as_str() {
+    match coding {
         "gzip" | "x-gzip" => Ok(Box::new(MultiGzDecoder::new(src))),
         "deflate" => {
             // "deflate" is zlib (RFC 9110), but servers also send raw deflate: peek the zlib header.
@@ -172,10 +169,65 @@ pub fn decoding_reader(
         "zstd" => match zstd::stream::Decoder::new(src) {
             Ok(mut d) => match d.window_log_max(ZSTD_WINDOW_LOG_MAX) {
                 Ok(()) => Ok(Box::new(d)),
-                Err(_) => Err(Box::new(std::io::empty())),
+                // Return the original stream (buffered) instead of silently dropping it.
+                Err(_) => Err(Box::new(d.finish())),
             },
             Err(_) => Err(Box::new(std::io::empty())),
         },
         _ => Err(src),
+    }
+}
+
+/// A streaming decoder undoing one or more stacked `Content-Encoding` codings (`gzip`, `x-gzip`,
+/// `deflate` (zlib or raw), `br`, `zstd`, ignoring `identity`, up to 4 layers, decoded
+/// outermost-first per RFC 9110) over `src`; gives `src` back when nothing applies or an
+/// unsupported layer is present.
+pub fn decoding_reader(
+    coding: &str,
+    mut src: Box<dyn Read + Send>,
+) -> Result<Box<dyn Read + Send>, Box<dyn Read + Send>> {
+    let layers: Vec<String> = coding
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "identity")
+        .collect();
+    if layers.is_empty() || layers.len() > MAX_ENCODING_LAYERS {
+        return Err(src);
+    }
+    // Validate every layer before wrapping `src` so a bad later layer returns `src` untouched.
+    if layers
+        .iter()
+        .any(|c| !matches!(c.as_str(), "gzip" | "x-gzip" | "deflate" | "br" | "zstd"))
+    {
+        return Err(src);
+    }
+    // Content-Encoding lists codings in application order: undo outermost (last) first.
+    for layer in layers.iter().rev() {
+        src = decoding_layer(layer, src)?;
+    }
+    Ok(src)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+
+    #[test]
+    fn decoding_reader_handles_stacked_identity_and_gzip() {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"secret-payload").expect("write");
+        let body = gz.finish().expect("finish");
+        let mut r = decoding_reader("identity, gzip", Box::new(std::io::Cursor::new(body)))
+            .ok()
+            .expect("decoder");
+        let mut out = String::new();
+        r.read_to_string(&mut out).expect("read");
+        assert_eq!(out, "secret-payload");
+        assert!(
+            decoding_reader("gzip, unknown", Box::new(std::io::Cursor::new(Vec::new()))).is_err()
+        );
     }
 }

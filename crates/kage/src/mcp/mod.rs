@@ -84,6 +84,32 @@ struct Inner {
     events_started: AtomicBool,
     /// URIs a legacy client subscribed to with `resources/subscribe`.
     legacy_subs: Mutex<HashSet<String>>,
+    /// Sessions opened via `session_open` by this MCP server (allowed without re-validating).
+    owned_sessions: Mutex<HashSet<String>>,
+}
+
+impl Inner {
+    fn owns_session(&self, s: &str) -> bool {
+        s == self.key
+            || self
+                .owned_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(s)
+    }
+
+    fn record_owned_session(&self, handle: &str, id: &str) {
+        let mut owned = self
+            .owned_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !handle.is_empty() {
+            owned.insert(handle.to_owned());
+        }
+        if !id.is_empty() {
+            owned.insert(id.to_owned());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +126,7 @@ impl Inner {
             approvals: Mutex::new(HashMap::new()),
             events_started: AtomicBool::new(false),
             legacy_subs: Mutex::new(HashSet::new()),
+            owned_sessions: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -134,6 +161,7 @@ impl KageMcp {
             approvals: Mutex::new(HashMap::new()),
             events_started: AtomicBool::new(false),
             legacy_subs: Mutex::new(HashSet::new()),
+            owned_sessions: Mutex::new(HashSet::new()),
         })))
     }
 }

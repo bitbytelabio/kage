@@ -141,6 +141,9 @@ impl Proxy {
             scope_gate: opts.scope_gate.clone(),
             upstream_h3: std::sync::RwLock::new(opts.upstream_h3),
             alt_svc: crate::altsvc::AltSvcCache::default(),
+            direct_tcp: std::sync::RwLock::new(None),
+            allow_tunnel_h3: std::sync::atomic::AtomicBool::new(true),
+            has_intercept_only: std::sync::atomic::AtomicBool::new(false),
         });
         let (shutdown, _) = watch::channel(false);
         Ok(Arc::new(Self {
@@ -210,6 +213,28 @@ impl Proxy {
             .upstream_h3
             .write()
             .unwrap_or_else(|e| e.into_inner()) = policy;
+    }
+
+    /// Sets (or clears) a custom outbound TCP dialer for direct and upstream-proxy connections
+    /// (e.g. macOS `--tun` sockets bound to the host's physical interface).
+    pub fn set_direct_tcp_dialer(&self, dial: Option<crate::upstream::DirectTcpDialFn>) {
+        *self
+            .core
+            .direct_tcp
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = dial;
+    }
+
+    /// Enables or disables outbound `--upstream-h3` upgrades (disabled while macOS `--tun` is
+    /// active so unbound UDP/QUIC sockets cannot self-loop into `utunN`).
+    pub fn set_allow_tunnel_h3(&self, allow: bool) {
+        self.core.allow_tunnel_h3.store(allow, Ordering::Relaxed);
+    }
+
+    /// Tells the proxy whether an intercept-only allow-list is active so IP tunnels peek TLS
+    /// SNI on non-443 ports as well.
+    pub fn set_has_intercept_only(&self, on: bool) {
+        self.core.has_intercept_only.store(on, Ordering::Relaxed);
     }
 
     /// Returns the CA used for MITM leaf signing.
@@ -348,11 +373,13 @@ where
 {
     let client_conn = Arc::new(ClientConn::new(remote));
     let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
-    let _ = conn_ctx.tunnel_dial.set(TunnelDial(dial));
     let connect_url = authority_uri(&authority);
     let mut client = client;
+    let mut upstream = upstream;
     let mut initial = Vec::with_capacity(4096);
+    let mut server_initial = Vec::new();
     let mut tmp = [0u8; 4096];
+    let mut srv_tmp = [0u8; 4096];
     let peek_until = tokio::time::Instant::now() + TUNNEL_PEEK_TIMEOUT;
     let by_ip = core.should_intercept(&InterceptRequestInfo {
         method: "CONNECT".to_owned(),
@@ -360,16 +387,85 @@ where
         url: connect_url.clone(),
     });
     // A tunnel to an IP (transparent, TUN, `kage run`) is also matched by the name its client
-    // asks for in the TLS hello. The hello is read when the tunnel would be intercepted anyway
-    // (the peek below waits as long) or on 443, where a name rule may select it: a
-    // server-first protocol to an IP rules leave alone is relayed at once.
+    // asks for in the TLS hello. Peek when the IP would be intercepted, on 443, or when an
+    // `--only` list is active (so non-443 TLS still matches host rules). Racing `upstream.read`
+    // avoids stalling server-first protocols (SSH/SMTP/MySQL).
     let (host, port) = crate::detect::split_host_port(&authority);
-    let sni = if host.parse::<std::net::IpAddr>().is_ok() && (by_ip || port == Some("443")) {
-        read_hello_sni(&mut client, &mut initial, peek_until).await
+    let mut server_first = false;
+    let sni = if host.parse::<std::net::IpAddr>().is_ok()
+        && (by_ip || port == Some("443") || core.has_intercept_only())
+    {
+        match read_hello_sni(
+            &mut client,
+            &mut upstream,
+            &mut initial,
+            &mut server_initial,
+            peek_until,
+        )
+        .await
+        {
+            HelloPeek::Sni(name) => Some(name),
+            HelloPeek::None => None,
+            HelloPeek::ServerFirst => {
+                server_first = true;
+                None
+            }
+        }
     } else {
         None
     };
+    if server_first {
+        return TunnelOutcome::Opaque {
+            client: PrefixedStream::new(initial, client),
+            upstream: wrap_upstream(server_initial, upstream),
+        };
+    }
     let match_target = rule_target(&authority, sni.as_deref());
+    // Resolve host-based upstream routes against SNI (falling back to the dialed IP). When an
+    // SNI route picks a different upstream proxy (or `direct`) than the IP dial used, redial
+    // through that route so both intercepted and passthrough IP tunnels honor host routes.
+    let ip_proxy = core
+        .resolve_upstream_proxy(&UpstreamRequestInfo {
+            method: "CONNECT".to_owned(),
+            host: authority.clone(),
+            url: connect_url.clone(),
+        })
+        .ok()
+        .flatten();
+    let proxy_url = if match_target == authority {
+        ip_proxy.clone()
+    } else {
+        core.resolve_upstream_proxy(&UpstreamRequestInfo {
+            method: "CONNECT".to_owned(),
+            host: match_target.clone(),
+            url: connect_url.clone(),
+        })
+        .ok()
+        .flatten()
+    };
+    let mut effective_dial = dial;
+    if match_target != authority && proxy_url != ip_proxy {
+        drop(upstream);
+        match core.dial(proxy_url.as_ref(), &authority).await {
+            Ok(routed) => {
+                upstream = routed;
+                let core_r = Arc::clone(&core);
+                let proxy_r = proxy_url.clone();
+                let auth_r = authority.clone();
+                effective_dial = Arc::new(move || {
+                    let core_r = Arc::clone(&core_r);
+                    let proxy_r = proxy_r.clone();
+                    let auth_r = auth_r.clone();
+                    Box::pin(async move { core_r.dial(proxy_r.as_ref(), &auth_r).await })
+                });
+            }
+            Err(err) => {
+                debug!("sni-routed upstream dial for {match_target} ({authority}) failed: {err}");
+                return TunnelOutcome::Handled;
+            }
+        }
+    }
+    let _ = conn_ctx.tunnel_dial.set(TunnelDial(effective_dial));
     // The rules see both names (`url` keeps the dialed address): a passthrough of either wins.
     let intercept = if match_target == authority {
         by_ip
@@ -384,18 +480,47 @@ where
     if !intercept {
         return TunnelOutcome::Opaque {
             client: PrefixedStream::new(initial, client),
-            upstream,
+            upstream: wrap_upstream(server_initial, upstream),
         };
     }
 
     while initial.len() < 3 {
-        match tokio::time::timeout_at(peek_until, client.read(&mut tmp)).await {
-            Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
-            _ => {
-                return TunnelOutcome::Opaque {
-                    client: PrefixedStream::new(initial, client),
-                    upstream,
-                };
+        if initial.is_empty() {
+            tokio::select! {
+                res = client.read(&mut tmp) => match res {
+                    Ok(n) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+                    _ => {
+                        return TunnelOutcome::Opaque {
+                            client: PrefixedStream::new(initial, client),
+                            upstream: wrap_upstream(server_initial, upstream),
+                        };
+                    }
+                },
+                res = upstream.read(&mut srv_tmp) => {
+                    if let Ok(n) = res && n > 0 {
+                        server_initial.extend_from_slice(&srv_tmp[..n]);
+                    }
+                    return TunnelOutcome::Opaque {
+                        client: PrefixedStream::new(initial, client),
+                        upstream: wrap_upstream(server_initial, upstream),
+                    };
+                }
+                () = tokio::time::sleep_until(peek_until) => {
+                    return TunnelOutcome::Opaque {
+                        client: PrefixedStream::new(initial, client),
+                        upstream: wrap_upstream(server_initial, upstream),
+                    };
+                }
+            }
+        } else {
+            match tokio::time::timeout_at(peek_until, client.read(&mut tmp)).await {
+                Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+                _ => {
+                    return TunnelOutcome::Opaque {
+                        client: PrefixedStream::new(initial, client),
+                        upstream: wrap_upstream(server_initial, upstream),
+                    };
+                }
             }
         }
     }
@@ -423,14 +548,21 @@ where
             core: Arc::clone(&core),
             client: client_conn,
         };
-        run_connect_hooks(&core, &conn_ctx, &authority, connect_url, connect_headers).await;
+        run_connect_hooks(
+            &core,
+            &conn_ctx,
+            &authority,
+            connect_url.clone(),
+            connect_headers,
+        )
+        .await;
         conn_ctx.set_server_conn(server_conn);
         for addon in core.addons_snapshot() {
             addon.server_connected(&conn_ctx);
         }
         conn_ctx.client_conn.set_tls(true);
         let target = UpstreamTarget {
-            proxy_url: None,
+            proxy_url,
             addr: cert_target(&core, &authority, match_target),
         };
         let prefixed = PrefixedStream::new(initial, client);
@@ -973,27 +1105,66 @@ pub(crate) fn cert_target(core: &ProxyCore, authority: &str, match_target: Strin
     }
 }
 
+enum HelloPeek {
+    Sni(String),
+    None,
+    ServerFirst,
+}
+
+fn wrap_upstream(prefix: Vec<u8>, upstream: BoxUpstreamIo) -> BoxUpstreamIo {
+    if prefix.is_empty() {
+        upstream
+    } else {
+        Box::new(PrefixedStream::new(prefix, upstream))
+    }
+}
+
 /// Reads the client's first bytes into `initial` until `deadline`; when they start a TLS
 /// handshake, reads on until the whole ClientHello (at most `MAX_HELLO_RECORDS`) and returns
-/// its SNI.
+/// its SNI. While `initial` is still empty, races `upstream.read()` so server-first protocols
+/// (SSH/SMTP/MySQL banners) bail out immediately instead of stalling until `deadline`.
 async fn read_hello_sni<C: AsyncRead + Unpin>(
     client: &mut C,
+    upstream: &mut BoxUpstreamIo,
     initial: &mut Vec<u8>,
+    server_initial: &mut Vec<u8>,
     deadline: tokio::time::Instant,
-) -> Option<String> {
+) -> HelloPeek {
     let mut tmp = [0u8; 4096];
+    let mut srv_tmp = [0u8; 4096];
     loop {
         if !initial.is_empty() {
             match scan_client_hello(initial) {
-                HelloScan::Hello(m) => return crate::detect::sni_alpn(&m).0,
-                HelloScan::NotTls => return None,
-                HelloScan::Incomplete if initial.len() >= MAX_HELLO_RECORDS => return None,
+                HelloScan::Hello(m) => {
+                    return match crate::detect::sni_alpn(&m).0 {
+                        Some(name) => HelloPeek::Sni(name),
+                        None => HelloPeek::None,
+                    };
+                }
+                HelloScan::NotTls => return HelloPeek::None,
+                HelloScan::Incomplete if initial.len() >= MAX_HELLO_RECORDS => {
+                    return HelloPeek::None;
+                }
                 HelloScan::Incomplete => {}
             }
-        }
-        match tokio::time::timeout_at(deadline, client.read(&mut tmp)).await {
-            Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
-            _ => return None,
+            match tokio::time::timeout_at(deadline, client.read(&mut tmp)).await {
+                Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+                _ => return HelloPeek::None,
+            }
+        } else {
+            tokio::select! {
+                res = client.read(&mut tmp) => match res {
+                    Ok(n) if n > 0 => initial.extend_from_slice(&tmp[..n]),
+                    _ => return HelloPeek::None,
+                },
+                res = upstream.read(&mut srv_tmp) => {
+                    if let Ok(n) = res && n > 0 {
+                        server_initial.extend_from_slice(&srv_tmp[..n]);
+                    }
+                    return HelloPeek::ServerFirst;
+                }
+                () = tokio::time::sleep_until(deadline) => return HelloPeek::None,
+            }
         }
     }
 }

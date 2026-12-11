@@ -39,7 +39,7 @@ fn check(ex) {
         found.push(kg_req_issue("user-agent-dependent", "User agent-dependent response", "info", "firm", first,
             "different for " + kg_join(different, ", "),
             "The response depends on the User-Agent header: content shown to one agent is hidden from another, which hides pages from users or serves crawlers data users cannot see.",
-            "-", "Serve the same content to every client; use responsive design instead of agent sniffing, and never gate data on the User-Agent."));
+            "16", "Serve the same content to every client; use responsive design instead of agent sniffing, and never gate data on the User-Agent."));
     }
     found
 }

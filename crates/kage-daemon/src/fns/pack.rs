@@ -41,11 +41,13 @@ fn project_name(d: &Daemon) -> String {
 }
 
 fn temp_dir(d: &Daemon, what: &str) -> Result<PathBuf, CallError> {
-    let dir = d
-        .paths
-        .dir
-        .join("tmp")
-        .join(format!("{what}-{}", crate::util::now_millis()));
+    let mut nonce = [0u8; 8];
+    let _ = getrandom::fill(&mut nonce);
+    let dir = d.paths.dir.join("tmp").join(format!(
+        "{what}-{}-{}",
+        crate::util::now_millis(),
+        hex::encode(nonce)
+    ));
     std::fs::create_dir_all(&dir).map_err(io)?;
     Ok(dir)
 }

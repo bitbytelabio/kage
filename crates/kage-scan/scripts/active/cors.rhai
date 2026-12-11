@@ -29,25 +29,49 @@ fn check(ex) {
             "Origin: null → Access-Control-Allow-Origin: null" + (if cred_of(rn) { " (credentials)" } else { "" }),
             "A sandboxed iframe or data: page sends Origin: null, so accepting it exposes the response to any attacker page.",
             "942", remediation));
-        return found;
+        if cred_of(rn) {
+            return found;
+        }
     }
-    let suffix = scheme + "://" + authority + "." + t + ".example";
-    let rs = scan.probe(ex.id, "", "", #{set_header: ["Origin: " + suffix]});
-    if kg_header(rs, "access-control-allow-origin") == suffix {
-        found.push(kg_req_issue("cors-origin-bypass", "CORS: origin matched by suffix", sev_of(rs), "firm", rs,
-            "Origin: " + suffix + " → Access-Control-Allow-Origin: " + suffix,
-            "The server accepts origins that end with its own host name, so an attacker only needs a domain like " + authority + "." + t + ".example.",
-            "942", remediation));
-        return found;
+    let host = authority;
+    let port_part = "";
+    if authority.starts_with("[") {
+        let close = authority.index_of("]");
+        if close > 0 {
+            host = authority.sub_string(0, close + 1);
+            port_part = authority.sub_string(close + 1);
+        }
+    } else {
+        let colon = authority.index_of(":");
+        if colon >= 0 {
+            host = authority.sub_string(0, colon);
+            port_part = authority.sub_string(colon);
+        }
     }
-    let prefix = scheme + "://" + t + authority;
-    let rp = scan.probe(ex.id, "", "", #{set_header: ["Origin: " + prefix]});
-    if kg_header(rp, "access-control-allow-origin") == prefix {
-        found.push(kg_req_issue("cors-origin-bypass", "CORS: origin matched by prefix", sev_of(rp), "firm", rp,
-            "Origin: " + prefix + " → Access-Control-Allow-Origin: " + prefix,
-            "The server accepts origins that start with its own host name, so an attacker only needs a domain like " + t + authority + ".",
-            "942", remediation));
-        return found;
+    let is_ip = host.starts_with("[") || regex_is_match("^[0-9.]+$", host);
+    if !is_ip {
+        let prefix = scheme + "://" + host + "." + t + ".example" + port_part;
+        let rp = scan.probe(ex.id, "", "", #{set_header: ["Origin: " + prefix]});
+        if kg_header(rp, "access-control-allow-origin") == prefix {
+            found.push(kg_req_issue("cors-origin-bypass", "CORS: origin matched by prefix", sev_of(rp), "firm", rp,
+                "Origin: " + prefix + " → Access-Control-Allow-Origin: " + prefix + (if cred_of(rp) { " (credentials)" } else { "" }),
+                "The server accepts origins that start with its own host name, so an attacker only needs a domain like " + host + "." + t + ".example.",
+                "942", remediation));
+            if cred_of(rp) {
+                return found;
+            }
+        }
+        let suffix = scheme + "://" + t + host + port_part;
+        let rs = scan.probe(ex.id, "", "", #{set_header: ["Origin: " + suffix]});
+        if kg_header(rs, "access-control-allow-origin") == suffix {
+            found.push(kg_req_issue("cors-origin-bypass", "CORS: origin matched by suffix", sev_of(rs), "firm", rs,
+                "Origin: " + suffix + " → Access-Control-Allow-Origin: " + suffix + (if cred_of(rs) { " (credentials)" } else { "" }),
+                "The server accepts origins that end with its own host name, so an attacker only needs a domain like " + t + host + ".",
+                "942", remediation));
+            if cred_of(rs) {
+                return found;
+            }
+        }
     }
     if scheme == "https" {
         let plain = "http://" + authority;

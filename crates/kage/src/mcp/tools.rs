@@ -228,6 +228,35 @@ fn err_text(e: &RpcError) -> CallToolResult {
     text(t, true)
 }
 
+/// Ensures a caller-supplied `session` override does not silently spawn a brand-new unparented
+/// writable session bypassing `session_open` approval and `mcp:<pid>`'s budget/scope/reveal rules.
+async fn check_session_override(sh: &Inner, session: &str) -> Result<(), RpcError> {
+    if sh.owns_session(session) {
+        return Ok(());
+    }
+    let mut c = connect(&sh.data, sh.key.clone(), true).await?;
+    let list = c
+        .api
+        .list_sessions(kage_rpc::v1::Empty {})
+        .await
+        .map_err(|s| RpcError::from_status(&s))?
+        .into_inner();
+    let trimmed = session.trim();
+    let exists = list
+        .sessions
+        .iter()
+        .any(|s| s.handle == trimmed || s.id == trimmed || s.key == trimmed);
+    if !exists {
+        return Err(RpcError::new(
+            "not_found",
+            format!("session {session:?} is not open"),
+            kage_rpc::exit::NOT_FOUND,
+        )
+        .with_hint("open a new session with session_open first, or omit session to use this MCP client's session"));
+    }
+    Ok(())
+}
+
 /// Calls `func` over a fresh connection as `session`.
 pub(super) async fn call_fn(
     sh: &Inner,
@@ -236,6 +265,7 @@ pub(super) async fn call_fn(
     args: Value,
     idem: Option<&str>,
 ) -> Result<Value, RpcError> {
+    check_session_override(sh, &session).await?;
     let mut c = connect(&sh.data, session, true).await?;
     c.call_idempotent(func, args, idem.unwrap_or_default().to_owned())
         .await
@@ -298,14 +328,21 @@ fn as_session(sh: &Inner, session: &str, what: String) -> String {
     }
 }
 
+/// Raises a read call's effect to `Mutates` when targeting another client's session.
+fn session_effect(sh: &Inner, session: &str, effect: Effect) -> Effect {
+    if sh.owns_session(session) {
+        effect
+    } else {
+        effect.max(Effect::Mutates)
+    }
+}
+
 /// What a call needs approved: its prompt text and effect; `None` for tools that only read.
 fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect)> {
     if let Some(d) = sh.typed.get(name) {
         let (session, args, _) = typed_call(sh, d, a);
-        return Some((
-            as_session(sh, &session, call_summary(&d.name, &args)),
-            d.effect_of(&args),
-        ));
+        let eff = session_effect(sh, &session, d.effect_of(&args));
+        return Some((as_session(sh, &session, call_summary(&d.name, &args)), eff));
     }
     let session = a["session"].as_str().unwrap_or(&sh.key);
     match name {
@@ -317,10 +354,8 @@ fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect)> {
                 json!({})
             };
             // A function this build does not know (a newer daemon) counts as sending.
-            Some((
-                as_session(sh, session, call_summary(func, &args)),
-                effect_of(func, &args).unwrap_or(Effect::Sends),
-            ))
+            let eff = session_effect(sh, session, effect_of(func, &args).unwrap_or(Effect::Sends));
+            Some((as_session(sh, session, call_summary(func, &args)), eff))
         }
         // A script may do anything its session may: it counts as sending.
         "exec" => Some((
@@ -342,6 +377,10 @@ fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect)> {
                 a["session"].as_str().unwrap_or(&sh.key)
             ),
             Effect::Sends,
+        )),
+        "session_list" if !sh.owns_session(session) => Some((
+            as_session(sh, session, "session_list".to_owned()),
+            Effect::Mutates,
         )),
         _ => None,
     }
@@ -434,12 +473,14 @@ async fn run(
                     ..OpenSessionReq::default()
                 })
                 .await?;
+            sh.record_owned_session(&s.handle, &s.id);
             Ok(text(
                 json!({"session": s.handle, "tag": s.tag, "scope": s.scope}).to_string(),
                 false,
             ))
         }
         "session_list" => {
+            check_session_override(sh, &session).await?;
             let mut c = connect(&sh.data, session, true).await?;
             Ok(text(
                 c.call("session.ls", json!({})).await?.to_string(),
@@ -489,6 +530,7 @@ async fn exec(
     code: String,
     a: &Value,
 ) -> Result<CallToolResult, RpcError> {
+    check_session_override(sh, &session).await?;
     let mut c = connect(&sh.data, session, true).await?;
     let mut stream = c
         .api

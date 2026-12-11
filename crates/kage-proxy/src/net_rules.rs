@@ -120,7 +120,10 @@ impl Traffic {
         let only = HostList::parse(intercept_only)?;
         let mut g = self.net.write().unwrap_or_else(|e| e.into_inner());
         g.passthrough = pass;
+        let has_only = only.is_some();
         g.intercept_only = only;
+        drop(g);
+        self.proxy.set_has_intercept_only(has_only);
         Ok(())
     }
 
@@ -145,13 +148,19 @@ impl Traffic {
     /// The upstream proxy for a direct send to `target` (`host:port` or a URL): the first
     /// matching route (`direct`: none), else the global upstream.
     pub fn upstream_for(&self, target: &str) -> Option<url::Url> {
-        if let Some(route) = self
-            .net
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .route(target)
+        self.upstream_for_any(&[target])
+    }
+
+    /// Like [`Self::upstream_for`], checking explicit routes against each name in `targets` in
+    /// order (e.g. TLS SNI first, then dialed IP) before falling back to the global upstream.
+    pub(crate) fn upstream_for_any(&self, targets: &[&str]) -> Option<url::Url> {
         {
-            return route;
+            let net = self.net.read().unwrap_or_else(|e| e.into_inner());
+            for target in targets {
+                if let Some(route) = net.route(target) {
+                    return route;
+                }
+            }
         }
         self.upstream
             .read()

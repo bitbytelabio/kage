@@ -65,6 +65,14 @@ pub(crate) struct ProxyCore {
     pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
     pub upstream_h3: std::sync::RwLock<crate::UpstreamH3>,
     pub alt_svc: crate::altsvc::AltSvcCache,
+    /// Optional TCP dialer override (e.g. macOS `--tun` `IP_BOUND_IF` binding) so direct dials,
+    /// upstream proxy dials, and rewrite/intercept retargets do not self-loop into `utunN`.
+    pub direct_tcp: std::sync::RwLock<Option<crate::upstream::DirectTcpDialFn>>,
+    /// Set `false` while macOS `--tun` is active so unbound QUIC sockets do not loop into `utunN`.
+    pub allow_tunnel_h3: std::sync::atomic::AtomicBool,
+    /// True when an `--only` (`intercept_only`) host list is active so IP tunnels peek SNI on
+    /// non-443 ports too.
+    pub has_intercept_only: std::sync::atomic::AtomicBool,
 }
 
 impl ProxyCore {
@@ -75,12 +83,42 @@ impl ProxyCore {
         target_addr: &str,
     ) -> Result<crate::upstream::BoxUpstreamIo, ProxyError> {
         let tls = self.tls_policy();
+        let direct_tcp = self
+            .direct_tcp
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         match &self.scope_gate {
-            None => crate::upstream::dial_upstream(proxy_url, target_addr, &tls).await,
+            None => {
+                crate::upstream::dial_upstream_with(
+                    proxy_url,
+                    target_addr,
+                    &tls,
+                    direct_tcp.as_ref(),
+                )
+                .await
+            }
             Some(gate) => {
-                crate::upstream::dial_gated(gate.as_ref(), proxy_url, target_addr, &tls).await
+                crate::upstream::dial_gated_with(
+                    gate.as_ref(),
+                    proxy_url,
+                    target_addr,
+                    &tls,
+                    direct_tcp.as_ref(),
+                )
+                .await
             }
         }
+    }
+
+    pub(crate) fn allow_tunnel_h3(&self) -> bool {
+        self.allow_tunnel_h3
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn has_intercept_only(&self) -> bool {
+        self.has_intercept_only
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Dials for a flow of `conn_ctx`: a tunnel from `Proxy::serve_tunnel` re-dials its own

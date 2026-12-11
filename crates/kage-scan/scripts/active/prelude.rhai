@@ -138,10 +138,13 @@ fn kg_similar(a, b) {
     diff(a.x, b.x).similarity
 }
 
-// First value of request header `name` of the recorded exchange, or "".
+// First value of request header `name` of the effective request (including any active scan
+// `--persona`), falling back to the recorded exchange's headers, or "".
 fn kg_req_header(ex, name) {
     let want = name.to_lower();
-    for h in history.request(ex.id).headers {
+    let sp = scan.points(ex.id);
+    let hdrs = if "headers" in sp { sp.headers } else { history.request(ex.id).headers };
+    for h in hdrs {
         if h[0].to_lower() == want {
             return h[1];
         }

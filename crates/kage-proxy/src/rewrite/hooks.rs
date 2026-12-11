@@ -199,15 +199,15 @@ pub fn dry_run_hook(
     if phase == PHASE_WS_MESSAGE {
         return Err(HookError::InvalidPhase);
     }
-    let (hook_timeout, phase_timeout) = hook_budgets();
+    // A dry run disables `local_rpc`, so do not pad its deadline with `local_rpc_timeout()`.
     let mut hs = HookSet {
         req: Vec::new(),
         resp: Vec::new(),
         ws: Vec::new(),
         trace_key: trace_key.to_vec(),
         errors: HookErrorTable::default(),
-        hook_timeout,
-        phase_timeout,
+        hook_timeout: DEFAULT_HOOK_TIMEOUT,
+        phase_timeout: DEFAULT_PHASE_HOOK_TIMEOUT,
     };
     if phase == PHASE_REQUEST {
         hs.req.push(ch);
@@ -246,15 +246,15 @@ pub fn dry_run_ws_hook(
     if ch.phase != PHASE_WS_MESSAGE {
         return Err(HookError::InvalidPhase);
     }
-    let (hook_timeout, phase_timeout) = hook_budgets();
+    // A dry run disables `local_rpc`, so do not pad its deadline with `local_rpc_timeout()`.
     let hs = HookSet {
         req: Vec::new(),
         resp: Vec::new(),
         ws: vec![ch],
         trace_key: trace_key.to_vec(),
         errors: HookErrorTable::default(),
-        hook_timeout,
-        phase_timeout,
+        hook_timeout: DEFAULT_HOOK_TIMEOUT,
+        phase_timeout: DEFAULT_PHASE_HOOK_TIMEOUT,
     };
     Ok(kage_hook::without_local_rpc(|| {
         hs.apply_ws(handshake, from_client, binary, body)

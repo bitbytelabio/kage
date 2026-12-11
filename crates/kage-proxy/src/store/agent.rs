@@ -222,6 +222,18 @@ pub(crate) fn head_header(head: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Every value of `name` in an HTTP head joined by `", "` (e.g. duplicate `Content-Encoding` lines).
+pub(crate) fn head_headers_joined(head: &str, name: &str) -> String {
+    head.lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn parse_cursor(c: &str) -> Result<(i64, String)> {
     let bad = || Error::InvalidCursor {
         cursor: c.to_owned(),
@@ -567,7 +579,7 @@ impl Traffic {
         self.flush();
         let (head, src, stored) = self.body_source(id, side)?;
         let content_type = head_header(&head, "Content-Type");
-        let content_encoding = head_header(&head, "Content-Encoding");
+        let content_encoding = head_headers_joined(&head, "Content-Encoding");
         let (reader, decoded): (Box<dyn Read + Send>, bool) = if decode
             && !content_encoding.is_empty()
             && !content_encoding.eq_ignore_ascii_case("identity")
@@ -683,7 +695,7 @@ impl Traffic {
         Ok(Some(BlobLocation {
             path,
             compression,
-            content_encoding: head_header(&head, "Content-Encoding"),
+            content_encoding: head_headers_joined(&head, "Content-Encoding"),
             hash,
             plaintext_size: u64::try_from(size).unwrap_or(0),
         }))
@@ -907,6 +919,9 @@ impl Traffic {
 
     /// Findings, highest severity first, then newest.
     pub fn issues(&self, q: &IssueQuery) -> Result<Vec<IssueRow>> {
+        if q.in_scope && self.scope_active() {
+            let _ = self.scope_sync()?;
+        }
         let mut sql = format!("SELECT {ISSUE_COLS} FROM issues WHERE id>?1");
         if q.host.is_some() {
             sql.push_str(" AND host=?2");

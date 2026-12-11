@@ -82,8 +82,11 @@ async fn run(core: Arc<EngineCore>) {
             if !first_gated {
                 while batch.len() < core.cfg.read_freq.min(room) {
                     match core.try_next_slotted() {
-                        Some(job) if job.gate.is_some() => {
-                            held = Some(job);
+                        Some(mut job) if job.gate.is_some() => {
+                            // Do not hold a second pool permit while `batch` runs: release its
+                            // slot and return it to the front of the retry queue.
+                            job.slot = None;
+                            core.queue.push_retry(job);
                             break;
                         }
                         Some(job) => batch.push(job),

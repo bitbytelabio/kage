@@ -293,8 +293,7 @@ impl ConfigFile {
         self.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub(crate) fn set(&self, key: &str, value: &str) -> Result<(), CallError> {
-        let mut c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn apply_key(c: &mut Config, key: &str, value: &str) -> Result<(), CallError> {
         let b = |v: &str| match v {
             "true" | "1" | "yes" | "on" => Ok(true),
             "false" | "0" | "no" | "off" | "" => Ok(false),
@@ -347,7 +346,16 @@ impl ConfigFile {
                     .with_hint(format!("keys: {}", KEYS.join(", "))));
             }
         }
-        Self::write(&self.path, &c)
+        Ok(())
+    }
+
+    pub(crate) fn set(&self, key: &str, value: &str) -> Result<(), CallError> {
+        let mut c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = c.clone();
+        Self::apply_key(&mut next, key, value)?;
+        Self::write(&self.path, &next)?;
+        *c = next;
+        Ok(())
     }
 
     /// Edits the file's settings with `f` and saves them; nothing changes when `f` fails.

@@ -191,8 +191,9 @@ fn render_curl(p: &Parsed, url: &str, body: &[u8]) -> String {
     }
     if body.contains(&0) {
         // A shell argument cannot hold NUL: printf writes the bytes to curl's stdin.
+        // `--` stops a `-`-prefixed body from being parsed as a printf option.
         let _ = write!(out, " \\\n  --data-binary @-");
-        return format!("printf '{}' | {out}", printf_quote(body));
+        return format!("printf -- '{}' | {out}", printf_quote(body));
     }
     if !body.is_empty() {
         let quoted = match std::str::from_utf8(body) {
@@ -299,10 +300,15 @@ mod tests {
         };
         let out = render_curl(&p, "http://h/[a]", b"a\0b%'\\");
         assert!(
-            out.starts_with("printf 'a\\000b%%'\\''\\\\' | curl -g "),
+            out.starts_with("printf -- 'a\\000b%%'\\''\\\\' | curl -g "),
             "{out}"
         );
         assert!(out.contains("--data-binary @-"), "{out}");
+        let dash = render_curl(&p, "http://h/", b"-n\0x");
+        assert!(
+            dash.starts_with("printf -- '-n\\000x' | curl -g "),
+            "{dash}"
+        );
         assert!(render_curl(&p, "http://h/", b"x").starts_with("curl -g -i -s -k"));
     }
 }

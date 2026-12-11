@@ -59,8 +59,8 @@ pub use quic::{QUIC_HELLO_TIMEOUT, QuicClientIo, QuicOutcome, QuicResolveFn};
 pub use reverse::ReverseTarget;
 pub use sse::{MAX_SSE_BUFFER, SseParser, parse_sse_event};
 pub use upstream::{
-    BoxUpstreamIo, ClientCertRule, PrefixedStream, UpstreamIo, UpstreamProxyFn,
+    BoxUpstreamIo, ClientCertRule, DirectTcpDialFn, PrefixedStream, UpstreamIo, UpstreamProxyFn,
     UpstreamRequestInfo, UpstreamTlsPolicy, build_upstream_tls_config, dial_http_connect_upstream,
-    dial_socks4_upstream, dial_socks5_upstream, dial_upstream, load_ca_bundle, load_client_cert,
-    quic_crypto, server_name_for_upstream,
+    dial_socks4_upstream, dial_socks5_upstream, dial_upstream, dial_upstream_with, load_ca_bundle,
+    load_client_cert, quic_crypto, server_name_for_upstream,
 };

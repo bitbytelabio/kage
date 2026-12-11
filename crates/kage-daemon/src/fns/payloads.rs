@@ -127,10 +127,13 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
                             m.parse::<i64>().map_err(|_| bad("bad month"))?,
                             d.parse::<i64>().map_err(|_| bad("bad day"))?,
                         );
-                        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+                        if !(-9999..=9999).contains(&y)
+                            || !(1..=12).contains(&m)
+                            || !(1..=31).contains(&d)
+                        {
                             return Err(bad("bad date"));
                         }
-                        Ok(days_from_civil(y, m, d))
+                        days_from_civil(y, m, d).ok_or_else(|| bad("bad date"))
                     }
                     _ => Err(bad("dates are YYYY-MM-DD")),
                 }
@@ -140,23 +143,35 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
                 .next()
                 .filter(|f| !f.is_empty())
                 .unwrap_or("YYYY-MM-DD");
-            if step <= 0 || (b - a).abs() / step >= MAX_SET as i64 {
+            let diff = b
+                .checked_sub(a)
+                .and_then(i64::checked_abs)
+                .ok_or_else(|| bad("date range overflows"))?;
+            if step <= 0 || diff / step >= MAX_SET as i64 {
                 return Err(bad(
                     "the /STEPd step must be positive and the range at most 1000000 dates",
                 ));
             }
-            let dir = if b < a { -step } else { step };
+            let dir = if b < a {
+                step.checked_neg().ok_or_else(|| bad("bad date step"))?
+            } else {
+                step
+            };
             let mut out = Vec::new();
             let mut n = a;
             while if dir < 0 { n >= b } else { n <= b } {
-                let (y, m, d) = civil_from_days(n);
+                let (y, m, d) =
+                    civil_from_days(n).ok_or_else(|| bad("date out of supported range"))?;
                 out.push(
                     format
                         .replace("YYYY", &format!("{y:04}"))
                         .replace("MM", &format!("{m:02}"))
                         .replace("DD", &format!("{d:02}")),
                 );
-                n += dir;
+                let Some(next) = n.checked_add(dir) else {
+                    break;
+                };
+                n = next;
             }
             Ok(out)
         }
@@ -177,7 +192,16 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
                 .take(MAX_SET)
                 .collect())
         }
-        "list" => Ok(rest.split(',').map(str::to_owned).collect()),
+        "list" => {
+            let mut out = Vec::new();
+            for item in rest.split(',') {
+                if out.len() >= MAX_SET {
+                    return Err(bad("more than 1000000 payloads"));
+                }
+                out.push(item.to_owned());
+            }
+            Ok(out)
+        }
         "chars" => {
             let (set, len) = rest
                 .rsplit_once(':')
@@ -204,26 +228,31 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
+fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
+    let y = if m <= 2 { y.checked_sub(1)? } else { y };
     let era = y.div_euclid(400);
-    let yoe = y - era * 400;
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
     let mp = (m + 9) % 12;
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
+fn civil_from_days(z: i64) -> Option<(i64, i64, i64)> {
+    let z = z.checked_add(719_468)?;
     let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
+    let doe = z.checked_sub(era.checked_mul(146_097)?)?;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
+    let y = yoe
+        .checked_add(era.checked_mul(400)?)?
+        .checked_add(i64::from(m <= 2))?;
+    Some((y, m, d))
 }
 
 /// One processing rule, applied to every payload in order.
@@ -432,6 +461,10 @@ mod tests {
                 .len(),
             2
         );
+        // Extreme years and huge ranges return usage error instead of panicking/wrapping.
+        assert!(set_of(&json!("date:999999999999999-01-01..2024-01-01")).is_err());
+        assert!(set_of(&json!("date:-999999999999999-01-01..999999999999999-01-01")).is_err());
+        assert!(set_of(&json!("date:0001-01-01..9999-12-31")).is_err());
     }
 
     #[test]

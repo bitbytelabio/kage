@@ -27,6 +27,9 @@ use kage_wire::bytes::{latin1_decode, wire_bytes};
 
 type Fallible<T> = Result<T, Box<EvalAltResult>>;
 
+/// Most bytes `read_file` or a single `read_lines` line may hold (matches Rhai's string cap).
+const MAX_SCRIPT_FILE_BYTES: u64 = 16 << 20;
+
 const FINISHED: &str = "Cannot queue any more items - the run has finished";
 const CANCELLED: &str = "run cancelled";
 
@@ -143,8 +146,17 @@ impl Iterator for LineIter {
 
     fn next(&mut self) -> Option<Fallible<String>> {
         let mut line = Vec::new();
-        match lock(&self.0).read_until(b'\n', &mut line) {
+        let mut guard = lock(&self.0);
+        match guard
+            .by_ref()
+            .take(MAX_SCRIPT_FILE_BYTES + 1)
+            .read_until(b'\n', &mut line)
+        {
             Ok(0) => None,
+            Ok(_) if line.len() as u64 > MAX_SCRIPT_FILE_BYTES => Some(Err(format!(
+                "read_lines: line exceeds {MAX_SCRIPT_FILE_BYTES} bytes"
+            )
+            .into())),
             Ok(_) => {
                 if line.last() == Some(&b'\n') {
                     line.pop();
@@ -533,17 +545,24 @@ fn queue(
             {
                 return Err(format!("gate '{name}' is already open").into());
             }
-            if kind == EngineKind::Threaded {
-                let unopened_total: usize = gates
-                    .values()
-                    .filter(|g| !g.is_opening())
-                    .map(|g| g.active())
-                    .sum();
-                if unopened_total + 1 > core.cfg.concurrent_connections {
-                    return Err(
-                        "You have queued more gated requests than concurrent_connections, so your run will deadlock".into(),
-                    );
-                }
+            let unopened_total: usize = gates
+                .values()
+                .filter(|g| !g.is_opening())
+                .map(|g| g.active())
+                .sum();
+            if let Some(cap) = shared.slots.as_ref().map(|s| s.capacity())
+                && unopened_total + 1 > cap
+            {
+                return Err(format!(
+                    "You have queued more gated requests than the pool allows in flight (max_concurrent {cap}), so your run will deadlock"
+                )
+                .into());
+            }
+            if kind == EngineKind::Threaded && unopened_total + 1 > core.cfg.concurrent_connections
+            {
+                return Err(
+                    "You have queued more gated requests than concurrent_connections, so your run will deadlock".into(),
+                );
             }
             match gates.get(name).cloned() {
                 Some(gate) => {
@@ -1011,9 +1030,13 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
     let s = Arc::clone(shared);
     engine.register_fn("read_file", move |path: &str| -> Fallible<String> {
         let mut bytes = Vec::new();
-        open(&s, path)
-            .and_then(|mut f| f.read_to_end(&mut bytes).map_err(|e| e.to_string()))
+        let file = open(&s, path).map_err(|e| format!("read_file: {path}: {e}"))?;
+        file.take(MAX_SCRIPT_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
             .map_err(|e| format!("read_file: {path}: {e}"))?;
+        if bytes.len() as u64 > MAX_SCRIPT_FILE_BYTES {
+            return Err(format!("read_file: {path}: exceeds {MAX_SCRIPT_FILE_BYTES} bytes").into());
+        }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     });
 

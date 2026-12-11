@@ -276,13 +276,20 @@ where
     S::Future: Send + 'static,
 {
     tokio::spawn(async move {
-        let upgraded = match hyper::upgrade::on(req).await {
-            Ok(u) => u,
-            Err(err) => {
-                debug!("h2c upgrade failed: {err}");
-                return;
-            }
-        };
+        let upgraded =
+            match tokio::time::timeout(crate::upstream::HANDSHAKE_TIMEOUT, hyper::upgrade::on(req))
+                .await
+            {
+                Ok(Ok(u)) => u,
+                Ok(Err(err)) => {
+                    debug!("h2c upgrade failed: {err}");
+                    return;
+                }
+                Err(_) => {
+                    debug!("h2c upgrade timed out");
+                    return;
+                }
+            };
         let io = UpgradedIo::new(TokioIo::new(upgraded), settings, block);
         if let Err(err) = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             .max_concurrent_streams(100)

@@ -137,34 +137,55 @@ pub(crate) fn register(engine: &mut Engine) {
             })?
             .map_err(|e| format!("json_decode: {e}").into())
         })
-        .register_fn("base64_encode", |data: Dynamic| {
-            with_bytes(&data, "base64_encode", |b| STANDARD.encode(b))
+        .register_fn("base64_encode", |data: Dynamic| -> Fallible<String> {
+            with_bytes(&data, "base64_encode", |b| {
+                if b.len().div_ceil(3).saturating_mul(4) > MAX_DATA_BYTES {
+                    return Err(crate::codec::too_large());
+                }
+                Ok(STANDARD.encode(b))
+            })?
         })
         .register_fn("base64_decode", |data: Dynamic| -> Fallible<Blob> {
             with_bytes(&data, "base64_decode", |b| {
                 base64_decode_with(&BASE64_STD_LENIENT, b, "base64_decode")
             })?
         })
-        .register_fn("base64url_encode", |data: Dynamic| {
-            with_bytes(&data, "base64url_encode", |b| BASE64_URL.encode(b))
+        .register_fn("base64url_encode", |data: Dynamic| -> Fallible<String> {
+            with_bytes(&data, "base64url_encode", |b| {
+                if b.len().div_ceil(3).saturating_mul(4) > MAX_DATA_BYTES {
+                    return Err(crate::codec::too_large());
+                }
+                Ok(BASE64_URL.encode(b))
+            })?
         })
         .register_fn("base64url_decode", |data: Dynamic| -> Fallible<Blob> {
             with_bytes(&data, "base64url_decode", |b| {
                 base64_decode_with(&BASE64_URL, b, "base64url_decode")
             })?
         })
-        .register_fn("hex_encode", |data: Dynamic| {
-            with_bytes(&data, "hex_encode", |b| hex::encode(b))
+        .register_fn("hex_encode", |data: Dynamic| -> Fallible<String> {
+            with_bytes(&data, "hex_encode", |b| {
+                if b.len().saturating_mul(2) > MAX_DATA_BYTES {
+                    return Err(crate::codec::too_large());
+                }
+                Ok(hex::encode(b))
+            })?
         })
         .register_fn("hex_decode", |data: Dynamic| -> Fallible<Blob> {
             with_bytes(&data, "hex_decode", |b| {
                 crate::codec::hex_decode_lenient(b, "hex_decode")
             })?
         })
-        .register_fn("url_encode", |data: Dynamic| {
+        .register_fn("url_encode", |data: Dynamic| -> Fallible<String> {
             with_bytes(&data, "url_encode", |b| {
-                form_urlencoded::byte_serialize(b).collect::<String>()
-            })
+                let mut out = String::with_capacity(b.len().min(MAX_DATA_BYTES));
+                for piece in form_urlencoded::byte_serialize(b) {
+                    if !push_str_bounded(&mut out, piece, MAX_DATA_BYTES) {
+                        return Err(crate::codec::too_large());
+                    }
+                }
+                Ok(out)
+            })?
         })
         .register_fn("url_decode", |data: Dynamic| -> Fallible<String> {
             let out = with_bytes(&data, "url_decode", |b| {

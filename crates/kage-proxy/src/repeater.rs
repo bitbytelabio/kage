@@ -570,21 +570,11 @@ impl Traffic {
             .map_err(|e| format!("macro exchange read: {e}"))?
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("macro exchange {} not found", step.exchange_id))?;
-        // The step's own texts, variables filled, then placeholders expanded (vault reads).
-        let step_url = step
-            .url
-            .as_deref()
-            .map(|u| kage_session::fill_vars(u, vars))
-            .transpose()?;
-        let step_body = step
-            .body
-            .as_deref()
-            .map(|b| kage_session::fill_vars(b, vars))
-            .transpose()?;
-        let mut step_headers = Vec::with_capacity(step.set_headers.len());
-        for (n, v) in &step.set_headers {
-            step_headers.push((n.clone(), kage_session::fill_vars(v, vars)?));
-        }
+        // Expand vault placeholders on the step's static templates *before* substituting
+        // target-captured `{{var:…}}` values so a server response cannot inject `{{secret:…}}`.
+        let step_url = step.url.clone();
+        let step_body = step.body.clone();
+        let step_headers = step.set_headers.clone();
         let (step_url, step_body, step_headers) = match expand {
             Some(ex) => {
                 let ex = Arc::clone(ex);
@@ -602,6 +592,19 @@ impl Traffic {
             }
             None => (step_url, step_body, step_headers),
         };
+        let step_url = step_url
+            .as_deref()
+            .map(|u| kage_session::fill_vars(u, vars))
+            .transpose()?;
+        let step_body = step_body
+            .as_deref()
+            .map(|b| kage_session::fill_vars(b, vars))
+            .transpose()?;
+        let mut filled_headers = Vec::with_capacity(step_headers.len());
+        for (n, v) in step_headers {
+            filled_headers.push((n, kage_session::fill_vars(&v, vars)?));
+        }
+        let step_headers = filled_headers;
         let target = step_url.clone().unwrap_or_else(|| view.url.clone());
         let url = url::Url::parse(&target).map_err(|e| format!("macro url: {e}"))?;
         let admit = match gate {
@@ -849,12 +852,20 @@ impl Traffic {
             .ok_or_else(|| fail(ReplayFailure::Timeout))?
             .map_err(|e| fail(ReplayFailure::Send(e.without_url())))?;
 
+        let compressed = resp
+            .headers()
+            .contains_key(reqwest::header::CONTENT_ENCODING);
+        let wire_cap = if compressed {
+            MAX_REPLAY_RESPONSE.saturating_mul(4)
+        } else {
+            MAX_REPLAY_RESPONSE
+        };
         let read = until(deadline, async {
             let mut data = Vec::new();
             while let Some(chunk) = resp.chunk().await? {
-                let remain = (MAX_REPLAY_RESPONSE + 1).saturating_sub(data.len());
+                let remain = (wire_cap + 1).saturating_sub(data.len());
                 data.extend_from_slice(&chunk[..chunk.len().min(remain)]);
-                if data.len() > MAX_REPLAY_RESPONSE {
+                if data.len() > wire_cap {
                     break;
                 }
             }
@@ -885,8 +896,8 @@ impl Traffic {
         }
 
         let mut truncated = false;
-        if data.len() > MAX_REPLAY_RESPONSE {
-            data.truncate(MAX_REPLAY_RESPONSE);
+        if data.len() > wire_cap {
+            data.truncate(wire_cap);
             truncated = true;
         }
         // The client asks for no transparent decompression (the raw bytes are recorded), so

@@ -61,6 +61,13 @@ pub struct FnDesc {
     /// Options that, when set ([`Args::flag`], fails closed), raise the call's effect.
     #[serde(skip)]
     pub escalations: Vec<(&'static str, Effect)>,
+    /// Optional per-call effect override (e.g. `cached: true` keeping a polling function read-only).
+    #[serde(skip)]
+    pub effect_fn: Option<fn(&Value) -> Effect>,
+    /// Allowed string values for closed-enum arguments/options (emitted in `json_schema` and
+    /// checked in `check_args`).
+    #[serde(skip)]
+    pub enums: Vec<(&'static str, &'static [&'static str])>,
 }
 
 impl FnDesc {
@@ -76,7 +83,23 @@ impl FnDesc {
             options: Vec::new(),
             destructive: false,
             escalations: Vec::new(),
+            effect_fn: None,
+            enums: Vec::new(),
         }
+    }
+
+    /// Declares allowed string values for closed-enum parameter or option `name`.
+    #[must_use]
+    pub fn enum_values(mut self, name: &'static str, values: &'static [&'static str]) -> Self {
+        self.enums.push((name, values));
+        self
+    }
+
+    /// Computes a call's base effect from its arguments before escalations.
+    #[must_use]
+    pub fn dynamic_effect(mut self, f: fn(&Value) -> Effect) -> Self {
+        self.effect_fn = Some(f);
+        self
     }
 
     /// Raises the call's effect to `effect` when option `opt` is set.
@@ -88,12 +111,13 @@ impl FnDesc {
 
     /// The effect of one call: the declared one, raised by every set escalating option.
     pub fn effect_of(&self, args: &Value) -> Effect {
+        let base = self.effect_fn.map_or(self.effect, |f| f(args));
         let a = Args::new(&self.name, args);
         self.escalations
             .iter()
             .filter(|(k, _)| a.flag(k))
             .map(|(_, e)| *e)
-            .fold(self.effect, Effect::max)
+            .fold(base, Effect::max)
     }
 
     /// Marks the function as deleting or overwriting state.
@@ -214,6 +238,19 @@ impl FnDesc {
                 self.name
             )));
         };
+        for p in self.params.iter().filter(|p| !p.flatten && p.required) {
+            if map.get(p.name).is_none_or(Value::is_null) {
+                return Err(CallError::usage(format!(
+                    "{}: missing required argument `{}`",
+                    self.name, p.name
+                ))
+                .with_hint(format!(
+                    "signature: {} (kage ref {})",
+                    self.signature(),
+                    self.name
+                )));
+            }
+        }
         for (k, v) in map {
             let Some(ty) = self.type_of(k) else {
                 let names = self
@@ -238,6 +275,17 @@ impl FnDesc {
                     type_phrase(ty)
                 )));
             }
+            if let Some((_, allowed)) = self.enums.iter().find(|(n, _)| *n == k.as_str())
+                && let Some(s) = v.as_str()
+                && !s.is_empty()
+                && !allowed.iter().any(|a| a.eq_ignore_ascii_case(s))
+            {
+                return Err(CallError::usage(format!(
+                    "{}: `{k}` must be one of {}, got {s:?}",
+                    self.name,
+                    allowed.join(", ")
+                )));
+            }
         }
         Ok(())
     }
@@ -246,14 +294,20 @@ impl FnDesc {
     pub fn json_schema(&self) -> Value {
         let mut props = Map::new();
         let mut required = Vec::new();
+        let enum_for = |name: &str| {
+            self.enums
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, vs)| *vs)
+        };
         for p in self.params.iter().filter(|p| !p.flatten) {
-            props.insert(p.name.to_owned(), schema_of(p.ty, p.doc));
+            props.insert(p.name.to_owned(), schema_of(p.ty, p.doc, enum_for(p.name)));
             if p.required {
                 required.push(Value::String(p.name.to_owned()));
             }
         }
         for (name, ty, doc) in &self.options {
-            props.insert((*name).to_owned(), schema_of(ty, doc));
+            props.insert((*name).to_owned(), schema_of(ty, doc, enum_for(name)));
         }
         let mut s = Map::new();
         s.insert("type".to_owned(), Value::String("object".to_owned()));
@@ -366,10 +420,14 @@ struct Entry<C> {
 pub type CallObserver<C> =
     Arc<dyn Fn(&C, &FnDesc, &Value, &Result<Value, CallError>, std::time::Duration) + Send + Sync>;
 
+/// Checked before every [`Registry::call`] handler runs (RPC, `exec`, script jobs).
+pub type CallGuard<C> = Arc<dyn Fn(&C, &FnDesc, &Value) -> Result<(), CallError> + Send + Sync>;
+
 /// Registered functions, by dotted name.
 pub struct Registry<C> {
     fns: BTreeMap<String, Entry<C>>,
     observer: std::sync::OnceLock<CallObserver<C>>,
+    guard: std::sync::OnceLock<CallGuard<C>>,
 }
 
 impl<C> Default for Registry<C> {
@@ -377,6 +435,7 @@ impl<C> Default for Registry<C> {
         Self {
             fns: BTreeMap::new(),
             observer: std::sync::OnceLock::new(),
+            guard: std::sync::OnceLock::new(),
         }
     }
 }
@@ -430,12 +489,18 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
         } else {
             args
         };
+        let check = |cx: &C, args: &Value| -> Result<(), CallError> {
+            if let Some(g) = self.guard.get() {
+                g(cx, desc, args)?;
+            }
+            desc.check_args(args)
+        };
         let Some(o) = self.observer.get() else {
-            desc.check_args(&args)?;
+            check(&cx, &args)?;
             return h(cx, args).await;
         };
         let started = std::time::Instant::now();
-        let res = match desc.check_args(&args) {
+        let res = match check(&cx, &args) {
             Ok(()) => h(cx.clone(), args.clone()).await,
             Err(e) => Err(e),
         };
@@ -446,6 +511,11 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
     /// Installs the observer told about every call (once; later calls are ignored).
     pub fn observe(&self, f: CallObserver<C>) {
         let _ = self.observer.set(f);
+    }
+
+    /// Installs the guard checked before every call (once; later calls are ignored).
+    pub fn guard(&self, f: CallGuard<C>) {
+        let _ = self.guard.set(f);
     }
 
     /// The registered name closest to `name` (method part or whole name), when close enough.
@@ -493,7 +563,7 @@ fn type_phrase(ty: &str) -> &'static str {
     }
 }
 
-fn schema_of(ty: &str, doc: &str) -> Value {
+fn schema_of(ty: &str, doc: &str, allowed: Option<&[&str]>) -> Value {
     let t = match ty {
         "int" => Some("integer"),
         "float" => Some("number"),
@@ -506,6 +576,15 @@ fn schema_of(ty: &str, doc: &str) -> Value {
     let mut m = Map::new();
     if let Some(t) = t {
         m.insert("type".to_owned(), Value::String(t.to_owned()));
+        if t == "array" {
+            m.insert("items".to_owned(), Value::Object(Map::new()));
+        }
+    }
+    if let Some(vs) = allowed {
+        m.insert(
+            "enum".to_owned(),
+            Value::Array(vs.iter().map(|s| Value::String((*s).to_owned())).collect()),
+        );
     }
     if !doc.is_empty() {
         m.insert("description".to_owned(), Value::String(doc.to_owned()));
@@ -752,9 +831,32 @@ mod tests {
         let s = r.get("http.send").unwrap().json_schema();
         assert_eq!(s["additionalProperties"], json!(false));
         assert_eq!(s["properties"]["timeout"]["type"], "integer");
+        assert_eq!(s["properties"]["set_header"]["items"], json!({}));
         assert_eq!(
             r.get("history.get").unwrap().json_schema()["required"],
             json!(["id"])
+        );
+        // Required params are enforced in check_args.
+        let miss = r.call((), "history.get", json!({})).await.unwrap_err();
+        assert!(
+            miss.message.contains("missing required argument `id`"),
+            "{}",
+            miss.message
+        );
+        // Closed enum values are emitted in schema and enforced in check_args.
+        r.register(
+            FnDesc::new("demo.op", Effect::Reads)
+                .arg("mode", "string", "mode")
+                .enum_values("mode", &["fast", "slow"]),
+            |(), v| async move { Ok(v) },
+        );
+        let ds = r.get("demo.op").unwrap().json_schema();
+        assert_eq!(ds["properties"]["mode"]["enum"], json!(["fast", "slow"]));
+        assert!(r.call((), "demo.op", json!({"mode": "fast"})).await.is_ok());
+        assert!(
+            r.call((), "demo.op", json!({"mode": "invalid"}))
+                .await
+                .is_err()
         );
     }
 

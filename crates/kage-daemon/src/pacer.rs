@@ -67,14 +67,6 @@ impl Pacer {
             tokio::time::sleep(w).await;
         }
     }
-
-    /// For blocking threads (Intruder's request check).
-    pub(crate) fn acquire_blocking(&self, host: &str, rps: f64) {
-        let w = self.reserve(host, rps);
-        if !w.is_zero() {
-            std::thread::sleep(w);
-        }
-    }
 }
 
 #[cfg(test)]

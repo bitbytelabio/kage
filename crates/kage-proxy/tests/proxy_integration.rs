@@ -2384,7 +2384,7 @@ async fn spawn_echo_origin(tls: bool) -> (SocketAddr, tokio::task::JoinHandle<()
     (addr, task)
 }
 
-async fn wait_held(tr: &Traffic, n: usize) -> Vec<InterceptItem> {
+async fn wait_held(tr: &Traffic, n: usize) -> Vec<Arc<InterceptItem>> {
     timeout(TEST_TIMEOUT, async {
         loop {
             let items = tr.intercept().items();
@@ -2398,7 +2398,7 @@ async fn wait_held(tr: &Traffic, n: usize) -> Vec<InterceptItem> {
     .expect("held items")
 }
 
-async fn wait_held_response(tr: &Traffic) -> Vec<InterceptItem> {
+async fn wait_held_response(tr: &Traffic) -> Vec<Arc<InterceptItem>> {
     timeout(TEST_TIMEOUT, async {
         loop {
             let items = tr.intercept().items();

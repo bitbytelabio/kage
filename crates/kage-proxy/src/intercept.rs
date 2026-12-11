@@ -239,6 +239,10 @@ impl Edit {
                     r.url = u;
                 }
                 let headers_given = self.headers.is_some();
+                let caller_set_ce = self.headers.as_ref().is_some_and(|hs| {
+                    hs.iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                });
                 if let Some(hs) = self.headers {
                     let (h, order) = build_headers(hs);
                     r.header = h;
@@ -256,6 +260,9 @@ impl Edit {
                     for h in STALE_ON_BODY {
                         r.header.del(h);
                     }
+                    if !caller_set_ce {
+                        r.header.del("Content-Encoding");
+                    }
                 }
             }
             InterceptPhase::Response => {
@@ -265,6 +272,10 @@ impl Edit {
                 if let Some(s) = self.status {
                     r.status_code = s;
                 }
+                let caller_set_ce = self.headers.as_ref().is_some_and(|hs| {
+                    hs.iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                });
                 if let Some(hs) = self.headers {
                     r.header = build_headers(hs).0;
                 }
@@ -272,6 +283,9 @@ impl Edit {
                     r.body = Some(b);
                     for h in STALE_ON_BODY {
                         r.header.del(h);
+                    }
+                    if !caller_set_ce {
+                        r.header.del("Content-Encoding");
                     }
                     r.header.del("ETag");
                 }
@@ -461,12 +475,13 @@ impl Intercept {
         self.lock().held.len()
     }
 
-    /// Held items in arrival order.
-    pub fn items(&self) -> Vec<InterceptItem> {
+    /// Held items in arrival order (shared via `Arc`, avoiding deep-cloning large bodies under
+    /// the global intercept mutex).
+    pub fn items(&self) -> Vec<Arc<InterceptItem>> {
         self.lock()
             .held
             .values()
-            .map(|h| (*h.item).clone())
+            .map(|h| Arc::clone(&h.item))
             .collect()
     }
 
@@ -691,8 +706,9 @@ impl Intercept {
             return Verdict::Forward;
         };
         // Decoding and the filter (regexes, scripts, scope) may take a while: off the async
-        // worker. The filter sees the plaintext the operator would edit, with the headers as
-        // received; the held item then shows no `Content-Encoding`.
+        // worker. Keep `Content-Encoding` intact on `flow` until `park_filtered` succeeds so any
+        // `Park::Stale` refilter sees the exact received headers; the held `InterceptItem` hides
+        // `Content-Encoding` when decoded so the operator edits plaintext cleanly.
         let (encoded, hold) = blocking(|| {
             let encoded = decode_for_hold(flow, phase);
             let ctx = HoldCtx {
@@ -702,13 +718,9 @@ impl Intercept {
                 ws: None,
             };
             let hold = self.filtered(&ctx, default_timeout);
-            if encoded.is_some()
-                && let Some(h) = phase_headers(flow, phase)
-            {
-                h.del("Content-Encoding");
-            }
             (encoded, hold)
         });
+        let was_decoded = encoded.is_some();
         let parked = {
             let flow_ref: &Flow = flow;
             self.park_filtered(
@@ -716,7 +728,14 @@ impl Intercept {
                 phase,
                 epoch,
                 hold,
-                |id, timeout_secs| new_item(id, tag.clone(), phase, flow_ref, timeout_secs),
+                |id, timeout_secs| {
+                    let mut item = new_item(id, tag.clone(), phase, flow_ref, timeout_secs);
+                    if was_decoded {
+                        item.headers
+                            .retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+                    }
+                    item
+                },
                 || {
                     let ctx = HoldCtx {
                         tag: &tag,
@@ -733,6 +752,9 @@ impl Intercept {
             restore_encoding(flow, phase, encoded);
             return Verdict::Forward;
         };
+        if was_decoded && let Some(h) = phase_headers(flow, phase) {
+            h.del("Content-Encoding");
+        }
         match self.decision(id, rx, timeout_secs).await {
             None | Some(Decision::Forward(None)) => {
                 restore_encoding(flow, phase, encoded);

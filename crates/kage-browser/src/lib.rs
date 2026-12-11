@@ -333,7 +333,14 @@ impl Running {
     ) -> Result<Value> {
         let mut ev = self.cdp.subscribe();
         let nav = self
-            .call(Some(sid), "Page.navigate", json!({"url": url}))
+            .cdp
+            .call_ext(
+                Some(sid),
+                "Page.navigate",
+                json!({"url": url}),
+                CALL_TIMEOUT,
+                paused,
+            )
             .await?;
         if let Some(e) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
             return Err(Error::Page(format!("navigate {url}: {e}")));

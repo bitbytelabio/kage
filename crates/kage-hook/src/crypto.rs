@@ -111,8 +111,13 @@ pub(crate) fn register(engine: &mut Engine) {
             },
         )
         .register_fn("random_bytes", random_bytes)
-        .register_fn("base32_encode", |data: Dynamic| {
-            with_bytes(&data, "base32_encode", |b| data_encoding::BASE32.encode(b))
+        .register_fn("base32_encode", |data: Dynamic| -> Fallible<String> {
+            with_bytes(&data, "base32_encode", |b| {
+                if data_encoding::BASE32.encode_len(b.len()) > crate::engine::MAX_DATA_BYTES {
+                    return Err(crate::codec::too_large());
+                }
+                Ok(data_encoding::BASE32.encode(b))
+            })?
         })
         .register_fn("base32_decode", |data: Dynamic| -> Fallible<Blob> {
             with_text(&data, "base32_decode", |t| {
