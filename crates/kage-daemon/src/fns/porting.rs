@@ -47,16 +47,8 @@ const PAGE_OPTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-fn read_file(path: &str, max: u64) -> Result<Vec<u8>, CallError> {
-    let meta = std::fs::metadata(path).map_err(|e| CallError::not_found(format!("{path}: {e}")))?;
-    if meta.len() > max {
-        return Err(CallError::usage(format!(
-            "{path}: {} bytes, more than the {max} allowed",
-            meta.len()
-        )));
-    }
-    std::fs::read(path).map_err(|e| CallError::runtime(format!("{path}: {e}")))
-}
+/// Largest HAR file `import.har` reads.
+const MAX_HAR: u64 = 2 << 30;
 
 pub(super) fn register(r: &mut Registry<Cx>) {
     let mut export_opts: Vec<(&str, &str, &str)> = vec![("max", "int", "entries (default 5000)")];
@@ -64,7 +56,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("export.har", Effect::Mutates)
             .doc("Writes the exchanges matching the history.ls filters to a HAR 1.2 file, oldest first (bodies included, base64 when binary). Returns {out, exported, matched, bytes, truncated}.")
-            .arg("out", "path", "the .har file to write")
+            .arg("out", "path", "the .har file to write (inside the project)")
             .returns("map")
             .opts(&export_opts),
         |cx: Cx, v| {
@@ -81,21 +73,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 };
                 let (doc, meta) = cx.d.traffic.export_har(&q, opts).map_err(proxy_err)?;
                 let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| CallError::runtime(e.to_string()))?;
-                std::fs::write(&out, &bytes).map_err(|e| CallError::runtime(format!("{out}: {e}")))?;
-                Ok(json!({"out": out, "exported": meta.exported, "matched": meta.total_matched, "bytes": bytes.len(), "truncated": meta.truncated}))
+                let path = crate::confine::write_confined(&cx.d, &out, &bytes, "out")?;
+                Ok(json!({"out": path.display().to_string(), "exported": meta.exported, "matched": meta.total_matched, "bytes": bytes.len(), "truncated": meta.truncated}))
             })
         },
     );
     r.register(
         FnDesc::new("import.har", Effect::Mutates)
             .doc("Imports a HAR file's entries as exchanges (origin import; duplicates skipped). Returns {imported, skipped, failed, truncated, errors}.")
-            .arg("file", "path", "the .har file")
+            .arg("file", "path", "the .har file (inside the project)")
             .returns("map")
             .opts(&[("max", "int", "entries (default 20000)")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("import.har", &v);
-                let raw = read_file(&a.req_str("file")?, 2 << 30)?;
+                let (_, raw) = crate::confine::read_confined(&cx.d, &a.req_str("file")?, MAX_HAR, "file")?;
                 let opts = HarImportOptions {
                     max_entries: usize::try_from(a.i64_or("max", 20_000)?.clamp(1, 1_000_000)).unwrap_or(20_000),
                     ..HarImportOptions::default()
@@ -108,7 +100,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("import.spec", Effect::Mutates)
             .doc("Imports an API description, OpenAPI 3 or Swagger 2 (JSON or YAML) or a Postman v2 collection: each operation becomes a request-only exchange (origin import) with example values, ready for repeater, intruder or `job start scan`. Returns {format, imported, skipped, failed, truncated, ids, errors}.")
-            .arg("file", "path", "the spec or collection")
+            .arg("file", "path", "the spec or collection (inside the project)")
             .returns("map")
             .opts(&[
                 ("base_url", "string", "absolute base URL; overrides the document's servers/host"),
@@ -118,7 +110,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("import.spec", &v);
-                let raw = read_file(&a.req_str("file")?, kage_proxy::MAX_SPEC_BYTES as u64)?;
+                let (_, raw) = crate::confine::read_confined(&cx.d, &a.req_str("file")?, kage_proxy::MAX_SPEC_BYTES as u64, "file")?;
                 let variables: BTreeMap<String, String> = match a.get("vars") {
                     None | Some(Value::Null) => BTreeMap::new(),
                     Some(Value::Object(m)) => m

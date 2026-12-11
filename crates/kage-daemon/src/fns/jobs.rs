@@ -581,6 +581,9 @@ fn check_scripts(cx: &Cx, a: &Args<'_>, strength: &str) -> Result<Vec<ScanCheck>
     Ok(checks)
 }
 
+/// Largest `--checks` script.
+const MAX_CHECK_SCRIPT: u64 = 1 << 20;
+
 /// Check scripts: `checks` names a .rhai file or a directory of them (relative to the project).
 fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<ScanCheck>, CallError> {
     if let Some(src) = a.str("source") {
@@ -593,17 +596,12 @@ fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<ScanCheck>, CallError> {
     let p = a
         .req_str("checks")
         .map_err(|e| e.with_hint("--checks FILE.rhai|DIR (scripts defining fn check(ex))"))?;
-    let mut path = std::path::PathBuf::from(&p);
-    if path.is_relative() {
-        path =
-            cx.d.paths
-                .data
-                .parent()
-                .unwrap_or(&cx.d.paths.data)
-                .join(path);
-    }
+    let path = crate::confine::resolve_confined(&cx.d, &p, "checks")?;
     let read = |f: &std::path::Path| {
-        std::fs::read_to_string(f).map_err(|e| CallError::usage(format!("{}: {e}", f.display())))
+        let f = f.to_string_lossy();
+        crate::confine::read_confined(&cx.d, &f, MAX_CHECK_SCRIPT, "check script").and_then(|(_, b)| {
+            String::from_utf8(b).map_err(|_| CallError::usage(format!("check script {f}: not UTF-8")))
+        })
     };
     if path.is_dir() {
         let mut files: Vec<_> = std::fs::read_dir(&path)

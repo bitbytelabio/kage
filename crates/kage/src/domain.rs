@@ -551,33 +551,19 @@ async fn share(fmt: Fmt, data: &Path, key: String, words: &[String]) -> Result<u
     let to = to.ok_or_else(|| usage("--to LINK (kage link ls)"))?;
     let target = crate::links::resolve(data, &to)?;
     let mut c = connect(data, key.clone(), true).await?;
-    // In the project's 0700 daemon dir, never a shared temp dir.
-    let dir = c.paths.dir.join("tmp");
-    kage_rpc::paths::create_dir_0700(&dir)
-        .map_err(|e| RpcError::new("io", e.to_string(), exit::RUNTIME))?;
-    let tmp = dir.join(format!(
-        "share-{}-{}.kpack",
-        std::process::id(),
-        crate::client::rand_suffix()
-    ));
-    let mut args = serde_json::json!({"out": tmp, "accounts": [name], "include_secrets": secrets});
+    // Inline: each daemon only touches files inside its own project.
+    let mut args = serde_json::json!({"inline": true, "accounts": [name], "include_secrets": secrets});
     if let Some(p) = &pass {
         args["passphrase"] = Value::String(p.clone());
     }
-    c.call("pack.export", args).await?;
-    let mut other = connect(&target, key, true).await;
-    let res = match other.as_mut() {
-        Ok(o) => {
-            let mut args = serde_json::json!({"file": tmp});
-            if let Some(p) = &pass {
-                args["passphrase"] = Value::String(p.clone());
-            }
-            o.call("pack.import", args).await
-        }
-        Err(e) => Err(e.clone()),
-    };
-    let _ = std::fs::remove_file(&tmp);
-    let v = res?;
+    let packed = c.call("pack.export", args).await?;
+    let pack = packed["data"].as_str().unwrap_or_default().to_owned();
+    let mut other = connect(&target, key, true).await?;
+    let mut args = serde_json::json!({"data": pack});
+    if let Some(p) = &pass {
+        args["passphrase"] = Value::String(p.clone());
+    }
+    let v = other.call("pack.import", args).await?;
     Ok(print(
         fmt,
         &serde_json::json!({"shared": name, "to": to, "result": v}),

@@ -12,7 +12,7 @@ use kage_vault::{
 use serde_json::{Value, json};
 
 use super::blocking;
-use crate::daemon::Cx;
+use crate::daemon::{Cx, Daemon};
 use crate::util::now;
 
 pub(crate) fn vault_err(e: VaultError) -> CallError {
@@ -115,17 +115,23 @@ fn patch_of(a: &Args<'_>) -> AccountPatch {
     }
 }
 
-/// OTP spec from `uri`, `qr` (base64 image or a file path), or `secret` + parameters.
-fn otp_spec(a: &Args<'_>) -> Result<OtpSpec, CallError> {
+/// Largest `--qr` image file.
+const MAX_QR_IMAGE: u64 = 4 << 20;
+/// Largest FUJIN CSV export.
+const MAX_FUJIN_CSV: u64 = 64 << 20;
+/// Largest FUJIN `secret.key` file.
+const MAX_KEY_FILE: u64 = 4096;
+
+/// OTP spec from `uri`, `qr` (base64 image or a file in the project), or `secret` + parameters.
+fn otp_spec(d: &Daemon, a: &Args<'_>) -> Result<OtpSpec, CallError> {
     let mut spec = if let Some(uri) = a.str("uri") {
         otpauth::parse(&uri).map_err(|e| CallError::usage(e.to_string()))?
     } else if let Some(qr) = a.str("qr") {
-        let bytes = if std::path::Path::new(&qr).is_file() {
-            std::fs::read(&qr).map_err(|e| CallError::usage(format!("read {qr}: {e}")))?
-        } else {
-            STANDARD
+        let bytes = match crate::confine::read_file_or_text(d, &qr, MAX_QR_IMAGE, "qr")? {
+            Some(b) => b,
+            None => STANDARD
                 .decode(qr.trim())
-                .map_err(|_| CallError::usage("qr: a readable file path or base64 image bytes"))?
+                .map_err(|_| CallError::usage("qr: a file in the project or base64 image bytes"))?,
         };
         let found = otpauth::qr_decode(&bytes).map_err(|e| CallError::usage(e.to_string()))?;
         let uri = found
@@ -481,7 +487,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             blocking(cx, move |cx| {
                 let a = Args::new("account.otp_add", &v);
                 let name = a.req_str("name")?;
-                let spec = otp_spec(&a)?;
+                let spec = otp_spec(&cx.d, &a)?;
                 cx.d.vault.otp_add(&name, &a.str_or("label", "default"), &spec).map_err(vault_err)?;
                 Ok(json!({"account": name, "kind": spec.kind.as_str(), "algorithm": spec.algorithm.as_str(), "digits": spec.digits, "period": spec.period, "counter": spec.counter, "issuer": spec.issuer, "secret": mask("otp_seed", &spec.secret)}))
             })
@@ -775,14 +781,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     return Err(CallError::usage("vault import supports: fujin"));
                 }
                 let read = |k: &str| -> Result<Option<String>, CallError> {
-                    a.str(k).map(|p| std::fs::read_to_string(&p).map_err(|e| CallError::usage(format!("{k} {p}: {e}")))).transpose()
+                    a.str(k)
+                        .map(|p| {
+                            crate::confine::read_confined(&cx.d, &p, MAX_FUJIN_CSV, k)
+                                .and_then(|(_, b)| String::from_utf8(b).map_err(|_| CallError::usage(format!("{k} {p}: not UTF-8"))))
+                        })
+                        .transpose()
                 };
                 let accounts = read("accounts")?.ok_or_else(|| CallError::usage("missing --accounts test_accounts.csv"))?;
                 let key_src = a.str("key").or_else(|| std::env::var("FUJIN_SECRET_KEY").ok());
                 let key = match key_src {
                     None => None,
                     Some(k) => {
-                        let text = std::fs::read_to_string(&k).unwrap_or(k);
+                        let text = match crate::confine::read_file_or_text(&cx.d, &k, MAX_KEY_FILE, "key")? {
+                            Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                            None => k,
+                        };
                         Some(kage_vault::seal::SealKey::parse(&text).map_err(|_| CallError::usage("the FUJIN key must be 32 bytes, hex or base64"))?)
                     }
                 };

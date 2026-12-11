@@ -18,6 +18,9 @@ use crate::daemon::{Cx, Daemon};
 use crate::state::db_err;
 use crate::util::{now, proxy_err};
 
+/// Largest `--image` file.
+const MAX_IMAGE: u64 = 4 << 20;
+
 fn api_key(d: &Daemon) -> Option<String> {
     d.vault
         .secret_get(None, None, "2captcha.api_key")
@@ -152,13 +155,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 return Err(CallError::budget(format!("captcha cap reached ({used}/{cap} today)")).with_hint("kage config set captcha.cap N"));
             }
             let (task, kind, url) = if let Some(img) = a.str("image") {
-                let path = {
-                    let p = std::path::PathBuf::from(&img);
-                    if p.is_relative() { cx.d.paths.data.parent().unwrap_or(&cx.d.paths.data).join(p) } else { p }
+                let file = {
+                    let (d, img) = (Arc::clone(&cx.d), img.clone());
+                    tokio::task::spawn_blocking(move || crate::confine::read_file_or_text(&d, &img, MAX_IMAGE, "image"))
+                        .await
+                        .map_err(|e| CallError::runtime(e.to_string()))??
                 };
-                let b64 = match std::fs::read(&path) {
-                    Ok(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
-                    Err(_) => img,
+                let b64 = match file {
+                    Some(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
+                    None => img,
                 };
                 let kind = a.str_or("kind", "normal");
                 let mut extra = Map::new();

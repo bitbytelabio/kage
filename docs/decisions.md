@@ -45,14 +45,15 @@ Audits: do not re-raise.
 Status: decided
 
 Files named by the user or agent (`map_local`, `issue.report --out`, intruder `file:` payloads,
-`grpc.describe` / `grpc.decode` descriptor sets, the `graphql.recover` wordlist) must be regular
-files, opened `O_NOFOLLOW` and read bounded, inside the project root:
+descriptor sets (`grpc.*`, `history.show --proto`), wordlists, HAR/spec/pack files,
+`job.start scan --checks`, captcha and QR images, CA and client-certificate files, FUJIN exports)
+must be regular files, opened `O_NOFOLLOW` and read bounded, inside the project root:
 
 - the parent of `kage-data/`;
 - when the data dir is not named `kage-data`, the data dir itself.
 
-Always refused: kage internals, i.e. the data dir's `_*` entries and `kage.toml`, the user kage dir
-and the user CA dir.
+Always refused: kage internals, i.e. the data dir's `_*` entries, `kage.toml`, `scope.toml`,
+`links.toml` and `scan/` (names compared ignoring case), the user kage dir and the user CA dir.
 
 Reason: every session, including agent sessions, may name files; the project directory is the only
 place they need.

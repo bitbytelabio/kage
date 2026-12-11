@@ -29,21 +29,14 @@ fn path_of(d: &Daemon, p: &str) -> PathBuf {
 /// Largest certificate, key or CA file read.
 const MAX_PEM: u64 = 1 << 20;
 
+/// A certificate, key or CA file, relative to the data directory: confined to the project
+/// (DR-3), or one kaged converted itself into `_kaged/certs/`.
 fn read(d: &Daemon, p: &str, what: &str) -> Result<Vec<u8>, CallError> {
-    use std::io::Read as _;
-    let err = |e: std::io::Error| CallError::usage(format!("{what} {p}: {e}"));
-    let mut out = Vec::new();
-    std::fs::File::open(path_of(d, p))
-        .map_err(err)?
-        .take(MAX_PEM + 1)
-        .read_to_end(&mut out)
-        .map_err(err)?;
-    if out.len() as u64 > MAX_PEM {
-        return Err(CallError::usage(format!(
-            "{what} {p}: larger than {MAX_PEM} bytes"
-        )));
+    let full = path_of(d, p);
+    if imported(p) {
+        return crate::confine::read_owned(&full, MAX_PEM, what);
     }
-    Ok(out)
+    crate::confine::read_confined(d, &full.to_string_lossy(), MAX_PEM, what).map(|(_, b)| b)
 }
 
 /// Decides whether a `host:port` target matches a rule.
@@ -344,8 +337,8 @@ fn client_cert(cx: &Cx, a: &Args<'_>, host: &str) -> Result<ClientCertConfig, Ca
     let p12 = lower.ends_with(".p12")
         || lower.ends_with(".pfx")
         || password.is_some()
-        || crate::confine::read_confined(&cx.d, &cert, MAX_PEM, "certificate")
-            .is_ok_and(|(_, b)| !b.windows(10).any(|w| w == b"-----BEGIN"));
+        || read(&cx.d, &cert, "certificate")
+            .is_ok_and(|b| !b.windows(10).any(|w| w == b"-----BEGIN"));
     if !p12 {
         return Ok(ClientCertConfig {
             host: host.to_owned(),
@@ -354,7 +347,7 @@ fn client_cert(cx: &Cx, a: &Args<'_>, host: &str) -> Result<ClientCertConfig, Ca
             pkcs11: None,
         });
     }
-    let (_, bytes) = crate::confine::read_confined(&cx.d, &cert, 1 << 20, "PKCS#12 file")?;
+    let bytes = read(&cx.d, &cert, "PKCS#12 file")?;
     let password = expand_secret(&cx.d, &password.unwrap_or_default())?;
     let pem = p12_to_pem(&bytes, &password)?;
     let digest = {
@@ -687,7 +680,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_matcher, p12_to_pem, secret_label};
+    use super::{host_matcher, imported, p12_to_pem, secret_label};
+
+    #[test]
+    fn imported_names_only_in_certs_dir() {
+        assert!(imported("_kaged/certs/a.pem"));
+        assert!(!imported("_kaged/certs/../vault.key"));
+        assert!(!imported("_kaged/certs/"));
+    }
 
     #[test]
     fn p12_imports_to_pem_and_matches() {

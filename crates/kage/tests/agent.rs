@@ -359,7 +359,7 @@ fn packs_links_share_and_read_only_projects() {
     );
     let pass = a.root.join("pass.txt");
     std::fs::write(&pass, "correct horse").unwrap();
-    let pack = a.root.join("x.kpack");
+    let pack = a.root.join("proj/x.kpack");
     let at = format!("@{}", pass.display());
     a.ok(
         "t",
@@ -376,6 +376,10 @@ fn packs_links_share_and_read_only_projects() {
             &at,
         ],
     );
+    // DR-3: each daemon reads files only inside its own project.
+    let theirs = b.root.join("proj/x.kpack");
+    std::fs::copy(&pack, &theirs).unwrap();
+    let pack = theirs;
     assert_ne!(
         code(
             &b,

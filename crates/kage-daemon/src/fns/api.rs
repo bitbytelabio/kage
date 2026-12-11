@@ -136,7 +136,7 @@ async fn grpc_conn(
 }
 
 /// Largest descriptor set read.
-const MAX_DESCRIPTOR_SET: u64 = 16 << 20;
+pub(super) const MAX_DESCRIPTOR_SET: u64 = 16 << 20;
 /// Largest `graphql.recover` wordlist read.
 const MAX_WORDLIST: u64 = 64 << 20;
 

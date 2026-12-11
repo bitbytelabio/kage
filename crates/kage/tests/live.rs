@@ -580,7 +580,7 @@ fn har_spec_and_snippets_through_the_registry() {
         Some(2)
     );
 
-    let har = p.root.join("out.har");
+    let har = p.root.join("proj/out.har");
     let e = p.json(
         "t",
         &[

@@ -567,7 +567,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
                 let pool = match a.str("proto") {
                     Some(p) => {
-                        let bytes = std::fs::read(&p).map_err(|e| CallError::usage(format!("proto {p}: {e}")))?;
+                        let (_, bytes) = crate::confine::read_confined(&cx.d, &p, super::api::MAX_DESCRIPTOR_SET, "proto")?;
                         Some(kage_api::grpc::schema::pool_from_file(&bytes).map_err(|e| CallError::usage(format!("proto {p}: {e}")))?)
                     }
                     None => None,
