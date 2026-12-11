@@ -69,34 +69,8 @@ const MAX_SOURCE_BYTES: usize = 64 * 1024;
 /// Longest rule id and script id.
 const MAX_ID: usize = 64;
 
-/// Built-in scripts, by id.
-const BUILTIN: &[(&str, &str)] = &[
-    ("banners", include_str!("../scripts/banners.rhai")),
-    ("cache", include_str!("../scripts/cache.rhai")),
-    ("content", include_str!("../scripts/content.rhai")),
-    ("cookies", include_str!("../scripts/cookies.rhai")),
-    ("cors", include_str!("../scripts/cors.rhai")),
-    ("disclosure", include_str!("../scripts/disclosure.rhai")),
-    ("dom", include_str!("../scripts/dom.rhai")),
-    ("exposure", include_str!("../scripts/exposure.rhai")),
-    ("fingerprint", include_str!("../scripts/fingerprint.rhai")),
-    ("graphql", include_str!("../scripts/graphql.rhai")),
-    ("headers", include_str!("../scripts/headers.rhai")),
-    ("html", include_str!("../scripts/html.rhai")),
-    ("reflection", include_str!("../scripts/reflection.rhai")),
-    ("secrets", include_str!("../scripts/secrets.rhai")),
-    (
-        "secrets_keyword",
-        include_str!("../scripts/secrets_keyword.rhai"),
-    ),
-    (
-        "serialization",
-        include_str!("../scripts/serialization.rhai"),
-    ),
-    ("url", include_str!("../scripts/url.rhai")),
-    ("vulnjs", include_str!("../scripts/vulnjs.rhai")),
-    ("vulnserver", include_str!("../scripts/vulnserver.rhai")),
-];
+/// Built-in scripts, by id: every `scripts/*.rhai`, embedded by build.rs.
+const BUILTIN: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/builtin.rs"));
 
 /// One recorded exchange; bodies are already content-decoded.
 #[derive(Debug, Clone, Copy)]
