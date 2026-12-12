@@ -25,7 +25,7 @@ mod organizer;
 pub(crate) mod pack;
 mod payloads;
 pub(crate) mod persona;
-mod pool;
+pub(crate) mod pool;
 mod porting;
 mod report;
 pub(crate) mod rewrite;

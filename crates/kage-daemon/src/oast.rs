@@ -532,7 +532,7 @@ mod tests {
             std::fs::create_dir_all(&dir).expect("mkdir");
             Self {
                 state: Arc::new(StateDb::open(&dir.join("state.sqlite")).expect("state")),
-                config: Arc::new(ConfigFile::load(dir.join("kage.toml"))),
+                config: Arc::new(ConfigFile::load(dir.join("kage.toml"), None)),
                 vault: Arc::new(kage_vault::Vault::open(&dir.join("_vault")).expect("vault")),
                 dir,
             }

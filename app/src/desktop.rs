@@ -12,6 +12,8 @@ mod comparer;
 mod connection;
 #[path = "daemon.rs"]
 mod daemon;
+#[path = "dashboard.rs"]
+mod dashboard;
 #[path = "decoder.rs"]
 mod decoder;
 #[path = "discover.rs"]
@@ -20,12 +22,16 @@ mod discover;
 mod events;
 #[path = "grid.rs"]
 mod grid;
+#[path = "highlight.rs"]
+mod highlight;
 #[path = "history/mod.rs"]
 mod history;
 #[path = "httpx.rs"]
 mod httpx;
 #[path = "intruder.rs"]
 mod intruder;
+#[path = "kage_settings.rs"]
+mod kage_settings;
 #[path = "launcher.rs"]
 mod launcher;
 #[path = "live.rs"]
@@ -92,6 +98,7 @@ use tokio::{
 use actions::*;
 use brand::Brand;
 use connection::{Connection, ConnectionState};
+use dashboard::{DashTab, TaskRef};
 use events::{Level, now};
 use launcher::{Launcher, StartupPlan};
 use live::{Api, Issue, IssueDetail, Job, LiveUpdate, ScopeInfo};
@@ -210,8 +217,14 @@ struct Desktop {
     jobs: Vec<Job>,
     issues: Vec<Issue>,
     scope: Option<ScopeInfo>,
-    task: Option<i64>,
+    task: TaskRef,
     task_detail: Option<Value>,
+    dash_tab: DashTab,
+    task_filter: Entity<InputState>,
+    /// Index into the Dashboard's job state filter.
+    task_state: usize,
+    /// A pending job.pause / resume / cancel / restart.
+    job_op: Option<Task<()>>,
     issue: Option<i64>,
     issue_detail: Option<IssueDetail>,
     pending: Option<StartupPlan>,
@@ -301,24 +314,12 @@ impl Desktop {
             ui_size: store.prefs.ui_size,
         });
         let renderer = cx.svg_renderer();
-        let path = store.prefs.logo_path.clone();
         let scale = window.scale_factor();
-        let (mut brand, warning) = runtime
-            .block_on(runtime.spawn_blocking(move || {
-                match Brand::load(path.as_deref(), &renderer, scale) {
-                    Ok(brand) => (brand, None),
-                    Err(e) => (
-                        Brand::load(None, &renderer, scale).expect("embedded Kage mark"),
-                        Some(format!("Using default mark: {e}")),
-                    ),
-                }
-            }))
-            .expect("logo worker");
-        if warning.is_some() {
-            store.prefs.logo_path = None;
-        }
-        settings.logo_error = warning;
-        brand.tint(metrics.ink, store.prefs.auto_tint);
+        let mut brand = runtime
+            .block_on(runtime.spawn_blocking(move || Brand::load(&renderer, scale)))
+            .expect("logo worker")
+            .expect("embedded Kage mark");
+        brand.tint(metrics.ink);
 
         let (tx, mut rx) = mpsc::channel(16);
         let updates = cx.spawn(async move |this, cx| {
@@ -386,12 +387,19 @@ impl Desktop {
             .detach();
         cx.observe_window_bounds(window, |app, window, cx| {
             if window.scale_factor() != app.brand.scale {
-                app.load_logo(app.store.prefs.logo_path.clone(), window, cx);
+                app.load_logo(window, cx);
             }
         })
         .detach();
         let filter = field("Search events…", window, cx);
         cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                cx.notify()
+            }
+        })
+        .detach();
+        let task_filter = field("Search tasks", window, cx);
+        cx.subscribe(&task_filter, |_, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
                 cx.notify()
             }
@@ -429,8 +437,12 @@ impl Desktop {
             jobs: Vec::new(),
             issues: Vec::new(),
             scope: None,
-            task: None,
+            task: TaskRef::default(),
             task_detail: None,
+            dash_tab: DashTab::default(),
+            task_filter,
+            task_state: 0,
+            job_op: None,
             issue: None,
             issue_detail: None,
             pending: None,
@@ -697,7 +709,9 @@ impl Desktop {
         self.jobs.clear();
         self.issues.clear();
         self.scope = None;
-        self.task = None;
+        self.task = TaskRef::LiveAudit;
+        self.dash_tab = DashTab::Summary;
+        self.job_op = None;
         self.task_detail = None;
         self.issue = None;
         self.issue_detail = None;
@@ -750,7 +764,7 @@ impl Desktop {
                 self.api = Some(api.clone());
                 self.sync_shared(cx);
                 self.views.ready(window, cx);
-                if self.task.is_some() {
+                if self.task.job().is_some() {
                     self.load_task(cx);
                 }
                 let data = self.connection.project.clone();
@@ -759,7 +773,7 @@ impl Desktop {
                 }
             }
             LiveUpdate::Jobs(jobs) => {
-                let changed = self.task.is_some_and(|id| {
+                let changed = self.task.job().is_some_and(|id| {
                     let old = self.jobs.iter().find(|j| j.id == id);
                     let new = jobs.iter().find(|j| j.id == id);
                     old != new
@@ -800,9 +814,10 @@ impl Desktop {
         }
     }
 
-    fn select_task(&mut self, id: i64, cx: &mut Context<Self>) {
-        if self.task != Some(id) {
-            self.task = Some(id);
+    fn select_task(&mut self, task: TaskRef, cx: &mut Context<Self>) {
+        if self.task != task {
+            self.task = task;
+            self.dash_tab = DashTab::Summary;
             self.task_detail = None;
         }
         self.load_task(cx);
@@ -810,7 +825,7 @@ impl Desktop {
     }
 
     fn load_task(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.task else { return };
+        let Some(id) = self.task.job() else { return };
         let Some(mut api) = self.api.clone() else {
             return;
         };
@@ -821,7 +836,7 @@ impl Desktop {
         self.task_load = Some(cx.spawn(async move |this, cx| {
             let Ok(result) = job.await else { return };
             let _ = this.update(cx, |app, cx| {
-                if app.connection.generation != generation || app.task != Some(id) {
+                if app.connection.generation != generation || app.task != TaskRef::Job(id) {
                     return;
                 }
                 match result {

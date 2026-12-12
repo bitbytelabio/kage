@@ -101,4 +101,35 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         "Runs a recipe backwards (each step's inverse, last step first): {data, binary}.",
         r#"codec.unbake("aGk%3D", ["base64_encode", "url_encode"])"#,
     );
+    r.register(
+        FnDesc::new("codec.script", Effect::Reads)
+            .doc("Runs a Rhai transform on data in the hook sandbox: a script defining fn transform(input), or a body over input (text, or a blob when not UTF-8). Every hook codec helper is available (base64_decode, url_encode, jwt_decode, bake, hmac_sha256_hex, aes_*, …). Returns {data, binary}; 2 s at most.")
+            .arg("script", "string", "Rhai source")
+            .arg("data", "string", "the input (text, or base64 with b64)")
+            .opts(&[("b64", "bool", "data is base64")])
+            .returns("map")
+            .example(r#"codec.script("input.to_upper()", "hi")"#),
+        |cx: Cx, v| {
+            blocking(cx, move |_cx| {
+                let a = Args::new("codec.script", &v);
+                let data = input(&a)?;
+                let out = kage_hook::codec_api::run_script(&a.req_str("script")?, &data)
+                    .map_err(|e| CallError::usage(format!("codec.script: {e}")))?;
+                let (data, binary) = output(out);
+                Ok(json!({"data": data, "binary": binary}))
+            })
+        },
+    );
+    r.register(
+        FnDesc::new("codec.script_examples", Effect::Reads)
+            .doc("Example Decoder scripts for codec.script: {items:[{name, source}]}.")
+            .returns("map"),
+        |_cx: Cx, _v| async move {
+            let items: Vec<Value> = kage_hook::codec_api::SCRIPT_EXAMPLES
+                .iter()
+                .map(|(name, source)| json!({"name": name, "source": source}))
+                .collect();
+            Ok(json!({"items": items}))
+        },
+    );
 }

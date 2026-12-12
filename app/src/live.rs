@@ -64,6 +64,8 @@ pub(super) struct Issue {
     pub source: String,
     pub rule: String,
     pub cwe: Option<String>,
+    /// Filed at (unix seconds).
+    pub ts: i64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -180,15 +182,21 @@ pub(super) fn unfence(text: &str) -> &str {
         .trim_end_matches('\n')
 }
 
-/// Indexes of the issues of `severity` (any when `None`) whose title or host contains
-/// `search` (case-insensitive).
-pub(super) fn filter_issues(issues: &[Issue], severity: Option<&str>, search: &str) -> Vec<usize> {
+/// Indexes of the issues of `severity` and `source` (any when `None`) whose title or host
+/// contains `search` (case-insensitive).
+pub(super) fn filter_issues(
+    issues: &[Issue],
+    severity: Option<&str>,
+    search: &str,
+    source: Option<&str>,
+) -> Vec<usize> {
     let needle = search.trim().to_lowercase();
     issues
         .iter()
         .enumerate()
         .filter(|(_, i)| {
             severity.is_none_or(|s| i.sev.eq_ignore_ascii_case(s))
+                && source.is_none_or(|s| i.source == s)
                 && (needle.is_empty()
                     || i.title.to_lowercase().contains(&needle)
                     || i.host.to_lowercase().contains(&needle))
@@ -527,10 +535,11 @@ mod tests {
         assert_eq!(detail.issue.title, "T");
         assert_eq!(detail.detail, "D");
         assert_eq!(detail.remediation, "R");
-        assert_eq!(filter_issues(&issues.items, Some("HIGH"), ""), [0]);
-        assert_eq!(filter_issues(&issues.items, None, "A.TEST"), [0]);
-        assert_eq!(filter_issues(&issues.items, None, "u"), [1]);
-        assert!(filter_issues(&issues.items, Some("critical"), "").is_empty());
+        assert_eq!(filter_issues(&issues.items, Some("HIGH"), "", None), [0]);
+        assert_eq!(filter_issues(&issues.items, None, "A.TEST", None), [0]);
+        assert_eq!(filter_issues(&issues.items, None, "u", None), [1]);
+        assert!(filter_issues(&issues.items, Some("critical"), "", None).is_empty());
+        assert_eq!(filter_issues(&issues.items, None, "", Some("passive")), [1]);
         assert_eq!(
             unfence("<<<kage:untrusted detail 1>>>\nline 1\nline 2\n<<<end>>>\n"),
             "line 1\nline 2"

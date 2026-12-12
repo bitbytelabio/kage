@@ -1,7 +1,8 @@
-//! `<data>/kage.toml`: per-project daemon settings (OAST server, fumi, browser engine…).
-//! Environment variables override the file; secrets (tokens, API keys) live in the vault.
+//! Daemon settings (proxy listener, OAST server, fumi, browser engine…): `<user kage dir>/kage.toml`
+//! shared by every project, overridden per key by `<data>/kage.toml`. Environment variables
+//! override both; secrets (tokens, API keys) live in the vault.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use kage_script::CallError;
@@ -172,9 +173,18 @@ pub(crate) const STRENGTHS: &[&str] = &["low", "medium", "high"];
 /// Values a `scan.threshold` takes, weakest first.
 pub(crate) const THRESHOLDS: &[&str] = &["tentative", "firm", "certain"];
 
+/// Proxy listener (`[proxy]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct ProxyConfig {
+    /// Address (`ip:port`) bound at daemon start; empty: the persisted one, else 127.0.0.1:8080.
+    pub listen: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct Config {
+    pub proxy: ProxyConfig,
     pub oast: OastConfig,
     pub fumi: FumiConfig,
     pub browser: BrowserConfig,
@@ -245,13 +255,54 @@ impl Config {
     }
 }
 
-pub(crate) struct ConfigFile {
-    path: PathBuf,
-    cfg: Mutex<Config>,
+/// Which settings file an edit goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layer {
+    /// `<user kage dir>/kage.toml`, read by every project's daemon.
+    Global,
+    /// `<data>/kage.toml`, overriding the global layer per key.
+    Project,
 }
 
-/// Settable keys: `section.key`.
+impl Layer {
+    /// `None` or "project": the project layer; "global": the global one.
+    pub(crate) fn parse(s: Option<&str>) -> Result<Layer, CallError> {
+        match s.map(str::trim) {
+            None | Some("" | "project") => Ok(Layer::Project),
+            Some("global") => Ok(Layer::Global),
+            Some(_) => Err(CallError::usage("layer must be global or project")),
+        }
+    }
+}
+
+/// One edit of one key.
+pub(crate) enum Edit {
+    /// A scalar key's text value.
+    Set(String),
+    /// A list key's JSON value (an array, or for `pools` an object of name → settings).
+    Json(serde_json::Value),
+    /// Removes the key from the layer.
+    Unset,
+}
+
+/// The two files as written, and their merge.
+struct Layers {
+    global: toml::Table,
+    project: toml::Table,
+    merged: Config,
+}
+
+/// `<data>/kage.toml` over `<user kage dir>/kage.toml`: a project key replaces the global one
+/// (lists whole; `[pools]` merge by name). Each file holds only the keys set in its layer.
+pub(crate) struct ConfigFile {
+    project_path: PathBuf,
+    global_path: Option<PathBuf>,
+    state: Mutex<Layers>,
+}
+
+/// Settable keys with a text value: `section.key`.
 pub(crate) const KEYS: &[&str] = &[
+    "proxy.listen",
     "oast.server",
     "oast.allow_public",
     "oast.poll_secs",
@@ -268,29 +319,319 @@ pub(crate) const KEYS: &[&str] = &[
     "scan.threshold",
 ];
 
-impl ConfigFile {
-    pub(crate) fn load(path: PathBuf) -> Self {
-        let cfg = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| toml::from_str(&raw).ok())
-            .unwrap_or_default();
-        Self {
-            path,
-            cfg: Mutex::new(cfg),
+/// Settable keys with a JSON value.
+pub(crate) const LIST_KEYS: &[&str] = &[
+    "net.ca_certs",
+    "net.client_certs",
+    "net.passthrough",
+    "net.intercept_only",
+    "net.routes",
+    "scan.disabled",
+    "scan.filters",
+    "pools",
+];
+
+/// Keys that apply when kaged restarts.
+pub(crate) const RESTART_KEYS: &[&str] = &["proxy.listen"];
+
+/// The file's table; a missing or unreadable file is empty.
+fn read_table(path: &Path) -> toml::Table {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return toml::Table::new();
+    };
+    raw.parse().unwrap_or_else(|e| {
+        tracing::warn!("kage.toml {}: {e}; ignored", path.display());
+        toml::Table::new()
+    })
+}
+
+/// `top` over `base`: tables merge, every other value (lists too) replaces.
+fn overlay(base: &mut toml::Table, top: &toml::Table) {
+    for (k, v) in top {
+        match (base.get_mut(k), v) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(t)) => overlay(b, t),
+            _ => {
+                base.insert(k.clone(), v.clone());
+            }
         }
+    }
+}
+
+fn to_config(t: &toml::Table) -> Result<Config, String> {
+    toml::Value::Table(t.clone())
+        .try_into()
+        .map_err(|e: toml::de::Error| e.to_string())
+}
+
+fn merged(global: &toml::Table, project: &toml::Table) -> Result<Config, String> {
+    let mut t = global.clone();
+    overlay(&mut t, project);
+    to_config(&t)
+}
+
+fn to_table(c: &Config) -> toml::Table {
+    toml::Table::try_from(c).expect("Config serialises")
+}
+
+/// Writes into `dst` the keys whose value differs from `before` to `after`, and removes the
+/// keys `after` dropped; sub-tables left empty go too.
+fn write_diff(dst: &mut toml::Table, before: &toml::Table, after: &toml::Table) {
+    for (k, a) in after {
+        match (before.get(k), a) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(a)) => {
+                if !matches!(dst.get(k), Some(toml::Value::Table(_))) {
+                    dst.insert(k.clone(), toml::Value::Table(toml::Table::new()));
+                }
+                if let Some(toml::Value::Table(d)) = dst.get_mut(k) {
+                    write_diff(d, b, a);
+                }
+            }
+            (Some(b), a) if b == a => {}
+            _ => {
+                dst.insert(k.clone(), a.clone());
+            }
+        }
+    }
+    for k in before.keys() {
+        if !after.contains_key(k) {
+            dst.remove(k);
+        }
+    }
+    dst.retain(|_, v| !matches!(v, toml::Value::Table(t) if t.is_empty()));
+}
+
+/// Removes the dotted `key`, pruning parents left empty.
+fn remove_path(t: &mut toml::Table, key: &str) {
+    match key.split_once('.') {
+        None => {
+            t.remove(key);
+        }
+        Some((head, rest)) => {
+            if let Some(toml::Value::Table(sub)) = t.get_mut(head) {
+                remove_path(sub, rest);
+                if sub.is_empty() {
+                    t.remove(head);
+                }
+            }
+        }
+    }
+}
+
+/// Sets a list key from JSON (a JSON string is parsed first: the CLI passes text).
+fn set_json(
+    c: &mut Config,
+    inherited_pools: &PoolMap,
+    key: &str,
+    v: &serde_json::Value,
+) -> Result<(), CallError> {
+    let parsed;
+    let v = match v {
+        serde_json::Value::String(s) => {
+            parsed = serde_json::from_str(s)
+                .map_err(|_| CallError::usage(format!("value must be JSON for {key}")))?;
+            &parsed
+        }
+        v => v,
+    };
+    fn from<T: serde::de::DeserializeOwned>(
+        key: &str,
+        v: &serde_json::Value,
+    ) -> Result<T, CallError> {
+        serde_json::from_value(v.clone()).map_err(|e| CallError::usage(format!("{key}: {e}")))
+    }
+    match key {
+        "net.ca_certs" => c.net.ca_certs = from(key, v)?,
+        "net.client_certs" => c.net.client_certs = from(key, v)?,
+        "net.passthrough" => c.net.passthrough = from(key, v)?,
+        "net.intercept_only" => c.net.intercept_only = from(key, v)?,
+        "net.routes" => c.net.routes = from(key, v)?,
+        "scan.disabled" => c.scan.disabled = from(key, v)?,
+        "scan.filters" => c.scan.filters = from(key, v)?,
+        "pools" => {
+            let pools: PoolMap = from(key, v)?;
+            crate::fns::pool::check_pools(&pools)?;
+            // The layer's pools: what it inherits stays, by name, unless given here. A pool
+            // equal to what the layer inherits (the shown `default` too) is not written.
+            let mut next = inherited_pools.clone();
+            for (name, pool) in pools {
+                let inherited = inherited_pools
+                    .get(&name)
+                    .cloned()
+                    .or_else(|| (name == "default").then(PoolConfig::default));
+                if inherited.as_ref() != Some(&pool) {
+                    next.insert(name, pool);
+                }
+            }
+            c.pools = next;
+        }
+        _ => unreachable!("LIST_KEYS"),
+    }
+    Ok(())
+}
+
+type PoolMap = std::collections::BTreeMap<String, PoolConfig>;
+
+fn unknown_key(key: &str) -> CallError {
+    CallError::usage(format!("unknown config key {key:?}")).with_hint(format!(
+        "keys: {}, {}",
+        KEYS.join(", "),
+        LIST_KEYS.join(", ")
+    ))
+}
+
+impl ConfigFile {
+    pub(crate) fn load(project_path: PathBuf, global_path: Option<PathBuf>) -> Self {
+        let global = global_path.as_deref().map(read_table).unwrap_or_default();
+        let project = read_table(&project_path);
+        let merged = merged(&global, &project).unwrap_or_else(|e| {
+            tracing::warn!("kage.toml: {e}; using the defaults");
+            Config::default()
+        });
+        Self {
+            project_path,
+            global_path,
+            state: Mutex::new(Layers {
+                global,
+                project,
+                merged,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Layers> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The settings with environment overrides.
     pub(crate) fn get(&self) -> Config {
-        self.cfg
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.lock().merged.effective()
+    }
+
+    /// Global ⊕ project file settings, without environment or defaults.
+    pub(crate) fn raw(&self) -> Config {
+        self.lock().merged.clone()
+    }
+
+    /// What a project without its own value sees: the global layer and the environment.
+    pub(crate) fn inherited(&self) -> Config {
+        to_config(&self.lock().global)
+            .unwrap_or_default()
             .effective()
     }
 
-    /// The file's own settings.
-    pub(crate) fn raw(&self) -> Config {
-        self.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    /// (global, project) files as written.
+    pub(crate) fn tables(&self) -> (toml::Table, toml::Table) {
+        let l = self.lock();
+        (l.global.clone(), l.project.clone())
+    }
+
+    pub(crate) fn paths(&self) -> (Option<&Path>, &Path) {
+        (self.global_path.as_deref(), &self.project_path)
+    }
+
+    /// The layer's new table and the new merge, after `edit`.
+    fn plan(
+        &self,
+        l: &Layers,
+        layer: Layer,
+        key: &str,
+        edit: &Edit,
+    ) -> Result<(toml::Table, Config), CallError> {
+        let known = match edit {
+            Edit::Set(_) => KEYS.contains(&key),
+            Edit::Json(_) => LIST_KEYS.contains(&key),
+            Edit::Unset => {
+                KEYS.contains(&key)
+                    || LIST_KEYS.contains(&key)
+                    || key
+                        .strip_prefix("pools.")
+                        .is_some_and(crate::fns::pool::valid_name)
+            }
+        };
+        if !known {
+            return Err(unknown_key(key));
+        }
+        let usage = |e: String| CallError::usage(e);
+        let global = to_config(&l.global).map_err(usage)?;
+        let (base, own) = match layer {
+            Layer::Global => (global.clone(), &l.global),
+            Layer::Project => (l.merged.clone(), &l.project),
+        };
+        let mut table = own.clone();
+        let next = match edit {
+            Edit::Unset => {
+                remove_path(&mut table, key);
+                None
+            }
+            Edit::Set(v) => {
+                let mut next = base.clone();
+                Self::apply_key(&mut next, key, v)?;
+                Some(next)
+            }
+            Edit::Json(v) => {
+                let mut next = base.clone();
+                let inherited = match layer {
+                    Layer::Global => PoolMap::new(),
+                    Layer::Project => global.pools.clone(),
+                };
+                set_json(&mut next, &inherited, key, v)?;
+                Some(next)
+            }
+        };
+        if let Some(next) = &next {
+            write_diff(&mut table, &to_table(&base), &to_table(next));
+        }
+        let new_merged = match layer {
+            Layer::Global => merged(&table, &l.project),
+            Layer::Project => merged(&l.global, &table),
+        }
+        .map_err(usage)?;
+        if layer == Layer::Project
+            && let Some(next) = next
+            && new_merged != next
+        {
+            return Err(CallError::usage(format!(
+                "{key} is set in the global settings; change it with layer=global"
+            )));
+        }
+        Ok((table, new_merged))
+    }
+
+    /// The merge `edit` would give, without saving it.
+    pub(crate) fn preview(
+        &self,
+        layer: Layer,
+        key: &str,
+        edit: &Edit,
+    ) -> Result<Config, CallError> {
+        let l = self.lock();
+        self.plan(&l, layer, key, edit).map(|(_, merged)| merged)
+    }
+
+    /// Applies `edit` to the layer's file; returns the new merge.
+    pub(crate) fn commit(&self, layer: Layer, key: &str, edit: &Edit) -> Result<Config, CallError> {
+        let mut l = self.lock();
+        let (table, merged) = self.plan(&l, layer, key, edit)?;
+        match layer {
+            Layer::Global => {
+                let path = self.global_path.as_deref().ok_or_else(|| {
+                    CallError::runtime("no per-user kage directory (set HOME or XDG_STATE_HOME)")
+                })?;
+                if let Some(dir) = path.parent() {
+                    kage_rpc::paths::create_dir_0700(dir).map_err(|e| {
+                        CallError::runtime(format!("create {}: {e}", dir.display()))
+                    })?;
+                }
+                Self::write(path, &table)?;
+                l.global = table;
+            }
+            Layer::Project => {
+                Self::write(&self.project_path, &table)?;
+                l.project = table;
+            }
+        }
+        l.merged = merged.clone();
+        Ok(merged)
     }
 
     pub(crate) fn apply_key(c: &mut Config, key: &str, value: &str) -> Result<(), CallError> {
@@ -300,6 +641,15 @@ impl ConfigFile {
             _ => Err(CallError::usage(format!("{key} must be true or false"))),
         };
         match key {
+            "proxy.listen" => {
+                let v = value.trim();
+                if !v.is_empty() && v.parse::<std::net::SocketAddr>().is_err() {
+                    return Err(CallError::usage(
+                        "proxy.listen must be ip:port, e.g. 127.0.0.1:8080",
+                    ));
+                }
+                c.proxy.listen = v.to_owned();
+            }
             "oast.server" => c.oast.server = value.to_owned(),
             "oast.allow_public" => c.oast.allow_public = b(value)?,
             "oast.poll_secs" => {
@@ -341,39 +691,230 @@ impl ConfigFile {
                     .map_err(|_| CallError::usage("pacer.rps must be a number (0 = unpaced)"))?;
                 c.pacer.rps = Some(crate::pacer::check_rps(v)?);
             }
-            _ => {
-                return Err(CallError::usage(format!("unknown config key {key:?}"))
-                    .with_hint(format!("keys: {}", KEYS.join(", "))));
-            }
+            _ => return Err(unknown_key(key)),
         }
         Ok(())
     }
 
+    /// Sets a text key in the project layer.
+    #[cfg(test)]
     pub(crate) fn set(&self, key: &str, value: &str) -> Result<(), CallError> {
-        let mut c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = c.clone();
-        Self::apply_key(&mut next, key, value)?;
-        Self::write(&self.path, &next)?;
-        *c = next;
-        Ok(())
+        self.commit(Layer::Project, key, &Edit::Set(value.into()))
+            .map(drop)
     }
 
-    /// Edits the file's settings with `f` and saves them; nothing changes when `f` fails.
+    /// Edits the project's view of the settings with `f` and saves what changed to the project
+    /// file; nothing changes when `f` fails.
     pub(crate) fn update(
         &self,
         f: impl FnOnce(&mut Config) -> Result<(), CallError>,
     ) -> Result<Config, CallError> {
-        let mut c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = c.clone();
+        let mut l = self.lock();
+        let base = l.merged.clone();
+        let mut next = base.clone();
         f(&mut next)?;
-        Self::write(&self.path, &next)?;
-        *c = next.clone();
-        Ok(next)
+        let mut table = l.project.clone();
+        write_diff(&mut table, &to_table(&base), &to_table(&next));
+        let new_merged = merged(&l.global, &table).map_err(CallError::usage)?;
+        if new_merged != next {
+            return Err(CallError::usage(
+                "that value is set in the global settings; change it with layer=global",
+            ));
+        }
+        Self::write(&self.project_path, &table)?;
+        l.project = table;
+        l.merged = new_merged.clone();
+        Ok(new_merged)
     }
 
-    fn write(path: &std::path::Path, c: &Config) -> Result<(), CallError> {
-        let raw = toml::to_string_pretty(c).map_err(|e| CallError::runtime(e.to_string()))?;
+    /// The keys an environment variable overrides now.
+    pub(crate) fn env_keys() -> Vec<&'static str> {
+        [
+            (
+                "oast.server",
+                env("KAGE_OAST_SERVER").or_else(|| env("INTERACTSH_SERVER")),
+            ),
+            ("fumi.url", env("KAGE_FUMI_URL")),
+            ("fumi.domain", env("KAGE_FUMI_DOMAIN")),
+            ("captcha.api", env("KAGE_CAPTCHA_API")),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|_| k))
+        .collect()
+    }
+
+    fn write(path: &Path, t: &toml::Table) -> Result<(), CallError> {
+        let raw = toml::to_string_pretty(t).map_err(|e| CallError::runtime(e.to_string()))?;
         kage_rpc::paths::write_atomic_0600(path, raw.as_bytes())
             .map_err(|e| CallError::runtime(format!("write kage.toml: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct Dirs(PathBuf);
+
+    impl Dirs {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("kage-config-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn load(&self, global: &str, project: &str) -> ConfigFile {
+            std::fs::write(self.global(), global).unwrap();
+            std::fs::write(self.project(), project).unwrap();
+            ConfigFile::load(self.project(), Some(self.global()))
+        }
+
+        fn global(&self) -> PathBuf {
+            self.0.join("global.toml")
+        }
+
+        fn project(&self) -> PathBuf {
+            self.0.join("project.toml")
+        }
+
+        fn table(path: PathBuf) -> toml::Table {
+            std::fs::read_to_string(path).unwrap().parse().unwrap()
+        }
+    }
+
+    impl Drop for Dirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn project_overrides_global_per_key() {
+        let d = Dirs::new("override");
+        let c = d.load(
+            "[oast]\npoll_secs = 9\nserver = \"g.example\"\n[net]\npassthrough = [\"a.com\"]",
+            "[oast]\nserver = \"p.example\"",
+        );
+        let g = c.get();
+        assert_eq!(g.oast.poll_secs, 9);
+        assert_eq!(g.oast.server, "p.example");
+        assert_eq!(g.net.passthrough, ["a.com"]);
+        assert_eq!(c.inherited().oast.server, "g.example");
+    }
+
+    #[test]
+    fn writes_are_sparse() {
+        let d = Dirs::new("sparse");
+        let c = d.load("", "");
+        c.set("oast.poll_secs", "7").unwrap();
+        let want: toml::Table = "[oast]\npoll_secs = 7".parse().unwrap();
+        assert_eq!(Dirs::table(d.project()), want);
+    }
+
+    #[test]
+    fn global_layer_and_unset() {
+        let d = Dirs::new("layers");
+        let c = d.load("", "");
+        let set = |v: &str| Edit::Set(v.into());
+        c.commit(Layer::Global, "scan.strength", &set("high"))
+            .unwrap();
+        assert_eq!(c.get().scan.strength, "high");
+        let want: toml::Table = "[scan]\nstrength = \"high\"".parse().unwrap();
+        assert_eq!(Dirs::table(d.global()), want);
+        c.commit(Layer::Project, "scan.strength", &set("low"))
+            .unwrap();
+        assert_eq!(c.get().scan.strength, "low");
+        c.commit(Layer::Project, "scan.strength", &Edit::Unset)
+            .unwrap();
+        assert_eq!(c.get().scan.strength, "high");
+        assert!(
+            Dirs::table(d.project()).is_empty(),
+            "unset leaves no empty [scan]"
+        );
+    }
+
+    #[test]
+    fn list_keys_replace_and_pools_merge() {
+        let d = Dirs::new("lists");
+        let c = d.load("[pools.slow]\nmax_concurrent = 2", "");
+        c.commit(
+            Layer::Project,
+            "net.passthrough",
+            &Edit::Json(json!(["b.com"])),
+        )
+        .unwrap();
+        assert_eq!(c.get().net.passthrough, ["b.com"]);
+        c.commit(
+            Layer::Project,
+            "pools",
+            &Edit::Json(json!({"default": {}, "fast": {"max_concurrent": 64}})),
+        )
+        .unwrap();
+        let project = Dirs::table(d.project());
+        assert!(
+            !project["pools"].as_table().unwrap().contains_key("default"),
+            "the default pool at its defaults is not written: {project}"
+        );
+        let pools = c.get().pools;
+        assert!(
+            ["slow", "fast", "default"]
+                .iter()
+                .all(|p| pools.contains_key(*p)),
+            "{pools:?}"
+        );
+        assert_eq!(pools["fast"].max_concurrent, 64);
+        let err = c
+            .update(|c| {
+                c.pools.remove("slow");
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("global settings"), "{err}");
+        // A CLI value arrives as text.
+        c.commit(
+            Layer::Project,
+            "scan.disabled",
+            &Edit::Json(json!("[\"x\"]")),
+        )
+        .unwrap();
+        assert_eq!(c.get().scan.disabled, ["x"]);
+    }
+
+    #[test]
+    fn proxy_listen_validates() {
+        let d = Dirs::new("listen");
+        let c = d.load("", "");
+        assert!(c.set("proxy.listen", "nope").is_err());
+        c.set("proxy.listen", "127.0.0.1:18080").unwrap();
+        assert_eq!(c.get().proxy.listen, "127.0.0.1:18080");
+        c.set("proxy.listen", "").unwrap();
+        assert_eq!(c.get().proxy.listen, "");
+    }
+
+    #[test]
+    fn bad_values_rejected() {
+        let d = Dirs::new("bad");
+        let c = d.load("", "");
+        assert!(
+            c.commit(
+                Layer::Project,
+                "pools",
+                &Edit::Json(json!({"x": {"max_concurrent": 0}}))
+            )
+            .is_err()
+        );
+        assert!(
+            c.commit(
+                Layer::Project,
+                "net.routes",
+                &Edit::Json(json!("not json ["))
+            )
+            .is_err()
+        );
+        assert!(c.commit(Layer::Project, "nope", &Edit::Unset).is_err());
+        assert!(Dirs::table(d.project()).is_empty(), "nothing saved");
     }
 }

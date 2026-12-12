@@ -55,21 +55,37 @@ pub(crate) fn acquire(paths: &DaemonPaths) -> Result<LivenessLock, RpcError> {
 /// Default proxy address on first start.
 const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 
-/// Binds the proxy listener: an explicit `listen`, else the persisted address, else
-/// `127.0.0.1:8080`, else a free loopback port. The bound address is persisted.
+/// Binds the proxy listener: an explicit `listen`, else the configured `proxy.listen`, else the
+/// persisted address, else `127.0.0.1:8080`, else a free loopback port. The bound address is
+/// persisted. A configured address that is taken falls back to the persisted one (or a free
+/// port) and returns a warning saying so.
 pub(crate) fn bind_proxy(
     paths: &DaemonPaths,
     listen: Option<&str>,
-) -> Result<TcpListener, RpcError> {
+    configured: Option<&str>,
+) -> Result<(TcpListener, Option<String>), RpcError> {
     let persisted = fs::read_to_string(&paths.proxy_addr)
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let listener = match (listen, &persisted) {
-        (Some(addr), _) => TcpListener::bind(addr).map_err(|e| taken(addr, &e, "--listen"))?,
-        (None, Some(addr)) => TcpListener::bind(addr.as_str())
+    let mut warning = None;
+    let listener = match (listen, configured, &persisted) {
+        (Some(addr), _, _) => TcpListener::bind(addr).map_err(|e| taken(addr, &e, "--listen"))?,
+        (None, Some(cfg), _) => match TcpListener::bind(cfg) {
+            Ok(l) => l,
+            Err(e) => {
+                warning = Some(format!("proxy.listen {cfg} unavailable: {e}"));
+                persisted
+                    .as_deref()
+                    .filter(|p| *p != cfg)
+                    .and_then(|p| TcpListener::bind(p).ok())
+                    .map_or_else(|| TcpListener::bind("127.0.0.1:0"), Ok)
+                    .map_err(|e| RpcError::new("bind", format!("bind proxy: {e}"), exit::RUNTIME))?
+            }
+        },
+        (None, None, Some(addr)) => TcpListener::bind(addr.as_str())
             .map_err(|e| taken(addr, &e, "the persisted proxy address"))?,
-        (None, None) => TcpListener::bind(DEFAULT_LISTEN)
+        (None, None, None) => TcpListener::bind(DEFAULT_LISTEN)
             .or_else(|_| TcpListener::bind("127.0.0.1:0"))
             .map_err(|e| RpcError::new("bind", format!("bind proxy: {e}"), exit::RUNTIME))?,
     };
@@ -78,7 +94,10 @@ pub(crate) fn bind_proxy(
         .map_err(|e| RpcError::new("bind", format!("proxy address: {e}"), exit::RUNTIME))?;
     write_atomic_0600(&paths.proxy_addr, local.to_string().as_bytes())
         .map_err(|e| RpcError::new("io", format!("persist proxy address: {e}"), exit::RUNTIME))?;
-    Ok(listener)
+    Ok((
+        listener,
+        warning.map(|w| format!("{w}; listening on {local}")),
+    ))
 }
 
 fn taken(addr: &str, e: &std::io::Error, what: &str) -> RpcError {

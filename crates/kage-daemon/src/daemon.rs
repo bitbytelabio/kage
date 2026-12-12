@@ -685,7 +685,16 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     for m in &pkcs11_modules {
         eprintln!("KAGED-PKCS11 module={}", m.display());
     }
-    let std_listener = lifecycle::bind_proxy(&paths, opts.listeners.listen.as_deref())?;
+    let config = Arc::new(crate::config::ConfigFile::load(
+        data.join("kage.toml"),
+        kage_rpc::paths::user_kage_dir().map(|d| d.join("kage.toml")),
+    ));
+    let configured = config.get().proxy.listen;
+    let (std_listener, listen_warning) = lifecycle::bind_proxy(
+        &paths,
+        opts.listeners.listen.as_deref(),
+        Some(configured.as_str()).filter(|s| !s.is_empty()),
+    )?;
     let local = std_listener
         .local_addr()
         .map_err(|e| start_err("proxy address", e))?;
@@ -708,6 +717,10 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
 
     let scope = ScopeMgr::load(data.join("scope.toml"), Arc::clone(&traffic));
     let events = EventBus::new(Arc::clone(&traffic));
+    if let Some(w) = &listen_warning {
+        warn!("[kaged] {w}");
+        events.emit("net-warning", "", w, json!({"key": "proxy.listen"}));
+    }
     let sessions = Sessions::load(paths.dir.join("sessions.json"), opts.lease_ttl);
     let registry = Arc::new(crate::fns::build());
     let vault = Arc::new(
@@ -717,7 +730,6 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         crate::state::StateDb::open(&paths.dir.join("state.sqlite"))
             .map_err(|e| start_err("open state", e))?,
     );
-    let config = Arc::new(crate::config::ConfigFile::load(data.join("kage.toml")));
     let oast = crate::oast::Oast::new(Arc::clone(&state), Arc::clone(&config), Arc::clone(&vault));
     let (passive, passive_warnings) = crate::fns::issues::Passive::load(&data, &config.get().scan);
     registry.guard(crate::fns::call_guard());

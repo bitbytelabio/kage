@@ -29,6 +29,7 @@ fn issue_json(i: &IssueRow, full: bool) -> Value {
         "source": i.source,
         "rule": i.rule,
         "x": i.exchange,
+        "ts": i.ts,
     });
     if !i.cwe.is_empty() {
         v["cwe"] = json!(i.cwe);
@@ -40,7 +41,6 @@ fn issue_json(i: &IssueRow, full: bool) -> Value {
         v["evidence"] = json!(fence("evidence", &i.id.to_string(), &i.evidence));
         v["detail"] = json!(fence("detail", &i.id.to_string(), &i.detail));
         v["note"] = json!(i.note);
-        v["ts"] = json!(i.ts);
         v["updated"] = json!(i.updated);
     }
     v

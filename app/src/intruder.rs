@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use super::{
     field, fill,
     grid::{self, Grid, GridRow},
-    httpx,
+    highlight, httpx,
     live::Job,
     message::{Message, MessageView, Part, raw_text},
     shared::{self, Debounce, Handoff, Items, JobRow, JobRows, ToolEvent},
@@ -210,6 +210,8 @@ struct Attack {
     script: Entity<EditorState>,
     /// Bound to `wordlists.payloads` in Turbo Script mode.
     script_payloads: Entity<EditorState>,
+    /// The Turbo Script payloads editor is shown.
+    payloads_open: bool,
     /// The picked example, plus one; 0 = none.
     example: usize,
     /// The script text last validated and its result.
@@ -318,16 +320,20 @@ impl IntruderView {
             name: self.next.to_string(),
             mode: 0,
             script: cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language("rust")
+                let mut editor = EditorState::new(window, cx)
                     .line_number(true)
                     .searchable(true)
+                    .soft_wrap(false);
+                highlight::install(&mut editor, "rhai", cx);
+                editor
             }),
             script_payloads: cx.new(|cx| {
                 EditorState::new(window, cx)
                     .line_number(true)
+                    .soft_wrap(false)
                     .placeholder("One payload per line (optional)")
             }),
+            payloads_open: true,
             example: 0,
             checked: None,
             check_task: None,
@@ -1173,8 +1179,9 @@ impl IntruderView {
     /// The right panel in Turbo Script mode: example, script, payloads.
     fn script_panel(&self, a: &Attack, cx: &Context<Self>) -> Stateful<Div> {
         let t = cx.theme();
+        let m = widgets::metrics(cx);
         let src = a.script.read(cx).value();
-        let mut names: Vec<SharedString> = vec!["Choose an example…".into()];
+        let mut names: Vec<SharedString> = vec!["Load example…".into()];
         names.extend(
             self.examples
                 .iter()
@@ -1185,25 +1192,23 @@ impl IntruderView {
             .checked_sub(1)
             .and_then(|i| self.examples.get(i))
             .map(|e| e.doc.clone());
-        let status = a
+        let checked = a
             .checked
             .as_ref()
             .filter(|(checked, _)| checked.as_str() == src.as_ref())
-            .map(|(_, result)| match result {
-                Ok(()) => div()
-                    .text_color(t.success)
-                    .child("✓ Compiles")
-                    .into_any_element(),
-                Err(e) => widgets::banner(e.clone(), t.danger)
-                    .mx_0()
-                    .into_any_element(),
-            });
+            .map(|(_, result)| result);
+        let status = checked.map(|result| match result {
+            Ok(()) => div().text_color(t.success).child("✓ Compiles"),
+            Err(_) => div().text_color(t.danger).child("✕ Does not compile"),
+        });
+        let check_error = checked.and_then(|r| r.as_ref().err()).cloned();
         let boxed = |editor: &Entity<EditorState>, name: &'static str| {
             div()
-                .size_full()
+                .mx_3()
+                .rounded(t.radius)
                 .border_1()
                 .border_color(t.border)
-                .rounded(t.radius)
+                .bg(m.input_bg)
                 .overflow_hidden()
                 .child(
                     Editor::new(editor)
@@ -1212,17 +1217,24 @@ impl IntruderView {
                         .h(relative(1.)),
                 )
         };
+        let lines = list_items(&a.script_payloads.read(cx).value()).len();
+        let open = a.payloads_open;
         v_flex()
             .id("intruder-script")
             .size_full()
-            .overflow_y_scroll()
-            .p_3()
-            .gap_2()
-            .child(widgets::heading("Turbo Script (Rhai)", cx))
+            .min_h_0()
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(widgets::label("Example", cx))
+                widgets::toolbar(cx)
+                    .child(widgets::heading("Turbo Script", cx))
+                    .child(
+                        div()
+                            .px_1p5()
+                            .rounded(px(4.))
+                            .bg(t.secondary_active)
+                            .typeset(CAPTION)
+                            .child("Rhai"),
+                    )
+                    .child(div().flex_1())
                     .child(widgets::choice_list(
                         "script-example",
                         names,
@@ -1230,42 +1242,96 @@ impl IntruderView {
                         cx,
                         |view: &mut Self, i, window, cx| view.pick_example(i, window, cx),
                     ))
-                    .child(div().flex_1())
                     .child(
                         widgets::button("script-validate", "Validate", cx)
+                            .ghost()
+                            .icon(IconName::Check)
                             .disabled(a.check_task.is_some())
                             .tooltip("Compile the script without sending anything")
                             .on_click(cx.listener(|view, _, window, cx| view.validate(window, cx))),
-                    ),
+                    )
+                    .children(status),
             )
             .when_some(doc, |el, doc| {
-                el.child(div().text_color(t.muted_foreground).child(doc))
+                el.child(
+                    div()
+                        .px_3()
+                        .pt_2()
+                        .typeset(CAPTION)
+                        .text_color(t.muted_foreground)
+                        .line_clamp(2)
+                        .child(doc),
+                )
             })
             .when_some(self.examples_error.clone(), |el, e| {
-                el.child(widgets::banner(e, t.danger).mx_0())
+                el.child(widgets::banner(e, t.danger))
             })
-            .children(status)
+            .when_some(check_error, |el, e| el.child(widgets::banner(e, t.danger)))
             .child(
-                div()
+                boxed(&a.script, "Rhai script")
                     .flex_1()
-                    .min_h(px(220.))
-                    .child(boxed(&a.script, "Rhai script")),
+                    .min_h(px(160.))
+                    .my_2(),
             )
-            .child(widgets::heading("Payloads", cx))
-            .child(div().text_color(t.muted_foreground).child(
-                "Bound to wordlists.payloads; bundled lists such as wordlists.common and wordlists.params are always there.",
-            ))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_3()
+                    .gap_2()
+                    .child(
+                        Button::new("script-payloads-toggle")
+                            .ghost()
+                            .xsmall()
+                            .icon(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .accessibility_label(if open {
+                                "Hide payloads"
+                            } else {
+                                "Show payloads"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(a) = view.attacks.get_mut(view.active) {
+                                    a.payloads_open = !a.payloads_open;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Payloads"))
+                    .child(
+                        div()
+                            .typeset(CAPTION)
+                            .text_color(t.muted_foreground)
+                            .child(format!("{lines} lines")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .typeset(CAPTION)
+                            .font_family(t.mono_font_family.clone())
+                            .text_color(t.muted_foreground)
+                            .child("wordlists.payloads"),
+                    ),
+            )
+            .when(open, |el| {
+                el.child(
+                    boxed(&a.script_payloads, "Script payloads")
+                        .flex_none()
+                        .h(px(120.))
+                        .mt_1(),
+                )
+            })
             .child(
                 div()
                     .flex_none()
-                    .h(px(140.))
-                    .child(boxed(&a.script_payloads, "Script payloads")),
-            )
-            .child(
-                div()
+                    .px_3()
+                    .py_2()
                     .typeset(CAPTION)
                     .text_color(t.muted_foreground)
-                    .child("Required: fn queue_requests(target, wordlists) and fn handle_response(req, interesting). Each %s in the base request takes a payload."),
+                    .truncate()
+                    .child("fn queue_requests(target, wordlists) · fn handle_response(req, interesting) · %s = payload slot"),
             )
     }
 }
@@ -1410,7 +1476,7 @@ impl Render for IntruderView {
             )
             .when_some(a.error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
             .child(
-                div().flex_1().min_h_0().child(
+                div().flex_1().min_h_0().overflow_hidden().child(
                     v_resizable("intruder-left")
                         .child(
                             resizable_panel()
@@ -1455,7 +1521,7 @@ impl Render for IntruderView {
                                             ),
                                     )
                                     .child(
-                                        div().flex_1().min_h_0().child(
+                                        div().flex_1().min_h_0().overflow_hidden().child(
                                             v_resizable("intruder-results")
                                                 .child(
                                                     resizable_panel()
@@ -1475,7 +1541,7 @@ impl Render for IntruderView {
                                                 )
                                                 .child(
                                                     resizable_panel().child(
-                                                        div().size_full().border_t_1().border_color(t.border).child(
+                                                        div().size_full().overflow_hidden().border_t_1().border_color(t.border).child(
                                                             h_resizable("intruder-result-split")
                                                                 .child(
                                                                     resizable_panel()
@@ -1502,6 +1568,9 @@ impl Render for IntruderView {
                 h_flex()
                     .flex_none()
                     .h(widgets::metrics(cx).status)
+                    .bg(t.background)
+                    .border_t_1()
+                    .border_color(t.border)
                     .px_3()
                     .typeset(CAPTION)
                     .text_color(t.muted_foreground)

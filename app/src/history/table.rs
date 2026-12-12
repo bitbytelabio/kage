@@ -475,6 +475,7 @@ impl Render for HistoryPane {
         v_flex()
             .size_full()
             .min_h_0()
+            .overflow_hidden()
             .key_context("KageHistory")
             .on_action(cx.listener(|pane, _: &SendToRepeater, window, cx| {
                 pane.send_selected(Tool::Repeater, window, cx)

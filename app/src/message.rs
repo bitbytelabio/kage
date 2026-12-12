@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
+    highlight,
     shared::{self, Shared},
     widgets,
 };
@@ -102,10 +103,12 @@ impl MessageView {
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut editor = EditorState::new(window, cx)
                 .line_number(true)
                 .searchable(true)
-                .soft_wrap(true)
+                .soft_wrap(true);
+            highlight::install(&mut editor, "http", cx);
+            editor
         });
         Self {
             title,
@@ -230,6 +233,8 @@ impl MessageView {
     fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode != mode {
             self.mode = mode;
+            let lang = if mode == Mode::Hex { "text" } else { "http" };
+            self.editor.update(cx, |e, cx| e.set_highlighter(lang, cx));
             self.render_text(window, cx);
             cx.notify();
         }

@@ -22,14 +22,6 @@ pub(super) enum Density {
     Comfortable,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub(super) enum Tile {
-    #[default]
-    Neutral,
-    Accent,
-    Transparent,
-}
-
 /// The tool tab shown in the main window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Tool {
@@ -108,9 +100,6 @@ pub(super) struct Preferences {
     pub ui_size: f32,
     pub mono_font: String,
     pub mono_size: f32,
-    pub logo_path: Option<PathBuf>,
-    pub tile: Tile,
-    pub auto_tint: bool,
     pub drawer_fraction: f32,
     pub tool: Tool,
     /// Projects opened from disk, newest first (never temporary ones).
@@ -131,9 +120,6 @@ impl Default for Preferences {
             ui_size: 12.5,
             mono_font: "JetBrains Mono".into(),
             mono_size: 12.5,
-            logo_path: None,
-            tile: Tile::Neutral,
-            auto_tint: true,
             drawer_fraction: 0.35,
             tool: Tool::Dashboard,
             recent: Vec::new(),

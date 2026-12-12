@@ -70,10 +70,144 @@ pub fn run_recipe(
     }
 }
 
+/// Example Decoder scripts for [`run_script`]: (name, source).
+pub const SCRIPT_EXAMPLES: [(&str, &str); 5] = [
+    ("Upper case", "input.to_upper()"),
+    ("JWT header and payload", "jwt_decode(input)"),
+    (
+        "Base64, then URL decode",
+        "bake(input, [\"base64_decode\", \"url_decode\"])",
+    ),
+    ("SHA-256 (hex)", "sha256_hex(input)"),
+    (
+        "HMAC-SHA256 with key \"secret\" (hex)",
+        "hmac_sha256_hex(\"secret\", input)",
+    ),
+];
+
+/// Runs a Rhai transform on `data` in the hook sandbox: a source defining `fn transform(input)`,
+/// or a body over `input` (wrapped as that function). `input` is a string when `data` is UTF-8,
+/// else a blob. A blob or string result is returned as bytes; a map or array as pretty JSON;
+/// numbers and booleans as text. 2 s and the hook engine's operation budget.
+pub fn run_script(source: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    const ENTRY: &str = "transform";
+    let src = source.trim();
+    if src.is_empty() {
+        return Err("script is empty".into());
+    }
+    if src.len() > crate::MAX_SOURCE_BYTES {
+        return Err("script over 64 KiB".into());
+    }
+    if data.len() > MAX_DATA_BYTES {
+        return Err("data over 1 MiB".into());
+    }
+    let defines = |ast: &AST| {
+        ast.iter_functions()
+            .any(|f| f.name == ENTRY && f.params.len() == 1)
+    };
+    let ast = match ENGINE.compile(src) {
+        Ok(ast) if defines(&ast) => ast,
+        _ => ENGINE
+            .compile(format!("fn {ENTRY}(input) {{\n{src}\n}}"))
+            .map_err(|e| format!("compile: {e}"))?,
+    }
+    .clone_functions_only();
+    let arg = match std::str::from_utf8(data) {
+        Ok(text) => Dynamic::from(text.to_owned()),
+        Err(_) => Dynamic::from_blob(data.to_vec()),
+    };
+    let budget = BudgetGuard::enter(Some(Instant::now() + RECIPE_DEADLINE));
+    let out = ENGINE.call_fn_with_options::<Dynamic>(
+        CallFnOptions::new().eval_ast(false).rewind_scope(true),
+        &mut Scope::new(),
+        &ast,
+        ENTRY,
+        (arg,),
+    );
+    match budget.tripped() {
+        Some(Tripped::Timeout) => return Err("timeout".into()),
+        Some(Tripped::StepLimit) => return Err("step limit".into()),
+        None => {}
+    }
+    let out = out.map_err(|e| e.to_string())?;
+    if out.is_blob() {
+        Ok(out.cast::<rhai::Blob>())
+    } else if out.is_string() {
+        Ok(out
+            .into_immutable_string()
+            .unwrap_or_default()
+            .as_bytes()
+            .to_vec())
+    } else if out.is_unit() {
+        Err("the script returned nothing".into())
+    } else if out.is_map() || out.is_array() {
+        serde_json::to_string_pretty(&json_of(&out))
+            .map(String::into_bytes)
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(out.to_string().into_bytes())
+    }
+}
+/// `value` as JSON for display; blobs (a JWT signature, a digest) become hex strings.
+fn json_of(value: &Dynamic) -> serde_json::Value {
+    if let Some(blob) = value.read_lock::<rhai::Blob>() {
+        return hex::encode(&*blob).into();
+    }
+    if let Some(map) = value.read_lock::<rhai::Map>() {
+        return map
+            .iter()
+            .map(|(k, v)| (k.to_string(), json_of(v)))
+            .collect();
+    }
+    if let Some(items) = value.read_lock::<rhai::Array>() {
+        return items.iter().map(json_of).collect();
+    }
+    rhai::serde::from_dynamic(value).unwrap_or_else(|_| value.to_string().into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn script_body_and_fn_forms() {
+        assert_eq!(run_script("input.to_upper()", b"abc").unwrap(), b"ABC");
+        assert_eq!(
+            run_script("fn transform(input) { base64_encode(input) }", b"hi").unwrap(),
+            b"aGk="
+        );
+    }
+
+    #[test]
+    fn script_examples_run() {
+        for (name, source) in SCRIPT_EXAMPLES {
+            let input: &[u8] = match name {
+                "JWT header and payload" => b"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+                "Base64, then URL decode" => b"JTNDYSUzRQ==",
+                _ => b"abc",
+            };
+            let out = run_script(source, input).unwrap_or_else(|e| panic!("{name}: {e}"));
+            match name {
+                "JWT header and payload" => {
+                    assert!(String::from_utf8_lossy(&out).contains("\"sub\""), "{name}")
+                }
+                "Base64, then URL decode" => assert_eq!(out, b"<a>"),
+                _ => assert!(!out.is_empty(), "{name} returned nothing"),
+            }
+        }
+    }
+
+    #[test]
+    fn script_limits() {
+        assert_eq!(run_script("  ", b"x").unwrap_err(), "script is empty");
+        let looped = run_script("loop {}", b"x").unwrap_err();
+        assert!(looped == "step limit" || looped == "timeout", "{looped}");
+        assert!(run_script("let", b"x").unwrap_err().starts_with("compile:"));
+        assert_eq!(
+            run_script("()", b"x").unwrap_err(),
+            "the script returned nothing"
+        );
+    }
     #[test]
     fn smart_decode_peels_base64_then_percent() {
         let (out, recipe) = smart_decode(b"JTNDYSUzRQ==");

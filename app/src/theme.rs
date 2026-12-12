@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 
 use super::{
-    preferences::{Density, Preferences, Preset, Tile, hex},
+    preferences::{Density, Preferences, Preset, hex},
     shared::Shared,
 };
 
@@ -97,7 +97,6 @@ pub(super) struct Metrics {
     pub row: Pixels,
     pub input_bg: Hsla,
     pub icon: Hsla,
-    pub tile: Hsla,
     pub ink: Hsla,
     pub shade: Hsla,
     /// The window frame around the islands (title bar, tab strip, status bar, gutters).
@@ -195,8 +194,11 @@ pub(super) fn apply(
         t.border = pair(0x33353b, 0xd5d5d5);
         t.input = pair(0x40434a, 0xbfbfbf);
         t.list_active = pair(0x2a4371, 0xcadff5);
-        t.list_hover = pair(0x28292b, 0xe6f1fb);
+        t.list_hover = pair(0x2f3237, 0xe6ecf5);
         t.secondary_hover = t.list_hover;
+        // Ghost buttons hover with `accent` (at 50% in dark mode) and select with `secondary_active`.
+        t.accent = pair(0x4a4e57, 0xdde3ec);
+        t.secondary_active = pair(0x363941, 0xd6dce6);
         t.table = t.background;
         t.table_row_border = t.background;
         t.table_active = t.list_active;
@@ -237,7 +239,7 @@ pub(super) fn apply(
             contrast(t.primary)
         };
         t.button = pair(0x191a1c, 0xededed);
-        t.button_hover = pair(0x2e2f32, 0xe1e1e1);
+        t.button_hover = pair(0x34363c, 0xdcdcdc);
         t.button_active = t.list_active;
         t.button_foreground = t.foreground;
         t.button_primary = t.primary;
@@ -258,11 +260,6 @@ pub(super) fn apply(
         t.mono_font_size = px(p.mono_size);
     });
     let t = Theme::global(cx);
-    let tile = match p.tile {
-        Tile::Neutral => pair(0x48494b, 0xdfe1e5),
-        Tile::Accent => t.primary,
-        Tile::Transparent => t.title_bar.alpha(0.),
-    };
     let metrics = Metrics {
         title,
         tab,
@@ -270,12 +267,7 @@ pub(super) fn apply(
         gutter,
         control,
         row,
-        tile,
-        ink: contrast(if p.tile == Tile::Transparent {
-            t.title_bar
-        } else {
-            tile
-        }),
+        ink: contrast(t.title_bar),
         icon: pair(0xc4c7c8, 0x505050),
         input_bg: pair(0x191a1c, 0xffffff),
         shade: pair(0x08090a, 0x1e1f22).alpha(0.46),

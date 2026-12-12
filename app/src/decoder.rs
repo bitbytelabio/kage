@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use gpui::{
     component::{
-        ActiveTheme, Disableable,
+        ActiveTheme, Disableable, Selectable,
         button::ButtonVariants,
         h_flex,
         input::{Editor, EditorState, InputEvent},
@@ -13,12 +13,15 @@ use gpui::{
     prelude::*,
     *,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
+    highlight,
     message::{Message, raw_text},
     preferences::Tool,
-    shared::{self, Handoff, ToolEvent},
+    shared::{self, Handoff, Items, ToolEvent},
+    theme::{CAPTION, Typeset},
     widgets,
 };
 
@@ -95,13 +98,36 @@ struct Panel {
     hex: bool,
     /// The step that produced this panel (`Base64 decoded`, …).
     origin: Option<String>,
+    /// The open Rhai script box under the panel, and its change subscription.
+    script: Option<(Entity<EditorState>, Subscription)>,
     _subscription: Subscription,
+}
+
+/// One step from a panel to the next.
+enum Step {
+    Smart,
+    /// A recipe helper and the label of its result.
+    Recipe(&'static str, String),
+    Script(String),
+}
+
+/// A `codec.script_examples` item.
+#[derive(Deserialize)]
+struct Example {
+    name: String,
+    source: String,
 }
 
 pub(super) struct DecoderView {
     panels: Vec<Panel>,
     task: Option<Task<()>>,
     error: Option<String>,
+    /// The script last run, prefilled in newly opened script boxes.
+    last_script: String,
+    /// `codec.script_examples`: (name, source).
+    examples: Vec<(String, String)>,
+    examples_task: Option<Task<()>>,
+    examples_error: Option<String>,
 }
 
 impl EventEmitter<ToolEvent> for DecoderView {}
@@ -112,6 +138,10 @@ impl DecoderView {
             panels: Vec::new(),
             task: None,
             error: None,
+            last_script: String::new(),
+            examples: Vec::new(),
+            examples_task: None,
+            examples_error: None,
         };
         view.push(Vec::new(), None, window, cx);
         view
@@ -120,6 +150,7 @@ impl DecoderView {
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.task = None;
         self.error = None;
+        self.examples_error = None;
         self.panels.clear();
         self.push(Vec::new(), None, window, cx);
     }
@@ -157,6 +188,7 @@ impl DecoderView {
             editor,
             hex: false,
             origin,
+            script: None,
             _subscription: subscription,
         });
         cx.notify();
@@ -207,26 +239,24 @@ impl DecoderView {
         cx.notify();
     }
 
-    /// Runs one recipe step (`None`: smart decode) on panel `ix`; the result replaces every
-    /// later panel.
-    fn run(
-        &mut self,
-        ix: usize,
-        step: Option<(&'static str, String)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Runs one step on panel `ix`; the result replaces every later panel.
+    fn run(&mut self, ix: usize, step: Step, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = self.panels.get(ix) else {
             return;
         };
         let data = base64::engine::general_purpose::STANDARD.encode(&panel.data);
         let (f, args, label) = match step {
-            Some((name, label)) => (
+            Step::Recipe(name, label) => (
                 "codec.bake",
                 json!({"data": data, "b64": true, "recipe": [name]}),
                 Some(label),
             ),
-            None => ("codec.decode", json!({"data": data, "b64": true}), None),
+            Step::Smart => ("codec.decode", json!({"data": data, "b64": true}), None),
+            Step::Script(src) => (
+                "codec.script",
+                json!({"script": src, "data": data, "b64": true}),
+                Some("Rhai script".to_owned()),
+            ),
         };
         self.error = None;
         self.task = Some(shared::request(
@@ -326,11 +356,20 @@ impl DecoderView {
             ))
             .child(self.step_menu(("hash", ix), "Hash …", HASH, &HASH_FNS, "hash", ix, cx))
             .child(
+                widgets::button(("script", ix), "Rhai script…", cx)
+                    .selected(panel.script.is_some())
+                    .disabled(busy)
+                    .tooltip("Transform this panel with a Rhai script")
+                    .on_click(
+                        cx.listener(move |view, _, window, cx| view.toggle_script(ix, window, cx)),
+                    ),
+            )
+            .child(
                 widgets::button(("smart", ix), "Smart decode", cx)
                     .disabled(busy || panel.data.is_empty())
-                    .on_click(
-                        cx.listener(move |view, _, window, cx| view.run(ix, None, window, cx)),
-                    ),
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.run(ix, Step::Smart, window, cx)
+                    })),
             )
             .child(
                 widgets::button(("decoder-compare", ix), "Send to Comparer", cx)
@@ -345,6 +384,7 @@ impl DecoderView {
             )
             .child(widgets::label(format!("{} bytes", panel.data.len()), cx));
         v_flex()
+            .id(("decoder-panel", ix))
             .flex_none()
             .gap_1()
             .when_some(panel.origin.clone(), |el, origin| {
@@ -374,6 +414,147 @@ impl DecoderView {
                     )
                     .child(actions),
             )
+            .when_some(panel.script.as_ref(), |el, (script, _)| {
+                el.child(self.script_box(ix, script, cx))
+            })
+    }
+
+    /// Opens or closes the Rhai script box of panel `ix`, loading the examples once.
+    fn toggle_script(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.panels.get_mut(ix) else {
+            return;
+        };
+        if panel.script.take().is_none() {
+            let editor = cx.new(|cx| {
+                let mut editor = EditorState::new(window, cx)
+                    .line_number(true)
+                    .soft_wrap(false)
+                    .placeholder("input.to_upper()   — or fn transform(input) { … }");
+                highlight::install(&mut editor, "rhai", cx);
+                editor
+            });
+            let text = self.last_script.clone();
+            editor.update(cx, |e, cx| e.set_value(text, window, cx));
+            // The Run button follows whether the script is blank.
+            let subscription = cx.subscribe(&editor, |_, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            panel.script = Some((editor, subscription));
+            if self.examples.is_empty() && self.examples_task.is_none() {
+                self.examples_task = Some(shared::request(
+                    window,
+                    cx,
+                    false,
+                    "codec.script_examples",
+                    json!({}),
+                    |view: &mut Self, result: Result<Items<Example>, String>, _, cx| {
+                        view.examples_task = None;
+                        match result {
+                            Ok(r) => {
+                                view.examples =
+                                    r.items.into_iter().map(|e| (e.name, e.source)).collect();
+                                view.examples_error = None;
+                            }
+                            Err(e) => view.examples_error = Some(e),
+                        }
+                        cx.notify();
+                    },
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    fn script_box(
+        &self,
+        ix: usize,
+        script: &Entity<EditorState>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let t = cx.theme();
+        let blank = script.read(cx).value().trim().is_empty();
+        let mut names: Vec<SharedString> = vec!["Examples…".into()];
+        names.extend(
+            self.examples
+                .iter()
+                .map(|(name, _)| SharedString::from(name.clone())),
+        );
+        h_flex()
+            .h(px(130.))
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(widgets::metrics(cx).input_bg)
+                    .overflow_hidden()
+                    .child(
+                        Editor::new(script)
+                            .bordered(false)
+                            .aria_label("Decoder Rhai script")
+                            .h(relative(1.)),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w(px(220.))
+                    .flex_none()
+                    .gap_2()
+                    .px_2()
+                    .child(widgets::choice_list(
+                        "script-example",
+                        names,
+                        0,
+                        cx,
+                        move |view: &mut Self, i, window, cx| {
+                            let source = i
+                                .checked_sub(1)
+                                .and_then(|i| view.examples.get(i))
+                                .map(|(_, source)| source.clone());
+                            let editor = view
+                                .panels
+                                .get(ix)
+                                .and_then(|p| p.script.as_ref())
+                                .map(|(editor, _)| editor.clone());
+                            if let (Some(source), Some(editor)) = (source, editor) {
+                                editor.update(cx, |e, cx| e.set_value(source, window, cx));
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .child(
+                        widgets::button(("script-run", ix), "Run", cx)
+                            .primary()
+                            .disabled(self.task.is_some() || blank)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                let Some(source) = view
+                                    .panels
+                                    .get(ix)
+                                    .and_then(|p| p.script.as_ref())
+                                    .map(|(editor, _)| editor.read(cx).value().to_string())
+                                else {
+                                    return;
+                                };
+                                view.last_script = source.clone();
+                                view.run(ix, Step::Script(source), window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .typeset(CAPTION)
+                            .text_color(t.muted_foreground)
+                            .child("input = this panel (text, or a blob when binary)"),
+                    )
+                    .when_some(self.examples_error.clone(), |el, e| {
+                        el.child(div().typeset(CAPTION).text_color(t.danger).child(e))
+                    }),
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -402,7 +583,8 @@ impl DecoderView {
                     };
                     menu = menu.item(PopupMenuItem::new(*label).on_click(move |_, window, cx| {
                         let step = step.clone();
-                        let _ = view.update(cx, |v, cx| v.run(ix, Some((name, step)), window, cx));
+                        let _ = view
+                            .update(cx, |v, cx| v.run(ix, Step::Recipe(name, step), window, cx));
                     }));
                 }
                 menu

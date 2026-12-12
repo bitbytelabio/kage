@@ -91,6 +91,7 @@ rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 serde = "1"
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
 sha2 = "0.11"
 thiserror = "2.0.21"
 time = "0.3"

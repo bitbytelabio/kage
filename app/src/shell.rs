@@ -4,7 +4,7 @@ use gpui::{
     component::{ResizableState, h_resizable, resizable_panel, switch::Switch, v_resizable},
 };
 
-fn state_color(state: &str, cx: &App) -> Hsla {
+pub(super) fn state_color(state: &str, cx: &App) -> Hsla {
     let t = cx.theme();
     match state {
         "running" => t.info,
@@ -15,7 +15,7 @@ fn state_color(state: &str, cx: &App) -> Hsla {
     }
 }
 
-fn severity_color(severity: &str, cx: &App) -> Hsla {
+pub(super) fn severity_color(severity: &str, cx: &App) -> Hsla {
     let t = cx.theme();
     match severity.to_ascii_lowercase().as_str() {
         "critical" | "high" => t.danger,
@@ -26,7 +26,7 @@ fn severity_color(severity: &str, cx: &App) -> Hsla {
 }
 
 /// Critical/high 3, medium 2, low 1, anything else 0.
-fn severity_rank(severity: &str) -> u8 {
+pub(super) fn severity_rank(severity: &str) -> u8 {
     match severity.to_ascii_lowercase().as_str() {
         "critical" | "high" => 3,
         "medium" => 2,
@@ -36,7 +36,7 @@ fn severity_rank(severity: &str) -> u8 {
 }
 
 /// A pill holding a count, for status bar buttons.
-fn count_badge(n: usize, fg: Hsla, bg: Hsla) -> Div {
+pub(super) fn count_badge(n: usize, fg: Hsla, bg: Hsla) -> Div {
     div()
         .flex_none()
         .h(px(16.))
@@ -105,7 +105,7 @@ impl Uptime {
     }
 }
 
-fn duration(seconds: i64) -> String {
+pub(super) fn duration(seconds: i64) -> String {
     let s = seconds.max(0);
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
@@ -120,34 +120,14 @@ pub(super) fn dot(color: Hsla) -> Div {
     div().flex_none().size(px(7.)).rounded_full().bg(color)
 }
 
-fn meta(cx: &App) -> Div {
+pub(super) fn meta(cx: &App) -> Div {
     div()
         .typeset(CAPTION)
         .text_color(cx.theme().muted_foreground)
 }
 
-fn pane(m: Metrics, title: &'static str, action: Button, cx: &App) -> Div {
-    let t = cx.theme();
-    island_frame(m, cx).child(
-        h_flex()
-            .h(m.control + px(14.))
-            .flex_none()
-            .px_3()
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .typeset(TITLE)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.foreground)
-                    .child(title),
-            )
-            .child(action),
-    )
-}
-
 /// An island whose outline shows the focus ring while focus is inside it.
-fn island_frame(m: Metrics, cx: &App) -> Div {
+pub(super) fn island_frame(m: Metrics, cx: &App) -> Div {
     let t = cx.theme();
     v_flex()
         .size_full()
@@ -161,6 +141,15 @@ fn island_frame(m: Metrics, cx: &App) -> Div {
         .in_focus(|el| el.border_color(t.ring))
 }
 
+/// Where the issues panel shows: its ids, its close button and its source filter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IssuesPlace {
+    Drawer,
+    Target,
+    /// Dashboard › Live audit: passive findings only.
+    Dashboard,
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum TargetTab {
     #[default]
@@ -171,15 +160,12 @@ pub(super) enum TargetTab {
 
 impl Desktop {
     pub(super) fn lockup(&self) -> Div {
-        h_flex()
-            .gap_2()
-            .child(self.brand.mark(self.metrics, true))
-            .child(
-                div()
-                    .typeset(TITLE2)
-                    .font_weight(FontWeight::BOLD)
-                    .child("KAGE"),
-            )
+        h_flex().gap_2().child(self.brand.mark(true)).child(
+            div()
+                .typeset(TITLE2)
+                .font_weight(FontWeight::BOLD)
+                .child("KAGE"),
+        )
     }
 
     fn title(&self, cx: &App) -> TitleBar {
@@ -219,7 +205,7 @@ impl Desktop {
                                 .xsmall()
                                 .accessibility_label("About Kage")
                                 .tooltip("About Kage")
-                                .child(self.brand.mark(self.metrics, false))
+                                .child(self.brand.mark(false))
                                 .on_click(dispatch(About)),
                         )
                         .child(
@@ -498,7 +484,7 @@ impl Desktop {
         )
     }
 
-    fn progress(&self, done: i64, planned: i64, cx: &App) -> Div {
+    pub(super) fn progress(&self, done: i64, planned: i64, cx: &App) -> Div {
         let t = cx.theme();
         let fraction = (done as f32 / planned.max(1) as f32).clamp(0., 1.);
         div()
@@ -514,232 +500,6 @@ impl Desktop {
                     .rounded_full()
                     .bg(t.primary),
             )
-    }
-
-    fn tasks(&self, cx: &Context<Self>) -> Div {
-        let t = cx.theme();
-        let cards = self.jobs.iter().map(|job| {
-            let id = job.id;
-            let selected = self.task == Some(id);
-            let title = if job.label.is_empty() {
-                &job.kind
-            } else {
-                &job.label
-            };
-            let hover = t.list_hover;
-            v_flex()
-                .id(("task", id as usize))
-                .flex_none()
-                .px_3()
-                .py_2()
-                .gap_1()
-                .border_b_1()
-                .border_color(t.border)
-                .cursor_pointer()
-                .when(selected, |el| el.bg(t.list_active))
-                .when(!selected, |el| el.hover(move |el| el.bg(hover)))
-                .child(
-                    div()
-                        .truncate()
-                        .font_weight(FontWeight::BOLD)
-                        .child(format!("#{id}. {title}")),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(dot(state_color(&job.state, cx)))
-                        .child(meta(cx).child(format!("{} · {}", job.kind, job.state))),
-                )
-                .when(job.planned > 0, |el| {
-                    el.child(self.progress(job.done, job.planned, cx))
-                })
-                .on_click(cx.listener(move |app, _, _, cx| app.select_task(id, cx)))
-        });
-        let empty = if self.api.is_none() && self.jobs.is_empty() {
-            Some("Waiting for kaged…")
-        } else if self.jobs.is_empty() {
-            Some("No tasks yet. Tasks started from the kage CLI or agents appear here.")
-        } else {
-            None
-        };
-        pane(
-            self.metrics,
-            "Tasks",
-            self.button("refresh-live", "Refresh")
-                .ghost()
-                .icon(IconName::RefreshCw)
-                .tooltip("Reload tasks, issues and scope")
-                .on_click(dispatch(RefreshLive)),
-            cx,
-        )
-        .child(
-            v_flex()
-                .id("tasks-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .when_some(empty, |el, text| {
-                    el.child(div().p_3().text_color(t.muted_foreground).child(text))
-                })
-                .children(cards),
-        )
-    }
-
-    fn task_detail(&self, cx: &Context<Self>) -> Div {
-        let t = cx.theme();
-        let pane = pane(
-            self.metrics,
-            "Task",
-            self.button("daemon-details", "Daemon details")
-                .on_click(dispatch(Health)),
-            cx,
-        );
-        let Some(id) = self.task else {
-            return pane.child(
-                div()
-                    .p_3()
-                    .text_color(t.muted_foreground)
-                    .child("Select a task to see its progress and result."),
-            );
-        };
-        let detail = self.task_detail.as_ref();
-        let job = self
-            .jobs
-            .iter()
-            .find(|j| j.id == id)
-            .cloned()
-            .or_else(|| detail.and_then(|d| serde_json::from_value(d.clone()).ok()))
-            .unwrap_or_default();
-        let title = if job.label.is_empty() {
-            job.kind.clone()
-        } else {
-            job.label.clone()
-        };
-        let color = state_color(&job.state, cx);
-        let count = |key: &str| {
-            detail
-                .and_then(|d| d.get(key))
-                .and_then(Value::as_i64)
-                .map_or_else(|| "—".to_owned(), |n| n.to_string())
-        };
-        let progress = if job.planned > 0 {
-            format!("{} / {}", job.done, job.planned)
-        } else {
-            job.done.to_string()
-        };
-        let result = detail
-            .and_then(|d| d.get("result"))
-            .filter(|r| !r.is_null())
-            .map(|r| serde_json::to_string_pretty(r).unwrap_or_default());
-        pane.child(
-            v_flex()
-                .id("task-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_3()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .typeset(TITLE)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("#{id}. {title}")),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .gap_1()
-                                .px_2()
-                                .rounded_full()
-                                .bg(color.alpha(0.13))
-                                .child(dot(color))
-                                .child(meta(cx).child(job.state.clone())),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .child(self.property_head(cx))
-                        .child(self.property_row(0, "Kind", job.kind.clone(), cx))
-                        .child(self.property_row(1, "State", job.state.clone(), cx))
-                        .child(
-                            self.property_row(
-                                2,
-                                "Progress",
-                                h_flex()
-                                    .gap_3()
-                                    .child(progress)
-                                    .when(job.planned > 0, |el| {
-                                        el.child(div().w(px(160.)).child(self.progress(
-                                            job.done,
-                                            job.planned,
-                                            cx,
-                                        )))
-                                    }),
-                                cx,
-                            ),
-                        )
-                        .child(self.property_row(
-                            3,
-                            "Created",
-                            events::local_time(job.created, "%b %-d, %Y %H:%M:%S"),
-                            cx,
-                        ))
-                        .child(self.property_row(
-                            4,
-                            "Finished",
-                            events::local_time(job.finished, "%b %-d, %Y %H:%M:%S"),
-                            cx,
-                        ))
-                        .child(self.property_row(
-                            5,
-                            "Error",
-                            if job.error.is_empty() {
-                                "—".to_owned()
-                            } else {
-                                job.error.clone()
-                            },
-                            cx,
-                        ))
-                        .child(self.property_row(6, "Rows", count("rows"), cx))
-                        .child(self.property_row(7, "Anomalies", count("anomalies"), cx)),
-                )
-                .when_some(result, |el, result| {
-                    el.child(div().font_weight(FontWeight::BOLD).child("Result"))
-                        .child(
-                            div()
-                                .id("task-result")
-                                .flex_none()
-                                .max_h(px(240.))
-                                .overflow_y_scroll()
-                                .p_2()
-                                .bg(t.background)
-                                .border_1()
-                                .border_color(t.border)
-                                .font_family(t.mono_font_family.clone())
-                                .text_size(t.mono_font_size)
-                                .child(SelectableText::new("task-result-text", result)),
-                        )
-                }),
-        )
-    }
-
-    fn dashboard(&self, cx: &Context<Self>) -> Div {
-        let m = self.metrics;
-        div().size_full().child(
-            h_resizable("dashboard")
-                .child(
-                    resizable_panel()
-                        .size(px(260.))
-                        .size_range(px(180.)..px(360.))
-                        .child(div().size_full().pr(m.gutter).child(self.tasks(cx))),
-                )
-                .child(resizable_panel().child(self.task_detail(cx))),
-        )
     }
 
     fn event_log(&self, cx: &Context<Self>) -> Div {
@@ -974,14 +734,26 @@ impl Desktop {
             .children(section("Note", &detail.note, false))
     }
 
-    /// All issues; `closable` in the drawer (Target › Issues has no close button).
-    fn issues_panel(&self, closable: bool, window: &Window, cx: &Context<Self>) -> Div {
+    /// All issues: closable in the drawer; in the Dashboard, passive findings only.
+    pub(super) fn issues_panel(
+        &self,
+        place: IssuesPlace,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let m = self.metrics;
         let t = cx.theme();
+        let closable = place == IssuesPlace::Drawer;
+        let (split_id, detail_id) = match place {
+            IssuesPlace::Drawer => ("issues-split", "issue-detail"),
+            IssuesPlace::Target => ("target-issues-split", "target-issue-detail"),
+            IssuesPlace::Dashboard => ("dash-issues-split", "dash-issue-detail"),
+        };
         let rows = live::filter_issues(
             &self.issues,
             self.severity,
             &self.issue_filter.read(cx).value(),
+            (place == IssuesPlace::Dashboard).then_some("passive"),
         );
         let count = rows.len();
         let owner = cx.entity();
@@ -1145,32 +917,24 @@ impl Desktop {
             )
             .child(
                 div().flex_1().min_h_0().child(
-                    h_resizable(if closable {
-                        "issues-split"
-                    } else {
-                        "target-issues-split"
-                    })
-                    .child(
-                        resizable_panel()
-                            .size(width * 0.55)
-                            .size_range(width * 0.3..width * 0.75)
-                            .child(list),
-                    )
-                    .child(
-                        resizable_panel().child(
-                            div()
-                                .id(if closable {
-                                    "issue-detail"
-                                } else {
-                                    "target-issue-detail"
-                                })
-                                .size_full()
-                                .border_l_1()
-                                .border_color(t.border)
-                                .overflow_y_scroll()
-                                .child(self.issue_detail(cx)),
+                    h_resizable(split_id)
+                        .child(
+                            resizable_panel()
+                                .size(width * 0.55)
+                                .size_range(width * 0.3..width * 0.75)
+                                .child(list),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                div()
+                                    .id(detail_id)
+                                    .size_full()
+                                    .border_l_1()
+                                    .border_color(t.border)
+                                    .overflow_y_scroll()
+                                    .child(self.issue_detail(cx)),
+                            ),
                         ),
-                    ),
                 ),
             )
     }
@@ -1180,18 +944,12 @@ impl Desktop {
         let t = cx.theme();
         let (label, color) = self.state(cx);
         let m = self.metrics;
-        let warning = self
-            .settings
-            .theme_error
-            .as_ref()
-            .or(self.settings.logo_error.as_ref())
-            .map(String::as_str)
-            .or_else(|| {
-                self.store
-                    .status
-                    .starts_with("Not saved")
-                    .then_some(self.store.status.as_str())
-            });
+        let warning = self.settings.theme_error.as_deref().or_else(|| {
+            self.store
+                .status
+                .starts_with("Not saved")
+                .then_some(self.store.status.as_str())
+        });
         h_flex()
             .flex_none()
             .h(m.status)
@@ -1281,7 +1039,9 @@ impl Desktop {
         let body = match self.target_tab {
             TargetTab::SiteMap => self.views.sitemap.clone().into_any_element(),
             TargetTab::Scope => self.scope_panel(cx).into_any_element(),
-            TargetTab::Issues => self.issues_panel(false, window, cx).into_any_element(),
+            TargetTab::Issues => self
+                .issues_panel(IssuesPlace::Target, window, cx)
+                .into_any_element(),
         };
         v_flex()
             .size_full()
@@ -1480,15 +1240,16 @@ impl Desktop {
             let main = match self.views.view(tool) {
                 Some(view) => view,
                 None if tool == Tool::Target => self.target(window, cx).into_any_element(),
-                None => self.dashboard(cx).into_any_element(),
+                None => self.dashboard(window, cx).into_any_element(),
             };
             let content = if let Some(drawer) = self.drawer {
                 let drawer = match drawer {
                     Drawer::Events => self.event_log(cx),
-                    Drawer::Issues => v_flex()
-                        .size_full()
-                        .pt(m.gutter)
-                        .child(self.issues_panel(true, window, cx)),
+                    Drawer::Issues => v_flex().size_full().pt(m.gutter).child(self.issues_panel(
+                        IssuesPlace::Drawer,
+                        window,
+                        cx,
+                    )),
                 };
                 let height = window.viewport_size().height - m.title - m.tab - m.status - m.gutter;
                 let fraction = self.store.prefs.drawer_fraction;

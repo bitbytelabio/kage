@@ -457,7 +457,7 @@ impl Render for CollaboratorView {
             .when_some(self.error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
             })
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().flex_1().min_h_0().overflow_hidden().child(body))
     }
 }
 

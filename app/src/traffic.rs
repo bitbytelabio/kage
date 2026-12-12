@@ -13,6 +13,8 @@ const CAP: usize = 50_000;
 pub(super) struct Traffic {
     pub rows: Vec<Row>,
     seen: HashSet<String>,
+    /// Distinct `host[:port]`s of every row seen since the last clear.
+    hosts: HashSet<String>,
     next_n: u64,
     pub revision: u64,
 }
@@ -33,6 +35,9 @@ impl Traffic {
             }
             self.next_n += 1;
             row.n = self.next_n;
+            if !self.hosts.contains(host_of(&row.url)) {
+                self.hosts.insert(host_of(&row.url).to_owned());
+            }
             self.rows.push(row);
             self.revision += 1;
         }
@@ -48,6 +53,7 @@ impl Traffic {
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
         self.rows.clear();
         self.seen.clear();
+        self.hosts.clear();
         self.next_n = 0;
         self.revision += 1;
         cx.notify();
@@ -61,6 +67,11 @@ impl Traffic {
 
     pub(super) fn find(&self, id: &str) -> Option<&Row> {
         self.rows.iter().rev().find(|r| r.id == id)
+    }
+
+    /// Distinct hosts seen since the last clear.
+    pub(super) fn host_count(&self) -> usize {
+        self.hosts.len()
     }
 }
 

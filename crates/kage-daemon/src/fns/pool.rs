@@ -6,10 +6,44 @@ use serde_json::{Value, json};
 use crate::config::PoolConfig;
 use crate::daemon::Cx;
 
-fn valid_name(n: &str) -> bool {
+pub(crate) fn valid_name(n: &str) -> bool {
     (1..=32).contains(&n.len())
         && n.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Validates pools given whole (`config.set pools`): names and every field's range.
+pub(crate) fn check_pools(
+    pools: &std::collections::BTreeMap<String, PoolConfig>,
+) -> Result<(), CallError> {
+    for (name, p) in pools {
+        let bad = |field: &str, range: &str| {
+            Err(CallError::usage(format!(
+                "pool {name}: {field} must be {range}"
+            )))
+        };
+        if !valid_name(name) {
+            return Err(CallError::usage(format!(
+                "pool name {name:?} must be 1-32 of [a-z0-9_-]"
+            )));
+        }
+        if !(1..=256).contains(&p.max_concurrent) {
+            return bad("max_concurrent", "between 1 and 256");
+        }
+        if p.delay_ms > 600_000 {
+            return bad("delay_ms", "at most 600000");
+        }
+        if p.jitter_ms > 600_000 {
+            return bad("jitter_ms", "at most 600000");
+        }
+        if p.backoff_on.iter().any(|c| !(100..=599).contains(c)) {
+            return bad("backoff_on", "HTTP statuses (100-599)");
+        }
+        if !(1..=3600).contains(&p.max_backoff_secs) {
+            return bad("max_backoff_secs", "between 1 and 3600");
+        }
+    }
+    Ok(())
 }
 
 /// `v` within `lo..=hi`, else a usage error naming `key`.

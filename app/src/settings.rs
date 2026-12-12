@@ -1,32 +1,111 @@
-use super::*;
-use preferences::{Density, Preferences, Preset, Tile};
+use std::collections::HashMap;
 
-const PAGES: [&str; 2] = ["Appearance & Brand Logo", "Layout & Startup"];
+use super::*;
+use gpui::component::input::EditorState;
+use kage_settings::{KageConfig, Layer};
+use preferences::{Density, Preferences, Preset};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Page {
+    Proxy,
+    Connections,
+    Pools,
+    Scanner,
+    Collaborator,
+    MailCaptcha,
+    Browser,
+    Appearance,
+    Layout,
+}
+
+/// (page, title, group, search words: the row labels and keys on it)
+const PAGES: [(Page, &str, &str, &str); 9] = [
+    (
+        Page::Proxy,
+        "Proxy listener",
+        "Kage",
+        "listener port proxy.listen invisible pass-through passthrough decrypt intercept_only",
+    ),
+    (
+        Page::Connections,
+        "Connections & TLS",
+        "Kage",
+        "verify upstream tls ca bundles routes upstream proxy client certificates mtls",
+    ),
+    (
+        Page::Pools,
+        "Rate limits & pools",
+        "Kage",
+        "pacer rps rate limit resource pools concurrency delay backoff",
+    ),
+    (
+        Page::Scanner,
+        "Scanner",
+        "Kage",
+        "scan strength threshold confidence disabled rules alert filters",
+    ),
+    (
+        Page::Collaborator,
+        "Collaborator (OAST)",
+        "Kage",
+        "oast interactsh server public pool poll",
+    ),
+    (
+        Page::MailCaptcha,
+        "Mail & Captcha",
+        "Kage",
+        "fumi mail domain captcha 2captcha api cap",
+    ),
+    (
+        Page::Browser,
+        "Browser",
+        "Kage",
+        "browser engine shardx widevine",
+    ),
+    (
+        Page::Appearance,
+        "Appearance",
+        "User interface",
+        "theme accent density font monospace",
+    ),
+    (
+        Page::Layout,
+        "Layout & startup",
+        "User interface",
+        "event log height reset layout",
+    ),
+];
+
+/// Sidebar groups and the pill naming where their settings are saved.
+const GROUPS: [(&str, &str); 2] = [("Kage", "Global · Project"), ("User interface", "User")];
 
 pub(super) struct Settings {
-    page: usize,
+    page: Page,
     search: Entity<InputState>,
     accent: Entity<InputState>,
     ui: Entity<InputState>,
     mono: Entity<InputState>,
     pub error: Option<String>,
     pub theme_error: Option<String>,
-    pub logo_error: Option<String>,
+    /// The Kage settings layer the pages show and edit.
+    pub(super) layer: Layer,
+    /// `config.show`, once loaded.
+    pub(super) config: Option<KageConfig>,
+    pub(super) config_task: Option<Task<()>>,
+    pub(super) config_error: Option<String>,
+    /// Text keys and their inputs.
+    pub(super) fields: Vec<(&'static str, Entity<InputState>)>,
+    /// List keys and their editors (one item per line).
+    pub(super) lists: Vec<(&'static str, Entity<EditorState>)>,
+    /// Parse errors of list editors, by key.
+    pub(super) list_errors: HashMap<&'static str, String>,
 }
 
 impl Settings {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let search = field("Search settings…", window, cx);
-        cx.subscribe(&search, |app, input, e: &InputEvent, cx| {
+        cx.subscribe(&search, |_, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
-                let query = input.read(cx).value().to_lowercase();
-                if !PAGES[app.settings.page].to_lowercase().contains(&query)
-                    && let Some(page) = PAGES
-                        .iter()
-                        .position(|name| name.to_lowercase().contains(&query))
-                {
-                    app.settings.page = page;
-                }
                 cx.notify();
             }
         })
@@ -42,15 +121,44 @@ impl Settings {
             })
             .detach();
         }
+        let fields = kage_settings::TEXT_KEYS
+            .map(|(key, placeholder)| {
+                let input = field(placeholder, window, cx);
+                cx.subscribe_in(&input, window, move |app, _, e: &InputEvent, window, cx| {
+                    if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        app.commit_field(key, window, cx);
+                    }
+                })
+                .detach();
+                (key, input)
+            })
+            .to_vec();
+        let lists = kage_settings::LIST_KEYS
+            .map(|(key, placeholder)| {
+                let editor = cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .line_number(true)
+                        .soft_wrap(false)
+                        .placeholder(placeholder)
+                });
+                (key, editor)
+            })
+            .to_vec();
         Self {
-            page: 0,
+            page: Page::Proxy,
             search,
             accent,
             ui,
             mono,
             error: None,
             theme_error: None,
-            logo_error: None,
+            layer: Layer::default(),
+            config: None,
+            config_task: None,
+            config_error: None,
+            fields,
+            lists,
+            list_errors: HashMap::new(),
         }
     }
 }
@@ -63,7 +171,7 @@ fn row(label: &'static str) -> Div {
         .child(div().w(px(108.)).flex_none().child(label))
 }
 
-fn heading(label: &'static str, cx: &App) -> Div {
+pub(super) fn heading(label: &'static str, cx: &App) -> Div {
     div()
         .typeset(TITLE)
         .font_weight(FontWeight::SEMIBOLD)
@@ -74,11 +182,12 @@ fn heading(label: &'static str, cx: &App) -> Div {
 impl Desktop {
     pub(super) fn start_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = &mut self.settings;
-        s.page = 0;
+        s.page = Page::Proxy;
         s.error = None;
         fill(&s.search, "", window, cx);
         s.search.focus_handle(cx).focus(window, cx);
         self.sync_fields(window, cx);
+        self.load_config(window, cx);
     }
 
     fn sync_fields(&self, window: &mut Window, cx: &mut App) {
@@ -133,8 +242,7 @@ impl Desktop {
     fn apply_preferences(&mut self, cx: &mut Context<Self>) {
         self.settings.error = None;
         self.metrics = theme::apply(&self.store.prefs, self.custom.as_deref(), &self.fonts, cx);
-        self.brand
-            .tint(self.metrics.ink, self.store.prefs.auto_tint);
+        self.brand.tint(self.metrics.ink);
         self.store.queue();
         cx.notify();
     }
@@ -169,36 +277,21 @@ impl Desktop {
         }));
     }
 
-    pub(super) fn load_logo(
-        &mut self,
-        path: Option<PathBuf>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Re-renders the head for the window scale factor.
+    pub(super) fn load_logo(&mut self, window: &Window, cx: &mut Context<Self>) {
         let renderer = cx.svg_renderer();
         let scale = window.scale_factor();
         let job = self
             .runtime
-            .spawn_blocking(move || (Brand::load(path.as_deref(), &renderer, scale), path));
+            .spawn_blocking(move || Brand::load(&renderer, scale));
         self.logo_task = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |app, cx| {
-                match result
-                    .map_err(anyhow::Error::from)
-                    .and_then(|(r, path)| r.map(|b| (b, path)))
-                {
-                    Ok((mut brand, path)) => {
-                        app.settings.logo_error = None;
-                        brand.tint(app.metrics.ink, app.store.prefs.auto_tint);
-                        app.brand = brand;
-                        if app.store.prefs.logo_path != path {
-                            app.store.prefs.logo_path = path;
-                            app.store.queue();
-                        }
-                    }
-                    Err(e) => app.settings.logo_error = Some(format!("Logo not applied: {e}")),
+                if let Ok(Ok(mut brand)) = result {
+                    brand.tint(app.metrics.ink);
+                    app.brand = brand;
+                    cx.notify();
                 }
-                cx.notify();
             });
         }));
     }
@@ -213,7 +306,6 @@ impl Desktop {
         self.previous = Some(self.root.clone());
         self.apply_preferences(cx);
         self.sync_fields(window, cx);
-        self.load_logo(None, window, cx);
     }
 
     fn choice(
@@ -320,12 +412,6 @@ impl Desktop {
             ("Comfortable", Density::Comfortable),
         ]
         .map(|(label, d)| self.choice(label, p.density == d, cx, move |p| p.density = d));
-        let tiles = [
-            ("Neutral", Tile::Neutral),
-            ("Accent", Tile::Accent),
-            ("Transparent", Tile::Transparent),
-        ]
-        .map(|(label, tile)| self.choice(label, p.tile == tile, cx, move |p| p.tile = tile));
         v_flex()
             .gap(px(3.))
             .child(heading("Appearance", cx))
@@ -381,91 +467,117 @@ impl Desktop {
             .when_some(self.settings.error.clone(), |el, e| {
                 el.child(div().text_color(t.danger).child(e))
             })
-            .child(div().my_1().h(px(1.)).bg(t.border))
-            .child(heading("Brand logo", cx))
-            .child(
-                row("Preview")
-                    .gap_4()
-                    .child(self.brand.mark(self.metrics, false))
-                    .child(self.lockup()),
-            )
-            .child(
-                row("File")
-                    .child(
-                        self.button("choose-logo", "Choose Custom SVG / PNG…")
-                            .on_click(cx.listener(|app, _, w, cx| {
-                                app.pick(false, w, cx, |app, path, w, cx| {
-                                    app.load_logo(Some(path), w, cx)
-                                })
-                            })),
-                    )
-                    .child(
-                        self.button("default-logo", "Reset to Default")
-                            .ghost()
-                            .on_click(cx.listener(|app, _, w, cx| {
-                                app.store.prefs.tile = Tile::Neutral;
-                                app.store.prefs.auto_tint = true;
-                                app.apply_preferences(cx);
-                                app.load_logo(None, w, cx);
-                            })),
-                    ),
-            )
-            .when_some(self.settings.logo_error.clone(), |el, e| {
-                el.child(div().text_color(t.warning).child(e))
-            })
-            // The default head has no tile and always follows the theme ink.
-            .when(!self.brand.is_default(), |el| {
-                el.child(row("Tile style").children(tiles)).child(
-                    row("Tint").child(
-                        self.choice("Auto-Tint Monochrome", p.auto_tint, cx, |p| {
-                            p.auto_tint = !p.auto_tint
-                        })
-                        .when(p.auto_tint, |b| b.icon(IconName::Check)),
-                    ),
-                )
-            })
     }
 
-    pub(super) fn settings(&self, cx: &Context<Self>) -> Div {
-        let t = cx.theme();
-        let s = &self.settings;
-        let query = s.search.read(cx).value().to_lowercase();
-        let pages = PAGES
-            .iter()
-            .enumerate()
-            .filter(|(_, name)| name.to_lowercase().contains(&query))
-            .map(|(i, &name)| {
-                self.button(("page", i), name)
-                    .ghost()
-                    .selected(i == s.page)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.settings.page = i;
-                        cx.notify();
-                    }))
-            });
-        let body = if !PAGES[s.page].to_lowercase().contains(&query) {
-            div().child("No matching settings")
-        } else if s.page == 0 {
-            self.appearance(cx)
-        } else {
-            v_flex()
-                .gap_4()
-                .child(heading(PAGES[1], cx))
-                .child(format!(
-                    "Event log height: {:.0}%",
-                    self.store.prefs.drawer_fraction * 100.
-                ))
-                .child(
-                    h_flex().child(self.button("reset-layout", "Reset layout").on_click(
-                        cx.listener(|app, _, _, cx| {
+    fn layout_page(&self, cx: &Context<Self>) -> Div {
+        v_flex()
+            .gap_4()
+            .child(heading("Layout & startup", cx))
+            .child(format!(
+                "Event log height: {:.0}%",
+                self.store.prefs.drawer_fraction * 100.
+            ))
+            .child(
+                h_flex().child(
+                    self.button("reset-layout", "Reset layout")
+                        .on_click(cx.listener(|app, _, _, cx| {
                             app.connection.events.set_open(false);
                             app.previous = Some(app.root.clone());
                             app.store.prefs.drawer_fraction = 0.35;
                             app.store.queue();
                             cx.notify();
-                        }),
-                    )),
-                )
+                        })),
+                ),
+            )
+    }
+
+    pub(super) fn settings(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let m = self.metrics;
+        let s = &self.settings;
+        let query = s.search.read(cx).value().to_lowercase();
+        let visible: Vec<usize> = (0..PAGES.len())
+            .filter(|&i| {
+                let (_, title, _, words) = PAGES[i];
+                title.to_lowercase().contains(&query) || words.contains(&query)
+            })
+            .collect();
+        // The selected page, or the first one the search leaves.
+        let current = visible
+            .iter()
+            .map(|&i| PAGES[i].0)
+            .find(|&p| p == s.page)
+            .or_else(|| visible.first().map(|&i| PAGES[i].0));
+        let mut sidebar = v_flex()
+            .w(px(260.))
+            .flex_none()
+            .border_r_1()
+            .border_color(t.border)
+            .bg(t.secondary)
+            .p_4()
+            .gap_1()
+            .child(self.input(&s.search, "Search settings").cleanable(true));
+        for (group, pill) in GROUPS {
+            let pages: Vec<usize> = visible
+                .iter()
+                .copied()
+                .filter(|&i| PAGES[i].2 == group)
+                .collect();
+            if pages.is_empty() {
+                continue;
+            }
+            sidebar = sidebar.child(
+                h_flex()
+                    .mt_3()
+                    .mb_1()
+                    .typeset(CAPTION)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.muted_foreground)
+                    .child(div().flex_1().child(group))
+                    .child(
+                        div()
+                            .px_1p5()
+                            .rounded(px(4.))
+                            .bg(t.secondary_active)
+                            .font_weight(FontWeight::NORMAL)
+                            .child(pill),
+                    ),
+            );
+            for i in pages {
+                let (page, title, _, _) = PAGES[i];
+                let selected = current == Some(page);
+                sidebar = sidebar.child(
+                    div()
+                        .id(("settings-page", i))
+                        .h(px(28.))
+                        .px_3()
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .map(|d| {
+                            if selected {
+                                d.bg(m.tab_active)
+                                    .text_color(t.accent_foreground)
+                                    .border_l_2()
+                                    .border_color(t.primary)
+                            } else {
+                                d.text_color(t.foreground).hover(|s| s.bg(t.list_hover))
+                            }
+                        })
+                        .child(title)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.settings.page = page;
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        let body = match current {
+            None => div().child("No matching settings"),
+            Some(Page::Appearance) => self.appearance(cx),
+            Some(Page::Layout) => self.layout_page(cx),
+            Some(page) => self.kage_page(page, cx),
         };
         v_flex()
             .size_full()
@@ -497,25 +609,7 @@ impl Desktop {
                     .items_stretch()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        v_flex()
-                            .w(px(260.))
-                            .flex_none()
-                            .border_r_1()
-                            .border_color(t.border)
-                            .bg(t.secondary)
-                            .p_4()
-                            .gap_2()
-                            .child(self.input(&s.search, "Search settings").cleanable(true))
-                            .child(
-                                div()
-                                    .mt_3()
-                                    .mb_1()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("User interface"),
-                            )
-                            .children(pages),
-                    )
+                    .child(sidebar)
                     .child(
                         div()
                             .id("settings-scroll")
@@ -538,6 +632,7 @@ impl Desktop {
                     .flex_none()
                     .child(
                         self.button("reset-all", "Reset preferences")
+                            .tooltip("Reset the user-interface preferences (Kage settings are untouched)")
                             .on_click(cx.listener(|app, _, w, cx| app.reset(w, cx))),
                     )
                     .child(

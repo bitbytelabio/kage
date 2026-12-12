@@ -592,7 +592,7 @@ impl Render for OrganizerView {
                 el.child(widgets::banner(e, t.danger))
             })
             .child(
-                div().flex_1().min_h_0().child(
+                div().flex_1().min_h_0().overflow_hidden().child(
                     v_resizable("organizer-main")
                         .child(resizable_panel().size(size.height * 0.35).child(table))
                         .child(

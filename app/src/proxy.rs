@@ -1290,7 +1290,7 @@ impl ProxyView {
     fn websockets(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         v_flex().size_full().child(
-            div().flex_1().min_h_0().child(
+            div().flex_1().min_h_0().overflow_hidden().child(
                 v_resizable("ws-split")
                     .child(
                         resizable_panel()

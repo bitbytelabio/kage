@@ -443,7 +443,7 @@ impl Desktop {
             .items_start()
             .gap(px(7.))
             .mr(px(8.))
-            .child(self.brand.mark(self.metrics, true))
+            .child(self.brand.mark(true))
             .child(
                 v_flex()
                     .child(
@@ -456,7 +456,7 @@ impl Desktop {
                         div()
                             .typeset(TITLE1)
                             .font_weight(FontWeight::LIGHT)
-                            .child("Desktop"),
+                            .child("Proxy"),
                     ),
             );
         h_flex()

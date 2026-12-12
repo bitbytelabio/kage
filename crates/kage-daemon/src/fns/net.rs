@@ -233,7 +233,11 @@ fn routes(n: &NetConfig) -> Vec<UpstreamRoute> {
 
 /// Applies `n` to the proxy; nothing changes when any part is invalid (see [`tls_policy`] for
 /// `prev`).
-fn apply_net(d: &Daemon, n: &NetConfig, prev: Option<&NetConfig>) -> Result<(), CallError> {
+pub(crate) fn apply_net(
+    d: &Daemon,
+    n: &NetConfig,
+    prev: Option<&NetConfig>,
+) -> Result<(), CallError> {
     let policy = tls_policy(d, n, prev)?;
     let usage = |e: kage_proxy::Error| CallError::usage(e.to_string());
     // Validate both lists before touching the proxy.
@@ -251,22 +255,6 @@ fn apply_net(d: &Daemon, n: &NetConfig, prev: Option<&NetConfig>) -> Result<(), 
 pub(crate) fn apply(d: &Daemon) -> Result<(), CallError> {
     let _g = d.net_lock.lock().unwrap_or_else(|e| e.into_inner());
     apply_net(d, &d.config.raw().net, None)
-}
-
-/// `config.set` of a `net.*` key: validated and applied BEFORE saving `kage.toml` under `net_lock`.
-pub(crate) fn set_key(d: &Daemon, key: &str, value: &str) -> Result<(), CallError> {
-    let _g = d.net_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = d.config.raw();
-    let mut next = prev.clone();
-    crate::config::ConfigFile::apply_key(&mut next, key, value)?;
-    apply_net(d, &next.net, Some(&prev.net))?;
-    // Only `[net]` is this key's: other sections may have changed meanwhile (`config.set`,
-    // `pool.set`, `scan.*` do not take `net_lock`).
-    d.config.update(|c| {
-        c.net = next.net;
-        Ok(())
-    })?;
-    Ok(())
 }
 
 /// Validates and applies an edit of `[net]`, then saves it; edits run one at a time.
