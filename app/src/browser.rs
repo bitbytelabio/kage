@@ -128,6 +128,8 @@ pub(super) struct BrowserView {
     /// The profile being opened by "Open browser".
     opening: Option<String>,
     error: Option<String>,
+    /// Why the last `browser.ls` failed; cleared by the next successful one.
+    list_error: Option<String>,
     /// The profile whose deletion waits for confirmation.
     confirm_delete: Option<String>,
     url: Entity<InputState>,
@@ -164,6 +166,7 @@ impl BrowserView {
                 if let TableEvent::SelectRow(ix) = e
                     && let Some(key) = table.read(cx).delegate().key(*ix)
                     && let Some(p) = view.profiles.get(key)
+                    // A rebuild re-selects the current row (and may emit SelectRow): not a pick.
                     && view.selected.as_ref() != Some(&p.name)
                 {
                     view.selected = Some(p.name.clone());
@@ -196,6 +199,7 @@ impl BrowserView {
             open_task: None,
             opening: None,
             error: None,
+            list_error: None,
             confirm_delete: None,
             url,
             form_name,
@@ -228,6 +232,7 @@ impl BrowserView {
         self.open_task = None;
         self.opening = None;
         self.error = None;
+        self.list_error = None;
         self.confirm_delete = None;
         self.form = None;
         self.debounce.cancel();
@@ -248,10 +253,11 @@ impl BrowserView {
                 view.list_task = None;
                 match result {
                     Ok(list) => {
+                        view.list_error = None;
                         view.profiles = list.items;
                         view.rebuild_table(cx);
                     }
-                    Err(e) => view.error = Some(e),
+                    Err(e) => view.list_error = Some(e),
                 }
             },
         ));
@@ -530,9 +536,17 @@ impl BrowserView {
                         p.template.is_empty() && p.fp.as_ref().is_some_and(|f| f.mobile)
                     });
                 if legacy_phone {
+                    // Keep the vault account link (and its passkeys) of the replaced profile.
+                    let mut replacement = fresh.clone();
+                    if let Some(account) = existing
+                        .map(|p| p.account.as_str())
+                        .filter(|a| !a.is_empty())
+                    {
+                        replacement["account"] = json!(account);
+                    }
                     live::call::<Value>(&mut api, false, "browser.rm", json!({"name": name}))
                         .await?;
-                    live::call::<Value>(&mut api, false, "browser.new", fresh.clone()).await?;
+                    live::call::<Value>(&mut api, false, "browser.new", replacement).await?;
                     notes.push(format!(
                         "Replaced the phone fingerprint of profile {BROWSER_PROFILE} with a {DEFAULT_PLATFORM} one"
                     ));
@@ -934,6 +948,9 @@ impl Render for BrowserView {
         };
         widgets::island(cx)
             .child(self.toolbar(cx))
+            .when_some(self.list_error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger))
+            })
             .when_some(self.error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
             .child(
                 div().flex_1().min_h_0().child(
