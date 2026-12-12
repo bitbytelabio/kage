@@ -683,7 +683,7 @@ where
     // Operator messages: logged and hooked like relayed ones, but never held.
     let inject = async {
         while let Some(m) = inject_rx.recv().await {
-            match m {
+            let (to_server, out) = match m {
                 WsInject::Message {
                     to_server,
                     binary,
@@ -697,17 +697,16 @@ where
                     let Some(out) = relay.process(frame, true).await else {
                         continue;
                     };
-                    if to_server {
-                        let _ = server_sink.lock().await.send(out).await;
-                    } else {
-                        let _ = client_sink.lock().await.send(out).await;
-                    }
+                    (to_server, out)
                 }
-                WsInject::Close => {
+                // Control frames bypass the relay: not recorded, like peers' pings.
+                WsInject::Ping { to_server, payload } => (to_server, Message::Ping(payload.into())),
+                WsInject::Pong { to_server, payload } => (to_server, Message::Pong(payload.into())),
+                WsInject::Close { code, reason } => {
                     let close = || {
                         Message::Close(Some(CloseFrame {
-                            code: CloseCode::Normal,
-                            reason: "".into(),
+                            code: CloseCode::from(code),
+                            reason: reason.as_str().into(),
                         }))
                     };
                     // Ends the relay within the drain even when a peer never reads or
@@ -730,6 +729,11 @@ where
                     tokio::time::sleep_until(deadline).await;
                     return;
                 }
+            };
+            if to_server {
+                let _ = server_sink.lock().await.send(out).await;
+            } else {
+                let _ = client_sink.lock().await.send(out).await;
             }
         }
         // The sender lives on the flow until the relay ends: only a Close finishes it first.

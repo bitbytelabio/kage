@@ -5320,6 +5320,7 @@ dependencies = [
  "kage-rpc",
  "kage-scope",
  "nix 0.32.0",
+ "percent-encoding",
  "regex",
  "serde",
  "serde_json",

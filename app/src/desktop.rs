@@ -1,5 +1,7 @@
 #[path = "actions.rs"]
 mod actions;
+#[path = "api_client.rs"]
+mod api_client;
 #[path = "brand.rs"]
 mod brand;
 #[path = "browser.rs"]
@@ -20,16 +22,22 @@ mod decoder;
 mod discover;
 #[path = "events.rs"]
 mod events;
+#[path = "find.rs"]
+mod find;
 #[path = "grid.rs"]
 mod grid;
 #[path = "highlight.rs"]
 mod highlight;
 #[path = "history/mod.rs"]
 mod history;
+#[path = "hooks.rs"]
+mod hooks;
 #[path = "httpx.rs"]
 mod httpx;
 #[path = "identity/mod.rs"]
 mod identity;
+#[path = "inspector.rs"]
+mod inspector;
 #[path = "intruder.rs"]
 mod intruder;
 #[path = "kage_settings.rs"]
@@ -40,12 +48,16 @@ mod launcher;
 mod live;
 #[path = "logger.rs"]
 mod logger;
+#[path = "match_replace.rs"]
+mod match_replace;
 #[path = "message.rs"]
 mod message;
 #[path = "organizer.rs"]
 mod organizer;
 #[path = "preferences.rs"]
 mod preferences;
+#[path = "pretty.rs"]
+mod pretty;
 #[path = "project.rs"]
 mod project;
 #[path = "proxy.rs"]
@@ -66,10 +78,14 @@ mod shell;
 mod sitemap;
 #[path = "theme.rs"]
 mod theme;
+#[path = "tool_window.rs"]
+mod tool_window;
 #[path = "tools.rs"]
 mod tools;
 #[path = "traffic.rs"]
 mod traffic;
+#[path = "transfer.rs"]
+mod transfer;
 #[path = "websocket.rs"]
 mod websocket;
 #[path = "widgets.rs"]
@@ -79,6 +95,7 @@ mod ws_repeater;
 
 use std::{
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -196,6 +213,7 @@ enum Overlay {
     Settings,
     About,
     Health,
+    ImportSpec,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -282,6 +300,22 @@ struct Desktop {
     scope_exclude: bool,
     scope_task: Option<Task<()>>,
     scope_error: Option<String>,
+    /// Intercept on, and how many items it holds (status bar, title bar).
+    intercept: (bool, usize),
+    /// OAST interactions since Collaborator was last shown.
+    oast_unseen: usize,
+    /// Import HAR / Export HAR in flight.
+    transfer_task: Option<Task<()>>,
+    import_spec: transfer::SpecDialog,
+    /// Tools open in windows of their own.
+    detached: Vec<Detached>,
+}
+
+/// A tool open in a window of its own; its events reach `Desktop` in the main window.
+struct Detached {
+    view: tools::ToolEntity,
+    handle: AnyWindowHandle,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// Plays the logo's blink patterns while the window lives; reduced motion keeps the eyes open.
@@ -485,9 +519,24 @@ impl Desktop {
             issue_detail: None,
             issue_tab: IssueTab::Advisory,
             issue_messages: [(); 2].map(|()| {
+                let desktop = cx.weak_entity();
+                let send: history::table::SendFn = Rc::new(move |event, window, cx| {
+                    let _ = desktop.update(cx, |app, cx| app.tool_event(&event, window, cx));
+                });
+                let view = |part,
+                            title,
+                            send: history::table::SendFn,
+                            window: &mut Window,
+                            cx: &mut Context<Self>| {
+                    cx.new(|cx| {
+                        let mut v = MessageView::new(title, part, false, window, cx);
+                        v.set_sender(send);
+                        v
+                    })
+                };
                 (
-                    cx.new(|cx| MessageView::new("Request", Part::Req, false, window, cx)),
-                    cx.new(|cx| MessageView::new("Response", Part::Resp, false, window, cx)),
+                    view(Part::Req, "Request", send.clone(), window, cx),
+                    view(Part::Resp, "Response", send, window, cx),
                 )
             }),
             pending: None,
@@ -530,6 +579,11 @@ impl Desktop {
             scope_exclude: false,
             scope_task: None,
             scope_error: None,
+            intercept: (false, 0),
+            oast_unseen: 0,
+            transfer_task: None,
+            import_spec: transfer::SpecDialog::new(window, cx),
+            detached: Vec::new(),
         };
         app.root.focus(window, cx);
         app.connection.events.set_open(true);
@@ -570,6 +624,7 @@ impl Desktop {
     }
 
     fn shutdown(&mut self, cx: &mut App) {
+        self.close_detached(cx);
         self.connection.generation += 1;
         let api = self.api.take();
         self.sync_shared(cx);
@@ -623,10 +678,25 @@ impl Desktop {
     }
 
     pub(super) fn select_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        if tool == Tool::Collaborator {
+            self.oast_unseen = 0;
+        }
         self.store.prefs.tool = tool;
         self.store.queue();
         self.root.focus(window, cx);
         cx.notify();
+    }
+
+    /// Proxy › Intercept (status bar, title bar).
+    fn show_intercept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tool(Tool::Proxy, window, cx);
+        self.views.show_intercept(window, cx);
+    }
+
+    /// "Toggle intercept" (palette).
+    fn toggle_intercept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.intercept.0;
+        self.views.set_intercept(on, window, cx);
     }
 
     fn tool_event(&mut self, event: &ToolEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -648,15 +718,24 @@ impl Desktop {
                 self.store.prefs.default_browser = name.clone();
                 self.store.queue();
                 self.views.default_browser(name, cx);
+                self.each_detached(cx, |v, _, cx| v.default_browser(name, cx));
             }
             ToolEvent::InterceptSettings(prefs) => {
-                self.store.prefs.intercept = prefs.clone();
+                self.store.prefs.intercept = (**prefs).clone();
                 self.store.queue();
             }
             ToolEvent::HistoryFilter(settings) => {
                 self.store.prefs.history_filter = settings.clone();
                 self.store.queue();
             }
+            ToolEvent::Intercept { on, held } => {
+                if self.intercept != (*on, *held) {
+                    self.intercept = (*on, *held);
+                    cx.notify();
+                }
+            }
+            ToolEvent::Detach(tool, handoff) => self.detach(*tool, handoff.clone(), window, cx),
+            ToolEvent::ExportHar { host } => self.export_har(host.clone(), window, cx),
         }
     }
 
@@ -664,6 +743,7 @@ impl Desktop {
     /// tools (Burp keeps the current tab for those).
     fn route(&mut self, tool: Tool, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         self.views.deliver(tool, handoff, window, cx);
+        window.activate_window();
         match tool {
             Tool::Organizer | Tool::Comparer | Tool::Sequencer => {
                 self.connection.events.push(
@@ -689,6 +769,7 @@ impl Desktop {
             self.severity = None;
             fill(&self.filter, "", window, cx);
             fill(&self.issue_filter, "", window, cx);
+            self.close_detached(cx);
             self.reset_live(window, cx);
             if let Some(previous) = self.temporary.take_if(|p| *p != data) {
                 let ops = self.ops.clone();
@@ -721,6 +802,7 @@ impl Desktop {
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             window.resize(bounds.size);
         }
+        window.set_window_title(&format!("{} — Kage", project::display_name(&data)));
         self.connection.select(data.clone());
         if self.overlay.is_some() {
             self.dismiss(window, cx);
@@ -776,6 +858,8 @@ impl Desktop {
         self.issue_load = None;
         self.health_notice = None;
         self.health_force = None;
+        self.intercept = (false, 0);
+        self.oast_unseen = 0;
     }
 
     /// (Re)starts the live feed once the daemon answers, and whenever it stopped or the
@@ -821,6 +905,7 @@ impl Desktop {
                 self.api = Some(api.clone());
                 self.sync_shared(cx);
                 self.views.ready(window, cx);
+                self.each_detached(cx, |v, w, cx| v.ready(w, cx));
                 if self.task.job().is_some() {
                     self.load_task(cx);
                 }
@@ -837,14 +922,22 @@ impl Desktop {
                 });
                 self.jobs = jobs;
                 self.views.jobs(&self.jobs, window, cx);
+                let jobs = self.jobs.clone();
+                self.each_detached(cx, |v, w, cx| v.jobs(&jobs, w, cx));
                 if changed {
                     self.load_task(cx);
                 }
             }
-            LiveUpdate::History(rows) => self.traffic.update(cx, |t, cx| t.push(rows, cx)),
+            LiveUpdate::History { rows, total } => {
+                self.traffic.update(cx, |t, cx| t.push(rows, total, cx))
+            }
+            LiveUpdate::Backlog { rows, older, total } => self
+                .traffic
+                .update(cx, |t, cx| t.push_backlog(rows, older, total, cx)),
             LiveUpdate::Issues(issues) => self.issues = issues,
             LiveUpdate::Scope(scope) => {
                 self.views.scope(&scope, cx);
+                self.each_detached(cx, |v, _, cx| v.scope(&scope, cx));
                 self.scope = Some(scope);
             }
             LiveUpdate::Event {
@@ -854,6 +947,10 @@ impl Desktop {
                 ts,
             } => {
                 self.views.event(&kind, window, cx);
+                self.each_detached(cx, |v, w, cx| v.event(&kind, w, cx));
+                if kind == "oast" && self.store.prefs.tool != Tool::Collaborator {
+                    self.oast_unseen += 1;
+                }
                 self.connection
                     .events
                     .push_at(live::level(&kind), &kind, ts, line);

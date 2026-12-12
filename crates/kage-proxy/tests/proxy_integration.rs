@@ -690,6 +690,7 @@ fn tamper_hooks_fail_open_and_taint_masking() {
         response: RwResponse::default(),
         stream: false,
         is_binary: None,
+        in_scope: None,
     };
 
     let res = hs.apply(PHASE_REQUEST, input, Some(&tainted));
@@ -737,6 +738,7 @@ fn tamper_hooks_fail_open_and_taint_masking() {
             response: RwResponse::default(),
             stream: false,
             is_binary: None,
+            in_scope: None,
         },
         b"k",
     )
@@ -849,6 +851,7 @@ async fn replay_validation_and_single_use_nonce() {
                 name: "X-Rewritten".to_owned(),
                 regex: String::new(),
                 value: "from-rule".to_owned(),
+                literal: false,
                 sensitive: false,
             }]),
             note: String::new(),
@@ -4332,6 +4335,88 @@ async fn ws_message_hooks_rewrite_and_drop() {
 }
 
 #[tokio::test]
+async fn ws_message_rules_run_before_hooks() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let tmp = TempDir::new("ws-message-rules");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = ws_echo_origin().await;
+    let rules = Set::compile(
+        &[RewriteRule {
+            id: 7,
+            name: "ws".to_owned(),
+            enabled: true,
+            phase: "ws_message".to_owned(),
+            matchers: Matchers {
+                direction: "c2s".to_owned(),
+                ..Matchers::default()
+            },
+            actions: Some(vec![Action {
+                typ: "replace_body".to_owned(),
+                regex: "p.ng".to_owned(),
+                value: "$rule".to_owned(),
+                literal: true,
+                ..Action::default()
+            }]),
+            ..RewriteRule::default()
+        }],
+        Options::default(),
+    );
+    assert!(rules.load_errors().is_empty(), "{:?}", rules.load_errors());
+    tr.set_rewrite_rules(Some(Arc::new(rules)));
+    let def = HookDef {
+        id: 1,
+        name: "ws".to_owned(),
+        enabled: true,
+        phase: "ws_message".to_owned(),
+        source: r#"fn on_ws_message(req, msg) {
+            if msg.direction != "c2s" { return; }
+            let t = msg.body_text; t.replace("$rule", "hooked"); msg.body_text = t;
+        }"#
+        .to_owned(),
+        ..HookDef::default()
+    };
+    let (hs, errs) = compile_hooks(&[def], b"k");
+    assert!(errs.is_empty(), "{errs:?}");
+    tr.set_tamper_hooks(Some(Arc::new(hs)));
+
+    let proxy = tr.proxy_addr().trim_start_matches("http://").to_owned();
+    let mut tunnel = TcpStream::connect(&proxy).await.expect("connect proxy");
+    tunnel
+        .write_all(format!("CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n").as_bytes())
+        .await
+        .expect("write connect");
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tunnel.read(&mut chunk).await.expect("read connect");
+        assert!(n > 0, "proxy closed the CONNECT");
+        head.extend_from_slice(&chunk[..n]);
+    }
+    let (mut ws, _) = timeout(
+        TEST_TIMEOUT,
+        tokio_tungstenite::client_async(format!("ws://{origin}/chat"), tunnel),
+    )
+    .await
+    .expect("ws handshake timeout")
+    .expect("ws handshake");
+    ws.send(WsMsg::Text("p.ng ping".into()))
+        .await
+        .expect("send");
+    assert_eq!(
+        ws_read_text(&mut ws).await,
+        "hooked ping",
+        "the literal rule rewrote the message, then the hook rewrote the rule's output"
+    );
+    let _ = ws.close(None).await;
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
 async fn ws_intercept_holds_edits_drops_and_injects() {
     use futures_util::SinkExt;
     use kage_proxy::{InterceptEdit, InterceptPhase};
@@ -4440,7 +4525,7 @@ async fn ws_intercept_holds_edits_drops_and_injects() {
     tr.ws_send(&id, false, false, "x".repeat(10_240).into_bytes())
         .expect("inject a long message");
 
-    tr.ws_close(&id).expect("close");
+    tr.ws_close(&id, 1000, String::new()).expect("close");
     let closed = timeout(TEST_TIMEOUT, async {
         use futures_util::StreamExt;
         loop {

@@ -3397,18 +3397,24 @@ async fn refused_wss_upgrade_answers_502() {
     origin_task.abort();
 }
 
-/// Closes every WebSocket relay it sees through the operator close.
-struct CloseOnStart {
+/// Injects `frames` into every WebSocket relay it sees, in order, once the relay runs.
+struct InjectOnStart {
+    frames: Vec<kage_engine::WsInject>,
     ends: Arc<Notify>,
 }
 
-impl Addon for CloseOnStart {
+impl Addon for InjectOnStart {
     fn websocket_start(&self, flow: &Flow) {
         if let Some(ws) = flow.websocket.clone() {
+            let mut frames = self.frames.clone().into_iter();
+            let Some(first) = frames.next() else { return };
             // The injector is installed once the relay runs.
             std::thread::spawn(move || {
                 for _ in 0..50 {
-                    if ws.inject(kage_engine::WsInject::Close) {
+                    if ws.inject(first.clone()) {
+                        for f in frames {
+                            ws.inject(f);
+                        }
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(20));
@@ -3431,7 +3437,11 @@ async fn operator_close_ends_the_relay_when_the_origin_ignores_it() {
     })
     .expect("proxy");
     let ends = Arc::new(Notify::new());
-    proxy.add_addon(Arc::new(CloseOnStart {
+    proxy.add_addon(Arc::new(InjectOnStart {
+        frames: vec![kage_engine::WsInject::Close {
+            code: 1000,
+            reason: String::new(),
+        }],
         ends: Arc::clone(&ends),
     }));
     let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
@@ -3453,6 +3463,73 @@ async fn operator_close_ends_the_relay_when_the_origin_ignores_it() {
     tokio::time::timeout(Duration::from_secs(3), ends.notified())
         .await
         .expect("the relay ends within the close drain");
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}
+
+#[tokio::test]
+async fn operator_ping_and_close_code_reach_the_client() {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let (origin, origin_task) = spawn_ws_origin(false).await;
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let ends = Arc::new(Notify::new());
+    proxy.add_addon(Arc::new(InjectOnStart {
+        frames: vec![
+            kage_engine::WsInject::Ping {
+                to_server: false,
+                payload: b"hi".to_vec(),
+            },
+            kage_engine::WsInject::Close {
+                code: 4000,
+                reason: "bye".to_owned(),
+            },
+        ],
+        ends: Arc::clone(&ends),
+    }));
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let (tunnel, head) = connect_tunnel(proxy_addr, &origin.to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let req = http::Request::builder()
+        .uri(format!("ws://{origin}/chat"))
+        .header("Host", origin.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    let (mut client, _) = tokio_tungstenite::client_async(req, tunnel)
+        .await
+        .expect("ws handshake");
+    let mut frames = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(m)) = client.next().await {
+            let close = m.is_close();
+            frames.push(m);
+            if close {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the client reads the injected frames");
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!(frames[0], WsMessage::Ping(b"hi".to_vec().into()));
+    let WsMessage::Close(Some(cf)) = &frames[1] else {
+        panic!("a close frame with a code: {:?}", frames[1]);
+    };
+    assert_eq!(
+        (cf.code, cf.reason.as_str()),
+        (CloseCode::from(4000), "bye")
+    );
+    tokio::time::timeout(Duration::from_secs(3), ends.notified())
+        .await
+        .expect("the relay ends after the close");
     proxy.close();
     let _ = proxy_task.await;
     origin_task.abort();

@@ -131,8 +131,19 @@ impl Traffic {
         )
     }
 
-    /// Closes both sides of the live WebSocket of `exchange_id` (code 1000).
-    pub fn ws_close(&self, exchange_id: &str) -> Result<(), WsSendError> {
-        self.ws_inject(exchange_id, WsInject::Close)
+    /// Closes both sides of the live WebSocket of `exchange_id` with `code` and `reason`.
+    pub fn ws_close(
+        &self,
+        exchange_id: &str,
+        code: u16,
+        reason: String,
+    ) -> Result<(), WsSendError> {
+        self.ws_inject(exchange_id, WsInject::Close { code, reason })
+    }
+
+    /// Sends a control frame (a ping, pong or close) into the live WebSocket of
+    /// `exchange_id`. Pings and pongs are not recorded.
+    pub fn ws_control(&self, exchange_id: &str, inject: WsInject) -> Result<(), WsSendError> {
+        self.ws_inject(exchange_id, inject)
     }
 }

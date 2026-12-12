@@ -584,3 +584,412 @@ fn set_target_rewrites_authority_and_host() {
     assert_eq!(header_get(&res.request.header, "Host"), b"other.test:8443");
     assert!(res.respond.is_none());
 }
+
+fn replace(typ: &str, regex: &str, value: &str, literal: bool) -> Action {
+    Action {
+        typ: typ.to_owned(),
+        regex: regex.to_owned(),
+        value: value.to_owned(),
+        literal,
+        ..Action::default()
+    }
+}
+
+fn response(status: i64, body: &str) -> Response {
+    Response {
+        status,
+        header: Header::new(),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+fn one(phase: &str, m: Matchers, a: Action) -> Set {
+    Set::compile(&[rule(1, phase, 0, m, vec![a])], Options::default())
+}
+
+#[test]
+fn literal_replace_matches_and_inserts_plain_text() {
+    let s = one(
+        PHASE_REQUEST,
+        Matchers::default(),
+        replace(ACTION_REPLACE_BODY, "a.b", "$1 X", true),
+    );
+    let res = s.apply(
+        PHASE_REQUEST,
+        input(request("POST", "http://a.test/", "axb")),
+    );
+    assert!(!res.changed, "a literal dot matches only a dot");
+    let res = s.apply(
+        PHASE_REQUEST,
+        input(request("POST", "http://a.test/", "a.b axb")),
+    );
+    assert_eq!(
+        res.request.body, b"$1 X axb",
+        "the replacement is not a template"
+    );
+    let s = one(
+        PHASE_REQUEST,
+        Matchers::default(),
+        replace(ACTION_REPLACE_BODY, "a.b", "X", false),
+    );
+    let res = s.apply(
+        PHASE_REQUEST,
+        input(request("POST", "http://a.test/", "axb")),
+    );
+    assert_eq!(res.request.body, b"X", "without literal the dot is a regex");
+    let snap = trace::rule_snapshot(&rule(
+        1,
+        PHASE_REQUEST,
+        0,
+        Matchers::default(),
+        vec![replace(ACTION_REPLACE_BODY, "a.b", "X", true)],
+    ));
+    assert!(snap.contains(r#""literal":true"#), "{snap}");
+    // The size limit counts the text as written, not its escaped form.
+    let dots = ".".repeat(MAX_PATTERN_SIZE);
+    let s = one(
+        PHASE_REQUEST,
+        Matchers::default(),
+        replace(ACTION_REPLACE_BODY, &dots, "X", true),
+    );
+    let res = s.apply(
+        PHASE_REQUEST,
+        input(request("POST", "http://a.test/", &dots)),
+    );
+    assert_eq!(res.request.body, b"X", "a literal at the limit compiles");
+    let long = rule(
+        1,
+        PHASE_REQUEST,
+        0,
+        Matchers::default(),
+        vec![replace(ACTION_REPLACE_BODY, &format!("{dots}."), "X", true)],
+    );
+    assert!(
+        validate(&long).is_err(),
+        "a literal past the limit is refused"
+    );
+}
+
+#[test]
+fn add_header_keeps_the_existing_values() {
+    let s = one(
+        PHASE_REQUEST,
+        Matchers::default(),
+        Action {
+            typ: ACTION_ADD_HEADER.to_owned(),
+            name: "x-a".to_owned(),
+            value: "2".to_owned(),
+            ..Action::default()
+        },
+    );
+    let mut req = request("GET", "http://a.test/", "");
+    req.header.insert("X-A".to_owned(), vec![b"1".to_vec()]);
+    let res = s.apply(PHASE_REQUEST, input(req));
+    assert!(res.changed);
+    assert_eq!(
+        header_values(&res.request.header, "X-A"),
+        [b"1".to_vec(), b"2".to_vec()]
+    );
+    let res = s.apply(PHASE_REQUEST, input(request("GET", "http://a.test/", "")));
+    assert_eq!(header_values(&res.request.header, "X-A"), [b"2".to_vec()]);
+}
+
+#[test]
+fn replace_first_line_rewrites_method_and_target() {
+    let s = one(
+        PHASE_REQUEST,
+        Matchers::default(),
+        replace(ACTION_REPLACE_FIRST_LINE, "^GET /a", "POST /b", false),
+    );
+    let res = s.apply(
+        PHASE_REQUEST,
+        input(request("GET", "http://a.test/a?q=1", "")),
+    );
+    assert!(res.changed, "{res:?}");
+    assert_eq!(res.request.method, "POST");
+    assert_eq!(res.request.url.to_string(), "http://a.test/b?q=1");
+    let line = &res.lines[0];
+    assert_eq!(line.after, b"POST /b?q=1 HTTP/1.1");
+    let res = s.apply(PHASE_REQUEST, input(request("PUT", "http://a.test/a", "")));
+    assert!(!res.changed && res.lines.is_empty(), "no match, no line");
+}
+
+#[test]
+fn a_broken_first_line_is_an_error() {
+    let log = Arc::new(ErrorLog::default());
+    for (re, value) in [
+        ("^GET /a HTTP/1.1$", "GET"),
+        ("^GET", "CONNECT"),
+        ("^GET /a", "GET a"),
+        ("^GET", "G(T"),
+    ] {
+        let s = Set::compile(
+            &[rule(
+                1,
+                PHASE_REQUEST,
+                0,
+                Matchers::default(),
+                vec![replace(ACTION_REPLACE_FIRST_LINE, re, value, false)],
+            )],
+            Options {
+                errors: Some(Arc::clone(&log)),
+                ..Options::default()
+            },
+        );
+        let res = s.apply(PHASE_REQUEST, input(request("GET", "http://a.test/a", "")));
+        assert!(!res.changed, "{re} -> {value}");
+        assert_eq!(res.lines[0].outcome, OUTCOME_ERROR, "{re} -> {value}");
+        assert_eq!(
+            res.lines[0].reason, ERR_CLASS_INVALID_URL,
+            "{re} -> {value}"
+        );
+    }
+    assert_eq!(log.get(1).map(|e| e.count), Some(4));
+}
+
+#[test]
+fn replace_status_line_sets_the_status() {
+    let s = one(
+        PHASE_RESPONSE,
+        Matchers::default(),
+        replace(ACTION_REPLACE_STATUS_LINE, "200 OK", "404 Not Found", false),
+    );
+    let res = s.apply(
+        PHASE_RESPONSE,
+        Input {
+            request: request("GET", "http://a.test/", ""),
+            response: response(200, "hi"),
+            ..Input::default()
+        },
+    );
+    assert!(res.changed);
+    assert_eq!(res.response.status, 404);
+    let s = one(
+        PHASE_RESPONSE,
+        Matchers::default(),
+        replace(ACTION_REPLACE_STATUS_LINE, "200", "204", false),
+    );
+    let res = s.apply(
+        PHASE_RESPONSE,
+        Input {
+            request: request("GET", "http://a.test/", ""),
+            response: response(200, "hi"),
+            ..Input::default()
+        },
+    );
+    assert!(!res.changed, "204 allows no body");
+    assert_eq!(res.lines[0].reason, ERR_CLASS_INVALID_STATUS);
+}
+
+#[test]
+fn apply_ws_respects_direction_and_skips_binary() {
+    let s = one(
+        PHASE_WS_MESSAGE,
+        Matchers {
+            direction: "c2s".to_owned(),
+            host: "a.test".to_owned(),
+            ..Matchers::default()
+        },
+        replace(ACTION_REPLACE_BODY, "secret", "XXX", true),
+    );
+    let hs = request("GET", "http://a.test/ws", "");
+    assert_eq!(
+        s.apply_ws(&hs, true, false, b"a secret", None).as_deref(),
+        Some(&b"a XXX"[..])
+    );
+    assert_eq!(
+        s.apply_ws(&hs, false, false, b"a secret", None),
+        None,
+        "s2c"
+    );
+    assert_eq!(
+        s.apply_ws(&hs, true, true, b"a secret", None),
+        None,
+        "binary"
+    );
+    let other = request("GET", "http://b.test/ws", "");
+    assert_eq!(
+        s.apply_ws(&other, true, false, b"a secret", None),
+        None,
+        "host"
+    );
+    assert_eq!(
+        s.apply_ws(&hs, true, false, b"nothing", None),
+        None,
+        "unchanged"
+    );
+    assert_eq!(s.len(PHASE_WS_MESSAGE), 1);
+    assert!(s.is_empty(PHASE_REQUEST) && s.is_empty(PHASE_RESPONSE));
+    let both = Set::compile(
+        &[
+            rule(
+                1,
+                PHASE_WS_MESSAGE,
+                0,
+                Matchers::default(),
+                vec![replace(ACTION_REPLACE_BODY, "a", "b", false)],
+            ),
+            rule(
+                2,
+                PHASE_WS_MESSAGE,
+                1,
+                Matchers::default(),
+                vec![action(ACTION_SET_BODY, "set")],
+            ),
+        ],
+        Options::default(),
+    );
+    assert_eq!(
+        both.apply_ws(&hs, false, false, b"a", None).as_deref(),
+        Some(&b"set"[..]),
+        "the higher priority rule applies last"
+    );
+}
+
+#[test]
+fn scope_matchers_need_an_active_scope() {
+    let scoped = |scope: &str| {
+        one(
+            PHASE_REQUEST,
+            Matchers {
+                scope: scope.to_owned(),
+                ..Matchers::default()
+            },
+            set_header("X-A", "1"),
+        )
+    };
+    let run = |s: &Set, in_scope: Option<bool>| {
+        s.apply(
+            PHASE_REQUEST,
+            Input {
+                in_scope,
+                ..input(request("GET", "http://a.test/", ""))
+            },
+        )
+        .changed
+    };
+    let inside = scoped("in");
+    assert!(run(&inside, Some(true)));
+    assert!(!run(&inside, Some(false)));
+    assert!(!run(&inside, None), "no active scope");
+    let outside = scoped("out");
+    assert!(run(&outside, Some(false)));
+    assert!(!run(&outside, Some(true)));
+    assert!(!run(&outside, None), "no active scope");
+    assert!(run(&scoped(""), None), "no scope matcher");
+    let ws = one(
+        PHASE_WS_MESSAGE,
+        Matchers {
+            scope: "in".to_owned(),
+            ..Matchers::default()
+        },
+        action(ACTION_SET_BODY, "x"),
+    );
+    let hs = request("GET", "http://a.test/ws", "");
+    assert_eq!(ws.apply_ws(&hs, true, false, b"a", None), None);
+    assert_eq!(ws.apply_ws(&hs, true, false, b"a", Some(false)), None);
+    assert!(ws.apply_ws(&hs, true, false, b"a", Some(true)).is_some());
+}
+
+#[test]
+fn ws_and_scope_validation_errors() {
+    let with = |phase: &str, m: Matchers, a: Action| validate(&rule(1, phase, 0, m, vec![a]));
+    let direction = Matchers {
+        direction: "c2s".to_owned(),
+        ..Matchers::default()
+    };
+    let err = with(PHASE_REQUEST, direction, set_header("X-A", "1")).expect_err("direction");
+    assert_eq!(err, Error::DirectionOutsideWs);
+    assert_eq!(
+        err.to_string(),
+        "direction applies to ws_message rules only"
+    );
+    let bad_direction = Matchers {
+        direction: "both".to_owned(),
+        ..Matchers::default()
+    };
+    assert_eq!(
+        with(
+            PHASE_WS_MESSAGE,
+            bad_direction,
+            action(ACTION_SET_BODY, "x")
+        ),
+        Err(Error::InvalidDirection)
+    );
+    let err = with(
+        PHASE_WS_MESSAGE,
+        Matchers::default(),
+        set_header("X-A", "1"),
+    )
+    .expect_err("set_header in ws");
+    assert!(
+        matches!(
+            err,
+            Error::Action {
+                source: ActionError::NotInWsPhase,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "action 1 (set_header): only replace_body and set_body apply to ws_message rules"
+    );
+    let scope = Matchers {
+        scope: "all".to_owned(),
+        ..Matchers::default()
+    };
+    let err = with(PHASE_REQUEST, scope, set_header("X-A", "1")).expect_err("scope");
+    assert_eq!(err.to_string(), "scope must be in or out");
+    let status = Matchers {
+        status: vec!["200".to_owned()],
+        ..Matchers::default()
+    };
+    assert_eq!(
+        with(PHASE_WS_MESSAGE, status, action(ACTION_SET_BODY, "x")),
+        Err(Error::WsMatchers)
+    );
+    assert_eq!(
+        with("both", Matchers::default(), action(ACTION_SET_BODY, "x"))
+            .expect_err("phase")
+            .to_string(),
+        "phase must be request, response or ws_message"
+    );
+    assert!(matches!(
+        with(
+            PHASE_RESPONSE,
+            Matchers::default(),
+            replace(ACTION_REPLACE_FIRST_LINE, "a", "b", false)
+        ),
+        Err(Error::Action {
+            source: ActionError::RequestPhaseOnly,
+            ..
+        })
+    ));
+    assert!(matches!(
+        with(
+            PHASE_REQUEST,
+            Matchers::default(),
+            replace(ACTION_REPLACE_STATUS_LINE, "a", "b", false)
+        ),
+        Err(Error::Action {
+            source: ActionError::ResponsePhaseOnly,
+            ..
+        })
+    ));
+    assert!(
+        with(
+            PHASE_WS_MESSAGE,
+            Matchers {
+                headers: vec![HeaderMatcher {
+                    name: "Origin".to_owned(),
+                    value_regex: String::new(),
+                }],
+                ..Matchers::default()
+            },
+            replace(ACTION_REPLACE_BODY, "a", "b", false)
+        )
+        .is_ok()
+    );
+}

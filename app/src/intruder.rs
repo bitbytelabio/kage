@@ -6,7 +6,7 @@ use gpui::{
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         h_flex, h_resizable,
-        input::{Editor, EditorState, InputState},
+        input::{Editor, EditorState, InputEvent, InputState},
         resizable_panel,
         table::{TableEvent, TableState},
         v_flex, v_resizable,
@@ -20,7 +20,9 @@ use serde_json::{Value, json};
 use super::{
     field, fill,
     grid::{self, Grid, GridRow},
-    highlight, httpx,
+    highlight,
+    history::table::sender,
+    httpx,
     live::Job,
     message::{Message, MessageView, Part, raw_text},
     shared::{self, Debounce, Handoff, Items, JobRow, JobRows, ToolEvent},
@@ -304,6 +306,22 @@ impl IntruderView {
             window,
             cx,
         );
+        let send = sender(cx);
+        let editor = cx.new(|cx| {
+            let mut v = MessageView::new("Payload positions", Part::Req, true, window, cx);
+            v.set_sender(send.clone());
+            v.set_length_toggle(true);
+            v.set_origin(Some(target.to_owned()));
+            v
+        });
+        let origin_editor = editor.clone();
+        self._subscriptions
+            .push(cx.subscribe(&input, move |_, input, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    let origin = input.read(cx).value().trim().to_owned();
+                    origin_editor.update(cx, |r, _| r.set_origin(Some(origin)));
+                }
+            }));
         let ix = self.attacks.len();
         self._subscriptions.push(cx.subscribe_in(
             &results,
@@ -339,7 +357,7 @@ impl IntruderView {
             check_task: None,
             target: input,
             attack: 0,
-            editor: cx.new(|cx| MessageView::new("Payload positions", Part::Req, true, window, cx)),
+            editor: editor.clone(),
             sets: vec![PayloadSet::new(window, cx)],
             position: 0,
             process: Vec::new(),
@@ -353,9 +371,16 @@ impl IntruderView {
             job_progress: (0, 0),
             rows: Vec::new(),
             results,
-            result_request: cx.new(|cx| MessageView::new("Request", Part::Req, false, window, cx)),
-            result_response: cx
-                .new(|cx| MessageView::new("Response", Part::Resp, false, window, cx)),
+            result_request: cx.new(|cx| {
+                let mut v = MessageView::new("Request", Part::Req, false, window, cx);
+                v.set_sender(send.clone());
+                v
+            }),
+            result_response: cx.new(|cx| {
+                let mut v = MessageView::new("Response", Part::Resp, false, window, cx);
+                v.set_sender(send.clone());
+                v
+            }),
             selected: None,
             rows_task: None,
             task: None,
@@ -372,6 +397,12 @@ impl IntruderView {
             Handoff::WebSocket(_) => {}
             Handoff::Text(text) => {
                 let ix = self.new_attack("", window, cx);
+                self.attacks[ix]
+                    .editor
+                    .update(cx, |e, cx| e.set_text(&text, window, cx));
+            }
+            Handoff::Request { text, url } => {
+                let ix = self.new_attack(httpx::origin(&url), window, cx);
                 self.attacks[ix]
                     .editor
                     .update(cx, |e, cx| e.set_text(&text, window, cx));
@@ -441,12 +472,13 @@ impl IntruderView {
             return self.start_script(window, cx);
         }
         let text = a.editor.read(cx).text(cx);
+        let update_length = a.editor.read(cx).update_length();
         let target = a.target.read(cx).value().trim().to_owned();
         let prepared = (|| {
             if !target.starts_with("http://") && !target.starts_with("https://") {
                 return Err("Enter the target as http(s)://host[:port].".to_owned());
             }
-            let (raw, markers) = httpx::intruder_request(&text)?;
+            let (raw, markers) = httpx::intruder_request(&text, update_length)?;
             if markers.is_empty() {
                 return Err(
                     "Mark the values to attack with § (select a value, then Add §, or Auto §)."
@@ -522,7 +554,7 @@ impl IntruderView {
             cx.notify();
             return;
         }
-        let raw = httpx::to_wire(&text);
+        let raw = httpx::to_wire_with(&text, a.editor.read(cx).update_length());
         let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
         let mut args = json!({
             "kind": "intruder",

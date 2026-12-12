@@ -7,7 +7,7 @@ use gpui::Context;
 use super::live::Row;
 
 /// Rows kept in memory; older ones are dropped first.
-const CAP: usize = 50_000;
+pub(super) const CAP: usize = 200_000;
 
 #[derive(Default)]
 pub(super) struct Traffic {
@@ -17,14 +17,113 @@ pub(super) struct Traffic {
     hosts: HashSet<String>,
     next_n: u64,
     pub revision: u64,
+    /// Exchanges in the project.
+    pub total: u64,
+    /// The `history.ls` cursor (`"{t}:{id}"`) of the rows older than the first one here;
+    /// `None` when none are.
+    pub older: Option<String>,
 }
 
 impl Traffic {
     /// Appends `batch` (newest first, as `history.ls` lists it), skipping known ids.
-    pub(super) fn push(&mut self, batch: Vec<Row>, cx: &mut Context<Self>) {
-        if self.add(batch) {
+    pub(super) fn push(&mut self, batch: Vec<Row>, total: u64, cx: &mut Context<Self>) {
+        let total_changed = self.total != total;
+        self.total = total;
+        if self.add(batch) || total_changed {
             cx.notify();
         }
+    }
+
+    /// The first read of a connection: numbers rows so that the newest is `total`.
+    pub(super) fn push_backlog(
+        &mut self,
+        batch: Vec<Row>,
+        older: Option<String>,
+        total: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.backlog(batch, older, total);
+        cx.notify();
+    }
+
+    fn backlog(&mut self, batch: Vec<Row>, older: Option<String>, total: u64) {
+        if self.rows.is_empty() {
+            self.next_n = total.max(batch.len() as u64) - batch.len() as u64;
+            self.add(batch);
+            self.older = older;
+        } else {
+            // A reconnect to the same project: the rows here stay as numbered.
+            self.add(batch);
+        }
+        self.total = total;
+    }
+
+    /// Inserts `page` (newest first), the rows before cursor `cursor`, in front; `next` is
+    /// the cursor after it. A cursor that is no longer `older` (a clear, a newer call) is
+    /// ignored. Returns the rows added.
+    pub(super) fn prepend(
+        &mut self,
+        cursor: &str,
+        page: Vec<Row>,
+        next: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let k = self.insert_older(cursor, page, next);
+        if k > 0 {
+            cx.notify();
+        }
+        k
+    }
+
+    fn insert_older(&mut self, cursor: &str, page: Vec<Row>, next: Option<String>) -> usize {
+        if self.older.as_deref() != Some(cursor) {
+            return 0;
+        }
+        let room = CAP.saturating_sub(self.rows.len());
+        let mut accepted: Vec<Row> = Vec::with_capacity(page.len().min(room));
+        let mut capped = false;
+        for row in page {
+            if self.seen.contains(&row.id) || accepted.iter().any(|r| r.id == row.id) {
+                continue;
+            }
+            if accepted.len() == room {
+                capped = true;
+                break;
+            }
+            accepted.push(row);
+        }
+        self.older = if capped {
+            accepted
+                .last()
+                .map(|r| format!("{}:{}", r.t, r.id))
+                .or_else(|| self.older.take())
+        } else {
+            next
+        };
+        let k = accepted.len() as u64;
+        if k == 0 {
+            return 0;
+        }
+        let mut first_n = self.rows.first().map_or(self.next_n + 1, |r| r.n);
+        if first_n <= k {
+            let shift = k + 1 - first_n;
+            for row in &mut self.rows {
+                row.n += shift;
+            }
+            self.next_n += shift;
+            first_n += shift;
+        }
+        for (i, row) in accepted.iter_mut().enumerate() {
+            row.n = first_n - 1 - i as u64;
+            self.seen.insert(row.id.clone());
+            if !self.hosts.contains(host_of(&row.url)) {
+                self.hosts.insert(host_of(&row.url).to_owned());
+            }
+        }
+        accepted.reverse();
+        self.rows.splice(0..0, accepted);
+        self.revision += k;
+        k as usize
     }
 
     fn add(&mut self, batch: Vec<Row>) -> bool {
@@ -46,6 +145,7 @@ impl Traffic {
             for row in self.rows.drain(..excess) {
                 self.seen.remove(&row.id);
             }
+            self.older = self.rows.first().map(|r| format!("{}:{}", r.t, r.id));
         }
         self.revision != before
     }
@@ -55,8 +155,17 @@ impl Traffic {
         self.seen.clear();
         self.hosts.clear();
         self.next_n = 0;
+        self.total = 0;
+        self.older = None;
         self.revision += 1;
         cx.notify();
+    }
+
+    /// Distinct `host[:port]`s seen since the last clear, sorted.
+    pub(super) fn hosts(&self) -> Vec<&str> {
+        let mut hosts: Vec<&str> = self.hosts.iter().map(String::as_str).collect();
+        hosts.sort_unstable();
+        hosts
     }
 
     /// The row numbered `n` (rows are numbered without gaps).
@@ -143,6 +252,89 @@ mod tests {
         assert_eq!(t.get(5).map(|r| r.n), Some(5));
         // A dropped id is new again.
         assert!(t.add(vec![row("a")]));
+    }
+
+    fn timed(id: &str, t: i64) -> Row {
+        Row {
+            id: id.into(),
+            t,
+            ..Row::default()
+        }
+    }
+
+    /// Rows `from..to` (ids `r{i}`, `t = i`), newest first.
+    fn page(from: i64, to: i64) -> Vec<Row> {
+        (from..to)
+            .rev()
+            .map(|i| timed(&format!("r{i}"), i))
+            .collect()
+    }
+
+    fn contiguous(t: &Traffic) {
+        let first = t.rows[0].n;
+        for (i, row) in t.rows.iter().enumerate() {
+            assert_eq!(row.n, first + i as u64);
+            assert_eq!(t.get(row.n).map(|r| r.id.as_str()), Some(row.id.as_str()));
+        }
+    }
+
+    #[test]
+    fn backlog_numbers_from_the_project_total() {
+        let mut t = Traffic::default();
+        t.backlog(page(1000, 6000), Some("1000:r1000".into()), 6000);
+        assert_eq!(t.rows.len(), 5000);
+        assert_eq!(t.rows.first().map(|r| r.n), Some(1001));
+        assert_eq!(t.rows.last().map(|r| r.n), Some(6000));
+        assert_eq!(t.total, 6000);
+        assert_eq!(t.older.as_deref(), Some("1000:r1000"));
+        contiguous(&t);
+    }
+
+    #[test]
+    fn prepend_ignores_stale_cursors() {
+        let mut t = Traffic::default();
+        t.backlog(page(10, 20), Some("10:r10".into()), 20);
+        let revision = t.revision;
+        assert_eq!(t.insert_older("5:r5", page(0, 10), None), 0);
+        assert_eq!(t.revision, revision);
+        assert_eq!(t.older.as_deref(), Some("10:r10"));
+    }
+
+    #[test]
+    fn prepend_keeps_numbers_contiguous() {
+        let mut t = Traffic::default();
+        t.backlog(page(10, 20), Some("10:r10".into()), 20);
+        assert_eq!(
+            t.insert_older("10:r10", page(5, 10), Some("5:r5".into())),
+            5
+        );
+        assert_eq!(t.rows[0].n, 6);
+        assert_eq!(t.rows[0].id, "r5");
+        assert_eq!(t.older.as_deref(), Some("5:r5"));
+        contiguous(&t);
+        // The total undercounts (rows arrived meanwhile): numbers shift up to make room.
+        let mut t = Traffic::default();
+        t.backlog(page(10, 20), Some("10:r10".into()), 3);
+        assert_eq!(t.rows[0].n, 1);
+        assert_eq!(t.insert_older("10:r10", page(0, 10), None), 10);
+        assert_eq!(t.rows[0].n, 1);
+        assert_eq!(t.rows[0].id, "r0");
+        assert_eq!(t.get(20).map(|r| r.id.as_str()), Some("r19"));
+        assert!(t.older.is_none());
+        contiguous(&t);
+        // New rows keep numbering after the shifted ones.
+        t.add(vec![timed("r20", 20)]);
+        assert_eq!(t.rows.last().map(|r| r.n), Some(21));
+        contiguous(&t);
+    }
+
+    #[test]
+    fn cap_eviction_remembers_the_older_cursor() {
+        let mut t = Traffic::default();
+        t.backlog(Vec::new(), None, 0);
+        t.add(page(0, CAP as i64 + 2));
+        assert_eq!(t.rows.len(), CAP);
+        assert_eq!(t.older.as_deref(), Some("2:r2"));
     }
 
     #[test]

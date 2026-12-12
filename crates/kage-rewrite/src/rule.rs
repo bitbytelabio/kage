@@ -9,7 +9,7 @@ use kage_http::canonical_key;
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::error::ActionError;
+use crate::error::{ActionError, PatternError};
 use crate::matcher::{CompiledHeaderMatcher, StatusRange, body_allowed, compile_pattern};
 use crate::{Error, Header, Result, header_values, parse_path_query, trace};
 
@@ -24,13 +24,13 @@ pub const MAX_EXPANSION: usize = 1 << 20;
 /// Rule snapshot: a longer action value is summarized by its length and hash.
 pub(crate) const SNAPSHOT_VALUE_MAX: usize = 4 << 10;
 
-/// The phase of a rule that rewrites the request. A rule in any phase other than this one and
-/// [`PHASE_RESPONSE`] is invalid.
+/// The phase of a rule that rewrites the request. A rule in any phase other than this one,
+/// [`PHASE_RESPONSE`] and [`PHASE_WS_MESSAGE`] is invalid.
 pub const PHASE_REQUEST: &str = "request";
 /// The phase of a rule that rewrites the response.
 pub const PHASE_RESPONSE: &str = "response";
-/// The phase of a tamper hook run on each WebSocket message; its matchers see the handshake
-/// request as a request-phase rule does. Not a rewrite rule phase.
+/// The phase of a rule or tamper hook run on each WebSocket text message; its matchers see the
+/// handshake request as a request-phase rule does.
 pub const PHASE_WS_MESSAGE: &str = "ws_message";
 
 /// Request action.
@@ -45,6 +45,14 @@ pub const ACTION_DELETE_HEADER: &str = "delete_header";
 pub const ACTION_SET_HEADER: &str = "set_header";
 /// Header action.
 pub const ACTION_REPLACE_HEADER: &str = "replace_header";
+/// Header action: adds `value` after the header's existing values.
+pub const ACTION_ADD_HEADER: &str = "add_header";
+/// Request action: `regex` and the template rewrite the request line `METHOD target HTTP/1.1`;
+/// the method and the path and query are taken back from the result (the version is ignored).
+pub const ACTION_REPLACE_FIRST_LINE: &str = "replace_first_line";
+/// Response action: `regex` and the template rewrite the status line `HTTP/1.1 200 OK`; the
+/// status is taken back from the result (the reason phrase and the version are ignored).
+pub const ACTION_REPLACE_STATUS_LINE: &str = "replace_status_line";
 /// Body action.
 pub const ACTION_SET_BODY: &str = "set_body";
 /// Body action.
@@ -116,6 +124,13 @@ pub struct Matchers {
     /// Response.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub resp_body_regex: String,
+    /// `in` or `out` of the project scope (by the request URL); empty: either. Without an
+    /// active scope (no include rule) neither matches.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub scope: String,
+    /// WebSocket message rules: `c2s` (to the server) or `s2c` (to the client); empty: both.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub direction: String,
 }
 
 /// One step of a rule. `value` is the new value (`set_*`) or the replacement template
@@ -135,6 +150,10 @@ pub struct Action {
     pub regex: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub value: String,
+    /// `replace_*` actions: `regex` is plain text and `value` is inserted as written (no `$`
+    /// expansion).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub literal: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sensitive: bool,
 }
@@ -147,7 +166,7 @@ pub struct RewriteRule {
     pub id: i64,
     pub name: String,
     pub enabled: bool,
-    /// [`PHASE_REQUEST`] or [`PHASE_RESPONSE`].
+    /// [`PHASE_REQUEST`], [`PHASE_RESPONSE`] or [`PHASE_WS_MESSAGE`].
     pub phase: String,
     pub priority: i64,
     pub matchers: Matchers,
@@ -197,6 +216,11 @@ pub(crate) struct CompiledRule {
     pub(crate) status: Vec<StatusRange>,
     pub(crate) resp_headers: Vec<CompiledHeaderMatcher>,
     pub(crate) resp_body_re: Option<Regex>,
+    /// `Some(true)`: in scope only; `Some(false)`: out of scope only.
+    pub(crate) scope: Option<bool>,
+    /// WebSocket rules: `Some(true)`: messages from the client only; `Some(false)`: from the
+    /// server only.
+    pub(crate) direction: Option<bool>,
 
     /// In execution order.
     pub(crate) actions: Vec<CompiledAction>,
@@ -210,15 +234,38 @@ pub(crate) fn compile_rule(r: &RewriteRule) -> Result<CompiledRule> {
     if r.name.trim().is_empty() {
         return Err(Error::EmptyName);
     }
-    if r.phase != PHASE_REQUEST && r.phase != PHASE_RESPONSE {
+    if r.phase != PHASE_REQUEST && r.phase != PHASE_RESPONSE && r.phase != PHASE_WS_MESSAGE {
         return Err(Error::InvalidPhase);
+    }
+    let ws = r.phase == PHASE_WS_MESSAGE;
+    let m = &r.matchers;
+    if ws
+        && (!m.body_regex.is_empty()
+            || !m.status.is_empty()
+            || !m.resp_headers.is_empty()
+            || !m.resp_body_regex.is_empty())
+    {
+        return Err(Error::WsMatchers);
     }
     let mut c = CompiledRule {
         id: r.id,
         phase: r.phase.clone(),
         ..CompiledRule::default()
     };
-    c.compile_matchers(&r.matchers)?;
+    c.scope = match m.scope.as_str() {
+        "" => None,
+        "in" => Some(true),
+        "out" => Some(false),
+        _ => return Err(Error::InvalidScope),
+    };
+    c.direction = match m.direction.as_str() {
+        "" => None,
+        _ if !ws => return Err(Error::DirectionOutsideWs),
+        "c2s" => Some(true),
+        "s2c" => Some(false),
+        _ => return Err(Error::InvalidDirection),
+    };
+    c.compile_matchers(m)?;
     let actions = r.actions.as_deref().unwrap_or_default();
     if actions.is_empty() {
         return Err(Error::NoActions);
@@ -234,9 +281,10 @@ pub(crate) fn compile_rule(r: &RewriteRule) -> Result<CompiledRule> {
         c.actions.push(ca);
     }
     c.actions.sort_by_key(|a| action_class(&a.typ)); // stable: equal classes keep their order
+    // A ws_message rule rewrites messages, never an HTTP body.
     if r.phase == PHASE_REQUEST {
         c.req_body = c.body_re.is_some() || body_action;
-    } else {
+    } else if r.phase == PHASE_RESPONSE {
         c.req_body = c.body_re.is_some();
         c.resp_body = c.resp_body_re.is_some() || body_action;
     }
@@ -259,13 +307,16 @@ pub(crate) enum Class {
 
 pub(crate) fn action_class(typ: &str) -> Class {
     match typ {
-        ACTION_SET_METHOD | ACTION_SET_PATH_QUERY | ACTION_REPLACE_URL | ACTION_SET_TARGET => {
-            Class::Target
-        }
+        ACTION_SET_METHOD
+        | ACTION_SET_PATH_QUERY
+        | ACTION_REPLACE_URL
+        | ACTION_SET_TARGET
+        | ACTION_REPLACE_FIRST_LINE => Class::Target,
         ACTION_RESPOND => Class::Respond,
         ACTION_DELETE_HEADER => Class::DeleteHeader,
-        ACTION_SET_HEADER | ACTION_REPLACE_HEADER => Class::Header,
+        ACTION_SET_HEADER | ACTION_REPLACE_HEADER | ACTION_ADD_HEADER => Class::Header,
         ACTION_SET_BODY | ACTION_REPLACE_BODY => Class::Body,
+        ACTION_SET_STATUS | ACTION_REPLACE_STATUS_LINE => Class::Status,
         _ => Class::Status,
     }
 }
@@ -290,16 +341,19 @@ fn compile_action(phase: &str, a: &Action) -> Result<CompiledAction, ActionError
         return Err(ActionError::ValueTooLong);
     }
     match a.typ.as_str() {
+        ACTION_SET_BODY | ACTION_REPLACE_BODY => {}
+        _ if phase == PHASE_WS_MESSAGE => return Err(ActionError::NotInWsPhase),
         ACTION_SET_METHOD
         | ACTION_SET_PATH_QUERY
         | ACTION_REPLACE_URL
         | ACTION_RESPOND
         | ACTION_SET_TARGET
+        | ACTION_REPLACE_FIRST_LINE
             if phase != PHASE_REQUEST =>
         {
             return Err(ActionError::RequestPhaseOnly);
         }
-        ACTION_SET_STATUS if phase != PHASE_RESPONSE => {
+        ACTION_SET_STATUS | ACTION_REPLACE_STATUS_LINE if phase != PHASE_RESPONSE => {
             return Err(ActionError::ResponsePhaseOnly);
         }
         _ => {}
@@ -315,15 +369,18 @@ fn compile_action(phase: &str, a: &Action) -> Result<CompiledAction, ActionError
                 return Err(ActionError::InvalidPathQuery);
             }
         }
-        ACTION_REPLACE_URL | ACTION_REPLACE_BODY => ca.re = Some(required_pattern(&a.regex)?),
+        ACTION_REPLACE_URL
+        | ACTION_REPLACE_BODY
+        | ACTION_REPLACE_FIRST_LINE
+        | ACTION_REPLACE_STATUS_LINE => ca.re = Some(required_pattern(&a.regex, a.literal)?),
         ACTION_DELETE_HEADER => ca.name = header_target(&a.name)?,
-        ACTION_SET_HEADER => {
+        ACTION_SET_HEADER | ACTION_ADD_HEADER => {
             ca.name = header_target(&a.name)?;
             header_value(a.value.as_bytes())?;
         }
         ACTION_REPLACE_HEADER => {
             ca.name = header_target(&a.name)?;
-            ca.re = Some(required_pattern(&a.regex)?);
+            ca.re = Some(required_pattern(&a.regex, a.literal)?);
             header_value(a.value.as_bytes())?;
         }
         ACTION_SET_BODY => {}
@@ -334,6 +391,10 @@ fn compile_action(phase: &str, a: &Action) -> Result<CompiledAction, ActionError
         ACTION_RESPOND => ca.respond = Some(Arc::new(canned_response(&a.value)?)),
         ACTION_SET_TARGET => ca.target = Some(target_origin(&a.value)?),
         _ => return Err(ActionError::UnknownType),
+    }
+    // A literal replacement is inserted as written: `$` is escaped for the template.
+    if a.literal && ca.re.is_some() {
+        ca.value = a.value.replace('$', "$$");
     }
     Ok(ca)
 }
@@ -390,8 +451,28 @@ fn target_origin(value: &str) -> Result<(Scheme, Authority), ActionError> {
     Ok((scheme, authority))
 }
 
-fn required_pattern(expr: &str) -> Result<Regex, ActionError> {
-    compile_pattern("regex", expr)?.ok_or(ActionError::EmptyRegex)
+/// The `regex` of a replace action; `literal` matches `expr` as plain text.
+fn required_pattern(expr: &str, literal: bool) -> Result<Regex, ActionError> {
+    if !literal {
+        return compile_pattern("regex", expr)?.ok_or(ActionError::EmptyRegex);
+    }
+    // The size limit applies to the text as written; escaping can double it.
+    if expr.is_empty() {
+        return Err(ActionError::EmptyRegex);
+    }
+    if expr.len() > MAX_PATTERN_SIZE {
+        return Err(PatternError::TooLong {
+            field: "regex",
+            max: MAX_PATTERN_SIZE,
+        }
+        .into());
+    }
+    Regex::new(&regex::escape(expr))
+        .map_err(|source| PatternError::InvalidRegex {
+            field: "regex",
+            source,
+        })
+        .map_err(Into::into)
 }
 
 /// Refuses the headers a rule must not write — the framing and destination ones the HTTP stack

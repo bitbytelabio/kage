@@ -42,9 +42,34 @@ gpui::actions!(
         Zoom,
         OpenHelp,
         ReportIssue,
+        ImportHar,
+        ImportSpec,
+        ExportHar,
+        ToggleIntercept,
+        DetachTool,
         Quit
     ]
 );
+
+/// Hosts and issues the palette lists at most.
+const PALETTE_DYNAMIC: usize = 500;
+
+/// What a palette row does.
+pub(super) enum PaletteRun {
+    Action(Box<dyn Action>),
+    Host(String),
+    Issue(i64),
+    Job(i64),
+    RepeaterTab(usize),
+    Detach(Tool),
+}
+
+/// A palette row: its label, its shortcut, what it runs.
+pub(super) struct PaletteEntry {
+    label: String,
+    keys: Option<&'static str>,
+    run: PaletteRun,
+}
 
 const HELP: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#readme");
 const NEW_ISSUE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new");
@@ -83,6 +108,10 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("Reconnect", Reconnect),
             MenuItem::separator(),
             MenuItem::action("Open Browser", OpenBrowser),
+            MenuItem::separator(),
+            MenuItem::action("Import HAR…", ImportHar),
+            MenuItem::action("Import API Definition…", ImportSpec),
+            MenuItem::action("Export HAR…", ExportHar),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
@@ -130,6 +159,8 @@ fn menus() -> Vec<Menu> {
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", Zoom),
+            MenuItem::separator(),
+            MenuItem::action("Open Current Tool in New Window", DetachTool),
         ]),
         Menu::new("Help").items([
             MenuItem::action("Kage Help", OpenHelp),
@@ -155,12 +186,17 @@ pub(super) fn bind(cx: &mut App) {
         KeyBinding::new("cmd-9", GoComparer, shell),
         KeyBinding::new("cmd-r", SendToRepeater, Some("KageHistory")),
         KeyBinding::new("cmd-i", SendToIntruder, Some("KageHistory")),
+        KeyBinding::new("cmd-r", SendToRepeater, Some("KageIntercept")),
+        KeyBinding::new("cmd-i", SendToIntruder, Some("KageIntercept")),
         KeyBinding::new("cmd-enter", SendRequest, Some("KageRepeater")),
+        KeyBinding::new("cmd-f", message::FindInEditor, Some("KageMessage")),
+        KeyBinding::new("escape", message::CloseFind, Some("KageFind")),
         KeyBinding::new("cmd-shift-e", ToggleLog, shell),
         KeyBinding::new("cmd-shift-i", ToggleIssues, shell),
         KeyBinding::new("cmd-,", OpenSettings, shell),
         KeyBinding::new("cmd-o", SwitchProject, shell),
         KeyBinding::new("cmd-shift-b", OpenBrowser, shell),
+        KeyBinding::new("cmd-shift-n", DetachTool, shell),
         KeyBinding::new("escape", Dismiss, Some("KageDialog")),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("alt-cmd-h", HideOthers, None),
@@ -288,6 +324,14 @@ impl Desktop {
                 }),
             )
             .on_action(cx.listener(|app, _: &OpenBrowser, w, cx| app.views.open_browser(w, cx)))
+            .on_action(cx.listener(|app, _: &ImportHar, w, cx| app.import_har(w, cx)))
+            .on_action(cx.listener(|app, _: &ImportSpec, w, cx| app.open_import_spec(w, cx)))
+            .on_action(cx.listener(|app, _: &ExportHar, w, cx| app.export_har(None, w, cx)))
+            .on_action(cx.listener(|app, _: &ToggleIntercept, w, cx| app.toggle_intercept(w, cx)))
+            .on_action(cx.listener(|app, _: &DetachTool, w, cx| {
+                let tool = app.store.prefs.tool;
+                app.detach(tool, None, w, cx)
+            }))
             .on_action(cx.listener(|app, _: &RefreshLive, _, cx| app.restart_live(cx)))
             .on_action(cx.listener(|app, _: &RestartDaemon, w, cx| {
                 app.daemon_op(HealthOp::Restart, false, w, cx)
@@ -313,55 +357,154 @@ impl Desktop {
         cx.notify();
     }
 
-    fn commands(&self) -> Vec<(&'static str, Box<dyn Action>)> {
-        let mut commands: Vec<(&'static str, Box<dyn Action>)> = vec![
-            ("Switch project…", Box::new(SwitchProject)),
-            ("Reconnect", Box::new(Reconnect)),
-            ("Go to Dashboard", Box::new(GoDashboard)),
-            ("Go to Target", Box::new(GoTarget)),
-            ("Go to Proxy", Box::new(GoProxy)),
-            ("Go to Browser", Box::new(GoBrowser)),
-            ("Go to Identity", Box::new(GoIdentity)),
-            ("Go to Intruder", Box::new(GoIntruder)),
-            ("Go to Repeater", Box::new(GoRepeater)),
-            ("Go to Collaborator", Box::new(GoCollaborator)),
-            ("Go to Sequencer", Box::new(GoSequencer)),
-            ("Go to Decoder", Box::new(GoDecoder)),
-            ("Go to Comparer", Box::new(GoComparer)),
-            ("Go to Logger", Box::new(GoLogger)),
-            ("Go to Organizer", Box::new(GoOrganizer)),
-            ("Go to Discover", Box::new(GoDiscover)),
-            ("Open browser", Box::new(OpenBrowser)),
-            ("Toggle Event log", Box::new(ToggleLog)),
-            ("Toggle All issues", Box::new(ToggleIssues)),
-            ("Restart daemon", Box::new(RestartDaemon)),
+    fn commands(&self, cx: &App) -> Vec<PaletteEntry> {
+        let action =
+            |label: &str, keys: Option<&'static str>, action: Box<dyn Action>| PaletteEntry {
+                label: label.to_owned(),
+                keys,
+                run: PaletteRun::Action(action),
+            };
+        let mut commands = vec![
+            action("Switch project…", Some("⌘O"), Box::new(SwitchProject)),
+            action("Reconnect", None, Box::new(Reconnect)),
+            action("Go to Dashboard", Some("⌘1"), Box::new(GoDashboard)),
+            action("Go to Target", Some("⌘2"), Box::new(GoTarget)),
+            action("Go to Proxy", Some("⌘3"), Box::new(GoProxy)),
+            action("Go to Browser", None, Box::new(GoBrowser)),
+            action("Go to Identity", None, Box::new(GoIdentity)),
+            action("Go to Intruder", Some("⌘4"), Box::new(GoIntruder)),
+            action("Go to Repeater", Some("⌘5"), Box::new(GoRepeater)),
+            action("Go to Collaborator", Some("⌘6"), Box::new(GoCollaborator)),
+            action("Go to Sequencer", Some("⌘7"), Box::new(GoSequencer)),
+            action("Go to Decoder", Some("⌘8"), Box::new(GoDecoder)),
+            action("Go to Comparer", Some("⌘9"), Box::new(GoComparer)),
+            action("Go to Logger", None, Box::new(GoLogger)),
+            action("Go to Organizer", None, Box::new(GoOrganizer)),
+            action("Go to Discover", None, Box::new(GoDiscover)),
+            action("Open browser", Some("⌘⇧B"), Box::new(OpenBrowser)),
+            action("Toggle intercept", None, Box::new(ToggleIntercept)),
+            action("Toggle Event log", Some("⌘⇧E"), Box::new(ToggleLog)),
+            action("Toggle All issues", Some("⌘⇧I"), Box::new(ToggleIssues)),
+            action("Import HAR…", None, Box::new(ImportHar)),
+            action("Import API definition…", None, Box::new(ImportSpec)),
+            action("Export HAR…", None, Box::new(ExportHar)),
+            action(
+                "Open current tool in new window",
+                Some("⌘⇧N"),
+                Box::new(DetachTool),
+            ),
         ];
+        commands.extend(tools::DETACHABLE.iter().map(|&tool| PaletteEntry {
+            label: format!("Open {} in new window", tool.label()),
+            keys: None,
+            run: PaletteRun::Detach(tool),
+        }));
+        commands.push(action("Restart daemon", None, Box::new(RestartDaemon)));
         if self.temporary.is_none() {
-            commands.push(("Stop daemon", Box::new(StopDaemon)));
+            commands.push(action("Stop daemon", None, Box::new(StopDaemon)));
         }
-        commands.push(("Settings", Box::new(OpenSettings)));
-        commands.push(("About Kage", Box::new(About)));
+        commands.push(action("Settings", Some("⌘,"), Box::new(OpenSettings)));
+        commands.push(action("About Kage", None, Box::new(About)));
+        commands.extend(
+            self.traffic
+                .read(cx)
+                .hosts()
+                .into_iter()
+                .take(PALETTE_DYNAMIC)
+                .map(|host| PaletteEntry {
+                    label: format!("Host: {host}"),
+                    keys: None,
+                    run: PaletteRun::Host(host.to_owned()),
+                }),
+        );
+        commands.extend(
+            self.issues
+                .iter()
+                .take(PALETTE_DYNAMIC)
+                .map(|i| PaletteEntry {
+                    label: format!("Issue: {} {} — {}", i.sev.to_uppercase(), i.title, i.host),
+                    keys: None,
+                    run: PaletteRun::Issue(i.id),
+                }),
+        );
+        commands.extend(self.jobs.iter().map(|j| PaletteEntry {
+            label: format!("Task #{}: {} {} ({})", j.id, j.kind, j.label, j.state),
+            keys: None,
+            run: PaletteRun::Job(j.id),
+        }));
+        commands.extend(
+            self.views
+                .repeater_tab_names(cx)
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| PaletteEntry {
+                    label: format!("Repeater tab: {name}"),
+                    keys: None,
+                    run: PaletteRun::RepeaterTab(i),
+                }),
+        );
         commands
     }
 
+    fn run_palette(&mut self, run: &PaletteRun, window: &mut Window, cx: &mut Context<Self>) {
+        match run {
+            PaletteRun::Action(action) => window.dispatch_action(action.boxed_clone(), cx),
+            PaletteRun::Host(host) => {
+                self.select_tool(Tool::Proxy, window, cx);
+                self.views.proxy_filter(&format!("host:{host}"), window, cx);
+            }
+            PaletteRun::Issue(id) => {
+                self.select_issue(*id, window, cx);
+                if self.drawer != Some(Drawer::Issues) {
+                    self.toggle_drawer(Drawer::Issues, window, cx);
+                }
+            }
+            PaletteRun::Job(id) => {
+                self.select_tool(Tool::Dashboard, window, cx);
+                self.select_task(TaskRef::Job(*id), cx);
+            }
+            PaletteRun::RepeaterTab(i) => {
+                self.select_tool(Tool::Repeater, window, cx);
+                self.views.repeater_activate(*i, cx);
+            }
+            PaletteRun::Detach(tool) => self.detach(*tool, None, window, cx),
+        }
+    }
+
     fn palette(&self, cx: &Context<Self>) -> Div {
-        let commands = self.commands();
+        let commands = Rc::new(self.commands(cx));
         let owner = cx.weak_entity();
+        let items: Vec<CommandItem> = commands
+            .iter()
+            .map(|entry| {
+                let label = SharedString::from(entry.label.clone());
+                let keys = entry.keys;
+                CommandItem::new()
+                    .label(label.clone())
+                    .keywords(keys)
+                    .child(move |_, cx| {
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                            .children(keys.map(|k| shell::meta(cx).child(k)))
+                    })
+            })
+            .collect();
         div().w_full().child(
             Command::new(&self.command)
                 .max_h(px(372.))
                 .bordered(false)
                 .placeholder("Search commands…")
                 .aria_label("Command Palette")
-                .items(
-                    commands
-                        .iter()
-                        .map(|(label, _)| CommandItem::new().label(*label)),
-                )
+                .items(items)
                 .on_confirm(move |index, window, cx| {
+                    let commands = commands.clone();
                     let _ = owner.update(cx, |app, cx| {
                         app.dismiss(window, cx);
-                        window.dispatch_action(commands[index.row].1.boxed_clone(), cx);
+                        if let Some(entry) = commands.get(index.row) {
+                            app.run_palette(&entry.run, window, cx);
+                        }
                     });
                 }),
         )
@@ -375,6 +518,7 @@ impl Desktop {
             Overlay::Settings => (1120., 740., self.settings(cx)),
             Overlay::Palette => (620., 440., self.palette(cx)),
             Overlay::About => (460., 560., self.about(cx)),
+            Overlay::ImportSpec => (560., 380., self.import_spec_view(cx)),
             Overlay::Health => (
                 580.,
                 520.,

@@ -230,6 +230,7 @@ fn actions_of(a: &Args<'_>, read: ReadLocal<'_>) -> Result<Vec<Action>, CallErro
         name: name.to_owned(),
         regex: regex.to_owned(),
         value: value.to_owned(),
+        literal: false,
         sensitive,
     };
     for h in a.strings("set_header") {
@@ -618,7 +619,11 @@ fn reload_json(d: &Daemon, v: &mut Value) -> Result<(), CallError> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     let mut add_opts: Vec<(&str, &str, &str)> = vec![
         ("name", "string", "rule name"),
-        ("phase", "string", "request (default) or response"),
+        (
+            "phase",
+            "string",
+            "request (default), response or ws_message",
+        ),
         ("priority", "int", "lower runs first (default 0)"),
         ("disabled", "bool", "store it disabled"),
         ("note", "string", "free text"),
@@ -662,7 +667,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         (
             "actions",
             "array",
-            "full actions: [{type, name, regex, value, sensitive}]",
+            "full actions: [{type, name, regex, value, literal, sensitive}]",
         ),
         (
             "sensitive",
@@ -822,6 +827,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     rule_of(&Args::new("rewrite.test", &v2), &local_reader(&cx.d))?
                 };
                 rule.enabled = true;
+                if rule.phase == PHASE_WS_MESSAGE {
+                    return Err(CallError::usage("rewrite.test does not run ws_message rules; use hook.test"));
+                }
                 kage_rewrite::validate(&rule).map_err(|e| CallError::usage(format!("invalid rule: {e}")))?;
                 let reveal = a.bool("reveal")?;
                 let from = a.req_str("from")?;
@@ -831,7 +839,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let (req, resp) = input_of(&cx, &from, reveal)?;
                 let set = Set::compile(std::slice::from_ref(&rule), Options { trace_key: trace_key(&cx.d), errors: None });
                 let phase = if rule.phase == PHASE_RESPONSE { PHASE_RESPONSE } else { PHASE_REQUEST };
-                let res = set.apply(phase, Input { request: req.clone(), response: resp.clone(), stream: false, is_binary: None });
+                // The scope matcher sees the project scope as the proxy does.
+                let scope = cx.d.scope.rules();
+                let in_scope = scope.has_includes().then(|| scope.url_in(&req.url.to_string()));
+                let res = set.apply(phase, Input { request: req.clone(), response: resp.clone(), stream: false, is_binary: None, in_scope });
                 Ok(apply_json(phase, &req, &resp, &res))
             })
             .await
@@ -1035,7 +1046,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     }
                     return Ok(out);
                 }
-                let res = dry_run_hook(&def, Input { request: req.clone(), response: resp.clone(), stream: false, is_binary: None }, &key).map_err(|e| CallError::usage(e.to_string()))?;
+                let res = dry_run_hook(&def, Input { request: req.clone(), response: resp.clone(), stream: false, is_binary: None, in_scope: None }, &key).map_err(|e| CallError::usage(e.to_string()))?;
                 Ok(apply_json(&def.phase, &req, &resp, &res))
             })
             .await

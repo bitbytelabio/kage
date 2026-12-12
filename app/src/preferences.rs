@@ -114,6 +114,44 @@ pub(super) struct InterceptPrefs {
     pub filter: String,
     /// Seconds until a held item is forwarded unchanged; `0` waits until released.
     pub timeout_secs: u64,
+    /// The matchers of held responses; `None`: the request matchers above.
+    pub response_rules: Option<InterceptRules>,
+    /// The matchers of held WebSocket messages; `None`: the request matchers above.
+    pub ws_rules: Option<InterceptRules>,
+}
+
+/// One phase's Intercept matchers (the flat fields of [`InterceptPrefs`] are the requests').
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct InterceptRules {
+    pub in_scope_only: bool,
+    pub hosts: Vec<String>,
+    pub skip_hosts: Vec<String>,
+    pub methods: Vec<String>,
+    pub url_regex: String,
+    pub filter: String,
+}
+
+impl InterceptPrefs {
+    pub(super) fn request_rules(&self) -> InterceptRules {
+        InterceptRules {
+            in_scope_only: self.in_scope_only,
+            hosts: self.hosts.clone(),
+            skip_hosts: self.skip_hosts.clone(),
+            methods: self.methods.clone(),
+            url_regex: self.url_regex.clone(),
+            filter: self.filter.clone(),
+        }
+    }
+
+    pub(super) fn set_request_rules(&mut self, r: InterceptRules) {
+        self.in_scope_only = r.in_scope_only;
+        self.hosts = r.hosts;
+        self.skip_hosts = r.skip_hosts;
+        self.methods = r.methods;
+        self.url_regex = r.url_regex;
+        self.filter = r.filter;
+    }
 }
 
 impl Default for InterceptPrefs {
@@ -130,6 +168,8 @@ impl Default for InterceptPrefs {
             url_regex: String::new(),
             filter: String::new(),
             timeout_secs: 0,
+            response_rules: None,
+            ws_rules: None,
         }
     }
 }
@@ -404,5 +444,30 @@ mod tests {
         let p = Preferences::load(&tmp.0).unwrap();
         assert!(p.recent.is_empty());
         assert_eq!(p.startup, None);
+    }
+
+    #[test]
+    fn intercept_phase_rules_round_trip() {
+        let old: Preferences =
+            toml::from_str("[intercept]\nhosts = [\"a.test\"]\n").expect("old intercept table");
+        assert_eq!(old.intercept.hosts, ["a.test"]);
+        assert_eq!(old.intercept.response_rules, None);
+        assert_eq!(old.intercept.ws_rules, None);
+        let mut p = Preferences::default();
+        p.intercept.response_rules = Some(InterceptRules {
+            hosts: vec!["b.test".into()],
+            in_scope_only: true,
+            ..InterceptRules::default()
+        });
+        let text = toml::to_string_pretty(&p).expect("serializes");
+        let back: Preferences = toml::from_str(&text).expect("parses back");
+        assert_eq!(back.intercept, p.intercept);
+        let mut q = p.intercept.clone();
+        q.set_request_rules(InterceptRules {
+            methods: vec!["POST".into()],
+            ..InterceptRules::default()
+        });
+        assert_eq!(q.request_rules().methods, ["POST"]);
+        assert!(q.hosts.is_empty());
     }
 }

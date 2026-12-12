@@ -256,8 +256,12 @@ pub enum WsInject {
         binary: bool,
         content: Vec<u8>,
     },
-    /// Closes both sides with `1000` (normal closure).
-    Close,
+    /// A Ping control frame to one peer (at most 125 payload bytes); not recorded.
+    Ping { to_server: bool, payload: Vec<u8> },
+    /// A Pong control frame to one peer (at most 125 payload bytes); not recorded.
+    Pong { to_server: bool, payload: Vec<u8> },
+    /// Closes both sides with `code` and `reason` (at most 123 bytes).
+    Close { code: u16, reason: String },
 }
 
 /// Maximum WebSocket messages retained in memory on a [`Flow`] to bound long-lived streams.

@@ -111,22 +111,35 @@ pub(super) struct Row {
 }
 
 #[derive(Deserialize)]
-struct Page {
-    items: Vec<Row>,
+pub(super) struct Page {
+    pub items: Vec<Row>,
     #[serde(default)]
-    meta: PageMeta,
+    pub meta: PageMeta,
 }
 
 #[derive(Default, Deserialize)]
-struct PageMeta {
+pub(super) struct PageMeta {
     #[serde(default)]
-    next: Option<String>,
+    pub next: Option<String>,
+    /// Exchanges in the listed scope, whatever the cursor.
+    #[serde(default)]
+    pub total: u64,
 }
 
 pub(super) enum LiveUpdate {
     Ready(Api),
-    /// Exchanges not sent before, newest first.
-    History(Vec<Row>),
+    /// Exchanges not sent before, newest first, and the project's exchange count.
+    History {
+        rows: Vec<Row>,
+        total: u64,
+    },
+    /// The first read, newest first. `older` is the `history.ls` cursor of the rows not
+    /// read (`None`: there are none).
+    Backlog {
+        rows: Vec<Row>,
+        older: Option<String>,
+        total: u64,
+    },
     Jobs(Vec<Job>),
     Issues(Vec<Issue>),
     Scope(ScopeInfo),
@@ -268,22 +281,25 @@ fn fresh(items: Vec<Row>, known: &mut HashSet<String>) -> (Vec<Row>, bool) {
 }
 
 /// Exchanges not in `known`, newest first: up to `pages` pages of `limit` rows back from the
-/// newest, stopping at the first page holding a known row when `until_known`.
+/// newest, stopping at the first page holding a known row when `until_known`. Also returns
+/// the cursor after the last page read and the exchange count of the first page.
 async fn history(
     api: &mut Api,
     known: &mut HashSet<String>,
     limit: u32,
     pages: usize,
     until_known: bool,
-) -> Result<Vec<Row>, String> {
+) -> Result<(Vec<Row>, Option<String>, u64), String> {
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut total = None;
     for _ in 0..pages {
         let mut args = json!({"limit": limit, "scope": "all"});
         if let Some(c) = &cursor {
             args["cursor"] = json!(c);
         }
         let page: Page = call(api, true, "history.ls", args).await?;
+        total.get_or_insert(page.meta.total);
         let (new, overlap) = fresh(page.items, known);
         out.extend(new);
         cursor = page.meta.next;
@@ -291,7 +307,7 @@ async fn history(
             break;
         }
     }
-    Ok(out)
+    Ok((out, cursor, total.unwrap_or_default()))
 }
 
 type Tx = mpsc::Sender<(u64, LiveUpdate)>;
@@ -329,8 +345,9 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
         }
     }
     let mut known = HashSet::new();
-    let backlog = history(&mut api, &mut known, 500, 10, false).await?;
-    if !send(LiveUpdate::History(backlog)).await {
+    let (rows, older, total) = history(&mut api, &mut known, 500, 10, false).await?;
+    let mut last_total = total;
+    if !send(LiveUpdate::Backlog { rows, older, total }).await {
         return Ok(());
     }
     let mut stream = api
@@ -359,10 +376,13 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
                     known.clear();
                 }
                 // Up to 5000 new exchanges a second (a fast Intruder run).
-                let new = history(&mut api, &mut known, 200, 25, true).await?;
-                if !new.is_empty() && !send(LiveUpdate::History(new)).await {
+                let (rows, _, total) = history(&mut api, &mut known, 200, 25, true).await?;
+                if (!rows.is_empty() || total != last_total)
+                    && !send(LiveUpdate::History { rows, total }).await
+                {
                     return Ok(());
                 }
+                last_total = total;
             }
             _ = poll.tick() => {
                 dirty.jobs = true;

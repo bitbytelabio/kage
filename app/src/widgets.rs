@@ -8,7 +8,7 @@ use gpui::{
         button::{Button, ButtonVariants, Toggle},
         h_flex,
         input::{Input, InputState},
-        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
         v_flex,
     },
     prelude::*,
@@ -37,42 +37,86 @@ pub(super) fn tabs<V: 'static>(
     cx: &Context<V>,
     on: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
 ) -> Div {
+    let on = Rc::new(on);
+    h_flex().flex_none().gap_1().children(
+        labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| tab_button(id, i, label, i == selected, small, cx, on.clone())),
+    )
+}
+
+type TabFn<V> = Rc<dyn Fn(&mut V, usize, &mut Window, &mut Context<V>)>;
+
+fn tab_button<V: 'static>(
+    id: &'static str,
+    i: usize,
+    label: &SharedString,
+    active: bool,
+    small: bool,
+    cx: &Context<V>,
+    on: TabFn<V>,
+) -> Button {
     let m = metrics(cx);
     let t = cx.theme();
-    let on = Rc::new(on);
     let height = if small { m.control } else { m.tab - px(6.) };
+    Button::new((id, i))
+        .ghost()
+        .small()
+        .h(height)
+        .px_3()
+        .rounded(px(6.))
+        .accessibility_label(label.clone())
+        .selected(active)
+        // Every tab has the border, so selecting one never shifts its neighbours.
+        .border_1()
+        .when(active, |b| {
+            b.bg(m.tab_active)
+                .border_color(m.tab_active_border)
+                .text_color(t.accent_foreground)
+        })
+        .when(!active, |b| {
+            b.border_color(transparent_black())
+                .text_color(t.muted_foreground)
+        })
+        .child(
+            div()
+                .text_size(px(ui_size(cx)))
+                .font_weight(FontWeight::MEDIUM)
+                .child(label.clone()),
+        )
+        .on_click(cx.listener(move |view, _, window, cx| on(view, i, window, cx)))
+}
+
+/// [`tabs`] whose tabs open `menu(i, …)` on right-click.
+pub(super) fn tabs_with_menu<V: 'static>(
+    id: &'static str,
+    labels: &[SharedString],
+    selected: usize,
+    small: bool,
+    cx: &Context<V>,
+    on: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
+    menu: impl Fn(usize, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) -> Div {
+    let on: TabFn<V> = Rc::new(on);
+    let menu = Rc::new(menu);
     h_flex()
         .flex_none()
         .gap_1()
         .children(labels.iter().enumerate().map(|(i, label)| {
-            let on = on.clone();
-            let active = i == selected;
-            Button::new((id, i))
-                .ghost()
-                .small()
-                .h(height)
-                .px_3()
-                .rounded(px(6.))
-                .accessibility_label(label.clone())
-                .selected(active)
-                // Every tab has the border, so selecting one never shifts its neighbours.
-                .border_1()
-                .when(active, |b| {
-                    b.bg(m.tab_active)
-                        .border_color(m.tab_active_border)
-                        .text_color(t.accent_foreground)
-                })
-                .when(!active, |b| {
-                    b.border_color(transparent_black())
-                        .text_color(t.muted_foreground)
-                })
-                .child(
-                    div()
-                        .text_size(px(ui_size(cx)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(label.clone()),
-                )
-                .on_click(cx.listener(move |view, _, window, cx| on(view, i, window, cx)))
+            let menu = menu.clone();
+            div()
+                .id((id, labels.len() + i))
+                .child(tab_button(
+                    id,
+                    i,
+                    label,
+                    i == selected,
+                    small,
+                    cx,
+                    on.clone(),
+                ))
+                .context_menu(move |m, window, cx| menu(i, m, window, cx))
         }))
 }
 

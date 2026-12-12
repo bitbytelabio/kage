@@ -4,11 +4,12 @@
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable,
+        ActiveTheme, Disableable, Icon, IconName, Sizable,
         button::ButtonVariants,
         checkbox::Checkbox,
         h_flex, h_resizable,
-        input::{Editor, EditorState},
+        input::{Editor, EditorState, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
         resizable_panel,
         table::{TableEvent, TableState},
         v_flex, v_resizable,
@@ -28,6 +29,47 @@ use super::{
 };
 
 const DIRS: &[&str] = &["To server", "To client"];
+
+/// The frame types a live socket takes; a new connection sends Text only.
+const FRAMES: [&str; 5] = ["Text", "Binary (base64)", "Ping", "Pong", "Close"];
+/// `ws.send` `type` of each of [`FRAMES`].
+const FRAME_TYPES: [&str; 5] = ["text", "binary", "ping", "pong", "close"];
+const TEXT: usize = 0;
+const BINARY: usize = 1;
+const CLOSE: usize = 4;
+
+/// `ws.send` arguments for frame `frame` with the editor `text` (the payload of Text,
+/// Binary, Ping and Pong), or the error to show.
+fn ws_send_args(
+    exchange: &str,
+    frame: usize,
+    text: &str,
+    to_server: bool,
+    code: &str,
+    reason: &str,
+) -> Result<Value, String> {
+    let kind = FRAME_TYPES.get(frame).copied().unwrap_or("text");
+    let to = if to_server { "server" } else { "client" };
+    let mut args = json!({"id": exchange, "type": kind, "to": to, "binary": frame == BINARY});
+    match kind {
+        "text" | "binary" if text.is_empty() => return Err("Enter a message".into()),
+        "ping" | "pong" if text.len() > 125 => {
+            return Err("Ping/Pong payload must be at most 125 bytes".into());
+        }
+        "close" => {
+            let code: u16 = code
+                .trim()
+                .parse()
+                .map_err(|_| "Close code must be a number".to_owned())?;
+            args["code"] = json!(code);
+            args["reason"] = json!(reason);
+            return Ok(args);
+        }
+        _ => (),
+    }
+    args["message"] = json!(text);
+    Ok(args)
+}
 
 /// A `ws.ls` row.
 #[derive(Default, Deserialize)]
@@ -67,8 +109,10 @@ pub(super) struct WsRepeater {
     url: String,
     editor: Entity<EditorState>,
     to_server: bool,
-    /// The editor holds base64 for a binary message.
-    binary: bool,
+    /// Index into [`FRAMES`]; Binary: the editor holds base64.
+    frame: usize,
+    close_code: Entity<InputState>,
+    close_reason: Entity<InputState>,
     /// Send over a new connection (`http.ws`) instead of the live socket.
     new_connection: bool,
     live: bool,
@@ -134,7 +178,9 @@ impl WsRepeater {
             url: h.url,
             editor,
             to_server: true,
-            binary: false,
+            frame: TEXT,
+            close_code: cx.new(|cx| InputState::new(window, cx).default_value("1000")),
+            close_reason: cx.new(|cx| InputState::new(window, cx).placeholder("Reason")),
             new_connection: false,
             live: false,
             cursor: None,
@@ -170,7 +216,7 @@ impl WsRepeater {
                 view.load = None;
                 match result {
                     Ok(m) => {
-                        view.binary = m.base64;
+                        view.frame = if m.base64 { BINARY } else { TEXT };
                         view.to_server = m.dir != "s2c";
                         view.editor
                             .update(cx, |e, cx| e.set_value(m.data, window, cx));
@@ -338,17 +384,35 @@ impl WsRepeater {
             return;
         }
         let text = self.editor.read(cx).value().to_string();
-        if text.is_empty() {
+        let live = self.live && !self.new_connection;
+        if !live && text.is_empty() {
             self.error = Some("Enter a message".into());
             cx.notify();
             return;
         }
-        self.error = None;
-        self.status = Some("Sending…".into());
-        if self.live && !self.new_connection {
+        if live {
+            let code = self.close_code.read(cx).value().to_string();
+            let reason = self.close_reason.read(cx).value().to_string();
+            let args = match ws_send_args(
+                &self.exchange,
+                self.frame,
+                &text,
+                self.to_server,
+                &code,
+                &reason,
+            ) {
+                Ok(args) => args,
+                Err(e) => {
+                    self.error = Some(e);
+                    cx.notify();
+                    return;
+                }
+            };
+            self.error = None;
+            self.status = Some("Sending…".into());
             let to = if self.to_server { "server" } else { "client" };
-            let args =
-                json!({"id": self.exchange, "message": text, "to": to, "binary": self.binary});
+            let frame = self.frame;
+            let payload = text.len();
             self.sending = Some(shared::request(
                 window,
                 cx,
@@ -360,10 +424,18 @@ impl WsRepeater {
                     view.status = None;
                     match result {
                         Ok(v) => {
-                            view.status = Some(format!(
-                                "Sent {} bytes to the {to}",
-                                v["sent"].as_i64().unwrap_or(0)
-                            ));
+                            view.status = Some(match FRAME_TYPES[frame] {
+                                "close" => {
+                                    format!("Sent close {}", v["code"].as_i64().unwrap_or_default())
+                                }
+                                kind @ ("ping" | "pong") => {
+                                    format!("Sent {kind} ({payload} bytes) to the {to}")
+                                }
+                                _ => format!(
+                                    "Sent {} bytes to the {to}",
+                                    v["sent"].as_i64().unwrap_or(0)
+                                ),
+                            });
                             // Show the sent message and any reply without waiting for the poll;
                             // a first fetch in flight (finding where to start) must finish.
                             if view.cursor.is_some() {
@@ -382,12 +454,14 @@ impl WsRepeater {
                 },
             ));
         } else {
-            if self.binary {
+            if self.frame != TEXT {
                 self.status = None;
                 self.error = Some("A new connection sends text messages only".into());
                 cx.notify();
                 return;
             }
+            self.error = None;
+            self.status = Some("Sending…".into());
             let args = json!({"url": self.url, "from": self.exchange, "messages": [text], "idle_ms": 2000});
             self.sending = Some(shared::request(
                 window,
@@ -444,6 +518,47 @@ impl WsRepeater {
                 }
             },
         ));
+    }
+
+    /// What reopens this tab elsewhere (Move to new window).
+    pub(super) fn handoff(&self) -> WsHandoff {
+        WsHandoff {
+            id: self.exchange.clone(),
+            url: self.url.clone(),
+            seq: None,
+        }
+    }
+
+    /// The frame dropdown; a new connection sends Text only.
+    fn frame_menu(&self, fresh: bool, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.weak_entity();
+        let current = self.frame;
+        widgets::button("wsr-frame", FRAMES[current], cx)
+            .ghost()
+            .bg(widgets::metrics(cx).input_bg)
+            .border_1()
+            .border_color(cx.theme().input)
+            .child(Icon::new(IconName::ChevronDown).xsmall())
+            .when(fresh, |b| {
+                b.tooltip("A new connection sends text messages only")
+            })
+            .dropdown_menu(move |mut menu, _, _| {
+                for (i, label) in FRAMES.iter().enumerate() {
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(*label)
+                            .checked(i == current)
+                            .disabled(fresh && i != TEXT)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |v, cx| {
+                                    v.frame = i;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
     }
 
     fn set_direction(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -520,19 +635,25 @@ impl Render for WsRepeater {
                                 view.new_connection = *on;
                                 if *on {
                                     view.to_server = true;
+                                    view.frame = TEXT;
                                 }
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        Checkbox::new("wsr-binary")
-                            .label("Binary (base64)")
-                            .checked(self.binary)
-                            .on_click(cx.listener(|view, on: &bool, _, cx| {
-                                view.binary = *on;
-                                cx.notify();
-                            })),
-                    )
+                    .child(widgets::label("Frame", cx))
+                    .child(self.frame_menu(fresh, cx))
+                    .when(self.frame == CLOSE && !fresh, |el| {
+                        el.child(
+                            div()
+                                .w(px(70.))
+                                .child(widgets::input(&self.close_code, "Close code", cx)),
+                        )
+                        .child(
+                            div()
+                                .w(px(160.))
+                                .child(widgets::input(&self.close_reason, "Close reason", cx)),
+                        )
+                    })
                     .child(
                         div()
                             .max_w(px(360.))
@@ -609,6 +730,36 @@ mod tests {
     use super::*;
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
+
+    #[test]
+    fn frame_arguments() {
+        let ping = ws_send_args("x", 2, "hi", true, "", "").expect("ping");
+        assert_eq!(
+            ping,
+            json!({"id": "x", "type": "ping", "to": "server", "binary": false, "message": "hi"})
+        );
+        assert_eq!(
+            ws_send_args("x", 3, &"a".repeat(126), false, "", ""),
+            Err("Ping/Pong payload must be at most 125 bytes".to_owned())
+        );
+        assert!(ws_send_args("x", 3, &"a".repeat(125), false, "", "").is_ok());
+        let close = ws_send_args("x", CLOSE, "", true, " 4000 ", "bye").expect("close");
+        assert_eq!(close["code"], 4000);
+        assert_eq!(close["reason"], "bye");
+        assert!(close.get("message").is_none());
+        assert_eq!(
+            ws_send_args("x", CLOSE, "", true, "x", ""),
+            Err("Close code must be a number".to_owned())
+        );
+        assert_eq!(
+            ws_send_args("x", TEXT, "", true, "", ""),
+            Err("Enter a message".to_owned())
+        );
+        assert_eq!(
+            ws_send_args("x", BINARY, "aGk=", false, "", "").expect("binary")["binary"],
+            true
+        );
+    }
 
     #[test]
     fn short_ids_keep_the_last_six_characters() {

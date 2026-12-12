@@ -29,13 +29,18 @@ pub(super) struct Shared {
 impl Global for Shared {}
 
 /// What one tool hands another ("Send to …").
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Handoff {
     Exchange {
         id: String,
         url: String,
     },
     Text(String),
+    /// An unrecorded request: its editor text and absolute URL.
+    Request {
+        text: String,
+        url: String,
+    },
     /// A WebSocket (and one of its messages) for the Repeater.
     WebSocket(WsHandoff),
 }
@@ -49,9 +54,20 @@ pub(super) enum ToolEvent {
     /// The browser profile "Open browser" starts changed.
     DefaultBrowser(String),
     /// Intercept's rules changed (persisted).
-    InterceptSettings(InterceptPrefs),
+    InterceptSettings(Box<InterceptPrefs>),
     /// Proxy's HTTP history filter settings changed (persisted).
     HistoryFilter(FilterSettings),
+    /// Intercept is on or off, with this many held items.
+    Intercept {
+        on: bool,
+        held: usize,
+    },
+    /// Opens the tool in a window of its own, then hands it `Handoff`.
+    Detach(Tool, Option<Handoff>),
+    /// "Export HAR…", of one host or every exchange.
+    ExportHar {
+        host: Option<String>,
+    },
 }
 
 const OFFLINE: &str = "Not connected to kaged";
@@ -145,6 +161,62 @@ pub(super) async fn read_blob(
         }
     }
     Ok(out)
+}
+
+/// Streams the whole (content-decoded) body of one side of an exchange into a new file at
+/// `path`, chunk by chunk; returns the bytes written. A failed save removes the file.
+pub(super) async fn save_blob(
+    mut api: Api,
+    exchange: String,
+    part: &'static str,
+    path: PathBuf,
+) -> Result<u64, String> {
+    use std::io::Write;
+    let mut stream = api
+        .client
+        .read_blob(BlobReq {
+            exchange,
+            part: part.into(),
+            decoded: true,
+            offset: 0,
+            len: 0,
+            want_ref: false,
+            session: api.ro.clone(),
+        })
+        .await
+        .map_err(|s| s.message().to_owned())?
+        .into_inner();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let target = path.clone();
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&target)?);
+        let mut written = 0;
+        while let Some(chunk) = rx.blocking_recv() {
+            file.write_all(&chunk)?;
+            written += chunk.len() as u64;
+        }
+        file.flush()?;
+        Ok(written)
+    });
+    let streamed = async {
+        while let Some(chunk) = stream.message().await.map_err(|s| s.message().to_owned())? {
+            if tx.send(chunk.data).await.is_err() {
+                break;
+            }
+        }
+        Ok::<_, String>(())
+    }
+    .await;
+    drop(tx);
+    let written = writer
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    let result = streamed.and(written);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    result
 }
 
 /// Asks for a file, reads it on the runtime, then runs `done` (nothing when cancelled).

@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    actions::{OpenBrowser, dispatch},
+    actions::{OpenBrowser, SendToIntruder, SendToRepeater, dispatch},
     field, fill,
     grid::{self, Grid, GridRow},
     highlight,
@@ -31,10 +31,12 @@ use super::{
         filter::{self, FilterSettings, MIMES, STATUSES},
         table::{Col, HistoryPane, RhaiStatus, sender},
     },
+    hooks::HooksView,
     httpx,
     live::ScopeInfo,
+    match_replace::MatchReplaceView,
     message::{MessageView, Part},
-    preferences::{InterceptPrefs, Tool},
+    preferences::{InterceptPrefs, InterceptRules, Tool},
     rhai_filter::{self, RhaiFilterChanged, RhaiFilterEditor},
     shared::{self, Debounce, Handoff, Items, ToolEvent},
     traffic::{self, Traffic},
@@ -42,11 +44,12 @@ use super::{
     widgets,
 };
 
-const TABS: [&str; 4] = [
+const TABS: [&str; 5] = [
     "Intercept",
     "HTTP history",
     "WebSockets history",
     "Match and replace",
+    "Hooks",
 ];
 /// The longest hold timeout kaged accepts.
 const MAX_TIMEOUT_SECS: u64 = 365 * 86_400;
@@ -56,6 +59,8 @@ const WS_DIRS: &[&str] = &["All", "To server", "To client"];
 const INTERCEPT: usize = 0;
 const HISTORY: usize = 1;
 const WEBSOCKETS: usize = 2;
+const MATCH_REPLACE: usize = 3;
+const HOOKS: usize = 4;
 
 const COLS: &[Col] = &[
     Col::N,
@@ -170,49 +175,77 @@ fn icpt_args(p: &InterceptPrefs, sources: &BTreeSet<String>) -> Value {
     let mut args = json!({
         "sources": sources,
         "phases": phases,
-        "scope": if p.in_scope_only { "in" } else { "all" },
         "timeout": p.timeout_secs,
     });
-    if !p.hosts.is_empty() {
-        args["host"] = json!(p.hosts);
-    }
-    if !p.skip_hosts.is_empty() {
-        args["skip_host"] = json!(p.skip_hosts);
-    }
-    if !p.methods.is_empty() {
-        args["methods"] = json!(p.methods);
-    }
-    if !p.url_regex.trim().is_empty() {
-        args["url_regex"] = json!(p.url_regex.trim());
-    }
-    if !p.filter.trim().is_empty() {
-        args["filter"] = json!(p.filter.trim());
+    merge_rules(&mut args, &p.request_rules());
+    for (key, rules) in [
+        ("response_rules", &p.response_rules),
+        ("ws_rules", &p.ws_rules),
+    ] {
+        if let Some(r) = rules {
+            let mut obj = json!({});
+            merge_rules(&mut obj, r);
+            args[key] = obj;
+        }
     }
     args
 }
 
+/// Adds the `icpt.on` matcher keys of `r` to `args`.
+fn merge_rules(args: &mut Value, r: &InterceptRules) {
+    args["scope"] = json!(if r.in_scope_only { "in" } else { "all" });
+    if !r.hosts.is_empty() {
+        args["host"] = json!(r.hosts);
+    }
+    if !r.skip_hosts.is_empty() {
+        args["skip_host"] = json!(r.skip_hosts);
+    }
+    if !r.methods.is_empty() {
+        args["methods"] = json!(r.methods);
+    }
+    if !r.url_regex.trim().is_empty() {
+        args["url_regex"] = json!(r.url_regex.trim());
+    }
+    if !r.filter.trim().is_empty() {
+        args["filter"] = json!(r.filter.trim());
+    }
+}
+
+fn json_strings(s: &Value, key: &str) -> Vec<String> {
+    s[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The matchers of an `icpt.ls` settings object (flat keys, or a per-phase object).
+fn rules_of(s: &Value) -> InterceptRules {
+    InterceptRules {
+        in_scope_only: s["scope"] == "in",
+        hosts: json_strings(s, "host"),
+        skip_hosts: json_strings(s, "skip_host"),
+        methods: json_strings(s, "methods"),
+        url_regex: s["url_regex"].as_str().unwrap_or_default().to_owned(),
+        filter: s["filter"].as_str().unwrap_or_default().to_owned(),
+    }
+}
+
 /// Copies what kaged holds for this session (`icpt.ls` `meta.settings`) into `p`.
 fn adopt_settings(p: &mut InterceptPrefs, s: &Value) {
-    let strings = |key: &str| -> Vec<String> {
-        s[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect()
-    };
-    let phases = strings("phases");
+    let phases = json_strings(s, "phases");
     p.requests = phases.iter().any(|x| x == "request");
     p.responses = phases.iter().any(|x| x == "response");
     p.websocket = phases.iter().any(|x| x == "ws");
-    p.in_scope_only = s["scope"] == "in";
-    p.hosts = strings("host");
-    p.skip_hosts = strings("skip_host");
-    p.methods = strings("methods");
-    p.url_regex = s["url_regex"].as_str().unwrap_or_default().to_owned();
-    p.filter = s["filter"].as_str().unwrap_or_default().to_owned();
+    p.set_request_rules(rules_of(s));
+    p.response_rules = s
+        .get("response_rules")
+        .filter(|v| v.is_object())
+        .map(rules_of);
+    p.ws_rules = s.get("ws_rules").filter(|v| v.is_object()).map(rules_of);
     p.timeout_secs = s["timeout"].as_u64().unwrap_or_default();
-    let sources = strings("sources");
+    let sources = json_strings(s, "sources");
     if !sources.is_empty() {
         p.sources = sources;
     }
@@ -241,6 +274,12 @@ fn rules_summary(p: &InterceptPrefs) -> String {
     }
     if p.timeout_secs > 0 {
         parts.push(format!("timeout {}s", p.timeout_secs));
+    }
+    if p.response_rules.is_some() {
+        parts.push("responses: custom".to_owned());
+    }
+    if p.ws_rules.is_some() {
+        parts.push("ws: custom".to_owned());
     }
     if parts.is_empty() {
         "Rules: none".to_owned()
@@ -377,12 +416,34 @@ fn held_text(item: &HeldItem) -> String {
     }
 }
 
+/// Hands a held item's `text` to `tool`: Repeater and Intruder get the request with its URL,
+/// the others the text.
+fn emit_held(item: &HeldItem, text: String, tool: Tool, cx: &mut Context<ProxyView>) {
+    let handoff = match tool {
+        Tool::Repeater | Tool::Intruder => Handoff::Request {
+            text,
+            url: item.url.clone(),
+        },
+        _ => Handoff::Text(text),
+    };
+    cx.emit(ToolEvent::SendTo(tool, handoff));
+}
+
 /// `icpt.fwd` arguments for the edited `text` of `item`.
 fn forward_args(item: &HeldItem, text: &str) -> Value {
     if item.phase == "ws" {
         return json!({"id": item.id.to_string(), "body": text, "body_base64": item.body_base64});
     }
-    let parsed = httpx::parse(text);
+    let mut parsed = httpx::parse(text);
+    // An edited body keeps a stated Content-Length true (kaged also recomputes it).
+    if !item.body_base64 && parsed.body != item.body {
+        let len = parsed.body.len().to_string();
+        for (k, v) in &mut parsed.headers {
+            if k.eq_ignore_ascii_case("content-length") {
+                v.clone_from(&len);
+            }
+        }
+    }
     let headers: Vec<[&str; 2]> = parsed
         .headers
         .iter()
@@ -408,32 +469,6 @@ fn forward_args(item: &HeldItem, text: &str) -> Value {
     args
 }
 
-/// A `rewrite.ls` rule.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct Rule {
-    id: Value,
-    name: String,
-    enabled: bool,
-    phase: String,
-    matchers: Value,
-    actions: Value,
-}
-
-fn id_text(id: &Value) -> String {
-    match id {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-fn compact(v: &Value) -> String {
-    match v {
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
 /// A `ws.ls` socket.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -442,9 +477,6 @@ struct Socket {
     messages: i64,
     live: bool,
 }
-
-const PHASES: &[&str] = &["request", "response"];
-const TARGETS: &[&str] = &["body", "url", "header"];
 
 pub(super) struct ProxyView {
     tab: usize,
@@ -473,8 +505,11 @@ pub(super) struct ProxyView {
     icpt_skip: Entity<InputState>,
     icpt_methods: Entity<InputState>,
     icpt_url: Entity<InputState>,
-    icpt_filter: Entity<InputState>,
     icpt_timeout: Entity<InputState>,
+    /// The Rhai filter dialog of the selected rules tab.
+    intercept_rhai: Entity<RhaiFilterEditor>,
+    /// The rules panel's tab: 0 requests, 1 responses, 2 WebSockets.
+    rules_tab: usize,
     /// The next `icpt.ls` adopts what kaged holds for this session (after connecting).
     adopt_settings: bool,
     held: Vec<Held>,
@@ -487,6 +522,8 @@ pub(super) struct ProxyView {
     /// `icpt.ls`; separate so a refresh never cancels an action.
     held_list_task: Option<Task<()>>,
     held_load: Option<Task<()>>,
+    /// `icpt.get` for "Send to …" of a held item that is not loaded.
+    held_send: Option<Task<()>>,
     icpt_error: Option<String>,
     icpt_debounce: Debounce,
     /// Intercept calls waiting for the one in flight (`icpt_task`), run in order.
@@ -517,6 +554,15 @@ pub(super) struct ProxyView {
     ws_msg_table: Entity<TableState<Grid>>,
     /// 0 All, 1 To server, 2 To client.
     ws_dir: usize,
+    /// 0 All, 1 Text, 2 Binary.
+    ws_type: usize,
+    ws_search: Entity<InputState>,
+    ws_regex: bool,
+    ws_case: bool,
+    ws_rhai: Entity<RhaiFilterEditor>,
+    /// The sockets list's URL filter and "Live only".
+    ws_socket_filter: Entity<InputState>,
+    ws_live_only: bool,
     ws_msg_selected: Option<i64>,
     ws_msg_view: Entity<EditorState>,
     /// 0 Message, 1 Handshake.
@@ -525,16 +571,8 @@ pub(super) struct ProxyView {
     ws_msg_task: Option<Task<()>>,
     ws_msgs_debounce: Debounce,
     ws_error: Option<String>,
-    // Match and replace
-    rules: Vec<Rule>,
-    rule_name: Entity<InputState>,
-    rule_phase: usize,
-    rule_target: usize,
-    rule_header: Entity<InputState>,
-    rule_match: Entity<InputState>,
-    rule_replace: Entity<InputState>,
-    rules_task: Option<Task<()>>,
-    rules_error: Option<String>,
+    match_replace: Entity<MatchReplaceView>,
+    hooks: Entity<HooksView>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -604,7 +642,20 @@ impl ProxyView {
                     ));
                 }
                 let url = h.url.clone();
-                menu.item(item("Drop", RowAction::Drop))
+                let send = |label: &'static str, tool: Tool| {
+                    let (view, id) = (held_view.clone(), h.id);
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |v, cx| v.send_held(id, tool, window, cx));
+                    })
+                };
+                let mut menu = menu.item(item("Drop", RowAction::Drop)).separator();
+                if h.phase == "request" {
+                    menu = menu
+                        .item(send("Send to Repeater", Tool::Repeater))
+                        .item(send("Send to Intruder", Tool::Intruder));
+                }
+                menu.item(send("Send to Decoder", Tool::Decoder))
+                    .item(send("Send to Comparer", Tool::Comparer))
                     .separator()
                     .item(item("Don't intercept this host", RowAction::SkipHost))
                     .item(PopupMenuItem::new("Copy URL").on_click(move |_, _, cx| {
@@ -724,9 +775,29 @@ impl ProxyView {
             highlight::install(&mut editor, "json", cx);
             editor
         });
-        let rhai_filter = cx.new(|cx| RhaiFilterEditor::new(window, cx));
-        let held_editor =
-            cx.new(|cx| MessageView::new("Held message", Part::Req, true, window, cx));
+        let rhai_filter =
+            cx.new(|cx| RhaiFilterEditor::new("Rhai filter", rhai_filter::RHAI_HINT, window, cx));
+        let intercept_rhai = cx.new(|cx| {
+            RhaiFilterEditor::new(
+                "Intercept Rhai filter",
+                rhai_filter::INTERCEPT_HINT,
+                window,
+                cx,
+            )
+        });
+        let ws_rhai = cx.new(|cx| {
+            RhaiFilterEditor::new("WebSocket Rhai filter", rhai_filter::WS_HINT, window, cx)
+        });
+        let match_replace = cx.new(|cx| MatchReplaceView::new(window, cx));
+        let hooks = cx.new(|cx| HooksView::new(window, cx));
+        let ws_search = field("Search messages", window, cx);
+        let ws_socket_filter = field("Filter sockets (URL)", window, cx);
+        let held_send = sender(cx);
+        let held_editor = cx.new(|cx| {
+            let mut v = MessageView::new("Held message", Part::Req, true, window, cx);
+            v.set_sender(held_send);
+            v
+        });
         let ws_detail = cx.new(|cx| {
             EditorState::new(window, cx)
                 .line_number(true)
@@ -744,6 +815,32 @@ impl ProxyView {
                 window,
                 |view, _, _: &RhaiFilterChanged, window, cx| view.push_rhai(window, cx),
             ),
+            cx.subscribe_in(
+                &intercept_rhai,
+                window,
+                |view, editor, _: &RhaiFilterChanged, window, cx| {
+                    let source = editor.read(cx).applied().unwrap_or_default();
+                    let mut rules = view.tab_rules();
+                    rules.filter = source;
+                    view.set_tab_rules(rules);
+                    view.apply_settings(None, window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &ws_rhai,
+                window,
+                |view, _, _: &RhaiFilterChanged, window, cx| view.reload_messages(window, cx),
+            ),
+            cx.subscribe_in(&ws_search, window, |view, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::Change) {
+                    view.reload_messages(window, cx);
+                }
+            }),
+            cx.subscribe(&ws_socket_filter, |view, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    view.rebuild_ws(cx);
+                }
+            }),
             cx.subscribe(&show_only_ext, |view, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     view.apply_filter(cx);
@@ -823,12 +920,9 @@ impl ProxyView {
             icpt_skip: field("*.google.com, *.gstatic.com", window, cx),
             icpt_methods: field("POST, PUT", window, cx),
             icpt_url: field("URL regex", window, cx),
-            icpt_filter: field(
-                "f.method == \"POST\" && f.path.starts_with(\"/api/\")",
-                window,
-                cx,
-            ),
             icpt_timeout: field("0", window, cx),
+            intercept_rhai,
+            rules_tab: 0,
             adopt_settings: false,
             held: Vec::new(),
             held_table,
@@ -838,6 +932,7 @@ impl ProxyView {
             icpt_task: None,
             held_list_task: None,
             held_load: None,
+            held_send: None,
             icpt_error: None,
             icpt_debounce: Debounce::default(),
             icpt_queue: VecDeque::new(),
@@ -860,6 +955,13 @@ impl ProxyView {
             ws_loaded: 0,
             ws_msg_table,
             ws_dir: 0,
+            ws_type: 0,
+            ws_search,
+            ws_regex: false,
+            ws_case: false,
+            ws_rhai,
+            ws_socket_filter,
+            ws_live_only: false,
             ws_msg_selected: None,
             ws_msg_view,
             ws_pane: 1,
@@ -867,15 +969,8 @@ impl ProxyView {
             ws_msg_task: None,
             ws_msgs_debounce: Debounce::default(),
             ws_error: None,
-            rules: Vec::new(),
-            rule_name: field("Name", window, cx),
-            rule_phase: 0,
-            rule_target: 0,
-            rule_header: field("Header name", window, cx),
-            rule_match: field("Match (regex)", window, cx),
-            rule_replace: field("Replace ($1, ${name})", window, cx),
-            rules_task: None,
-            rules_error: None,
+            match_replace,
+            hooks,
             _subscriptions: subscriptions,
         };
         view.fill_rules(window, cx);
@@ -944,12 +1039,53 @@ impl ProxyView {
         self.push_rhai(window, cx);
     }
 
+    /// Shows tab `i` (Intercept, HTTP history, …).
+    pub(super) fn show_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = i.min(TABS.len() - 1);
+        match self.tab {
+            WEBSOCKETS => {
+                self.rebuild_ws(cx);
+                self.refresh_sockets(window, cx);
+            }
+            HOOKS => {
+                let selected = self.pane.read(cx).selection(cx).map(|(id, _)| id);
+                self.hooks
+                    .update(cx, |h, cx| h.suggest_exchange(selected, window, cx));
+            }
+            _ => (),
+        }
+        cx.notify();
+    }
+
+    /// Shows Intercept.
+    pub(super) fn show_intercept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_tab(INTERCEPT, window, cx);
+    }
+
+    /// Shows HTTP history filtered by `text` (the palette's hosts).
+    pub(super) fn filter_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        fill(&self.filter, text.to_owned(), window, cx);
+        self.show_tab(HISTORY, window, cx);
+        self.apply_filter(cx);
+    }
+
+    /// Turns Intercept on or off (palette, status bar).
+    pub(super) fn set_intercept(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_intercept(on, window, cx);
+    }
+
+    /// A tap matched or changed: the Hooks tab lists taps again.
+    pub(super) fn taps_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hooks.update(cx, |h, cx| h.taps_changed(window, cx));
+    }
+
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.adopt_settings = true;
         self.refresh_held(window, cx);
         self.refresh_profiles(window, cx);
         self.refresh_sockets(window, cx);
-        self.refresh_rules(window, cx);
+        self.match_replace.update(cx, |v, cx| v.ready(window, cx));
+        self.hooks.update(cx, |v, cx| v.ready(window, cx));
     }
 
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -973,6 +1109,7 @@ impl ProxyView {
         self.icpt_released = false;
         self.held_list_task = None;
         self.held_load = None;
+        self.held_send = None;
         self.icpt_error = None;
         self.icpt_debounce.cancel();
         self.profiles.clear();
@@ -989,11 +1126,11 @@ impl ProxyView {
         self.ws_debounce.cancel();
         self.ws_detail
             .update(cx, |e, cx| e.set_value("", window, cx));
+        self.ws_rhai.update(cx, |r, cx| r.clear(window, cx));
         self.clear_messages(window, cx);
         self.rebuild_ws(cx);
-        self.rules.clear();
-        self.rules_task = None;
-        self.rules_error = None;
+        self.match_replace.update(cx, |v, cx| v.reset(window, cx));
+        self.hooks.update(cx, |v, cx| v.reset(window, cx));
         cx.notify();
     }
 
@@ -1032,6 +1169,10 @@ impl ProxyView {
                             view.fill_rules(window, cx);
                         }
                         view.held = list.items;
+                        cx.emit(ToolEvent::Intercept {
+                            on: view.intercept_on,
+                            held: view.held.len(),
+                        });
                         view.update_held_table(cx);
                         let current = view.held_item.as_ref().map(|i| i.id);
                         if current.is_none_or(|id| view.held.iter().all(|h| h.id != id)) {
@@ -1097,7 +1238,9 @@ impl ProxyView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.emit(ToolEvent::InterceptSettings(self.intercept.clone()));
+        cx.emit(ToolEvent::InterceptSettings(Box::new(
+            self.intercept.clone(),
+        )));
         let mut calls = VecDeque::new();
         if self.intercept_on {
             calls.push_back(("icpt.on", icpt_args(&self.intercept, &self.icpt_sources)));
@@ -1121,16 +1264,66 @@ impl ProxyView {
         self.apply_settings(None, window, cx);
     }
 
-    /// Fills the rules panel from `intercept`.
+    /// The selected rules tab's own matchers (`None`: the request rules apply).
+    fn tab_custom(&self) -> Option<&InterceptRules> {
+        match self.rules_tab {
+            1 => self.intercept.response_rules.as_ref(),
+            2 => self.intercept.ws_rules.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The matchers the selected rules tab applies.
+    fn tab_rules(&self) -> InterceptRules {
+        self.tab_custom()
+            .cloned()
+            .unwrap_or_else(|| self.intercept.request_rules())
+    }
+
+    /// Stores the selected tab's matchers (Responses and WebSockets become custom).
+    fn set_tab_rules(&mut self, rules: InterceptRules) {
+        match self.rules_tab {
+            1 => self.intercept.response_rules = Some(rules),
+            2 => self.intercept.ws_rules = Some(rules),
+            _ => self.intercept.set_request_rules(rules),
+        }
+    }
+
+    /// "Same as request rules" of the Responses or WebSockets tab.
+    fn set_same_as_requests(&mut self, same: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let custom = (!same).then(|| self.intercept.request_rules());
+        match self.rules_tab {
+            1 => self.intercept.response_rules = custom,
+            2 => self.intercept.ws_rules = custom,
+            _ => return,
+        }
+        self.fill_rules(window, cx);
+        self.apply_settings(None, window, cx);
+    }
+
+    /// Opens the Rhai dialog on the selected tab's filter.
+    fn edit_intercept_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = Some(self.tab_rules().filter);
+        self.intercept_rhai
+            .update(cx, |r, cx| r.open_with(source, window, cx));
+    }
+
+    fn set_rules_tab(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.rules_tab = tab;
+        self.icpt_error = None;
+        self.fill_rules(window, cx);
+        cx.notify();
+    }
+
+    /// Fills the rules panel from the selected tab's rules.
     fn fill_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let p = &self.intercept;
+        let r = self.tab_rules();
         let values = [
-            (&self.icpt_hosts, p.hosts.join(", ")),
-            (&self.icpt_skip, p.skip_hosts.join(", ")),
-            (&self.icpt_methods, p.methods.join(", ")),
-            (&self.icpt_url, p.url_regex.clone()),
-            (&self.icpt_filter, p.filter.clone()),
-            (&self.icpt_timeout, p.timeout_secs.to_string()),
+            (&self.icpt_hosts, r.hosts.join(", ")),
+            (&self.icpt_skip, r.skip_hosts.join(", ")),
+            (&self.icpt_methods, r.methods.join(", ")),
+            (&self.icpt_url, r.url_regex.clone()),
+            (&self.icpt_timeout, self.intercept.timeout_secs.to_string()),
         ];
         for (input, value) in values {
             fill(input, value, window, cx);
@@ -1165,25 +1358,34 @@ impl ProxyView {
             return;
         }
         self.icpt_error = None;
-        let lower = |v: Vec<String>| v.into_iter().map(|h| h.to_ascii_lowercase()).collect();
-        self.intercept.hosts = lower(list(&value(&self.icpt_hosts)));
-        self.intercept.skip_hosts = lower(list(&value(&self.icpt_skip)));
-        self.intercept.methods = list(&value(&self.icpt_methods))
-            .into_iter()
-            .map(|m| m.to_ascii_uppercase())
-            .collect();
-        self.intercept.url_regex = url_regex;
-        self.intercept.filter = value(&self.icpt_filter);
         self.intercept.timeout_secs = timeout_secs;
+        // A tab that follows the request rules only takes the timeout.
+        if self.rules_tab == 0 || self.tab_custom().is_some() {
+            let lower = |v: Vec<String>| v.into_iter().map(|h| h.to_ascii_lowercase()).collect();
+            let mut rules = self.tab_rules();
+            rules.hosts = lower(list(&value(&self.icpt_hosts)));
+            rules.skip_hosts = lower(list(&value(&self.icpt_skip)));
+            rules.methods = list(&value(&self.icpt_methods))
+                .into_iter()
+                .map(|m| m.to_ascii_uppercase())
+                .collect();
+            rules.url_regex = url_regex;
+            self.set_tab_rules(rules);
+        }
         self.apply_settings(None, window, cx);
     }
 
-    /// The rules panel's Reset: default rules, same sources.
+    /// The rules panel's Reset: the selected tab's default rules (Responses and WebSockets
+    /// follow the request rules again).
     fn reset_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.intercept = InterceptPrefs {
-            sources: std::mem::take(&mut self.intercept.sources),
-            ..InterceptPrefs::default()
-        };
+        match self.rules_tab {
+            1 => self.intercept.response_rules = None,
+            2 => self.intercept.ws_rules = None,
+            _ => {
+                self.intercept.set_request_rules(InterceptRules::default());
+                self.intercept.timeout_secs = 0;
+            }
+        }
         self.icpt_error = None;
         self.fill_rules(window, cx);
         self.apply_settings(None, window, cx);
@@ -1247,8 +1449,13 @@ impl ProxyView {
                 match result {
                     Ok(item) => {
                         let text = held_text(&item);
-                        view.held_editor
-                            .update(cx, |e, cx| e.set_text(&text, window, cx));
+                        let lang = if item.phase == "ws" { "json" } else { "http" };
+                        let origin = httpx::origin(&item.url).to_owned();
+                        view.held_editor.update(cx, |e, cx| {
+                            e.set_language(lang, cx);
+                            e.set_origin(Some(origin));
+                            e.set_text(&text, window, cx);
+                        });
                         view.held_original = text;
                         view.held_item = Some(item);
                         view.icpt_error = None;
@@ -1296,6 +1503,108 @@ impl ProxyView {
             args["intercept_response"] = json!(true);
         }
         args
+    }
+
+    /// "Send to …" of held item `id`: the editor's text when it is the loaded item, else the
+    /// held text.
+    fn send_held(&mut self, id: u64, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        let loaded = self
+            .held_item
+            .as_ref()
+            .filter(|i| i.id == id && !i.phase.is_empty())
+            .cloned();
+        if let Some(item) = loaded {
+            let text = self.held_editor.read(cx).text(cx);
+            return emit_held(&item, text, tool, cx);
+        }
+        self.held_send = Some(shared::request(
+            window,
+            cx,
+            true,
+            "icpt.get",
+            json!({"id": id.to_string(), "reveal": true}),
+            move |view: &mut Self, result: Result<HeldItem, String>, _, cx| {
+                view.held_send = None;
+                match result {
+                    Ok(item) => emit_held(&item, held_text(&item), tool, cx),
+                    Err(e) => view.icpt_error = Some(e),
+                }
+            },
+        ));
+    }
+
+    /// The loaded item's edited text and URL, for Copy as cURL and Copy URL.
+    fn loaded_request(&self, cx: &App) -> Option<(String, String)> {
+        let item = self.held_item.as_ref().filter(|i| !i.phase.is_empty())?;
+        let text = self.held_editor.read(cx).text(cx);
+        let url = if item.phase == "request" {
+            httpx::target_url(
+                httpx::origin(&item.url),
+                text.lines().next().unwrap_or_default(),
+            )
+        } else {
+            item.url.clone()
+        };
+        Some((text, url))
+    }
+
+    /// The Action ▾ menu of the loaded item.
+    fn action_menu(&self, busy: bool, cx: &Context<Self>) -> impl IntoElement {
+        let loaded = self.loaded().map(|(id, phase)| (id, phase == "request"));
+        let view = cx.weak_entity();
+        widgets::button("intercept-action", "Action", cx)
+            .ghost()
+            .child(Icon::new(IconName::ChevronDown).xsmall())
+            .tooltip("Send the held item to another tool, or copy it")
+            .disabled(busy || loaded.is_none())
+            .dropdown_menu(move |menu, _, _| {
+                let Some((id, request)) = loaded else {
+                    return menu;
+                };
+                let send = |label: &'static str, tool: Tool, enabled: bool| {
+                    let view = view.clone();
+                    PopupMenuItem::new(label)
+                        .disabled(!enabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |v, cx| v.send_held(id, tool, window, cx));
+                        })
+                };
+                let curl_view = view.clone();
+                let url_view = view.clone();
+                menu.item(send("Send to Repeater  ⌘R", Tool::Repeater, request))
+                    .item(send("Send to Intruder  ⌘I", Tool::Intruder, request))
+                    .item(send("Send to Decoder", Tool::Decoder, true))
+                    .item(send("Send to Comparer", Tool::Comparer, true))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Copy as cURL")
+                            .disabled(!request)
+                            .on_click(move |_, _, cx| {
+                                let Some(view) = curl_view.upgrade() else {
+                                    return;
+                                };
+                                if let Some((text, url)) = view.read(cx).loaded_request(cx) {
+                                    let curl = httpx::snippet(&text, &url, httpx::Snippet::Curl);
+                                    cx.write_to_clipboard(ClipboardItem::new_string(curl));
+                                }
+                            }),
+                    )
+                    .item(PopupMenuItem::new("Copy URL").on_click(move |_, _, cx| {
+                        let Some(view) = url_view.upgrade() else {
+                            return;
+                        };
+                        if let Some((_, url)) = view.read(cx).loaded_request(cx) {
+                            cx.write_to_clipboard(ClipboardItem::new_string(url));
+                        }
+                    }))
+            })
+    }
+
+    /// ⌘R / ⌘I in Intercept: the loaded request.
+    fn send_loaded(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, "request")) = self.loaded() {
+            self.send_held(id, tool, window, cx);
+        }
     }
 
     /// The loaded item's id and phase.
@@ -1592,6 +1901,16 @@ impl ProxyView {
                         .child(widgets::input(input, name, cx)),
                 )
         };
+        let tabs: Vec<SharedString> = ["Requests", "Responses", "WebSockets"]
+            .map(SharedString::from)
+            .into();
+        let follows = self.rules_tab > 0 && self.tab_custom().is_none();
+        let rules = self.tab_rules();
+        let filter = if rules.filter.trim().is_empty() {
+            "None".to_owned()
+        } else {
+            rhai_filter::one_line(&rules.filter)
+        };
         v_flex()
             .flex_none()
             .gap_2()
@@ -1599,43 +1918,87 @@ impl ProxyView {
             .bg(t.secondary)
             .border_b_1()
             .border_color(t.border)
-            .child(
-                Checkbox::new("icpt-in-scope")
-                    .label("Only in-scope items")
-                    .checked(self.intercept.in_scope_only)
-                    .on_click(cx.listener(|view, on: &bool, window, cx| {
-                        view.intercept.in_scope_only = *on;
-                        view.apply_settings(None, window, cx);
-                    })),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_x_6()
-                    .gap_y_2()
-                    .child(row("Only hosts", &self.icpt_hosts, "Only these hosts"))
-                    .child(row("Skip hosts", &self.icpt_skip, "Never these hosts")),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_x_6()
-                    .gap_y_2()
-                    .child(row("Methods", &self.icpt_methods, "Only these methods"))
-                    .child(row("URL regex", &self.icpt_url, "Only URLs matching")),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_x_6()
-                    .gap_y_2()
-                    .child(row("Rhai filter", &self.icpt_filter, "Rhai filter over f"))
-                    .child(row(
-                        "Timeout (s, 0 = until released)",
-                        &self.icpt_timeout,
-                        "Timeout in seconds",
-                    )),
-            )
+            .child(widgets::tabs(
+                "icpt-rules-tab",
+                &tabs,
+                self.rules_tab,
+                true,
+                cx,
+                |view: &mut Self, i, window, cx| view.set_rules_tab(i, window, cx),
+            ))
+            .when(self.rules_tab > 0, |el| {
+                el.child(
+                    Checkbox::new("icpt-same-rules")
+                        .label("Same as request rules")
+                        .checked(follows)
+                        .on_click(cx.listener(|view, on: &bool, window, cx| {
+                            view.set_same_as_requests(*on, window, cx)
+                        })),
+                )
+            })
+            .when(!follows, |el| {
+                el.child(
+                    Checkbox::new("icpt-in-scope")
+                        .label("Only in-scope items")
+                        .checked(rules.in_scope_only)
+                        .on_click(cx.listener(|view, on: &bool, window, cx| {
+                            let mut rules = view.tab_rules();
+                            rules.in_scope_only = *on;
+                            view.set_tab_rules(rules);
+                            view.apply_settings(None, window, cx);
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_x_6()
+                        .gap_y_2()
+                        .child(row("Only hosts", &self.icpt_hosts, "Only these hosts"))
+                        .child(row("Skip hosts", &self.icpt_skip, "Never these hosts")),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_x_6()
+                        .gap_y_2()
+                        .child(row("Methods", &self.icpt_methods, "Only these methods"))
+                        .child(row("URL regex", &self.icpt_url, "Only URLs matching")),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(150.))
+                                .flex_none()
+                                .child(widgets::label("Rhai filter", cx)),
+                        )
+                        .child(
+                            div()
+                                .id("icpt-filter-summary")
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .cursor_pointer()
+                                .child(filter)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.edit_intercept_filter(window, cx)
+                                })),
+                        )
+                        .child(
+                            widgets::button("icpt-filter-edit", "Edit…", cx)
+                                .ghost()
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.edit_intercept_filter(window, cx)
+                                })),
+                        ),
+                )
+            })
+            .child(h_flex().flex_wrap().gap_x_6().gap_y_2().child(row(
+                "Timeout (s, 0 = until released)",
+                &self.icpt_timeout,
+                "Timeout in seconds",
+            )))
             .child(
                 h_flex()
                     .gap_2()
@@ -1693,6 +2056,13 @@ impl ProxyView {
             }));
         v_flex()
             .size_full()
+            .key_context("KageIntercept")
+            .on_action(cx.listener(|view, _: &SendToRepeater, window, cx| {
+                view.send_loaded(Tool::Repeater, window, cx)
+            }))
+            .on_action(cx.listener(|view, _: &SendToIntruder, window, cx| {
+                view.send_loaded(Tool::Intruder, window, cx)
+            }))
             .child(
                 widgets::toolbar(cx)
                     .flex_wrap()
@@ -1715,6 +2085,7 @@ impl ProxyView {
                     )
                     .child(self.forward_button(busy, cx))
                     .child(self.drop_button(busy, cx))
+                    .child(self.action_menu(busy, cx))
                     .child(self.sources_menu(busy, cx))
                     .child(phases)
                     .child(
@@ -1790,6 +2161,7 @@ impl ProxyView {
                         ),
                 ),
             )
+            .child(self.intercept_rhai.clone())
     }
 
     // MARK: HTTP history
@@ -2045,7 +2417,16 @@ impl ProxyView {
     fn rebuild_ws(&mut self, cx: &mut Context<Self>) {
         let traffic = self.traffic.read(cx);
         self.ws_revision = traffic.revision;
-        let sockets: Vec<_> = traffic.rows.iter().filter(|r| r.s == 101).collect();
+        let needle = self.ws_socket_filter.read(cx).value().trim().to_owned();
+        let sockets: Vec<_> = traffic
+            .rows
+            .iter()
+            .filter(|r| {
+                r.s == 101
+                    && traffic::contains_ci(&r.url, &needle)
+                    && (!self.ws_live_only || self.sockets.get(&r.id).is_some_and(|s| s.live))
+            })
+            .collect();
         self.ws_rows = sockets.iter().map(|r| r.id.clone()).collect();
         let rows: Vec<GridRow> = sockets
             .iter()
@@ -2119,16 +2500,49 @@ impl ProxyView {
         self.rebuild_messages(cx);
     }
 
+    /// The filters changed: the selected socket's messages load again.
+    fn reload_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_messages(window, cx);
+        self.load_messages(window, cx);
+    }
+
+    /// Any message filter is set.
+    fn ws_filtered(&self, cx: &App) -> bool {
+        self.ws_dir != 0
+            || self.ws_type != 0
+            || !self.ws_search.read(cx).value().trim().is_empty()
+            || self.ws_rhai.read(cx).applied().is_some()
+    }
+
     /// Fetches the selected socket's next messages, page after page up to [`WS_MSG_CAP`].
     fn load_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.ws_selected.clone() else {
             return;
         };
-        if self.ws_msgs_task.is_some() || self.ws_loaded >= WS_MSG_CAP {
+        if self.ws_msgs_task.is_some() || self.ws_msgs.len() as i64 >= WS_MSG_CAP {
             return;
         }
         let offset = self.ws_loaded;
-        let args = json!({"id": id, "offset": offset, "limit": 200});
+        let mut args = json!({"id": id, "offset": offset, "limit": 200});
+        if let Some(dir) = ["", "c2s", "s2c"]
+            .get(self.ws_dir)
+            .filter(|d| !d.is_empty())
+        {
+            args["dir"] = json!(dir);
+        }
+        if let Some(kind) = ["", "text", "binary"]
+            .get(self.ws_type)
+            .filter(|t| !t.is_empty())
+        {
+            args["type"] = json!(kind);
+        }
+        let query = self.ws_search.read(cx).value().trim().to_owned();
+        if let Some(re) = search_regex(&query, self.ws_regex, self.ws_case) {
+            args["regex"] = json!(re);
+        }
+        if let Some(filter) = self.ws_rhai.read(cx).applied() {
+            args["filter"] = json!(filter);
+        }
         self.ws_msgs_task = Some(shared::request(
             window,
             cx,
@@ -2142,9 +2556,19 @@ impl ProxyView {
                 view.ws_msgs_task = None;
                 match result {
                     Ok(page) => {
-                        let more = page.meta.next.is_some() && !page.items.is_empty();
-                        view.ws_loaded += i64::try_from(page.items.len()).unwrap_or(0);
-                        view.ws_msgs.extend(page.items);
+                        // `next` is a row offset: filtered pages may hold fewer items.
+                        let next = page.meta.next.filter(|&n| n > offset);
+                        let more = next.is_some();
+                        let read = if page.meta.scanned > 0 {
+                            page.meta.scanned
+                        } else {
+                            i64::try_from(page.items.len()).unwrap_or(0)
+                        };
+                        view.ws_loaded = next.unwrap_or(offset + read);
+                        let room = usize::try_from(WS_MSG_CAP)
+                            .unwrap_or(0)
+                            .saturating_sub(view.ws_msgs.len());
+                        view.ws_msgs.extend(page.items.into_iter().take(room));
                         view.ws_error = None;
                         view.rebuild_messages(cx);
                         if more {
@@ -2157,14 +2581,12 @@ impl ProxyView {
         ));
     }
 
-    /// The messages grid over `ws_msgs`, filtered by direction (keys index `ws_msgs`).
+    /// The messages grid over `ws_msgs` (keys index `ws_msgs`); kaged applied the filters.
     fn rebuild_messages(&mut self, cx: &mut Context<Self>) {
-        let dir = ["", "c2s", "s2c"][self.ws_dir];
         let rows: Vec<GridRow> = self
             .ws_msgs
             .iter()
             .enumerate()
-            .filter(|(_, m)| dir.is_empty() || m.dir == dir)
             .map(|(i, m)| websocket::grid_row(i, m))
             .collect();
         let selected = self
@@ -2232,25 +2654,25 @@ impl ProxyView {
 
     fn websockets(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
-        let dir = ["", "c2s", "s2c"][self.ws_dir];
-        let shown = self
-            .ws_msgs
-            .iter()
-            .filter(|m| dir.is_empty() || m.dir == dir)
-            .count();
+        let shown = self.ws_msgs.len();
         let mut count = if shown == 1 {
             "1 message".to_owned()
         } else {
             format!("{shown} messages")
         };
-        if self.ws_loaded >= WS_MSG_CAP {
+        if shown as i64 >= WS_MSG_CAP {
             count.push_str(" (first 5000)");
         }
+        if self.ws_filtered(cx) {
+            count.push_str(" (filtered)");
+        }
+        let rhai_on = self.ws_rhai.read(cx).applied().is_some();
         let messages = v_flex()
             .size_full()
             .child(
                 h_flex()
                     .flex_none()
+                    .flex_wrap()
                     .px_3()
                     .py_1()
                     .gap_2()
@@ -2260,11 +2682,53 @@ impl ProxyView {
                         WS_DIRS,
                         self.ws_dir,
                         cx,
-                        |view: &mut Self, i, _, cx| {
+                        |view: &mut Self, i, window, cx| {
                             view.ws_dir = i;
-                            view.rebuild_messages(cx);
+                            view.reload_messages(window, cx);
                         },
                     ))
+                    .child(widgets::label("Type", cx))
+                    .child(widgets::choice(
+                        "ws-msg-type",
+                        &["All", "Text", "Binary"],
+                        self.ws_type,
+                        cx,
+                        |view: &mut Self, i, window, cx| {
+                            view.ws_type = i;
+                            view.reload_messages(window, cx);
+                        },
+                    ))
+                    .child(div().w(px(200.)).child(widgets::input(
+                        &self.ws_search,
+                        "Search messages",
+                        cx,
+                    )))
+                    .child(
+                        widgets::toggle("ws-search-regex", self.ws_regex, cx)
+                            .label(".*")
+                            .tooltip("Regex")
+                            .on_click(cx.listener(|view, on: &bool, window, cx| {
+                                view.ws_regex = *on;
+                                view.reload_messages(window, cx);
+                            })),
+                    )
+                    .child(
+                        widgets::toggle("ws-search-case", self.ws_case, cx)
+                            .icon(IconName::CaseSensitive)
+                            .tooltip("Case sensitive")
+                            .on_click(cx.listener(|view, on: &bool, window, cx| {
+                                view.ws_case = *on;
+                                view.reload_messages(window, cx);
+                            })),
+                    )
+                    .child(
+                        widgets::toggle("ws-rhai", rhai_on, cx)
+                            .label("Rhai")
+                            .tooltip("Edit the Rhai filter kaged runs over each message")
+                            .on_click(cx.listener(|view, _: &bool, window, cx| {
+                                view.ws_rhai.update(cx, |r, cx| r.open(window, cx))
+                            })),
+                    )
                     .child(div().flex_1())
                     .child(widgets::label(count, cx)),
             )
@@ -2332,18 +2796,47 @@ impl ProxyView {
                         resizable_panel()
                             .size(px(200.))
                             .size_range(px(80.)..px(900.))
-                            .child(if self.ws_rows.is_empty() {
-                                widgets::empty(
-                                    "No WebSockets yet",
-                                    "WebSocket handshakes recorded by any tool appear here.",
-                                    cx,
-                                )
-                                .into_any_element()
-                            } else {
-                                grid::table(&self.ws_table, cx)
-                                    .accessibility_label("WebSockets history")
-                                    .into_any_element()
-                            }),
+                            .child(
+                                v_flex()
+                                    .size_full()
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .px_3()
+                                            .py_1()
+                                            .gap_2()
+                                            .child(div().w(px(280.)).child(widgets::input(
+                                                &self.ws_socket_filter,
+                                                "Filter sockets (URL)",
+                                                cx,
+                                            )))
+                                            .child(
+                                                Checkbox::new("ws-live-only")
+                                                    .label("Live only")
+                                                    .checked(self.ws_live_only)
+                                                    .on_click(cx.listener(
+                                                        |view, on: &bool, _, cx| {
+                                                            view.ws_live_only = *on;
+                                                            view.rebuild_ws(cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(div().flex_1().min_h_0().child(
+                                        if self.ws_rows.is_empty() {
+                                            widgets::empty(
+                                                "No WebSockets yet",
+                                                "WebSocket handshakes recorded by any tool appear here.",
+                                                cx,
+                                            )
+                                            .into_any_element()
+                                        } else {
+                                            grid::table(&self.ws_table, cx)
+                                                .accessibility_label("WebSockets history")
+                                                .into_any_element()
+                                        },
+                                    )),
+                            ),
                     )
                     .child(
                         resizable_panel().child(
@@ -2361,231 +2854,7 @@ impl ProxyView {
                     ),
             ),
         )
-    }
-
-    // MARK: Match and replace
-
-    fn refresh_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.rules_task = Some(shared::request(
-            window,
-            cx,
-            false,
-            "rewrite.ls",
-            json!({}),
-            |view: &mut Self, result: Result<Items<Rule>, String>, _, _| {
-                view.rules_task = None;
-                match result {
-                    Ok(list) => view.rules = list.items,
-                    Err(e) => view.rules_error = Some(e),
-                }
-            },
-        ));
-    }
-
-    fn rule_call(
-        &mut self,
-        f: &'static str,
-        args: Value,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.rules_error = None;
-        self.rules_task = Some(shared::request(
-            window,
-            cx,
-            true,
-            f,
-            args,
-            move |view: &mut Self, result: Result<Value, String>, window, cx| {
-                view.rules_task = None;
-                match result {
-                    Ok(_) => {
-                        if f == "rewrite.add" {
-                            for input in [&view.rule_name, &view.rule_match, &view.rule_replace] {
-                                fill(input, "", window, cx);
-                            }
-                        }
-                        view.refresh_rules(window, cx);
-                    }
-                    Err(e) => view.rules_error = Some(e),
-                }
-            },
-        ));
-        cx.notify();
-    }
-
-    fn add_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
-        let pattern = value(&self.rule_match);
-        if pattern.is_empty() {
-            self.rules_error = Some("Enter a regex to match.".into());
-            cx.notify();
-            return;
-        }
-        let target = match TARGETS[self.rule_target] {
-            "header" => {
-                let name = value(&self.rule_header);
-                if name.is_empty() {
-                    self.rules_error = Some("Enter the header name.".into());
-                    cx.notify();
-                    return;
-                }
-                format!("header:{name}")
-            }
-            other => other.to_owned(),
-        };
-        let mut name = value(&self.rule_name);
-        if name.is_empty() {
-            name = format!("{} {pattern}", PHASES[self.rule_phase]);
-        }
-        let args = json!({
-            "name": name,
-            "phase": PHASES[self.rule_phase],
-            "replace": pattern,
-            "with": value(&self.rule_replace),
-            "in": target,
-        });
-        self.rule_call("rewrite.add", args, window, cx);
-    }
-
-    fn match_replace(&self, cx: &Context<Self>) -> Div {
-        let t = cx.theme();
-        let m = widgets::metrics(cx);
-        let busy = self.rules_task.is_some();
-        let head = |label: &'static str, w: Option<f32>| {
-            div()
-                .when_some(w, |d, w| d.w(px(w)).flex_none())
-                .when(w.is_none(), |d| d.flex_1().min_w_0())
-                .truncate()
-                .child(label)
-        };
-        let rows = self.rules.iter().enumerate().map(|(i, rule)| {
-            let id = id_text(&rule.id);
-            let rm_id = id.clone();
-            let enabled = rule.enabled;
-            h_flex()
-                .h(m.row)
-                .px_3()
-                .gap_3()
-                .when(i % 2 == 1, |el| el.bg(t.table_even))
-                .child(
-                    div().w(px(64.)).flex_none().child(
-                        Checkbox::new(("rule-enabled", i))
-                            .checked(enabled)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |view, on: &bool, window, cx| {
-                                view.rule_call(
-                                    "rewrite.set",
-                                    json!({"id": id, "enabled": *on}),
-                                    window,
-                                    cx,
-                                )
-                            })),
-                    ),
-                )
-                .child(
-                    div()
-                        .w(px(160.))
-                        .flex_none()
-                        .truncate()
-                        .child(rule.name.clone()),
-                )
-                .child(div().w(px(80.)).flex_none().child(rule.phase.clone()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(t.mono_font_family.clone())
-                        .child(compact(&rule.matchers)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(t.mono_font_family.clone())
-                        .child(compact(&rule.actions)),
-                )
-                .child(
-                    widgets::button(("rule-rm", i), "Remove", cx)
-                        .ghost()
-                        .disabled(busy)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.rule_call("rewrite.rm", json!({"id": rm_id}), window, cx)
-                        })),
-                )
-        });
-        v_flex()
-            .size_full()
-            .child(
-                widgets::toolbar(cx)
-                    .flex_wrap()
-                    .py_1()
-                    .child(div().w(px(140.)).child(widgets::input(&self.rule_name, "Rule name", cx)))
-                    .child(widgets::choice(
-                        "rule-phase",
-                        PHASES,
-                        self.rule_phase,
-                        cx,
-                        |view: &mut Self, i, _, cx| {
-                            view.rule_phase = i;
-                            cx.notify();
-                        },
-                    ))
-                    .child(widgets::label("in", cx))
-                    .child(widgets::choice(
-                        "rule-target",
-                        TARGETS,
-                        self.rule_target,
-                        cx,
-                        |view: &mut Self, i, _, cx| {
-                            view.rule_target = i;
-                            cx.notify();
-                        },
-                    ))
-                    .when(TARGETS[self.rule_target] == "header", |el| {
-                        el.child(div().w(px(130.)).child(widgets::input(&self.rule_header, "Header name", cx)))
-                    })
-                    .child(div().flex_1().min_w(px(140.)).child(widgets::input(&self.rule_match, "Match regex", cx)))
-                    .child(div().flex_1().min_w(px(140.)).child(widgets::input(&self.rule_replace, "Replacement", cx)))
-                    .child(
-                        widgets::button("rule-add", "Add", cx)
-                            .primary()
-                            .disabled(busy)
-                            .on_click(cx.listener(|view, _, window, cx| view.add_rule(window, cx))),
-                    ),
-            )
-            .when_some(self.rules_error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .h(m.row)
-                    .px_3()
-                    .gap_3()
-                    .bg(t.table_head)
-                    .child(head("Enabled", Some(64.)))
-                    .child(head("Name", Some(160.)))
-                    .child(head("Phase", Some(80.)))
-                    .child(head("Match", None))
-                    .child(head("Actions", None))
-                    .child(div().w(px(70.)).flex_none()),
-            )
-            .child(
-                v_flex()
-                    .id("rules")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .when(self.rules.is_empty(), |el| {
-                        el.child(widgets::empty(
-                            "No match and replace rules",
-                            "Rules rewrite proxied requests and responses live, for example to strip a security header.",
-                            cx,
-                        ))
-                    })
-                    .children(rows),
-            )
+        .child(self.ws_rhai.clone())
     }
 }
 
@@ -2641,6 +2910,24 @@ pub(super) fn rhai_notes<V>(
     notes
 }
 
+/// The `ws.messages` regex of a search: the pattern, or the escaped text, case-insensitive
+/// unless `case`; `None` for an empty search.
+fn search_regex(query: &str, regex: bool, case: bool) -> Option<String> {
+    if query.is_empty() {
+        return None;
+    }
+    let pattern = if regex {
+        query.to_owned()
+    } else {
+        regex::escape(query)
+    };
+    Some(if case {
+        pattern
+    } else {
+        format!("(?i){pattern}")
+    })
+}
+
 /// Text of `history.show` without its untrusted-data fence lines.
 fn strip_fences(text: &str) -> String {
     text.lines()
@@ -2675,7 +2962,8 @@ impl Render for ProxyView {
             INTERCEPT => self.intercept(cx),
             HISTORY => self.history(cx),
             WEBSOCKETS => self.websockets(cx),
-            _ => self.match_replace(cx),
+            MATCH_REPLACE => div().size_full().child(self.match_replace.clone()),
+            _ => div().size_full().child(self.hooks.clone()),
         };
         let held = self.held.len();
         widgets::island(cx)
@@ -2691,14 +2979,7 @@ impl Render for ProxyView {
                         self.tab,
                         true,
                         cx,
-                        |view: &mut Self, i, window, cx| {
-                            view.tab = i;
-                            if i == WEBSOCKETS {
-                                view.rebuild_ws(cx);
-                                view.refresh_sockets(window, cx);
-                            }
-                            cx.notify();
-                        },
+                        |view: &mut Self, i, window, cx| view.show_tab(i, window, cx),
                     ))
                     .when(held > 0 && self.tab != INTERCEPT, |el| {
                         el.child(widgets::label(format!("{held} held in Intercept"), cx))
@@ -2738,6 +3019,18 @@ mod tests {
         };
         assert_eq!(held_text(&resp), "HTTP/1.1 200\n\nhi");
         assert_eq!(forward_args(&resp, "HTTP/1.1 404\n\nno")["status"], 404);
+        let sized = HeldItem {
+            headers: vec![("Content-Length".into(), "2".into())],
+            ..resp.clone()
+        };
+        let edited = forward_args(&sized, "HTTP/1.1 200\nContent-Length: 2\n\nhello");
+        assert_eq!(edited["headers"][0], json!(["Content-Length", "5"]));
+        let same = forward_args(&sized, "HTTP/1.1 200\nContent-Length: 9\n\nhi");
+        assert_eq!(
+            same["headers"][0],
+            json!(["Content-Length", "9"]),
+            "an unedited body keeps the length as typed"
+        );
         assert_eq!(
             strip_fences("<<<kage:untrusted req 1>>>\nGET /\n<<<end>>>"),
             "GET /"
@@ -2780,9 +3073,29 @@ mod tests {
             InterceptPrefs {
                 filter: String::new(),
                 sources: vec![String::new()],
-                ..p
+                ..p.clone()
             }
         );
+        assert!(args.get("response_rules").is_none() && args.get("ws_rules").is_none());
+        let custom = InterceptPrefs {
+            response_rules: Some(InterceptRules {
+                hosts: vec!["b.test".into()],
+                ..InterceptRules::default()
+            }),
+            ..p
+        };
+        let args = icpt_args(&custom, &sources);
+        assert_eq!(
+            args["response_rules"],
+            json!({"scope": "all", "host": ["b.test"]})
+        );
+        assert!(args.get("ws_rules").is_none());
+        let mut adopted = InterceptPrefs::default();
+        adopt_settings(&mut adopted, &args);
+        assert_eq!(adopted.response_rules, custom.response_rules);
+        assert_eq!(adopted.ws_rules, None);
+        assert_eq!(adopted.skip_hosts, ["*.google.com"]);
+        assert!(rules_summary(&custom).ends_with(" · responses: custom"));
     }
 
     #[test]
@@ -2800,6 +3113,20 @@ mod tests {
             ..InterceptPrefs::default()
         };
         assert_eq!(rules_summary(&p), "Rules: in-scope · skip 2 hosts · Rhai");
+    }
+
+    #[test]
+    fn websocket_search_regex() {
+        assert_eq!(search_regex("", false, false), None);
+        assert_eq!(
+            search_regex("a.b", false, false).as_deref(),
+            Some("(?i)a\\.b")
+        );
+        assert_eq!(search_regex("a.b", false, true).as_deref(), Some("a\\.b"));
+        assert_eq!(
+            search_regex("\\d+", true, false).as_deref(),
+            Some("(?i)\\d+")
+        );
     }
 
     #[test]

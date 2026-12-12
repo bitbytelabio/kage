@@ -218,7 +218,11 @@ fn live_rules_hooks_filters_taps_and_sequencer() {
     assert_eq!(matched["meta"]["checked"], 2, "{matched}");
     let out = p.kage(
         "t",
-        &["call", "history.match", r#"{"filter":"f.method ==","ids":[]}"#],
+        &[
+            "call",
+            "history.match",
+            r#"{"filter":"f.method ==","ids":[]}"#,
+        ],
     );
     assert_eq!(out.status.code(), Some(2), "a bad filter is a usage error");
 

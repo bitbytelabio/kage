@@ -12,10 +12,18 @@ pub enum Error {
     Pattern(#[from] PatternError),
     #[error("name cannot be empty")]
     EmptyName,
-    #[error("phase must be request or response")]
+    #[error("phase must be request, response or ws_message")]
     InvalidPhase,
     #[error("status, resp_headers and resp_body_regex are response-phase matchers")]
     ResponseMatcherInRequestPhase,
+    #[error("ws_message rules match methods, host, url_regex, headers, scope and direction only")]
+    WsMatchers,
+    #[error("scope must be in or out")]
+    InvalidScope,
+    #[error("direction applies to ws_message rules only")]
+    DirectionOutsideWs,
+    #[error("direction must be c2s or s2c")]
+    InvalidDirection,
     #[error("methods: invalid method")]
     InvalidMethodMatcher,
     #[error("host: use an exact host name or a suffix glob such as *.example.com")]
@@ -79,6 +87,8 @@ pub enum ActionError {
     RequestPhaseOnly,
     #[error("response-phase action")]
     ResponsePhaseOnly,
+    #[error("only replace_body and set_body apply to ws_message rules")]
+    NotInWsPhase,
     #[error("value must be an HTTP method other than CONNECT")]
     InvalidMethod,
     #[error("value must start with / and be a valid request URI")]

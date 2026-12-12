@@ -95,6 +95,7 @@ impl EventEmitter<ToolEvent> for OrganizerView {}
 impl OrganizerView {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let menu_send = sender(cx);
+        let view_send = sender(cx);
         let view = cx.weak_entity();
         let table = grid::state(
             Grid::new(&[
@@ -139,7 +140,9 @@ impl OrganizerView {
                     menu = menu.item(
                         PopupMenuItem::new(format!("Send to {}", tool.label()))
                             .disabled(x.is_empty())
-                            .on_click(move |_, window, cx| send(tool, handoff.clone(), window, cx)),
+                            .on_click(move |_, window, cx| {
+                                send(ToolEvent::SendTo(tool, handoff.clone()), window, cx)
+                            }),
                     );
                 }
                 let view = view.clone();
@@ -183,8 +186,16 @@ impl OrganizerView {
             status_filter: None,
             table,
             selected: None,
-            request: cx.new(|cx| MessageView::new("Request", Part::Req, false, window, cx)),
-            response: cx.new(|cx| MessageView::new("Response", Part::Resp, false, window, cx)),
+            request: cx.new(|cx| {
+                let mut v = MessageView::new("Request", Part::Req, false, window, cx);
+                v.set_sender(view_send.clone());
+                v
+            }),
+            response: cx.new(|cx| {
+                let mut v = MessageView::new("Response", Part::Resp, false, window, cx);
+                v.set_sender(view_send);
+                v
+            }),
             note: cx.new(|cx| {
                 EditorState::new(window, cx)
                     .line_number(false)

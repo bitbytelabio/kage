@@ -53,23 +53,26 @@ fn is_header(line: &str, name: &str) -> bool {
         .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
 }
 
-/// `text` as an HTTP/1 message with CRLF line ends; `Content-Length` matches the body (bytes,
-/// not counting `§` when `marked`).
-fn wire(text: &str, marked: bool) -> String {
+/// `text` as an HTTP/1 message with CRLF line ends. With `update_length`, `Content-Length`
+/// matches the body (bytes, not counting `§` when `marked`); without, the headers stay as
+/// typed.
+fn wire(text: &str, marked: bool, update_length: bool) -> String {
     let (head, body) = split(text);
     let mut lines: Vec<String> = head_lines(head)
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
         .collect();
-    let mut len = body.len();
-    if marked {
-        len -= body.matches(MARK).count() * MARK.len_utf8();
-    }
-    let at = lines.iter().position(|l| is_header(l, "content-length"));
-    match at {
-        Some(i) => lines[i] = format!("Content-Length: {len}"),
-        None if !body.is_empty() => lines.push(format!("Content-Length: {len}")),
-        None => (),
+    if update_length {
+        let mut len = body.len();
+        if marked {
+            len -= body.matches(MARK).count() * MARK.len_utf8();
+        }
+        let at = lines.iter().position(|l| is_header(l, "content-length"));
+        match at {
+            Some(i) => lines[i] = format!("Content-Length: {len}"),
+            None if !body.is_empty() => lines.push(format!("Content-Length: {len}")),
+            None => (),
+        }
     }
     let mut out = lines.join("\r\n");
     out.push_str("\r\n\r\n");
@@ -77,8 +80,114 @@ fn wire(text: &str, marked: bool) -> String {
     out
 }
 
-pub(super) fn to_wire(text: &str) -> String {
-    wire(text, false)
+/// `text` as an HTTP/1 message with CRLF line ends; `Content-Length` matches the body when
+/// `update_length`, else stays as typed.
+pub(super) fn to_wire_with(text: &str, update_length: bool) -> String {
+    wire(text, false, update_length)
+}
+
+/// What "Copy as" writes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Snippet {
+    Curl,
+    Python,
+    Raw,
+}
+
+impl Snippet {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Snippet::Curl => "cURL",
+            Snippet::Python => "Python requests",
+            Snippet::Raw => "raw HTTP",
+        }
+    }
+
+    /// The `export.snippet` format.
+    pub(super) fn format(self) -> &'static str {
+        match self {
+            Snippet::Curl => "curl",
+            Snippet::Python => "python",
+            Snippet::Raw => "http",
+        }
+    }
+}
+
+/// `s` as one shell word: `'…'`, or `$'…'` with escapes when it holds quotes, backslashes or
+/// control characters.
+fn shell_quote(s: &str) -> String {
+    if !s.chars().any(|c| c == '\'' || c == '\\' || c.is_control()) {
+        return format!("'{s}'");
+    }
+    let mut out = String::with_capacity(s.len() + 3);
+    out.push_str("$'");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() && (c as u32) < 0x100 => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// The editable request `text`, sent to `url`, as a cURL command, a Python script or the
+/// raw wire form.
+pub(super) fn snippet(text: &str, url: &str, kind: Snippet) -> String {
+    if kind == Snippet::Raw {
+        return to_wire_with(text, true);
+    }
+    let parsed = parse(text);
+    let method = parsed.start.split_whitespace().next().unwrap_or("GET");
+    // A Host that names the URL's authority is implied; another one (a virtual host on an IP
+    // target) is kept.
+    let authority = origin(url).split_once("://").map_or("", |(_, a)| a);
+    let headers = parsed.headers.iter().filter(|(k, v)| {
+        !k.eq_ignore_ascii_case("content-length")
+            && !(k.eq_ignore_ascii_case("host") && v.eq_ignore_ascii_case(authority))
+    });
+    let json = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    match kind {
+        Snippet::Curl => {
+            let mut out = format!("curl -i -s -k -X {}", shell_quote(method));
+            for (k, v) in headers {
+                out.push_str(&format!(" -H {}", shell_quote(&format!("{k}: {v}"))));
+            }
+            if !parsed.body.is_empty() {
+                out.push_str(&format!(" --data-binary {}", shell_quote(&parsed.body)));
+            }
+            out.push(' ');
+            out.push_str(&shell_quote(url));
+            out
+        }
+        _ => {
+            let mut out = String::from("import requests\n\nheaders = {\n");
+            for (k, v) in headers {
+                out.push_str(&format!("    {}: {},\n", json(k), json(v)));
+            }
+            out.push_str("}\n");
+            let data = if parsed.body.is_empty() {
+                String::new()
+            } else {
+                out.push_str(&format!("data = {}\n", json(&parsed.body)));
+                ", data=data".to_owned()
+            };
+            out.push_str(&format!(
+                "\nresponse = requests.request({}, {}, headers=headers{data}, verify=False)\n\
+                 print(response.status_code)\nprint(response.text)\n",
+                json(method),
+                json(url)
+            ));
+            out
+        }
+    }
 }
 
 /// `scheme://host[:port]` of an absolute URL.
@@ -139,8 +248,11 @@ pub(super) fn markers(text: &str) -> Result<(String, Vec<String>), String> {
 }
 
 /// The wire form of a `§`-marked request: clean text and marker texts (see [`markers`]).
-pub(super) fn intruder_request(text: &str) -> Result<(String, Vec<String>), String> {
-    markers(&wire(text, true))
+pub(super) fn intruder_request(
+    text: &str,
+    update_length: bool,
+) -> Result<(String, Vec<String>), String> {
+    markers(&wire(text, true, update_length))
 }
 
 /// Marks every non-empty value of `k=v` pairs separated by `sep`.
@@ -263,15 +375,15 @@ mod tests {
         assert_eq!(p.body, "hello");
         assert_eq!(parse("GET / HTTP/1.1\r\nA: 1\r\n\r\nx\n\ny").body, "x\n\ny");
         assert_eq!(
-            to_wire("POST /a HTTP/1.1\nHost: x\n\nhello"),
+            to_wire_with("POST /a HTTP/1.1\nHost: x\n\nhello", true),
             "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello"
         );
         assert_eq!(
-            to_wire("POST /a HTTP/1.1\ncontent-length: 99\n\nhello"),
+            to_wire_with("POST /a HTTP/1.1\ncontent-length: 99\n\nhello", true),
             "POST /a HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello"
         );
         assert_eq!(
-            to_wire("GET / HTTP/1.1\nHost: x"),
+            to_wire_with("GET / HTTP/1.1\nHost: x", true),
             "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
         );
         assert_eq!(origin("https://a.test:8443/x?y"), "https://a.test:8443");
@@ -295,9 +407,70 @@ mod tests {
         assert!(err.contains("also appears earlier"), "{err}");
         assert_eq!(markers("a§b").unwrap_err(), "Unbalanced § markers");
         assert_eq!(markers("a§§b").unwrap_err(), "Empty § marker");
-        let (wire, marks) = intruder_request("POST / HTTP/1.1\n\nx=§ab§").unwrap();
+        let (wire, marks) = intruder_request("POST / HTTP/1.1\n\nx=§ab§", true).unwrap();
         assert_eq!(wire, "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nx=ab");
         assert_eq!(marks, ["ab"]);
+        let (wire, _) = intruder_request("POST / HTTP/1.1\n\nx=§ab§", false).unwrap();
+        assert_eq!(wire, "POST / HTTP/1.1\r\n\r\nx=ab");
+    }
+
+    #[test]
+    fn length_can_stay_as_typed() {
+        assert_eq!(
+            to_wire_with("POST / HTTP/1.1\ncontent-length: 99\n\nhello", false),
+            "POST / HTTP/1.1\r\ncontent-length: 99\r\n\r\nhello"
+        );
+        assert_eq!(
+            to_wire_with("POST / HTTP/1.1\n\nabc", false),
+            "POST / HTTP/1.1\r\n\r\nabc"
+        );
+    }
+
+    #[test]
+    fn snippets() {
+        let text = "POST /p?q=1 HTTP/1.1\nHost: a.test\nX-A: it's\nContent-Length: 3\n\na\r\nb";
+        assert_eq!(
+            snippet(text, "https://a.test/p?q=1", Snippet::Curl),
+            "curl -i -s -k -X 'POST' -H $'X-A: it\\'s' --data-binary $'a\\r\\nb' \
+             'https://a.test/p?q=1'"
+        );
+        let python = snippet(text, "https://a.test/p?q=1", Snippet::Python);
+        assert!(
+            python.contains("headers = {\n    \"X-A\": \"it's\",\n}\n"),
+            "{python}"
+        );
+        assert!(python.contains("data = \"a\\r\\nb\"\n"), "{python}");
+        assert!(
+            python.contains(
+                "requests.request(\"POST\", \"https://a.test/p?q=1\", headers=headers, data=data"
+            ),
+            "{python}"
+        );
+        assert!(
+            !python.contains("Host"),
+            "Host and Content-Length are left out"
+        );
+        assert_eq!(
+            snippet(
+                "GET / HTTP/1.1\nHost: a.test",
+                "http://a.test/",
+                Snippet::Raw
+            ),
+            "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n"
+        );
+        assert_eq!(
+            snippet("GET / HTTP/1.1", "http://a.test/", Snippet::Curl),
+            "curl -i -s -k -X 'GET' 'http://a.test/'"
+        );
+        assert_eq!(
+            snippet(
+                "GET / HTTP/1.1\nHost: vhost.test",
+                "http://10.0.0.1/",
+                Snippet::Curl
+            ),
+            "curl -i -s -k -X 'GET' -H 'Host: vhost.test' 'http://10.0.0.1/'",
+            "a virtual host differing from the URL is kept"
+        );
     }
 
     #[test]

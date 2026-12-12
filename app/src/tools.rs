@@ -1,4 +1,5 @@
-//! The tool views and their routing (initial loads, resets, daemon events, "Send to").
+//! The tool views and their routing (initial loads, resets, daemon events, "Send to"), for
+//! the main window and for tools opened in windows of their own.
 
 use gpui::{prelude::*, *};
 
@@ -23,6 +24,238 @@ use super::{
     traffic::Traffic,
 };
 
+/// Tools that open in a window of their own. Dashboard and Target are drawn by `Desktop`;
+/// Identity's panels subscribe one by one.
+pub(super) const DETACHABLE: [Tool; 11] = [
+    Tool::Proxy,
+    Tool::Browser,
+    Tool::Intruder,
+    Tool::Repeater,
+    Tool::Collaborator,
+    Tool::Sequencer,
+    Tool::Decoder,
+    Tool::Comparer,
+    Tool::Logger,
+    Tool::Organizer,
+    Tool::Discover,
+];
+
+/// One tool view, whichever tool it is.
+#[derive(Clone)]
+pub(super) enum ToolEntity {
+    SiteMap(Entity<SiteMapView>),
+    Proxy(Entity<ProxyView>),
+    Browser(Entity<BrowserView>),
+    Identity(Entity<IdentityView>),
+    Intruder(Entity<IntruderView>),
+    Repeater(Entity<RepeaterView>),
+    Collaborator(Entity<CollaboratorView>),
+    Sequencer(Entity<SequencerView>),
+    Decoder(Entity<DecoderView>),
+    Comparer(Entity<ComparerView>),
+    Logger(Entity<LoggerView>),
+    Organizer(Entity<OrganizerView>),
+    Discover(Entity<DiscoverView>),
+}
+
+fn listen<V: EventEmitter<ToolEvent>>(
+    view: &Entity<V>,
+    window: &mut Window,
+    cx: &mut Context<Desktop>,
+) -> Subscription {
+    cx.subscribe_in(view, window, |app, _, event: &ToolEvent, window, cx| {
+        app.tool_event(event, window, cx)
+    })
+}
+
+impl ToolEntity {
+    /// A new view of `tool` in `window`; `None` for Dashboard and Target.
+    pub(super) fn new(
+        tool: Tool,
+        traffic: &Entity<Traffic>,
+        prefs: &Preferences,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Self> {
+        Some(match tool {
+            Tool::Dashboard | Tool::Target => return None,
+            Tool::Proxy => Self::Proxy(cx.new(|cx| {
+                ProxyView::new(
+                    traffic.clone(),
+                    prefs.default_browser.clone(),
+                    prefs.intercept.clone(),
+                    prefs.history_filter.clone(),
+                    window,
+                    cx,
+                )
+            })),
+            Tool::Browser => Self::Browser(
+                cx.new(|cx| BrowserView::new(prefs.default_browser.clone(), window, cx)),
+            ),
+            Tool::Identity => Self::Identity(cx.new(|cx| IdentityView::new(window, cx))),
+            Tool::Intruder => Self::Intruder(cx.new(|cx| IntruderView::new(window, cx))),
+            Tool::Repeater => Self::Repeater(cx.new(|cx| RepeaterView::new(window, cx))),
+            Tool::Collaborator => {
+                Self::Collaborator(cx.new(|cx| CollaboratorView::new(window, cx)))
+            }
+            Tool::Sequencer => Self::Sequencer(cx.new(|cx| SequencerView::new(window, cx))),
+            Tool::Decoder => Self::Decoder(cx.new(|cx| DecoderView::new(window, cx))),
+            Tool::Comparer => Self::Comparer(cx.new(|cx| ComparerView::new(window, cx))),
+            Tool::Logger => Self::Logger(cx.new(|cx| LoggerView::new(traffic.clone(), window, cx))),
+            Tool::Organizer => Self::Organizer(cx.new(|cx| OrganizerView::new(window, cx))),
+            Tool::Discover => Self::Discover(cx.new(|cx| DiscoverView::new(window, cx))),
+        })
+    }
+
+    pub(super) fn any_view(&self) -> AnyView {
+        match self {
+            Self::SiteMap(v) => v.clone().into(),
+            Self::Proxy(v) => v.clone().into(),
+            Self::Browser(v) => v.clone().into(),
+            Self::Identity(v) => v.clone().into(),
+            Self::Intruder(v) => v.clone().into(),
+            Self::Repeater(v) => v.clone().into(),
+            Self::Collaborator(v) => v.clone().into(),
+            Self::Sequencer(v) => v.clone().into(),
+            Self::Decoder(v) => v.clone().into(),
+            Self::Comparer(v) => v.clone().into(),
+            Self::Logger(v) => v.clone().into(),
+            Self::Organizer(v) => v.clone().into(),
+            Self::Discover(v) => v.clone().into(),
+        }
+    }
+
+    /// Routes the view's `ToolEvent`s (and Identity's panels') to `Desktop` in `window`.
+    pub(super) fn subscribe(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> Vec<Subscription> {
+        match self {
+            Self::SiteMap(v) => vec![listen(v, window, cx)],
+            Self::Proxy(v) => vec![listen(v, window, cx)],
+            Self::Browser(v) => vec![listen(v, window, cx)],
+            Self::Identity(v) => {
+                // `ToolEvent` is not `Clone`: the Identity panels' events reach `Desktop`
+                // directly.
+                let identity = v.read(cx);
+                let (personas, recorder, accounts, secrets, mail, authz) = (
+                    identity.personas.clone(),
+                    identity.recorder.clone(),
+                    identity.accounts.clone(),
+                    identity.secrets.clone(),
+                    identity.mail.clone(),
+                    identity.authz.clone(),
+                );
+                vec![
+                    listen(v, window, cx),
+                    listen(&personas, window, cx),
+                    listen(&recorder, window, cx),
+                    listen(&accounts, window, cx),
+                    listen(&secrets, window, cx),
+                    listen(&mail, window, cx),
+                    listen(&authz, window, cx),
+                ]
+            }
+            Self::Intruder(v) => vec![listen(v, window, cx)],
+            Self::Repeater(v) => vec![listen(v, window, cx)],
+            Self::Collaborator(v) => vec![listen(v, window, cx)],
+            Self::Sequencer(v) => vec![listen(v, window, cx)],
+            Self::Decoder(v) => vec![listen(v, window, cx)],
+            Self::Comparer(v) => vec![listen(v, window, cx)],
+            Self::Logger(v) => vec![listen(v, window, cx)],
+            Self::Organizer(v) => vec![listen(v, window, cx)],
+            Self::Discover(v) => vec![listen(v, window, cx)],
+        }
+    }
+
+    /// Initial loads once the daemon answers.
+    pub(super) fn ready(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::SiteMap(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Proxy(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Browser(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Identity(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Collaborator(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Organizer(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            _ => (),
+        }
+    }
+
+    /// Forgets the previous project's data.
+    pub(super) fn reset(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::SiteMap(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Proxy(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Browser(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Identity(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Intruder(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Repeater(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Collaborator(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Sequencer(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Decoder(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Comparer(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Logger(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Organizer(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Discover(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+        }
+    }
+
+    /// A daemon event (`Watch`).
+    pub(super) fn event(&self, kind: &str, window: &mut Window, cx: &mut App) {
+        match (self, kind) {
+            (Self::Proxy(v), "held") => v.update(cx, |v, cx| v.intercept_changed(window, cx)),
+            (Self::Proxy(v), "tap") => v.update(cx, |v, cx| v.taps_changed(window, cx)),
+            (Self::Proxy(v), "browser") => v.update(cx, |v, cx| v.profiles_changed(window, cx)),
+            (Self::Collaborator(v), "oast") => v.update(cx, |v, cx| v.changed(window, cx)),
+            (Self::Browser(v), "browser") => v.update(cx, |v, cx| v.changed(window, cx)),
+            (
+                Self::Identity(v),
+                "browser" | "browser-record" | "vault-reveal" | "passkey" | "mail",
+            ) => v.update(cx, |v, cx| v.event(kind, window, cx)),
+            _ => (),
+        }
+    }
+
+    /// The job list changed (progress, state).
+    pub(super) fn jobs(&self, jobs: &[Job], window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Intruder(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
+            Self::Sequencer(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
+            Self::Discover(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
+            Self::Identity(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
+            _ => (),
+        }
+    }
+
+    /// The project scope changed (Proxy's in-scope history filter).
+    pub(super) fn scope(&self, scope: &ScopeInfo, cx: &mut App) {
+        if let Self::Proxy(v) = self {
+            v.update(cx, |v, cx| v.set_scope(scope, cx));
+        }
+    }
+
+    /// The default browser profile changed (Intercept's Hold menu marks it).
+    pub(super) fn default_browser(&self, name: &str, cx: &mut App) {
+        if let Self::Proxy(v) = self {
+            v.update(cx, |v, cx| v.set_default_browser(name, cx));
+        }
+    }
+
+    /// "Send to …" this tool.
+    pub(super) fn deliver(&self, handoff: Handoff, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Repeater(v) => v.update(cx, |v, cx| v.open(handoff, window, cx)),
+            Self::Intruder(v) => v.update(cx, |v, cx| v.open(handoff, window, cx)),
+            Self::Comparer(v) => v.update(cx, |v, cx| v.add(handoff, window, cx)),
+            Self::Organizer(v) => v.update(cx, |v, cx| v.add(handoff, window, cx)),
+            Self::Sequencer(v) => v.update(cx, |v, cx| v.add(handoff, window, cx)),
+            Self::Decoder(v) => v.update(cx, |v, cx| v.add(handoff, window, cx)),
+            _ => (),
+        }
+    }
+}
+
 pub(super) struct Views {
     pub sitemap: Entity<SiteMapView>,
     proxy: Entity<ProxyView>,
@@ -37,16 +270,6 @@ pub(super) struct Views {
     logger: Entity<LoggerView>,
     organizer: Entity<OrganizerView>,
     discover: Entity<DiscoverView>,
-}
-
-fn listen<V: EventEmitter<ToolEvent>>(
-    view: &Entity<V>,
-    window: &mut Window,
-    cx: &mut Context<Desktop>,
-) -> Subscription {
-    cx.subscribe_in(view, window, |app, _, event: &ToolEvent, window, cx| {
-        app.tool_event(event, window, cx)
-    })
 }
 
 impl Views {
@@ -80,84 +303,69 @@ impl Views {
             organizer: cx.new(|cx| OrganizerView::new(window, cx)),
             discover: cx.new(|cx| DiscoverView::new(window, cx)),
         };
-        // `ToolEvent` is not `Clone`: the Identity panels' events reach `Desktop` directly.
-        let identity = views.identity.read(cx);
-        let (personas, recorder, accounts, secrets, mail, authz) = (
-            identity.personas.clone(),
-            identity.recorder.clone(),
-            identity.accounts.clone(),
-            identity.secrets.clone(),
-            identity.mail.clone(),
-            identity.authz.clone(),
-        );
-        let subscriptions = vec![
-            listen(&views.sitemap, window, cx),
-            listen(&views.proxy, window, cx),
-            listen(&views.browser, window, cx),
-            listen(&views.identity, window, cx),
-            listen(&personas, window, cx),
-            listen(&recorder, window, cx),
-            listen(&accounts, window, cx),
-            listen(&secrets, window, cx),
-            listen(&mail, window, cx),
-            listen(&authz, window, cx),
-            listen(&views.intruder, window, cx),
-            listen(&views.repeater, window, cx),
-            listen(&views.collaborator, window, cx),
-            listen(&views.sequencer, window, cx),
-            listen(&views.decoder, window, cx),
-            listen(&views.comparer, window, cx),
-            listen(&views.logger, window, cx),
-            listen(&views.organizer, window, cx),
-            listen(&views.discover, window, cx),
-        ];
+        let subscriptions = views
+            .entities()
+            .iter()
+            .flat_map(|e| e.subscribe(window, cx))
+            .collect();
         (views, subscriptions)
+    }
+
+    /// Every tool view, for routing.
+    fn entities(&self) -> [ToolEntity; 13] {
+        [
+            ToolEntity::SiteMap(self.sitemap.clone()),
+            ToolEntity::Proxy(self.proxy.clone()),
+            ToolEntity::Browser(self.browser.clone()),
+            ToolEntity::Identity(self.identity.clone()),
+            ToolEntity::Intruder(self.intruder.clone()),
+            ToolEntity::Repeater(self.repeater.clone()),
+            ToolEntity::Collaborator(self.collaborator.clone()),
+            ToolEntity::Sequencer(self.sequencer.clone()),
+            ToolEntity::Decoder(self.decoder.clone()),
+            ToolEntity::Comparer(self.comparer.clone()),
+            ToolEntity::Logger(self.logger.clone()),
+            ToolEntity::Organizer(self.organizer.clone()),
+            ToolEntity::Discover(self.discover.clone()),
+        ]
+    }
+
+    /// The main window's view of `tool`.
+    fn entity(&self, tool: Tool) -> Option<ToolEntity> {
+        Some(match tool {
+            Tool::Dashboard | Tool::Target => return None,
+            Tool::Proxy => ToolEntity::Proxy(self.proxy.clone()),
+            Tool::Browser => ToolEntity::Browser(self.browser.clone()),
+            Tool::Identity => ToolEntity::Identity(self.identity.clone()),
+            Tool::Intruder => ToolEntity::Intruder(self.intruder.clone()),
+            Tool::Repeater => ToolEntity::Repeater(self.repeater.clone()),
+            Tool::Collaborator => ToolEntity::Collaborator(self.collaborator.clone()),
+            Tool::Sequencer => ToolEntity::Sequencer(self.sequencer.clone()),
+            Tool::Decoder => ToolEntity::Decoder(self.decoder.clone()),
+            Tool::Comparer => ToolEntity::Comparer(self.comparer.clone()),
+            Tool::Logger => ToolEntity::Logger(self.logger.clone()),
+            Tool::Organizer => ToolEntity::Organizer(self.organizer.clone()),
+            Tool::Discover => ToolEntity::Discover(self.discover.clone()),
+        })
     }
 
     /// The tool's view; `None` for Dashboard and Target, which `Desktop` draws.
     pub(super) fn view(&self, tool: Tool) -> Option<AnyElement> {
-        Some(match tool {
-            Tool::Dashboard | Tool::Target => return None,
-            Tool::Proxy => self.proxy.clone().into_any_element(),
-            Tool::Browser => self.browser.clone().into_any_element(),
-            Tool::Identity => self.identity.clone().into_any_element(),
-            Tool::Intruder => self.intruder.clone().into_any_element(),
-            Tool::Repeater => self.repeater.clone().into_any_element(),
-            Tool::Collaborator => self.collaborator.clone().into_any_element(),
-            Tool::Sequencer => self.sequencer.clone().into_any_element(),
-            Tool::Decoder => self.decoder.clone().into_any_element(),
-            Tool::Comparer => self.comparer.clone().into_any_element(),
-            Tool::Logger => self.logger.clone().into_any_element(),
-            Tool::Organizer => self.organizer.clone().into_any_element(),
-            Tool::Discover => self.discover.clone().into_any_element(),
-        })
+        self.entity(tool).map(|e| e.any_view().into_any_element())
     }
 
     /// Initial loads once the daemon answers.
     pub(super) fn ready(&self, window: &mut Window, cx: &mut App) {
-        self.sitemap.update(cx, |v, cx| v.ready(window, cx));
-        self.proxy.update(cx, |v, cx| v.ready(window, cx));
-        self.browser.update(cx, |v, cx| v.ready(window, cx));
-        self.identity.update(cx, |v, cx| v.ready(window, cx));
-        self.collaborator.update(cx, |v, cx| v.ready(window, cx));
-        self.organizer.update(cx, |v, cx| v.ready(window, cx));
+        for e in self.entities() {
+            e.ready(window, cx);
+        }
     }
 
     /// Forgets the previous project's data.
     pub(super) fn reset(&self, window: &mut Window, cx: &mut App) {
-        self.sitemap.update(cx, |v, cx| v.reset(window, cx));
-        self.proxy.update(cx, |v, cx| v.reset(window, cx));
-        self.browser.update(cx, |v, cx| v.reset(window, cx));
-        self.identity.update(cx, |v, cx| v.reset(window, cx));
-        self.intruder.update(cx, |v, cx| v.reset(window, cx));
-        self.repeater.update(cx, |v, cx| v.reset(window, cx));
-        self.collaborator.update(cx, |v, cx| v.reset(window, cx));
-        self.sequencer.update(cx, |v, cx| v.reset(window, cx));
-        self.decoder.update(cx, |v, cx| v.reset(window, cx));
-        self.comparer.update(cx, |v, cx| v.reset(window, cx));
-        self.logger.update(cx, |v, cx| v.reset(window, cx));
-        self.organizer.update(cx, |v, cx| v.reset(window, cx));
-        self.discover.update(cx, |v, cx| v.reset(window, cx));
+        for e in self.entities() {
+            e.reset(window, cx);
+        }
     }
 
     /// "Open browser": starts the default browser profile.
@@ -165,62 +373,60 @@ impl Views {
         self.browser.update(cx, |v, cx| v.open_default(window, cx));
     }
 
-    /// The default browser profile changed (Intercept's Hold menu marks it).
-    pub(super) fn default_browser(&self, name: &str, cx: &mut App) {
-        self.proxy
-            .update(cx, |v, cx| v.set_default_browser(name, cx));
+    pub(super) fn show_intercept(&self, window: &mut Window, cx: &mut App) {
+        self.proxy.update(cx, |v, cx| v.show_intercept(window, cx));
     }
 
-    /// The project scope changed (Proxy's in-scope history filter).
+    pub(super) fn set_intercept(&self, on: bool, window: &mut Window, cx: &mut App) {
+        self.proxy
+            .update(cx, |v, cx| v.set_intercept(on, window, cx));
+    }
+
+    /// Proxy's HTTP history filtered by `text`.
+    pub(super) fn proxy_filter(&self, text: &str, window: &mut Window, cx: &mut App) {
+        self.proxy
+            .update(cx, |v, cx| v.filter_text(text, window, cx));
+    }
+
+    pub(super) fn repeater_tab_names(&self, cx: &App) -> Vec<String> {
+        self.repeater.read(cx).tab_names()
+    }
+
+    pub(super) fn repeater_activate(&self, ix: usize, cx: &mut App) {
+        self.repeater.update(cx, |v, cx| v.activate(ix, cx));
+    }
+
+    /// The default browser profile changed (Intercept's Hold menu marks it).
+    pub(super) fn default_browser(&self, name: &str, cx: &mut App) {
+        for e in self.entities() {
+            e.default_browser(name, cx);
+        }
+    }
+
+    /// The project scope changed.
     pub(super) fn scope(&self, scope: &ScopeInfo, cx: &mut App) {
-        self.proxy.update(cx, |v, cx| v.set_scope(scope, cx));
+        for e in self.entities() {
+            e.scope(scope, cx);
+        }
     }
 
     /// A daemon event (`Watch`).
     pub(super) fn event(&self, kind: &str, window: &mut Window, cx: &mut App) {
-        match kind {
-            "held" => self
-                .proxy
-                .update(cx, |v, cx| v.intercept_changed(window, cx)),
-            "oast" => self.collaborator.update(cx, |v, cx| v.changed(window, cx)),
-            "browser" => {
-                self.browser.update(cx, |v, cx| v.changed(window, cx));
-                self.proxy
-                    .update(cx, |v, cx| v.profiles_changed(window, cx));
-                self.identity.update(cx, |v, cx| v.event(kind, window, cx));
-            }
-            "browser-record" | "vault-reveal" | "passkey" | "mail" => {
-                self.identity.update(cx, |v, cx| v.event(kind, window, cx))
-            }
-            _ => (),
+        for e in self.entities() {
+            e.event(kind, window, cx);
         }
     }
 
     /// The job list changed (progress, state).
     pub(super) fn jobs(&self, jobs: &[Job], window: &mut Window, cx: &mut App) {
-        self.intruder.update(cx, |v, cx| v.jobs(jobs, window, cx));
-        self.sequencer.update(cx, |v, cx| v.jobs(jobs, window, cx));
-        self.discover.update(cx, |v, cx| v.jobs(jobs, window, cx));
-        self.identity.update(cx, |v, cx| v.jobs(jobs, window, cx));
+        for e in self.entities() {
+            e.jobs(jobs, window, cx);
+        }
     }
 
     pub(super) fn deliver(&self, tool: Tool, handoff: Handoff, window: &mut Window, cx: &mut App) {
-        match tool {
-            Tool::Repeater => self
-                .repeater
-                .update(cx, |v, cx| v.open(handoff, window, cx)),
-            Tool::Intruder => self
-                .intruder
-                .update(cx, |v, cx| v.open(handoff, window, cx)),
-            Tool::Comparer => self.comparer.update(cx, |v, cx| v.add(handoff, window, cx)),
-            Tool::Organizer => self
-                .organizer
-                .update(cx, |v, cx| v.add(handoff, window, cx)),
-            Tool::Sequencer => self
-                .sequencer
-                .update(cx, |v, cx| v.add(handoff, window, cx)),
-            Tool::Decoder => self.decoder.update(cx, |v, cx| v.add(handoff, window, cx)),
-            _ => (),
+        if let Some(e) = self.entity(tool) {
+            e.deliver(handoff, window, cx);
         }
     }
 }

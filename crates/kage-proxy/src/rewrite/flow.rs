@@ -24,7 +24,7 @@ use tracing::{error, warn};
 
 use crate::capture::stream::StreamState;
 use crate::error::{RecordError, RecordStep, Result};
-use crate::intercept::TagMap;
+use crate::intercept::{InterceptPhase, TagMap, item_url};
 use crate::pace::{Pacer, pace_flow};
 use crate::repeater::{NonceInfo, REPLAY_NONCE_HEADER, consume_replay_nonce};
 use crate::rewrite::hooks::HookSet;
@@ -560,6 +560,14 @@ fn engine_request(r: &FlowRequest) -> rewrite::Request {
     }
 }
 
+/// Whether the URL `url` builds is in the project scope, for the rules' scope matcher; `None`
+/// without an active scope (no include rule), where `url` is not built.
+fn in_scope(t: &Traffic, url: impl FnOnce() -> String) -> Option<bool> {
+    let scope = t.scope.load();
+    let s = scope.as_ref().filter(|s| s.rules.has_includes())?;
+    Some(s.rules.url_in(&url()))
+}
+
 /// Unconditionally strips `X-Kage-Replay-Nonce` from `h` and returns `(nonce, present)`
 /// with non-empty `nonce` only when exactly one value was present.
 pub(crate) fn take_replay_nonce(h: &mut Headers) -> (String, bool) {
@@ -861,6 +869,7 @@ impl Sink {
                         response: input.response.clone(),
                         stream: input.stream,
                         is_binary: input.is_binary,
+                        in_scope: input.in_scope,
                     },
                 ),
                 _ => ApplyResult {
@@ -879,6 +888,7 @@ impl Sink {
                         response: r.response.clone(),
                         stream: input.stream,
                         is_binary: input.is_binary,
+                        in_scope: input.in_scope,
                     },
                     r.tainted.as_ref(),
                 );
@@ -909,6 +919,7 @@ impl Sink {
         set: Option<&rewrite::Set>,
         hooks: Option<&HookSet>,
         req: rewrite::Request,
+        in_scope: Option<bool>,
     ) -> Vec<TraceLine> {
         let host = uri_hostname(&f.request.url).to_owned();
         let res = catch_unwind(AssertUnwindSafe(|| {
@@ -924,6 +935,7 @@ impl Sink {
                             response: rewrite::Response::default(),
                             stream: false,
                             is_binary: Some(&rules_is_binary),
+                            in_scope,
                         },
                     )
                     .lines,
@@ -940,6 +952,7 @@ impl Sink {
                             response: rewrite::Response::default(),
                             stream: false,
                             is_binary: Some(&rules_is_binary),
+                            in_scope,
                         },
                         None,
                     )
@@ -961,21 +974,21 @@ impl Sink {
         }
     }
 
-    /// Runs the `ws_message` tamper hooks on the message just added to `flow`. The engine holds
-    /// its relay lock across `add_message` and this call, so the last message is that one.
+    /// Runs the `ws_message` rewrite rules, then the `ws_message` tamper hooks, on the message
+    /// just added to `flow`. The engine holds its relay lock across `add_message` and this
+    /// call, so the last message is that one.
     fn tamper_ws_message(&self, flow: &Flow) {
         let Some(t) = self.t.upgrade() else {
             return;
         };
-        let Some(hooks) = t.tamper_hooks() else {
+        let set = t.rewrite_rules().filter(|s| !s.is_empty(PHASE_WS_MESSAGE));
+        let hooks = t.tamper_hooks().filter(|h| !h.is_empty(PHASE_WS_MESSAGE));
+        if set.is_none() && hooks.is_none() {
             return;
-        };
+        }
         let Some(ws) = flow.websocket.as_deref() else {
             return;
         };
-        if hooks.is_empty(PHASE_WS_MESSAGE) {
-            return;
-        }
         let (from_client, binary, body) = {
             let guard = ws.messages.lock().unwrap_or_else(|e| e.into_inner());
             // An operator's injected message goes out as written.
@@ -984,23 +997,48 @@ impl Sink {
             };
             (last.from_client, last.msg_type == 2, last.content.clone())
         };
-        let applied = catch_unwind(AssertUnwindSafe(|| {
-            hooks.apply_ws(&engine_request(&flow.request), from_client, binary, &body)
-        }));
-        match applied {
-            Ok(r) if r.changed => {
-                let mut guard = ws.messages.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(last) = guard.last_mut() {
-                    last.content = r.body;
-                    last.dropped = r.dropped;
+        let handshake = engine_request(&flow.request);
+        // Rules: their output (or the message) goes on to the hooks.
+        let ruled = set.and_then(|s| {
+            let scope = in_scope(&t, || item_url(flow, InterceptPhase::Ws));
+            catch_unwind(AssertUnwindSafe(|| {
+                s.apply_ws(&handshake, from_client, binary, &body, scope)
+            }))
+            .unwrap_or_else(|_| {
+                error!(
+                    host = %uri_hostname(&flow.request.url),
+                    class = ERR_CLASS_PANIC,
+                    "[traffic] rewrite rules panicked on a WebSocket message, sent as-is"
+                );
+                None
+            })
+        });
+        let hooked = hooks.and_then(|h| {
+            let input = ruled.as_deref().unwrap_or(&body);
+            match catch_unwind(AssertUnwindSafe(|| {
+                h.apply_ws(&handshake, from_client, binary, input)
+            })) {
+                Ok(r) if r.changed => Some(r),
+                Ok(_) => None,
+                Err(_) => {
+                    error!(
+                        host = %uri_hostname(&flow.request.url),
+                        class = ERR_CLASS_PANIC,
+                        "[traffic] tamper hooks panicked on a WebSocket message, sent as-is"
+                    );
+                    None
                 }
             }
-            Ok(_) => {}
-            Err(_) => error!(
-                host = %uri_hostname(&flow.request.url),
-                class = ERR_CLASS_PANIC,
-                "[traffic] tamper hooks panicked on a WebSocket message, sent as-is"
-            ),
+        });
+        let (content, dropped) = match (hooked, ruled) {
+            (Some(r), _) => (r.body, r.dropped),
+            (None, Some(b)) => (b, false),
+            (None, None) => return,
+        };
+        let mut guard = ws.messages.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = guard.last_mut() {
+            last.content = content;
+            last.dropped = dropped;
         }
     }
 
@@ -1049,6 +1087,7 @@ impl Sink {
             ResponseView::default()
         };
         let mut cur = engine_request(&f.request);
+        let scope = in_scope(t, || f.request.url.to_string());
         if kind != "websocket" {
             let res = self.apply_response(
                 f,
@@ -1063,6 +1102,7 @@ impl Sink {
                     },
                     stream: true,
                     is_binary: Some(&rules_is_binary),
+                    in_scope: scope,
                 },
             );
             lines.extend(res.lines.clone());
@@ -1088,6 +1128,7 @@ impl Sink {
                 set.as_deref(),
                 hooks.as_deref(),
                 cur.clone(),
+                scope,
             ));
         }
         let r = self.apply_response(
@@ -1103,6 +1144,7 @@ impl Sink {
                 },
                 stream: true,
                 is_binary: Some(&rules_is_binary),
+                in_scope: scope,
             },
         );
         lines.extend(r.lines);
@@ -1208,6 +1250,7 @@ impl Addon for Sink {
         }
 
         let host = uri_hostname(&flow.request.url).to_owned();
+        let scope = in_scope(&t, || flow.request.url.to_string());
         let applied = catch_unwind(AssertUnwindSafe(|| {
             let req = engine_request(&flow.request);
             let mut res = match set.as_deref() {
@@ -1218,6 +1261,7 @@ impl Addon for Sink {
                         response: rewrite::Response::default(),
                         stream: false,
                         is_binary: Some(&rules_is_binary),
+                        in_scope: scope,
                     },
                 ),
                 _ => ApplyResult {
@@ -1235,6 +1279,7 @@ impl Addon for Sink {
                         response: rewrite::Response::default(),
                         stream: false,
                         is_binary: Some(&rules_is_binary),
+                        in_scope: scope,
                     },
                     res.tainted.as_ref(),
                 );
@@ -1331,6 +1376,7 @@ impl Addon for Sink {
                 },
                 stream: false,
                 is_binary: Some(&rules_is_binary),
+                in_scope: in_scope(&t, || flow.request.url.to_string()),
             },
         );
         lines.extend(res.lines);

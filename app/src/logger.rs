@@ -13,7 +13,7 @@ use super::{
     field, fill,
     history::table::{Col, HistoryPane, sender},
     proxy::{count_label, rhai_notes},
-    rhai_filter::{RhaiFilterChanged, RhaiFilterEditor},
+    rhai_filter::{self, RhaiFilterChanged, RhaiFilterEditor},
     shared::ToolEvent,
     traffic::{Traffic, contains_ci},
     widgets,
@@ -52,7 +52,8 @@ impl LoggerView {
         let send = sender(cx);
         let pane = cx.new(|cx| HistoryPane::new("logger", traffic, COLS, send, window, cx));
         let search = field("Search URL, method or MIME type…", window, cx);
-        let rhai_filter = cx.new(|cx| RhaiFilterEditor::new(window, cx));
+        let rhai_filter =
+            cx.new(|cx| RhaiFilterEditor::new("Rhai filter", rhai_filter::RHAI_HINT, window, cx));
         let subscriptions = vec![
             cx.subscribe(&search, |view, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {

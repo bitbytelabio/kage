@@ -6,7 +6,8 @@ use gpui::{
         ActiveTheme, Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
         h_flex, h_resizable,
-        input::InputState,
+        input::{InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
         resizable_panel, v_flex,
     },
     prelude::*,
@@ -17,8 +18,12 @@ use serde_json::json;
 
 use super::{
     actions::SendRequest,
-    field, fill, httpx,
+    api_client::{GraphqlClient, GrpcClient},
+    field, fill,
+    history::table::sender,
+    httpx,
     message::{Message, MessageView, Part, raw_text},
+    preferences::Tool,
     shared::{self, Handoff, ToolEvent},
     websocket::WsHandoff,
     widgets,
@@ -44,6 +49,8 @@ struct Tab {
 enum Body {
     Http(HttpTab),
     Ws(Entity<WsRepeater>),
+    Grpc(Entity<GrpcClient>),
+    Graphql(Entity<GraphqlClient>),
 }
 
 struct HttpTab {
@@ -57,6 +64,8 @@ struct HttpTab {
     load: Option<Task<()>>,
     summary: Option<String>,
     error: Option<String>,
+    /// Keeps the request editor's origin in step with the target.
+    _target_changed: Subscription,
 }
 
 pub(super) struct RepeaterView {
@@ -86,10 +95,31 @@ impl RepeaterView {
     fn new_tab(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) -> usize {
         let input = field("https://host:443", window, cx);
         fill(&input, target.to_owned(), window, cx);
+        let send = sender(cx);
+        let request = cx.new(|cx| {
+            let mut v = MessageView::new("Request", Part::Req, true, window, cx);
+            v.set_sender(send.clone());
+            v.set_length_toggle(true);
+            v.set_origin(Some(target.to_owned()));
+            v
+        });
+        let response = cx.new(|cx| {
+            let mut v = MessageView::new("Response", Part::Resp, false, window, cx);
+            v.set_sender(send);
+            v
+        });
+        let editor = request.clone();
+        let target_changed = cx.subscribe(&input, move |_, input, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                let origin = input.read(cx).value().trim().to_owned();
+                editor.update(cx, |r, _| r.set_origin(Some(origin)));
+            }
+        });
         let tab = HttpTab {
             target: input,
-            request: cx.new(|cx| MessageView::new("Request", Part::Req, true, window, cx)),
-            response: cx.new(|cx| MessageView::new("Response", Part::Resp, false, window, cx)),
+            request,
+            response,
+            _target_changed: target_changed,
             history: Vec::new(),
             at: 0,
             sending: None,
@@ -104,6 +134,38 @@ impl RepeaterView {
     fn new_ws_tab(&mut self, h: WsHandoff, window: &mut Window, cx: &mut Context<Self>) {
         let ws = cx.new(|cx| WsRepeater::new(h, window, cx));
         self.push_tab(format!("WS {}", self.next), Body::Ws(ws), cx);
+    }
+
+    fn new_grpc_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let client = cx.new(|cx| GrpcClient::new(window, cx));
+        self.push_tab(format!("gRPC {}", self.next), Body::Grpc(client), cx);
+    }
+
+    fn new_graphql_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let client = cx.new(|cx| GraphqlClient::new(window, cx));
+        self.push_tab(format!("GraphQL {}", self.next), Body::Graphql(client), cx);
+    }
+
+    fn new_http_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.new_tab("", window, cx);
+        if let Some(request) = self.request_of(ix) {
+            request.update(cx, |r, cx| {
+                r.set_text("GET / HTTP/1.1\nHost: \n\n", window, cx)
+            });
+        }
+    }
+
+    /// The tab names, in order (the palette's "Repeater tab: …").
+    pub(super) fn tab_names(&self) -> Vec<String> {
+        self.tabs.iter().map(|t| t.name.clone()).collect()
+    }
+
+    /// Shows tab `ix`.
+    pub(super) fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() {
+            self.active = ix;
+            cx.notify();
+        }
     }
 
     fn push_tab(&mut self, name: String, body: Body, cx: &mut Context<Self>) -> usize {
@@ -127,6 +189,12 @@ impl RepeaterView {
         match handoff {
             Handoff::Text(text) => {
                 let ix = self.new_tab("", window, cx);
+                if let Some(request) = self.request_of(ix) {
+                    request.update(cx, |r, cx| r.set_text(&text, window, cx));
+                }
+            }
+            Handoff::Request { text, url } => {
+                let ix = self.new_tab(httpx::origin(&url), window, cx);
                 if let Some(request) = self.request_of(ix) {
                     request.update(cx, |r, cx| r.set_text(&text, window, cx));
                 }
@@ -178,10 +246,39 @@ impl RepeaterView {
     }
 
     fn close_tab(&mut self, cx: &mut Context<Self>) {
-        if self.active < self.tabs.len() {
-            self.tabs.remove(self.active);
+        self.close_tab_at(self.active, cx);
+    }
+
+    fn close_tab_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() {
+            self.tabs.remove(ix);
+            if self.active > ix {
+                self.active -= 1;
+            }
             self.active = self.active.min(self.tabs.len().saturating_sub(1));
             cx.notify();
+        }
+    }
+
+    /// What reopens tab `ix` in another Repeater; `None` for API client tabs.
+    fn tab_handoff(&self, ix: usize, cx: &App) -> Option<Handoff> {
+        match &self.tabs.get(ix)?.body {
+            Body::Http(tab) => {
+                let text = tab.request.read(cx).text(cx);
+                let target = tab.target.read(cx).value().trim().to_owned();
+                let url = httpx::target_url(&target, text.lines().next().unwrap_or_default());
+                Some(Handoff::Request { text, url })
+            }
+            Body::Ws(ws) => Some(Handoff::WebSocket(ws.read(cx).handoff())),
+            Body::Grpc(_) | Body::Graphql(_) => None,
+        }
+    }
+
+    /// "Move to new window": the tab reopens in a new Repeater window.
+    fn move_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(handoff) = self.tab_handoff(ix, cx) {
+            cx.emit(ToolEvent::Detach(Tool::Repeater, Some(handoff)));
+            self.close_tab_at(ix, cx);
         }
     }
 
@@ -203,8 +300,10 @@ impl RepeaterView {
             cx.notify();
             return;
         }
+        let origin = target.clone();
+        tab.request.update(cx, |r, _| r.set_origin(Some(origin)));
         let text = tab.request.read(cx).text(cx);
-        let raw = httpx::to_wire(&text);
+        let raw = httpx::to_wire_with(&text, tab.request.read(cx).update_length());
         let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
         let name = name.clone();
         tab.error = None;
@@ -297,33 +396,62 @@ impl Render for RepeaterView {
             .px_2()
             .py_1()
             .gap_2()
-            .child(widgets::tabs(
-                "repeater-tab",
-                &labels,
-                self.active,
-                true,
-                cx,
-                |view: &mut Self, i, _, cx| {
-                    view.active = i;
-                    cx.notify();
-                },
-            ))
-            .child(
+            .child({
+                let view = cx.weak_entity();
+                let movable: Vec<bool> = self
+                    .tabs
+                    .iter()
+                    .map(|t| matches!(t.body, Body::Http(_) | Body::Ws(_)))
+                    .collect();
+                widgets::tabs_with_menu(
+                    "repeater-tab",
+                    &labels,
+                    self.active,
+                    true,
+                    cx,
+                    |view: &mut Self, i, _, cx| {
+                        view.active = i;
+                        cx.notify();
+                    },
+                    move |i, menu, _, _| {
+                        let (move_view, close_view) = (view.clone(), view.clone());
+                        menu.item(
+                            PopupMenuItem::new("Move to new window")
+                                .disabled(!movable.get(i).copied().unwrap_or(false))
+                                .on_click(move |_, _, cx| {
+                                    let _ = move_view.update(cx, |v, cx| v.move_tab(i, cx));
+                                }),
+                        )
+                        .item(PopupMenuItem::new("Close tab").on_click(move |_, _, cx| {
+                            let _ = close_view.update(cx, |v, cx| v.close_tab_at(i, cx));
+                        }))
+                    },
+                )
+            })
+            .child({
+                let view = cx.weak_entity();
                 Button::new("repeater-new")
                     .ghost()
                     .small()
                     .icon(IconName::Plus)
                     .tooltip("New tab")
                     .accessibility_label("New Repeater tab")
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        let ix = view.new_tab("", window, cx);
-                        if let Some(request) = view.request_of(ix) {
-                            request.update(cx, |r, cx| {
-                                r.set_text("GET / HTTP/1.1\nHost: \n\n", window, cx)
-                            });
-                        }
-                    })),
-            )
+                    .dropdown_menu(move |menu, _, _| {
+                        let item = |label: &'static str, kind: usize| {
+                            let view = view.clone();
+                            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |v, cx| match kind {
+                                    1 => v.new_grpc_tab(window, cx),
+                                    2 => v.new_graphql_tab(window, cx),
+                                    _ => v.new_http_tab(window, cx),
+                                });
+                            })
+                        };
+                        menu.item(item("HTTP", 0))
+                            .item(item("gRPC", 1))
+                            .item(item("GraphQL", 2))
+                    })
+            })
             .when(!self.tabs.is_empty(), |el| {
                 el.child(
                     Button::new("repeater-close")
@@ -352,6 +480,26 @@ impl Render for RepeaterView {
                     })
                     .child(strip)
                     .child(div().flex_1().min_h_0().child(ws.clone()));
+            }
+            Some(Body::Grpc(client)) => {
+                let target = client.clone();
+                return widgets::island(cx)
+                    .key_context("KageRepeater")
+                    .on_action(move |_: &SendRequest, window, cx| {
+                        target.update(cx, |c, cx| c.send(window, cx))
+                    })
+                    .child(strip)
+                    .child(div().flex_1().min_h_0().child(client.clone()));
+            }
+            Some(Body::Graphql(client)) => {
+                let target = client.clone();
+                return widgets::island(cx)
+                    .key_context("KageRepeater")
+                    .on_action(move |_: &SendRequest, window, cx| {
+                        target.update(cx, |c, cx| c.send(window, cx))
+                    })
+                    .child(strip)
+                    .child(div().flex_1().min_h_0().child(client.clone()));
             }
             Some(Body::Http(tab)) => tab,
         };

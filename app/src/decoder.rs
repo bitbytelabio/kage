@@ -203,7 +203,9 @@ impl DecoderView {
         self.panels.clear();
         match handoff {
             Handoff::WebSocket(_) => {}
-            Handoff::Text(text) => self.push(text.into_bytes(), None, window, cx),
+            Handoff::Text(text) | Handoff::Request { text, .. } => {
+                self.push(text.into_bytes(), None, window, cx)
+            }
             Handoff::Exchange { id, .. } => {
                 self.push(Vec::new(), None, window, cx);
                 self.task = Some(shared::request(

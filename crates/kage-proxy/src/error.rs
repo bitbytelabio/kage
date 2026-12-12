@@ -595,6 +595,8 @@ pub enum HookError {
     InvalidPhase,
     #[error("ws_message hooks match on host, methods, url_regex and headers only")]
     WsMatchers,
+    #[error("scope and direction matchers apply to rewrite rules only")]
+    RuleOnlyMatchers,
     #[error("matchers: {0}")]
     Matchers(#[source] kage_rewrite::Error),
     #[error(transparent)]

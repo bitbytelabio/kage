@@ -112,6 +112,9 @@ fn compile_hook_def(def: &HookDef) -> Result<CompiledHook, HookError> {
         return Err(HookError::InvalidPhase);
     }
     let m = &def.matchers;
+    if !m.scope.is_empty() || !m.direction.is_empty() {
+        return Err(HookError::RuleOnlyMatchers);
+    }
     if def.phase == PHASE_WS_MESSAGE
         && (!m.body_regex.is_empty()
             || !m.status.is_empty()

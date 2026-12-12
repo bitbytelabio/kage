@@ -37,10 +37,12 @@ pub(super) struct WsPage {
 pub(super) struct WsPageMeta {
     pub total: i64,
     pub next: Option<i64>,
+    /// Rows the page read (filters may keep fewer).
+    pub scanned: i64,
 }
 
 /// What "Send to Repeater" hands over: the socket and, from a message row, that message.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct WsHandoff {
     /// The handshake's exchange id.
     pub id: String,

@@ -2,6 +2,7 @@
 //! "Send to" context menu.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     rc::Rc,
     time::Duration,
@@ -9,7 +10,9 @@ use std::{
 
 use gpui::{
     component::{
-        ActiveTheme, h_resizable,
+        ActiveTheme, Disableable,
+        button::ButtonVariants,
+        h_resizable,
         menu::{PopupMenu, PopupMenuItem},
         resizable_panel,
         table::{Column, ColumnSort, TableDelegate, TableEvent, TableState},
@@ -23,26 +26,27 @@ use super::super::{
     actions::{SendToIntruder, SendToRepeater},
     events, grid,
     grid::compare_cells,
-    live::Row,
+    live::{Page, Row},
     message::{MessageView, Part},
     preferences::Tool,
     shared::{self, Handoff, ToolEvent},
     traffic::{self, Traffic},
+    widgets,
 };
 use serde::Deserialize;
 use serde_json::json;
 
-pub(in crate::desktop) type SendFn = Rc<dyn Fn(Tool, Handoff, &mut Window, &mut App)>;
+pub(in crate::desktop) type SendFn = Rc<dyn Fn(ToolEvent, &mut Window, &mut App)>;
 
-/// A `SendFn` that emits `ToolEvent::SendTo` from view `V`.
+/// A `SendFn` that emits the event from view `V`.
 pub(in crate::desktop) fn sender<V: EventEmitter<ToolEvent>>(cx: &Context<V>) -> SendFn {
     let view = cx.weak_entity();
-    Rc::new(move |tool, handoff, _, cx| {
-        let _ = view.update(cx, |_, cx| cx.emit(ToolEvent::SendTo(tool, handoff)));
+    Rc::new(move |event, _, cx| {
+        let _ = view.update(cx, |_, cx| cx.emit(event));
     })
 }
 
-/// The "Send to …" items and "Copy URL" for exchange `id`.
+/// The "Send to …" items, "Copy URL" and "Export host as HAR…" for exchange `id`.
 pub(in crate::desktop) fn send_menu(
     menu: PopupMenu,
     id: &str,
@@ -65,16 +69,32 @@ pub(in crate::desktop) fn send_menu(
             url: url.to_owned(),
         };
         menu = menu.item(
-            PopupMenuItem::new(format!("Send to {}", tool.label()))
-                .on_click(move |_, window, cx| send(tool, handoff.clone(), window, cx)),
+            PopupMenuItem::new(format!("Send to {}", tool.label())).on_click(
+                move |_, window, cx| send(ToolEvent::SendTo(tool, handoff.clone()), window, cx),
+            ),
         );
     }
+    let host = traffic::host_of(url)
+        .rsplit_once(':')
+        .map_or(traffic::host_of(url), |(h, _)| h)
+        .to_owned();
     let url = url.to_owned();
-    menu.separator().item(
-        PopupMenuItem::new("Copy URL").on_click(move |_, _, cx| {
+    let send = send.clone();
+    menu.separator()
+        .item(PopupMenuItem::new("Copy URL").on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
-        }),
-    )
+        }))
+        .item(
+            PopupMenuItem::new("Export host as HAR…").on_click(move |_, window, cx| {
+                send(
+                    ToolEvent::ExportHar {
+                        host: Some(host.clone()),
+                    },
+                    window,
+                    cx,
+                )
+            }),
+        )
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -184,7 +204,13 @@ pub(in crate::desktop) struct HistoryTable {
     cols: &'static [Col],
     sort: Option<(usize, ColumnSort)>,
     send: SendFn,
+    /// Older exchanges can load (set by the pane).
+    can_load: Rc<Cell<bool>>,
+    /// Loads older exchanges (scrolled to the bottom).
+    on_load: LoadFn,
 }
+
+type LoadFn = Rc<dyn Fn(&mut Window, &mut App)>;
 
 impl HistoryTable {
     pub(in crate::desktop) fn new(
@@ -198,6 +224,8 @@ impl HistoryTable {
             cols,
             sort: None,
             send,
+            can_load: Rc::default(),
+            on_load: Rc::new(|_, _| ()),
         }
     }
 
@@ -335,6 +363,28 @@ impl TableDelegate for HistoryTable {
             .text_color(cx.theme().muted_foreground)
             .child("No requests")
     }
+
+    fn has_more(&self, _: &App) -> bool {
+        self.can_load.get()
+    }
+
+    fn load_more(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        let on_load = self.on_load.clone();
+        window.defer(cx, move |window, cx| on_load(window, cx));
+    }
+}
+
+/// `n` with thousands separators (`6,000`).
+fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub(in crate::desktop) type Filter = Box<dyn Fn(&Row) -> bool>;
@@ -393,6 +443,13 @@ pub(in crate::desktop) struct HistoryPane {
     frozen: bool,
     selected: Option<String>,
     send: SendFn,
+    /// A `history.ls` call for older exchanges.
+    older_task: Option<Task<()>>,
+    /// Loads in a row that showed no new row (the filter hides them); scrolling stops
+    /// loading after 3, "Load older" goes on.
+    stall: u8,
+    older_error: Option<String>,
+    can_load: Rc<Cell<bool>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -405,11 +462,14 @@ impl HistoryPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let table = grid::state(
-            HistoryTable::new(traffic.clone(), cols, send.clone()),
-            window,
-            cx,
-        );
+        let can_load = Rc::new(Cell::new(false));
+        let pane = cx.weak_entity();
+        let mut delegate = HistoryTable::new(traffic.clone(), cols, send.clone());
+        delegate.can_load = can_load.clone();
+        delegate.on_load = Rc::new(move |window, cx| {
+            let _ = pane.update(cx, |pane, cx| pane.load_older(false, window, cx));
+        });
+        let table = grid::state(delegate, window, cx);
         let subscriptions = vec![
             cx.observe_in(&traffic, window, |pane, _, window, cx| {
                 pane.recompute(cx);
@@ -421,23 +481,93 @@ impl HistoryPane {
                 }
             }),
         ];
-        Self {
+        let mut pane = Self {
             id,
             traffic,
             table,
-            request: cx.new(|cx| MessageView::new("Request", Part::Req, false, window, cx)),
-            response: cx.new(|cx| MessageView::new("Response", Part::Resp, false, window, cx)),
+            request: cx.new(|cx| {
+                let mut v = MessageView::new("Request", Part::Req, false, window, cx);
+                v.set_sender(send.clone());
+                v
+            }),
+            response: cx.new(|cx| {
+                let mut v = MessageView::new("Response", Part::Resp, false, window, cx);
+                v.set_sender(send.clone());
+                v
+            }),
             filter: Box::new(|_| true),
             rhai: None,
             pump_pending: false,
             frozen: false,
             selected: None,
             send,
+            older_task: None,
+            stall: 0,
+            older_error: None,
+            can_load,
             _subscriptions: subscriptions,
+        };
+        // A pane opened over loaded traffic (a detached window) lists it at once.
+        pane.recompute(cx);
+        pane
+    }
+
+    /// Whether older exchanges can load now; `manual` ("Load older") ignores stalls.
+    fn may_load(&self, manual: bool, cx: &App) -> bool {
+        let traffic = self.traffic.read(cx);
+        !self.frozen
+            && self.older_task.is_none()
+            && traffic.older.is_some()
+            && traffic.rows.len() < traffic::CAP
+            && (manual || self.stall < 3)
+    }
+
+    fn refresh_can_load(&self, cx: &App) {
+        self.can_load.set(self.may_load(false, cx));
+    }
+
+    /// Reads the page of exchanges before the oldest one loaded.
+    fn load_older(&mut self, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.may_load(manual, cx) {
+            return;
         }
+        let Some(cursor) = self.traffic.read(cx).older.clone() else {
+            return;
+        };
+        let before = self.count(cx);
+        self.older_error = None;
+        let args = json!({"limit": 500, "scope": "all", "cursor": cursor});
+        self.older_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "history.ls",
+            args,
+            move |pane: &mut Self, result: Result<Page, String>, _, cx| {
+                pane.older_task = None;
+                match result {
+                    Ok(page) => {
+                        pane.traffic.update(cx, |t, cx| {
+                            t.prepend(&cursor, page.items, page.meta.next, cx)
+                        });
+                        pane.recompute(cx);
+                        pane.stall = if pane.count(cx) > before {
+                            0
+                        } else {
+                            pane.stall.saturating_add(1)
+                        };
+                    }
+                    Err(e) => pane.older_error = Some(format!("Cannot load older exchanges: {e}")),
+                }
+                pane.refresh_can_load(cx);
+            },
+        ));
+        self.refresh_can_load(cx);
+        cx.notify();
     }
 
     pub(in crate::desktop) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.stall = 0;
         self.filter = filter;
         self.pump_pending = self.rhai.is_some();
         self.recompute(cx);
@@ -450,6 +580,7 @@ impl HistoryPane {
         cx: &mut Context<Self>,
     ) {
         self.frozen = frozen;
+        self.refresh_can_load(cx);
         if !frozen {
             self.recompute(cx);
             self.pump(window, cx);
@@ -463,6 +594,7 @@ impl HistoryPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stall = 0;
         let source = source
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
@@ -585,6 +717,7 @@ impl HistoryPane {
     }
 
     fn recompute(&mut self, cx: &mut Context<Self>) {
+        self.refresh_can_load(cx);
         if self.frozen {
             return;
         }
@@ -629,15 +762,23 @@ impl HistoryPane {
             return;
         }
         let id = row.id.clone();
+        let url = row.url.clone();
         self.selected = Some(id.clone());
-        self.request
-            .update(cx, |v, cx| v.load(Some(id.clone()), window, cx));
-        self.response
-            .update(cx, |v, cx| v.load(Some(id), window, cx));
+        self.request.update(cx, |v, cx| {
+            v.load(Some(id.clone()), window, cx);
+            v.set_url(Some(url.clone()));
+        });
+        self.response.update(cx, |v, cx| {
+            v.load(Some(id), window, cx);
+            v.set_url(Some(url));
+        });
         cx.notify();
     }
 
     pub(in crate::desktop) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stall = 0;
+        self.older_task = None;
+        self.older_error = None;
         self.selected = None;
         self.table.update(cx, |t, cx| t.clear_selection(cx));
         self.request.update(cx, |v, cx| v.load(None, window, cx));
@@ -652,9 +793,58 @@ impl HistoryPane {
         self.pump(window, cx);
     }
 
+    /// Shown, loaded and project counts, and "Load older".
+    fn footer(&self, cx: &mut Context<Self>) -> Div {
+        let traffic = self.traffic.read(cx);
+        let loaded = traffic.rows.len() as u64;
+        let at_cap = traffic.rows.len() >= traffic::CAP;
+        let has_older = traffic.older.is_some();
+        let total = traffic.total.max(loaded);
+        let loading = self.older_task.is_some();
+        let label = format!(
+            "{} shown · {} of {} loaded",
+            group(self.count(cx) as u64),
+            group(loaded),
+            group(total)
+        );
+        v_flex()
+            .flex_none()
+            .when_some(self.older_error.clone(), |d, e| {
+                d.child(widgets::banner(e, cx.theme().danger))
+            })
+            .child(
+                widgets::toolbar(cx)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(widgets::label(label, cx))
+                    .when(at_cap && has_older, |d| {
+                        d.child(widgets::label(
+                            "In-memory limit of 200,000 rows reached — narrow the filter",
+                            cx,
+                        ))
+                    })
+                    .child(div().flex_1())
+                    .when(loading, |d| d.child(widgets::label("Loading…", cx)))
+                    .child(
+                        widgets::button((self.id, 2usize), "Load older", cx)
+                            .ghost()
+                            .disabled(!has_older || loading || at_cap)
+                            .on_click(
+                                cx.listener(|pane, _, window, cx| {
+                                    pane.load_older(true, window, cx)
+                                }),
+                            ),
+                    ),
+            )
+    }
+
     fn send_selected(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((id, url)) = self.selection(cx) {
-            (self.send)(tool, Handoff::Exchange { id, url }, window, cx);
+            (self.send)(
+                ToolEvent::SendTo(tool, Handoff::Exchange { id, url }),
+                window,
+                cx,
+            );
         }
     }
 }
@@ -684,7 +874,16 @@ impl Render for HistoryPane {
                             .size(height * 0.32)
                             .size_range(px(80.)..height * 0.8)
                             .child(
-                                grid::table(&self.table, cx).accessibility_label("HTTP history"),
+                                v_flex()
+                                    .size_full()
+                                    .min_h_0()
+                                    .child(
+                                        div().flex_1().min_h_0().child(
+                                            grid::table(&self.table, cx)
+                                                .accessibility_label("HTTP history"),
+                                        ),
+                                    )
+                                    .child(self.footer(cx)),
                             ),
                     )
                     .child(
@@ -713,5 +912,21 @@ impl Render for HistoryPane {
                         ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
+    use std::prelude::v1::test;
+
+    #[test]
+    fn groups_thousands() {
+        assert_eq!(group(0), "0");
+        assert_eq!(group(999), "999");
+        assert_eq!(group(6000), "6,000");
+        assert_eq!(group(200_000), "200,000");
+        assert_eq!(group(1_234_567), "1,234,567");
     }
 }

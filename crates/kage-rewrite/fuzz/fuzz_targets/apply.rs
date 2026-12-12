@@ -111,6 +111,7 @@ fuzz_target!(|data: &[u8]| {
                 Binary::Always => Some(&always),
                 Binary::ContentType => Some(&zip_content_type),
             },
+            in_scope: None,
         };
         let res = set.apply(&step.phase, input);
 

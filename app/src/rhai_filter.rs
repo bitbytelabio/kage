@@ -22,11 +22,19 @@ use super::{
 /// What a Rhai filter sees.
 pub(super) const RHAI_HINT: &str = "Rhai over f: f.method, f.host, f.path, f.query, f.status, f.content_type, f.tag, f.origin, f.req_headers, f.resp_headers, f.req_body, f.resp_body — e.g. f.status >= 500 && f.path.contains(\"/api/\")";
 
+/// What Intercept's Rhai filter sees.
+pub(super) const INTERCEPT_HINT: &str = "Rhai over f: f.phase (request|response|ws), f.method, f.url, f.host, f.path, f.query, f.status, f.content_type, f.tag, f.req_headers, f.resp_headers, f.req_body, f.resp_body, f.ws_text, f.ws_binary, f.ws_from_client — e.g. f.phase == \"response\" && f.status >= 500";
+
+/// What the WebSockets history Rhai filter sees.
+pub(super) const WS_HINT: &str = "Rhai over f.ws_text, f.ws_binary, f.ws_from_client, f.url, f.host, f.path — e.g. f.ws_text.contains(\"token\")";
+
 /// The applied script changed (applied, replaced or cleared).
 pub(super) struct RhaiFilterChanged;
 
 /// The dialog and the script it applied; renders nothing while closed.
 pub(super) struct RhaiFilterEditor {
+    title: &'static str,
+    hint: &'static str,
     editor: Entity<EditorState>,
     open: bool,
     applied: Option<String>,
@@ -44,7 +52,12 @@ pub(super) fn one_line(source: &str) -> String {
 }
 
 impl RhaiFilterEditor {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        title: &'static str,
+        hint: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .line_number(true)
@@ -55,6 +68,8 @@ impl RhaiFilterEditor {
             editor
         });
         Self {
+            title,
+            hint,
             editor,
             open: false,
             applied: None,
@@ -76,6 +91,17 @@ impl RhaiFilterEditor {
         self.focus_pending = true;
         self.previous = window.focused(cx);
         cx.notify();
+    }
+
+    /// Opens the dialog on `source`, which becomes the applied script.
+    pub(super) fn open_with(
+        &mut self,
+        source: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.applied = source.filter(|s| !s.trim().is_empty());
+        self.open(window, cx);
     }
 
     /// Forgets the script and closes the dialog without an event (a project switch).
@@ -142,7 +168,7 @@ impl Render for RhaiFilterEditor {
                         div()
                             .typeset(TITLE)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Rhai filter"),
+                            .child(self.title),
                     )
                     .child(div().flex_1())
                     .child(
@@ -163,11 +189,8 @@ impl Render for RhaiFilterEditor {
                     .gap_1()
                     .typeset(CALLOUT)
                     .text_color(t.muted_foreground)
-                    .child(RHAI_HINT)
-                    .child(
-                        "Return true to keep an exchange. kaged runs it over each row the search \
-                         keeps.",
-                    ),
+                    .child(self.hint)
+                    .child("Return true for the items to keep; kaged runs it over each one."),
             )
             .child(
                 div()
@@ -181,7 +204,7 @@ impl Render for RhaiFilterEditor {
                     .child(
                         Editor::new(&self.editor)
                             .bordered(false)
-                            .aria_label("Rhai filter")
+                            .aria_label(self.title)
                             .h(relative(1.)),
                     ),
             )

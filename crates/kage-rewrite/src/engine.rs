@@ -11,10 +11,12 @@ use kage_http::canonical_key;
 use regex::bytes::Regex;
 
 use crate::rule::{
-    ACTION_DELETE_HEADER, ACTION_REPLACE_BODY, ACTION_REPLACE_HEADER, ACTION_REPLACE_URL,
-    ACTION_RESPOND, ACTION_SET_BODY, ACTION_SET_HEADER, ACTION_SET_METHOD, ACTION_SET_PATH_QUERY,
+    ACTION_ADD_HEADER, ACTION_DELETE_HEADER, ACTION_REPLACE_BODY, ACTION_REPLACE_FIRST_LINE,
+    ACTION_REPLACE_HEADER, ACTION_REPLACE_STATUS_LINE, ACTION_REPLACE_URL, ACTION_RESPOND,
+    ACTION_SET_BODY, ACTION_SET_HEADER, ACTION_SET_METHOD, ACTION_SET_PATH_QUERY,
     ACTION_SET_STATUS, ACTION_SET_TARGET, BODY_DEPENDENT_HEADERS, CannedResponse, Class,
     CompiledAction, CompiledRule, MAX_BODY_SIZE, MAX_EXPANSION, PHASE_REQUEST, action_class,
+    is_valid_token,
 };
 use crate::trace::{self, TraceLine};
 use crate::{Set, body_allowed, parse_path_query};
@@ -94,6 +96,9 @@ pub struct Input<'f> {
     pub stream: bool,
     /// `None`: a body with a NUL byte in its first 512 bytes is binary.
     pub is_binary: Option<IsBinary<'f>>,
+    /// Whether the request URL is in the project scope; `None` without an active scope (no
+    /// include rule), where no rule with a scope matcher matches.
+    pub in_scope: Option<bool>,
 }
 
 /// The outcome of one phase. When `changed` is false, `request` and
@@ -134,6 +139,7 @@ struct Run<'s, 'f> {
     phase: &'s str,
     stream: bool,
     is_binary: Option<IsBinary<'f>>,
+    in_scope: Option<bool>,
     st: State,
     /// Fields a sensitive action wrote.
     tainted: BTreeSet<String>,
@@ -155,6 +161,7 @@ impl Set {
             response,
             stream,
             is_binary,
+            in_scope,
         } = input;
         if self.is_empty(phase) {
             return ApplyResult {
@@ -170,6 +177,7 @@ impl Set {
             phase,
             stream,
             is_binary,
+            in_scope,
             st: State {
                 req: request,
                 resp: response,
@@ -217,7 +225,7 @@ impl Run<'_, '_> {
     }
 
     fn apply_rule_inner(&mut self, r: &CompiledRule, upgrade: bool) {
-        if !r.match_head(&self.st.req, &self.st.resp) {
+        if !r.scope_matches(self.in_scope) || !r.match_head(&self.st.req, &self.st.resp) {
             return;
         }
         if upgrade {
@@ -410,6 +418,12 @@ fn nul_in_head(body: &[u8]) -> bool {
 }
 
 impl CompiledRule {
+    /// Whether the scope matcher accepts a message `in_scope` (`None`: no active scope, which
+    /// neither `in` nor `out` matches).
+    pub(crate) fn scope_matches(&self, in_scope: Option<bool>) -> bool {
+        self.scope.is_none_or(|want| in_scope == Some(want))
+    }
+
     /// Whether a header action targets a header the message lists in Connection —
     /// that header is hop-by-hop for this exchange.
     fn writes_connection_header(&self, h: &Header) -> bool {
@@ -522,10 +536,70 @@ impl Work<'_, '_, '_> {
                 self.push(a, line);
                 self.ov.url = Some(nu);
             }
-            ACTION_SET_HEADER | ACTION_REPLACE_HEADER | ACTION_DELETE_HEADER => {
+            ACTION_REPLACE_FIRST_LINE => {
+                let Some(re) = &a.re else {
+                    return Ok(());
+                };
+                let before = format!("{} {} HTTP/1.1", self.method(), request_uri(self.url()));
+                let out = expand_replace(re, before.as_bytes(), &a.value)
+                    .ok_or(trace::ERR_CLASS_EXPANSION)?;
+                if *out == *before.as_bytes() {
+                    return Ok(());
+                }
+                // Checked here: the result depends on the request.
+                let after = str::from_utf8(&out).map_err(|_| trace::ERR_CLASS_INVALID_URL)?;
+                let mut parts = after.splitn(3, ' ');
+                let (Some(method), Some(target), Some(_version)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(trace::ERR_CLASS_INVALID_URL);
+                };
+                if !is_valid_token(method) || method.eq_ignore_ascii_case("CONNECT") {
+                    return Err(trace::ERR_CLASS_INVALID_URL);
+                }
+                let pq = parse_path_query(target).ok_or(trace::ERR_CLASS_INVALID_URL)?;
+                let method_changed = method != self.method();
+                let url_changed = pq.as_str() != request_uri(self.url());
+                if !method_changed && !url_changed {
+                    return Ok(());
+                }
+                let nu = if url_changed {
+                    Some(
+                        with_path_and_query(self.url(), pq)
+                            .map_err(|_| trace::ERR_CLASS_INVALID_URL)?,
+                    )
+                } else {
+                    None
+                };
+                let after = format!(
+                    "{method} {} HTTP/1.1",
+                    nu.as_ref()
+                        .map_or_else(|| request_uri(self.url()), request_uri)
+                );
+                let line = self.note(a, Some(before.as_bytes()), Some(after.as_bytes()));
+                self.push(a, line);
+                if method_changed {
+                    if a.sensitive && !self.tainted(FIELD_METHOD) {
+                        self.taint.push(FIELD_METHOD.to_owned());
+                    }
+                    self.ov.method = Some(method.to_owned());
+                }
+                if let Some(nu) = nu {
+                    self.ov.url = Some(nu);
+                }
+            }
+            ACTION_SET_HEADER
+            | ACTION_ADD_HEADER
+            | ACTION_REPLACE_HEADER
+            | ACTION_DELETE_HEADER => {
                 let old = header_values(self.header(), &a.name);
                 let next: Vec<Vec<u8>> = match (&a.re, a.typ.as_str()) {
                     (_, ACTION_SET_HEADER) => vec![a.value.as_bytes().to_vec()],
+                    (_, ACTION_ADD_HEADER) => {
+                        let mut next = old.to_vec();
+                        next.push(a.value.as_bytes().to_vec());
+                        next
+                    }
                     (Some(re), ACTION_REPLACE_HEADER) => old
                         .iter()
                         .map(|v| expand_replace(re, v, &a.value).map(Cow::into_owned))
@@ -582,6 +656,40 @@ impl Work<'_, '_, '_> {
                     self.ov.status = Some(a.status);
                 }
             }
+            ACTION_REPLACE_STATUS_LINE => {
+                let Some(re) = &a.re else {
+                    return Ok(());
+                };
+                let old = self.ov.status.unwrap_or(self.x.st.resp.status);
+                let reason = u16::try_from(old)
+                    .ok()
+                    .and_then(|s| http::StatusCode::from_u16(s).ok())
+                    .and_then(|s| s.canonical_reason())
+                    .unwrap_or_default();
+                let before = format!("HTTP/1.1 {old} {reason}");
+                let before = before.trim_end();
+                let out = expand_replace(re, before.as_bytes(), &a.value)
+                    .ok_or(trace::ERR_CLASS_EXPANSION)?;
+                if *out == *before.as_bytes() {
+                    return Ok(());
+                }
+                // Checked here like set_status at save time: the result depends on the response.
+                let status = str::from_utf8(&out)
+                    .ok()
+                    .and_then(|s| s.split_ascii_whitespace().nth(1))
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|n| (200..=599).contains(n) && body_allowed(*n))
+                    .ok_or(trace::ERR_CLASS_INVALID_STATUS)?;
+                if status != old {
+                    let line = self.note(
+                        a,
+                        Some(old.to_string().as_bytes()),
+                        Some(status.to_string().as_bytes()),
+                    );
+                    self.push(a, line);
+                    self.ov.status = Some(status);
+                }
+            }
             ACTION_SET_TARGET => {
                 let Some((scheme, authority)) = &a.target else {
                     return Ok(());
@@ -632,7 +740,9 @@ impl Work<'_, '_, '_> {
     /// taint follows the field, not the value. `None` is a value the field did not have.
     fn note(&self, a: &CompiledAction, before: Option<&[u8]>, after: Option<&[u8]>) -> TraceLine {
         let field = a.field();
-        let tainted = self.x.tainted.contains(&field) || self.taint.contains(&field);
+        // A first line holds the method too.
+        let tainted = self.tainted(&field)
+            || (a.typ == ACTION_REPLACE_FIRST_LINE && self.tainted(FIELD_METHOD));
         let secret = tainted || a.sensitive;
         let mut l = TraceLine {
             action: a.typ.clone(),
@@ -654,17 +764,25 @@ impl Work<'_, '_, '_> {
 
     /// Records the line of `note` and the taint a sensitive action leaves on its field.
     fn push(&mut self, a: &CompiledAction, line: TraceLine) {
-        if a.sensitive && !self.x.tainted.contains(&line.field) && !self.taint.contains(&line.field)
-        {
+        if a.sensitive && !self.tainted(&line.field) {
             self.taint.push(line.field.clone());
         }
         self.lines.push(line);
+    }
+
+    /// Whether a sensitive action of the phase (an earlier rule's or this one's) wrote `field`.
+    fn tainted(&self, field: &str) -> bool {
+        self.x.tainted.contains(field) || self.taint.iter().any(|f| f == field)
     }
 }
 
 /// `Regex::replace_all` bounded by `MAX_EXPANSION`. It returns `src` itself when
 /// nothing matches, and `None` past the limit before allocating past `MAX_EXPANSION`.
-fn expand_replace<'src>(re: &Regex, src: &'src [u8], template: &str) -> Option<Cow<'src, [u8]>> {
+pub(crate) fn expand_replace<'src>(
+    re: &Regex,
+    src: &'src [u8],
+    template: &str,
+) -> Option<Cow<'src, [u8]>> {
     let mut caps = re.captures_iter(src).peekable();
     if caps.peek().is_none() {
         return Some(Cow::Borrowed(src));

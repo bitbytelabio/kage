@@ -181,6 +181,7 @@ impl ComparerView {
     pub(super) fn add(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         match handoff {
             Handoff::Text(text) => self.push(text.into_bytes(), "Text".into(), cx),
+            Handoff::Request { text, .. } => self.push(text.into_bytes(), "Request".into(), cx),
             Handoff::WebSocket(_) => {}
             Handoff::Exchange { id, .. } => {
                 let label = format!("Response {id}");

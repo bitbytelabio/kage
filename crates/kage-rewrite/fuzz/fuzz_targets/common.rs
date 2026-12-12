@@ -161,10 +161,13 @@ pub const ACTIONS: &[&str] = &[
     "replace_url",
     "delete_header",
     "set_header",
+    "add_header",
     "replace_header",
+    "replace_first_line",
     "set_body",
     "replace_body",
     "set_status",
+    "replace_status_line",
     "nope",
 ];
 pub const KEYS: &[&str] = &["0123456789abcdef0123456789abcdef", "k"];
@@ -252,6 +255,9 @@ pub fn matchers(u: &mut Unstructured<'_>, phase: &str) -> Result<Matchers> {
         } else {
             String::new()
         },
+        // Validated by the rule, not by `compile_matchers`: the matchers target compares both.
+        scope: String::new(),
+        direction: String::new(),
     })
 }
 
@@ -260,7 +266,11 @@ pub fn action(u: &mut Unstructured<'_>) -> Result<Action> {
     let value = match typ.as_str() {
         "set_method" => pick(u, METHODS)?,
         "set_path_query" => pick(u, PATHS)?,
-        "replace_url" | "replace_body" | "replace_header" => {
+        "replace_url"
+        | "replace_body"
+        | "replace_header"
+        | "replace_first_line"
+        | "replace_status_line" => {
             if u.ratio(1, 3)? {
                 pick(u, PATHS)?
             } else {
@@ -289,6 +299,7 @@ pub fn action(u: &mut Unstructured<'_>) -> Result<Action> {
             opt_str(u, 10, regex)?
         },
         value,
+        literal: u.ratio(1, 4)?,
         sensitive: u.ratio(1, 6)?,
         typ,
     })

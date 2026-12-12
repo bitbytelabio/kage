@@ -27,8 +27,11 @@ pub const REASON_NO_BODY_ALLOWED: &str = "not rewritten: no body allowed";
 /// Skip reason.
 pub const REASON_CONNECTION_HEADER: &str = "header named in Connection";
 
-/// A rewritten path and query is not a valid request URI.
+/// A rewritten path and query is not a valid request URI, or a rewritten request line is not
+/// `METHOD /target VERSION`.
 pub const ERR_CLASS_INVALID_URL: &str = "invalid_url";
+/// A rewritten status line holds no status from 200 to 599 that allows a body.
+pub const ERR_CLASS_INVALID_STATUS: &str = "invalid_status";
 /// A replace result exceeds `MAX_EXPANSION`.
 pub const ERR_CLASS_EXPANSION: &str = "expansion_limit";
 /// A rule panicked, e.g. inside an `IsBinary` callback.
@@ -117,6 +120,8 @@ struct SnapshotAction<'rule> {
     #[serde(skip_serializing_if = "Option::is_none")]
     value: Option<&'rule str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    literal: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     sensitive: bool,
     #[serde(skip_serializing_if = "is_zero")]
     value_len: usize,
@@ -151,6 +156,7 @@ pub(crate) fn rule_snapshot(r: &RewriteRule) -> String {
                 name: &a.name,
                 regex: &a.regex,
                 value: None,
+                literal: a.literal,
                 sensitive: a.sensitive,
                 value_len: 0,
                 value_sha256: String::new(),

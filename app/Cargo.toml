@@ -17,6 +17,7 @@ jiff.workspace = true
 kage-rpc.workspace = true
 kage-scope.workspace = true
 nix = { workspace = true, features = ["signal", "process"] }
+percent-encoding.workspace = true
 regex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

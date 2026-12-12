@@ -1,7 +1,10 @@
 use super::*;
 use gpui::{
     base::SelectableText,
-    component::{ResizableState, h_resizable, resizable_panel, switch::Switch, v_resizable},
+    component::{
+        ResizableState, h_resizable, menu::PopupMenuItem, resizable_panel, switch::Switch,
+        v_resizable,
+    },
 };
 
 pub(super) fn state_color(state: &str, cx: &App) -> Hsla {
@@ -187,7 +190,7 @@ impl Desktop {
         )
     }
 
-    fn title(&self, cx: &App) -> TitleBar {
+    fn title(&self, cx: &Context<Self>) -> TitleBar {
         let mut title = TitleBar::new().h(self.metrics.title).pr_2();
         if let Some(overlay) = self.overlay {
             let name = match overlay {
@@ -199,6 +202,7 @@ impl Desktop {
                 Overlay::Settings => "Settings",
                 Overlay::Health => "Daemon details",
                 Overlay::About => "About Kage",
+                Overlay::ImportSpec => "Import API definition",
             };
             return title.child(
                 div()
@@ -212,7 +216,7 @@ impl Desktop {
                     )),
             );
         }
-        if self.connection.project.is_some() {
+        if let Some(project) = &self.connection.project {
             title = title
                 .child(
                     h_flex()
@@ -226,6 +230,7 @@ impl Desktop {
                                 .on_click(dispatch(Flare)),
                         )
                         .children(self.proxy_pill(cx))
+                        .children(self.intercept_pill(cx))
                         .children(self.scope_pill(cx)),
                 )
                 .child(
@@ -235,7 +240,11 @@ impl Desktop {
                         .text_center()
                         .truncate()
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!("Kage Proxy v{}", env!("CARGO_PKG_VERSION"))),
+                        .child(format!(
+                            "{} — Kage Proxy v{}",
+                            project::display_name(project),
+                            env!("CARGO_PKG_VERSION")
+                        )),
                 )
                 .child(
                     h_flex()
@@ -453,6 +462,33 @@ impl Desktop {
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(addr.clone()))
                 }),
+        )
+    }
+
+    /// `Intercept on · N held` while intercept is on.
+    fn intercept_pill(&self, cx: &Context<Self>) -> Option<Button> {
+        let (on, held) = self.intercept;
+        if !on {
+            return None;
+        }
+        let warning = cx.theme().warning;
+        let label = if held > 0 {
+            format!("Intercept on · {held} held")
+        } else {
+            "Intercept on".to_owned()
+        };
+        Some(
+            Button::new("intercept-pill")
+                .xsmall()
+                .ghost()
+                .rounded_full()
+                .px_2()
+                .bg(warning.alpha(0.15))
+                .text_color(warning)
+                .tooltip("Show Intercept")
+                .child(dot(warning))
+                .child(label)
+                .on_click(cx.listener(|app, _, w, cx| app.show_intercept(w, cx))),
         )
     }
 
@@ -1204,6 +1240,49 @@ impl Desktop {
                     .text_color(cx.theme().warning)
                     .children(warning.map(str::to_owned)),
             )
+            .children(self.connection.project.as_ref().map(|path| {
+                let full = path.display().to_string();
+                Button::new("project")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Folder)
+                    .label(project::display_name(path))
+                    .tooltip(full)
+                    .on_click(dispatch(SwitchProject))
+            }))
+            .child({
+                let (on, held) = self.intercept;
+                let (label, color) = if on {
+                    (format!("Intercept: On · {held} held"), t.warning)
+                } else {
+                    ("Intercept: Off".to_owned(), t.muted_foreground)
+                };
+                Button::new("intercept-status")
+                    .xsmall()
+                    .ghost()
+                    .text_color(color)
+                    .child(label)
+                    .tooltip("Show Intercept")
+                    .on_click(cx.listener(|app, _, w, cx| app.show_intercept(w, cx)))
+            })
+            .child({
+                let unseen = self.oast_unseen;
+                let (fg, bg) = if unseen > 0 {
+                    (t.primary_foreground, t.primary)
+                } else {
+                    (t.muted_foreground, t.muted)
+                };
+                Button::new("oast-status")
+                    .xsmall()
+                    .ghost()
+                    .when(unseen > 0, |b| b.text_color(t.primary))
+                    .child("OAST")
+                    .child(count_badge(unseen, fg, bg))
+                    .tooltip("OAST interactions since Collaborator was last opened")
+                    .on_click(
+                        cx.listener(|app, _, w, cx| app.select_tool(Tool::Collaborator, w, cx)),
+                    )
+            })
             .child(meta(cx).child(format!(
                 "Jobs: {} running",
                 self.jobs.iter().filter(|j| j.state == "running").count()
@@ -1486,16 +1565,32 @@ impl Desktop {
                         .flex_none()
                         .bg(m.frame)
                         .overflow_x_scroll()
-                        .child(widgets::tabs(
-                            "tool",
-                            &labels,
-                            selected,
-                            false,
-                            cx,
-                            |app: &mut Self, i, window, cx| {
-                                app.select_tool(Tool::ALL[i], window, cx)
-                            },
-                        )),
+                        .child({
+                            let owner = cx.weak_entity();
+                            widgets::tabs_with_menu(
+                                "tool",
+                                &labels,
+                                selected,
+                                false,
+                                cx,
+                                |app: &mut Self, i, window, cx| {
+                                    app.select_tool(Tool::ALL[i], window, cx)
+                                },
+                                move |i, menu, _, _| {
+                                    let tool = Tool::ALL[i];
+                                    let owner = owner.clone();
+                                    menu.item(
+                                        PopupMenuItem::new("Open in new window")
+                                            .disabled(!tools::DETACHABLE.contains(&tool))
+                                            .on_click(move |_, window, cx| {
+                                                let _ = owner.update(cx, |app, cx| {
+                                                    app.detach(tool, None, window, cx)
+                                                });
+                                            }),
+                                    )
+                                },
+                            )
+                        }),
                 )
                 .child(
                     div()

@@ -1,24 +1,65 @@
-//! One side of an HTTP exchange in an editor: Pretty, Raw or Hex (read-only), or plain
-//! editable text (Repeater, Intruder, Intercept).
+//! One side of an HTTP exchange in an editor: Pretty, Raw or Hex, read-only (history) or
+//! editable (Repeater, Intruder, Intercept; Pretty and Hex then preview the Raw text). Adds
+//! Find & Replace, the Inspector rail, non-printable characters, a right-click menu
+//! (convert, Send to, Copy as, Insert) and, for large bodies, Load full and Save body.
 
+use std::{collections::HashSet, ops::Range, path::PathBuf, sync::Arc};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{
     component::{
-        ActiveTheme, h_flex,
-        input::{Editor, EditorState},
+        ActiveTheme, Disableable, IconName, Sizable,
+        button::ButtonVariants,
+        h_flex, h_resizable,
+        input::{Editor, EditorState, InputEvent, default_context_menu},
+        native_menu::NativeMenu,
+        resizable_panel,
+        tooltip::Tooltip,
         v_flex,
     },
     prelude::*,
     *,
 };
 use serde::Deserialize;
-use serde_json::json;
-use std::sync::Arc;
+use serde_json::{Value, json};
 
 use super::{
+    find::{FindBar, FindClosed},
     highlight,
-    shared::{self, Shared},
+    history::table::SendFn,
+    httpx::{self, Snippet},
+    inspector::{self, Facts},
+    live,
+    preferences::Tool,
+    pretty::{self, content_type_of},
+    shared::{self, Debounce, Handoff, Shared, ToolEvent},
     widgets,
 };
+
+gpui::actions!(
+    kage_editor,
+    [
+        UrlEncode,
+        UrlDecode,
+        Base64Encode,
+        Base64Decode,
+        HtmlEncode,
+        HtmlDecode,
+        SmartDecode,
+        SendToDecoder,
+        SendToComparer,
+        SendToIntruderMsg,
+        SendToRepeaterMsg,
+        CopyAsCurl,
+        CopyAsPython,
+        CopyAsRaw,
+        InsertOast,
+        InsertSecret,
+        InsertAccount,
+        FindInEditor,
+        CloseFind
+    ]
+);
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Part {
@@ -63,28 +104,120 @@ const HEX_MAX: u64 = 256 * 1024;
 /// Most text bytes the Pretty and Raw views show.
 const VIEW_MAX: usize = 256 * 1024;
 
+/// Most body bytes "Load full" reads and the views then show.
+const FULL_MAX: u64 = 32 * 1024 * 1024;
+
+/// Most protobuf bytes the structured view decodes.
+const PROTO_MAX: u64 = 4 * 1024 * 1024;
+
+/// Most selection bytes the Inspector decodes.
+const SELECTION_MAX: usize = 64 * 1024;
+
+/// The convert operations: label, `codec.bake` recipe step (`smart`: `codec.decode`).
+const CONVERTS: [(&str, &str); 7] = [
+    ("URL-encode", "url_encode"),
+    ("URL-decode", "url_decode"),
+    ("Base64-encode", "base64_encode"),
+    ("Base64-decode", "base64_decode"),
+    ("HTML-encode", "html_encode"),
+    ("HTML-decode", "html_decode"),
+    ("Smart decode", "smart"),
+];
+
+fn convert_action(op: &str) -> Box<dyn Action> {
+    match op {
+        "url_encode" => Box::new(UrlEncode),
+        "url_decode" => Box::new(UrlDecode),
+        "base64_encode" => Box::new(Base64Encode),
+        "base64_decode" => Box::new(Base64Decode),
+        "html_encode" => Box::new(HtmlEncode),
+        "html_decode" => Box::new(HtmlDecode),
+        _ => Box::new(SmartDecode),
+    }
+}
+
+/// An Inspector section: its collapse key, title and rows.
+type Section<'a> = (&'static str, String, &'a [(String, String)]);
+
+/// What the Inspector's Selection section shows.
+#[derive(Default)]
+struct SelectionInfo {
+    text: String,
+    /// Smart decode: the result and its recipe.
+    decoded: Option<(String, Vec<String>)>,
+    /// A convert button's result (read-only views).
+    result: Option<String>,
+}
+
+/// `codec.decode` / `codec.bake`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Codec {
+    data: Value,
+    binary: bool,
+    recipe: Vec<Value>,
+}
+
+impl Codec {
+    /// The text result; `None` when it is binary.
+    fn text(&self) -> Option<&str> {
+        self.data.as_str().filter(|_| !self.binary)
+    }
+
+    fn recipe_names(&self) -> Vec<String> {
+        self.recipe
+            .iter()
+            .map(|step| match step {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                other => other.to_string(),
+            })
+            .collect()
+    }
+}
+
 pub(super) struct MessageView {
     title: &'static str,
     part: Part,
     mode: Mode,
     editable: bool,
     editor: Entity<EditorState>,
+    /// Pretty and Hex of an editable view (read-only), made on first use.
+    preview: Option<Entity<EditorState>>,
     msg: Option<Arc<Message>>,
     exchange: Option<String>,
     load: Option<Task<()>>,
     /// Builds the shown text off the UI thread.
     render: Option<Task<()>>,
     status: Option<String>,
-}
-
-/// The pretty-printed body when it is JSON.
-pub(super) fn pretty_body(body: &str) -> Option<String> {
-    let trimmed = body.trim_start();
-    if !trimmed.starts_with(['{', '[']) {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    serde_json::to_string_pretty(&value).ok()
+    language: &'static str,
+    send: Option<SendFn>,
+    /// The loaded exchange's URL (read-only views).
+    url: Option<String>,
+    /// `scheme://host:port` the edited request goes to (editable views).
+    origin: Option<String>,
+    length_toggle: bool,
+    update_length: bool,
+    invisibles: bool,
+    /// The whole body (up to `FULL_MAX`) is loaded.
+    full: bool,
+    find: Option<Entity<FindBar>>,
+    inspector_open: bool,
+    facts: Option<Arc<Facts>>,
+    facts_task: Option<Task<()>>,
+    facts_debounce: Debounce,
+    collapsed: HashSet<&'static str>,
+    selection: Option<SelectionInfo>,
+    last_selection: Range<usize>,
+    selection_debounce: Debounce,
+    selection_task: Option<Task<()>>,
+    /// Convert, Copy as, Send to lookups, Load full, Save body.
+    action: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 fn head_text(head: &str) -> String {
@@ -96,59 +229,156 @@ pub(super) fn raw_text(msg: &Message) -> String {
     format!("{}\n\n{}", head_text(&msg.head), msg.body)
 }
 
+/// Control characters as visible symbols: `\r` → `␍`, `\n` → `␊` (then the line break),
+/// other C0 controls but tab as their Control Pictures, DEL → `␡`.
+pub(super) fn visible_controls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + s.len() / 8);
+    for c in s.chars() {
+        match c {
+            '\r' => out.push('␍'),
+            '\n' => out.push_str("␊\n"),
+            '\t' => out.push('\t'),
+            '\u{7f}' => out.push('␡'),
+            c if (c as u32) < 0x20 => {
+                out.push(char::from_u32(0x2400 + c as u32).unwrap_or('?'));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn binary_note(msg: &Message) -> String {
     format!("[binary body, {} bytes — see Hex]", msg.body_total)
 }
 
-fn cap_note(total: impl std::fmt::Display) -> String {
-    format!("[showing the first 256 KiB of {total} bytes]")
+fn cap_note(total: impl std::fmt::Display, full: bool) -> String {
+    if full {
+        format!("[showing the first 32 MiB of {total} bytes — use Save body]")
+    } else {
+        format!("[showing the first 256 KiB of {total} bytes]")
+    }
 }
 
-/// `text`, cut to `VIEW_MAX` bytes with a note naming `total` when longer.
-fn capped(text: &str, total: usize) -> String {
-    if text.len() <= VIEW_MAX {
+/// How the read-only views build their text.
+#[derive(Clone, Copy, Default)]
+struct ViewOpts {
+    invisibles: bool,
+    full: bool,
+}
+
+impl ViewOpts {
+    fn text_max(self) -> usize {
+        if self.full {
+            FULL_MAX as usize
+        } else {
+            VIEW_MAX
+        }
+    }
+
+    fn hex_max(self) -> u64 {
+        if self.full { FULL_MAX } else { HEX_MAX }
+    }
+}
+
+/// `text`, cut to the view's limit with a note naming `total` when longer.
+fn capped(text: &str, total: usize, opts: ViewOpts) -> String {
+    let cut = text.floor_char_boundary(opts.text_max());
+    // A full load names what it left out even when the text fits.
+    if cut == text.len() && !(opts.full && total > text.len()) {
         return text.to_owned();
     }
-    let cut = text.floor_char_boundary(VIEW_MAX);
-    format!("{}\n\n{}", &text[..cut], cap_note(total))
+    format!("{}\n\n{}", &text[..cut], cap_note(total, opts.full))
 }
 
 /// The head bytes, a blank line and `body` as a hex dump.
-fn hex_text(head: &str, body: &[u8], total: u64) -> String {
-    let shown = &body[..body.len().min(HEX_MAX as usize)];
+fn hex_text(head: &str, body: &[u8], total: u64, opts: ViewOpts) -> String {
+    let shown = &body[..body.len().min(opts.hex_max() as usize)];
     let mut all = head.trim_end_matches(['\r', '\n']).as_bytes().to_vec();
     all.extend_from_slice(b"\r\n\r\n");
     all.extend_from_slice(shown);
     let mut text = widgets::hexdump(&all);
     if total > shown.len() as u64 {
         text.push('\n');
-        text.push_str(&cap_note(total));
+        text.push_str(&cap_note(total, opts.full));
     }
     text
 }
 
 /// What `mode` shows for `msg`, except a binary body in Hex (read from the blob).
-fn view_text(msg: &Message, mode: Mode) -> String {
-    let head = head_text(&msg.head);
-    match mode {
-        Mode::Raw | Mode::Pretty if msg.binary => format!("{head}\n\n{}", binary_note(msg)),
-        Mode::Raw => format!("{head}\n\n{}", capped(&msg.body, msg.body_total as usize)),
-        Mode::Pretty => {
-            let body = match pretty_body(&msg.body) {
-                Some(body) => {
-                    let total = body.len();
-                    capped(&body, total)
-                }
-                None => capped(&msg.body, msg.body_total as usize),
-            };
-            format!("{head}\n\n{body}")
-        }
-        Mode::Hex => hex_text(
-            &msg.head,
-            msg.body.as_bytes(),
-            msg.body_total.max(msg.body.len() as u64),
-        ),
+fn view_text(msg: &Message, mode: Mode, opts: ViewOpts) -> String {
+    let total = msg.body_total.max(msg.body.len() as u64);
+    let body = match mode {
+        Mode::Hex => return hex_text(&msg.head, msg.body.as_bytes(), total, opts),
+        Mode::Raw | Mode::Pretty if msg.binary => binary_note(msg),
+        Mode::Raw => capped(&msg.body, total as usize, opts),
+        Mode::Pretty => match pretty::pretty_body(content_type_of(&msg.headers), &msg.body) {
+            Some(body) => {
+                let total = body.len();
+                capped(&body, total, opts)
+            }
+            None => capped(&msg.body, total as usize, opts),
+        },
+    };
+    if opts.invisibles {
+        // The head as received (CRLF), so its line ends show too.
+        format!("{}{}", visible_controls(&msg.head), visible_controls(&body))
+    } else {
+        format!("{}\n\n{body}", head_text(&msg.head))
     }
+}
+
+/// Whether a body of `content_type` is protobuf (gRPC or bare).
+fn is_protobuf(content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    let ct = ct.split(';').next().unwrap_or_default().trim();
+    ct.starts_with("application/grpc")
+        || matches!(
+            ct,
+            "application/x-protobuf" | "application/protobuf" | "application/vnd.google.protobuf"
+        )
+}
+
+/// The file extension "Save body…" suggests for `content_type`.
+fn body_extension(content_type: &str) -> &'static str {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("json") {
+        "json"
+    } else if ct.contains("html") {
+        "html"
+    } else if ct.contains("xml") || ct.contains("svg") {
+        "xml"
+    } else if ct.contains("javascript") || ct.contains("ecmascript") {
+        "js"
+    } else if ct.contains("css") {
+        "css"
+    } else if ct.starts_with("text/") {
+        "txt"
+    } else {
+        "bin"
+    }
+}
+
+/// `$HOME/Downloads` when it exists, else `$HOME`.
+pub(super) fn downloads_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() { downloads } else { home }
+}
+
+fn editor_state(
+    lang: &'static str,
+    window: &mut Window,
+    cx: &mut Context<MessageView>,
+) -> Entity<EditorState> {
+    cx.new(|cx| {
+        let mut editor = EditorState::new(window, cx)
+            .line_number(true)
+            .searchable(false)
+            .soft_wrap(true);
+        highlight::install(&mut editor, lang, cx);
+        editor
+    })
 }
 
 impl MessageView {
@@ -159,26 +389,90 @@ impl MessageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let editor = cx.new(|cx| {
-            let mut editor = EditorState::new(window, cx)
-                .line_number(true)
-                .searchable(true)
-                .soft_wrap(true);
-            highlight::install(&mut editor, "http", cx);
-            editor
-        });
+        let editor = editor_state("http", window, cx);
+        let subscriptions = vec![
+            cx.subscribe_in(&editor, window, |view, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::Change) && view.editable {
+                    view.text_changed(window, cx);
+                }
+            }),
+            cx.observe_in(&editor, window, |view, editor, window, cx| {
+                view.selection_moved(&editor, window, cx)
+            }),
+        ];
         Self {
             title,
             part,
             mode: if editable { Mode::Raw } else { Mode::Pretty },
             editable,
             editor,
+            preview: None,
             msg: None,
             exchange: None,
             load: None,
             render: None,
             status: None,
+            language: "http",
+            send: None,
+            url: None,
+            origin: None,
+            length_toggle: false,
+            update_length: true,
+            invisibles: false,
+            full: false,
+            find: None,
+            inspector_open: false,
+            facts: None,
+            facts_task: None,
+            facts_debounce: Debounce::default(),
+            collapsed: HashSet::new(),
+            selection: None,
+            last_selection: 0..0,
+            selection_debounce: Debounce::default(),
+            selection_task: None,
+            action: None,
+            _subscriptions: subscriptions,
         }
+    }
+
+    /// Where "Send to …" and "Export host as HAR…" go.
+    pub(super) fn set_sender(&mut self, send: SendFn) {
+        self.send = Some(send);
+    }
+
+    /// The URL of the loaded exchange (read-only views), for Send to.
+    pub(super) fn set_url(&mut self, url: Option<String>) {
+        self.url = url;
+    }
+
+    /// `scheme://host:port` the edited request goes to (Send to, Copy as).
+    pub(super) fn set_origin(&mut self, origin: Option<String>) {
+        self.origin = origin.filter(|o| !o.trim().is_empty());
+    }
+
+    /// The highlighter: `"http"`, `"json"` or `"text"`.
+    pub(super) fn set_language(&mut self, lang: &'static str, cx: &mut Context<Self>) {
+        if self.language == lang {
+            return;
+        }
+        self.language = lang;
+        if self.mode != Mode::Hex {
+            self.editor.update(cx, |e, cx| e.set_highlighter(lang, cx));
+            if let Some(preview) = &self.preview {
+                preview.update(cx, |e, cx| e.set_highlighter(lang, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Shows the "Update Content-Length" toggle (Repeater, Intruder).
+    pub(super) fn set_length_toggle(&mut self, on: bool) {
+        self.length_toggle = on;
+    }
+
+    /// Whether sending fixes `Content-Length` to the body.
+    pub(super) fn update_length(&self) -> bool {
+        !self.length_toggle || self.update_length
     }
 
     /// Shows one side of exchange `id`, or nothing.
@@ -187,6 +481,11 @@ impl MessageView {
         self.exchange = id.clone();
         self.status = None;
         self.render = None;
+        self.action = None;
+        self.full = false;
+        self.facts = None;
+        self.facts_task = None;
+        self.url = None;
         let Some(id) = id else {
             self.load = None;
             self.set_editor(String::new(), window, cx);
@@ -206,6 +505,7 @@ impl MessageView {
                     Ok(msg) => {
                         view.msg = Some(Arc::new(msg));
                         view.render_text(window, cx);
+                        view.refresh_facts(window, cx);
                     }
                     Err(e) => view.status = Some(e),
                 }
@@ -221,14 +521,19 @@ impl MessageView {
         self.msg = None;
         self.exchange = None;
         self.status = None;
+        self.full = false;
+        self.facts_task = None;
         self.set_editor(text.to_owned(), window, cx);
+        if self.editable {
+            self.text_changed(window, cx);
+        }
     }
 
     pub(super) fn text(&self, cx: &App) -> String {
         self.editor.read(cx).value().to_string()
     }
 
-    pub(super) fn selected_range(&self, cx: &App) -> std::ops::Range<usize> {
+    pub(super) fn selected_range(&self, cx: &App) -> Range<usize> {
         self.editor.read(cx).selected_range()
     }
 
@@ -241,13 +546,61 @@ impl MessageView {
         let text = SharedString::from(text);
         self.editor
             .update(cx, |e, cx| e.set_value(text, window, cx));
+        self.find_target_replaced(window, cx);
         cx.notify();
+    }
+
+    /// `set_value` sends no edit event: an open find bar recomputes its matches.
+    fn find_target_replaced(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(find) = &self.find {
+            find.update(cx, |f, cx| f.target_replaced(window, cx));
+        }
+    }
+
+    /// The editor on screen: the Raw editor, or an editable view's preview.
+    fn shown_editor(&self) -> &Entity<EditorState> {
+        match &self.preview {
+            Some(preview) if self.editable && self.mode != Mode::Raw => preview,
+            _ => &self.editor,
+        }
+    }
+
+    /// The text can be edited where it shows.
+    fn editing(&self) -> bool {
+        self.editable && self.mode == Mode::Raw
+    }
+
+    /// The message as text: the loaded exchange's, else the editor's.
+    fn message_text(&self, cx: &App) -> String {
+        match &self.msg {
+            Some(msg) => raw_text(msg),
+            None => self.text(cx),
+        }
+    }
+
+    /// An edit in an editable view: previews and facts follow.
+    fn text_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::Raw {
+            self.render_text(window, cx);
+        }
+        if self.inspector_open {
+            self.facts_debounce
+                .schedule(window, cx, 300, Self::refresh_facts);
+        }
     }
 
     /// Builds the text for the current mode off the UI thread, then shows it.
     fn render_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editable {
+            return self.render_preview(window, cx);
+        }
         let Some(msg) = self.msg.clone() else { return };
         let mode = self.mode;
+        let opts = ViewOpts {
+            invisibles: self.invisibles,
+            full: self.full,
+        };
+        let content_type = content_type_of(&msg.headers).to_owned();
         if mode == Mode::Hex && msg.binary && self.exchange.is_some() {
             let id = self.exchange.clone().unwrap_or_default();
             let part = self.part.as_str();
@@ -256,10 +609,53 @@ impl MessageView {
                 window,
                 cx,
                 move |api| async move {
-                    let bytes = shared::read_blob(api, id, part, HEX_MAX).await?;
-                    Ok(hex_text(&msg.head, &bytes, msg.body_total))
+                    let bytes = shared::read_blob(api, id, part, opts.hex_max()).await?;
+                    Ok(hex_text(&msg.head, &bytes, msg.body_total, opts))
                 },
                 move |view: &mut Self, result, window, cx| {
+                    view.status = None;
+                    match result {
+                        Ok(text) => view.set_editor(text, window, cx),
+                        Err(e) => view.status = Some(e),
+                    }
+                },
+            ));
+            return;
+        }
+        if mode == Mode::Pretty
+            && let Some(id) = self.exchange.clone()
+            && is_protobuf(&content_type)
+        {
+            let part = self.part.as_str();
+            let bare = !content_type
+                .to_ascii_lowercase()
+                .starts_with("application/grpc");
+            self.status = Some("Loading…".into());
+            self.render = Some(shared::spawn(
+                window,
+                cx,
+                move |mut api| async move {
+                    let head = head_text(&msg.head);
+                    let decoded = async {
+                        let bytes = shared::read_blob(api.clone(), id, part, PROTO_MAX).await?;
+                        let args = json!({"base64": STANDARD.encode(&bytes), "bare": bare});
+                        live::call::<Value>(&mut api, true, "grpc.decode", args).await
+                    }
+                    .await;
+                    Ok(match decoded {
+                        Ok(value) => format!(
+                            "{head}\n\n{}",
+                            serde_json::to_string_pretty(&value).unwrap_or_default()
+                        ),
+                        Err(e) => {
+                            format!(
+                                "{head}\n\n{}\n[protobuf decode failed: {e}]",
+                                binary_note(&msg)
+                            )
+                        }
+                    })
+                },
+                move |view: &mut Self, result: Result<String, String>, window, cx| {
                     view.status = None;
                     match result {
                         Ok(text) => view.set_editor(text, window, cx),
@@ -274,77 +670,970 @@ impl MessageView {
         let job = cx
             .global::<Shared>()
             .runtime
-            .spawn_blocking(move || view_text(&msg, mode));
+            .spawn_blocking(move || view_text(&msg, mode, opts));
         self.render = Some(cx.spawn_in(window, async move |view, cx| {
             let Ok(text) = job.await else { return };
             let _ = view.update_in(cx, |view, window, cx| view.set_editor(text, window, cx));
         }));
     }
 
+    /// Pretty or Hex of the edited text, in the preview editor.
+    fn render_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == Mode::Raw {
+            self.render = None;
+            return;
+        }
+        let lang = if self.mode == Mode::Hex {
+            "text"
+        } else {
+            self.language
+        };
+        let invisibles = self.invisibles;
+        let hex = self.mode == Mode::Hex;
+        let preview = match &self.preview {
+            Some(preview) => preview.clone(),
+            None => {
+                let preview = editor_state(lang, window, cx);
+                self._subscriptions.push(cx.observe_in(
+                    &preview,
+                    window,
+                    |view, editor, window, cx| view.selection_moved(&editor, window, cx),
+                ));
+                self.preview = Some(preview.clone());
+                preview
+            }
+        };
+        preview.update(cx, |e, cx| {
+            e.set_highlighter(lang, cx);
+            e.set_soft_wrap(!hex, window, cx);
+            e.set_show_whitespaces(invisibles, window, cx);
+        });
+        let text = self.text(cx);
+        let update_length = self.update_length();
+        let json = self.language == "json";
+        let job = cx.global::<Shared>().runtime.spawn_blocking(move || {
+            if hex {
+                widgets::hexdump(httpx::to_wire_with(&text, update_length).as_bytes())
+            } else if json {
+                pretty::pretty_body("application/json", &text).unwrap_or(text)
+            } else {
+                pretty::pretty_message(&text)
+            }
+        });
+        let target = preview.clone();
+        self.render = Some(cx.spawn_in(window, async move |view, cx| {
+            let Ok(text) = job.await else { return };
+            let _ = target.update_in(cx, |e, window, cx| {
+                e.set_value(SharedString::from(text), window, cx)
+            });
+            let _ = view.update_in(cx, |view, window, cx| view.find_target_replaced(window, cx));
+        }));
+        if let Some(find) = &self.find {
+            find.update(cx, |f, cx| f.set_target(preview, false, window, cx));
+        }
+    }
+
     fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode != mode {
-            self.mode = mode;
-            let lang = if mode == Mode::Hex { "text" } else { "http" };
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        if !self.editable {
+            let lang = if mode == Mode::Hex {
+                "text"
+            } else {
+                self.language
+            };
             self.editor.update(cx, |e, cx| {
                 e.set_highlighter(lang, cx);
                 e.set_soft_wrap(mode != Mode::Hex, window, cx);
             });
+        } else if mode == Mode::Raw
+            && let Some(find) = &self.find
+        {
+            let editor = self.editor.clone();
+            find.update(cx, |f, cx| f.set_target(editor, true, window, cx));
+        }
+        self.render_text(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_invisibles(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.invisibles = on;
+        self.editor
+            .update(cx, |e, cx| e.set_show_whitespaces(on, window, cx));
+        if let Some(preview) = &self.preview {
+            preview.update(cx, |e, cx| e.set_show_whitespaces(on, window, cx));
+        }
+        if !self.editable {
             self.render_text(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.shown_editor().clone();
+        let editing = self.editing();
+        let find = match &self.find {
+            Some(find) => find.clone(),
+            None => {
+                let find = cx.new(|cx| FindBar::new(target.clone(), editing, window, cx));
+                self._subscriptions.push(cx.subscribe_in(
+                    &find,
+                    window,
+                    |view, _, _: &FindClosed, window, cx| view.close_find(window, cx),
+                ));
+                self.find = Some(find.clone());
+                find
+            }
+        };
+        find.update(cx, |f, cx| {
+            f.set_target(target, editing, window, cx);
+            f.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(find) = self.find.take() {
+            find.update(cx, |f, cx| f.close(cx));
+        }
+        let editor = self.shown_editor().clone();
+        editor.update(cx, |e, cx| e.focus(window, cx));
+        cx.notify();
+    }
+
+    fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector_open = !self.inspector_open;
+        if self.inspector_open {
+            self.refresh_facts(window, cx);
+            let editor = self.shown_editor().clone();
+            self.last_selection = 0..0;
+            self.selection_moved(&editor, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Recomputes the Inspector's facts off the UI thread.
+    fn refresh_facts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.inspector_open {
+            return;
+        }
+        let text = self.message_text(cx);
+        let job = cx
+            .global::<Shared>()
+            .runtime
+            .spawn_blocking(move || inspector::facts(&text));
+        self.facts_task = Some(cx.spawn_in(window, async move |view, cx| {
+            let Ok(facts) = job.await else { return };
+            let _ = view.update(cx, |view, cx| {
+                view.facts = Some(Arc::new(facts));
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The editor notified: a changed selection is decoded for the Inspector.
+    fn selection_moved(
+        &mut self,
+        editor: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.inspector_open {
+            return;
+        }
+        let range = editor.read(cx).selected_range();
+        if range == self.last_selection {
+            return;
+        }
+        self.last_selection = range;
+        self.selection_debounce
+            .schedule(window, cx, 250, Self::decode_selection);
+    }
+
+    fn decode_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.shown_editor().read(cx).selected_value().to_string();
+        if text.is_empty() || text.len() > SELECTION_MAX {
+            self.selection = None;
+            self.selection_task = None;
             cx.notify();
+            return;
+        }
+        self.selection = Some(SelectionInfo {
+            text: text.clone(),
+            ..SelectionInfo::default()
+        });
+        self.selection_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "codec.decode",
+            json!({"data": STANDARD.encode(text.as_bytes()), "b64": true}),
+            move |view: &mut Self, result: Result<Codec, String>, _, _| {
+                let Some(sel) = view.selection.as_mut().filter(|s| s.text == text) else {
+                    return;
+                };
+                if let Ok(codec) = result
+                    && !codec.recipe.is_empty()
+                {
+                    let shown = codec
+                        .text()
+                        .map_or_else(|| "(binary)".to_owned(), str::to_owned);
+                    sel.decoded = Some((shown, codec.recipe_names()));
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Runs `op` (a `codec.bake` step, or `smart`) over the selection; replaces it in an
+    /// editable Raw view, else shows the result in the Inspector.
+    fn convert(&mut self, op: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.shown_editor().clone();
+        let range = editor.read(cx).selected_range();
+        let selected = editor.read(cx).selected_value().to_string();
+        if selected.is_empty() {
+            self.set_status(Some("Select some text first".into()), cx);
+            return;
+        }
+        let apply = self.editing();
+        let data = STANDARD.encode(selected.as_bytes());
+        let (f, args) = if op == "smart" {
+            ("codec.decode", json!({"data": data, "b64": true}))
+        } else {
+            (
+                "codec.bake",
+                json!({"data": data, "b64": true, "recipe": [op]}),
+            )
+        };
+        self.action = Some(shared::request(
+            window,
+            cx,
+            false,
+            f,
+            args,
+            move |view: &mut Self, result: Result<Codec, String>, window, cx| {
+                let codec = match result {
+                    Ok(codec) => codec,
+                    Err(e) => {
+                        view.status = Some(e);
+                        return;
+                    }
+                };
+                let Some(out) = codec.text().map(str::to_owned) else {
+                    view.status = Some("Result is binary — open it in Decoder".into());
+                    return;
+                };
+                if !apply {
+                    view.inspector_open = true;
+                    let sel = view.selection.get_or_insert_with(SelectionInfo::default);
+                    sel.text = selected;
+                    sel.result = Some(out);
+                    return;
+                }
+                view.replace_range(&editor, range, &selected, out, window, cx);
+            },
+        ));
+    }
+
+    /// Replaces `range` with `with` when it still holds `expected`.
+    fn replace_range(
+        &mut self,
+        editor: &Entity<EditorState>,
+        range: Range<usize>,
+        expected: &str,
+        with: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let unchanged = editor
+            .read(cx)
+            .value()
+            .get(range.clone())
+            .is_some_and(|t| t == expected);
+        if !unchanged {
+            self.status = Some("The selection changed; nothing replaced".into());
+            cx.notify();
+            return;
+        }
+        editor.update(cx, |e, cx| {
+            e.set_selected_range(range, cx);
+            e.replace(with, window, cx);
+        });
+    }
+
+    /// The decoded selection replaces it ("Apply decoded").
+    fn apply_decoded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = &self.selection else { return };
+        let Some((decoded, _)) = sel.decoded.clone() else {
+            return;
+        };
+        let expected = sel.text.clone();
+        let editor = self.editor.clone();
+        let range = editor.read(cx).selected_range();
+        self.replace_range(&editor, range, &expected, decoded, window, cx);
+    }
+
+    /// The edited request's absolute URL, from the origin and the request line.
+    fn edited_url(&self, cx: &App) -> Option<String> {
+        let origin = self.origin.as_deref()?;
+        let text = self.text(cx);
+        Some(httpx::target_url(
+            origin,
+            text.lines().next().unwrap_or_default(),
+        ))
+    }
+
+    fn emit(&self, event: ToolEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(send) = self.send.clone() {
+            send(event, window, cx);
         }
     }
-}
 
-impl Render for MessageView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// "Send to Repeater / Intruder": the edited request, or the loaded exchange.
+    fn send_request(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editable {
+            match self.edited_url(cx) {
+                Some(url) => {
+                    let text = self.text(cx);
+                    self.emit(
+                        ToolEvent::SendTo(tool, Handoff::Request { text, url }),
+                        window,
+                        cx,
+                    );
+                }
+                None => self.set_status(Some("Set a target first".into()), cx),
+            }
+            return;
+        }
+        let Some(id) = self.exchange.clone() else {
+            return;
+        };
+        if let Some(url) = self.url.clone() {
+            self.emit(
+                ToolEvent::SendTo(tool, Handoff::Exchange { id, url }),
+                window,
+                cx,
+            );
+            return;
+        }
+        #[derive(Deserialize)]
+        struct Got {
+            url: String,
+        }
+        self.action = Some(shared::request(
+            window,
+            cx,
+            false,
+            "history.get",
+            json!({"id": id}),
+            move |view: &mut Self, result: Result<Got, String>, window, cx| match result {
+                Ok(got) => {
+                    view.url = Some(got.url.clone());
+                    view.emit(
+                        ToolEvent::SendTo(tool, Handoff::Exchange { id, url: got.url }),
+                        window,
+                        cx,
+                    );
+                }
+                Err(e) => view.status = Some(e),
+            },
+        ));
+    }
+
+    fn send_text(
+        &mut self,
+        tool: Tool,
+        selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.shown_editor().read(cx).selected_value().to_string();
+        let text = if selection && !selected.is_empty() {
+            selected
+        } else {
+            self.message_text(cx)
+        };
+        self.emit(ToolEvent::SendTo(tool, Handoff::Text(text)), window, cx);
+    }
+
+    fn copy_as(&mut self, kind: Snippet, window: &mut Window, cx: &mut Context<Self>) {
+        let done = format!("Copied as {}", kind.label());
+        if !self.editable {
+            let Some(id) = self.exchange.clone() else {
+                return;
+            };
+            #[derive(Deserialize)]
+            struct Text {
+                text: String,
+            }
+            self.action = Some(shared::request(
+                window,
+                cx,
+                true,
+                "export.snippet",
+                json!({"id": id, "format": kind.format()}),
+                move |view: &mut Self, result: Result<Text, String>, _, cx| match result {
+                    Ok(t) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(t.text));
+                        view.status = Some(done);
+                    }
+                    Err(e) => view.status = Some(e),
+                },
+            ));
+            return;
+        }
+        let Some(url) = self.edited_url(cx) else {
+            self.set_status(Some("Set a target first".into()), cx);
+            return;
+        };
+        let text = httpx::snippet(&self.text(cx), &url, kind);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_status(Some(done), cx);
+    }
+
+    /// Inserts `text` at the cursor, then selects `select` (a byte range inside it).
+    fn insert(
+        &mut self,
+        text: &'static str,
+        select: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editing() {
+            return;
+        }
+        self.editor.update(cx, |e, cx| {
+            let start = e.selected_range().start;
+            e.replace(text, window, cx);
+            if let Some(r) = select {
+                e.set_selected_range(start + r.start..start + r.end, cx);
+            }
+            e.focus(window, cx);
+        });
+    }
+
+    /// "Load full": the body up to `FULL_MAX`.
+    fn load_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(id), Some(msg)) = (self.exchange.clone(), self.msg.clone()) else {
+            return;
+        };
+        let part = self.part.as_str();
+        self.status = Some("Loading…".into());
+        self.action = Some(shared::spawn(
+            window,
+            cx,
+            move |api| async move { shared::read_blob(api, id, part, FULL_MAX).await },
+            move |view: &mut Self, result: Result<Vec<u8>, String>, window, cx| {
+                view.status = None;
+                match result {
+                    Ok(bytes) => {
+                        let mut full = (*msg).clone();
+                        full.body_total = full.body_total.max(bytes.len() as u64);
+                        full.body = String::from_utf8_lossy(&bytes).into_owned();
+                        full.truncated = false;
+                        view.msg = Some(Arc::new(full));
+                        view.full = true;
+                        view.render_text(window, cx);
+                    }
+                    Err(e) => view.status = Some(e),
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    /// "Save body…": streams the whole body into a file the user picks.
+    fn save_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(id), Some(msg)) = (self.exchange.clone(), self.msg.clone()) else {
+            return;
+        };
+        let part = self.part.as_str();
+        let name = format!(
+            "kage-{id}-{part}.{}",
+            body_extension(content_type_of(&msg.headers))
+        );
+        let choice = cx.prompt_for_new_path(&downloads_dir(), Some(&name));
+        let runtime = cx.global::<Shared>().runtime.clone();
+        let api = cx.global::<Shared>().api.clone();
+        self.action = Some(cx.spawn_in(window, async move |view, cx| {
+            let Ok(Ok(Some(path))) = choice.await else {
+                return;
+            };
+            let _ = view.update(cx, |view, cx| view.set_status(Some("Saving…".into()), cx));
+            let result = match api {
+                None => Err("Not connected to kaged".to_owned()),
+                Some(api) => {
+                    let target = path.clone();
+                    runtime
+                        .spawn(shared::save_blob(api, id, part, target))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r)
+                }
+            };
+            let _ = view.update(cx, |view, cx| {
+                view.status = Some(match result {
+                    Ok(n) => format!("Saved {n} bytes to {}", path.display()),
+                    Err(e) => format!("Cannot save the body: {e}"),
+                });
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The right-click menu of the shown editor.
+    fn context_menu(&self, menu: NativeMenu, cx: &App) -> NativeMenu {
+        let editor = self.shown_editor().read(cx);
+        let has_selection = !editor.selected_range().is_empty();
+        let editing = self.editing();
+        let can_send = self.send.is_some();
+        let has_request = self.editable || self.exchange.is_some();
+        let request = self.part == Part::Req;
+        let mut menu = menu;
+        if editing {
+            let mut convert = NativeMenu::new();
+            for (label, op) in CONVERTS {
+                convert = convert.menu_with_disabled(label, !has_selection, convert_action(op));
+            }
+            menu = menu.submenu("Convert selection", convert).separator();
+        }
+        menu = menu
+            .menu_with_disabled(
+                "Send to Repeater",
+                !(can_send && has_request && request),
+                Box::new(SendToRepeaterMsg),
+            )
+            .menu_with_disabled(
+                "Send to Intruder",
+                !(can_send && has_request && request),
+                Box::new(SendToIntruderMsg),
+            )
+            .menu_with_disabled(
+                "Send selection to Decoder",
+                !can_send,
+                Box::new(SendToDecoder),
+            )
+            .menu_with_disabled("Send to Comparer", !can_send, Box::new(SendToComparer));
+        if has_request && request {
+            menu = menu.submenu(
+                "Copy as",
+                NativeMenu::new()
+                    .menu("cURL", Box::new(CopyAsCurl))
+                    .menu("Python requests", Box::new(CopyAsPython))
+                    .menu("Raw HTTP", Box::new(CopyAsRaw)),
+            );
+        }
+        if editing {
+            menu = menu.submenu(
+                "Insert",
+                NativeMenu::new()
+                    .menu("OAST placeholder {{oast}}", Box::new(InsertOast))
+                    .menu(
+                        "Secret placeholder {{secret:LABEL}}",
+                        Box::new(InsertSecret),
+                    )
+                    .menu(
+                        "Account placeholder {{acct:NAME.password}}",
+                        Box::new(InsertAccount),
+                    ),
+            );
+        }
+        default_context_menu(menu.separator(), editor.context_menu_capabilities())
+    }
+
+    /// The Inspector rail.
+    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let facts = self.facts.clone();
+        let mut sections: Vec<AnyElement> = Vec::new();
+        sections.push(self.selection_section(cx).into_any_element());
+        if let Some(f) = facts {
+            let attrs: Vec<(String, String)> = f
+                .attrs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect();
+            let title = if f.request {
+                "Request attributes".to_owned()
+            } else {
+                "Response attributes".to_owned()
+            };
+            let mut groups: Vec<Section<'_>> = vec![("attrs", title, &attrs)];
+            if f.request {
+                groups.push((
+                    "query",
+                    format!("Query parameters ({})", f.query.len()),
+                    &f.query,
+                ));
+            }
+            let body_title = if f.body_kind.is_empty() {
+                format!("Body parameters ({})", f.body.len())
+            } else {
+                format!("Body parameters ({}) · {}", f.body.len(), f.body_kind)
+            };
+            groups.push(("body", body_title, &f.body));
+            groups.push((
+                "cookies",
+                format!("Cookies ({})", f.cookies.len()),
+                &f.cookies,
+            ));
+            groups.push((
+                "headers",
+                format!("Headers ({})", f.headers.len()),
+                &f.headers,
+            ));
+            for (key, title, rows) in groups {
+                sections.push(self.section(key, title, rows, cx).into_any_element());
+            }
+        }
+        div()
+            .id("inspector-rail")
+            .size_full()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(v_flex().p_2().gap_2().children(sections))
+    }
+
+    fn section_header(
+        &self,
+        key: &'static str,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let open = !self.collapsed.contains(key);
+        h_flex()
+            .id(key)
+            .gap_1()
+            .cursor_pointer()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(if open { "▾" } else { "▸" })
+            .child(title)
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if !view.collapsed.remove(key) {
+                    view.collapsed.insert(key);
+                }
+                cx.notify();
+            }))
+    }
+
+    fn section(
+        &self,
+        key: &'static str,
+        title: String,
+        rows: &[(String, String)],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = !self.collapsed.contains(key);
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap_1()
+            .child(self.section_header(key, title, cx))
+            .when(open, |el| {
+                el.children(rows.iter().enumerate().map(|(i, (name, value))| {
+                    let full = SharedString::from(format!("{name}: {value}"));
+                    let copy = value.clone();
+                    h_flex()
+                        .id((key, i))
+                        .gap_2()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(110.))
+                                .truncate()
+                                .text_color(muted)
+                                .child(name.clone()),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(value.clone()))
+                        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                        })
+                }))
+            })
+    }
+
+    fn selection_section(&self, cx: &mut Context<Self>) -> Div {
+        let open = !self.collapsed.contains("selection");
+        let editing = self.editing();
+        let muted = cx.theme().muted_foreground;
+        let body = match &self.selection {
+            None => v_flex().child(
+                div()
+                    .text_color(muted)
+                    .child("Select text to decode or convert it"),
+            ),
+            Some(sel) => {
+                let preview: String = sel.text.chars().take(200).collect();
+                let mut el = v_flex()
+                    .gap_1()
+                    .child(div().text_color(muted).truncate().child(preview));
+                if let Some((decoded, recipe)) = &sel.decoded {
+                    el = el
+                        .child(div().child(format!("Decoded: {decoded}")))
+                        .child(div().text_color(muted).child(recipe.join(" → ")));
+                }
+                let mut buttons = h_flex().flex_wrap().gap_1();
+                for (label, op) in CONVERTS.iter().take(6) {
+                    let op: &'static str = op;
+                    buttons =
+                        buttons.child(
+                            widgets::button(*label, *label, cx)
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.convert(op, window, cx)
+                                })),
+                        );
+                }
+                if editing {
+                    buttons = buttons.child(
+                        widgets::button("apply-decoded", "Apply decoded", cx)
+                            .xsmall()
+                            .disabled(sel.decoded.is_none())
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.apply_decoded(window, cx)),
+                            ),
+                    );
+                }
+                el = el.child(buttons);
+                if let Some(result) = sel.result.clone() {
+                    let copy = result.clone();
+                    el = el.child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().flex_1().min_w_0().truncate().child(result))
+                            .child(
+                                widgets::button("copy-result", "Copy", cx)
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy.clone(),
+                                        ))
+                                    }),
+                            ),
+                    );
+                }
+                el
+            }
+        };
+        v_flex()
+            .gap_1()
+            .child(self.section_header("selection", "Selection".into(), cx))
+            .when(open, |el| el.child(body))
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> Div {
         let t = cx.theme();
         let m = cx.global::<Shared>().metrics;
         let labels: Vec<SharedString> = ["Pretty", "Raw", "Hex"].map(SharedString::from).into();
         let selected = MODES.iter().position(|&x| x == self.mode).unwrap_or(0);
+        let status = self.status.clone().or_else(|| {
+            (self.editable && self.mode != Mode::Raw)
+                .then(|| "Preview — switch to Raw to edit".to_owned())
+        });
         let status_color = match self.status.as_deref() {
-            Some("Loading…") | None => t.muted_foreground,
+            Some("Loading…") | Some("Saving…") | None => t.muted_foreground,
+            Some(s) if s.starts_with("Copied") || s.starts_with("Saved") => t.muted_foreground,
             Some(_) => t.danger,
         };
-        v_flex()
+        let large = self.msg.as_ref().filter(|_| self.exchange.is_some());
+        let can_load_full =
+            !self.full && large.is_some_and(|m| m.truncated || m.body_total > VIEW_MAX as u64);
+        let can_save = large.is_some_and(|m| m.body_total > 0);
+        let invisibles_tip = if self.editable {
+            "Show non-printable characters — line ends are sent as CRLF"
+        } else {
+            "Show non-printable characters"
+        };
+        h_flex()
+            .flex_none()
+            .h(m.control + px(10.))
+            .px_3()
+            .gap_2()
+            .child(widgets::heading(self.title, cx))
+            .child(widgets::tabs(
+                "message-mode",
+                &labels,
+                selected,
+                true,
+                cx,
+                |view: &mut Self, i, window, cx| view.set_mode(MODES[i], window, cx),
+            ))
+            .child(div().flex_1())
+            .when_some(status, |el, status| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(status_color)
+                        .child(status),
+                )
+            })
+            .when(self.length_toggle, |el| {
+                el.child(
+                    widgets::toggle("update-length", self.update_length, cx)
+                        .label("Update Content-Length")
+                        .tooltip(
+                            "Set Content-Length to the body when sending (Intruder may still fix \
+                             lengths per payload)",
+                        )
+                        .on_click(cx.listener(|view, on: &bool, window, cx| {
+                            view.update_length = *on;
+                            if view.mode == Mode::Hex {
+                                view.render_text(window, cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                widgets::toggle("invisibles", self.invisibles, cx)
+                    .label("\\n")
+                    .tooltip(invisibles_tip)
+                    .on_click(cx.listener(|view, on: &bool, window, cx| {
+                        view.toggle_invisibles(*on, window, cx)
+                    })),
+            )
+            .child(
+                widgets::toggle("find", self.find.is_some(), cx)
+                    .icon(IconName::Search)
+                    .tooltip("Find (⌘F)")
+                    .on_click(cx.listener(|view, on: &bool, window, cx| {
+                        if *on {
+                            view.open_find(window, cx)
+                        } else {
+                            view.close_find(window, cx)
+                        }
+                    })),
+            )
+            .child(
+                widgets::toggle("inspector", self.inspector_open, cx)
+                    .label("Inspector")
+                    .tooltip("Query, body and cookie parameters, headers, selection decoding")
+                    .on_click(
+                        cx.listener(|view, _: &bool, window, cx| view.toggle_inspector(window, cx)),
+                    ),
+            )
+            .when(can_load_full, |el| {
+                el.child(
+                    widgets::button("load-full", "Load full", cx)
+                        .ghost()
+                        .disabled(self.action.is_some() && self.status.is_some())
+                        .on_click(cx.listener(|view, _, window, cx| view.load_full(window, cx))),
+                )
+            })
+            .when(can_save, |el| {
+                el.child(
+                    widgets::button("save-body", "Save body…", cx)
+                        .ghost()
+                        .on_click(cx.listener(|view, _, window, cx| view.save_body(window, cx))),
+                )
+            })
+    }
+
+    fn actions(&self, el: Div, cx: &mut Context<Self>) -> Div {
+        let mut el = el.key_context("KageMessage");
+        for (_, op) in CONVERTS {
+            el = match op {
+                "url_encode" => el.on_action(
+                    cx.listener(|v, _: &UrlEncode, w, cx| v.convert("url_encode", w, cx)),
+                ),
+                "url_decode" => el.on_action(
+                    cx.listener(|v, _: &UrlDecode, w, cx| v.convert("url_decode", w, cx)),
+                ),
+                "base64_encode" => el.on_action(
+                    cx.listener(|v, _: &Base64Encode, w, cx| v.convert("base64_encode", w, cx)),
+                ),
+                "base64_decode" => el.on_action(
+                    cx.listener(|v, _: &Base64Decode, w, cx| v.convert("base64_decode", w, cx)),
+                ),
+                "html_encode" => el.on_action(
+                    cx.listener(|v, _: &HtmlEncode, w, cx| v.convert("html_encode", w, cx)),
+                ),
+                "html_decode" => el.on_action(
+                    cx.listener(|v, _: &HtmlDecode, w, cx| v.convert("html_decode", w, cx)),
+                ),
+                _ => {
+                    el.on_action(cx.listener(|v, _: &SmartDecode, w, cx| v.convert("smart", w, cx)))
+                }
+            };
+        }
+        el.on_action(
+            cx.listener(|v, _: &SendToRepeaterMsg, w, cx| v.send_request(Tool::Repeater, w, cx)),
+        )
+        .on_action(
+            cx.listener(|v, _: &SendToIntruderMsg, w, cx| v.send_request(Tool::Intruder, w, cx)),
+        )
+        .on_action(
+            cx.listener(|v, _: &SendToDecoder, w, cx| v.send_text(Tool::Decoder, true, w, cx)),
+        )
+        .on_action(
+            cx.listener(|v, _: &SendToComparer, w, cx| v.send_text(Tool::Comparer, false, w, cx)),
+        )
+        .on_action(cx.listener(|v, _: &CopyAsCurl, w, cx| v.copy_as(Snippet::Curl, w, cx)))
+        .on_action(cx.listener(|v, _: &CopyAsPython, w, cx| v.copy_as(Snippet::Python, w, cx)))
+        .on_action(cx.listener(|v, _: &CopyAsRaw, w, cx| v.copy_as(Snippet::Raw, w, cx)))
+        .on_action(cx.listener(|v, _: &InsertOast, w, cx| v.insert("{{oast}}", None, w, cx)))
+        .on_action(cx.listener(|v, _: &InsertSecret, w, cx| {
+            v.insert("{{secret:LABEL}}", Some(9..14), w, cx)
+        }))
+        .on_action(cx.listener(|v, _: &InsertAccount, w, cx| {
+            v.insert("{{acct:NAME.password}}", Some(7..11), w, cx)
+        }))
+        .on_action(cx.listener(|v, _: &FindInEditor, w, cx| v.open_find(w, cx)))
+    }
+}
+
+impl Render for MessageView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.shown_editor().clone();
+        let readonly = !self.editing();
+        let view = cx.weak_entity();
+        let editor = Editor::new(&shown)
+            .bordered(false)
+            .readonly(readonly)
+            .aria_label(self.title)
+            .h(relative(1.))
+            .context_menu(move |menu, _, cx| match view.upgrade() {
+                Some(view) => view.read(cx).context_menu(menu, cx),
+                None => menu,
+            });
+        let focus_target = shown.clone();
+        let editor = div()
             .size_full()
             .min_h_0()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .h(m.control + px(10.))
-                    .px_3()
-                    .gap_3()
-                    .child(widgets::heading(self.title, cx))
-                    .when(!self.editable, |el| {
-                        el.child(widgets::tabs(
-                            "message-mode",
-                            &labels,
-                            selected,
-                            true,
-                            cx,
-                            |view: &mut Self, i, window, cx| view.set_mode(MODES[i], window, cx),
-                        ))
-                    })
-                    .child(div().flex_1())
-                    .when_some(self.status.clone(), |el, status| {
-                        el.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(status_color)
-                                .child(status),
-                        )
-                    }),
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                focus_target.update(cx, |e, cx| e.focus(window, cx));
+            })
+            .child(editor);
+        let width = window.viewport_size().width;
+        let body = if self.inspector_open {
+            div().flex_1().min_h_0().child(
+                h_resizable(("message-split", cx.entity_id().as_u64() as usize))
+                    .child(resizable_panel().child(editor))
+                    .child(
+                        resizable_panel()
+                            .size(px(300.))
+                            .size_range(px(220.)..px(520.).min(width))
+                            .child(self.rail(cx)),
+                    ),
             )
-            .child(
-                div().flex_1().min_h_0().child(
-                    Editor::new(&self.editor)
-                        .bordered(false)
-                        .readonly(!self.editable)
-                        .aria_label(self.title)
-                        .h(relative(1.)),
-                ),
-            )
+        } else {
+            div().flex_1().min_h_0().child(editor)
+        };
+        let root = v_flex()
+            .size_full()
+            .min_h_0()
+            .child(self.header(cx))
+            .when_some(self.find.clone(), |el, find| el.child(find))
+            .child(body);
+        self.actions(root, cx)
     }
 }
 
@@ -355,19 +1644,30 @@ mod tests {
     use std::prelude::v1::test;
 
     #[test]
-    fn pretty_and_raw_text() {
-        assert_eq!(
-            pretty_body(r#"{"a":1}"#).as_deref(),
-            Some("{\n  \"a\": 1\n}")
-        );
-        assert_eq!(pretty_body("a=1"), None);
-        assert_eq!(pretty_body("{broken"), None);
+    fn raw_text_joins_head_and_body() {
         let msg = Message {
             head: "HTTP/1.1 200 OK\r\nA: b\r\n\r\n".into(),
             body: "hi".into(),
             ..Message::default()
         };
         assert_eq!(raw_text(&msg), "HTTP/1.1 200 OK\nA: b\n\nhi");
+        assert_eq!(
+            view_text(
+                &msg,
+                Mode::Raw,
+                ViewOpts {
+                    invisibles: true,
+                    full: false
+                }
+            ),
+            "HTTP/1.1 200 OK␍␊\nA: b␍␊\n␍␊\nhi"
+        );
+    }
+
+    #[test]
+    fn control_characters_show() {
+        assert_eq!(visible_controls("a\r\nb\x00"), "a␍␊\nb␀");
+        assert_eq!(visible_controls("\t\x7f\x1b"), "\t␡␛");
     }
 
     fn big(body: String) -> Message {
@@ -382,30 +1682,51 @@ mod tests {
     #[test]
     fn raw_view_is_capped() {
         let msg = big("a".repeat(300 * 1024));
-        let text = view_text(&msg, Mode::Raw);
+        let text = view_text(&msg, Mode::Raw, ViewOpts::default());
         assert!(text.ends_with("[showing the first 256 KiB of 307200 bytes]"));
         let body = text
             .strip_prefix("HTTP/1.1 200 OK\n\n")
             .and_then(|t| t.split("\n\n[showing").next())
             .expect("raw text is head, blank line, body, note");
         assert_eq!(body.len(), VIEW_MAX);
+        let full = ViewOpts {
+            full: true,
+            ..ViewOpts::default()
+        };
+        assert!(!view_text(&msg, Mode::Raw, full).contains("[showing"));
+        let mut huge = big("a".repeat(1024));
+        huge.body_total = FULL_MAX + 1;
+        assert!(view_text(&huge, Mode::Raw, full).ends_with(&format!(
+            "[showing the first 32 MiB of {} bytes — use Save body]",
+            FULL_MAX + 1
+        )));
     }
 
     #[test]
     fn cap_respects_char_boundaries() {
         let msg = big("é".repeat(200 * 1024));
         for mode in [Mode::Raw, Mode::Pretty] {
-            assert!(view_text(&msg, mode).ends_with("of 409600 bytes]"));
+            assert!(view_text(&msg, mode, ViewOpts::default()).ends_with("of 409600 bytes]"));
         }
     }
 
     #[test]
     fn hex_view_is_capped() {
         let msg = big("a".repeat(300 * 1024));
-        let text = view_text(&msg, Mode::Hex);
+        let text = view_text(&msg, Mode::Hex, ViewOpts::default());
         assert!(text.ends_with("[showing the first 256 KiB of 307200 bytes]"));
         // 19 head bytes ("HTTP/1.1 200 OK\r\n\r\n") + 256 KiB of body, then the note line.
         let dumped = 19 + VIEW_MAX;
         assert_eq!(text.lines().count(), dumped.div_ceil(16) + 1);
+    }
+
+    #[test]
+    fn body_kinds() {
+        assert!(is_protobuf("application/grpc+proto"));
+        assert!(is_protobuf("application/x-protobuf; charset=x"));
+        assert!(!is_protobuf("application/json"));
+        assert_eq!(body_extension("application/json; charset=utf-8"), "json");
+        assert_eq!(body_extension("image/png"), "bin");
+        assert_eq!(body_extension("text/plain"), "txt");
     }
 }

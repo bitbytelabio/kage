@@ -21,15 +21,9 @@ use crate::daemon::{Cx, Daemon};
 /// How long one owner's Rhai filter may run on one item.
 const FILTER_BUDGET: Duration = Duration::from_millis(50);
 
-/// One session's intercept settings.
+/// The matchers one phase of an owner holds by.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Owner {
-    pub sources: BTreeSet<String>,
-    pub requests: bool,
-    pub responses: bool,
-    pub websocket: bool,
-    /// Seconds until a held item is forwarded unchanged; `0` waits forever.
-    pub timeout_secs: u64,
+pub(crate) struct PhaseRules {
     /// Hold out-of-scope URLs too.
     pub scope_all: bool,
     /// Host names (exact or `*.suffix`, lower case); empty: any.
@@ -44,6 +38,30 @@ pub(crate) struct Owner {
     pub filter: Option<Filter>,
 }
 
+impl PhaseRules {
+    fn host_ok(&self, host: &str) -> bool {
+        (self.hosts.is_empty() || self.hosts.iter().any(|h| host_matches(h, host)))
+            && !self.skip_hosts.iter().any(|h| host_matches(h, host))
+    }
+}
+
+/// One session's intercept settings.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Owner {
+    pub sources: BTreeSet<String>,
+    pub requests: bool,
+    pub responses: bool,
+    pub websocket: bool,
+    /// Seconds until a held item is forwarded unchanged; `0` waits forever.
+    pub timeout_secs: u64,
+    /// The matchers for requests, and for the other phases without their own.
+    pub rules: PhaseRules,
+    /// The matchers for responses; `None`: `rules`.
+    pub response_rules: Option<PhaseRules>,
+    /// The matchers for WebSocket messages; `None`: `rules`.
+    pub ws_rules: Option<PhaseRules>,
+}
+
 impl Owner {
     fn wants_phase(&self, p: InterceptPhase) -> bool {
         match p {
@@ -53,13 +71,18 @@ impl Owner {
         }
     }
 
-    fn host_ok(&self, host: &str) -> bool {
-        (self.hosts.is_empty() || self.hosts.iter().any(|h| host_matches(h, host)))
-            && !self.skip_hosts.iter().any(|h| host_matches(h, host))
+    /// The matchers items of phase `p` are held by.
+    fn rules_for(&self, p: InterceptPhase) -> &PhaseRules {
+        match p {
+            InterceptPhase::Request => &self.rules,
+            InterceptPhase::Response => self.response_rules.as_ref().unwrap_or(&self.rules),
+            InterceptPhase::Ws => self.ws_rules.as_ref().unwrap_or(&self.rules),
+        }
     }
 
     /// Whether this owner holds the item (its source and scope already checked).
     fn matches(&self, ctx: &HoldCtx<'_>, url: &str) -> bool {
+        let r = self.rules_for(ctx.phase);
         let req = &ctx.flow.request;
         // A plain WebSocket inside CONNECT shows (and matches) as its GET handshake.
         let method =
@@ -69,14 +92,13 @@ impl Owner {
                 req.method.as_str()
             };
         if !self.wants_phase(ctx.phase)
-            || !self.host_ok(&kage_engine::uri_hostname(&req.url).to_ascii_lowercase())
-            || (!self.methods.is_empty()
-                && !self.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
-            || self.url_regex.as_ref().is_some_and(|re| !re.is_match(url))
+            || !r.host_ok(&kage_engine::uri_hostname(&req.url).to_ascii_lowercase())
+            || (!r.methods.is_empty() && !r.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
+            || r.url_regex.as_ref().is_some_and(|re| !re.is_match(url))
         {
             return false;
         }
-        let Some(f) = &self.filter else {
+        let Some(f) = &r.filter else {
             return true;
         };
         let req_headers = pairs(&req.header);
@@ -213,10 +235,9 @@ pub(crate) fn install_hooks(d: &Arc<Daemon>) {
             let inside = scope_in(&d, &url);
             let mut timeout = None;
             let mut owners = BTreeSet::new();
-            for (id, o) in candidates
-                .into_iter()
-                .filter(|(_, o)| (o.scope_all || inside) && o.matches(ctx, &url))
-            {
+            for (id, o) in candidates.into_iter().filter(|(_, o)| {
+                (o.rules_for(ctx.phase).scope_all || inside) && o.matches(ctx, &url)
+            }) {
                 timeout = merge_timeout(timeout, o.timeout_secs);
                 owners.insert(id);
             }
@@ -279,26 +300,9 @@ fn find(cx: &Cx, a: &Args<'_>) -> Result<std::sync::Arc<InterceptItem>, CallErro
         })
 }
 
-/// An owner from `icpt.on` arguments.
-fn owner_of(cx: &Cx, a: &Args<'_>) -> Result<Owner, CallError> {
-    let mut sources: BTreeSet<String> = a.strings("sources").into_iter().collect();
-    if sources.is_empty() && a.get("sources").is_none() {
-        sources.insert(cx.s.tag.clone());
-    }
-    let phases = a.strings("phases");
-    let (requests, responses, websocket) = if phases.is_empty() {
-        (true, a.bool("responses")?, a.bool("websocket")?)
-    } else {
-        for p in &phases {
-            if !matches!(p.as_str(), "request" | "response" | "ws") {
-                return Err(CallError::usage(format!(
-                    "phases: request, response or ws, got {p:?}"
-                )));
-            }
-        }
-        let has = |p: &str| phases.iter().any(|x| x == p);
-        (has("request"), has("response"), has("ws"))
-    };
+/// The matchers of one phase from `icpt.on` arguments (the flat keys, or a
+/// `response_rules`/`ws_rules` map).
+fn phase_rules(a: &Args<'_>) -> Result<PhaseRules, CallError> {
     let scope = a.str_or("scope", "in");
     if scope != "in" && scope != "all" {
         return Err(CallError::usage(format!(
@@ -313,12 +317,7 @@ fn owner_of(cx: &Cx, a: &Args<'_>) -> Result<Owner, CallError> {
         .str("filter")
         .map(|src| Filter::compile(&src).map_err(|e| CallError::usage(format!("filter: {e}")).with_hint("a Rhai expression over `f`, e.g. f.method == \"POST\" && f.path.starts_with(\"/api/\")")))
         .transpose()?;
-    Ok(Owner {
-        sources,
-        requests,
-        responses,
-        websocket,
-        timeout_secs: timeout_of(a)?,
+    Ok(PhaseRules {
         scope_all: scope == "all",
         hosts: a
             .strings("host")
@@ -340,6 +339,92 @@ fn owner_of(cx: &Cx, a: &Args<'_>) -> Result<Owner, CallError> {
     })
 }
 
+/// The `key` map of `v` (`response_rules` or `ws_rules`) as matchers; `None` when absent.
+fn rules_arg(v: &Value, key: &str) -> Result<Option<PhaseRules>, CallError> {
+    let parsed;
+    let obj = match v.get(key) {
+        None | Some(Value::Null) => return Ok(None),
+        // A map written as JSON text (CLI, MCP clients that stringify).
+        Some(Value::String(s)) => {
+            parsed = serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or_else(|| CallError::usage(format!("{key} must be an object")))?;
+            &parsed
+        }
+        Some(o @ Value::Object(_)) => o,
+        Some(_) => return Err(CallError::usage(format!("{key} must be an object"))),
+    };
+    if let Some(map) = obj.as_object()
+        && let Some(bad) = map.keys().find(|k| !PHASE_RULE_KEYS.contains(&k.as_str()))
+    {
+        return Err(CallError::usage(format!(
+            "{key}.{bad} is not a matcher; use {}",
+            PHASE_RULE_KEYS.join(", ")
+        )));
+    }
+    phase_rules(&Args::new("icpt.on", obj)).map(Some)
+}
+
+/// The keys of a `response_rules` / `ws_rules` object.
+const PHASE_RULE_KEYS: [&str; 6] = [
+    "scope",
+    "host",
+    "skip_host",
+    "methods",
+    "url_regex",
+    "filter",
+];
+
+/// An owner from `icpt.on` arguments `v` (`a` over the same map).
+fn owner_of(cx: &Cx, a: &Args<'_>, v: &Value) -> Result<Owner, CallError> {
+    owner_from(&cx.s.tag, a, v)
+}
+
+/// [`owner_of`] for a session tagged `tag`.
+fn owner_from(tag: &str, a: &Args<'_>, v: &Value) -> Result<Owner, CallError> {
+    let mut sources: BTreeSet<String> = a.strings("sources").into_iter().collect();
+    if sources.is_empty() && a.get("sources").is_none() {
+        sources.insert(tag.to_owned());
+    }
+    let phases = a.strings("phases");
+    let (requests, responses, websocket) = if phases.is_empty() {
+        (true, a.bool("responses")?, a.bool("websocket")?)
+    } else {
+        for p in &phases {
+            if !matches!(p.as_str(), "request" | "response" | "ws") {
+                return Err(CallError::usage(format!(
+                    "phases: request, response or ws, got {p:?}"
+                )));
+            }
+        }
+        let has = |p: &str| phases.iter().any(|x| x == p);
+        (has("request"), has("response"), has("ws"))
+    };
+    Ok(Owner {
+        sources,
+        requests,
+        responses,
+        websocket,
+        timeout_secs: timeout_of(a)?,
+        rules: phase_rules(a)?,
+        response_rules: rules_arg(v, "response_rules")?,
+        ws_rules: rules_arg(v, "ws_rules")?,
+    })
+}
+
+/// The matchers as `icpt.on` takes them.
+fn rules_json(r: &PhaseRules) -> Value {
+    json!({
+        "scope": if r.scope_all { "all" } else { "in" },
+        "host": r.hosts,
+        "skip_host": r.skip_hosts,
+        "methods": r.methods,
+        "url_regex": r.url_regex.as_ref().map(Regex::as_str),
+        "filter": r.filter.as_ref().map(Filter::source),
+    })
+}
+
 fn owner_json(o: &Owner) -> Value {
     let mut phases = Vec::new();
     if o.requests {
@@ -351,17 +436,13 @@ fn owner_json(o: &Owner) -> Value {
     if o.websocket {
         phases.push("ws");
     }
-    json!({
-        "sources": o.sources,
-        "phases": phases,
-        "timeout": o.timeout_secs,
-        "scope": if o.scope_all { "all" } else { "in" },
-        "host": o.hosts,
-        "skip_host": o.skip_hosts,
-        "methods": o.methods,
-        "url_regex": o.url_regex.as_ref().map(Regex::as_str),
-        "filter": o.filter.as_ref().map(Filter::source),
-    })
+    let mut out = rules_json(&o.rules);
+    out["sources"] = json!(o.sources);
+    out["phases"] = json!(phases);
+    out["timeout"] = json!(o.timeout_secs);
+    out["response_rules"] = o.response_rules.as_ref().map_or(Value::Null, rules_json);
+    out["ws_rules"] = o.ws_rules.as_ref().map_or(Value::Null, rules_json);
+    out
 }
 
 pub(super) fn register(r: &mut Registry<Cx>) {
@@ -383,10 +464,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("filter", "string", "only flows this Rhai expression (or fn filter(f)) returns true for"),
                 ("timeout", "int", "seconds until forwarded unchanged (default 120; 0 = forever)"),
                 ("scope", "string", "in (default) or all"),
+                ("response_rules", "map", "matchers for held responses (scope, host, skip_host, methods, url_regex, filter); absent: same as requests"),
+                ("ws_rules", "map", "matchers for held WebSocket messages (scope, host, skip_host, methods, url_regex, filter); absent: same as requests"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("icpt.on", &v);
-            let owner = owner_of(&cx, &a)?;
+            let owner = owner_of(&cx, &a, &v)?;
             let out = owner_json(&owner);
             cx.d.icpt.lock().unwrap_or_else(|e| e.into_inner()).insert(cx.s.id.clone(), owner);
             apply(&cx.d);
@@ -750,27 +833,104 @@ mod tests {
 
     #[test]
     fn host_patterns() {
-        let o = Owner {
+        let o = PhaseRules {
             hosts: vec!["*.example.com".into(), "api.test".into()],
-            ..Owner::default()
+            ..PhaseRules::default()
         };
         assert!(o.host_ok("a.example.com"));
         assert!(o.host_ok("example.com"));
         assert!(o.host_ok("api.test"));
         assert!(!o.host_ok("badexample.com"));
-        assert!(Owner::default().host_ok("anything"));
-        let skip = Owner {
+        assert!(PhaseRules::default().host_ok("anything"));
+        let skip = PhaseRules {
             skip_hosts: vec!["*.google.com".into()],
-            ..Owner::default()
+            ..PhaseRules::default()
         };
         assert!(!skip.host_ok("www.google.com"));
         assert!(!skip.host_ok("google.com"));
         assert!(skip.host_ok("example.org"));
         assert!(skip.host_ok("notgoogle.com"));
-        let both = Owner {
+        let both = PhaseRules {
             hosts: vec!["*.google.com".into()],
             ..skip
         };
         assert!(!both.host_ok("a.google.com"), "skip_host wins over host");
+    }
+
+    fn owner(v: &Value) -> Result<Owner, CallError> {
+        owner_from("agent", &Args::new("icpt.on", v), v)
+    }
+
+    #[test]
+    fn response_rules_replace_the_flat_matchers_for_responses() {
+        let o = owner(&json!({
+            "host": ["a.test"],
+            "methods": ["post"],
+            "responses": true,
+            "response_rules": {"host": ["B.test"], "scope": "all"},
+        }))
+        .expect("owner");
+        assert_eq!(o.rules_for(InterceptPhase::Request).hosts, ["a.test"]);
+        assert_eq!(o.rules_for(InterceptPhase::Request).methods, ["POST"]);
+        let resp = o.rules_for(InterceptPhase::Response);
+        assert_eq!(resp.hosts, ["b.test"]);
+        assert!(resp.methods.is_empty() && resp.scope_all);
+        assert!(
+            !o.rules_for(InterceptPhase::Request).scope_all,
+            "the request scope stays in"
+        );
+        assert_eq!(
+            o.rules_for(InterceptPhase::Ws).hosts,
+            ["a.test"],
+            "no ws_rules: the flat matchers"
+        );
+    }
+
+    #[test]
+    fn without_phase_rules_every_phase_uses_the_flat_matchers() {
+        let o = owner(&json!({"host": "a.test", "response_rules": null})).expect("owner");
+        assert!(o.response_rules.is_none() && o.ws_rules.is_none());
+        assert_eq!(o.rules_for(InterceptPhase::Response).hosts, ["a.test"]);
+        assert_eq!(o.rules_for(InterceptPhase::Ws).hosts, ["a.test"]);
+    }
+
+    #[test]
+    fn owner_json_echoes_phase_rules() {
+        let o = owner(&json!({
+            "host": ["a.test"],
+            "response_rules": {"host": ["b.test"], "url_regex": "^https://"},
+        }))
+        .expect("owner");
+        let j = owner_json(&o);
+        assert_eq!(j["host"], json!(["a.test"]));
+        assert_eq!(j["scope"], "in");
+        assert_eq!(j["response_rules"]["host"], json!(["b.test"]));
+        assert_eq!(j["response_rules"]["url_regex"], "^https://");
+        assert_eq!(j["response_rules"]["scope"], "in");
+        assert_eq!(j["ws_rules"], Value::Null);
+        assert_eq!(j["sources"], json!(["agent"]));
+    }
+
+    #[test]
+    fn phase_rules_must_be_maps() {
+        let err = owner(&json!({"response_rules": 5})).expect_err("a number");
+        assert_eq!(err.message, "response_rules must be an object");
+        let err = owner(&json!({"ws_rules": [1]})).expect_err("an array");
+        assert_eq!(err.message, "ws_rules must be an object");
+        let err = owner(&json!({"response_rules": {"hosts": ["a.test"]}})).expect_err("a typo");
+        assert!(
+            err.message
+                .starts_with("response_rules.hosts is not a matcher"),
+            "{}",
+            err.message
+        );
+        let err = owner(&json!({"ws_rules": {"scope": "out"}})).expect_err("a bad scope");
+        assert!(
+            err.message.contains("scope must be in or all"),
+            "{}",
+            err.message
+        );
+        let o = owner(&json!({"ws_rules": "{\"host\": [\"c.test\"]}"})).expect("JSON text");
+        assert_eq!(o.rules_for(InterceptPhase::Ws).hosts, ["c.test"]);
     }
 }

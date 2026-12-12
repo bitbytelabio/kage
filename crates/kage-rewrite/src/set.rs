@@ -6,8 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use jiff::Timestamp;
 use serde::Serialize;
 
-use crate::rule::{CompiledRule, PHASE_REQUEST, RewriteRule, compile_rule};
-use crate::{Error, trace};
+use crate::engine::expand_replace;
+use crate::rule::{
+    ACTION_REPLACE_BODY, ACTION_SET_BODY, CompiledRule, MAX_BODY_SIZE, PHASE_REQUEST,
+    PHASE_RESPONSE, PHASE_WS_MESSAGE, RewriteRule, compile_rule,
+};
+use crate::{Error, Request, Response, trace};
 
 /// Configures a compiled [`Set`].
 #[derive(Debug, Clone, Default)]
@@ -26,6 +30,7 @@ pub struct Options {
 pub struct Set {
     pub(crate) request: Vec<CompiledRule>,
     pub(crate) response: Vec<CompiledRule>,
+    pub(crate) ws: Vec<CompiledRule>,
     load_errors: BTreeMap<i64, Error>,
     trace_key: Vec<u8>,
     errors: Option<Arc<ErrorLog>>,
@@ -38,6 +43,7 @@ impl Set {
         let mut s = Set {
             request: Vec::new(),
             response: Vec::new(),
+            ws: Vec::new(),
             load_errors: BTreeMap::new(),
             trace_key: opts.trace_key,
             errors: opts.errors,
@@ -50,10 +56,64 @@ impl Set {
                     s.load_errors.insert(r.id, e);
                 }
                 Ok(c) if r.phase == PHASE_REQUEST => s.request.push(c),
+                Ok(c) if r.phase == PHASE_WS_MESSAGE => s.ws.push(c),
                 Ok(c) => s.response.push(c),
             }
         }
         s
+    }
+
+    /// Runs the enabled `ws_message` rules on one WebSocket message, in order, each seeing the
+    /// output of the previous one. `handshake` is the upgrade request the matchers see;
+    /// `in_scope` is as in [`crate::Input`]. Binary messages and messages over
+    /// [`MAX_BODY_SIZE`] are left alone. A rule whose replacement fails changes nothing and
+    /// records its error. Returns the new message only when it changed.
+    pub fn apply_ws(
+        &self,
+        handshake: &Request,
+        from_client: bool,
+        binary: bool,
+        body: &[u8],
+        in_scope: Option<bool>,
+    ) -> Option<Vec<u8>> {
+        if self.ws.is_empty() || binary || body.len() > MAX_BODY_SIZE {
+            return None;
+        }
+        let no_resp = Response::default();
+        let mut buf: Option<Vec<u8>> = None;
+        for r in &self.ws {
+            if !r.scope_matches(in_scope)
+                || r.direction.is_some_and(|d| d != from_client)
+                || !r.match_head(handshake, &no_resp)
+            {
+                continue;
+            }
+            // A rule is atomic: its writes land only when every action succeeded.
+            let mut next: Option<Vec<u8>> = None;
+            let mut failed = false;
+            for a in &r.actions {
+                let src = next.as_deref().or(buf.as_deref()).unwrap_or(body);
+                let out = match (&a.re, a.typ.as_str()) {
+                    (Some(re), ACTION_REPLACE_BODY) => match expand_replace(re, src, &a.value) {
+                        Some(out) => out,
+                        None => {
+                            self.record_error(r.id, trace::ERR_CLASS_EXPANSION);
+                            failed = true;
+                            break;
+                        }
+                    },
+                    (_, ACTION_SET_BODY) => a.value.as_bytes().into(),
+                    _ => continue,
+                };
+                if *out != *src {
+                    next = Some(out.into_owned());
+                }
+            }
+            if !failed && next.is_some() {
+                buf = next;
+            }
+        }
+        buf.filter(|b| b.as_slice() != body)
     }
 
     /// The number of rules the snapshot runs in a phase.
@@ -67,10 +127,11 @@ impl Set {
     }
 
     pub(crate) fn rules(&self, phase: &str) -> &[CompiledRule] {
-        if phase == PHASE_REQUEST {
-            &self.request
-        } else {
-            &self.response
+        match phase {
+            PHASE_REQUEST => &self.request,
+            PHASE_RESPONSE => &self.response,
+            PHASE_WS_MESSAGE => &self.ws,
+            _ => &[],
         }
     }
 
