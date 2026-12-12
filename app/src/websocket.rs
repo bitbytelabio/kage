@@ -5,6 +5,9 @@ use serde::Deserialize;
 
 use super::{events, grid::GridRow};
 
+/// The Time column of [`grid_row`].
+const TIME_COL: usize = 4;
+
 /// A `ws.messages` row (or a `ws.message` reply).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -84,6 +87,15 @@ pub(super) fn body_text(m: &WsMsg) -> String {
     }
 }
 
+/// The Type cell: the message type, marked when kaged stored it cut.
+fn type_label(m: &WsMsg) -> String {
+    if m.truncated {
+        format!("{} · truncated", m.kind)
+    } else {
+        m.kind.clone()
+    }
+}
+
 /// `#`, Direction, Type, Length, Time, Message.
 pub(super) fn grid_row(key: usize, m: &WsMsg) -> GridRow {
     GridRow::new(
@@ -91,12 +103,13 @@ pub(super) fn grid_row(key: usize, m: &WsMsg) -> GridRow {
         [
             m.seq.to_string(),
             direction_label(&m.dir).to_owned(),
-            m.kind.clone(),
+            type_label(m),
             m.size.to_string(),
             events::local_time(m.ts, "%H:%M:%S"),
             preview(m),
         ],
     )
+    .sort_key(TIME_COL, m.ts)
 }
 
 #[cfg(test)]

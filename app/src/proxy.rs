@@ -13,6 +13,7 @@ use gpui::{
         menu::{DropdownMenu, PopupMenuItem},
         resizable_panel,
         table::{TableEvent, TableState},
+        tooltip::Tooltip,
         v_flex, v_resizable,
     },
     prelude::*,
@@ -53,8 +54,14 @@ const TABS: [&str; 5] = [
 ];
 /// The longest hold timeout kaged accepts.
 const MAX_TIMEOUT_SECS: u64 = 365 * 86_400;
-/// Recorded messages WebSockets history loads per socket.
-const WS_MSG_CAP: i64 = 5000;
+/// Recorded messages WebSockets history loads per socket before "Load more" asks for more.
+const WS_MSG_CAP: usize = 5000;
+/// Messages each "Load more" adds.
+const WS_MSG_PAGE: usize = 1000;
+/// `ws.messages` rows per request (kaged's maximum).
+const WS_ROWS_PER_REQUEST: usize = 200;
+const HELD_TIME_COL: usize = 1;
+const SOCKET_STARTED_COL: usize = 4;
 const WS_DIRS: &[&str] = &["All", "To server", "To client"];
 const INTERCEPT: usize = 0;
 const HISTORY: usize = 1;
@@ -537,6 +544,10 @@ pub(super) struct ProxyView {
     ws_msgs: Vec<WsMsg>,
     /// `ws.messages` rows fetched (the next offset).
     ws_loaded: i64,
+    /// Messages to load before stopping: [`WS_MSG_CAP`], raised by "Load more".
+    ws_limit: usize,
+    /// kaged had rows past `ws_loaded` when the last page came back.
+    ws_more: bool,
     ws_msg_table: Entity<TableState<Grid>>,
     /// 0 All, 1 To server, 2 To client.
     ws_dir: usize,
@@ -556,6 +567,8 @@ pub(super) struct ProxyView {
     ws_msgs_task: Option<Task<()>>,
     ws_msg_task: Option<Task<()>>,
     ws_msgs_debounce: Debounce,
+    /// Throttles reloading while the search text is typed.
+    ws_search_debounce: Debounce,
     ws_error: Option<String>,
     match_replace: Entity<MatchReplaceView>,
     hooks: Entity<HooksView>,
@@ -819,7 +832,12 @@ impl ProxyView {
             ),
             cx.subscribe_in(&ws_search, window, |view, _, e: &InputEvent, window, cx| {
                 if matches!(e, InputEvent::Change) {
-                    view.reload_messages(window, cx);
+                    view.ws_search_debounce.schedule(
+                        window,
+                        cx,
+                        300,
+                        |v: &mut Self, window, cx| v.reload_messages(window, cx),
+                    );
                 }
             }),
             cx.subscribe(&ws_socket_filter, |view, _, e: &InputEvent, cx| {
@@ -939,6 +957,8 @@ impl ProxyView {
             ws_revision: 0,
             ws_msgs: Vec::new(),
             ws_loaded: 0,
+            ws_limit: WS_MSG_CAP,
+            ws_more: false,
             ws_msg_table,
             ws_dir: 0,
             ws_type: 0,
@@ -954,6 +974,7 @@ impl ProxyView {
             ws_msgs_task: None,
             ws_msg_task: None,
             ws_msgs_debounce: Debounce::default(),
+            ws_search_debounce: Debounce::default(),
             ws_error: None,
             match_replace,
             hooks,
@@ -1002,6 +1023,33 @@ impl ProxyView {
     /// Persists the filter settings (global, like Burp's).
     fn persist_filter(&mut self, cx: &mut Context<Self>) {
         cx.emit(ToolEvent::HistoryFilter(self.settings.clone()));
+    }
+
+    /// Takes intercept rules and history filter settings another Proxy window changed: the
+    /// rules panel and filter controls show them, and nothing is emitted back. kaged already
+    /// holds the rules (intercept is per daemon session), so none are re-sent.
+    pub(super) fn apply_prefs(
+        &mut self,
+        intercept: &InterceptPrefs,
+        filter: &FilterSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.intercept = intercept.clone();
+        if !intercept.sources.is_empty() {
+            self.icpt_sources = intercept.sources.iter().cloned().collect();
+        }
+        self.fill_rules(window, cx);
+        self.settings = filter.clone();
+        // `fill` emits no Change, so the extension subscriptions do not persist these back.
+        fill(
+            &self.show_only_ext,
+            filter.show_only_ext.clone(),
+            window,
+            cx,
+        );
+        fill(&self.hide_ext, filter.hide_ext.clone(), window, cx);
+        self.apply_filter(cx);
     }
 
     /// Flips one filter setting and re-applies.
@@ -1113,6 +1161,8 @@ impl ProxyView {
         self.ws_detail
             .update(cx, |e, cx| e.set_value("", window, cx));
         self.ws_rhai.update(cx, |r, cx| r.clear(window, cx));
+        self.ws_search_debounce.cancel();
+        self.ws_pane = 1;
         self.clear_messages(window, cx);
         self.rebuild_ws(cx);
         self.match_replace.update(cx, |v, cx| v.reset(window, cx));
@@ -1402,6 +1452,7 @@ impl ProxyView {
                         h.tag.clone(),
                     ],
                 )
+                .sort_key(HELD_TIME_COL, h.t)
             })
             .collect();
         let selected = self
@@ -1437,7 +1488,14 @@ impl ProxyView {
                         let text = held_text(&item);
                         let lang = if item.phase == "ws" { "json" } else { "http" };
                         let origin = httpx::origin(&item.url).to_owned();
+                        // Only a request offers Send to Repeater/Intruder and Copy as.
+                        let part = if matches!(item.phase.as_str(), "response" | "ws") {
+                            Part::Resp
+                        } else {
+                            Part::Req
+                        };
                         view.held_editor.update(cx, |e, cx| {
+                            e.set_part(part);
                             e.set_language(lang, cx);
                             e.set_origin(Some(origin));
                             e.set_text(&text, window, cx);
@@ -1664,8 +1722,17 @@ impl ProxyView {
             RowAction::Drop => ("icpt.drop", json!({"id": h.id.to_string()})),
             RowAction::SkipHost => {
                 let host = traffic::hostname(&h.url);
-                if !host.is_empty() && !self.intercept.skip_hosts.contains(&host) {
-                    self.intercept.skip_hosts.push(host);
+                if !host.is_empty() {
+                    // Responses and WebSockets with their own rules skip the host too.
+                    let p = &mut self.intercept;
+                    let custom = [p.response_rules.as_mut(), p.ws_rules.as_mut()];
+                    let skip_lists = std::iter::once(&mut p.skip_hosts)
+                        .chain(custom.into_iter().flatten().map(|r| &mut r.skip_hosts));
+                    for skip in skip_lists {
+                        if !skip.contains(&host) {
+                            skip.push(host.clone());
+                        }
+                    }
                     self.fill_rules(window, cx);
                 }
                 let fwd = ("icpt.fwd", self.fwd_args(h.id, false, cx));
@@ -2434,6 +2501,7 @@ impl ProxyView {
                         super::events::local_time(r.t, "%H:%M:%S %-d %b %Y"),
                     ],
                 )
+                .sort_key(SOCKET_STARTED_COL, r.t)
             })
             .collect();
         let selected = self
@@ -2452,6 +2520,7 @@ impl ProxyView {
 
     fn select_socket(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.ws_selected = Some(id.clone());
+        self.ws_pane = 1;
         self.clear_messages(window, cx);
         self.load_messages(window, cx);
         self.ws_detail_task = Some(shared::request(
@@ -2475,8 +2544,9 @@ impl ProxyView {
     fn clear_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ws_msgs.clear();
         self.ws_loaded = 0;
+        self.ws_limit = WS_MSG_CAP;
+        self.ws_more = false;
         self.ws_msg_selected = None;
-        self.ws_pane = 1;
         self.ws_msgs_task = None;
         self.ws_msg_task = None;
         self.ws_msgs_debounce.cancel();
@@ -2492,6 +2562,13 @@ impl ProxyView {
         self.load_messages(window, cx);
     }
 
+    /// "Load more": raises the limit by [`WS_MSG_PAGE`] and fetches on from `ws_loaded`.
+    fn load_more_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ws_limit = self.ws_msgs.len() + WS_MSG_PAGE;
+        self.load_messages(window, cx);
+        cx.notify();
+    }
+
     /// Any message filter is set.
     fn ws_filtered(&self, cx: &App) -> bool {
         self.ws_dir != 0
@@ -2500,16 +2577,20 @@ impl ProxyView {
             || self.ws_rhai.read(cx).applied().is_some()
     }
 
-    /// Fetches the selected socket's next messages, page after page up to [`WS_MSG_CAP`].
+    /// Fetches the selected socket's next messages, page after page up to `ws_limit`.
     fn load_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.ws_selected.clone() else {
             return;
         };
-        if self.ws_msgs_task.is_some() || self.ws_msgs.len() as i64 >= WS_MSG_CAP {
+        let room = self.ws_limit.saturating_sub(self.ws_msgs.len());
+        if self.ws_msgs_task.is_some() || room == 0 {
             return;
         }
         let offset = self.ws_loaded;
-        let mut args = json!({"id": id, "offset": offset, "limit": 200});
+        // At most `room` rows, so a page never holds messages past the limit that the next
+        // offset would skip.
+        let limit = room.min(WS_ROWS_PER_REQUEST);
+        let mut args = json!({"id": id, "offset": offset, "limit": limit});
         if let Some(dir) = ["", "c2s", "s2c"]
             .get(self.ws_dir)
             .filter(|d| !d.is_empty())
@@ -2545,16 +2626,14 @@ impl ProxyView {
                         // `next` is a row offset: filtered pages may hold fewer items.
                         let next = page.meta.next.filter(|&n| n > offset);
                         let more = next.is_some();
+                        view.ws_more = more;
                         let read = if page.meta.scanned > 0 {
                             page.meta.scanned
                         } else {
                             i64::try_from(page.items.len()).unwrap_or(0)
                         };
                         view.ws_loaded = next.unwrap_or(offset + read);
-                        let room = usize::try_from(WS_MSG_CAP)
-                            .unwrap_or(0)
-                            .saturating_sub(view.ws_msgs.len());
-                        view.ws_msgs.extend(page.items.into_iter().take(room));
+                        view.ws_msgs.extend(page.items);
                         view.ws_error = None;
                         view.rebuild_messages(cx);
                         if more {
@@ -2646,9 +2725,8 @@ impl ProxyView {
         } else {
             format!("{shown} messages")
         };
-        if shown as i64 >= WS_MSG_CAP {
-            count.push_str(" (first 5000)");
-        }
+        // Loading stopped at the limit while kaged may hold more.
+        let capped = shown >= self.ws_limit && (self.ws_more || self.selected_live());
         if self.ws_filtered(cx) {
             count.push_str(" (filtered)");
         }
@@ -2744,28 +2822,82 @@ impl ProxyView {
                             .accessibility_label("WebSocket messages")
                             .into_any_element()
                     }),
-            );
+            )
+            .when(capped, |el| {
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(t.border)
+                        .child(widgets::label(
+                            format!("Showing the first {shown} messages"),
+                            cx,
+                        ))
+                        .child(
+                            widgets::button("ws-load-more", format!("Load {WS_MSG_PAGE} more"), cx)
+                                .ghost()
+                                .disabled(self.ws_msgs_task.is_some())
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.load_more_messages(window, cx)
+                                })),
+                        ),
+                )
+            });
         let detail_labels: Vec<SharedString> = vec!["Message".into(), "Handshake".into()];
         let (editor, label) = if self.ws_pane == 0 {
             (&self.ws_msg_view, "WebSocket message")
         } else {
             (&self.ws_detail, "WebSocket handshake")
         };
+        let truncated = self.ws_pane == 0
+            && self
+                .ws_msg_selected
+                .and_then(|seq| self.ws_msgs.iter().find(|m| m.seq == seq))
+                .is_some_and(|m| m.truncated);
         let detail = v_flex()
             .size_full()
             .border_l_1()
             .border_color(t.border)
-            .child(h_flex().flex_none().px_2().py_1().child(widgets::tabs(
-                "ws-pane",
-                &detail_labels,
-                self.ws_pane,
-                true,
-                cx,
-                |view: &mut Self, i, _, cx| {
-                    view.ws_pane = i;
-                    cx.notify();
-                },
-            )))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .child(widgets::tabs(
+                        "ws-pane",
+                        &detail_labels,
+                        self.ws_pane,
+                        true,
+                        cx,
+                        |view: &mut Self, i, _, cx| {
+                            view.ws_pane = i;
+                            cx.notify();
+                        },
+                    ))
+                    .when(truncated, |el| {
+                        el.child(
+                            div()
+                                .id("ws-truncated")
+                                .flex_none()
+                                .px_2()
+                                .rounded_full()
+                                .text_xs()
+                                .text_color(t.warning)
+                                .bg(t.warning.alpha(0.15))
+                                .child("Truncated")
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(
+                                        "kaged stored only the first 1 MiB of this message",
+                                    )
+                                    .build(window, cx)
+                                }),
+                        )
+                    }),
+            )
             .child(
                 div().flex_1().min_h_0().child(
                     Editor::new(editor)
