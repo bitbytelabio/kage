@@ -116,6 +116,16 @@ impl Render for Uptime {
     }
 }
 
+/// An Event log level's color.
+fn level_color(level: Level, cx: &App) -> Hsla {
+    let t = cx.theme();
+    match level {
+        Level::Info => t.info,
+        Level::Warning => t.warning,
+        Level::Error => t.danger,
+    }
+}
+
 pub(super) fn dot(color: Hsla) -> Div {
     div().flex_none().size(px(7.)).rounded_full().bg(color)
 }
@@ -148,6 +158,15 @@ pub(super) enum IssuesPlace {
     Target,
     /// Dashboard › Live audit: passive findings only.
     Dashboard,
+}
+
+/// The issue detail tabs, as in Burp: the advisory and the exchange it was filed on.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum IssueTab {
+    #[default]
+    Advisory,
+    Request,
+    Response,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -481,7 +500,7 @@ impl Desktop {
             )
     }
 
-    fn event_log(&self, cx: &Context<Self>) -> Div {
+    fn event_log(&self, window: &Window, cx: &Context<Self>) -> Div {
         let events = &self.connection.events;
         let rows = events.filtered(self.level, &self.filter.read(cx).value());
         let m = self.metrics;
@@ -502,22 +521,27 @@ impl Desktop {
                     cx.notify();
                 }))
         });
+        let selected = self.event;
         let table = uniform_list("events", count, move |range, _, cx| {
             let app = owner.read(cx);
             let t = cx.theme();
             range
                 .filter_map(|i| {
                     let event = app.connection.events.rows.get(rows[i])?;
-                    let color = match event.level {
-                        Level::Info => t.info,
-                        Level::Warning => t.warning,
-                        Level::Error => t.danger,
-                    };
+                    let color = level_color(event.level, cx);
+                    let seq = event.seq;
+                    let active = selected == Some(seq);
+                    let hover = t.list_hover;
+                    let owner = owner.clone();
                     Some(
                         h_flex()
+                            .id(("event", seq as usize))
                             .w_full()
                             .h(m.row)
                             .when(i % 2 == 1, |el| el.bg(t.table_even))
+                            .when(active, |el| el.bg(t.list_active))
+                            .when(!active, |el| el.hover(move |el| el.bg(hover)))
+                            .cursor_pointer()
                             .px_3()
                             .gap_3()
                             .typeset(CALLOUT)
@@ -535,7 +559,13 @@ impl Desktop {
                                     .child(format!("{:?}", event.level)),
                             )
                             .child(div().w(px(110.)).truncate().child(event.kind.clone()))
-                            .child(div().flex_1().truncate().child(event.message.clone())),
+                            .child(div().flex_1().truncate().child(event.message.clone()))
+                            .on_click(move |_, _, cx| {
+                                owner.update(cx, |app, cx| {
+                                    app.event = Some(seq);
+                                    cx.notify();
+                                })
+                            }),
                     )
                 })
                 .collect()
@@ -543,6 +573,7 @@ impl Desktop {
         .w_full()
         .flex_1()
         .min_h_0();
+        let width = window.viewport_size().width - m.gutter * 2.;
         v_flex().size_full().pt(m.gutter).child(
             island_frame(m, cx)
                 .child(
@@ -584,56 +615,161 @@ impl Desktop {
                         ),
                 )
                 .child(
-                    h_flex()
-                        .flex_none()
-                        .h(m.row)
-                        .bg(cx.theme().table_head)
-                        .px_3()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w(px(42.))
-                                .border_r_1()
-                                .border_color(cx.theme().input)
-                                .child("#"),
-                        )
-                        .child(
-                            div()
-                                .w(px(94.))
-                                .border_r_1()
-                                .border_color(cx.theme().input)
-                                .child("Time"),
-                        )
-                        .child(
-                            div()
-                                .w(px(62.))
-                                .border_r_1()
-                                .border_color(cx.theme().input)
-                                .child("Level"),
-                        )
-                        .child(
-                            div()
-                                .w(px(110.))
-                                .border_r_1()
-                                .border_color(cx.theme().input)
-                                .child("Type"),
-                        )
-                        .child("Message"),
-                )
-                .when(count == 0, |el| {
-                    el.child(
-                        h_flex()
-                            .flex_1()
-                            .justify_center()
-                            .child(if events.rows.is_empty() {
-                                "No events"
-                            } else {
-                                "No matching events"
-                            }),
-                    )
-                })
-                .when(count > 0, |el| el.child(table)),
+                    div().flex_1().min_h_0().child(
+                        h_resizable("events-split")
+                            .child(
+                                resizable_panel()
+                                    .size(width * 0.45)
+                                    .size_range(width * 0.25..width * 0.75)
+                                    .child(self.event_list(table, count, cx)),
+                            )
+                            .child(
+                                resizable_panel().child(
+                                    div()
+                                        .id("event-detail")
+                                        .size_full()
+                                        .border_l_1()
+                                        .border_color(cx.theme().border)
+                                        .overflow_y_scroll()
+                                        .child(self.event_detail(cx)),
+                                ),
+                            ),
+                    ),
+                ),
         )
+    }
+
+    /// The Event log's column header and rows (or why there are none).
+    fn event_list(&self, table: impl IntoElement, count: usize, cx: &Context<Self>) -> Div {
+        let events = &self.connection.events;
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h(self.metrics.row)
+                    .bg(cx.theme().table_head)
+                    .px_3()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(42.))
+                            .border_r_1()
+                            .border_color(cx.theme().input)
+                            .child("#"),
+                    )
+                    .child(
+                        div()
+                            .w(px(94.))
+                            .border_r_1()
+                            .border_color(cx.theme().input)
+                            .child("Time"),
+                    )
+                    .child(
+                        div()
+                            .w(px(62.))
+                            .border_r_1()
+                            .border_color(cx.theme().input)
+                            .child("Level"),
+                    )
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .border_r_1()
+                            .border_color(cx.theme().input)
+                            .child("Type"),
+                    )
+                    .child("Message"),
+            )
+            .when(count == 0, |el| {
+                el.child(
+                    h_flex()
+                        .flex_1()
+                        .justify_center()
+                        .child(if events.rows.is_empty() {
+                            "No events"
+                        } else {
+                            "No matching events"
+                        }),
+                )
+            })
+            .when(count > 0, |el| el.child(table))
+    }
+
+    /// The selected event: time, type, source, the whole message, and its issue.
+    fn event_detail(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let Some(e) = self
+            .connection
+            .events
+            .rows
+            .iter()
+            .find(|e| Some(e.seq) == self.event)
+        else {
+            return v_flex()
+                .p_3()
+                .text_color(t.muted_foreground)
+                .child("Select an event.");
+        };
+        let message = e.message.clone();
+        v_flex()
+            .p_3()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(dot(level_color(e.level, cx)))
+                    .child(
+                        div()
+                            .typeset(TITLE)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Event detail"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("event-copy")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Copy)
+                            .tooltip("Copy message")
+                            .accessibility_label("Copy message")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(message.clone()))
+                            }),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .child(self.property_row(
+                        0,
+                        "Time",
+                        events::local_time(e.at, "%H:%M:%S %-d %b %Y"),
+                        cx,
+                    ))
+                    .child(self.property_row(1, "Type", format!("{:?}", e.level), cx))
+                    .child(self.property_row(2, "Source", e.kind.clone(), cx)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::BOLD).child("Message"))
+                    .child(
+                        div()
+                            .font_family(t.mono_font_family.clone())
+                            .text_size(t.mono_font_size)
+                            .child(SelectableText::new("event-message", e.message.clone())),
+                    ),
+            )
+            .children(events::issue_ref(&e.message).map(|id| {
+                h_flex().child(self.link("event-open-issue", "Open issue", cx).on_click(
+                    cx.listener(move |app, _, window, cx| {
+                        app.drawer = Some(Drawer::Issues);
+                        app.connection.events.set_open(false);
+                        app.select_issue(id, window, cx);
+                    }),
+                ))
+            }))
     }
 
     fn issue_detail(&self, cx: &App) -> Div {
@@ -711,6 +847,68 @@ impl Desktop {
             .children(section("Evidence", live::unfence(&detail.evidence), true))
             .children(section("Remediation", &detail.remediation, false))
             .children(section("Note", &detail.note, false))
+    }
+
+    /// The exchange the selected issue was filed on.
+    pub(super) fn issue_exchange(&self) -> Option<String> {
+        self.issues
+            .iter()
+            .find(|i| Some(i.id) == self.issue)
+            .map(|i| &i.x)
+            .or_else(|| {
+                self.issue_detail
+                    .as_ref()
+                    .filter(|d| Some(d.issue.id) == self.issue)
+                    .map(|d| &d.issue.x)
+            })
+            .filter(|x| !x.is_empty())
+            .cloned()
+    }
+
+    /// The selected issue: Advisory, and Request / Response when it names an exchange.
+    fn issue_pane(&self, place: IssuesPlace, detail_id: &'static str, cx: &Context<Self>) -> Div {
+        let tabs: &[IssueTab] = if self.issue_exchange().is_some() {
+            &[IssueTab::Advisory, IssueTab::Request, IssueTab::Response]
+        } else {
+            &[IssueTab::Advisory]
+        };
+        let labels: Vec<SharedString> = ["Advisory", "Request", "Response"][..tabs.len()]
+            .iter()
+            .map(|&l| SharedString::from(l))
+            .collect();
+        let current = if tabs.contains(&self.issue_tab) {
+            self.issue_tab
+        } else {
+            IssueTab::Advisory
+        };
+        let selected = tabs.iter().position(|&tab| tab == current).unwrap_or(0);
+        let tabs = tabs.to_vec();
+        // One editor state must not be drawn twice in a frame.
+        let messages = &self.issue_messages[usize::from(place == IssuesPlace::Drawer)];
+        let body = match current {
+            IssueTab::Advisory => div()
+                .id(detail_id)
+                .size_full()
+                .overflow_y_scroll()
+                .child(self.issue_detail(cx))
+                .into_any_element(),
+            IssueTab::Request => messages.0.clone().into_any_element(),
+            IssueTab::Response => messages.1.clone().into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .child(div().flex_none().px_3().py_1().child(widgets::tabs(
+                "issue-tab",
+                &labels,
+                selected,
+                true,
+                cx,
+                move |app: &mut Desktop, i, _, cx| {
+                    app.issue_tab = tabs[i];
+                    cx.notify();
+                },
+            )))
+            .child(div().flex_1().min_h_0().child(body))
     }
 
     /// All issues: closable in the drawer; in the Dashboard, passive findings only.
@@ -810,8 +1008,8 @@ impl Desktop {
                                     .truncate()
                                     .child(issue.cwe.clone().unwrap_or_default()),
                             )
-                            .on_click(move |_, _, cx| {
-                                owner.update(cx, |app, cx| app.select_issue(id, cx))
+                            .on_click(move |_, window, cx| {
+                                owner.update(cx, |app, cx| app.select_issue(id, window, cx))
                             }),
                     )
                 })
@@ -858,7 +1056,44 @@ impl Desktop {
                 )
             })
             .when(count > 0, |el| el.child(table));
-        let width = window.viewport_size().width - m.gutter * 2.;
+        let pane = self.issue_pane(place, detail_id, cx);
+        let split = if place == IssuesPlace::Dashboard {
+            let h = window.viewport_size().height;
+            v_resizable(split_id)
+                .child(
+                    resizable_panel()
+                        .size(h * 0.4)
+                        .size_range(h * 0.15..h * 0.7)
+                        .child(list),
+                )
+                .child(
+                    resizable_panel().child(
+                        div()
+                            .size_full()
+                            .border_t_1()
+                            .border_color(t.border)
+                            .child(pane),
+                    ),
+                )
+        } else {
+            let width = window.viewport_size().width - m.gutter * 2.;
+            h_resizable(split_id)
+                .child(
+                    resizable_panel()
+                        .size(width * 0.55)
+                        .size_range(width * 0.3..width * 0.75)
+                        .child(list),
+                )
+                .child(
+                    resizable_panel().child(
+                        div()
+                            .size_full()
+                            .border_l_1()
+                            .border_color(t.border)
+                            .child(pane),
+                    ),
+                )
+        };
         island_frame(m, cx)
             .child(
                 h_flex()
@@ -894,28 +1129,7 @@ impl Desktop {
                         )
                     }),
             )
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable(split_id)
-                        .child(
-                            resizable_panel()
-                                .size(width * 0.55)
-                                .size_range(width * 0.3..width * 0.75)
-                                .child(list),
-                        )
-                        .child(
-                            resizable_panel().child(
-                                div()
-                                    .id(detail_id)
-                                    .size_full()
-                                    .border_l_1()
-                                    .border_color(t.border)
-                                    .overflow_y_scroll()
-                                    .child(self.issue_detail(cx)),
-                            ),
-                        ),
-                ),
-            )
+            .child(div().flex_1().min_h_0().child(split))
     }
 
     fn status(&self, cx: &Context<Self>) -> Div {
@@ -1223,7 +1437,7 @@ impl Desktop {
             };
             let content = if let Some(drawer) = self.drawer {
                 let drawer = match drawer {
-                    Drawer::Events => self.event_log(cx),
+                    Drawer::Events => self.event_log(window, cx),
                     Drawer::Issues => v_flex().size_full().pt(m.gutter).child(self.issues_panel(
                         IssuesPlace::Drawer,
                         window,

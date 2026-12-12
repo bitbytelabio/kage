@@ -35,6 +35,7 @@ use super::{
     live::ScopeInfo,
     message::{MessageView, Part},
     preferences::{InterceptPrefs, Tool},
+    rhai_filter::{self, RhaiFilterChanged, RhaiFilterEditor},
     shared::{self, Debounce, Handoff, Items, ToolEvent},
     traffic::{self, Traffic},
     websocket::{self, WsHandoff, WsMsg, WsPage},
@@ -459,8 +460,8 @@ pub(super) struct ProxyView {
     hide_ext: Entity<InputState>,
     /// The project scope, for "Show only in-scope items".
     scope: Option<Rc<ScopeRules>>,
-    /// Sends the edited search text to the Rhai filter.
-    rhai_debounce: Debounce,
+    /// The Rhai filter dialog and the script it applied.
+    rhai_filter: Entity<RhaiFilterEditor>,
     // Intercept
     intercept_on: bool,
     /// The rules and held phases (persisted, global).
@@ -723,6 +724,7 @@ impl ProxyView {
             highlight::install(&mut editor, "json", cx);
             editor
         });
+        let rhai_filter = cx.new(|cx| RhaiFilterEditor::new(window, cx));
         let held_editor =
             cx.new(|cx| MessageView::new("Held message", Part::Req, true, window, cx));
         let ws_detail = cx.new(|cx| {
@@ -732,20 +734,16 @@ impl ProxyView {
                 .soft_wrap(true)
         });
         let subscriptions = vec![
-            cx.subscribe_in(&filter, window, |view, _, e: &InputEvent, window, cx| {
+            cx.subscribe(&filter, |view, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
-                    if view.settings.rhai {
-                        view.rhai_debounce.schedule(
-                            window,
-                            cx,
-                            500,
-                            |view: &mut Self, window, cx| view.push_rhai(window, cx),
-                        );
-                    } else {
-                        view.apply_filter(cx);
-                    }
+                    view.apply_filter(cx);
                 }
             }),
+            cx.subscribe_in(
+                &rhai_filter,
+                window,
+                |view, _, _: &RhaiFilterChanged, window, cx| view.push_rhai(window, cx),
+            ),
             cx.subscribe(&show_only_ext, |view, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     view.apply_filter(cx);
@@ -815,7 +813,7 @@ impl ProxyView {
             show_only_ext,
             hide_ext,
             scope: None,
-            rhai_debounce: Debounce::default(),
+            rhai_filter,
             intercept_on: false,
             intercept,
             forward_mode: ForwardMode::Forward,
@@ -888,12 +886,7 @@ impl ProxyView {
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
         self.settings.show_only_ext = self.show_only_ext.read(cx).value().to_string();
         self.settings.hide_ext = self.hide_ext.read(cx).value().to_string();
-        // With Rhai on, the search text is the Rhai filter, not a `key:value` query.
-        let needle = if self.settings.rhai {
-            String::new()
-        } else {
-            self.filter.read(cx).value().trim().to_owned()
-        };
+        let needle = self.filter.read(cx).value().trim().to_owned();
         match filter::build(&self.settings, &needle, self.scope.clone()) {
             Ok(f) => {
                 self.filter_error = None;
@@ -918,12 +911,9 @@ impl ProxyView {
         self.apply_filter(cx);
     }
 
-    /// Sends the search text to the history pane's Rhai filter (none when Rhai is off).
+    /// Sends the applied Rhai script to the history pane (none when no script is applied).
     fn push_rhai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let source = self
-            .settings
-            .rhai
-            .then(|| self.filter.read(cx).value().to_string());
+        let source = self.rhai_filter.read(cx).applied();
         self.pane.update(cx, |p, cx| p.set_rhai(source, window, cx));
         cx.notify();
     }
@@ -967,7 +957,7 @@ impl ProxyView {
         fill(&self.filter, "", window, cx);
         self.filter_open = false;
         self.scope = None;
-        self.rhai_debounce.cancel();
+        self.rhai_filter.update(cx, |r, cx| r.clear(window, cx));
         self.apply_filter(cx);
         self.push_rhai(window, cx);
         self.pane.update(cx, |p, cx| p.clear(window, cx));
@@ -1782,9 +1772,11 @@ impl ProxyView {
         let pane = self.pane.read(cx);
         let count = pane.count(cx);
         let rhai = pane.rhai_status();
+        let applied = self.rhai_filter.read(cx).applied();
         let s = &self.settings;
         v_flex()
             .size_full()
+            .relative()
             .child(
                 widgets::toolbar(cx)
                     .child(
@@ -1819,19 +1811,17 @@ impl ProxyView {
                         widgets::input(&self.filter, "Filter HTTP history", cx).cleanable(true),
                     ))
                     .child(
-                        widgets::toggle("filter-rhai", s.rhai, cx)
+                        widgets::toggle("filter-rhai", applied.is_some(), cx)
                             .label("Rhai")
-                            .tooltip("Search text is a Rhai filter run by kaged over each exchange")
-                            .on_click(cx.listener(|view, on: &bool, window, cx| {
-                                view.set_filter(|s| s.rhai = *on, cx);
-                                view.push_rhai(window, cx);
+                            .tooltip("Edit the Rhai filter kaged runs over each exchange")
+                            .on_click(cx.listener(|view, _: &bool, window, cx| {
+                                view.rhai_filter.update(cx, |r, cx| r.open(window, cx))
                             })),
                     )
                     .child(
                         widgets::toggle("filter-regex", s.regex, cx)
                             .label(".*")
                             .tooltip("Regex")
-                            .disabled(s.rhai)
                             .on_click(cx.listener(|view, on: &bool, _, cx| {
                                 view.set_filter(|s| s.regex = *on, cx)
                             })),
@@ -1840,7 +1830,6 @@ impl ProxyView {
                         widgets::toggle("filter-case", s.case, cx)
                             .icon(IconName::CaseSensitive)
                             .tooltip("Case sensitive")
-                            .disabled(s.rhai)
                             .on_click(cx.listener(|view, on: &bool, _, cx| {
                                 view.set_filter(|s| s.case = *on, cx)
                             })),
@@ -1849,19 +1838,27 @@ impl ProxyView {
                         widgets::toggle("filter-negative", s.negative, cx)
                             .label("Not")
                             .tooltip("Negative search: hide matches")
-                            .disabled(s.rhai)
                             .on_click(cx.listener(|view, on: &bool, _, cx| {
                                 view.set_filter(|s| s.negative = *on, cx)
                             })),
                     )
                     .child(widgets::label(count_label(count, rhai.as_ref()), cx)),
             )
-            .when_some(self.filter_error.clone().filter(|_| !s.rhai), |el, e| {
+            .when_some(self.filter_error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
             })
-            .when(s.rhai, |el| el.children(rhai_notes(rhai.as_ref(), cx)))
+            .when_some(applied, |el, source| {
+                let editor = self.rhai_filter.clone();
+                el.children(rhai_notes(
+                    &source,
+                    rhai.as_ref(),
+                    move |w, cx| editor.update(cx, |r, cx| r.open(w, cx)),
+                    cx,
+                ))
+            })
             .when(self.filter_open, |el| el.child(self.filter_panel(cx)))
             .child(div().flex_1().min_h_0().child(self.pane.clone()))
+            .child(self.rhai_filter.clone())
     }
 
     /// Burp's filter settings: request type, MIME type, status code, file extension.
@@ -2565,9 +2562,6 @@ impl ProxyView {
     }
 }
 
-/// What a Rhai filter sees, shown under a search box in Rhai mode.
-pub(super) const RHAI_HINT: &str = "Rhai over f: f.method, f.host, f.path, f.query, f.status, f.content_type, f.tag, f.origin, f.req_headers, f.resp_headers, f.req_body, f.resp_body — e.g. f.status >= 500 && f.path.contains(\"/api/\")";
-
 /// `N items`, plus ` · Rhai checking…` while kaged evaluates rows.
 pub(super) fn count_label(count: usize, rhai: Option<&RhaiStatus>) -> String {
     let mut label = if count == 1 {
@@ -2581,8 +2575,13 @@ pub(super) fn count_label(count: usize, rhai: Option<&RhaiStatus>) -> String {
     label
 }
 
-/// The Rhai filter's error banner, hint and warning.
-pub(super) fn rhai_notes<V>(rhai: Option<&RhaiStatus>, cx: &Context<V>) -> Vec<Div> {
+/// The applied Rhai filter (a row that reopens the dialog), its error banner and warning.
+pub(super) fn rhai_notes<V>(
+    source: &str,
+    rhai: Option<&RhaiStatus>,
+    on_open: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &Context<V>,
+) -> Vec<Div> {
     let t = cx.theme();
     let muted = |text: String| {
         div()
@@ -2592,11 +2591,23 @@ pub(super) fn rhai_notes<V>(rhai: Option<&RhaiStatus>, cx: &Context<V>) -> Vec<D
             .text_color(t.muted_foreground)
             .child(text)
     };
-    let mut notes = Vec::new();
+    let mut notes = vec![
+        div().flex_none().child(
+            div()
+                .id("rhai-summary")
+                .px_3()
+                .py_1()
+                .cursor_pointer()
+                .truncate()
+                .text_color(t.muted_foreground)
+                .hover(|el| el.text_color(t.foreground))
+                .child(format!("Rhai filter: {}", rhai_filter::one_line(source)))
+                .on_click(move |_, w, cx| on_open(w, cx)),
+        ),
+    ];
     if let Some(e) = rhai.and_then(|r| r.error.clone()) {
         notes.push(widgets::banner(e, t.danger));
     }
-    notes.push(muted(RHAI_HINT.to_owned()));
     if let Some(w) = rhai.and_then(|r| r.warning.clone()) {
         notes.push(muted(w));
     }

@@ -218,7 +218,7 @@ impl CrawlPage {
         rps: Option<f64>,
         persona: Option<String>,
     ) -> Result<Self, CallError> {
-        let run = start(cx, profile, None, false, false).await?;
+        let run = start(cx, profile, None, None, false).await?;
         let ctx = BrowserCtx::open(&run).await?;
         let shared = Arc::new(Mutex::new(Shared::default()));
         let targets = Arc::new(Mutex::new(Targets::new(&ctx.target, &ctx.context)));

@@ -340,7 +340,7 @@ mod tests {
         store.prefs.preset = Preset::Light;
         store.prefs.remember(Path::new("/project"));
         store.prefs.intercept.skip_hosts = vec!["*.google.com".into()];
-        store.prefs.history_filter.rhai = true;
+        store.prefs.history_filter.negative = true;
         store.queue();
         store.prefs.drawer_fraction = 0.61;
         store.prefs.set_accent("#fedcba").unwrap();

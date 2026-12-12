@@ -27,7 +27,7 @@ use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Whether upstream connections mirror the client (default on).
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     static ENABLED: LazyLock<bool> = LazyLock::new(|| {
         std::env::var("KAGE_BROWSER_FINGERPRINT").map_or(true, |v| v != "0" && v != "false")
     });

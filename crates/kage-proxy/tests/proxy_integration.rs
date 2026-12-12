@@ -5191,3 +5191,59 @@ async fn tcp_reverse_relays_raw_and_records_http() {
     echo_task.abort();
     http_task.abort();
 }
+
+#[tokio::test]
+async fn internal_page_is_served_locally_and_not_recorded() {
+    let tmp = TempDir::new("internal-page");
+    let (tr, _task) = open_live_traffic(tmp.path()).await;
+    let addr = tr.proxy_addr();
+    let addr = addr.trim_start_matches("http://");
+    let client = client_via(&tr, &format!("http://k:profile-t@{addr}"));
+
+    let page = client.get("http://kage/").send().await.expect("page");
+    assert_eq!(page.status(), 200);
+    let content_type = page.headers()["content-type"]
+        .to_str()
+        .expect("ascii")
+        .to_owned();
+    assert!(content_type.starts_with("text/html"), "{content_type}");
+    assert!(
+        page.text()
+            .await
+            .expect("body")
+            .contains("Kage — proxy status")
+    );
+
+    let status: serde_json::Value = client
+        .get("http://kage/api/status")
+        .send()
+        .await
+        .expect("status")
+        .json()
+        .await
+        .expect("status json");
+    assert_eq!(status["tag"], "profile-t", "{status}");
+
+    let ca = client.get("http://kage/ca.pem").send().await.expect("ca");
+    assert_eq!(ca.status(), 200);
+    let want = fs::read(tr.ca_cert_path()).expect("read ca");
+    assert_eq!(ca.bytes().await.expect("ca body").as_ref(), want.as_slice());
+
+    let missing = client.get("http://kage/nope").send().await.expect("404");
+    assert_eq!(missing.status(), 404);
+
+    let probe: serde_json::Value = client
+        .get("http://kage/api/probe?id=abc")
+        .send()
+        .await
+        .expect("probe")
+        .json()
+        .await
+        .expect("probe json");
+    assert_eq!(probe, serde_json::json!({"pending": true}));
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tr.flush();
+    let (rows, total) = tr.page(&PageQuery::default(), 0, 10).expect("page");
+    assert_eq!(total, 0, "the internal page must not be recorded: {rows:?}");
+}

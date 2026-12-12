@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kage — proxy status</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1f2328; }
+h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+h2 { font-size: 1.1rem; margin-top: 2rem; border-bottom: 1px solid #d0d7de; padding-bottom: 0.25rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 0.3rem 0.5rem; vertical-align: top; border-bottom: 1px solid #eaeef2; }
+th { font-weight: 600; width: 12rem; }
+thead th { width: auto; background: #f6f8fa; }
+td.v, td code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; word-break: break-all; }
+.muted { color: #656d76; }
+.ok { color: #1a7f37; font-weight: 600; }
+.bad { color: #cf222e; font-weight: 600; }
+.note { margin-top: 0.75rem; }
+button { font: inherit; padding: 0.3rem 0.9rem; margin-top: 0.75rem; cursor: pointer; }
+@media (prefers-color-scheme: dark) {
+  body { background: #0d1117; color: #e6edf3; }
+  h2 { border-color: #30363d; }
+  th, td { border-color: #21262d; }
+  thead th { background: #161b22; }
+  .muted { color: #8d96a0; }
+  .ok { color: #3fb950; }
+  .bad { color: #f85149; }
+  a { color: #4493f8; }
+}
+</style>
+</head>
+<body>
+<h1>Kage — proxy status</h1>
+<p class="muted">This page is served by the Kage capture proxy itself; it is not recorded.</p>
+
+<h2>Proxy</h2>
+<table>
+<tr><th>Source tag</th><td class="v" id="tag">…</td></tr>
+<tr><th>Proxy address</th><td class="v" id="proxy">…</td></tr>
+<tr><th>Kage version</th><td class="v" id="version">…</td></tr>
+<tr><th>Fingerprint mirroring</th><td id="mirror">…</td></tr>
+</table>
+
+<h2>CA certificate</h2>
+<p><a href="/ca.pem">Download the Kage CA certificate</a> <span class="muted">(kage-ca.pem)</span></p>
+
+<h2>Browser</h2>
+<table>
+<tr><th>User agent</th><td class="v" id="ua"></td></tr>
+<tr><th>navigator.language</th><td class="v" id="lang"></td></tr>
+<tr><th>navigator.languages</th><td class="v" id="langs"></td></tr>
+<tr><th>Time zone</th><td class="v" id="tz"></td></tr>
+<tr><th>Accept-Language sent</th><td class="v" id="accept">…</td></tr>
+</table>
+
+<h2>TLS check</h2>
+<p class="muted">Compares the browser's fingerprint as Kage captured it with what a public TLS echo
+(<code>tls.peet.ws</code>) sees through Kage.</p>
+<table>
+<thead><tr><th></th><th>Browser → Kage</th><th>Kage → server</th><th>Match</th></tr></thead>
+<tbody>
+<tr><th>JA4</th><td class="v" id="c-ja4">—</td><td class="v" id="s-ja4">—</td><td id="m-ja4">—</td></tr>
+<tr><th>HTTP/2 akamai</th><td class="v" id="c-akamai">—</td><td class="v" id="s-akamai">—</td><td id="m-akamai">—</td></tr>
+<tr><th>HTTP version</th><td class="v" id="c-http">—</td><td class="v" id="s-http">—</td><td id="m-http">—</td></tr>
+</tbody>
+</table>
+<table class="note">
+<tr><th>Egress IP</th><td class="v" id="s-ip">—</td></tr>
+<tr><th>User agent seen</th><td class="v" id="s-ua">—</td></tr>
+</table>
+<p id="check-status" class="muted note"></p>
+<button id="run" type="button">Run TLS check</button>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const set = (id, text) => { $(id).textContent = text === undefined || text === null || text === "" ? "—" : String(text); };
+
+set("ua", navigator.userAgent);
+set("lang", navigator.language);
+set("langs", (navigator.languages || []).join(", "));
+set("tz", Intl.DateTimeFormat().resolvedOptions().timeZone);
+
+fetch("/api/status", { cache: "no-store" })
+  .then((r) => r.json())
+  .then((s) => {
+    set("tag", s.tag || "(none)");
+    set("proxy", s.proxy);
+    set("version", s.kage);
+    const fp = s.fingerprint || {};
+    $("mirror").textContent = !fp.built
+      ? "not built (kaged without browser-fingerprint)"
+      : fp.mirror ? "on: upstream TLS and HTTP/2 copy the browser" : "off (KAGE_BROWSER_FINGERPRINT=0)";
+    $("mirror").className = fp.built && fp.mirror ? "ok" : "bad";
+    set("accept", (s.request || {}).accept_language);
+  })
+  .catch(() => set("tag", "status unavailable"));
+
+// "HTTP/2.0", "h2" and "http/2" are the same protocol.
+function proto(v) {
+  const p = String(v || "").toLowerCase();
+  if (p === "h2" || p.startsWith("http/2")) return "h2";
+  if (p === "h3" || p.startsWith("http/3")) return "h3";
+  if (p.startsWith("http/1.1")) return "http/1.1";
+  return p;
+}
+
+function match(id, a, b) {
+  const cell = $(id);
+  if (!a || !b || a === "-" || b === "-") { cell.textContent = "—"; cell.className = "muted"; return; }
+  const same = a === b;
+  cell.textContent = same ? "✓" : "✗";
+  cell.className = same ? "ok" : "bad";
+}
+
+function show(p) {
+  const c = p.client || {};
+  const s = p.server || {};
+  set("c-ja4", c.ja4); set("s-ja4", s.ja4);
+  set("c-akamai", c.akamai); set("s-akamai", s.akamai);
+  set("c-http", c.http); set("s-http", s.http);
+  set("s-ip", s.ip); set("s-ua", s.user_agent);
+  match("m-ja4", c.ja4, s.ja4);
+  match("m-akamai", c.akamai, s.akamai);
+  match("m-http", proto(c.http), proto(s.http));
+  const notes = [];
+  if (!p.client) notes.push("Kage did not capture the browser's ClientHello (kaged built without browser-fingerprint, or KAGE_BROWSER_FINGERPRINT=0).");
+  if (!p.server) notes.push("The echo answered " + p.status + " without a readable fingerprint.");
+  status(notes.join(" ") || "Checked.", notes.length > 0);
+}
+
+function status(text, bad) {
+  const el = $("check-status");
+  el.textContent = text;
+  el.className = (bad ? "bad" : "muted") + " note";
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function check() {
+  const button = $("run");
+  button.disabled = true;
+  status("Checking…", false);
+  try {
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    const id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    try {
+      await fetch("https://tls.peet.ws/api/all?kage_probe=" + id, { mode: "no-cors", cache: "no-store", credentials: "omit" });
+    } catch (e) {
+      status("HTTPS through Kage failed: the Kage CA is not trusted or the echo is unreachable.", true);
+      return;
+    }
+    for (let i = 0; i < 20; i++) {
+      const r = await fetch("/api/probe?id=" + id, { cache: "no-store" });
+      const p = await r.json();
+      if (!p.pending) { show(p); return; }
+      await sleep(300);
+    }
+    status("No probe result recorded.", true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+$("run").addEventListener("click", check);
+if (new URLSearchParams(location.search).get("probe") !== "0") {
+  check();
+} else {
+  status("Under scope.enforce the TLS check runs only on request: it contacts tls.peet.ws.", false);
+}
+</script>
+</body>
+</html>

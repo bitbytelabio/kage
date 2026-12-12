@@ -10,6 +10,7 @@ mod encoding;
 mod error;
 mod export;
 mod intercept;
+mod internal_page;
 mod listener;
 mod natural_key;
 mod net;
@@ -46,6 +47,7 @@ pub use intercept::{
     Hold, HoldCtx, HoldFilter, HoldHook, Intercept, InterceptConfig, InterceptEdit, InterceptError,
     InterceptItem, InterceptPhase, InterceptSource, item_url, source_selected,
 };
+pub use internal_page::INTERNAL_PAGE_URL;
 pub use kage_engine::{
     ClientCertRule, Pkcs11Spec, UpstreamH3, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
     load_pkcs11_key,

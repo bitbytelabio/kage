@@ -42,6 +42,8 @@ pub use entry::{
 };
 pub use error::{CaError, ProxyError, ProxyErrorKind};
 #[cfg(feature = "browser-fingerprint")]
+pub use fingerprint::enabled as fingerprint_mirroring;
+#[cfg(feature = "browser-fingerprint")]
 pub use fingerprint::oracle::serve_fingerprint_oracle;
 #[cfg(feature = "browser-fingerprint")]
 pub use fingerprint::profiles::{BrowserProfileInfo, browser_profiles, profile_fingerprint};

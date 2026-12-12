@@ -62,6 +62,7 @@ use schema::init_index;
 
 use crate::error::{Error, ProxyUrlError, Result};
 use crate::intercept::{Intercept, InterceptConfig, TagMap};
+use crate::internal_page::InternalPage;
 use crate::listener::socks5::Socks5Server;
 use crate::listener::transparent::TransparentServer;
 use crate::pace::{NoopPacer, Pacer};
@@ -325,7 +326,13 @@ impl Traffic {
                     .mitm_allowed_any(&targets)
         }));
 
+        let page_tags = Arc::clone(&tags);
         proxy.add_addon(Arc::new(Sink::new(Arc::downgrade(&traffic), pacer, tags)));
+        // After `Sink`, which reads the source tag and strips `Proxy-Authorization`.
+        proxy.add_addon(Arc::new(InternalPage::new(
+            Arc::downgrade(&traffic),
+            page_tags,
+        )));
         proxy.set_breakpoint(Some(intercept));
 
         // Start snapshot sweeper background thread (stopped by `close`).

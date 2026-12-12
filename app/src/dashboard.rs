@@ -519,7 +519,7 @@ impl Desktop {
             )
     }
 
-    fn link(&self, id: &'static str, label: &'static str, cx: &Context<Self>) -> Button {
+    pub(super) fn link(&self, id: &'static str, label: &'static str, cx: &Context<Self>) -> Button {
         self.button(id, label)
             .ghost()
             .small()
@@ -839,10 +839,10 @@ impl Desktop {
                                     .truncate()
                                     .child(events::local_time(issue.ts, "%H:%M:%S %-d %b %Y")),
                             )
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 owner.update(cx, |app, cx| {
                                     app.dash_tab = DashTab::Issues;
-                                    app.select_issue(id, cx);
+                                    app.select_issue(id, window, cx);
                                 })
                             }),
                     )

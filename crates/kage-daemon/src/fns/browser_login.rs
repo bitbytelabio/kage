@@ -345,7 +345,7 @@ pub(crate) async fn run_login(
         }
     }
     super::http::spend_async(cx, 1).await?;
-    let run = start(cx, &login.profile, None, false, false).await?;
+    let run = start(cx, &login.profile, None, None, false).await?;
     let ctx = BrowserCtx::open(&run).await?;
     // With egress enforced every request the login makes (form posts, redirects, scripts,
     // workers) is checked, not only the goto URLs.
@@ -893,7 +893,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .map_err(super::vault::vault_err)?;
             }
             let headed = a.get("headed").is_none_or(Value::is_null) || a.bool("headed")?;
-            let run = start(&cx, &name, Some(headed), false, false).await?;
+            let run = start(&cx, &name, Some(headed), None, false).await?;
             let ctx = BrowserCtx::open(&run).await?;
             let (guard, targets) = if crate::egress::EgressGate::for_session(&cx).is_some() {
                 let targets = Arc::new(Mutex::new(super::crawl_browser::Targets::new(

@@ -109,7 +109,20 @@ pub struct StartOptions {
     pub geo_auto: bool,
     /// Put the cached Widevine CDM in the profile.
     pub widevine: bool,
+    /// The first tab's URL (the engine's default page when `None`).
+    pub start_url: Option<String>,
     pub extra_args: Vec<String>,
+}
+
+/// Makes the profile take its language and time zone from the egress IP (or the host when no
+/// lookup runs) instead of the values its fingerprint template hard-codes. Only the launched
+/// copy changes; the saved profile keeps its own.
+fn follow_ip_region(config: &mut Value) {
+    config["timezone"] = json!("auto");
+    if !config.get("navigator").is_some_and(Value::is_object) {
+        config["navigator"] = json!({});
+    }
+    config["navigator"]["language"] = json!("auto");
 }
 
 impl Engine {
@@ -199,7 +212,8 @@ impl Engine {
 
     /// Launches a saved profile and connects CDP.
     pub async fn start(&self, id: &str, o: StartOptions) -> Result<Running> {
-        let profile = self.sdk.open_profile(id).map_err(engine_err)?;
+        let mut profile = self.sdk.open_profile(id).map_err(engine_err)?;
+        follow_ip_region(&mut profile.config);
         if self.sdk.profile_in_use(id) {
             return Err(Error::Engine(format!(
                 "profile {id} is held by another running browser (an engine left over from a crashed kaged?); quit it first"
@@ -221,11 +235,15 @@ impl Engine {
             }
         }
         let mut extra = o.extra_args.clone();
-        // The capture proxy is loopback: keep loopback direct (CDP, local test servers stay
-        // reachable) and never let the engine bypass the proxy otherwise.
+        // `<-loopback>` removes Chromium's implicit loopback bypass: loopback and single-label
+        // hosts (the `http://kage/` start page) go through the capture proxy too. CDP is a pipe
+        // or a direct connection, never proxied.
         extra.push("--proxy-bypass-list=<-loopback>".to_owned());
         if let Some(pem) = &o.ca_pem {
             extra.push(trust::spki_flag(pem)?);
+        }
+        if let Some(url) = &o.start_url {
+            extra.push(url.clone());
         }
         let mut session = self
             .sdk
@@ -574,6 +592,20 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
+
+    #[test]
+    fn follow_ip_region_overrides_template_locale() {
+        let mut config = json!({
+            "navigator": {"language": "pl-PL", "languages": ["pl-PL"]},
+            "timezone": "Europe/Warsaw",
+        });
+        follow_ip_region(&mut config);
+        assert_eq!(config["timezone"], "auto");
+        assert_eq!(config["navigator"]["language"], "auto");
+        let mut bare = json!({"timezone": "auto"});
+        follow_ip_region(&mut bare);
+        assert_eq!(bare["navigator"]["language"], "auto");
+    }
 
     /// A fake browser: target `dead` is gone, `T2` is the only page; navigation floods the
     /// client with junk events before answering and never fires a load event.

@@ -66,6 +66,8 @@ pub(super) struct Issue {
     pub cwe: Option<String>,
     /// Filed at (unix seconds).
     pub ts: i64,
+    /// The exchange the issue was filed on (empty when none).
+    pub x: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

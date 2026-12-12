@@ -19,6 +19,15 @@ pub(super) fn local_time(unix: i64, format: &str) -> String {
     }
 }
 
+/// The issue an `issue` event announces: the id in its leading `kage://iss/<id>` handle.
+pub(super) fn issue_ref(message: &str) -> Option<i64> {
+    let (_, rest) = message.split_once("kage://iss/")?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits].parse().ok()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Level {
     Info,
@@ -119,5 +128,12 @@ mod tests {
         log.push(Level::Error, "connection", "Blocked");
         assert_eq!(log.rows[0].seq, 502);
         assert!(!log.unread);
+    }
+
+    #[test]
+    fn issue_ref_reads_the_handle() {
+        assert_eq!(issue_ref("kage://iss/42 high \"T\" host=a"), Some(42));
+        assert_eq!(issue_ref("no handle"), None);
+        assert_eq!(issue_ref("kage://iss/x"), None);
     }
 }

@@ -368,24 +368,7 @@ impl Desktop {
             Overlay::Launcher => (900., 600., self.launcher(cx)),
             Overlay::Settings => (1120., 740., self.settings(cx)),
             Overlay::Palette => (620., 440., self.palette(cx)),
-            Overlay::About => (
-                396.,
-                226.,
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_4()
-                    .child(self.lockup())
-                    .child(
-                        div()
-                            .typeset(TITLE2)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("About Kage"),
-                    )
-                    .child(format!("Desktop client  {}", env!("CARGO_PKG_VERSION")))
-                    .child(self.close_button(cx)),
-            ),
+            Overlay::About => (460., 560., self.about(cx)),
             Overlay::Health => (
                 580.,
                 520.,
@@ -470,6 +453,115 @@ impl Desktop {
                     }))
                     .child(content)
                     .focus_trap("kage-dialog", &self.modal),
+            )
+    }
+
+    /// Help › About Kage: version, credits and links.
+    fn about(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let daemon = self
+            .connection
+            .info
+            .as_ref()
+            .map_or("Not connected".into(), |i| {
+                format!("{} · protocol {}", i.version, i.protocol)
+            });
+        let version: [(&'static str, String); 3] = [
+            ("Desktop client", env!("CARGO_PKG_VERSION").into()),
+            ("Daemon", daemon),
+            ("License", "GNU AGPL-3.0".into()),
+        ];
+        // Labels fit the 110 px label column of `property_row`.
+        let credits: [(&'static str, &'static str); 11] = [
+            ("Kage", "Dat Nguyen · bitbytelab"),
+            ("GPUI", "UI framework by Zed Industries"),
+            ("gpui-component", "Components by Longbridge (gpui-kit)"),
+            ("ShardX", "Fingerprinted Chromium engine"),
+            ("BoringSSL", "btls: browser-fingerprinted TLS upstream"),
+            ("rustls · quinn", "TLS, QUIC and HTTP/3"),
+            ("hyper · Tokio", "HTTP/1-2 and async runtime"),
+            ("SQLite · rusqlite", "Traffic store"),
+            ("Rhai", "Scripting"),
+            ("syntect", "Syntax highlighting"),
+            ("Inter", "Typeface by Rasmus Andersson (SIL OFL 1.1)"),
+        ];
+        let heading = |label: &'static str| {
+            div()
+                .pt_3()
+                .pb_1()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label)
+        };
+        v_flex()
+            .size_full()
+            .child(
+                v_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .pt_5()
+                    .px_5()
+                    .child(self.lockup())
+                    .child(
+                        div()
+                            .text_color(t.muted_foreground)
+                            .child("A Rust toolkit for capturing and testing HTTP traffic."),
+                    )
+                    .child(
+                        div()
+                            .typeset(CAPTION)
+                            .text_color(t.muted_foreground)
+                            .child("影 · shadow"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("about-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_5()
+                    .py_3()
+                    .child(heading("Version"))
+                    .children(
+                        version
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (label, value))| self.property_row(i, label, value, cx)),
+                    )
+                    .child(heading("Credits"))
+                    .children(
+                        credits
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (label, value))| self.property_row(i, label, value, cx)),
+                    )
+                    .child(heading("Thanks"))
+                    .child(div().text_color(t.muted_foreground).child(
+                        "Inspired by Burp Suite, mitmproxy and Caido. Thanks to everyone who \
+                         reports issues and sends fixes.",
+                    )),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_5()
+                    .py_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .child(
+                        self.button("about-repo", "GitHub")
+                            .ghost()
+                            .on_click(|_, _, cx| cx.open_url(env!("CARGO_PKG_REPOSITORY"))),
+                    )
+                    .child(
+                        self.button("about-issue", "Report an issue")
+                            .ghost()
+                            .on_click(dispatch(ReportIssue)),
+                    )
+                    .child(div().flex_1())
+                    .child(self.close_button(cx)),
             )
     }
 

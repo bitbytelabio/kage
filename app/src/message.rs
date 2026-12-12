@@ -12,6 +12,7 @@ use gpui::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 
 use super::{
     highlight,
@@ -56,8 +57,11 @@ pub(super) struct Message {
     pub body_total: u64,
 }
 
-/// Read cap of an exact binary body for the Hex view.
-const HEX_MAX: u64 = 1 << 20;
+/// Most body bytes the Hex view reads and shows.
+const HEX_MAX: u64 = 256 * 1024;
+
+/// Most text bytes the Pretty and Raw views show.
+const VIEW_MAX: usize = 256 * 1024;
 
 pub(super) struct MessageView {
     title: &'static str,
@@ -65,9 +69,11 @@ pub(super) struct MessageView {
     mode: Mode,
     editable: bool,
     editor: Entity<EditorState>,
-    msg: Option<Message>,
+    msg: Option<Arc<Message>>,
     exchange: Option<String>,
     load: Option<Task<()>>,
+    /// Builds the shown text off the UI thread.
+    render: Option<Task<()>>,
     status: Option<String>,
 }
 
@@ -92,6 +98,57 @@ pub(super) fn raw_text(msg: &Message) -> String {
 
 fn binary_note(msg: &Message) -> String {
     format!("[binary body, {} bytes — see Hex]", msg.body_total)
+}
+
+fn cap_note(total: impl std::fmt::Display) -> String {
+    format!("[showing the first 256 KiB of {total} bytes]")
+}
+
+/// `text`, cut to `VIEW_MAX` bytes with a note naming `total` when longer.
+fn capped(text: &str, total: usize) -> String {
+    if text.len() <= VIEW_MAX {
+        return text.to_owned();
+    }
+    let cut = text.floor_char_boundary(VIEW_MAX);
+    format!("{}\n\n{}", &text[..cut], cap_note(total))
+}
+
+/// The head bytes, a blank line and `body` as a hex dump.
+fn hex_text(head: &str, body: &[u8], total: u64) -> String {
+    let shown = &body[..body.len().min(HEX_MAX as usize)];
+    let mut all = head.trim_end_matches(['\r', '\n']).as_bytes().to_vec();
+    all.extend_from_slice(b"\r\n\r\n");
+    all.extend_from_slice(shown);
+    let mut text = widgets::hexdump(&all);
+    if total > shown.len() as u64 {
+        text.push('\n');
+        text.push_str(&cap_note(total));
+    }
+    text
+}
+
+/// What `mode` shows for `msg`, except a binary body in Hex (read from the blob).
+fn view_text(msg: &Message, mode: Mode) -> String {
+    let head = head_text(&msg.head);
+    match mode {
+        Mode::Raw | Mode::Pretty if msg.binary => format!("{head}\n\n{}", binary_note(msg)),
+        Mode::Raw => format!("{head}\n\n{}", capped(&msg.body, msg.body_total as usize)),
+        Mode::Pretty => {
+            let body = match pretty_body(&msg.body) {
+                Some(body) => {
+                    let total = body.len();
+                    capped(&body, total)
+                }
+                None => capped(&msg.body, msg.body_total as usize),
+            };
+            format!("{head}\n\n{body}")
+        }
+        Mode::Hex => hex_text(
+            &msg.head,
+            msg.body.as_bytes(),
+            msg.body_total.max(msg.body.len() as u64),
+        ),
+    }
 }
 
 impl MessageView {
@@ -119,6 +176,7 @@ impl MessageView {
             msg: None,
             exchange: None,
             load: None,
+            render: None,
             status: None,
         }
     }
@@ -128,9 +186,10 @@ impl MessageView {
         self.msg = None;
         self.exchange = id.clone();
         self.status = None;
+        self.render = None;
         let Some(id) = id else {
             self.load = None;
-            self.set_editor("", window, cx);
+            self.set_editor(String::new(), window, cx);
             return;
         };
         self.status = Some("Loading…".into());
@@ -145,7 +204,7 @@ impl MessageView {
                 view.status = None;
                 match result {
                     Ok(msg) => {
-                        view.msg = Some(msg);
+                        view.msg = Some(Arc::new(msg));
                         view.render_text(window, cx);
                     }
                     Err(e) => view.status = Some(e),
@@ -158,10 +217,11 @@ impl MessageView {
     /// Replaces the text (editable use); forgets any loaded exchange.
     pub(super) fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.load = None;
+        self.render = None;
         self.msg = None;
         self.exchange = None;
         self.status = None;
-        self.set_editor(text, window, cx);
+        self.set_editor(text.to_owned(), window, cx);
     }
 
     pub(super) fn text(&self, cx: &App) -> String {
@@ -177,64 +237,58 @@ impl MessageView {
         cx.notify();
     }
 
-    fn set_editor(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let text = SharedString::from(text.to_owned());
+    fn set_editor(&self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let text = SharedString::from(text);
         self.editor
             .update(cx, |e, cx| e.set_value(text, window, cx));
         cx.notify();
     }
 
+    /// Builds the text for the current mode off the UI thread, then shows it.
     fn render_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(msg) = &self.msg else { return };
-        let text = match self.mode {
-            Mode::Raw | Mode::Pretty if msg.binary => {
-                format!("{}\n\n{}", head_text(&msg.head), binary_note(msg))
-            }
-            Mode::Raw => raw_text(msg),
-            Mode::Pretty => match pretty_body(&msg.body) {
-                Some(body) => format!("{}\n\n{body}", head_text(&msg.head)),
-                None => raw_text(msg),
-            },
-            Mode::Hex if msg.binary && self.exchange.is_some() => {
-                let head = msg.head.clone();
-                let id = self.exchange.clone().unwrap_or_default();
-                let part = self.part.as_str();
-                self.status = Some("Loading…".into());
-                self.load = Some(shared::spawn(
-                    window,
-                    cx,
-                    move |api| shared::read_blob(api, id, part, HEX_MAX),
-                    move |view: &mut Self, result, window, cx| {
-                        view.status = None;
-                        match result {
-                            Ok(bytes) => {
-                                let mut all =
-                                    head.trim_end_matches(['\r', '\n']).as_bytes().to_vec();
-                                all.extend_from_slice(b"\r\n\r\n");
-                                all.extend_from_slice(&bytes);
-                                view.set_editor(&widgets::hexdump(&all), window, cx);
-                            }
-                            Err(e) => view.status = Some(e),
-                        }
-                    },
-                ));
-                return;
-            }
-            Mode::Hex => {
-                let mut all = msg.head.trim_end_matches(['\r', '\n']).as_bytes().to_vec();
-                all.extend_from_slice(b"\r\n\r\n");
-                all.extend_from_slice(msg.body.as_bytes());
-                widgets::hexdump(&all)
-            }
-        };
-        self.set_editor(&text, window, cx);
+        let Some(msg) = self.msg.clone() else { return };
+        let mode = self.mode;
+        if mode == Mode::Hex && msg.binary && self.exchange.is_some() {
+            let id = self.exchange.clone().unwrap_or_default();
+            let part = self.part.as_str();
+            self.status = Some("Loading…".into());
+            self.render = Some(shared::spawn(
+                window,
+                cx,
+                move |api| async move {
+                    let bytes = shared::read_blob(api, id, part, HEX_MAX).await?;
+                    Ok(hex_text(&msg.head, &bytes, msg.body_total))
+                },
+                move |view: &mut Self, result, window, cx| {
+                    view.status = None;
+                    match result {
+                        Ok(text) => view.set_editor(text, window, cx),
+                        Err(e) => view.status = Some(e),
+                    }
+                },
+            ));
+            return;
+        }
+        // Leaving Hex drops a pending blob read: its "Loading…" goes with it.
+        self.status = None;
+        let job = cx
+            .global::<Shared>()
+            .runtime
+            .spawn_blocking(move || view_text(&msg, mode));
+        self.render = Some(cx.spawn_in(window, async move |view, cx| {
+            let Ok(text) = job.await else { return };
+            let _ = view.update_in(cx, |view, window, cx| view.set_editor(text, window, cx));
+        }));
     }
 
     fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode != mode {
             self.mode = mode;
             let lang = if mode == Mode::Hex { "text" } else { "http" };
-            self.editor.update(cx, |e, cx| e.set_highlighter(lang, cx));
+            self.editor.update(cx, |e, cx| {
+                e.set_highlighter(lang, cx);
+                e.set_soft_wrap(mode != Mode::Hex, window, cx);
+            });
             self.render_text(window, cx);
             cx.notify();
         }
@@ -314,5 +368,44 @@ mod tests {
             ..Message::default()
         };
         assert_eq!(raw_text(&msg), "HTTP/1.1 200 OK\nA: b\n\nhi");
+    }
+
+    fn big(body: String) -> Message {
+        Message {
+            head: "HTTP/1.1 200 OK\r\n\r\n".into(),
+            body_total: body.len() as u64,
+            body,
+            ..Message::default()
+        }
+    }
+
+    #[test]
+    fn raw_view_is_capped() {
+        let msg = big("a".repeat(300 * 1024));
+        let text = view_text(&msg, Mode::Raw);
+        assert!(text.ends_with("[showing the first 256 KiB of 307200 bytes]"));
+        let body = text
+            .strip_prefix("HTTP/1.1 200 OK\n\n")
+            .and_then(|t| t.split("\n\n[showing").next())
+            .expect("raw text is head, blank line, body, note");
+        assert_eq!(body.len(), VIEW_MAX);
+    }
+
+    #[test]
+    fn cap_respects_char_boundaries() {
+        let msg = big("é".repeat(200 * 1024));
+        for mode in [Mode::Raw, Mode::Pretty] {
+            assert!(view_text(&msg, mode).ends_with("of 409600 bytes]"));
+        }
+    }
+
+    #[test]
+    fn hex_view_is_capped() {
+        let msg = big("a".repeat(300 * 1024));
+        let text = view_text(&msg, Mode::Hex);
+        assert!(text.ends_with("[showing the first 256 KiB of 307200 bytes]"));
+        // 19 head bytes ("HTTP/1.1 200 OK\r\n\r\n") + 256 KiB of body, then the note line.
+        let dumped = 19 + VIEW_MAX;
+        assert_eq!(text.lines().count(), dumped.div_ceil(16) + 1);
     }
 }

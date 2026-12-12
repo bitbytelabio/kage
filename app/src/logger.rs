@@ -13,7 +13,8 @@ use super::{
     field, fill,
     history::table::{Col, HistoryPane, sender},
     proxy::{count_label, rhai_notes},
-    shared::{Debounce, ToolEvent},
+    rhai_filter::{RhaiFilterChanged, RhaiFilterEditor},
+    shared::ToolEvent,
     traffic::{Traffic, contains_ci},
     widgets,
 };
@@ -35,9 +36,8 @@ pub(super) struct LoggerView {
     pane: Entity<HistoryPane>,
     search: Entity<InputState>,
     logging: bool,
-    /// The search text is a Rhai filter kaged runs over each exchange.
-    rhai: bool,
-    rhai_debounce: Debounce,
+    /// The Rhai filter dialog and the script it applied.
+    rhai_filter: Entity<RhaiFilterEditor>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -52,39 +52,30 @@ impl LoggerView {
         let send = sender(cx);
         let pane = cx.new(|cx| HistoryPane::new("logger", traffic, COLS, send, window, cx));
         let search = field("Search URL, method or MIME type…", window, cx);
+        let rhai_filter = cx.new(|cx| RhaiFilterEditor::new(window, cx));
         let subscriptions = vec![
-            cx.subscribe_in(&search, window, |view, _, e: &InputEvent, window, cx| {
+            cx.subscribe(&search, |view, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
-                    if view.rhai {
-                        view.rhai_debounce.schedule(
-                            window,
-                            cx,
-                            500,
-                            |view: &mut Self, window, cx| view.push_rhai(window, cx),
-                        );
-                    } else {
-                        view.apply_filter(cx);
-                    }
+                    view.apply_filter(cx);
                 }
             }),
+            cx.subscribe_in(
+                &rhai_filter,
+                window,
+                |view, _, _: &RhaiFilterChanged, window, cx| view.push_rhai(window, cx),
+            ),
             cx.observe(&pane, |_, _, cx| cx.notify()),
         ];
         Self {
             pane,
             search,
             logging: true,
-            rhai: false,
-            rhai_debounce: Debounce::default(),
+            rhai_filter,
             _subscriptions: subscriptions,
         }
     }
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
-        if self.rhai {
-            self.pane
-                .update(cx, |p, cx| p.set_filter(Box::new(|_| true), cx));
-            return;
-        }
         let needle = self.search.read(cx).value().trim().to_owned();
         self.pane.update(cx, |p, cx| {
             p.set_filter(
@@ -98,9 +89,9 @@ impl LoggerView {
         });
     }
 
-    /// Sends the search text to the pane's Rhai filter (none when Rhai is off).
+    /// Sends the applied Rhai script to the pane (none when no script is applied).
     fn push_rhai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let source = self.rhai.then(|| self.search.read(cx).value().to_string());
+        let source = self.rhai_filter.read(cx).applied();
         self.pane.update(cx, |p, cx| p.set_rhai(source, window, cx));
         cx.notify();
     }
@@ -108,8 +99,7 @@ impl LoggerView {
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         fill(&self.search, "", window, cx);
         self.logging = true;
-        self.rhai = false;
-        self.rhai_debounce.cancel();
+        self.rhai_filter.update(cx, |r, cx| r.clear(window, cx));
         self.apply_filter(cx);
         self.push_rhai(window, cx);
         self.pane.update(cx, |p, cx| {
@@ -124,7 +114,9 @@ impl Render for LoggerView {
         let pane = self.pane.read(cx);
         let count = pane.count(cx);
         let rhai = pane.rhai_status();
+        let applied = self.rhai_filter.read(cx).applied();
         widgets::island(cx)
+            .relative()
             .child(
                 widgets::toolbar(cx)
                     .child(
@@ -144,18 +136,25 @@ impl Render for LoggerView {
                         ),
                     )
                     .child(
-                        widgets::toggle("logger-rhai", self.rhai, cx)
+                        widgets::toggle("logger-rhai", applied.is_some(), cx)
                             .label("Rhai")
-                            .tooltip("Search text is a Rhai filter run by kaged over each exchange")
-                            .on_click(cx.listener(|view, on: &bool, window, cx| {
-                                view.rhai = *on;
-                                view.apply_filter(cx);
-                                view.push_rhai(window, cx);
+                            .tooltip("Edit the Rhai filter kaged runs over each exchange")
+                            .on_click(cx.listener(|view, _: &bool, window, cx| {
+                                view.rhai_filter.update(cx, |r, cx| r.open(window, cx))
                             })),
                     )
                     .child(widgets::label(count_label(count, rhai.as_ref()), cx)),
             )
-            .when(self.rhai, |el| el.children(rhai_notes(rhai.as_ref(), cx)))
+            .when_some(applied, |el, source| {
+                let editor = self.rhai_filter.clone();
+                el.children(rhai_notes(
+                    &source,
+                    rhai.as_ref(),
+                    move |w, cx| editor.update(cx, |r, cx| r.open(w, cx)),
+                    cx,
+                ))
+            })
             .child(div().flex_1().min_h_0().child(self.pane.clone()))
+            .child(self.rhai_filter.clone())
     }
 }

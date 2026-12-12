@@ -50,6 +50,8 @@ mod project;
 mod proxy;
 #[path = "repeater.rs"]
 mod repeater;
+#[path = "rhai_filter.rs"]
+mod rhai_filter;
 #[path = "sequencer.rs"]
 mod sequencer;
 #[path = "settings.rs"]
@@ -106,11 +108,12 @@ use dashboard::{DashTab, TaskRef};
 use events::{Level, now};
 use launcher::{Launcher, StartupPlan};
 use live::{Api, Issue, IssueDetail, Job, LiveUpdate, ScopeInfo};
+use message::{MessageView, Part};
 use preferences::{Store, Tool};
 use serde_json::{Value, json};
 use settings::Settings;
 use shared::{Handoff, Shared, ToolEvent};
-use shell::{TargetTab, Uptime};
+use shell::{IssueTab, TargetTab, Uptime};
 use theme::{CALLOUT, CAPTION, DISPLAY, Metrics, TITLE, TITLE1, TITLE2, Typeset};
 use tools::Views;
 use traffic::Traffic;
@@ -231,6 +234,10 @@ struct Desktop {
     job_op: Option<Task<()>>,
     issue: Option<i64>,
     issue_detail: Option<IssueDetail>,
+    issue_tab: IssueTab,
+    /// Request and Response of the selected issue's exchange: one pair for the main view
+    /// (Dashboard or Target) and one for the drawer, which can show at the same time.
+    issue_messages: [(Entity<MessageView>, Entity<MessageView>); 2],
     pending: Option<StartupPlan>,
     drawer: Option<Drawer>,
     severity: Option<&'static str>,
@@ -259,6 +266,8 @@ struct Desktop {
     command: Entity<CommandState>,
     filter: Entity<InputState>,
     level: Option<Level>,
+    /// The Event log's selected row (`Event::seq`).
+    event: Option<u64>,
     picker: Option<Task<()>>,
     logo_task: Option<Task<()>>,
     _blink: Task<()>,
@@ -472,6 +481,13 @@ impl Desktop {
             job_op: None,
             issue: None,
             issue_detail: None,
+            issue_tab: IssueTab::Advisory,
+            issue_messages: [(); 2].map(|()| {
+                (
+                    cx.new(|cx| MessageView::new("Request", Part::Req, false, window, cx)),
+                    cx.new(|cx| MessageView::new("Response", Part::Resp, false, window, cx)),
+                )
+            }),
             pending: None,
             drawer: Some(Drawer::Events),
             severity: None,
@@ -499,6 +515,7 @@ impl Desktop {
             command: cx.new(|cx| CommandState::new(window, cx)),
             filter,
             level: None,
+            event: None,
             picker: None,
             logo_task: None,
             _blink: blink(cx),
@@ -751,6 +768,8 @@ impl Desktop {
         self.task_detail = None;
         self.issue = None;
         self.issue_detail = None;
+        self.issue_tab = IssueTab::Advisory;
+        self.load_issue_exchange(None, window, cx);
         self.task_load = None;
         self.issue_load = None;
         self.health_notice = None;
@@ -888,9 +907,24 @@ impl Desktop {
         }));
     }
 
-    fn select_issue(&mut self, id: i64, cx: &mut Context<Self>) {
+    /// Shows exchange `x` in every Request / Response pair of the issue detail.
+    fn load_issue_exchange(
+        &mut self,
+        x: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (request, response) in &self.issue_messages {
+            request.update(cx, |v, cx| v.load(x.clone(), window, cx));
+            response.update(cx, |v, cx| v.load(x.clone(), window, cx));
+        }
+    }
+
+    fn select_issue(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.issue = Some(id);
         self.issue_detail = None;
+        let listed = self.issue_exchange();
+        self.load_issue_exchange(listed.clone(), window, cx);
         let Some(mut api) = self.api.clone() else {
             cx.notify();
             return;
@@ -900,14 +934,22 @@ impl Desktop {
             live::call::<IssueDetail>(&mut api, true, "issue.show", json!({"id": id.to_string()}))
                 .await
         });
-        self.issue_load = Some(cx.spawn(async move |this, cx| {
+        self.issue_load = Some(cx.spawn_in(window, async move |this, cx| {
             let Ok(result) = job.await else { return };
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 if app.connection.generation != generation || app.issue != Some(id) {
                     return;
                 }
                 match result {
-                    Ok(detail) => app.issue_detail = Some(detail),
+                    Ok(detail) => {
+                        // An issue not in the cached list yet (a fresh one opened from the
+                        // Event log) names its exchange only here.
+                        let x = Some(detail.issue.x.clone()).filter(|x| !x.is_empty());
+                        if x.is_some() && x != listed {
+                            app.load_issue_exchange(x, window, cx);
+                        }
+                        app.issue_detail = Some(detail);
+                    }
                     Err(e) => app.connection.events.push(
                         Level::Error,
                         "connection",

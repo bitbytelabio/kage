@@ -419,15 +419,16 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
     });
 }
 
-/// Starts a profile (no-op when it runs).
+/// Starts a profile (no-op when it runs). `geo_auto` `None` looks the egress IP up unless
+/// `scope.enforce` is on; a headed browser opens on Kage's `http://kage/` status page.
 pub(crate) async fn start(
     cx: &Cx,
     name: &str,
     headed: Option<bool>,
-    geo_auto: bool,
+    geo_auto: Option<bool>,
     widevine: bool,
 ) -> Result<Arc<Running>, CallError> {
-    if geo_auto && crate::egress::enforced(&cx.d, &cx.s) {
+    if geo_auto == Some(true) && crate::egress::enforced(&cx.d, &cx.s) {
         return Err(CallError::new(
             "scope_blocked",
             "geo_auto performs an external geo lookup outside scope.enforce",
@@ -440,7 +441,7 @@ pub(crate) async fn start(
     }
     // One start at a time: the check, the cap and the insert below see each other.
     let _starting = cx.d.browser_start.lock().await;
-    if geo_auto && crate::egress::enforced(&cx.d, &cx.s) {
+    if geo_auto == Some(true) && crate::egress::enforced(&cx.d, &cx.s) {
         return Err(CallError::new(
             "scope_blocked",
             "geo_auto performs an external geo lookup outside scope.enforce",
@@ -452,6 +453,9 @@ pub(crate) async fn start(
         return Ok(r);
     }
     let p = profile(&cx.d, name)?;
+    let enforced = crate::egress::enforced(&cx.d, &cx.s);
+    let geo_auto = geo_auto.unwrap_or(!enforced);
+    let headless = headed.map_or(p.headless, |h| !h);
     // Each profile is a whole browser (~200-300 MB): a session may cap how many run.
     if let Some(max) =
         cx.s.setting("browser.max_running")
@@ -494,10 +498,19 @@ pub(crate) async fn start(
             &p.shardx_id,
             StartOptions {
                 proxy: Some(format!("http://k:{}@{addr}", p.tag)),
-                headless: headed.map_or(p.headless, |h| !h),
+                headless,
                 ca_pem: ca,
                 geo_auto,
                 widevine,
+                // Under scope.enforce the page runs its TLS check (an external echo) only on
+                // request.
+                start_url: (!headless).then(|| {
+                    if enforced {
+                        format!("{}?probe=0", kage_proxy::INTERNAL_PAGE_URL)
+                    } else {
+                        kage_proxy::INTERNAL_PAGE_URL.to_owned()
+                    }
+                }),
                 extra_args: Vec::new(),
             },
         )
@@ -558,7 +571,7 @@ fn need_running(cx: &Cx, a: &Args<'_>) -> Result<(String, Arc<Running>), CallErr
 
 async fn need(cx: &Cx, a: &Args<'_>) -> Result<(String, Arc<Running>), CallError> {
     let name = a.req_str("name")?;
-    let r = start(cx, &name, None, false, false).await?;
+    let r = start(cx, &name, None, None, false).await?;
     Ok((name, r))
 }
 
@@ -704,12 +717,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("Starts a profile (headless unless created headed or `headed`), through the capture proxy, QUIC off, WebRTC blocked, Kage CA trusted through the OS store (NSS on Linux, installed automatically unless `kage ca untrust`; the login Keychain on macOS after `kage ca trust --keychain`), else by SPKI flag; `trust` says which. Pages get a virtual authenticator with the account's passkeys.")
             .arg("name", "string", "profile name")
             .returns("map")
-            .opts(&[("headed", "bool", "show a window"), ("geo_auto", "bool", "resolve \"auto\" timezone/locale by a direct geo lookup"), ("widevine", "bool", "add the cached Widevine CDM")]),
+            .opts(&[("headed", "bool", "show a window"), ("geo_auto", "bool", "resolve \"auto\" timezone/locale from a direct geo lookup of the egress IP (default on unless scope.enforce)"), ("widevine", "bool", "add the cached Widevine CDM")]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.start", &v);
             let name = a.req_str("name")?;
             let headed = a.get("headed").map(|_| a.bool("headed")).transpose()?;
-            let r = start(&cx, &name, headed, a.bool("geo_auto")?, a.bool("widevine")?).await?;
+            let geo_auto = a.get("geo_auto").map(|_| a.bool("geo_auto")).transpose()?;
+            let r = start(&cx, &name, headed, geo_auto, a.bool("widevine")?).await?;
             let trust = trust_mode(&r);
             let mut out = json!({"name": name, "state": "running", "pid": r.pid, "trust": trust});
             let hint = if trust != "spki" {

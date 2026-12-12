@@ -108,8 +108,6 @@ pub(in crate::desktop) struct FilterSettings {
     pub case: bool,
     /// Hide what the search text matches instead.
     pub negative: bool,
-    /// The search text is a Rhai filter kaged runs over each exchange.
-    pub rhai: bool,
 }
 
 impl Default for FilterSettings {
@@ -127,7 +125,6 @@ impl Default for FilterSettings {
             regex: false,
             case: false,
             negative: false,
-            rhai: false,
         }
     }
 }
