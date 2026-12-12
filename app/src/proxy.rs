@@ -81,6 +81,7 @@ const COLS: &[Col] = &[
     Col::Ext,
     Col::Time,
     Col::Tag,
+    Col::Note,
 ];
 
 /// An `icpt.ls` row.

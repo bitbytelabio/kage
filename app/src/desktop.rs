@@ -522,7 +522,7 @@ impl Desktop {
             issue_messages: [(); 2].map(|()| {
                 let desktop = cx.weak_entity();
                 let send: history::table::SendFn = Rc::new(move |event, window, cx| {
-                    let _ = desktop.update(cx, |app, cx| app.tool_event(&event, window, cx));
+                    let _ = desktop.update(cx, |app, cx| app.tool_event(None, &event, window, cx));
                 });
                 let view = |part,
                             title,
@@ -709,7 +709,14 @@ impl Desktop {
         self.each_detached(cx, |v, w, cx| v.set_intercept(on, w, cx));
     }
 
-    fn tool_event(&mut self, event: &ToolEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// A tool view's event; `from` is the emitting view (`None` for Desktop's own views).
+    fn tool_event(
+        &mut self,
+        from: Option<EntityId>,
+        event: &ToolEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             ToolEvent::SendTo(tool, handoff) => self.route(*tool, handoff.clone(), window, cx),
             ToolEvent::Info(line) => {
@@ -733,10 +740,12 @@ impl Desktop {
             ToolEvent::InterceptSettings(prefs) => {
                 self.store.prefs.intercept = (**prefs).clone();
                 self.store.queue();
+                self.sync_proxy_prefs(from, window, cx);
             }
             ToolEvent::HistoryFilter(settings) => {
                 self.store.prefs.history_filter = settings.clone();
                 self.store.queue();
+                self.sync_proxy_prefs(from, window, cx);
             }
             ToolEvent::Intercept { on, held } => {
                 if self.intercept != (*on, *held) {
@@ -747,6 +756,19 @@ impl Desktop {
             ToolEvent::Detach(tool, handoff) => self.detach(*tool, handoff.clone(), window, cx),
             ToolEvent::ExportHar { host } => self.export_har(host.clone(), window, cx),
         }
+    }
+
+    /// Shows the stored intercept rules and history filter in every Proxy view but `from`,
+    /// the one that changed them.
+    fn sync_proxy_prefs(
+        &mut self,
+        from: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prefs = &self.store.prefs;
+        self.views.apply_prefs(from, prefs, window, cx);
+        self.each_detached(cx, |v, w, cx| v.apply_prefs(from, prefs, w, cx));
     }
 
     /// "Send to …": hands `handoff` to `tool`, then shows it, except for the collecting

@@ -63,8 +63,8 @@ fn listen<V: EventEmitter<ToolEvent>>(
     window: &mut Window,
     cx: &mut Context<Desktop>,
 ) -> Subscription {
-    cx.subscribe_in(view, window, |app, _, event: &ToolEvent, window, cx| {
-        app.tool_event(event, window, cx)
+    cx.subscribe_in(view, window, |app, from, event: &ToolEvent, window, cx| {
+        app.tool_event(Some(from.entity_id()), event, window, cx)
     })
 }
 
@@ -176,8 +176,12 @@ impl ToolEntity {
             Self::Proxy(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             Self::Browser(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             Self::Identity(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Intruder(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Repeater(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             Self::Collaborator(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Sequencer(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             Self::Organizer(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Discover(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             _ => (),
         }
     }
@@ -249,6 +253,23 @@ impl ToolEntity {
         }
     }
 
+    /// Intercept rules or history filter settings another Proxy view (`from`) changed.
+    pub(super) fn apply_prefs(
+        &self,
+        from: Option<EntityId>,
+        prefs: &Preferences,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Self::Proxy(v) = self
+            && from != Some(v.entity_id())
+        {
+            v.update(cx, |v, cx| {
+                v.apply_prefs(&prefs.intercept, &prefs.history_filter, window, cx)
+            });
+        }
+    }
+
     /// "Send to …" this tool.
     pub(super) fn deliver(&self, handoff: Handoff, window: &mut Window, cx: &mut App) {
         match self {
@@ -302,7 +323,12 @@ impl Views {
             browser: cx.new(|cx| BrowserView::new(prefs.default_browser.clone(), window, cx)),
             identity: cx.new(|cx| IdentityView::new(window, cx)),
             intruder: cx.new(|cx| IntruderView::new(window, cx)),
-            repeater: cx.new(|cx| RepeaterView::new(window, cx)),
+            // Only the main window's Repeater saves its tabs with the project.
+            repeater: cx.new(|cx| {
+                let mut v = RepeaterView::new(window, cx);
+                v.set_persist(true);
+                v
+            }),
             collaborator: cx.new(|cx| CollaboratorView::new(window, cx)),
             sequencer: cx.new(|cx| SequencerView::new(window, cx)),
             decoder: cx.new(|cx| DecoderView::new(window, cx)),
@@ -388,6 +414,17 @@ impl Views {
     pub(super) fn set_intercept(&self, on: bool, window: &mut Window, cx: &mut App) {
         self.proxy
             .update(cx, |v, cx| v.set_intercept(on, window, cx));
+    }
+
+    /// Intercept rules or history filter settings a Proxy view (`from`) changed.
+    pub(super) fn apply_prefs(
+        &self,
+        from: Option<EntityId>,
+        prefs: &Preferences,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        ToolEntity::Proxy(self.proxy.clone()).apply_prefs(from, prefs, window, cx);
     }
 
     /// Proxy's HTTP history filtered by `text`.
