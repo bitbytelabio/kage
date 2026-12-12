@@ -218,7 +218,7 @@ impl AccountsPanel {
             cx,
         );
         let otp = secret_field("otpauth://… URI or base32 secret", window, cx);
-        let recovery = field("Codes, separated by spaces or commas", window, cx);
+        let recovery = secret_field("Codes, separated by spaces or commas", window, cx);
         let subscriptions = vec![
             cx.subscribe_in(&table, window, |view, table, e: &TableEvent, window, cx| {
                 if let TableEvent::SelectRow(ix) = e
@@ -936,7 +936,7 @@ impl AccountsPanel {
             ))
             .child(row(
                 "Add recovery codes",
-                widgets::input(&self.recovery, "Add recovery codes", cx),
+                widgets::input(&self.recovery, "Add recovery codes", cx).mask_toggle(),
                 "account-recovery-add",
                 Self::add_recovery,
             ))

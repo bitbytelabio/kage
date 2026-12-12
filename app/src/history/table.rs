@@ -815,8 +815,9 @@ impl Shown {
         if first < self.first_n {
             return None;
         }
-        let at = usize::try_from(self.max_n.checked_sub(first)?).ok()?;
-        if rows.get(at)?.id != self.max_id {
+        // Row numbers ascend but may have gaps (a host's rows deleted).
+        let at = rows.binary_search_by_key(&self.max_n, |r| r.n).ok()?;
+        if rows[at].id != self.max_id {
             return None;
         }
         let new = &rows[at + 1..];
@@ -879,7 +880,6 @@ pub(in crate::desktop) struct HistoryPane {
     /// The selected exchange's note.
     note: Entity<InputState>,
     note_task: Option<Task<()>>,
-    highlight_task: Option<Task<()>>,
     copy_task: Option<Task<()>>,
     scope_task: Option<Task<()>>,
     delete_task: Option<Task<()>>,
@@ -950,7 +950,6 @@ impl HistoryPane {
             full: true,
             note,
             note_task: None,
-            highlight_task: None,
             copy_task: None,
             scope_task: None,
             delete_task: None,
@@ -1308,31 +1307,48 @@ impl HistoryPane {
         cx: &mut Context<Self>,
     ) {
         self.error = None;
-        self.highlight_task = Some(shared::spawn(
+        // Detached: a later highlight must not drop this one's reply. The ids stored before a
+        // failing batch are shown highlighted too.
+        shared::spawn(
             window,
             cx,
             move |mut api| async move {
+                let mut done: Vec<String> = Vec::with_capacity(ids.len());
                 for chunk in ids.chunks(ANNOTATE_BATCH) {
                     let args = json!({"ids": chunk, "hl": hl});
-                    live::call::<Value>(&mut api, false, "history.annotate", args).await?;
+                    if let Err(e) =
+                        live::call::<Value>(&mut api, false, "history.annotate", args).await
+                    {
+                        return Ok((done, Some(e)));
+                    }
+                    done.extend_from_slice(chunk);
                 }
-                Ok(ids)
+                Ok((done, None))
             },
-            move |pane: &mut Self, result: Result<Vec<String>, String>, _, cx| {
-                pane.highlight_task = None;
-                match result {
-                    Ok(ids) => pane
-                        .traffic
-                        .update(cx, |t, cx| t.annotate(&ids, Some(hl), None, cx)),
-                    Err(e) => pane.error = Some(format!("Cannot set the highlight: {e}")),
+            move |pane: &mut Self, result: Result<(Vec<String>, Option<String>), String>, _, cx| {
+                let (done, failed) = match result {
+                    Ok(r) => r,
+                    Err(e) => (Vec::new(), Some(e)),
+                };
+                if !done.is_empty() {
+                    pane.traffic
+                        .update(cx, |t, cx| t.annotate(&done, Some(hl), None, cx));
+                }
+                if let Some(e) = failed {
+                    pane.error = Some(format!("Cannot set the highlight: {e}"));
                 }
             },
-        ));
+        )
+        .detach();
         cx.notify();
     }
 
     /// Saves the note input as the selected exchange's note (blank clears it).
     fn save_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Enter while a save runs: replacing its task would drop its reply.
+        if self.note_task.is_some() {
+            return;
+        }
         let Some((id, _)) = self.selection(cx) else {
             return;
         };
@@ -1439,6 +1455,10 @@ impl HistoryPane {
 
     /// Runs the confirmed delete (`history.rm`), then drops the rows here.
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A second delete would drop the first one's reply, leaving its rows shown.
+        if self.delete_task.is_some() {
+            return;
+        }
         let Some(confirm) = self.confirm.take() else {
             return;
         };
@@ -1510,6 +1530,7 @@ impl HistoryPane {
                 .child(
                     widgets::button((self.id, 5usize), "Delete", cx)
                         .danger()
+                        .disabled(self.delete_task.is_some())
                         .on_click(cx.listener(|pane, _, window, cx| pane.delete(window, cx))),
                 ),
         )

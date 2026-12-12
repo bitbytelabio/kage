@@ -68,6 +68,10 @@ pub(super) struct RepeaterTab {
     pub at: usize,
     #[serde(default)]
     pub opts: SendOptions,
+    /// The recorded exchange the request came from (`""`: none); "Browser fingerprint"
+    /// replays that exchange's browser fingerprint.
+    #[serde(default)]
+    pub source: String,
 }
 
 fn yes() -> bool {

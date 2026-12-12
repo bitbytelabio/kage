@@ -190,25 +190,24 @@ impl Traffic {
         cx.notify();
     }
 
+    /// Survivors keep their numbers: views holding numbers (a frozen Logger) still name the
+    /// same exchanges.
     fn drop_hosts(&mut self, hosts: &[String]) {
-        let Some(first) = self.rows.first().map(|r| r.n) else {
-            return;
-        };
         let before = self.rows.len();
         self.rows.retain(|r| !hosts.contains(&hostname(&r.url)));
         let removed = before - self.rows.len();
+        if removed == 0 {
+            return;
+        }
         self.total = self.total.saturating_sub(removed as u64);
         self.seen.clear();
         self.hosts.clear();
-        for (i, row) in self.rows.iter_mut().enumerate() {
-            // `get` relies on gap-free numbers.
-            row.n = first + i as u64;
+        for row in &self.rows {
             self.seen.insert(row.id.clone());
             if !self.hosts.contains(host_of(&row.url)) {
                 self.hosts.insert(host_of(&row.url).to_owned());
             }
         }
-        self.next_n = self.rows.last().map_or(first - 1, |r| r.n);
         self.revision += 1;
     }
 
@@ -219,10 +218,10 @@ impl Traffic {
         hosts
     }
 
-    /// The row numbered `n` (rows are numbered without gaps).
+    /// The row numbered `n` (numbers ascend; a host delete leaves gaps).
     pub(super) fn get(&self, n: u64) -> Option<&Row> {
-        let first = self.rows.first()?.n;
-        self.rows.get(usize::try_from(n.checked_sub(first)?).ok()?)
+        let at = self.rows.binary_search_by_key(&n, |r| r.n).ok()?;
+        Some(&self.rows[at])
     }
 
     pub(super) fn find(&self, id: &str) -> Option<&Row> {
@@ -449,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_hosts_renumbers_without_gaps() {
+    fn remove_hosts_keeps_numbers() {
         let mut t = Traffic::default();
         t.backlog(
             vec![
@@ -465,17 +464,18 @@ mod tests {
         assert_eq!(t.rows[0].n, 6);
         t.drop_hosts(&["a.test".into()]);
         let ids: Vec<(&str, u64)> = t.rows.iter().map(|r| (r.id.as_str(), r.n)).collect();
-        assert_eq!(ids, [("a", 6), ("c", 7), ("e", 8)]);
-        contiguous(&t);
-        assert_eq!(t.get(8).map(|r| r.id.as_str()), Some("e"));
+        assert_eq!(ids, [("a", 6), ("c", 8), ("e", 10)]);
+        assert_eq!(t.get(8).map(|r| r.id.as_str()), Some("c"));
+        assert_eq!(t.get(10).map(|r| r.id.as_str()), Some("e"));
+        assert!(t.get(7).is_none(), "a deleted row's number names nothing");
         assert_eq!(t.hosts(), ["b.test"]);
         assert_eq!(t.total, 8);
-        // Removed ids are new again; numbering continues after the survivors.
+        // Removed ids are new again; numbering continues after the last number given.
         assert!(t.add(vec![at("b", "https://a.test/")]));
-        assert_eq!(t.rows.last().map(|r| r.n), Some(9));
+        assert_eq!(t.rows.last().map(|r| r.n), Some(11));
         t.drop_hosts(&["a.test".into(), "b.test".into()]);
         assert!(t.rows.is_empty());
         t.add(vec![at("f", "http://c.test/")]);
-        assert_eq!(t.rows[0].n, 6);
+        assert_eq!(t.rows[0].n, 12);
     }
 }

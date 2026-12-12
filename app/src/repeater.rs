@@ -47,7 +47,7 @@ const PROTOCOLS: &[&str] = &["Auto", "HTTP/1.1", "HTTP/2", "HTTP/3"];
 const PROTOCOL_VALUES: [&str; 4] = ["", "1.1", "2", "3"];
 
 /// The saved tabs, under the project's data directory.
-const TABS_FILE: &str = "desktop/repeater.json";
+const TABS_FILE: &str = "_desktop/repeater.json";
 const TABS_VERSION: u64 = 1;
 
 /// Shortest request value (trimmed, in characters) Reflections looks for.
@@ -168,21 +168,57 @@ fn number_after(name: &str) -> u64 {
     name_number(name).map_or(0, |n| n.saturating_add(1))
 }
 
-/// `http.send` arguments: the request, its options, and the earlier send whose response the
-/// reply compares with (`sim`, `diff`).
-fn send_args(raw: String, url: String, opts: &SendOptions, previous: Option<&str>) -> Value {
-    let mut args = json!({"raw": raw, "url": url, "timeout": opts.timeout});
+/// The `http.send` arguments of a send of `raw` (wire form) to `url`: its options, and the
+/// earlier send whose response the reply compares with (`sim`, `diff`). `source` is the
+/// recorded exchange the request came from (`""`: none), whose fingerprint "Browser
+/// fingerprint" uses.
+fn send_args(
+    raw: String,
+    url: String,
+    opts: &SendOptions,
+    source: &str,
+    previous: Option<&str>,
+) -> Value {
+    let mut args = if opts.hooks {
+        // Hooks run in proxy mode, which re-frames the request: kaged takes its parts, not
+        // verbatim bytes.
+        let parsed = httpx::parse(&raw);
+        let method = parsed.start.split_whitespace().next().unwrap_or("GET");
+        let headers: Vec<String> = parsed
+            .headers
+            .iter()
+            .filter(|(k, _)| {
+                ![
+                    "host",
+                    "content-length",
+                    "transfer-encoding",
+                    "proxy-connection",
+                ]
+                .iter()
+                .any(|h| k.eq_ignore_ascii_case(h))
+            })
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        json!({
+            "method": method,
+            "url": url,
+            "set_header": headers,
+            "body": parsed.body,
+            "timeout": opts.timeout,
+            "hooks": true,
+        })
+    } else {
+        json!({"raw": raw, "url": url, "timeout": opts.timeout})
+    };
     if !opts.http.is_empty() {
         args["http"] = json!(opts.http);
     }
-    if opts.fingerprint {
+    if opts.fingerprint && !source.is_empty() && !opts.hooks {
         args["mode"] = json!("fingerprint");
+        args["from"] = json!(source);
     }
     if !opts.persona.is_empty() {
         args["persona"] = json!(opts.persona);
-    }
-    if opts.hooks {
-        args["hooks"] = json!(true);
     }
     if let Some(id) = previous {
         args["diff"] = json!(id);
@@ -390,6 +426,8 @@ struct HttpTab {
     history: Vec<SentSummary>,
     at: usize,
     opts: SendOptions,
+    /// The recorded exchange the request came from, `""` for none.
+    source: String,
     /// Seconds; `opts.timeout` follows it while valid.
     timeout: Entity<InputState>,
     /// `history[at]`'s response is loaded once the tab shows (restored tabs).
@@ -419,6 +457,7 @@ impl HttpTab {
             sends: self.history.clone(),
             at: self.at,
             opts: self.opts.clone(),
+            source: self.source.clone(),
         }
     }
 }
@@ -537,6 +576,8 @@ impl RepeaterView {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.load_task = None;
                 view.file = Some(path);
+                // Tabs opened while the file loaded were not marked to save then.
+                let opened = !view.tabs.is_empty();
                 match result {
                     Ok(Some(saved)) => view.restore(saved, window, cx),
                     Ok(None) => (),
@@ -545,6 +586,9 @@ impl RepeaterView {
                             "Couldn't load the saved Repeater tabs: {e}. Changing the tabs here replaces that file."
                         ))
                     }
+                }
+                if opened {
+                    view.changed(window, cx);
                 }
                 cx.notify();
             });
@@ -627,6 +671,7 @@ impl RepeaterView {
                 r.set_update_length(state.update_length);
             });
             tab.opts = state.opts;
+            tab.source = state.source;
             tab.opts.timeout = tab.opts.timeout.clamp(1, 300);
             fill(&tab.timeout, tab.opts.timeout.to_string(), window, cx);
             tab.at = state.at.min(state.sends.len().saturating_sub(1));
@@ -702,6 +747,7 @@ impl RepeaterView {
             history: Vec::new(),
             at: 0,
             opts: SendOptions::default(),
+            source: String::new(),
             timeout,
             pending: false,
             outcome: None,
@@ -872,6 +918,7 @@ impl RepeaterView {
         let Some(tab) = self.http_mut(key) else {
             return;
         };
+        tab.source.clone_from(&id);
         let request = tab.request.clone();
         request.update(cx, |r, cx| r.set_status(Some("Loading…".into()), cx));
         let task = shared::request(
@@ -1156,7 +1203,13 @@ impl RepeaterView {
         let raw = httpx::to_wire_with(&text, tab.request.read(cx).update_length());
         let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
         let previous = tab.history.last().map(|s| s.id.clone());
-        let args = send_args(raw, url.clone(), &tab.opts, previous.as_deref());
+        let args = send_args(
+            raw,
+            url.clone(),
+            &tab.opts,
+            &tab.source,
+            previous.as_deref(),
+        );
         tab.error = None;
         tab.summary = Some("Sending…".into());
         tab.sending = Some(shared::request(
@@ -1762,8 +1815,14 @@ impl Render for RepeaterView {
                     .child(
                         Checkbox::new("repeater-fingerprint")
                             .label("Browser fingerprint")
-                            .checked(opts.fingerprint)
-                            .tooltip("Send with a browser's TLS and HTTP/2 fingerprint")
+                            .checked(opts.fingerprint && !tab.source.is_empty())
+                            .disabled(tab.source.is_empty() || opts.hooks)
+                            .tooltip(if tab.source.is_empty() {
+                                "Needs a request sent here from a recorded exchange"
+                            } else {
+                                "Send with the TLS and HTTP/2 fingerprint of the browser that \
+                                 made the recorded exchange"
+                            })
                             .on_click(cx.listener(|view, on: &bool, window, cx| {
                                 let on = *on;
                                 view.set_option(window, cx, |o| o.fingerprint = on)
@@ -1901,6 +1960,7 @@ mod tests {
                 timeout: 90,
                 hooks: true,
             },
+            source: "1764999999-1".into(),
         }
     }
 
@@ -2046,19 +2106,44 @@ mod tests {
 
     #[test]
     fn send_arguments_carry_the_options() {
+        let raw = "POST /a?b=1 HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nContent-Length: 2\r\n\r\nhi";
+        let mut opts = http_tab().opts;
+        // Hooks run in proxy mode, which takes the request's parts, never raw bytes.
         let args = send_args(
-            "GET / HTTP/1.1\r\n\r\n".into(),
-            "https://x/".into(),
-            &http_tab().opts,
+            raw.into(),
+            "https://x/a?b=1".into(),
+            &opts,
+            "ex1",
             Some("prev"),
         );
-        assert_eq!(args["http"], "2");
-        assert_eq!(args["mode"], "fingerprint");
-        assert_eq!(args["persona"], "alice");
+        assert_eq!(args.get("raw"), None);
+        assert_eq!(args["method"], "POST");
+        assert_eq!(args["url"], "https://x/a?b=1");
+        assert_eq!(args["set_header"], json!(["X-A: 1"]));
+        assert_eq!(args["body"], "hi");
         assert_eq!(args["hooks"], true);
+        assert_eq!(args.get("mode"), None, "proxy mode wins over a fingerprint");
+        assert_eq!(args["http"], "2");
+        assert_eq!(args["persona"], "alice");
         assert_eq!(args["timeout"], 90);
         assert_eq!(args["diff"], "prev");
-        let plain = send_args(String::new(), String::new(), &SendOptions::default(), None);
+        opts.hooks = false;
+        let args = send_args(raw.into(), "https://x/a?b=1".into(), &opts, "ex1", None);
+        assert_eq!(args["raw"], raw);
+        assert_eq!(args["mode"], "fingerprint");
+        assert_eq!(
+            args["from"], "ex1",
+            "the fingerprint is the source exchange's"
+        );
+        let args = send_args(raw.into(), "https://x/a?b=1".into(), &opts, "", None);
+        assert_eq!(args.get("mode"), None, "no source, no fingerprint");
+        let plain = send_args(
+            String::new(),
+            String::new(),
+            &SendOptions::default(),
+            "",
+            None,
+        );
         let keys: Vec<&String> = plain.as_object().expect("map").keys().collect();
         assert_eq!(keys.len(), 3, "{plain}");
     }

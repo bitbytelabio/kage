@@ -110,6 +110,10 @@ fn watch_target(
 ) -> Subscription {
     cx.subscribe_in(target, window, |bar, _, e: &InputEvent, window, cx| {
         if matches!(e, InputEvent::Change) {
+            // A search of the old text must not land: its ranges and its "select the first
+            // match" would apply to the edited text under the user's cursor.
+            bar.search = None;
+            bar.reveal = false;
             bar.edit_debounce.schedule(window, cx, 150, FindBar::search);
         }
     })
