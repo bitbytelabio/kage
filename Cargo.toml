@@ -83,7 +83,7 @@ percent-encoding = "2.3.2"
 rcgen = { version = "0.14", default-features = false }
 regex = "1.13"
 rmpv = "1"
-similar = "2"
+similar = "3"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy", "stream", "socks", "gzip", "json", "form"] }
 rusqlite = "0.43"
 rustls = "0.23"
