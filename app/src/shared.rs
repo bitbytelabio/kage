@@ -1,0 +1,239 @@
+//! The backend handle every tool view reads (`Shared`), and the contracts between views.
+
+use std::{cell::Cell, future::Future, path::PathBuf, rc::Rc, time::Duration};
+
+use gpui::{Context, Global, PathPromptOptions, Task, Window};
+use kage_rpc::v1::BlobReq;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
+use tokio::runtime::Handle;
+
+use super::{
+    live::{self, Api},
+    preferences::Tool,
+    theme::Metrics,
+};
+
+pub(super) struct Shared {
+    pub runtime: Handle,
+    pub api: Option<Api>,
+    /// The connection generation of `api`; results of an older one are dropped.
+    pub generation: u64,
+    pub data: Option<PathBuf>,
+    pub metrics: Metrics,
+    pub ui_size: f32,
+}
+
+impl Global for Shared {}
+
+/// What one tool hands another ("Send to …").
+#[derive(Clone, Debug)]
+pub(super) enum Handoff {
+    Exchange { id: String, url: String },
+    Text(String),
+}
+
+pub(super) enum ToolEvent {
+    SendTo(Tool, Handoff),
+    /// An Info line for the Event log.
+    Info(String),
+}
+
+const OFFLINE: &str = "Not connected to kaged";
+
+/// Runs `work` with the live `Api` on the tokio runtime, then `done` on the view, unless the
+/// connection changed in between. Dropping the returned task drops the result.
+pub(super) fn spawn<V, T, F, Fut>(
+    window: &Window,
+    cx: &mut Context<V>,
+    work: F,
+    done: impl FnOnce(&mut V, Result<T, String>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()>
+where
+    V: 'static,
+    T: Send + 'static,
+    F: FnOnce(Api) -> Fut,
+    Fut: Future<Output = Result<T, String>> + Send + 'static,
+{
+    let shared = cx.global::<Shared>();
+    let generation = shared.generation;
+    let job = shared
+        .api
+        .clone()
+        .map(|api| shared.runtime.spawn(work(api)));
+    cx.spawn_in(window, async move |this, cx| {
+        let result = match job {
+            None => Err(OFFLINE.to_owned()),
+            Some(job) => job.await.map_err(|e| e.to_string()).and_then(|r| r),
+        };
+        let _ = this.update_in(cx, |view, window, cx| {
+            if cx.global::<Shared>().generation == generation {
+                done(view, result, window, cx);
+                cx.notify();
+            }
+        });
+    })
+}
+
+/// Calls the daemon function `f` in the read-write session (`rw`) or the read-only one.
+pub(super) fn request<V, T>(
+    window: &Window,
+    cx: &mut Context<V>,
+    rw: bool,
+    f: &'static str,
+    args: Value,
+    done: impl FnOnce(&mut V, Result<T, String>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()>
+where
+    V: 'static,
+    T: DeserializeOwned + Send + 'static,
+{
+    spawn(
+        window,
+        cx,
+        move |mut api| async move { live::call::<T>(&mut api, !rw, f, args).await },
+        done,
+    )
+}
+
+/// The exact (content-decoded) body bytes of one side of an exchange, at most `max`.
+pub(super) async fn read_blob(
+    mut api: Api,
+    exchange: String,
+    part: &'static str,
+    max: u64,
+) -> Result<Vec<u8>, String> {
+    let mut stream = api
+        .client
+        .read_blob(BlobReq {
+            exchange,
+            part: part.into(),
+            decoded: true,
+            offset: 0,
+            len: max,
+            want_ref: false,
+            session: api.ro.clone(),
+        })
+        .await
+        .map_err(|s| s.message().to_owned())?
+        .into_inner();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.message().await.map_err(|s| s.message().to_owned())? {
+        out.extend_from_slice(&chunk.data);
+        if out.len() as u64 >= max {
+            out.truncate(max as usize);
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Asks for a file, reads it on the runtime, then runs `done` (nothing when cancelled).
+pub(super) fn pick_file<V: 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    done: impl FnOnce(&mut V, Result<Vec<u8>, String>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()> {
+    let choice = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Load".into()),
+    });
+    let runtime = cx.global::<Shared>().runtime.clone();
+    cx.spawn_in(window, async move |this, cx| {
+        let Ok(Ok(Some(paths))) = choice.await else {
+            return;
+        };
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
+        let result = runtime
+            .spawn_blocking(move || std::fs::read(path))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+        let _ = this.update_in(cx, |view, window, cx| {
+            done(view, result, window, cx);
+            cx.notify();
+        });
+    })
+}
+
+/// A `job.rows` row.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct JobRow {
+    pub n: i64,
+    pub words: Value,
+    pub status: i64,
+    pub len: i64,
+    pub wc: i64,
+    pub ms: i64,
+    pub anomaly: f64,
+    pub label: String,
+    pub error: String,
+    pub x: String,
+}
+
+impl JobRow {
+    /// The payload(s) of the row as one line.
+    pub(super) fn words_text(&self) -> String {
+        match &self.words {
+            Value::String(s) => s.clone(),
+            Value::Array(items) => items
+                .iter()
+                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct JobRows {
+    pub items: Vec<JobRow>,
+}
+
+/// The job number of a `kage://job/N` handle (or a bare number).
+pub(super) fn job_number(handle: &str) -> Option<i64> {
+    handle.rsplit('/').next()?.parse().ok()
+}
+
+/// Coalesces refresh requests: the first `schedule` arms a timer, later ones until it fires
+/// are dropped.
+#[derive(Default)]
+pub(super) struct Debounce {
+    pending: Rc<Cell<bool>>,
+    task: Option<Task<()>>,
+}
+
+impl Debounce {
+    pub(super) fn schedule<V: 'static>(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<V>,
+        ms: u64,
+        f: fn(&mut V, &mut Window, &mut Context<V>),
+    ) {
+        if self.pending.get() {
+            return;
+        }
+        self.pending.set(true);
+        let pending = self.pending.clone();
+        self.task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ms))
+                .await;
+            pending.set(false);
+            let _ = this.update_in(cx, f);
+        }));
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.task = None;
+        self.pending.set(false);
+    }
+}

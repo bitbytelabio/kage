@@ -7,6 +7,7 @@ pub(crate) mod browser;
 pub(crate) mod browser_login;
 pub(crate) mod captcha;
 mod codec;
+mod compare;
 mod config;
 mod crawl;
 mod crawl_browser;
@@ -19,6 +20,7 @@ pub(crate) mod jobs;
 pub(crate) mod mail;
 pub(crate) mod net;
 pub(crate) mod oast;
+mod organizer;
 pub(crate) mod pack;
 mod payloads;
 pub(crate) mod persona;
@@ -145,6 +147,8 @@ pub(crate) fn build() -> Registry<Cx> {
     tap::register(&mut r);
     net::register(&mut r);
     pool::register(&mut r);
+    organizer::register(&mut r);
+    compare::register(&mut r);
     r
 }
 

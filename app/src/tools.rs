@@ -1,0 +1,160 @@
+//! The tool views and their routing (initial loads, resets, daemon events, "Send to").
+
+use gpui::{prelude::*, *};
+
+use super::{
+    Desktop,
+    collaborator::CollaboratorView,
+    comparer::ComparerView,
+    decoder::DecoderView,
+    discover::DiscoverView,
+    intruder::IntruderView,
+    live::Job,
+    logger::LoggerView,
+    organizer::OrganizerView,
+    preferences::Tool,
+    proxy::ProxyView,
+    repeater::RepeaterView,
+    sequencer::SequencerView,
+    shared::{Handoff, ToolEvent},
+    sitemap::SiteMapView,
+    traffic::Traffic,
+};
+
+pub(super) struct Views {
+    pub sitemap: Entity<SiteMapView>,
+    proxy: Entity<ProxyView>,
+    intruder: Entity<IntruderView>,
+    repeater: Entity<RepeaterView>,
+    collaborator: Entity<CollaboratorView>,
+    sequencer: Entity<SequencerView>,
+    decoder: Entity<DecoderView>,
+    comparer: Entity<ComparerView>,
+    logger: Entity<LoggerView>,
+    organizer: Entity<OrganizerView>,
+    discover: Entity<DiscoverView>,
+}
+
+fn listen<V: EventEmitter<ToolEvent>>(
+    view: &Entity<V>,
+    window: &mut Window,
+    cx: &mut Context<Desktop>,
+) -> Subscription {
+    cx.subscribe_in(view, window, |app, _, event: &ToolEvent, window, cx| {
+        app.tool_event(event, window, cx)
+    })
+}
+
+impl Views {
+    pub(super) fn new(
+        traffic: &Entity<Traffic>,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> (Self, Vec<Subscription>) {
+        let views = Self {
+            sitemap: cx.new(|cx| SiteMapView::new(traffic.clone(), window, cx)),
+            proxy: cx.new(|cx| ProxyView::new(traffic.clone(), window, cx)),
+            intruder: cx.new(|cx| IntruderView::new(window, cx)),
+            repeater: cx.new(|cx| RepeaterView::new(window, cx)),
+            collaborator: cx.new(|cx| CollaboratorView::new(window, cx)),
+            sequencer: cx.new(|cx| SequencerView::new(window, cx)),
+            decoder: cx.new(|cx| DecoderView::new(window, cx)),
+            comparer: cx.new(|cx| ComparerView::new(window, cx)),
+            logger: cx.new(|cx| LoggerView::new(traffic.clone(), window, cx)),
+            organizer: cx.new(|cx| OrganizerView::new(window, cx)),
+            discover: cx.new(|cx| DiscoverView::new(window, cx)),
+        };
+        let subscriptions = vec![
+            listen(&views.sitemap, window, cx),
+            listen(&views.proxy, window, cx),
+            listen(&views.intruder, window, cx),
+            listen(&views.repeater, window, cx),
+            listen(&views.collaborator, window, cx),
+            listen(&views.sequencer, window, cx),
+            listen(&views.decoder, window, cx),
+            listen(&views.comparer, window, cx),
+            listen(&views.logger, window, cx),
+            listen(&views.organizer, window, cx),
+            listen(&views.discover, window, cx),
+        ];
+        (views, subscriptions)
+    }
+
+    /// The tool's view; `None` for Dashboard and Target, which `Desktop` draws.
+    pub(super) fn view(&self, tool: Tool) -> Option<AnyElement> {
+        Some(match tool {
+            Tool::Dashboard | Tool::Target => return None,
+            Tool::Proxy => self.proxy.clone().into_any_element(),
+            Tool::Intruder => self.intruder.clone().into_any_element(),
+            Tool::Repeater => self.repeater.clone().into_any_element(),
+            Tool::Collaborator => self.collaborator.clone().into_any_element(),
+            Tool::Sequencer => self.sequencer.clone().into_any_element(),
+            Tool::Decoder => self.decoder.clone().into_any_element(),
+            Tool::Comparer => self.comparer.clone().into_any_element(),
+            Tool::Logger => self.logger.clone().into_any_element(),
+            Tool::Organizer => self.organizer.clone().into_any_element(),
+            Tool::Discover => self.discover.clone().into_any_element(),
+        })
+    }
+
+    /// Initial loads once the daemon answers.
+    pub(super) fn ready(&self, window: &mut Window, cx: &mut App) {
+        self.sitemap.update(cx, |v, cx| v.ready(window, cx));
+        self.proxy.update(cx, |v, cx| v.ready(window, cx));
+        self.collaborator.update(cx, |v, cx| v.ready(window, cx));
+        self.organizer.update(cx, |v, cx| v.ready(window, cx));
+    }
+
+    /// Forgets the previous project's data.
+    pub(super) fn reset(&self, window: &mut Window, cx: &mut App) {
+        self.sitemap.update(cx, |v, cx| v.reset(window, cx));
+        self.proxy.update(cx, |v, cx| v.reset(window, cx));
+        self.intruder.update(cx, |v, cx| v.reset(window, cx));
+        self.repeater.update(cx, |v, cx| v.reset(window, cx));
+        self.collaborator.update(cx, |v, cx| v.reset(window, cx));
+        self.sequencer.update(cx, |v, cx| v.reset(window, cx));
+        self.decoder.update(cx, |v, cx| v.reset(window, cx));
+        self.comparer.update(cx, |v, cx| v.reset(window, cx));
+        self.logger.update(cx, |v, cx| v.reset(window, cx));
+        self.organizer.update(cx, |v, cx| v.reset(window, cx));
+        self.discover.update(cx, |v, cx| v.reset(window, cx));
+    }
+
+    /// A daemon event (`Watch`).
+    pub(super) fn event(&self, kind: &str, window: &mut Window, cx: &mut App) {
+        match kind {
+            "held" => self
+                .proxy
+                .update(cx, |v, cx| v.intercept_changed(window, cx)),
+            "oast" => self.collaborator.update(cx, |v, cx| v.changed(window, cx)),
+            _ => (),
+        }
+    }
+
+    /// The job list changed (progress, state).
+    pub(super) fn jobs(&self, jobs: &[Job], window: &mut Window, cx: &mut App) {
+        self.intruder.update(cx, |v, cx| v.jobs(jobs, window, cx));
+        self.sequencer.update(cx, |v, cx| v.jobs(jobs, window, cx));
+        self.discover.update(cx, |v, cx| v.jobs(jobs, window, cx));
+    }
+
+    pub(super) fn deliver(&self, tool: Tool, handoff: Handoff, window: &mut Window, cx: &mut App) {
+        match tool {
+            Tool::Repeater => self
+                .repeater
+                .update(cx, |v, cx| v.open(handoff, window, cx)),
+            Tool::Intruder => self
+                .intruder
+                .update(cx, |v, cx| v.open(handoff, window, cx)),
+            Tool::Comparer => self.comparer.update(cx, |v, cx| v.add(handoff, window, cx)),
+            Tool::Organizer => self
+                .organizer
+                .update(cx, |v, cx| v.add(handoff, window, cx)),
+            Tool::Sequencer => self
+                .sequencer
+                .update(cx, |v, cx| v.add(handoff, window, cx)),
+            Tool::Decoder => self.decoder.update(cx, |v, cx| v.add(handoff, window, cx)),
+            _ => (),
+        }
+    }
+}

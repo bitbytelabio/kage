@@ -267,7 +267,8 @@ mod tests {
                 | super::super::live::LiveUpdate::Issues(_)
                 | super::super::live::LiveUpdate::Scope(_) => lists += 1,
                 super::super::live::LiveUpdate::Lost(e) => panic!("feed lost: {e}"),
-                super::super::live::LiveUpdate::Event { .. } => (),
+                super::super::live::LiveUpdate::Event { .. }
+                | super::super::live::LiveUpdate::History(_) => (),
             }
         }
         let plan = super::super::launcher::StartupPlan {

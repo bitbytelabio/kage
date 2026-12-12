@@ -2,26 +2,64 @@
 mod actions;
 #[path = "brand.rs"]
 mod brand;
+#[path = "collaborator.rs"]
+mod collaborator;
+#[path = "comparer.rs"]
+mod comparer;
 #[path = "connection.rs"]
 mod connection;
 #[path = "daemon.rs"]
 mod daemon;
+#[path = "decoder.rs"]
+mod decoder;
+#[path = "discover.rs"]
+mod discover;
 #[path = "events.rs"]
 mod events;
+#[path = "grid.rs"]
+mod grid;
+#[path = "history_table.rs"]
+mod history_table;
+#[path = "httpx.rs"]
+mod httpx;
+#[path = "intruder.rs"]
+mod intruder;
 #[path = "launcher.rs"]
 mod launcher;
 #[path = "live.rs"]
 mod live;
+#[path = "logger.rs"]
+mod logger;
+#[path = "message.rs"]
+mod message;
+#[path = "organizer.rs"]
+mod organizer;
 #[path = "preferences.rs"]
 mod preferences;
 #[path = "project.rs"]
 mod project;
+#[path = "proxy.rs"]
+mod proxy;
+#[path = "repeater.rs"]
+mod repeater;
+#[path = "sequencer.rs"]
+mod sequencer;
 #[path = "settings.rs"]
 mod settings;
+#[path = "shared.rs"]
+mod shared;
 #[path = "shell.rs"]
 mod shell;
+#[path = "sitemap.rs"]
+mod sitemap;
 #[path = "theme.rs"]
 mod theme;
+#[path = "tools.rs"]
+mod tools;
+#[path = "traffic.rs"]
+mod traffic;
+#[path = "widgets.rs"]
+mod widgets;
 
 use std::{
     path::{Path, PathBuf},
@@ -55,11 +93,14 @@ use connection::{Connection, ConnectionState};
 use events::{Level, now};
 use launcher::{Launcher, StartupPlan};
 use live::{Api, Issue, IssueDetail, Job, LiveUpdate, ScopeInfo};
-use preferences::Store;
+use preferences::{Store, Tool};
 use serde_json::{Value, json};
 use settings::Settings;
-use shell::Uptime;
+use shared::{Handoff, Shared, ToolEvent};
+use shell::{TargetTab, Uptime};
 use theme::Metrics;
+use tools::Views;
+use traffic::Traffic;
 
 #[derive(Parser)]
 #[command(name = "Kage Desktop", version)]
@@ -201,6 +242,14 @@ struct Desktop {
     picker: Option<Task<()>>,
     logo_task: Option<Task<()>>,
     theme_task: Option<Task<()>>,
+    traffic: Entity<Traffic>,
+    views: Views,
+    _tool_events: Vec<Subscription>,
+    target_tab: TargetTab,
+    scope_rule: Entity<InputState>,
+    scope_exclude: bool,
+    scope_task: Option<Task<()>>,
+    scope_error: Option<String>,
 }
 
 fn field(placeholder: &'static str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
@@ -239,6 +288,15 @@ impl Desktop {
         });
         let fonts = cx.text_system().all_font_names();
         let metrics = theme::apply(&store.prefs, custom.as_deref(), &fonts, cx);
+        // `theme::apply` keeps `metrics` and `ui_size` current from now on.
+        cx.set_global(Shared {
+            runtime: runtime.clone(),
+            api: None,
+            generation: 0,
+            data: None,
+            metrics,
+            ui_size: store.prefs.ui_size,
+        });
         let renderer = cx.svg_renderer();
         let path = store.prefs.logo_path.clone();
         let scale = window.scale_factor();
@@ -277,12 +335,12 @@ impl Desktop {
             }
         });
         let (live_tx, mut live_rx) = mpsc::channel(64);
-        let live_updates = cx.spawn(async move |this, cx| {
+        let live_updates = cx.spawn_in(window, async move |this, cx| {
             while let Some((generation, update)) = live_rx.recv().await {
                 if this
-                    .update(cx, |app, cx| {
+                    .update_in(cx, |app, window, cx| {
                         if generation == app.connection.generation {
-                            app.apply_live(update, cx);
+                            app.apply_live(update, window, cx);
                             cx.notify();
                         }
                     })
@@ -312,12 +370,12 @@ impl Desktop {
         } else {
             (None, None)
         };
-        cx.on_app_quit(|app, _| {
-            app.shutdown();
+        cx.on_app_quit(|app, cx| {
+            app.shutdown(cx);
             async {}
         })
         .detach();
-        cx.on_release(|app, _| app.shutdown()).detach();
+        cx.on_release(|app, cx| app.shutdown(cx)).detach();
         cx.observe_window_bounds(window, |app, window, cx| {
             if window.scale_factor() != app.brand.scale {
                 app.load_logo(app.store.prefs.logo_path.clone(), window, cx);
@@ -335,6 +393,15 @@ impl Desktop {
         cx.subscribe(&issue_filter, |_, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
                 cx.notify()
+            }
+        })
+        .detach();
+        let traffic = cx.new(|_| Traffic::default());
+        let (views, tool_events) = Views::new(&traffic, window, cx);
+        let scope_rule = field("Rule: host, *.suffix, CIDR or URL prefix", window, cx);
+        cx.subscribe_in(&scope_rule, window, |app, _, e: &InputEvent, window, cx| {
+            if matches!(e, InputEvent::PressEnter { .. }) {
+                app.add_scope_rule(window, cx);
             }
         })
         .detach();
@@ -387,6 +454,14 @@ impl Desktop {
             picker: None,
             logo_task: None,
             theme_task: None,
+            traffic,
+            views,
+            _tool_events: tool_events,
+            target_tab: TargetTab::default(),
+            scope_rule,
+            scope_exclude: false,
+            scope_task: None,
+            scope_error: None,
         };
         app.root.focus(window, cx);
         app.connection.events.set_open(true);
@@ -426,15 +501,17 @@ impl Desktop {
         }));
     }
 
-    fn shutdown(&mut self) {
+    fn shutdown(&mut self, cx: &mut App) {
         self.connection.generation += 1;
+        let api = self.api.take();
+        self.sync_shared(cx);
         if let Some(task) = self.monitor.take() {
             task.abort();
         }
         if let Some(task) = self.live.take() {
             task.abort();
         }
-        if let Some(api) = self.api.take().filter(|_| self.temporary.is_none()) {
+        if let Some(api) = api.filter(|_| self.temporary.is_none()) {
             // The timer needs the runtime's context: build it inside the future.
             let close = async {
                 tokio::time::timeout(Duration::from_secs(2), live::close_sessions(api)).await
@@ -469,6 +546,50 @@ impl Desktop {
             .update(cx, |clock, cx| clock.sync(&self.connection, cx));
     }
 
+    /// Publishes the connection to the tool views (`Shared`).
+    fn sync_shared(&self, cx: &mut App) {
+        let shared = cx.global_mut::<Shared>();
+        shared.api = self.api.clone();
+        shared.generation = self.connection.generation;
+        shared.data = self.connection.project.clone();
+    }
+
+    pub(super) fn select_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        self.store.prefs.tool = tool;
+        self.store.queue();
+        self.root.focus(window, cx);
+        cx.notify();
+    }
+
+    fn tool_event(&mut self, event: &ToolEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ToolEvent::SendTo(tool, handoff) => self.route(*tool, handoff.clone(), window, cx),
+            ToolEvent::Info(line) => {
+                self.connection
+                    .events
+                    .push(Level::Info, "desktop", line.clone());
+                cx.notify();
+            }
+        }
+    }
+
+    /// "Send to …": hands `handoff` to `tool`, then shows it, except for the collecting
+    /// tools (Burp keeps the current tab for those).
+    fn route(&mut self, tool: Tool, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
+        self.views.deliver(tool, handoff, window, cx);
+        match tool {
+            Tool::Organizer | Tool::Comparer | Tool::Sequencer => {
+                self.connection.events.push(
+                    Level::Info,
+                    "desktop",
+                    format!("Sent to {}", tool.label()),
+                );
+                cx.notify();
+            }
+            _ => self.select_tool(tool, window, cx),
+        }
+    }
+
     fn connect(
         &mut self,
         data: PathBuf,
@@ -481,7 +602,7 @@ impl Desktop {
             self.severity = None;
             fill(&self.filter, "", window, cx);
             fill(&self.issue_filter, "", window, cx);
-            self.reset_live();
+            self.reset_live(window, cx);
             if let Some(previous) = self.temporary.take_if(|p| *p != data) {
                 let ops = self.ops.clone();
                 let job = self.runtime.spawn(async move {
@@ -535,17 +656,24 @@ impl Desktop {
             task.abort();
         }
         self.api = None;
+        self.sync_shared(cx);
         cx.notify();
     }
 
     /// Forgets the live state of the previous project.
-    fn reset_live(&mut self) {
+    fn reset_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(task) = self.live.take() {
             task.abort();
         }
         if let Some(api) = self.api.take() {
             self.runtime.spawn(live::close_sessions(api));
         }
+        self.sync_shared(cx);
+        self.traffic.update(cx, |t, cx| t.clear(cx));
+        self.views.reset(window, cx);
+        self.scope_task = None;
+        self.scope_error = None;
+        fill(&self.scope_rule, "", window, cx);
         self.jobs.clear();
         self.issues.clear();
         self.scope = None;
@@ -591,14 +719,17 @@ impl Desktop {
             task.abort();
         }
         self.api = None;
+        self.sync_shared(cx);
         self.ensure_live(cx);
         cx.notify();
     }
 
-    fn apply_live(&mut self, update: LiveUpdate, cx: &mut Context<Self>) {
+    fn apply_live(&mut self, update: LiveUpdate, window: &mut Window, cx: &mut Context<Self>) {
         match update {
             LiveUpdate::Ready(api) => {
                 self.api = Some(api.clone());
+                self.sync_shared(cx);
+                self.views.ready(window, cx);
                 if self.task.is_some() {
                     self.load_task(cx);
                 }
@@ -614,10 +745,12 @@ impl Desktop {
                     old != new
                 });
                 self.jobs = jobs;
+                self.views.jobs(&self.jobs, window, cx);
                 if changed {
                     self.load_task(cx);
                 }
             }
+            LiveUpdate::History(rows) => self.traffic.update(cx, |t, cx| t.push(rows, cx)),
             LiveUpdate::Issues(issues) => self.issues = issues,
             LiveUpdate::Scope(scope) => self.scope = Some(scope),
             LiveUpdate::Event {
@@ -626,6 +759,7 @@ impl Desktop {
                 line,
                 ts,
             } => {
+                self.views.event(&kind, window, cx);
                 self.connection
                     .events
                     .push_at(live::level(&kind), &kind, ts, line);
@@ -638,6 +772,7 @@ impl Desktop {
                     format!("Live updates stopped: {msg}"),
                 );
                 self.api = None;
+                self.sync_shared(cx);
             }
         }
     }
@@ -732,26 +867,11 @@ impl Desktop {
     }
 
     fn button(&self, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-        let label = label.into();
-        Button::new(id)
-            .small()
-            .h(self.metrics.control)
-            .accessibility_label(label.clone())
-            .child(
-                div()
-                    .text_size(px(self.store.prefs.ui_size))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(label),
-            )
+        widgets::sized_button(id, label, self.metrics.control, self.store.prefs.ui_size)
     }
 
     fn input(&self, field: &Entity<InputState>, name: &'static str) -> Input {
-        Input::new(field)
-            .aria_label(name)
-            .small()
-            .min_h(self.metrics.control)
-            .text_size(px(self.store.prefs.ui_size))
-            .bg(self.metrics.input_bg)
+        widgets::sized_input(field, name, self.metrics, self.store.prefs.ui_size)
     }
 
     fn pick(

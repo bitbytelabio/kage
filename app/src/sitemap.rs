@@ -1,0 +1,395 @@
+//! Target › Site map: hosts, directories and endpoints, and the history under the selection.
+
+use std::collections::HashMap;
+
+use gpui::{
+    component::{
+        ActiveTheme, Icon, IconName, Sizable,
+        checkbox::Checkbox,
+        h_flex, h_resizable,
+        list::ListItem,
+        resizable_panel,
+        tree::{TreeItem, TreeState, tree},
+        v_flex,
+    },
+    prelude::*,
+    *,
+};
+use serde::Deserialize;
+use serde_json::json;
+
+use super::{
+    history_table::{Col, HistoryPane, sender},
+    shared::{self, Debounce, ToolEvent},
+    traffic::{self, Traffic},
+    widgets,
+};
+
+const COLS: &[Col] = &[
+    Col::N,
+    Col::Host,
+    Col::Method,
+    Col::Url,
+    Col::Params,
+    Col::Status,
+    Col::Length,
+    Col::Mime,
+    Col::Time,
+];
+
+/// A `history.map` node.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct MapNode {
+    pub k: String,
+    pub key: String,
+    pub n: i64,
+    pub m: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Map {
+    nodes: Vec<MapNode>,
+}
+
+/// The last path segment: `dir/` for a directory, `/` for a directory's index endpoint.
+fn label(node: &MapNode) -> String {
+    let key = node.key.trim_end_matches('#');
+    match node.k.as_str() {
+        "host" => node.key.clone(),
+        "dir" => format!(
+            "{}/",
+            key.trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+        ),
+        _ if key.ends_with('/') => "/".into(),
+        _ => key.rsplit('/').next().unwrap_or(key).to_owned(),
+    }
+}
+
+/// Whether `url` lies under site map key `key` (`host[:port][/path]`). A key ending in `#`
+/// is a directory's index endpoint: its path must match exactly. Keys may name the host
+/// without its port.
+fn under_key(key: &str, url: &str) -> bool {
+    let (key, exact) = match key.strip_suffix('#') {
+        Some(k) => (k, true),
+        None => (key, false),
+    };
+    let (key_host, key_path) = match key.find('/') {
+        Some(i) => key.split_at(i),
+        None => (key, ""),
+    };
+    let host = traffic::host_of(url);
+    let bare = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    let path = traffic::path_query(url).0;
+    (host.eq_ignore_ascii_case(key_host) || bare.eq_ignore_ascii_case(key_host))
+        && if exact {
+            path == key_path
+        } else {
+            path.starts_with(key_path)
+        }
+}
+
+/// The site map as a tree: hosts are roots; a directory or endpoint hangs under the longest
+/// directory before it whose key is a proper prefix of its own, else under its host.
+pub(super) fn build_tree(nodes: &[MapNode]) -> Vec<TreeItem> {
+    struct Slot {
+        key: String,
+        label: String,
+        host: bool,
+        children: Vec<usize>,
+    }
+    let mut slots: Vec<Slot> = Vec::with_capacity(nodes.len());
+    let mut roots: Vec<usize> = Vec::new();
+    let mut hosts: HashMap<&str, usize> = HashMap::new();
+    let mut dirs: Vec<(usize, &str)> = Vec::new();
+    for node in nodes {
+        let ix = slots.len();
+        slots.push(Slot {
+            key: node.key.clone(),
+            label: label(node),
+            host: node.k == "host",
+            children: Vec::new(),
+        });
+        if node.k == "host" {
+            hosts.insert(node.key.as_str(), ix);
+            roots.push(ix);
+            continue;
+        }
+        let parent = dirs
+            .iter()
+            .filter(|(_, d)| node.key.len() > d.len() && node.key.starts_with(d))
+            .max_by_key(|(_, d)| d.len())
+            .map(|(i, _)| *i)
+            .or_else(|| {
+                let host = node.key.split('/').next().unwrap_or_default();
+                hosts.get(host).copied()
+            });
+        match parent {
+            Some(p) => slots[p].children.push(ix),
+            None => roots.push(ix),
+        }
+        if node.k == "dir" {
+            dirs.push((ix, node.key.as_str()));
+        }
+    }
+    fn build(slots: &[Slot], ix: usize) -> TreeItem {
+        let slot = &slots[ix];
+        TreeItem::new(slot.key.clone(), slot.label.clone())
+            .children(slot.children.iter().map(|&c| build(slots, c)))
+            .expanded(slot.host)
+    }
+    roots.into_iter().map(|r| build(&slots, r)).collect()
+}
+
+pub(super) struct SiteMapView {
+    traffic: Entity<Traffic>,
+    tree: Entity<TreeState>,
+    nodes: Vec<MapNode>,
+    in_scope: bool,
+    selected: Option<String>,
+    pane: Entity<HistoryPane>,
+    load: Option<Task<()>>,
+    error: Option<String>,
+    loaded_revision: u64,
+    debounce: Debounce,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<ToolEvent> for SiteMapView {}
+
+impl SiteMapView {
+    pub(super) fn new(
+        traffic: Entity<Traffic>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let send = sender(cx);
+        let pane =
+            cx.new(|cx| HistoryPane::new("sitemap", traffic.clone(), COLS, send, window, cx));
+        let tree = cx.new(|cx| TreeState::new(cx));
+        let subscriptions = vec![
+            cx.observe(&tree, |view, tree, cx| {
+                let key = tree.read(cx).selected_item().map(|i| i.id.to_string());
+                if key != view.selected {
+                    view.selected = key;
+                    view.apply_filter(cx);
+                }
+            }),
+            cx.observe(&traffic, |_, _, cx| cx.notify()),
+        ];
+        Self {
+            traffic,
+            tree,
+            nodes: Vec::new(),
+            in_scope: false,
+            selected: None,
+            pane,
+            load: None,
+            error: None,
+            loaded_revision: 0,
+            debounce: Debounce::default(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        let prefix = self.selected.clone();
+        self.pane.update(cx, |p, cx| {
+            p.set_filter(
+                Box::new(move |r| prefix.as_deref().is_none_or(|p| under_key(p, &r.url))),
+                cx,
+            )
+        });
+    }
+
+    pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload(window, cx);
+    }
+
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.loaded_revision = self.traffic.read(cx).revision;
+        let scope = if self.in_scope { "in" } else { "all" };
+        self.load = Some(shared::request(
+            window,
+            cx,
+            false,
+            "history.map",
+            json!({"scope": scope}),
+            |view: &mut Self, result: Result<Map, String>, _, cx| match result {
+                Ok(map) => {
+                    view.error = None;
+                    view.nodes = map.nodes;
+                    let items = build_tree(&view.nodes);
+                    let selected = view.selected.clone();
+                    view.tree.update(cx, |t, cx| {
+                        t.set_items(items, cx);
+                        if let Some(key) = selected
+                            && let Some(ix) = t.index_of(&key.into())
+                        {
+                            t.set_selected_index(Some(ix), cx);
+                        }
+                    });
+                }
+                Err(e) => view.error = Some(e),
+            },
+        ));
+    }
+
+    pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load = None;
+        self.debounce.cancel();
+        self.nodes.clear();
+        self.selected = None;
+        self.error = None;
+        self.loaded_revision = 0;
+        self.tree.update(cx, |t, cx| t.set_items(Vec::new(), cx));
+        self.pane.update(cx, |p, cx| p.clear(window, cx));
+        self.apply_filter(cx);
+    }
+}
+
+impl Render for SiteMapView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Refetch while visible once new traffic arrived.
+        if self.traffic.read(cx).revision != self.loaded_revision {
+            self.debounce
+                .schedule(window, cx, 2000, |view: &mut Self, window, cx| {
+                    view.reload(window, cx)
+                });
+        }
+        let t = cx.theme();
+        let m = widgets::metrics(cx);
+        let width = window.viewport_size().width;
+        let left = if self.nodes.is_empty() {
+            widgets::empty(
+                "The site map is empty",
+                "Browse through the proxy or run Discover to populate it.",
+                cx,
+            )
+            .into_any_element()
+        } else {
+            let icon = m.icon;
+            tree(&self.tree, move |ix, entry, selected, _, _| {
+                let item = entry.item();
+                let kind = if entry.depth() == 0 {
+                    IconName::Globe
+                } else if entry.is_folder() {
+                    IconName::Folder
+                } else {
+                    IconName::File
+                };
+                let chevron = match (entry.is_folder(), entry.is_expanded()) {
+                    (false, _) => None,
+                    (true, true) => Some(IconName::ChevronDown),
+                    (true, false) => Some(IconName::ChevronRight),
+                };
+                ListItem::new(ix).selected(selected).child(
+                    h_flex()
+                        .gap_1()
+                        .pl(px(14. * entry.depth() as f32))
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .flex_none()
+                                .children(chevron.map(|c| Icon::new(c).xsmall().text_color(icon))),
+                        )
+                        .child(Icon::new(kind).small().text_color(icon))
+                        .child(div().truncate().child(item.label.clone())),
+                )
+            })
+            .into_any_element()
+        };
+        widgets::island(cx)
+            .child(
+                widgets::toolbar(cx)
+                    .child(
+                        Checkbox::new("sitemap-scope")
+                            .label("In-scope only")
+                            .checked(self.in_scope)
+                            .on_click(cx.listener(|view, on: &bool, window, cx| {
+                                view.in_scope = *on;
+                                view.reload(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .when_some(self.selected.clone(), |el, key| {
+                        el.child(widgets::label(key.trim_end_matches('#').to_owned(), cx))
+                    }),
+            )
+            .when_some(self.error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger))
+            })
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("sitemap-split")
+                        .child(
+                            resizable_panel()
+                                .size(width * 0.25)
+                                .size_range(px(180.)..width * 0.5)
+                                .child(v_flex().size_full().py_1().child(left)),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .border_l_1()
+                                    .border_color(t.border)
+                                    .child(self.pane.clone()),
+                            ),
+                        ),
+                ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
+    use std::prelude::v1::test;
+
+    fn node(k: &str, key: &str) -> MapNode {
+        MapNode {
+            k: k.into(),
+            key: key.into(),
+            ..MapNode::default()
+        }
+    }
+
+    #[test]
+    fn tree_nests_dirs_and_endpoints() {
+        let nodes = [
+            node("host", "a.test"),
+            node("endpoint", "a.test/#"),
+            node("dir", "a.test/api/"),
+            node("endpoint", "a.test/api/users"),
+            node("dir", "a.test/api/v2/"),
+            node("endpoint", "a.test/api/v2/#"),
+            node("host", "b.test:8080"),
+            node("endpoint", "b.test:8080/login"),
+        ];
+        let tree = build_tree(&nodes);
+        assert_eq!(tree.len(), 2);
+        let a = &tree[0];
+        assert_eq!(a.label.as_ref(), "a.test");
+        let labels: Vec<&str> = a.children.iter().map(|c| c.label.as_ref()).collect();
+        assert_eq!(labels, ["/", "api/"]);
+        let api = &a.children[1];
+        let labels: Vec<&str> = api.children.iter().map(|c| c.label.as_ref()).collect();
+        assert_eq!(labels, ["users", "v2/"]);
+        assert_eq!(api.children[1].children[0].label.as_ref(), "/");
+        assert_eq!(api.children[1].children[0].id.as_ref(), "a.test/api/v2/#");
+        assert_eq!(tree[1].children[0].label.as_ref(), "login");
+        assert!(under_key("127.0.0.1", "http://127.0.0.1:8765/?a=1"));
+        assert!(under_key("127.0.0.1/index.html", "http://127.0.0.1:8765/index.html"));
+        assert!(!under_key("127.0.0.1/index.html", "http://127.0.0.1:8765/?a=1"));
+        assert!(under_key("a.test:8080/api/", "http://a.test:8080/api/users"));
+        assert!(!under_key("a.test", "http://b.test/"));
+        assert!(under_key("127.0.0.1/#", "http://127.0.0.1:8765/?a=1"));
+        assert!(!under_key("127.0.0.1/#", "http://127.0.0.1:8765/index.html"));
+    }
+}

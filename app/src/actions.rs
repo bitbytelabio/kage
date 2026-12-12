@@ -5,7 +5,21 @@ gpui::actions!(
     [
         SwitchProject,
         Reconnect,
-        Dashboard,
+        GoDashboard,
+        GoTarget,
+        GoProxy,
+        GoIntruder,
+        GoRepeater,
+        GoCollaborator,
+        GoSequencer,
+        GoDecoder,
+        GoComparer,
+        GoLogger,
+        GoOrganizer,
+        GoDiscover,
+        SendToRepeater,
+        SendToIntruder,
+        SendRequest,
         ToggleLog,
         ToggleIssues,
         RefreshLive,
@@ -24,7 +38,19 @@ pub(super) fn bind(cx: &mut App) {
     let shell = Some("KageShell");
     cx.bind_keys([
         KeyBinding::new("cmd-k", Palette, shell),
-        KeyBinding::new("cmd-shift-d", Dashboard, shell),
+        KeyBinding::new("cmd-shift-d", GoDashboard, shell),
+        KeyBinding::new("cmd-1", GoDashboard, shell),
+        KeyBinding::new("cmd-2", GoTarget, shell),
+        KeyBinding::new("cmd-3", GoProxy, shell),
+        KeyBinding::new("cmd-4", GoIntruder, shell),
+        KeyBinding::new("cmd-5", GoRepeater, shell),
+        KeyBinding::new("cmd-6", GoCollaborator, shell),
+        KeyBinding::new("cmd-7", GoSequencer, shell),
+        KeyBinding::new("cmd-8", GoDecoder, shell),
+        KeyBinding::new("cmd-9", GoComparer, shell),
+        KeyBinding::new("cmd-r", SendToRepeater, Some("KageHistory")),
+        KeyBinding::new("cmd-i", SendToIntruder, Some("KageHistory")),
+        KeyBinding::new("cmd-enter", SendRequest, Some("KageRepeater")),
         KeyBinding::new("cmd-shift-e", ToggleLog, shell),
         KeyBinding::new("cmd-shift-i", ToggleIssues, shell),
         KeyBinding::new("cmd-,", OpenSettings, shell),
@@ -100,7 +126,36 @@ impl Desktop {
                     app.connect(path, temporary, w, cx);
                 }
             }))
-            .on_action(cx.listener(|app, _: &Dashboard, w, cx| app.root.focus(w, cx)))
+            .on_action(
+                cx.listener(|app, _: &GoDashboard, w, cx| app.select_tool(Tool::Dashboard, w, cx)),
+            )
+            .on_action(cx.listener(|app, _: &GoTarget, w, cx| app.select_tool(Tool::Target, w, cx)))
+            .on_action(cx.listener(|app, _: &GoProxy, w, cx| app.select_tool(Tool::Proxy, w, cx)))
+            .on_action(
+                cx.listener(|app, _: &GoIntruder, w, cx| app.select_tool(Tool::Intruder, w, cx)),
+            )
+            .on_action(
+                cx.listener(|app, _: &GoRepeater, w, cx| app.select_tool(Tool::Repeater, w, cx)),
+            )
+            .on_action(cx.listener(|app, _: &GoCollaborator, w, cx| {
+                app.select_tool(Tool::Collaborator, w, cx)
+            }))
+            .on_action(
+                cx.listener(|app, _: &GoSequencer, w, cx| app.select_tool(Tool::Sequencer, w, cx)),
+            )
+            .on_action(
+                cx.listener(|app, _: &GoDecoder, w, cx| app.select_tool(Tool::Decoder, w, cx)),
+            )
+            .on_action(
+                cx.listener(|app, _: &GoComparer, w, cx| app.select_tool(Tool::Comparer, w, cx)),
+            )
+            .on_action(cx.listener(|app, _: &GoLogger, w, cx| app.select_tool(Tool::Logger, w, cx)))
+            .on_action(
+                cx.listener(|app, _: &GoOrganizer, w, cx| app.select_tool(Tool::Organizer, w, cx)),
+            )
+            .on_action(
+                cx.listener(|app, _: &GoDiscover, w, cx| app.select_tool(Tool::Discover, w, cx)),
+            )
             .on_action(
                 cx.listener(|app, _: &ToggleLog, w, cx| app.toggle_drawer(Drawer::Events, w, cx)),
             )
@@ -138,7 +193,18 @@ impl Desktop {
         let mut commands: Vec<(&'static str, Box<dyn Action>)> = vec![
             ("Switch project…", Box::new(SwitchProject)),
             ("Reconnect", Box::new(Reconnect)),
-            ("Dashboard", Box::new(Dashboard)),
+            ("Go to Dashboard", Box::new(GoDashboard)),
+            ("Go to Target", Box::new(GoTarget)),
+            ("Go to Proxy", Box::new(GoProxy)),
+            ("Go to Intruder", Box::new(GoIntruder)),
+            ("Go to Repeater", Box::new(GoRepeater)),
+            ("Go to Collaborator", Box::new(GoCollaborator)),
+            ("Go to Sequencer", Box::new(GoSequencer)),
+            ("Go to Decoder", Box::new(GoDecoder)),
+            ("Go to Comparer", Box::new(GoComparer)),
+            ("Go to Logger", Box::new(GoLogger)),
+            ("Go to Organizer", Box::new(GoOrganizer)),
+            ("Go to Discover", Box::new(GoDiscover)),
             ("Toggle Event log", Box::new(ToggleLog)),
             ("Toggle All issues", Box::new(ToggleIssues)),
             ("Restart daemon", Box::new(RestartDaemon)),

@@ -397,7 +397,7 @@ fn hook_json(d: &Daemon, h: &HookDef, load_err: Option<&String>, with_source: bo
     v
 }
 
-fn id_arg(a: &Args<'_>) -> Result<i64, CallError> {
+pub(super) fn id_arg(a: &Args<'_>) -> Result<i64, CallError> {
     let raw = a.req_str("id")?;
     raw.trim()
         .parse()

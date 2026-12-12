@@ -1,0 +1,285 @@
+//! Islands building blocks shared by the tool views.
+
+use std::rc::Rc;
+
+use gpui::{
+    component::{
+        ActiveTheme, Icon, IconName, Selectable, Sizable,
+        button::{Button, ButtonVariants},
+        h_flex,
+        input::{Input, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
+        v_flex,
+    },
+    prelude::*,
+    *,
+};
+
+use super::{shared::Shared, theme::Metrics};
+
+pub(super) fn metrics(cx: &App) -> Metrics {
+    cx.global::<Shared>().metrics
+}
+
+fn ui_size(cx: &App) -> f32 {
+    cx.global::<Shared>().ui_size
+}
+
+/// A strip of tabs; `selected` is highlighted Islands style, `small` for sub-tabs.
+pub(super) fn tabs<V: 'static>(
+    id: &'static str,
+    labels: &[SharedString],
+    selected: usize,
+    small: bool,
+    cx: &Context<V>,
+    on: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
+) -> Div {
+    let m = metrics(cx);
+    let t = cx.theme();
+    let on = Rc::new(on);
+    let height = if small { m.control } else { m.tab - px(6.) };
+    h_flex()
+        .flex_none()
+        .gap_1()
+        .children(labels.iter().enumerate().map(|(i, label)| {
+            let on = on.clone();
+            let active = i == selected;
+            Button::new((id, i))
+                .ghost()
+                .small()
+                .h(height)
+                .px_3()
+                .rounded(px(6.))
+                .accessibility_label(label.clone())
+                .selected(active)
+                .when(active, |b| {
+                    b.bg(m.tab_active)
+                        .border_1()
+                        .border_color(m.tab_active_border)
+                        .text_color(t.accent_foreground)
+                })
+                .when(!active, |b| b.text_color(t.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(ui_size(cx)))
+                        .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .child(label.clone()),
+                )
+                .on_click(cx.listener(move |view, _, window, cx| on(view, i, window, cx)))
+        }))
+}
+
+/// A rounded panel on the window frame.
+pub(super) fn island(cx: &App) -> Div {
+    let m = metrics(cx);
+    v_flex()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .rounded(m.island)
+        .bg(cx.theme().background)
+        .overflow_hidden()
+}
+
+/// The control row at the top of an island.
+pub(super) fn toolbar(cx: &App) -> Div {
+    let m = metrics(cx);
+    h_flex()
+        .flex_none()
+        .min_h(m.control + px(12.))
+        .px_3()
+        .gap_2()
+        .bg(cx.theme().secondary)
+}
+
+/// A section title inside an island.
+pub(super) fn heading(label: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().accent_foreground)
+        .child(label.into())
+}
+
+pub(super) fn sized_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    height: Pixels,
+    text_size: f32,
+) -> Button {
+    let label = label.into();
+    Button::new(id)
+        .small()
+        .h(height)
+        .accessibility_label(label.clone())
+        .child(
+            div()
+                .text_size(px(text_size))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label),
+        )
+}
+
+pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Button {
+    sized_button(id, label, metrics(cx).control, ui_size(cx))
+}
+
+pub(super) fn sized_input(
+    field: &Entity<InputState>,
+    name: &'static str,
+    m: Metrics,
+    text_size: f32,
+) -> Input {
+    Input::new(field)
+        .aria_label(name)
+        .small()
+        .min_h(m.control)
+        .text_size(px(text_size))
+        .bg(m.input_bg)
+}
+
+pub(super) fn input(field: &Entity<InputState>, name: &'static str, cx: &App) -> Input {
+    sized_input(field, name, metrics(cx), ui_size(cx))
+}
+
+/// A muted label before a control.
+pub(super) fn label(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+/// A centered empty state: bold title over a muted explanation.
+pub(super) fn empty(title: &'static str, body: &'static str, cx: &App) -> Div {
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .p_4()
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().accent_foreground)
+                .child(title),
+        )
+        .child(
+            div()
+                .max_w(px(420.))
+                .text_center()
+                .text_color(cx.theme().muted_foreground)
+                .child(body),
+        )
+}
+
+/// An inline message strip (errors, notes).
+pub(super) fn banner(text: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .mx_2()
+        .my_1()
+        .px_3()
+        .py_1()
+        .rounded(px(6.))
+        .bg(color.alpha(0.13))
+        .text_color(color)
+        .child(text.into())
+}
+
+/// A dropdown button showing `options[selected]`; picking an option calls `on`.
+pub(super) fn choice<V: 'static>(
+    id: &'static str,
+    options: &'static [&'static str],
+    selected: usize,
+    cx: &Context<V>,
+    on: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    let options: Vec<SharedString> = options.iter().map(|&o| o.into()).collect();
+    choice_list(id, options, selected, cx, on)
+}
+
+/// [`choice`] over options known at run time.
+pub(super) fn choice_list<V: 'static>(
+    id: &'static str,
+    options: Vec<SharedString>,
+    selected: usize,
+    cx: &Context<V>,
+    on: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    let on = Rc::new(on);
+    let view = cx.weak_entity();
+    let current = options.get(selected).cloned().unwrap_or_default();
+    button(id, current, cx)
+        .ghost()
+        .bg(metrics(cx).input_bg)
+        .border_1()
+        .border_color(cx.theme().input)
+        .child(Icon::new(IconName::ChevronDown).xsmall())
+        .dropdown_menu(move |mut menu, _, _| {
+            for (i, option) in options.iter().enumerate() {
+                let on = on.clone();
+                let view = view.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(option.clone())
+                        .checked(i == selected)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |v, cx| on(v, i, window, cx));
+                        }),
+                );
+            }
+            menu
+        })
+}
+
+/// `bytes` as hex dump lines: offset, two groups of 8 hex bytes, ASCII (`.` if not printable).
+pub(super) fn hexdump(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() / 16 * 78 + 78);
+    for (line, chunk) in bytes.chunks(16).enumerate() {
+        if line > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("{:08x}  ", line * 16));
+        let mut hex = String::with_capacity(48);
+        for (i, b) in chunk.iter().enumerate() {
+            if i == 8 {
+                hex.push(' ');
+            }
+            if i > 0 {
+                hex.push(' ');
+            }
+            hex.push_str(&format!("{b:02x}"));
+        }
+        out.push_str(&format!("{hex:<48}  "));
+        out.extend(chunk.iter().map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            }
+        }));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
+    use std::prelude::v1::test;
+
+    #[test]
+    fn hexdump_lines() {
+        let dump = hexdump(b"0123456789abcdef\n");
+        let lines: Vec<_> = dump.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            "00000000  30 31 32 33 34 35 36 37  38 39 61 62 63 64 65 66  0123456789abcdef"
+        );
+        assert_eq!(lines[1], format!("00000010  0a{}  .", " ".repeat(46)));
+        assert_eq!(hexdump(b""), "");
+    }
+}

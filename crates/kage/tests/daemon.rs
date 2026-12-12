@@ -294,3 +294,113 @@ fn watch_resumes_after_respawn() {
     );
     assert!(!seen.iter().any(|l| l.contains("first")), "{seen:?}");
 }
+
+#[test]
+fn organizer_keeps_recorded_exchanges() {
+    let p = Project::new("organizer");
+    let port = http_server(b"hello".to_vec());
+    p.ok("o", &["ls"]);
+    let url = format!("http://127.0.0.1:{port}/kept");
+    curl(&p.proxy(), "t", &url);
+    // `call` prints the result as one JSON value.
+    let id = p.json("o", &["call", "history.ls", "{}"])["items"][0]["id"]
+        .as_str()
+        .expect("one recorded exchange")
+        .to_owned();
+
+    let added = p.json(
+        "o",
+        &[
+            "call",
+            "organizer.add",
+            &format!(r#"{{"exchange":"{id}"}}"#),
+        ],
+    );
+    let ls = p.json("o", &["call", "organizer.ls", "{}"]);
+    let row = &ls["items"][0];
+    assert_eq!(row["id"], added["id"], "{ls}");
+    assert_eq!(row["x"], id.as_str());
+    assert_eq!(row["url"], url.as_str());
+    assert_eq!(row["status"], "new");
+    assert_eq!(ls["meta"]["total"], 1);
+    // Ids are numbers out and numbers or strings in.
+    p.ok(
+        "o",
+        &[
+            "call",
+            "organizer.set",
+            &format!(r#"{{"id":"{}","status":"done"}}"#, added["id"]),
+        ],
+    );
+    let ls = p.json("o", &["call", "organizer.ls", r#"{"status":"done"}"#]);
+    assert_eq!(ls["items"][0]["id"], added["id"], "{ls}");
+
+    let missing = p.kage("o", &["call", "organizer.add", r#"{"exchange":"nope"}"#]);
+    assert_eq!(missing.status.code(), Some(3), "not found: {missing:?}");
+}
+
+#[test]
+fn compare_text_by_word() {
+    let p = Project::new("compare");
+    let d = p.json(
+        "c",
+        &[
+            "call",
+            "compare.text",
+            r#"{"a":"a b c","b":"a x c","unit":"word"}"#,
+        ],
+    );
+    assert_eq!(d["equal"], false);
+    assert!(
+        d["hunks"][0].as_str().unwrap().contains("[-b-]{+x+}"),
+        "{d}"
+    );
+    assert_eq!(d["a_len"], 5);
+}
+
+#[test]
+fn history_message_reveal_needs_a_writing_session() {
+    let p = Project::new("reveal");
+    let port = http_server(b"hello".to_vec());
+    let id = p.json(
+        "r",
+        &[
+            "send",
+            "--url",
+            &format!("http://127.0.0.1:{port}/secret"),
+            "--set-header",
+            "Authorization: Bearer s3cret-token",
+        ],
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let plain = format!(r#"{{"id":"{id}","part":"req"}}"#);
+    let args = format!(r#"{{"id":"{id}","part":"req","reveal":true}}"#);
+
+    let m = p.json("r", &["call", "history.message", &plain]);
+    assert!(!m["head"].as_str().unwrap().contains("s3cret-token"), "{m}");
+    let m = p.json("r", &["call", "history.message", &args]);
+    assert!(m["head"].as_str().unwrap().contains("s3cret-token"), "{m}");
+    assert!(
+        m["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h[0] == "Authorization" && h[1] == "Bearer s3cret-token"),
+        "{m}"
+    );
+
+    let ro = p
+        .ok("r", &["session", "open", "--ro", "--quiet"])
+        .trim()
+        .to_owned();
+    let denied = p.kage("r", &["--session", &ro, "call", "history.message", &args]);
+    assert!(!denied.status.success(), "{denied:?}");
+    assert!(
+        String::from_utf8_lossy(&denied.stdout).contains("\"read_only\""),
+        "{denied:?}"
+    );
+    // Without reveal the read-only session reads it.
+    p.ok("r", &["--session", &ro, "call", "history.message", &plain]);
+}

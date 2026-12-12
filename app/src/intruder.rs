@@ -1,0 +1,1198 @@
+//! Intruder: `§`-marked request positions, payload sets and processing, attack results.
+
+use gpui::{
+    component::{
+        ActiveTheme, Disableable, IconName, Sizable,
+        button::{Button, ButtonVariants},
+        checkbox::Checkbox,
+        h_flex, h_resizable,
+        input::{Editor, EditorState, InputState},
+        resizable_panel,
+        table::{TableEvent, TableState},
+        v_flex, v_resizable,
+    },
+    prelude::*,
+    *,
+};
+use serde_json::{Value, json};
+
+use super::{
+    field, fill,
+    grid::{self, Grid, GridRow},
+    httpx,
+    live::Job,
+    message::{Message, MessageView, Part, raw_text},
+    shared::{self, Debounce, Handoff, JobRow, JobRows, ToolEvent},
+    widgets,
+};
+
+const ATTACKS: &[&str] = &[
+    "Sniper attack",
+    "Battering ram attack",
+    "Pitchfork attack",
+    "Cluster bomb attack",
+];
+const ATTACK_KEYS: [&str; 4] = ["sniper", "battering_ram", "pitchfork", "cluster_bomb"];
+const PAYLOAD_TYPES: &[&str] = &["Simple list", "Numbers", "Null payloads"];
+static POSITIONS: [&str; 20] = [
+    "Position 1",
+    "Position 2",
+    "Position 3",
+    "Position 4",
+    "Position 5",
+    "Position 6",
+    "Position 7",
+    "Position 8",
+    "Position 9",
+    "Position 10",
+    "Position 11",
+    "Position 12",
+    "Position 13",
+    "Position 14",
+    "Position 15",
+    "Position 16",
+    "Position 17",
+    "Position 18",
+    "Position 19",
+    "Position 20",
+];
+const RULES: &[&str] = &[
+    "Add prefix",
+    "Add suffix",
+    "Match/replace",
+    "Encode",
+    "Hash",
+    "Upper",
+    "Lower",
+    "Reverse",
+];
+const ENCODINGS: &[&str] = &["url", "urlall", "base64", "base64url", "hex", "html"];
+const HASHES: &[&str] = &["md5", "sha1", "sha256"];
+
+/// A processing rule as `job.start` takes it (`prefix:X`, `encode:url`, …).
+fn rule_spec(kind: usize, arg: &str, arg2: &str, pick: usize) -> Result<String, String> {
+    let need = |s: &str| {
+        if s.is_empty() {
+            Err("Enter the rule's value.".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    Ok(match RULES[kind] {
+        "Add prefix" => {
+            need(arg)?;
+            format!("prefix:{arg}")
+        }
+        "Add suffix" => {
+            need(arg)?;
+            format!("suffix:{arg}")
+        }
+        "Match/replace" => {
+            need(arg)?;
+            format!("replace:{arg}=>{arg2}")
+        }
+        "Encode" => format!("encode:{}", ENCODINGS[pick.min(ENCODINGS.len() - 1)]),
+        "Hash" => format!("hash:{}", HASHES[pick.min(HASHES.len() - 1)]),
+        "Upper" => "upper".into(),
+        "Lower" => "lower".into(),
+        _ => "reverse".into(),
+    })
+}
+
+/// The payload list of a Simple list: one payload per non-empty line.
+fn list_items(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn positions(text: &str) -> usize {
+    text.matches('§').count() / 2
+}
+
+struct PayloadSet {
+    kind: usize,
+    list: Entity<EditorState>,
+    from: Entity<InputState>,
+    to: Entity<InputState>,
+    step: Entity<InputState>,
+    count: Entity<InputState>,
+}
+
+impl PayloadSet {
+    fn new(window: &mut Window, cx: &mut App) -> Self {
+        let number =
+            |placeholder: &'static str, value: &'static str, window: &mut Window, cx: &mut App| {
+                let f = field(placeholder, window, cx);
+                fill(&f, value, window, cx);
+                f
+            };
+        Self {
+            kind: 0,
+            list: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .line_number(true)
+                    .placeholder("One payload per line")
+            }),
+            from: number("From", "1", window, cx),
+            to: number("To", "10", window, cx),
+            step: number("Step", "1", window, cx),
+            count: number("Count", "10", window, cx),
+        }
+    }
+
+    /// The set as `job.start` takes it: an array, or a `num:` / `null:` generator.
+    fn spec(&self, cx: &App) -> Result<Value, String> {
+        let int = |f: &Entity<InputState>, name: &str| {
+            f.read(cx)
+                .value()
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| format!("{name} must be a whole number."))
+        };
+        match self.kind {
+            0 => {
+                let items = list_items(&self.list.read(cx).value());
+                if items.is_empty() {
+                    return Err("The payload list is empty.".into());
+                }
+                Ok(json!(items))
+            }
+            1 => {
+                let (from, to, step) = (
+                    int(&self.from, "From")?,
+                    int(&self.to, "To")?,
+                    int(&self.step, "Step")?,
+                );
+                if step <= 0 {
+                    return Err("Step must be positive.".into());
+                }
+                Ok(json!(format!("num:{from}..{to}:{step}")))
+            }
+            _ => {
+                let n = int(&self.count, "Count")?;
+                if n <= 0 {
+                    return Err("Count must be positive.".into());
+                }
+                Ok(json!(format!("null:{n}")))
+            }
+        }
+    }
+}
+
+struct Attack {
+    name: String,
+    target: Entity<InputState>,
+    attack: usize,
+    editor: Entity<MessageView>,
+    sets: Vec<PayloadSet>,
+    position: usize,
+    process: Vec<String>,
+    rule_kind: usize,
+    rule_pick: usize,
+    rule_arg: Entity<InputState>,
+    rule_arg2: Entity<InputState>,
+    url_encode: bool,
+    job: Option<i64>,
+    job_state: String,
+    job_progress: (i64, i64),
+    rows: Vec<JobRow>,
+    results: Entity<TableState<Grid>>,
+    result_request: Entity<MessageView>,
+    result_response: Entity<MessageView>,
+    selected: Option<i64>,
+    rows_task: Option<Task<()>>,
+    task: Option<Task<()>>,
+    error: Option<String>,
+}
+
+pub(super) struct IntruderView {
+    attacks: Vec<Attack>,
+    active: usize,
+    next: usize,
+    file_task: Option<Task<()>>,
+    /// Coalesces row refreshes of running attacks.
+    debounce: Debounce,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<ToolEvent> for IntruderView {}
+
+impl IntruderView {
+    pub(super) fn new(_: &mut Window, _: &mut Context<Self>) -> Self {
+        Self {
+            attacks: Vec::new(),
+            active: 0,
+            next: 1,
+            file_task: None,
+            debounce: Debounce::default(),
+            _subscriptions: Vec::new(),
+        }
+    }
+
+    pub(super) fn reset(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.attacks.clear();
+        self.active = 0;
+        self.next = 1;
+        self.file_task = None;
+        self.debounce.cancel();
+        self._subscriptions.clear();
+        cx.notify();
+    }
+
+    fn new_attack(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let input = field("https://host:443", window, cx);
+        fill(&input, target.to_owned(), window, cx);
+        let results = grid::state(
+            Grid::new(&[
+                ("Request", 70.),
+                ("Payload", 220.),
+                ("Status code", 90.),
+                ("Length", 80.),
+                ("Words", 70.),
+                ("Time ms", 80.),
+                ("Anomaly", 80.),
+                ("Error", 200.),
+            ]),
+            window,
+            cx,
+        );
+        let ix = self.attacks.len();
+        self._subscriptions.push(cx.subscribe_in(
+            &results,
+            window,
+            move |view, table, e: &TableEvent, window, cx| {
+                if let TableEvent::SelectRow(row) = e
+                    && let Some(key) = table.read(cx).delegate().key(*row)
+                {
+                    view.select_result(ix, key, window, cx);
+                }
+            },
+        ));
+        self.attacks.push(Attack {
+            name: self.next.to_string(),
+            target: input,
+            attack: 0,
+            editor: cx.new(|cx| MessageView::new("Payload positions", Part::Req, true, window, cx)),
+            sets: vec![PayloadSet::new(window, cx)],
+            position: 0,
+            process: Vec::new(),
+            rule_kind: 0,
+            rule_pick: 0,
+            rule_arg: field("Value", window, cx),
+            rule_arg2: field("Replacement", window, cx),
+            url_encode: true,
+            job: None,
+            job_state: String::new(),
+            job_progress: (0, 0),
+            rows: Vec::new(),
+            results,
+            result_request: cx.new(|cx| MessageView::new("Request", Part::Req, false, window, cx)),
+            result_response: cx
+                .new(|cx| MessageView::new("Response", Part::Resp, false, window, cx)),
+            selected: None,
+            rows_task: None,
+            task: None,
+            error: None,
+        });
+        self.next += 1;
+        self.active = ix;
+        cx.notify();
+        ix
+    }
+
+    pub(super) fn open(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
+        match handoff {
+            Handoff::Text(text) => {
+                let ix = self.new_attack("", window, cx);
+                self.attacks[ix]
+                    .editor
+                    .update(cx, |e, cx| e.set_text(&text, window, cx));
+            }
+            Handoff::Exchange { id, url } => {
+                let ix = self.new_attack(httpx::origin(&url), window, cx);
+                let editor = self.attacks[ix].editor.clone();
+                editor.update(cx, |e, cx| e.set_status(Some("Loading…".into()), cx));
+                self.attacks[ix].task = Some(shared::request(
+                    window,
+                    cx,
+                    true,
+                    "history.message",
+                    json!({"id": id, "part": "req", "reveal": true}),
+                    move |view: &mut Self, result: Result<Message, String>, window, cx| {
+                        match result {
+                            Ok(msg) => {
+                                editor.update(cx, |e, cx| e.set_text(&raw_text(&msg), window, cx))
+                            }
+                            Err(e) => editor.update(cx, |ed, cx| ed.set_status(Some(e), cx)),
+                        }
+                        if let Some(a) = view.attacks.get_mut(ix) {
+                            a.task = None;
+                        }
+                    },
+                ));
+            }
+        }
+    }
+
+    fn edit_text(
+        &mut self,
+        f: impl FnOnce(&str, std::ops::Range<usize>) -> String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(a) = self.attacks.get(self.active) else {
+            return;
+        };
+        let editor = a.editor.clone();
+        let (text, range) = {
+            let e = editor.read(cx);
+            (e.text(cx), e.selected_range(cx))
+        };
+        let new = f(&text, range);
+        editor.update(cx, |e, cx| e.set_text(&new, window, cx));
+        cx.notify();
+    }
+
+    fn ensure_sets(&mut self, ix: usize, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        while self.attacks[ix].sets.len() < n {
+            let set = PayloadSet::new(window, cx);
+            self.attacks[ix].sets.push(set);
+        }
+    }
+
+    fn multi(attack: usize) -> bool {
+        attack >= 2
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.active;
+        let Some(a) = self.attacks.get(ix) else {
+            return;
+        };
+        let text = a.editor.read(cx).text(cx);
+        let target = a.target.read(cx).value().trim().to_owned();
+        let prepared = (|| {
+            if !target.starts_with("http://") && !target.starts_with("https://") {
+                return Err("Enter the target as http(s)://host[:port].".to_owned());
+            }
+            let (raw, markers) = httpx::intruder_request(&text)?;
+            if markers.is_empty() {
+                return Err(
+                    "Mark the values to attack with § (select a value, then Add §, or Auto §)."
+                        .to_owned(),
+                );
+            }
+            Ok((raw, markers))
+        })();
+        let (raw, markers) = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                self.attacks[ix].error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let n_sets = if Self::multi(a.attack) {
+            markers.len()
+        } else {
+            1
+        };
+        self.ensure_sets(ix, n_sets, window, cx);
+        let a = &self.attacks[ix];
+        let sets: Result<Vec<Value>, String> =
+            a.sets[..n_sets].iter().map(|s| s.spec(cx)).collect();
+        let sets = match sets {
+            Ok(s) => s,
+            Err(e) => {
+                self.attacks[ix].error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let mut process = a.process.clone();
+        if a.url_encode {
+            process.push("encode:url".into());
+        }
+        let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
+        let args = json!({
+            "kind": "intruder",
+            "raw": raw,
+            "url": url,
+            "markers": markers,
+            "sets": sets,
+            "attack": ATTACK_KEYS[a.attack],
+            "process": process,
+            "label": format!("Intruder {}", a.name),
+        });
+        let a = &mut self.attacks[ix];
+        a.error = None;
+        a.rows.clear();
+        a.selected = None;
+        a.task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "job.start",
+            args,
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                let Some(a) = view.attacks.get_mut(ix) else {
+                    return;
+                };
+                a.task = None;
+                match result {
+                    Ok(v) => {
+                        a.job = v["job"].as_str().and_then(shared::job_number);
+                        a.job_state = v["state"].as_str().unwrap_or("running").to_owned();
+                        a.job_progress = (0, v["planned"].as_i64().unwrap_or(0));
+                        view.load_rows(ix, window, cx);
+                    }
+                    Err(e) => a.error = Some(e),
+                }
+            },
+        ));
+        self.update_results(ix, cx);
+        cx.notify();
+    }
+
+    fn control(&mut self, f: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.active;
+        let Some(job) = self.attacks.get(ix).and_then(|a| a.job) else {
+            return;
+        };
+        self.attacks[ix].task = Some(shared::request(
+            window,
+            cx,
+            true,
+            f,
+            json!({"job": job.to_string()}),
+            move |view: &mut Self, result: Result<Value, String>, _, _| {
+                let Some(a) = view.attacks.get_mut(ix) else {
+                    return;
+                };
+                a.task = None;
+                match result {
+                    Ok(v) => {
+                        if let Some(state) = v["state"].as_str() {
+                            a.job_state = state.to_owned();
+                        }
+                    }
+                    Err(e) => a.error = Some(e),
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    /// The job list changed: refresh the rows of attacks whose job moved.
+    pub(super) fn jobs(&mut self, jobs: &[Job], window: &mut Window, cx: &mut Context<Self>) {
+        let mut running = false;
+        for ix in 0..self.attacks.len() {
+            let a = &mut self.attacks[ix];
+            let Some(job) = a.job.and_then(|id| jobs.iter().find(|j| j.id == id)) else {
+                continue;
+            };
+            let progress = (job.done, job.planned);
+            if job.state == a.job_state && progress == a.job_progress {
+                continue;
+            }
+            let finished = job.state != "running" && a.job_state == "running";
+            a.job_state = job.state.clone();
+            a.job_progress = progress;
+            if finished {
+                self.load_rows(ix, window, cx);
+            } else {
+                running = true;
+            }
+        }
+        if running {
+            self.debounce
+                .schedule(window, cx, 500, |view: &mut Self, window, cx| {
+                    for ix in 0..view.attacks.len() {
+                        if view.attacks[ix].job_state == "running" {
+                            view.load_rows(ix, window, cx);
+                        }
+                    }
+                });
+        }
+        cx.notify();
+    }
+
+    fn load_rows(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.attacks.get(ix).and_then(|a| a.job) else {
+            return;
+        };
+        self.attacks[ix].rows_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "job.rows",
+            json!({"job": job.to_string(), "sort": "n", "limit": 5000}),
+            move |view: &mut Self, result: Result<JobRows, String>, _, cx| {
+                let Some(a) = view.attacks.get_mut(ix) else {
+                    return;
+                };
+                a.rows_task = None;
+                match result {
+                    Ok(rows) => {
+                        a.rows = rows.items;
+                        view.update_results(ix, cx);
+                    }
+                    Err(e) => a.error = Some(e),
+                }
+            },
+        ));
+    }
+
+    fn update_results(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let a = &self.attacks[ix];
+        let t = cx.theme();
+        let rows: Vec<GridRow> = a
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                GridRow::new(
+                    i,
+                    [
+                        r.n.to_string(),
+                        r.words_text(),
+                        if r.status == 0 {
+                            String::new()
+                        } else {
+                            r.status.to_string()
+                        },
+                        r.len.to_string(),
+                        r.wc.to_string(),
+                        r.ms.to_string(),
+                        format!("{:.2}", r.anomaly),
+                        r.error.clone(),
+                    ],
+                )
+                .tone((!r.error.is_empty()).then_some(t.danger))
+            })
+            .collect();
+        let selected = a
+            .selected
+            .and_then(|n| a.rows.iter().position(|r| r.n == n));
+        a.results.update(cx, |table, cx| {
+            table.delegate_mut().set_rows(rows);
+            match selected.and_then(|key| table.delegate().index_of(key)) {
+                Some(row) => table.set_selected_row(row, cx),
+                None => cx.notify(),
+            }
+        });
+    }
+
+    fn select_result(
+        &mut self,
+        ix: usize,
+        key: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(a) = self.attacks.get_mut(ix) else {
+            return;
+        };
+        let Some(row) = a.rows.get(key) else { return };
+        if a.selected == Some(row.n) {
+            return;
+        }
+        a.selected = Some(row.n);
+        let x = (!row.x.is_empty()).then(|| row.x.clone());
+        a.result_request
+            .update(cx, |v, cx| v.load(x.clone(), window, cx));
+        a.result_response.update(cx, |v, cx| v.load(x, window, cx));
+    }
+
+    fn payloads(&self, a: &Attack, cx: &Context<Self>) -> Stateful<Div> {
+        let t = cx.theme();
+        let text_positions = positions(&a.editor.read(cx).text(cx));
+        let multi = Self::multi(a.attack);
+        let set_count = if multi { text_positions.max(1) } else { 1 };
+        let position = a.position.min(set_count - 1).min(POSITIONS.len() - 1);
+        let set = a.sets.get(position);
+        let kind = set.map_or(0, |s| s.kind);
+        let set_body = match (set, kind) {
+            (None, _) => div()
+                .text_color(t.muted_foreground)
+                .child("This position's payload set is created when you edit it.")
+                .into_any_element(),
+            (Some(set), 0) => {
+                let count = list_items(&set.list.read(cx).value()).len();
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .h(px(170.))
+                            .border_1()
+                            .border_color(t.border)
+                            .rounded(px(6.))
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&set.list)
+                                    .bordered(false)
+                                    .aria_label("Payload list")
+                                    .h(relative(1.)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(widgets::button("payload-paste", "Paste", cx).on_click(
+                                cx.listener(move |view, _, window, cx| {
+                                    let text = cx
+                                        .read_from_clipboard()
+                                        .and_then(|c| c.text())
+                                        .unwrap_or_default();
+                                    view.with_list(position, window, cx, |old| {
+                                        format!("{}{text}", with_newline(old))
+                                    });
+                                }),
+                            ))
+                            .child(widgets::button("payload-load", "Load…", cx).on_click(
+                                cx.listener(move |view, _, window, cx| {
+                                    view.file_task = Some(shared::pick_file(
+                                        window,
+                                        cx,
+                                        move |view: &mut Self, result, window, cx| match result {
+                                            Ok(bytes) => {
+                                                let text =
+                                                    String::from_utf8_lossy(&bytes).into_owned();
+                                                view.with_list(position, window, cx, |old| {
+                                                    format!("{}{text}", with_newline(old))
+                                                });
+                                            }
+                                            Err(e) => {
+                                                if let Some(a) = view.attacks.get_mut(view.active) {
+                                                    a.error = Some(e);
+                                                }
+                                            }
+                                        },
+                                    ));
+                                }),
+                            ))
+                            .child(
+                                widgets::button("payload-clear", "Clear", cx)
+                                    .ghost()
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.with_list(position, window, cx, |_| String::new())
+                                    })),
+                            )
+                            .child(
+                                widgets::button("payload-dedup", "Deduplicate", cx)
+                                    .ghost()
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.with_list(position, window, cx, |old| {
+                                            let mut seen = std::collections::HashSet::new();
+                                            list_items(old)
+                                                .into_iter()
+                                                .filter(|p| seen.insert(p.clone()))
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        })
+                                    })),
+                            ),
+                    )
+                    .child(widgets::label(format!("Payload count: {count}"), cx))
+                    .into_any_element()
+            }
+            (Some(set), 1) => h_flex()
+                .gap_2()
+                .child(widgets::label("From", cx))
+                .child(
+                    div()
+                        .w(px(70.))
+                        .child(widgets::input(&set.from, "From", cx)),
+                )
+                .child(widgets::label("To", cx))
+                .child(div().w(px(70.)).child(widgets::input(&set.to, "To", cx)))
+                .child(widgets::label("Step", cx))
+                .child(
+                    div()
+                        .w(px(60.))
+                        .child(widgets::input(&set.step, "Step", cx)),
+                )
+                .into_any_element(),
+            (Some(set), _) => h_flex()
+                .gap_2()
+                .child(widgets::label("Generate", cx))
+                .child(
+                    div()
+                        .w(px(80.))
+                        .child(widgets::input(&set.count, "Count", cx)),
+                )
+                .child(widgets::label("null payloads", cx))
+                .into_any_element(),
+        };
+        let rules = a.process.iter().enumerate().map(|(i, rule)| {
+            let last = a.process.len() - 1;
+            h_flex()
+                .h(widgets::metrics(cx).row)
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(t.mono_font_family.clone())
+                        .child(rule.clone()),
+                )
+                .child(
+                    Button::new(("rule-up", i))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ArrowUp)
+                        .accessibility_label("Move rule up")
+                        .disabled(i == 0)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(a) = view.attacks.get_mut(view.active) {
+                                a.process.swap(i, i - 1);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(("rule-down", i))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ArrowDown)
+                        .accessibility_label("Move rule down")
+                        .disabled(i == last)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(a) = view.attacks.get_mut(view.active) {
+                                a.process.swap(i, i + 1);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(("rule-rm", i))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .accessibility_label("Remove rule")
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(a) = view.attacks.get_mut(view.active) {
+                                a.process.remove(i);
+                            }
+                            cx.notify();
+                        })),
+                )
+        });
+        let rule_kind = RULES[a.rule_kind];
+        v_flex()
+            .id("intruder-payloads")
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_2()
+            .child(widgets::heading("Payloads", cx))
+            .when(multi, |el| {
+                el.child(
+                    h_flex()
+                        .gap_2()
+                        .child(widgets::label("Payload position", cx))
+                        .child(widgets::choice(
+                            "payload-position",
+                            &POSITIONS[..set_count.min(POSITIONS.len())],
+                            position,
+                            cx,
+                            |view: &mut Self, i, window, cx| {
+                                let ix = view.active;
+                                view.ensure_sets(ix, i + 1, window, cx);
+                                view.attacks[ix].position = i;
+                                cx.notify();
+                            },
+                        )),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(widgets::label("Payload type", cx))
+                    .child(widgets::choice(
+                        "payload-type",
+                        PAYLOAD_TYPES,
+                        kind,
+                        cx,
+                        move |view: &mut Self, i, window, cx| {
+                            let ix = view.active;
+                            view.ensure_sets(ix, position + 1, window, cx);
+                            view.attacks[ix].sets[position].kind = i;
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(set_body)
+            .child(div().my_1().h(px(1.)).bg(t.border))
+            .child(widgets::heading("Payload processing", cx))
+            .when(a.process.is_empty(), |el| {
+                el.child(widgets::label("No rules: payloads are sent as listed.", cx))
+            })
+            .children(rules)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(widgets::choice(
+                        "rule-kind",
+                        RULES,
+                        a.rule_kind,
+                        cx,
+                        |view: &mut Self, i, _, cx| {
+                            if let Some(a) = view.attacks.get_mut(view.active) {
+                                a.rule_kind = i;
+                                a.rule_pick = 0;
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .when(
+                        matches!(rule_kind, "Add prefix" | "Add suffix" | "Match/replace"),
+                        |el| {
+                            el.child(div().w(px(110.)).child(widgets::input(
+                                &a.rule_arg,
+                                "Rule value",
+                                cx,
+                            )))
+                        },
+                    )
+                    .when(rule_kind == "Match/replace", |el| {
+                        el.child(div().w(px(110.)).child(widgets::input(
+                            &a.rule_arg2,
+                            "Replacement",
+                            cx,
+                        )))
+                    })
+                    .when(rule_kind == "Encode", |el| {
+                        el.child(widgets::choice(
+                            "rule-encode",
+                            ENCODINGS,
+                            a.rule_pick,
+                            cx,
+                            |view: &mut Self, i, _, cx| {
+                                if let Some(a) = view.attacks.get_mut(view.active) {
+                                    a.rule_pick = i;
+                                }
+                                cx.notify();
+                            },
+                        ))
+                    })
+                    .when(rule_kind == "Hash", |el| {
+                        el.child(widgets::choice(
+                            "rule-hash",
+                            HASHES,
+                            a.rule_pick,
+                            cx,
+                            |view: &mut Self, i, _, cx| {
+                                if let Some(a) = view.attacks.get_mut(view.active) {
+                                    a.rule_pick = i;
+                                }
+                                cx.notify();
+                            },
+                        ))
+                    })
+                    .child(widgets::button("rule-add", "Add", cx).on_click(cx.listener(
+                        |view, _, window, cx| {
+                            let Some(a) = view.attacks.get_mut(view.active) else {
+                                return;
+                            };
+                            let arg = a.rule_arg.read(cx).value().to_string();
+                            let arg2 = a.rule_arg2.read(cx).value().to_string();
+                            match rule_spec(a.rule_kind, &arg, &arg2, a.rule_pick) {
+                                Ok(rule) => {
+                                    a.process.push(rule);
+                                    a.error = None;
+                                    let (r1, r2) = (a.rule_arg.clone(), a.rule_arg2.clone());
+                                    fill(&r1, "", window, cx);
+                                    fill(&r2, "", window, cx);
+                                }
+                                Err(e) => a.error = Some(e),
+                            }
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(
+                Checkbox::new("url-encode")
+                    .label("URL-encode payloads")
+                    .checked(a.url_encode)
+                    .on_click(cx.listener(|view, on: &bool, _, cx| {
+                        if let Some(a) = view.attacks.get_mut(view.active) {
+                            a.url_encode = *on;
+                        }
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// Replaces the payload list of set `position` of the active attack.
+    fn with_list(
+        &mut self,
+        position: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&str) -> String,
+    ) {
+        let ix = self.active;
+        if ix >= self.attacks.len() {
+            return;
+        }
+        self.ensure_sets(ix, position + 1, window, cx);
+        let list = self.attacks[ix].sets[position].list.clone();
+        let old = list.read(cx).value().to_string();
+        let new = f(&old);
+        list.update(cx, |l, cx| l.set_value(new, window, cx));
+        cx.notify();
+    }
+}
+
+fn with_newline(text: &str) -> String {
+    if text.is_empty() || text.ends_with('\n') {
+        text.to_owned()
+    } else {
+        format!("{text}\n")
+    }
+}
+
+impl Render for IntruderView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let labels: Vec<SharedString> = self
+            .attacks
+            .iter()
+            .map(|a| SharedString::from(a.name.clone()))
+            .collect();
+        let strip = h_flex()
+            .flex_none()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .child(widgets::tabs(
+                "intruder-tab",
+                &labels,
+                self.active,
+                true,
+                cx,
+                |view: &mut Self, i, _, cx| {
+                    view.active = i;
+                    cx.notify();
+                },
+            ))
+            .child(
+                Button::new("intruder-new")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Plus)
+                    .tooltip("New attack")
+                    .accessibility_label("New Intruder attack")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        let ix = view.new_attack("", window, cx);
+                        view.attacks[ix].editor.update(cx, |e, cx| {
+                            e.set_text("GET /?q=§x§ HTTP/1.1\nHost: \n\n", window, cx)
+                        });
+                    })),
+            );
+        let Some(a) = self.attacks.get(self.active) else {
+            return widgets::island(cx).child(strip).child(widgets::empty(
+                "No attacks",
+                "Send a request here from Proxy, Logger or Target (⌘I), then mark the payload positions with §.",
+                cx,
+            ));
+        };
+        let text = a.editor.read(cx).text(cx);
+        let marks = positions(&text);
+        let busy = a.task.is_some();
+        let running = a.job_state == "running";
+        let paused = a.job_state == "paused";
+        let height = window.viewport_size().height;
+        let width = window.viewport_size().width;
+        let left = v_flex()
+            .size_full()
+            .child(
+                widgets::toolbar(cx)
+                    .child(
+                        widgets::button("marker-add", "Add §", cx)
+                            .tooltip("Mark the selection as a payload position")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.edit_text(httpx::add_marker, window, cx)
+                            })),
+                    )
+                    .child(
+                        widgets::button("marker-clear", "Clear §", cx)
+                            .ghost()
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.edit_text(|t, _| httpx::clear_markers(t), window, cx)
+                            })),
+                    )
+                    .child(
+                        widgets::button("marker-auto", "Auto §", cx)
+                            .ghost()
+                            .tooltip("Mark query, form and cookie values")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.edit_text(|t, _| httpx::auto_markers(t), window, cx)
+                            })),
+                    )
+                    .child(widgets::choice(
+                        "attack-type",
+                        ATTACKS,
+                        a.attack,
+                        cx,
+                        |view: &mut Self, i, _, cx| {
+                            if let Some(a) = view.attacks.get_mut(view.active) {
+                                a.attack = i;
+                                a.position = 0;
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(widgets::label("Target:", cx))
+                    .child(div().w(px(220.)).child(widgets::input(&a.target, "Target", cx)))
+                    .child(div().flex_1())
+                    .child(
+                        widgets::button("attack-start", "Start attack", cx)
+                            .primary()
+                            .disabled(busy || running)
+                            .on_click(cx.listener(|view, _, window, cx| view.start(window, cx))),
+                    ),
+            )
+            .when_some(a.error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
+            .child(
+                div().flex_1().min_h_0().child(
+                    v_resizable("intruder-left")
+                        .child(
+                            resizable_panel()
+                                .size(height * 0.32)
+                                .size_range(px(120.)..height * 0.8)
+                                .child(a.editor.clone()),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                v_flex()
+                                    .size_full()
+                                    .border_t_1()
+                                    .border_color(t.border)
+                                    .child(
+                                        widgets::toolbar(cx)
+                                            .child(widgets::heading("Results", cx))
+                                            .when_some(a.job, |el, job| {
+                                                el.child(widgets::label(
+                                                    format!(
+                                                        "job #{job} · {} · {} / {}",
+                                                        a.job_state, a.job_progress.0, a.job_progress.1
+                                                    ),
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(div().flex_1())
+                                            .child(
+                                                widgets::button("attack-pause", if paused { "Resume" } else { "Pause" }, cx)
+                                                    .ghost()
+                                                    .disabled(!(running || paused) || busy)
+                                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                                        view.control(if paused { "job.resume" } else { "job.pause" }, window, cx)
+                                                    })),
+                                            )
+                                            .child(
+                                                widgets::button("attack-cancel", "Cancel", cx)
+                                                    .ghost()
+                                                    .disabled(!(running || paused) || busy)
+                                                    .on_click(cx.listener(|view, _, window, cx| {
+                                                        view.control("job.cancel", window, cx)
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div().flex_1().min_h_0().child(
+                                            v_resizable("intruder-results")
+                                                .child(
+                                                    resizable_panel()
+                                                        .size(height * 0.2)
+                                                        .child(if a.job.is_none() {
+                                                            widgets::empty(
+                                                                "No attack yet",
+                                                                "Start the attack to see one row per request.",
+                                                                cx,
+                                                            )
+                                                            .into_any_element()
+                                                        } else {
+                                                            grid::table(&a.results, cx)
+                                                                .accessibility_label("Attack results")
+                                                                .into_any_element()
+                                                        }),
+                                                )
+                                                .child(
+                                                    resizable_panel().child(
+                                                        div().size_full().border_t_1().border_color(t.border).child(
+                                                            h_resizable("intruder-result-split")
+                                                                .child(
+                                                                    resizable_panel()
+                                                                        .size(width * 0.3)
+                                                                        .child(a.result_request.clone()),
+                                                                )
+                                                                .child(resizable_panel().child(
+                                                                    div()
+                                                                        .size_full()
+                                                                        .border_l_1()
+                                                                        .border_color(t.border)
+                                                                        .child(a.result_response.clone()),
+                                                                )),
+                                                        ),
+                                                    ),
+                                                ),
+                                        ),
+                                    ),
+                            ),
+                        ),
+                ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h(widgets::metrics(cx).status)
+                    .px_3()
+                    .text_size(px(11.))
+                    .text_color(t.muted_foreground)
+                    .child(format!("{marks} payload positions · Length: {}", text.len())),
+            );
+        widgets::island(cx).child(strip).child(
+            div().flex_1().min_h_0().child(
+                h_resizable("intruder-split")
+                    .child(resizable_panel().size(width * 0.66).child(left))
+                    .child(
+                        resizable_panel().size_range(px(280.)..width * 0.5).child(
+                            div()
+                                .size_full()
+                                .border_l_1()
+                                .border_color(t.border)
+                                .child(self.payloads(a, cx)),
+                        ),
+                    ),
+            ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
+    use std::prelude::v1::test;
+
+    #[test]
+    fn rules_and_lists() {
+        assert_eq!(rule_spec(0, "x", "", 0).unwrap(), "prefix:x");
+        assert_eq!(rule_spec(2, "a", "b", 0).unwrap(), "replace:a=>b");
+        assert_eq!(rule_spec(3, "", "", 2).unwrap(), "encode:base64");
+        assert_eq!(rule_spec(4, "", "", 9).unwrap(), "hash:sha256");
+        assert_eq!(rule_spec(7, "", "", 0).unwrap(), "reverse");
+        assert!(rule_spec(1, "", "", 0).is_err());
+        assert_eq!(list_items("a\r\n\nb\n"), ["a", "b"]);
+        assert_eq!(positions("a§1§b§2§"), 2);
+        assert_eq!(with_newline("a"), "a\n");
+    }
+}

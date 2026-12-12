@@ -785,20 +785,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.message", Effect::Reads)
-            .doc("One side of an exchange for scripts: head, headers [[name, value]], status, decoded body (≤ 1 MiB), body_total. Credential headers as recorded in scripts, redacted when called directly (CLI/MCP); vault values masked unless vault.reveal=always.")
+            .doc("One side of an exchange for scripts: head, headers [[name, value]], status, decoded body (≤ 1 MiB), body_total. Credential headers as recorded in scripts, redacted when called directly (CLI/MCP) unless reveal (audited); vault values masked unless vault.reveal=always.")
             .arg("id", "string", "exchange id or handle")
             .opt_arg("part", "string", "req or resp (default resp)")
+            .opts(&[("reveal", "bool", "credential headers unredacted (audited)")])
+            .escalates("reveal", Effect::Mutates)
             .returns("Message"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.message", &v);
                 let h = ex_id(&a, "id")?;
                 let side = side_of(&a, &h)?;
+                let reveal = a.bool("reveal")?;
                 let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
-                // Scripts get credential headers as recorded; vault values (and what scripts sent
-                // of them) stay masked everywhere unless the session reveals them: reading one
-                // back is a `vault.reveal`, audited.
-                let raw_script = cx.exec && !cx.s.reveal_never();
+                // Scripts get credential headers as recorded, direct calls only with `reveal`
+                // (audited); vault values (and what scripts sent of them) stay masked everywhere
+                // unless the session reveals them: reading one back is a `vault.reveal`, audited.
+                if reveal && !cx.exec {
+                    super::vault::audit_reveal(&cx, &Handle::exchange(&h.id));
+                }
+                let raw_script = (cx.exec || reveal) && !cx.s.reveal_never();
                 let head = masked(
                     &cx,
                     message_head(

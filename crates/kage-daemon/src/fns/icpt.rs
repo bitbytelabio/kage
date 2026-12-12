@@ -440,6 +440,55 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
+        FnDesc::new("icpt.get", Effect::Reads)
+            .doc("A held item as structured fields for editing: method, url, status, headers [[name, value]], the whole body (body_base64: base64 text); dir and binary for a WebSocket message. Credentials redacted unless reveal (audited).")
+            .arg("id", "string", "item id or kage://ic/ handle")
+            .returns("map")
+            .opts(&[("reveal", "bool", "credential headers unredacted (audited)")])
+            .escalates("reveal", Effect::Mutates),
+        |cx: Cx, v| async move {
+            let a = Args::new("icpt.get", &v);
+            let i = find(&cx, &a)?;
+            let h = Handle::new(Kind::Intercept, i.id.to_string()).to_string();
+            // The head `icpt.show` renders, redacted the same way, split back into fields.
+            let mut head = String::from("-\n");
+            for (k, v) in &i.headers {
+                head.push_str(&format!("{k}: {v}\n"));
+            }
+            if !a.bool("reveal")? {
+                head = redact_head(&head);
+            } else if !cx.exec {
+                let (cx3, obj) = (cx.clone(), h.clone());
+                tokio::task::spawn_blocking(move || super::vault::audit_reveal(&cx3, &obj))
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))?;
+            }
+            let headers: Vec<Value> = head
+                .lines()
+                .skip(1)
+                .filter_map(|l| l.split_once(": "))
+                .map(|(k, v)| json!([k, v]))
+                .collect();
+            let mut out = json!({
+                "id": i.id,
+                "h": h,
+                "phase": i.phase,
+                "tag": i.tag,
+                "method": i.method,
+                "url": i.url,
+                "status": i.status,
+                "headers": headers,
+                "body": i.body,
+                "body_base64": i.body_base64,
+            });
+            if i.phase == InterceptPhase::Ws {
+                out["dir"] = json!(i.direction);
+                out["binary"] = json!(i.binary);
+            }
+            Ok(out)
+        },
+    );
+    r.register(
         FnDesc::new("icpt.fwd", Effect::Sends)
             .takes_secrets()
             .doc("Forwards a held item, optionally edited: method, url (requests), status (responses), headers (replaces all, [[name, value]]), body. A WebSocket message takes body (body_base64 for binary) only. Placeholders expand.")

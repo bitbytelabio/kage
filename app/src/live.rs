@@ -1,6 +1,7 @@
 //! The live Dashboard feed: jobs, issues and scope from `Call`, events from `Watch`.
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -24,6 +25,10 @@ use super::{events::Level, launcher::StartupPlan};
 
 /// How often the job list is refetched without an event asking for it.
 const JOB_POLL: Duration = Duration::from_secs(5);
+/// How often new exchanges are fetched (there is no push stream for them).
+const HISTORY_POLL: Duration = Duration::from_secs(1);
+/// Ids remembered by the feed before it forgets them (`Traffic` dedups too).
+const KNOWN_CAP: usize = 200_000;
 
 #[derive(Clone)]
 pub(super) struct Api {
@@ -82,8 +87,42 @@ pub(super) struct ScopeInfo {
     pub enforce: bool,
 }
 
+/// One recorded exchange as `history.ls` lists it.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub(super) struct Row {
+    pub id: String,
+    pub t: i64,
+    pub m: String,
+    pub url: String,
+    pub s: i32,
+    pub ct: String,
+    pub len: i64,
+    pub o: String,
+    pub tag: String,
+    pub parent: String,
+    /// Arrival number in this app (`#`), set by `Traffic`.
+    #[serde(skip)]
+    pub n: u64,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    items: Vec<Row>,
+    #[serde(default)]
+    meta: PageMeta,
+}
+
+#[derive(Default, Deserialize)]
+struct PageMeta {
+    #[serde(default)]
+    next: Option<String>,
+}
+
 pub(super) enum LiveUpdate {
     Ready(Api),
+    /// Exchanges not sent before, newest first.
+    History(Vec<Row>),
     Jobs(Vec<Job>),
     Issues(Vec<Issue>),
     Scope(ScopeInfo),
@@ -204,6 +243,47 @@ async fn fetch(api: &mut Api, dirty: &Dirty) -> Result<Vec<LiveUpdate>, String> 
     Ok(out)
 }
 
+/// The rows of `items` whose id is not in `known` (now remembered), and whether any was.
+fn fresh(items: Vec<Row>, known: &mut HashSet<String>) -> (Vec<Row>, bool) {
+    let mut overlap = false;
+    let mut new = Vec::with_capacity(items.len());
+    for row in items {
+        if known.insert(row.id.clone()) {
+            new.push(row);
+        } else {
+            overlap = true;
+        }
+    }
+    (new, overlap)
+}
+
+/// Exchanges not in `known`, newest first: up to `pages` pages of `limit` rows back from the
+/// newest, stopping at the first page holding a known row when `until_known`.
+async fn history(
+    api: &mut Api,
+    known: &mut HashSet<String>,
+    limit: u32,
+    pages: usize,
+    until_known: bool,
+) -> Result<Vec<Row>, String> {
+    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..pages {
+        let mut args = json!({"limit": limit, "scope": "all"});
+        if let Some(c) = &cursor {
+            args["cursor"] = json!(c);
+        }
+        let page: Page = call(api, true, "history.ls", args).await?;
+        let (new, overlap) = fresh(page.items, known);
+        out.extend(new);
+        cursor = page.meta.next;
+        if (until_known && overlap) || cursor.is_none() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 type Tx = mpsc::Sender<(u64, LiveUpdate)>;
 
 async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(), String> {
@@ -238,6 +318,11 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
             return Ok(());
         }
     }
+    let mut known = HashSet::new();
+    let backlog = history(&mut api, &mut known, 500, 10, false).await?;
+    if !send(LiveUpdate::History(backlog)).await {
+        return Ok(());
+    }
     let mut stream = api
         .client
         .watch(WatchReq {
@@ -255,8 +340,19 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
     // Starting a job emits no event, and a job without progress emits none either.
     let mut poll = tokio::time::interval_at(Instant::now() + JOB_POLL, JOB_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut history_tick = tokio::time::interval_at(Instant::now() + HISTORY_POLL, HISTORY_POLL);
+    history_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = history_tick.tick() => {
+                if known.len() > KNOWN_CAP {
+                    known.clear();
+                }
+                let new = history(&mut api, &mut known, 200, 6, true).await?;
+                if !new.is_empty() && !send(LiveUpdate::History(new)).await {
+                    return Ok(());
+                }
+            }
             _ = poll.tick() => {
                 dirty.jobs = true;
                 deadline.get_or_insert_with(Instant::now);
@@ -377,6 +473,8 @@ pub(super) async fn startup(plan: StartupPlan, mut api: Api) -> Vec<(Level, Stri
 
 /// Closes this app's sessions so their leases do not keep the daemon busy after it leaves.
 pub(super) async fn close_sessions(mut api: Api) {
+    // Traffic held for this app's Intercept would otherwise wait for its timeout.
+    let _ = call::<Value>(&mut api, false, "icpt.off", json!({})).await;
     for session in [api.ro.clone(), api.rw.clone()] {
         let _ = api.client.close_session(SessionRef { session }).await;
     }
@@ -438,6 +536,25 @@ mod tests {
         );
         assert_eq!(unfence("<<<kage:untrusted evidence 1>>>\n<<<end>>>\n"), "");
         assert_eq!(unfence("plain\ntext"), "plain\ntext");
+    }
+
+    #[test]
+    fn history_pages_keep_only_new_rows() {
+        let page: Page = serde_json::from_str(
+            r#"{"items":[{"id":"b","t":2,"m":"GET","url":"http://a.test/","s":200,"len":5,"o":"proxy"},{"id":"a","t":1,"m":"POST","url":"http://a.test/x","s":404,"ct":"text/html","len":0,"o":"repeater","tag":"t","parent":"z"}],"meta":{"next":"1:a","total":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(page.meta.next.as_deref(), Some("1:a"));
+        assert_eq!(page.items[1].ct, "text/html");
+        assert_eq!(page.items[1].parent, "z");
+        let mut known = HashSet::from(["a".to_owned()]);
+        let (new, overlap) = fresh(page.items, &mut known);
+        assert!(overlap, "a was known");
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].id, "b");
+        assert!(known.contains("b"));
+        let (new, overlap) = fresh(vec![Row::default()], &mut HashSet::new());
+        assert!(!overlap && new.len() == 1);
     }
 
     #[test]

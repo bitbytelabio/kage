@@ -30,6 +30,58 @@ pub(super) enum Tile {
     Transparent,
 }
 
+/// The tool tab shown in the main window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Tool {
+    #[default]
+    Dashboard,
+    Target,
+    Proxy,
+    Intruder,
+    Repeater,
+    Collaborator,
+    Sequencer,
+    Decoder,
+    Comparer,
+    Logger,
+    Organizer,
+    Discover,
+}
+
+impl Tool {
+    pub(super) const ALL: [Tool; 12] = [
+        Tool::Dashboard,
+        Tool::Target,
+        Tool::Proxy,
+        Tool::Intruder,
+        Tool::Repeater,
+        Tool::Collaborator,
+        Tool::Sequencer,
+        Tool::Decoder,
+        Tool::Comparer,
+        Tool::Logger,
+        Tool::Organizer,
+        Tool::Discover,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Tool::Dashboard => "Dashboard",
+            Tool::Target => "Target",
+            Tool::Proxy => "Proxy",
+            Tool::Intruder => "Intruder",
+            Tool::Repeater => "Repeater",
+            Tool::Collaborator => "Collaborator",
+            Tool::Sequencer => "Sequencer",
+            Tool::Decoder => "Decoder",
+            Tool::Comparer => "Comparer",
+            Tool::Logger => "Logger",
+            Tool::Organizer => "Organizer",
+            Tool::Discover => "Discover",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Recent {
     pub path: PathBuf,
@@ -57,6 +109,7 @@ pub(super) struct Preferences {
     pub tile: Tile,
     pub auto_tint: bool,
     pub drawer_fraction: f32,
+    pub tool: Tool,
     /// Projects opened from disk, newest first (never temporary ones).
     pub recent: Vec<Recent>,
     pub startup: Option<StartupChoice>,
@@ -77,6 +130,7 @@ impl Default for Preferences {
             tile: Tile::Neutral,
             auto_tint: true,
             drawer_fraction: 0.35,
+            tool: Tool::Dashboard,
             recent: Vec::new(),
             startup: None,
         }

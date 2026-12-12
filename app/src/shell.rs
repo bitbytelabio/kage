@@ -1,7 +1,7 @@
 use super::*;
 use gpui::{
     base::SelectableText,
-    component::{ResizableState, h_resizable, resizable_panel, v_resizable},
+    component::{ResizableState, h_resizable, resizable_panel, switch::Switch, v_resizable},
 };
 
 fn state_color(state: &str, cx: &App) -> Hsla {
@@ -101,34 +101,46 @@ fn meta(cx: &App) -> Div {
 
 fn pane(m: Metrics, title: &'static str, action: Button, cx: &App) -> Div {
     let t = cx.theme();
+    island_frame(m, cx).child(
+        h_flex()
+            .h(m.control + px(14.))
+            .flex_none()
+            .px_3()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(15.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.foreground)
+                    .child(title),
+            )
+            .child(action),
+    )
+}
+
+/// An island whose outline shows the focus ring while focus is inside it.
+fn island_frame(m: Metrics, cx: &App) -> Div {
+    let t = cx.theme();
     v_flex()
         .size_full()
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(t.secondary)
+        .rounded(m.island)
+        .bg(t.background)
         .border_1()
-        .border_color(t.border)
-        .in_focus(|el| el.border(px(1.5)).border_color(t.ring))
-        .child(
-            h_flex()
-                .h(m.control + px(14.))
-                .flex_none()
-                .px_3()
-                .gap_2()
-                .border_b_1()
-                .border_color(t.border)
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(15.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.primary)
-                        .child(title),
-                )
-                .child(action),
-        )
+        .border_color(transparent_black())
+        .in_focus(|el| el.border_color(t.ring))
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum TargetTab {
+    #[default]
+    SiteMap,
+    Scope,
+    Issues,
 }
 
 impl Desktop {
@@ -766,14 +778,7 @@ impl Desktop {
         .flex_1()
         .min_h_0();
         v_flex().size_full().pt(m.gutter).child(
-            v_flex()
-                .size_full()
-                .min_h_0()
-                .bg(cx.theme().background)
-                .overflow_hidden()
-                .border_1()
-                .border_color(cx.theme().border)
-                .in_focus(|el| el.border(px(1.5)).border_color(cx.theme().ring))
+            island_frame(m, cx)
                 .child(
                     h_flex()
                         .flex_none()
@@ -784,7 +789,7 @@ impl Desktop {
                         .child(
                             div()
                                 .mr_2()
-                                .text_color(cx.theme().primary)
+                                .text_color(cx.theme().foreground)
                                 .text_size(px(15.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("Event log"),
@@ -942,7 +947,8 @@ impl Desktop {
             .children(section("Note", &detail.note, false))
     }
 
-    fn issues_drawer(&self, window: &Window, cx: &Context<Self>) -> Div {
+    /// All issues; `closable` in the drawer (Target › Issues has no close button).
+    fn issues_panel(&self, closable: bool, window: &Window, cx: &Context<Self>) -> Div {
         let m = self.metrics;
         let t = cx.theme();
         let rows = live::filter_issues(
@@ -1076,38 +1082,31 @@ impl Desktop {
             })
             .when(count > 0, |el| el.child(table));
         let width = window.viewport_size().width - m.gutter * 2.;
-        v_flex().size_full().pt(m.gutter).child(
-            v_flex()
-                .size_full()
-                .min_h_0()
-                .bg(t.background)
-                .overflow_hidden()
-                .border_1()
-                .border_color(t.border)
-                .in_focus(|el| el.border(px(1.5)).border_color(t.ring))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .h(m.control + px(12.))
-                        .px_3()
-                        .gap_2()
-                        .bg(t.secondary)
-                        .child(
-                            div()
-                                .mr_2()
-                                .text_color(t.primary)
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("All issues"),
-                        )
-                        .children(pills)
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                self.input(&self.issue_filter, "Search issues")
-                                    .cleanable(true),
-                            ),
-                        )
-                        .child(
+        island_frame(m, cx)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h(m.control + px(12.))
+                    .px_3()
+                    .gap_2()
+                    .bg(t.secondary)
+                    .child(
+                        div()
+                            .mr_2()
+                            .text_color(t.foreground)
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("All issues"),
+                    )
+                    .children(pills)
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            self.input(&self.issue_filter, "Search issues")
+                                .cleanable(true),
+                        ),
+                    )
+                    .when(closable, |el| {
+                        el.child(
                             Button::new("close-issues")
                                 .small()
                                 .ghost()
@@ -1115,31 +1114,39 @@ impl Desktop {
                                 .tooltip("Close All issues")
                                 .accessibility_label("Close All issues")
                                 .on_click(dispatch(ToggleIssues)),
+                        )
+                    }),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable(if closable {
+                        "issues-split"
+                    } else {
+                        "target-issues-split"
+                    })
+                    .child(
+                        resizable_panel()
+                            .size(width * 0.55)
+                            .size_range(width * 0.3..width * 0.75)
+                            .child(list),
+                    )
+                    .child(
+                        resizable_panel().child(
+                            div()
+                                .id(if closable {
+                                    "issue-detail"
+                                } else {
+                                    "target-issue-detail"
+                                })
+                                .size_full()
+                                .border_l_1()
+                                .border_color(t.border)
+                                .overflow_y_scroll()
+                                .child(self.issue_detail(cx)),
                         ),
-                )
-                .child(
-                    div().flex_1().min_h_0().child(
-                        h_resizable("issues-split")
-                            .child(
-                                resizable_panel()
-                                    .size(width * 0.55)
-                                    .size_range(width * 0.3..width * 0.75)
-                                    .child(list),
-                            )
-                            .child(
-                                resizable_panel().child(
-                                    div()
-                                        .id("issue-detail")
-                                        .size_full()
-                                        .border_l_1()
-                                        .border_color(t.border)
-                                        .overflow_y_scroll()
-                                        .child(self.issue_detail(cx)),
-                                ),
-                            ),
                     ),
                 ),
-        )
+            )
     }
 
     fn status(&self, cx: &Context<Self>) -> Div {
@@ -1161,7 +1168,7 @@ impl Desktop {
         h_flex()
             .flex_none()
             .h(m.status)
-            .bg(cx.theme().secondary)
+            .bg(m.frame)
             .px(m.gutter)
             .gap_2()
             .text_size(px(11.))
@@ -1210,16 +1217,225 @@ impl Desktop {
             )
     }
 
-    fn shell(&self, window: &Window, cx: &Context<Self>) -> Div {
+    /// Target: Site map, Scope and Issues sub-tabs.
+    fn target(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let m = self.metrics;
+        const TABS: [TargetTab; 3] = [TargetTab::SiteMap, TargetTab::Scope, TargetTab::Issues];
+        let labels: Vec<SharedString> = ["Site map", "Scope", "Issues"]
+            .map(SharedString::from)
+            .into();
+        let selected = TABS.iter().position(|&x| x == self.target_tab).unwrap_or(0);
+        let body = match self.target_tab {
+            TargetTab::SiteMap => self.views.sitemap.clone().into_any_element(),
+            TargetTab::Scope => self.scope_panel(cx).into_any_element(),
+            TargetTab::Issues => self.issues_panel(false, window, cx).into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .gap(m.gutter)
+            .child(widgets::tabs(
+                "target-tab",
+                &labels,
+                selected,
+                true,
+                cx,
+                |app: &mut Self, i, _, cx| {
+                    app.target_tab = TABS[i];
+                    cx.notify();
+                },
+            ))
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    /// Target › Scope: enforcement and the include / exclude rules.
+    fn scope_panel(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
+        let m = self.metrics;
+        let scope = self.scope.clone().unwrap_or_default();
+        let busy = self.scope_task.is_some() || self.api.is_none();
+        let list = |title: &'static str, rules: &[String], exclude: bool| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(widgets::heading(title, cx))
+                .when(rules.is_empty(), |el| {
+                    el.child(div().text_color(t.muted_foreground).child("No rules"))
+                })
+                .children(rules.iter().enumerate().map(|(i, rule)| {
+                    let rule = rule.clone();
+                    h_flex()
+                        .h(m.row)
+                        .px_2()
+                        .gap_2()
+                        .rounded(px(4.))
+                        .when(i % 2 == 1, |el| el.bg(t.table_even))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(t.mono_font_family.clone())
+                                .child(rule.clone()),
+                        )
+                        .child(
+                            self.button(
+                                (
+                                    if exclude {
+                                        "scope-ex-rm"
+                                    } else {
+                                        "scope-in-rm"
+                                    },
+                                    i,
+                                ),
+                                "Remove",
+                            )
+                            .ghost()
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                move |app, _, w, cx| {
+                                    app.scope_call(
+                                        "scope.rm",
+                                        json!({"rule": rule, "exclude": exclude}),
+                                        w,
+                                        cx,
+                                    )
+                                },
+                            )),
+                        )
+                }))
+        };
+        island_frame(m, cx)
+            .child(
+                widgets::toolbar(cx)
+                    .child(
+                        Switch::new("scope-enforce")
+                            .label("Enforce scope")
+                            .checked(scope.enforce)
+                            .disabled(busy)
+                            .on_click(cx.listener(|app, on: &bool, w, cx| {
+                                app.scope_call("scope.enforce", json!({"on": *on}), w, cx)
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(widgets::label(
+                        "Enforced scope blocks agent sends to out-of-scope targets.",
+                        cx,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.input(&self.scope_rule, "Scope rule")),
+                    )
+                    .child(
+                        self.button(
+                            "scope-kind",
+                            if self.scope_exclude {
+                                "Exclude"
+                            } else {
+                                "Include"
+                            },
+                        )
+                        .ghost()
+                        .tooltip("Add to the include or the exclude list")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.scope_exclude = !app.scope_exclude;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        self.button("scope-add", "Add")
+                            .primary()
+                            .disabled(busy)
+                            .on_click(cx.listener(|app, _, w, cx| app.add_scope_rule(w, cx))),
+                    ),
+            )
+            .when_some(self.scope_error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger))
+            })
+            .child(
+                h_flex()
+                    .id("scope-lists")
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_3()
+                    .gap_4()
+                    .child(list("Include", &scope.include, false))
+                    .child(list("Exclude", &scope.exclude, true)),
+            )
+    }
+
+    pub(super) fn add_scope_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rule = self.scope_rule.read(cx).value().trim().to_owned();
+        if rule.is_empty() {
+            self.scope_error = Some("Enter a rule.".into());
+            cx.notify();
+            return;
+        }
+        let exclude = self.scope_exclude;
+        self.scope_call(
+            "scope.add",
+            json!({"rule": rule, "exclude": exclude}),
+            window,
+            cx,
+        );
+    }
+
+    /// Runs a scope edit in the read-write session; the feed refetches the scope on its
+    /// `scope-edit` event.
+    fn scope_call(
+        &mut self,
+        f: &'static str,
+        args: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scope_error = None;
+        self.scope_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            f,
+            args,
+            move |app: &mut Self, result: Result<Value, String>, window, cx| {
+                app.scope_task = None;
+                match result {
+                    Ok(_) if f == "scope.add" => fill(&app.scope_rule, "", window, cx),
+                    Ok(_) => (),
+                    Err(e) => app.scope_error = Some(e),
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    fn shell(&self, window: &Window, cx: &Context<Self>) -> Div {
         let m = self.metrics;
         let mut el = v_flex().size_full().child(self.title(cx));
         if self.connection.project.is_some() {
-            let dashboard = self.dashboard(cx);
+            let tool = self.store.prefs.tool;
+            let main = match self.views.view(tool) {
+                Some(view) => view,
+                None if tool == Tool::Target => self.target(window, cx).into_any_element(),
+                None => self.dashboard(cx).into_any_element(),
+            };
             let content = if let Some(drawer) = self.drawer {
                 let drawer = match drawer {
                     Drawer::Events => self.event_log(cx),
-                    Drawer::Issues => self.issues_drawer(window, cx),
+                    Drawer::Issues => v_flex()
+                        .size_full()
+                        .pt(m.gutter)
+                        .child(self.issues_panel(true, window, cx)),
                 };
                 let height = window.viewport_size().height - m.title - m.tab - m.status - m.gutter;
                 let fraction = self.store.prefs.drawer_fraction;
@@ -1228,7 +1444,7 @@ impl Desktop {
                         resizable_panel()
                             .size(height * (1. - fraction))
                             .size_range(height * 0.3..height * 0.8)
-                            .child(dashboard),
+                            .child(main),
                     )
                     .child(
                         resizable_panel()
@@ -1247,38 +1463,39 @@ impl Desktop {
                     }))
                     .into_any_element()
             } else {
-                dashboard.into_any_element()
+                main
             };
+            let labels: Vec<SharedString> = Tool::ALL
+                .iter()
+                .map(|tool| SharedString::from(tool.label()))
+                .collect();
+            let selected = Tool::ALL.iter().position(|&x| x == tool).unwrap_or(0);
             el = el
                 .child(
                     h_flex()
+                        .id("tool-strip")
                         .h(m.tab)
                         .px(m.gutter)
                         .flex_none()
-                        .bg(t.tab_bar)
-                        .border_b_1()
-                        .border_color(t.border)
-                        .child(
-                            div()
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .border_b_2()
-                                .border_color(t.primary)
-                                .px_1()
-                                .child(
-                                    self.button("dashboard", "Dashboard")
-                                        .ghost()
-                                        .on_click(dispatch(Dashboard)),
-                                ),
-                        ),
+                        .bg(m.frame)
+                        .overflow_x_scroll()
+                        .child(widgets::tabs(
+                            "tool",
+                            &labels,
+                            selected,
+                            false,
+                            cx,
+                            |app: &mut Self, i, window, cx| {
+                                app.select_tool(Tool::ALL[i], window, cx)
+                            },
+                        )),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_h_0()
                         .mx(m.gutter)
-                        .mt(m.gutter)
+                        .mb(m.gutter)
                         .child(content),
                 )
                 .child(self.status(cx));
@@ -1293,7 +1510,7 @@ impl Render for Desktop {
         div()
             .relative()
             .size_full()
-            .bg(t.secondary)
+            .bg(self.metrics.frame)
             .text_color(t.foreground)
             .font_family(t.font_family.clone())
             .text_size(t.font_size)

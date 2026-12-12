@@ -1,0 +1,511 @@
+//! The HTTP history table over `Traffic` rows (Proxy, Logger, Target), with the standard
+//! "Send to" context menu.
+
+use std::rc::Rc;
+
+use gpui::{
+    component::{
+        ActiveTheme, h_resizable,
+        menu::{PopupMenu, PopupMenuItem},
+        resizable_panel,
+        table::{Column, ColumnSort, TableDelegate, TableEvent, TableState},
+        v_flex, v_resizable,
+    },
+    prelude::*,
+    *,
+};
+
+use super::{
+    actions::{SendToIntruder, SendToRepeater},
+    events, grid,
+    grid::compare_cells,
+    live::Row,
+    message::{MessageView, Part},
+    preferences::Tool,
+    shared::{Handoff, ToolEvent},
+    traffic::{self, Traffic},
+};
+
+pub(super) type SendFn = Rc<dyn Fn(Tool, Handoff, &mut Window, &mut App)>;
+
+/// A `SendFn` that emits `ToolEvent::SendTo` from view `V`.
+pub(super) fn sender<V: EventEmitter<ToolEvent>>(cx: &Context<V>) -> SendFn {
+    let view = cx.weak_entity();
+    Rc::new(move |tool, handoff, _, cx| {
+        let _ = view.update(cx, |_, cx| cx.emit(ToolEvent::SendTo(tool, handoff)));
+    })
+}
+
+/// The "Send to …" items and "Copy URL" for exchange `id`.
+pub(super) fn send_menu(menu: PopupMenu, id: &str, url: &str, send: &SendFn) -> PopupMenu {
+    let targets = [
+        Tool::Repeater,
+        Tool::Intruder,
+        Tool::Comparer,
+        Tool::Organizer,
+        Tool::Sequencer,
+        Tool::Decoder,
+    ];
+    let mut menu = menu;
+    for tool in targets {
+        let send = send.clone();
+        let handoff = Handoff::Exchange {
+            id: id.to_owned(),
+            url: url.to_owned(),
+        };
+        menu = menu.item(
+            PopupMenuItem::new(format!("Send to {}", tool.label()))
+                .on_click(move |_, window, cx| send(tool, handoff.clone(), window, cx)),
+        );
+    }
+    let url = url.to_owned();
+    menu.separator().item(
+        PopupMenuItem::new("Copy URL").on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
+        }),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Col {
+    N,
+    Host,
+    Method,
+    Url,
+    Path,
+    Query,
+    Params,
+    Status,
+    Length,
+    Mime,
+    Ext,
+    Time,
+    Tool,
+    Tag,
+}
+
+impl Col {
+    fn name(self) -> &'static str {
+        match self {
+            Col::N => "#",
+            Col::Host => "Host",
+            Col::Method => "Method",
+            Col::Url => "URL",
+            Col::Path => "Path",
+            Col::Query => "Query",
+            Col::Params => "Params",
+            Col::Status => "Status code",
+            Col::Length => "Length",
+            Col::Mime => "MIME type",
+            Col::Ext => "Extension",
+            Col::Time => "Time",
+            Col::Tool => "Tool",
+            Col::Tag => "Tag",
+        }
+    }
+
+    fn width(self) -> f32 {
+        match self {
+            Col::N => 56.,
+            Col::Host => 180.,
+            Col::Method => 70.,
+            Col::Url => 360.,
+            Col::Path => 260.,
+            Col::Query => 180.,
+            Col::Params => 60.,
+            Col::Status => 90.,
+            Col::Length => 80.,
+            Col::Mime => 140.,
+            Col::Ext => 80.,
+            Col::Time => 170.,
+            Col::Tool => 90.,
+            Col::Tag => 140.,
+        }
+    }
+
+    pub(super) fn text(self, row: &Row) -> String {
+        match self {
+            Col::N => row.n.to_string(),
+            Col::Host => traffic::host_of(&row.url).to_owned(),
+            Col::Method => row.m.clone(),
+            Col::Url => {
+                let (path, query) = traffic::path_query(&row.url);
+                if query.is_empty() {
+                    path.to_owned()
+                } else {
+                    format!("{path}?{query}")
+                }
+            }
+            Col::Path => traffic::path_query(&row.url).0.to_owned(),
+            Col::Query => traffic::path_query(&row.url).1.to_owned(),
+            Col::Params => if traffic::path_query(&row.url).1.is_empty() {
+                ""
+            } else {
+                "✓"
+            }
+            .to_owned(),
+            Col::Status if row.s == 0 => String::new(),
+            Col::Status => row.s.to_string(),
+            Col::Length => row.len.to_string(),
+            Col::Mime => row
+                .ct
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            Col::Ext => traffic::extension(traffic::path_query(&row.url).0).to_owned(),
+            Col::Time => events::local_time(row.t, "%H:%M:%S %-d %b %Y"),
+            Col::Tool => traffic::tool_name(&row.o),
+            Col::Tag => row.tag.clone(),
+        }
+    }
+
+    fn numeric(self) -> bool {
+        matches!(self, Col::N | Col::Status | Col::Length)
+    }
+}
+
+pub(super) struct HistoryTable {
+    traffic: Entity<Traffic>,
+    /// Row numbers (`Row::n`) in display order.
+    rows: Vec<u64>,
+    cols: &'static [Col],
+    sort: Option<(usize, ColumnSort)>,
+    send: SendFn,
+}
+
+impl HistoryTable {
+    pub(super) fn new(traffic: Entity<Traffic>, cols: &'static [Col], send: SendFn) -> Self {
+        Self {
+            traffic,
+            rows: Vec::new(),
+            cols,
+            sort: None,
+            send,
+        }
+    }
+
+    /// Shows rows `ns` (any order), sorted by the current column or newest first.
+    pub(super) fn set_rows(&mut self, ns: Vec<u64>, cx: &App) {
+        self.rows = ns;
+        self.apply_sort(cx);
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The row number shown at `row_ix`.
+    pub(super) fn n(&self, row_ix: usize) -> Option<u64> {
+        self.rows.get(row_ix).copied()
+    }
+
+    pub(super) fn index_of(&self, n: u64) -> Option<usize> {
+        self.rows.iter().position(|&x| x == n)
+    }
+
+    fn apply_sort(&mut self, cx: &App) {
+        let (col, sort) = match self.sort {
+            Some((col, sort)) if sort != ColumnSort::Default => (self.cols[col], sort),
+            _ => {
+                self.rows.sort_unstable_by(|a, b| b.cmp(a));
+                return;
+            }
+        };
+        let traffic = self.traffic.read(cx);
+        let mut keyed: Vec<(String, u64)> = self
+            .rows
+            .iter()
+            .map(|&n| (traffic.get(n).map(|r| col.text(r)).unwrap_or_default(), n))
+            .collect();
+        keyed.sort_by(|a, b| {
+            let order = if col.numeric() {
+                compare_cells(&a.0, &b.0)
+            } else {
+                a.0.cmp(&b.0)
+            }
+            .then(a.1.cmp(&b.1));
+            if sort == ColumnSort::Descending {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+        self.rows = keyed.into_iter().map(|(_, n)| n).collect();
+    }
+}
+
+impl TableDelegate for HistoryTable {
+    fn columns_count(&self, _: &App) -> usize {
+        self.cols.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        let col = self.cols[col_ix];
+        let c = Column::new(col.name(), col.name())
+            .width(px(col.width()))
+            .sortable();
+        if col.numeric() { c.text_right() } else { c }
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        self.sort = Some((col_ix, sort));
+        self.apply_sort(cx);
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let col = self.cols[col_ix];
+        let traffic = self.traffic.read(cx);
+        let row = self.rows.get(row_ix).and_then(|&n| traffic.get(n));
+        let text = row.map(|r| col.text(r)).unwrap_or_default();
+        let t = cx.theme();
+        let tone = match (col, row.map(|r| r.s)) {
+            (Col::Status, Some(s)) if s >= 500 => Some(t.danger),
+            (Col::Status, Some(s)) if s >= 400 => Some(t.warning),
+            _ => None,
+        };
+        div()
+            .w_full()
+            .truncate()
+            .when_some(tone, |d, c| d.text_color(c))
+            .child(text)
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<SharedString> {
+        let row = self.traffic.read(cx).get(*self.rows.get(row_ix)?)?;
+        Some(self.cols[col_ix].text(row).into())
+    }
+
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let traffic = self.traffic.read(cx);
+        match self.rows.get(row_ix).and_then(|&n| traffic.get(n)) {
+            Some(row) => send_menu(menu, &row.id, &row.url, &self.send),
+            None => menu,
+        }
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(cx.theme().muted_foreground)
+            .child("No requests")
+    }
+}
+
+pub(super) type Filter = Box<dyn Fn(&Row) -> bool>;
+
+/// A history table over the `Traffic` rows a filter keeps, with Request and Response
+/// viewers below it. Keeps the selection (by exchange) while rows arrive.
+pub(super) struct HistoryPane {
+    id: &'static str,
+    traffic: Entity<Traffic>,
+    table: Entity<TableState<HistoryTable>>,
+    request: Entity<MessageView>,
+    response: Entity<MessageView>,
+    filter: Filter,
+    /// No recomputation while frozen (Logger with logging off).
+    frozen: bool,
+    selected: Option<String>,
+    send: SendFn,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl HistoryPane {
+    pub(super) fn new(
+        id: &'static str,
+        traffic: Entity<Traffic>,
+        cols: &'static [Col],
+        send: SendFn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let table = grid::state(
+            HistoryTable::new(traffic.clone(), cols, send.clone()),
+            window,
+            cx,
+        );
+        let subscriptions = vec![
+            cx.observe(&traffic, |pane, _, cx| pane.recompute(cx)),
+            cx.subscribe_in(&table, window, |pane, _, event: &TableEvent, window, cx| {
+                if let TableEvent::SelectRow(ix) = event {
+                    pane.select(*ix, window, cx);
+                }
+            }),
+        ];
+        Self {
+            id,
+            traffic,
+            table,
+            request: cx.new(|cx| MessageView::new("Request", Part::Req, false, window, cx)),
+            response: cx.new(|cx| MessageView::new("Response", Part::Resp, false, window, cx)),
+            filter: Box::new(|_| true),
+            frozen: false,
+            selected: None,
+            send,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(super) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.filter = filter;
+        self.recompute(cx);
+    }
+
+    pub(super) fn set_frozen(&mut self, frozen: bool, cx: &mut Context<Self>) {
+        self.frozen = frozen;
+        if !frozen {
+            self.recompute(cx);
+        }
+    }
+
+    pub(super) fn count(&self, cx: &App) -> usize {
+        self.table.read(cx).delegate().len()
+    }
+
+    fn recompute(&mut self, cx: &mut Context<Self>) {
+        if self.frozen {
+            return;
+        }
+        let traffic = self.traffic.read(cx);
+        let ns: Vec<u64> = traffic
+            .rows
+            .iter()
+            .filter(|r| (self.filter)(r))
+            .map(|r| r.n)
+            .collect();
+        let selected = self
+            .selected
+            .as_deref()
+            .and_then(|id| traffic.find(id))
+            .map(|r| r.n);
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(ns, cx);
+            match selected.and_then(|n| t.delegate().index_of(n)) {
+                Some(ix) => t.set_selected_row(ix, cx),
+                None => cx.notify(),
+            }
+        });
+        cx.notify();
+    }
+
+    /// The selected exchange `(id, url)`.
+    pub(super) fn selection(&self, cx: &App) -> Option<(String, String)> {
+        let id = self.selected.as_deref()?;
+        let row = self.traffic.read(cx).find(id)?;
+        Some((row.id.clone(), row.url.clone()))
+    }
+
+    fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.table.read(cx).delegate().n(ix);
+        let Some(row) = n.and_then(|n| self.traffic.read(cx).get(n)) else {
+            return;
+        };
+        if self.selected.as_deref() == Some(row.id.as_str()) {
+            return;
+        }
+        let id = row.id.clone();
+        self.selected = Some(id.clone());
+        self.request
+            .update(cx, |v, cx| v.load(Some(id.clone()), window, cx));
+        self.response
+            .update(cx, |v, cx| v.load(Some(id), window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.table.update(cx, |t, cx| t.clear_selection(cx));
+        self.request.update(cx, |v, cx| v.load(None, window, cx));
+        self.response.update(cx, |v, cx| v.load(None, window, cx));
+        self.recompute(cx);
+    }
+
+    fn send_selected(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, url)) = self.selection(cx) {
+            (self.send)(tool, Handoff::Exchange { id, url }, window, cx);
+        }
+    }
+}
+
+impl Render for HistoryPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let height = window.viewport_size().height;
+        let width = window.viewport_size().width;
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .key_context("KageHistory")
+            .on_action(cx.listener(|pane, _: &SendToRepeater, window, cx| {
+                pane.send_selected(Tool::Repeater, window, cx)
+            }))
+            .on_action(cx.listener(|pane, _: &SendToIntruder, window, cx| {
+                pane.send_selected(Tool::Intruder, window, cx)
+            }))
+            .child(
+                v_resizable(self.id)
+                    .child(
+                        resizable_panel()
+                            .size(height * 0.32)
+                            .size_range(px(80.)..height * 0.8)
+                            .child(
+                                grid::table(&self.table, cx).accessibility_label("HTTP history"),
+                            ),
+                    )
+                    .child(
+                        resizable_panel().child(
+                            div()
+                                .size_full()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    h_resizable((self.id, 1usize))
+                                        .child(
+                                            resizable_panel()
+                                                .size(width * 0.45)
+                                                .child(self.request.clone()),
+                                        )
+                                        .child(
+                                            resizable_panel().child(
+                                                div()
+                                                    .size_full()
+                                                    .border_l_1()
+                                                    .border_color(cx.theme().border)
+                                                    .child(self.response.clone()),
+                                            ),
+                                        ),
+                                ),
+                        ),
+                    ),
+            )
+    }
+}

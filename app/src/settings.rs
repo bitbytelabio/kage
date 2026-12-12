@@ -276,19 +276,20 @@ impl Desktop {
     fn appearance(&self, cx: &Context<Self>) -> Div {
         let p = &self.store.prefs;
         let t = cx.theme();
-        let presets = [("Dark", Preset::Dark), ("Light", Preset::Light)].map(|(label, preset)| {
-            self.button(label, label)
-                .selected(p.preset == preset && self.custom.is_none())
-                .on_click(cx.listener(move |app, _, w, cx| {
-                    app.theme_task = None;
-                    app.custom = None;
-                    app.settings.theme_error = None;
-                    app.store.prefs.preset = preset;
-                    app.store.prefs.theme_path = None;
-                    app.apply_preferences(cx);
-                    app.sync_fields(w, cx);
-                }))
-        });
+        let presets =
+            [("Islands Dark", Preset::Dark), ("Light", Preset::Light)].map(|(label, preset)| {
+                self.button(label, label)
+                    .selected(p.preset == preset && self.custom.is_none())
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        app.theme_task = None;
+                        app.custom = None;
+                        app.settings.theme_error = None;
+                        app.store.prefs.preset = preset;
+                        app.store.prefs.theme_path = None;
+                        app.apply_preferences(cx);
+                        app.sync_fields(w, cx);
+                    }))
+            });
         let swatches = theme::SWATCHES.map(|hex| {
             let color = Hsla::from(rgb(preferences::hex(hex).unwrap()));
             Button::new(hex)

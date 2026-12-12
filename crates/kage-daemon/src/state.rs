@@ -155,6 +155,22 @@ CREATE TABLE IF NOT EXISTS captcha_log (
   cost    TEXT NOT NULL DEFAULT '',
   error   TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS organizer_collections (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  name    TEXT NOT NULL UNIQUE,
+  created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS organizer_items (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  collection INTEGER NOT NULL DEFAULT 0,   -- 0 = Inbox
+  exchange   TEXT NOT NULL,
+  status     TEXT NOT NULL DEFAULT 'new',  -- new | in_progress | postponed | done | ignored
+  note       TEXT NOT NULL DEFAULT '',
+  session    TEXT NOT NULL DEFAULT '',
+  created    INTEGER NOT NULL,
+  updated    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_organizer_items_collection ON organizer_items(collection, id);
 ";
 
 pub(crate) struct StateDb {
