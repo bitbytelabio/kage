@@ -193,40 +193,18 @@ impl Desktop {
                     )),
             );
         }
-        if let Some(path) = &self.connection.project {
+        if self.connection.project.is_some() {
             title = title
                 .child(
                     h_flex()
                         .gap_2()
                         .min_w_0()
                         .child(
-                            Button::new("about")
-                                .ghost()
-                                // An explicit size drops the fixed rem height, which would squash the 22 px seal.
-                                .with_size(px(26.))
-                                .accessibility_label("About Kage")
-                                .tooltip("About Kage")
+                            div()
+                                .id("logo")
+                                .px_1()
                                 .child(self.brand.mark(false))
-                                .on_click(dispatch(About)),
-                        )
-                        .child(
-                            Button::new("switcher")
-                                .small()
-                                .ghost()
-                                .tooltip(path.display().to_string())
-                                .accessibility_label("Switch project")
-                                .on_click(dispatch(SwitchProject))
-                                .child(
-                                    div()
-                                        .max_w(px(280.))
-                                        .truncate()
-                                        .child(project::display_name(path)),
-                                )
-                                .child(
-                                    Icon::new(IconName::ChevronDown)
-                                        .xsmall()
-                                        .text_color(self.metrics.icon),
-                                ),
+                                .on_click(dispatch(Flare)),
                         )
                         .children(self.proxy_pill(cx))
                         .children(self.scope_pill(cx)),

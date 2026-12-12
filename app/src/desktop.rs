@@ -257,6 +257,7 @@ struct Desktop {
     level: Option<Level>,
     picker: Option<Task<()>>,
     logo_task: Option<Task<()>>,
+    _blink: Task<()>,
     theme_task: Option<Task<()>>,
     traffic: Entity<Traffic>,
     views: Views,
@@ -266,6 +267,29 @@ struct Desktop {
     scope_exclude: bool,
     scope_task: Option<Task<()>>,
     scope_error: Option<String>,
+}
+
+/// Plays the logo's blink patterns while the window lives; reduced motion keeps the eyes open.
+fn blink(cx: &mut Context<Desktop>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        for frames in brand::BLINKS.iter().cycle() {
+            for &(lid, ms) in *frames {
+                let alive = this.update(cx, |app, cx| {
+                    let lid = if cx.reduce_motion() { 1. } else { lid };
+                    if app.brand.lid != lid {
+                        app.brand.lid = lid;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(ms))
+                    .await;
+            }
+        }
+    })
 }
 
 fn field(placeholder: &'static str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
@@ -319,7 +343,7 @@ impl Desktop {
             .block_on(runtime.spawn_blocking(move || Brand::load(&renderer, scale)))
             .expect("logo worker")
             .expect("embedded Kage mark");
-        brand.tint(metrics.ink, metrics.seal);
+        brand.tint(metrics.ink, metrics.glow);
 
         let (tx, mut rx) = mpsc::channel(16);
         let updates = cx.spawn(async move |this, cx| {
@@ -474,6 +498,7 @@ impl Desktop {
             level: None,
             picker: None,
             logo_task: None,
+            _blink: blink(cx),
             theme_task: None,
             traffic,
             views,

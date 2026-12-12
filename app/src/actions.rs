@@ -29,6 +29,7 @@ gpui::actions!(
         StopDaemon,
         OpenSettings,
         About,
+        Flare,
         Palette,
         Health,
         Dismiss,
@@ -229,6 +230,10 @@ impl Desktop {
                 cx.listener(|app, _: &OpenSettings, w, cx| app.show(Overlay::Settings, w, cx)),
             )
             .on_action(cx.listener(|app, _: &About, w, cx| app.show(Overlay::About, w, cx)))
+            .on_action(cx.listener(|app, _: &Flare, _, cx| {
+                app.brand.flare += 1;
+                cx.notify();
+            }))
             .on_action(cx.listener(|app, _: &Health, w, cx| app.show(Overlay::Health, w, cx)))
             .on_action(cx.listener(|app, _: &Reconnect, w, cx| {
                 if let Some(path) = app.connection.project.clone() {

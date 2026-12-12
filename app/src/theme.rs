@@ -12,11 +12,8 @@ use super::{
 };
 
 pub(super) const SWATCHES: [&str; 5] = ["#C94633", "#D4962F", "#6B8F4E", "#3F6E9E", "#C2577E"];
-/// Shu vermilion from the logo, the default accent.
+/// The vermilion of the logo: the default accent and the only hue in the presets.
 const VERMILION: u32 = 0xc94633;
-/// Sumi ink and washi paper from the logo: text on light and dark grounds.
-const INK: u32 = 0x130b0b;
-const PAPER: u32 = 0xf3eee6;
 
 /// Inter, the default UI font, in the weights the views use. GPUI lays out the system font
 /// without its small-size tracking, so text set in it looks cramped; Inter's text cut is
@@ -101,8 +98,8 @@ pub(super) struct Metrics {
     pub input_bg: Hsla,
     pub icon: Hsla,
     pub ink: Hsla,
-    /// The hanko seal tile behind the logo.
-    pub seal: Hsla,
+    /// The logo's eyes.
+    pub glow: Hsla,
     pub shade: Hsla,
     /// The window frame around the islands (title bar, tab strip, status bar, gutters).
     pub frame: Hsla,
@@ -122,7 +119,12 @@ fn contrast(bg: Hsla) -> Hsla {
         }
     };
     let luminance = 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
-    rgb(if luminance > 0.179 { INK } else { PAPER }).into()
+    rgb(if luminance > 0.179 {
+        0x0a0a0a
+    } else {
+        0xffffff
+    })
+    .into()
 }
 
 pub(super) fn validate_custom(text: &str, base: &Theme) -> anyhow::Result<()> {
@@ -178,32 +180,32 @@ pub(super) fn apply(
     Theme::update(cx, |t| {
         t.radius = px(4.);
         t.radius_lg = px(8.);
-        t.title_bar = pair(0x241a18, 0xe9e2d8);
+        t.title_bar = pair(0x202020, 0xececec);
         t.title_bar_border = t.title_bar;
-        t.tab_bar = pair(0x241a18, 0xf8f4ee);
-        t.background = pair(0x151010, 0xfdfbf7);
-        t.secondary = pair(0x1d1514, 0xf8f4ee);
-        t.table_head = pair(0x1d1514, 0xeee7dd);
-        t.table_even = pair(0x1a1312, 0xf6f1ea);
-        t.foreground = pair(0xe6dfd6, 0x2a1d1b);
-        t.popover = pair(0x241a18, 0xf8f4ee);
+        t.tab_bar = pair(0x202020, 0xfafafa);
+        t.background = pair(0x141414, 0xffffff);
+        t.secondary = pair(0x1b1b1b, 0xfafafa);
+        t.table_head = pair(0x1b1b1b, 0xededed);
+        t.table_even = pair(0x181818, 0xf5f5f5);
+        t.foreground = pair(0xdedede, 0x2b2b2b);
+        t.popover = pair(0x202020, 0xfafafa);
         t.popover_foreground = t.foreground;
         t.secondary_foreground = t.foreground;
-        t.muted_foreground = pair(0xa8998f, 0x6b5a54);
-        t.accent_foreground = pair(0xf3eee6, 0x130b0b);
-        t.border = pair(0x3a2a27, 0xddd2c5);
-        t.input = pair(0x4a3632, 0xc8b9aa);
-        t.list_active = pair(0x5a2620, 0xf5d3ca);
-        t.list_hover = pair(0x2e2220, 0xf1e7dd);
+        t.muted_foreground = pair(0x9a9a9a, 0x5c5c5c);
+        t.accent_foreground = pair(0xf0f0f0, 0x101010);
+        t.border = pair(0x2e2e2e, 0xd6d6d6);
+        t.input = pair(0x3d3d3d, 0xbfbfbf);
+        t.list_active = pair(0x4a2620, 0xf8d6ce);
+        t.list_hover = pair(0x262626, 0xededed);
         t.secondary_hover = t.list_hover;
         // Ghost buttons hover with `accent` (at 50% in dark mode) and select with `secondary_active`.
-        t.accent = pair(0x54403b, 0xeadcd0);
-        t.secondary_active = pair(0x3d2d29, 0xe3d3c6);
+        t.accent = pair(0x4a4a4a, 0xe0e0e0);
+        t.secondary_active = pair(0x333333, 0xd9d9d9);
         t.table = t.background;
         t.table_row_border = t.background;
         t.table_active = t.list_active;
         t.table_hover = t.list_hover;
-        t.tab_active = pair(0x4a201b, 0xf7d9cf);
+        t.tab_active = pair(0x3f211c, 0xf9ddd6);
         t.status_bar = t.title_bar;
         t.success = pair(0x8fb573, 0x4c7a34);
         t.warning = pair(0xe0a84e, 0xa86f12);
@@ -234,8 +236,8 @@ pub(super) fn apply(
             };
         }
         t.primary_foreground = contrast(t.primary);
-        t.button = pair(0x151010, 0xefe8de);
-        t.button_hover = pair(0x33251f, 0xe2d7ca);
+        t.button = pair(0x141414, 0xededed);
+        t.button_hover = pair(0x2c2c2c, 0xdcdcdc);
         t.button_active = t.list_active;
         t.button_foreground = t.foreground;
         t.button_primary = t.primary;
@@ -263,18 +265,14 @@ pub(super) fn apply(
         gutter,
         control,
         row,
-        ink: if t.primary == Hsla::from(rgb(VERMILION)) {
-            rgb(INK).into()
-        } else {
-            contrast(t.primary)
-        },
-        seal: t.primary,
-        icon: pair(0xc9bdb3, 0x5a4a44),
-        input_bg: pair(0x151010, 0xfdfbf7),
-        shade: pair(0x0a0606, 0x2a1d1b).alpha(0.46),
+        ink: t.foreground,
+        glow: t.primary,
+        icon: pair(0xc2c2c2, 0x505050),
+        input_bg: pair(0x141414, 0xffffff),
+        shade: pair(0x000000, 0x1e1e1e).alpha(0.46),
         frame: t.title_bar,
         island,
-        tab_active: pair(0x4a201b, 0xf7d9cf),
+        tab_active: pair(0x3f211c, 0xf9ddd6),
         tab_active_border: pair(0x8a3427, 0xe39a8a),
     };
     if cx.has_global::<Shared>() {

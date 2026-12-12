@@ -242,7 +242,7 @@ impl Desktop {
     fn apply_preferences(&mut self, cx: &mut Context<Self>) {
         self.settings.error = None;
         self.metrics = theme::apply(&self.store.prefs, self.custom.as_deref(), &self.fonts, cx);
-        self.brand.tint(self.metrics.ink, self.metrics.seal);
+        self.brand.tint(self.metrics.ink, self.metrics.glow);
         self.store.queue();
         cx.notify();
     }
@@ -288,7 +288,7 @@ impl Desktop {
             let result = job.await;
             let _ = this.update(cx, |app, cx| {
                 if let Ok(Ok(mut brand)) = result {
-                    brand.tint(app.metrics.ink, app.metrics.seal);
+                    brand.tint(app.metrics.ink, app.metrics.glow);
                     app.brand = brand;
                     cx.notify();
                 }
@@ -367,20 +367,19 @@ impl Desktop {
     fn appearance(&self, cx: &Context<Self>) -> Div {
         let p = &self.store.prefs;
         let t = cx.theme();
-        let presets =
-            [("Sumi Dark", Preset::Dark), ("Washi Light", Preset::Light)].map(|(label, preset)| {
-                self.button(label, label)
-                    .selected(p.preset == preset && self.custom.is_none())
-                    .on_click(cx.listener(move |app, _, w, cx| {
-                        app.theme_task = None;
-                        app.custom = None;
-                        app.settings.theme_error = None;
-                        app.store.prefs.preset = preset;
-                        app.store.prefs.theme_path = None;
-                        app.apply_preferences(cx);
-                        app.sync_fields(w, cx);
-                    }))
-            });
+        let presets = [("Dark", Preset::Dark), ("Light", Preset::Light)].map(|(label, preset)| {
+            self.button(label, label)
+                .selected(p.preset == preset && self.custom.is_none())
+                .on_click(cx.listener(move |app, _, w, cx| {
+                    app.theme_task = None;
+                    app.custom = None;
+                    app.settings.theme_error = None;
+                    app.store.prefs.preset = preset;
+                    app.store.prefs.theme_path = None;
+                    app.apply_preferences(cx);
+                    app.sync_fields(w, cx);
+                }))
+        });
         let swatches = theme::SWATCHES.map(|hex| {
             let color = Hsla::from(rgb(preferences::hex(hex).unwrap()));
             Button::new(hex)
