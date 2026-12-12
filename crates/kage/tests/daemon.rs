@@ -92,6 +92,7 @@ fn user_run_daemon_is_attached_not_replaced() {
         .arg(&p.data)
         .env("XDG_RUNTIME_DIR", p.root.join("run"))
         .env("XDG_STATE_HOME", p.root.join("state"))
+        .env("KAGE_CONFIG_DIR", p.root.join("config"))
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -126,6 +127,7 @@ fn protocol_skew_never_kills_other_sessions_work() {
         .env("KAGED_PROTOCOL_OVERRIDE", "999")
         .env("XDG_RUNTIME_DIR", p.root.join("run"))
         .env("XDG_STATE_HOME", p.root.join("state"))
+        .env("KAGE_CONFIG_DIR", p.root.join("config"))
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();

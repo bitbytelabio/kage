@@ -687,7 +687,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     }
     let config = Arc::new(crate::config::ConfigFile::load(
         data.join("kage.toml"),
-        kage_rpc::paths::user_kage_dir().map(|d| d.join("kage.toml")),
+        kage_rpc::paths::user_config_dir().map(|d| d.join("config.toml")),
     ));
     let configured = config.get().proxy.listen;
     let (std_listener, listen_warning) = lifecycle::bind_proxy(

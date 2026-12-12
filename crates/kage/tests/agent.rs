@@ -581,6 +581,7 @@ fn control_port_needs_the_token() {
         ])
         .env("XDG_RUNTIME_DIR", p.root.join("run"))
         .env("XDG_STATE_HOME", p.root.join("state"))
+        .env("KAGE_CONFIG_DIR", p.root.join("config"))
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();

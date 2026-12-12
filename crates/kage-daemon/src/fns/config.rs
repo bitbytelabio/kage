@@ -1,4 +1,4 @@
-//! `config.*`: the global settings (`<user kage dir>/kage.toml`) and this project's overrides
+//! `config.*`: the global settings (`~/.kage/config.toml`) and this project's overrides
 //! (`<data>/kage.toml`).
 
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
@@ -53,7 +53,7 @@ const LAYER_OPT: (&str, &str, &str) = ("layer", "string", "project (default) or 
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("config.show", Effect::Reads)
-            .doc("Kage settings: the global layer (<user kage dir>/kage.toml, shared by every project's daemon) and this project's overrides (<data>/kage.toml), merged per key (a project value replaces the global one; [pools] merge by name), plus environment overrides. Returns {effective, inherited, global, project, env, paths, keys, lists, restart}.")
+            .doc("Kage settings: the global layer (~/.kage/config.toml, shared by every project's daemon) and this project's overrides (<data>/kage.toml), merged per key (a project value replaces the global one; [pools] merge by name), plus environment overrides. Returns {effective, inherited, global, project, env, paths, keys, lists, restart}.")
             .returns("map"),
         |cx: Cx, _v| async move { Ok(show(&cx.d)) },
     );

@@ -835,6 +835,75 @@ impl Traffic {
         })
     }
 
+    /// One whole stream message (pages clip payloads to 4 KiB); `None` when `seq` is not
+    /// recorded for the exchange.
+    pub fn stream_message(&self, exchange_id: &str, seq: i64) -> Result<Option<StreamMessage>> {
+        let row = match self.db.query_row(
+            "SELECT seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated\nFROM stream_messages WHERE exchange_id=? AND seq=?",
+            params![exchange_id, seq],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(1)?,
+                    row_string(r, 2)?,
+                    r.get::<_, i32>(3)?,
+                    row_string(r, 4)?,
+                    row_string(r, 5)?,
+                    r.get::<_, i32>(6)?,
+                    r.get::<_, i32>(7)?,
+                    row_bytes(r, 8)?,
+                    row_opt_string(r, 9)?,
+                    r.get::<_, i32>(10)?,
+                ))
+            },
+        ) {
+            Ok(row) => row,
+            Err(DbError::NoRows) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let (ts, direction, kind, event, event_id, retry, size, inline, blob, truncated) = row;
+        let blob = blob.unwrap_or_default();
+        let payload = if blob.is_empty() {
+            inline
+        } else {
+            self.read_blob(&blob)?
+        };
+        let msg_type = if direction == "meta" {
+            "meta"
+        } else if kind == WS_BINARY {
+            "binary"
+        } else if kind == WS_TEXT {
+            "text"
+        } else {
+            "event"
+        };
+        let (payload, encoding) = if msg_type == "binary" {
+            (
+                base64::engine::general_purpose::STANDARD.encode(&payload),
+                "base64".to_owned(),
+            )
+        } else {
+            (
+                String::from_utf8_lossy(&payload).into_owned(),
+                String::new(),
+            )
+        };
+        Ok(Some(StreamMessage {
+            seq,
+            ts,
+            direction,
+            kind,
+            msg_type: msg_type.to_owned(),
+            event,
+            event_id,
+            retry,
+            size,
+            payload,
+            encoding,
+            blob,
+            truncated: truncated != 0,
+        }))
+    }
+
     /// Reports `(message_count, kind)` where `kind` is `"websocket"`, `"sse"`, or `""`.
     pub fn stream_info(&self, exchange_id: &str) -> Result<(i32, String)> {
         let ct = match self.db.query_row(

@@ -57,6 +57,7 @@ impl Project {
         c.env("KAGED", kaged())
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
             .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("KAGE_CONFIG_DIR", self.root.join("config"))
             .env_remove("KAGE_DATA")
             .env_remove("KAGE_SESSION")
             .env("PI_SESSION_ID", session)

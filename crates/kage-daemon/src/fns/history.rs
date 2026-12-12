@@ -1,8 +1,10 @@
 //! `history.*`: the read path over recorded traffic.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use kage_api::grpc::schema::DescriptorPool;
+use kage_hook::{Filter, FilterInput};
 use kage_proxy::{BodySide, ExchangeMeta, PageQuery, ScopeFilter, SiteMapQuery};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{
@@ -18,6 +20,12 @@ use crate::util::{parse_since, proxy_err};
 const MESSAGE_BODY: u64 = 1 << 20;
 /// Body bytes `--grep` searches.
 const GREP_BODY: u64 = 4 << 20;
+/// Exchanges one `history.match` call checks.
+const MATCH_IDS: usize = 500;
+/// Body bytes a `history.match` filter sees.
+const MATCH_BODY: u64 = 1 << 20;
+/// How long the filter may run on one exchange.
+const MATCH_BUDGET: Duration = Duration::from_millis(50);
 
 /// The compact agent row of an exchange.
 pub(crate) fn row(m: &ExchangeMeta) -> Value {
@@ -984,6 +992,88 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     items.push(r);
                 }
                 Ok(json!({"items": items, "meta": meta_json(&page)}))
+            })
+        },
+    );
+
+    r.register(
+        FnDesc::new("history.match", Effect::Reads)
+            .doc("Which of the given exchanges a Rhai flow filter returns true for: the `f` of icpt.on and tap.add (f.method, f.url, f.host, f.path, f.query, f.status, f.content_type, f.origin, f.tag, f.req_headers, f.resp_headers; f.req_body/f.resp_body read only when the source mentions them). Credential headers are redacted and vault values masked first. Returns {items: [matched ids], meta: {checked, missing, errors, error}}.")
+            .example("history.match(\"f.status >= 500\", [\"1765000000-12\"])")
+            .arg("filter", "string", "Rhai expression or fn filter(f)")
+            .arg("ids", "array", "exchange ids or handles (at most 500)")
+            .returns("map"),
+        |cx: Cx, v| {
+            blocking(cx, move |cx| {
+                let a = Args::new("history.match", &v);
+                let filter = Filter::compile(&a.req_str("filter")?).map_err(|e| {
+                    CallError::usage(format!("filter: {e}")).with_hint(
+                        "a Rhai expression over `f`, e.g. f.status >= 500 && f.path.starts_with(\"/api/\")",
+                    )
+                })?;
+                let ids = a.strings("ids");
+                if ids.len() > MATCH_IDS {
+                    return Err(CallError::usage(format!("at most {MATCH_IDS} ids per call")));
+                }
+                let redact = !cx.exec || cx.s.reveal_never();
+                let pairs = (!cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+                let pairs = pairs.as_deref();
+                let bodies = filter.reads_bodies();
+                let (mut items, mut missing, mut errors, mut error) = (Vec::new(), 0usize, 0usize, None);
+                for raw in &ids {
+                    let id = Handle::id_of(raw, Kind::Exchange)
+                        .map_err(|e| CallError::usage(e.to_string()))?
+                        .id;
+                    let Ok(parts) = cx.d.traffic.exchange_parts(&id) else {
+                        missing += 1;
+                        continue;
+                    };
+                    let head = |h: &str| {
+                        let h = if redact { kage_view::redact_head(h) } else { h.to_owned() };
+                        super::tap::pairs(&mask_cow(&h, pairs))
+                    };
+                    let (req_headers, resp_headers) = (head(&parts.req_head), head(&parts.resp_head));
+                    let body = |side| {
+                        if !bodies {
+                            return Vec::new();
+                        }
+                        let data = cx
+                            .d
+                            .traffic
+                            .read_body(&id, side, true, 0, MATCH_BODY)
+                            .map(|b| b.data)
+                            .unwrap_or_default();
+                        match pairs {
+                            Some(p) if !p.is_empty() => crate::daemon::mask_bytes(&data, p),
+                            _ => data,
+                        }
+                    };
+                    let (req_body, resp_body) = (body(BodySide::Req), body(BodySide::Resp));
+                    let m = &parts.meta;
+                    let url = mask_cow(&m.url, pairs);
+                    let input = FilterInput {
+                        phase: "response",
+                        tag: &m.tag,
+                        origin: &m.origin,
+                        method: &m.method,
+                        url: &url,
+                        req_headers: &req_headers,
+                        req_body: &req_body,
+                        status: i64::from(m.status),
+                        resp_headers: &resp_headers,
+                        resp_body: &resp_body,
+                        ws: None,
+                    };
+                    match filter.matches(&input, Some(Instant::now() + MATCH_BUDGET)) {
+                        Ok(true) => items.push(id),
+                        Ok(false) => {}
+                        Err(e) => {
+                            errors += 1;
+                            error.get_or_insert_with(|| e.to_string());
+                        }
+                    }
+                }
+                Ok(json!({"items": items, "meta": {"checked": ids.len() - missing, "missing": missing, "errors": errors, "error": error}}))
             })
         },
     );

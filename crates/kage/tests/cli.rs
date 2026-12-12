@@ -26,6 +26,7 @@ fn kage(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_kage"))
         .current_dir(dir)
         .env("XDG_STATE_HOME", dir.join("state"))
+        .env("KAGE_CONFIG_DIR", dir.join("config"))
         .env_remove("KAGE_DATA")
         .args(args)
         .output()

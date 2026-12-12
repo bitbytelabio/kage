@@ -523,8 +523,8 @@ impl Desktop {
             .into(),
         );
         let reason = match op {
-            HealthOp::Restart => "restart from Kage Desktop",
-            HealthOp::Stop => "stop from Kage Desktop",
+            HealthOp::Restart => "restart from Kage Proxy",
+            HealthOp::Stop => "stop from Kage Proxy",
         };
         let dir = data.clone();
         let ops = self.ops.clone();

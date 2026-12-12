@@ -34,6 +34,8 @@ pub(crate) struct Owner {
     pub scope_all: bool,
     /// Host names (exact or `*.suffix`, lower case); empty: any.
     pub hosts: Vec<String>,
+    /// Host names never held (same patterns); wins over `hosts`.
+    pub skip_hosts: Vec<String>,
     /// Upper-case methods; empty: any.
     pub methods: Vec<String>,
     /// Matched against the whole URL.
@@ -52,11 +54,8 @@ impl Owner {
     }
 
     fn host_ok(&self, host: &str) -> bool {
-        self.hosts.is_empty()
-            || self.hosts.iter().any(|h| match h.strip_prefix("*.") {
-                Some(suffix) => host == suffix || host.ends_with(&format!(".{suffix}")),
-                None => host == h,
-            })
+        (self.hosts.is_empty() || self.hosts.iter().any(|h| host_matches(h, host)))
+            && !self.skip_hosts.iter().any(|h| host_matches(h, host))
     }
 
     /// Whether this owner holds the item (its source and scope already checked).
@@ -110,6 +109,19 @@ impl Owner {
         };
         f.matches(&input, Some(Instant::now() + FILTER_BUDGET))
             .unwrap_or(false)
+    }
+}
+
+/// `host` is `pattern` or, for `*.suffix`, the suffix or one of its subdomains.
+fn host_matches(pattern: &str, host: &str) -> bool {
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => {
+            host == suffix
+                || host
+                    .strip_suffix(suffix)
+                    .is_some_and(|rest| rest.ends_with('.'))
+        }
+        None => host == pattern,
     }
 }
 
@@ -238,6 +250,7 @@ fn item_row(i: &InterceptItem) -> Value {
         "url": i.url,
         "s": i.status,
         "len": i.body.len(),
+        "t": i.created_at.as_second(),
         "deadline": i.deadline_at,
     });
     if i.phase == InterceptPhase::Ws {
@@ -312,6 +325,11 @@ fn owner_of(cx: &Cx, a: &Args<'_>) -> Result<Owner, CallError> {
             .into_iter()
             .map(|h| h.to_ascii_lowercase())
             .collect(),
+        skip_hosts: a
+            .strings("skip_host")
+            .into_iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect(),
         methods: a
             .strings("methods")
             .into_iter()
@@ -339,6 +357,7 @@ fn owner_json(o: &Owner) -> Value {
         "timeout": o.timeout_secs,
         "scope": if o.scope_all { "all" } else { "in" },
         "host": o.hosts,
+        "skip_host": o.skip_hosts,
         "methods": o.methods,
         "url_regex": o.url_regex.as_ref().map(Regex::as_str),
         "filter": o.filter.as_ref().map(Filter::source),
@@ -349,7 +368,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("icpt.on", Effect::Mutates)
             .idempotent()
-            .doc("Starts holding this session's traffic (its agent tag) for review: only in-scope URLs unless scope=all. `sources` adds other tags (\"\" = untagged human traffic, a trailing * matches a prefix: profile-* = every browser profile). Narrow with host, methods, url_regex and a Rhai `filter` over `f` (f.method, f.host, f.path, f.query, f.url, f.req_headers, f.req_body, f.status, f.resp_headers, f.resp_body, f.phase, f.ws_text, f.ws_from_client…; e.g. `f.method == \"POST\" && f.path.starts_with(\"/api/\")`). Holds requests by default; responses=true and websocket=true (or phases) add responses and WebSocket messages. Held items emit `held` events and are forwarded unchanged after `timeout` seconds (0 = until released).")
+            .doc("Starts holding this session's traffic (its agent tag) for review: only in-scope URLs unless scope=all. `sources` adds other tags (\"\" = untagged human traffic, a trailing * matches a prefix: profile-* = every browser profile). Narrow with host, methods, url_regex and a Rhai `filter` over `f` (f.method, f.host, f.path, f.query, f.url, f.req_headers, f.req_body, f.status, f.resp_headers, f.resp_body, f.phase, f.ws_text, f.ws_from_client…; e.g. `f.method == \"POST\" && f.path.starts_with(\"/api/\")`); skip_host never holds those hosts. Holds requests by default; responses=true and websocket=true (or phases) add responses and WebSocket messages. Held items emit `held` events and are forwarded unchanged after `timeout` seconds (0 = until released).")
             .example("icpt.on(#{methods: [\"POST\"], filter: \"f.path.starts_with(\\\"/api/\\\")\", websocket: true})")
             .returns("map")
             .opts(&[
@@ -358,6 +377,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("websocket", "bool", "hold WebSocket messages too"),
                 ("phases", "array", "instead of the flags: any of request, response, ws"),
                 ("host", "array", "only these hosts (exact or *.suffix)"),
+                ("skip_host", "array", "never these hosts (exact or *.suffix); wins over host"),
                 ("methods", "array", "only these methods"),
                 ("url_regex", "string", "only URLs matching this regex"),
                 ("filter", "string", "only flows this Rhai expression (or fn filter(f)) returns true for"),
@@ -496,10 +516,29 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("Forwards a held item, optionally edited: method, url (requests), status (responses), headers (replaces all, [[name, value]]), body. A WebSocket message takes body (body_base64 for binary) only. Placeholders expand.")
             .arg("id", "string", "item id or handle")
             .returns("map")
-            .opts(&[("method", "string", ""), ("url", "string", ""), ("status", "int", ""), ("headers", "array", "[[name, value]] (replaces all)"), ("body", "string", ""), ("body_base64", "bool", "body is base64")]),
+            .opts(&[("method", "string", ""), ("url", "string", ""), ("status", "int", ""), ("headers", "array", "[[name, value]] (replaces all)"), ("body", "string", ""), ("body_base64", "bool", "body is base64"), ("intercept_response", "bool", "a held request: also hold its response for this session, even when responses are not held")]),
         |cx: Cx, v| async move {
             let a = Args::new("icpt.fwd", &v);
             let i = find(&cx, &a)?;
+            let hold_response = if a.bool("intercept_response")? {
+                if i.phase != InterceptPhase::Request {
+                    return Err(CallError::usage("intercept_response applies to held requests only"));
+                }
+                let timeout_secs = cx
+                    .d
+                    .icpt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cx.s.id)
+                    .map(|o| o.timeout_secs)
+                    .ok_or_else(|| CallError::usage("intercept is off for this session; icpt.on first"))?;
+                Some(Hold {
+                    timeout_secs,
+                    owners: BTreeSet::from([cx.s.id.clone()]),
+                })
+            } else {
+                None
+            };
             if i.phase == InterceptPhase::Ws && ["method", "url", "status", "headers"].iter().any(|k| a.get(k).is_some()) {
                 return Err(CallError::usage("a WebSocket message takes a body edit only"));
             }
@@ -602,8 +641,27 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             tokio::task::spawn_blocking(move || super::http::spend(&cx3, 1))
                 .await
                 .map_err(|e| CallError::runtime(e.to_string()))??;
-            cx.d.traffic.intercept().forward(i.id, edit).map_err(|e| CallError::usage(e.to_string()))?;
-            Ok(json!({"forwarded": i.id, "edited": edited}))
+            let ic = cx.d.traffic.intercept();
+            let intercept_response = hold_response.is_some();
+            match hold_response {
+                Some(hold) => ic.forward_and_hold_response(i.id, edit, hold),
+                None => ic.forward(i.id, edit),
+            }
+            .map_err(|e| CallError::usage(e.to_string()))?;
+            Ok(json!({"forwarded": i.id, "edited": edited, "intercept_response": intercept_response}))
+        },
+    );
+    r.register(
+        FnDesc::new("icpt.fwd_all", Effect::Sends)
+            .idempotent()
+            .doc("Forwards every held item unchanged (every session's), oldest first.")
+            .returns("map"),
+        |cx: Cx, _v| async move {
+            let n = cx.d.traffic.intercept().held_len();
+            if n > 0 {
+                super::http::spend_async(&cx, i64::try_from(n).unwrap_or(i64::MAX)).await?;
+            }
+            Ok(json!({"forwarded": cx.d.traffic.intercept().forward_all()}))
         },
     );
     r.register(
@@ -622,6 +680,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .map_err(|e| CallError::usage(e.to_string()))?;
             Ok(json!({"dropped": i.id}))
         },
+    );
+    r.register(
+        FnDesc::new("icpt.drop_all", Effect::Mutates)
+            .destructive()
+            .idempotent()
+            .doc("Drops every held item: requests get an empty 502, WebSocket messages are not delivered.")
+            .returns("map"),
+        |cx: Cx, _v| async move { Ok(json!({"dropped": cx.d.traffic.intercept().drop_all()})) },
     );
     r.register(
         FnDesc::new("icpt.sources", Effect::Reads)
@@ -693,5 +759,18 @@ mod tests {
         assert!(o.host_ok("api.test"));
         assert!(!o.host_ok("badexample.com"));
         assert!(Owner::default().host_ok("anything"));
+        let skip = Owner {
+            skip_hosts: vec!["*.google.com".into()],
+            ..Owner::default()
+        };
+        assert!(!skip.host_ok("www.google.com"));
+        assert!(!skip.host_ok("google.com"));
+        assert!(skip.host_ok("example.org"));
+        assert!(skip.host_ok("notgoogle.com"));
+        let both = Owner {
+            hosts: vec!["*.google.com".into()],
+            ..skip
+        };
+        assert!(!both.host_ok("a.google.com"), "skip_host wins over host");
     }
 }

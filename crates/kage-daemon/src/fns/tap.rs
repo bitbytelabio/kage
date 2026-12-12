@@ -66,7 +66,7 @@ fn tap_json(t: &Tap) -> Value {
     json!({"id": t.id, "name": t.name, "filter": t.filter.source(), "session": t.session, "per_minute": t.per_minute, "matched": t.matched, "suppressed": t.suppressed, "errors": t.errors, "created": t.created})
 }
 
-fn pairs(head: &str) -> Vec<(String, String)> {
+pub(crate) fn pairs(head: &str) -> Vec<(String, String)> {
     head.lines()
         .skip(1)
         .filter_map(|l| l.split_once(':'))

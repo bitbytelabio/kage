@@ -3,9 +3,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use kage_rpc::paths::{create_dir_0700, user_kage_dir, write_atomic_0600};
+use kage_rpc::paths::{create_dir_0700, user_config_dir, write_atomic_0600};
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
+
+use super::history::filter::FilterSettings;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) enum Preset {
@@ -89,6 +91,46 @@ pub(super) struct StartupChoice {
     pub enforce_scope: bool,
 }
 
+/// Intercept's rules, sent with `icpt.on`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct InterceptPrefs {
+    /// Held traffic sources; empty: the default browser profile and untagged traffic.
+    pub sources: Vec<String>,
+    pub requests: bool,
+    pub responses: bool,
+    pub websocket: bool,
+    pub in_scope_only: bool,
+    /// Only these hosts (exact or `*.suffix`); empty: any.
+    pub hosts: Vec<String>,
+    /// Never these hosts; wins over `hosts`.
+    pub skip_hosts: Vec<String>,
+    pub methods: Vec<String>,
+    pub url_regex: String,
+    /// A Rhai flow filter; empty: none.
+    pub filter: String,
+    /// Seconds until a held item is forwarded unchanged; `0` waits until released.
+    pub timeout_secs: u64,
+}
+
+impl Default for InterceptPrefs {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            requests: true,
+            responses: false,
+            websocket: false,
+            in_scope_only: false,
+            hosts: Vec::new(),
+            skip_hosts: Vec::new(),
+            methods: Vec::new(),
+            url_regex: String::new(),
+            filter: String::new(),
+            timeout_secs: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
@@ -107,6 +149,9 @@ pub(super) struct Preferences {
     pub startup: Option<StartupChoice>,
     /// The browser profile "Open browser" starts.
     pub default_browser: String,
+    pub intercept: InterceptPrefs,
+    /// Proxy's HTTP history filter settings.
+    pub history_filter: FilterSettings,
 }
 
 impl Default for Preferences {
@@ -125,6 +170,8 @@ impl Default for Preferences {
             recent: Vec::new(),
             startup: None,
             default_browser: super::browser::BROWSER_PROFILE.into(),
+            intercept: InterceptPrefs::default(),
+            history_filter: FilterSettings::default(),
         }
     }
 }
@@ -157,11 +204,11 @@ impl Preferences {
     }
 
     fn load(dir: &Path) -> io::Result<Self> {
-        let bytes = match fs::read(dir.join("preferences.json")) {
+        let text = match fs::read_to_string(dir.join(FILE)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             result => result?,
         };
-        let mut p: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let mut p: Self = toml::from_str(&text).map_err(io::Error::other)?;
         p.recent.retain(|r| r.path.is_absolute());
         if p.accent.as_deref().is_some_and(|v| hex(v).is_none())
             || !(0.2..=0.7).contains(&p.drawer_fraction)
@@ -181,15 +228,17 @@ impl Preferences {
 
     fn save(&self, dir: &Path) -> io::Result<()> {
         create_dir_0700(dir)?;
-        write_atomic_0600(
-            &dir.join("preferences.json"),
-            &serde_json::to_vec_pretty(self)?,
-        )
+        let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
+        write_atomic_0600(&dir.join(FILE), text.as_bytes())
     }
 }
 
+/// The preferences file in [`directory`].
+const FILE: &str = "desktop.toml";
+
+/// `~/.kage` (or `$KAGE_CONFIG_DIR`), shared with the daemon's `config.toml`.
 pub(super) fn directory() -> Option<PathBuf> {
-    user_kage_dir().map(|root| root.join("desktop"))
+    user_config_dir()
 }
 
 pub(super) type Receipt = (u64, Result<(), String>);
@@ -289,6 +338,9 @@ mod tests {
         let mut store = Store::load(Some(&dir));
         let (receipts, writer) = store.start(&Handle::current(), dir.clone());
         store.prefs.preset = Preset::Light;
+        store.prefs.remember(Path::new("/project"));
+        store.prefs.intercept.skip_hosts = vec!["*.google.com".into()];
+        store.prefs.history_filter.rhai = true;
         store.queue();
         store.prefs.drawer_fraction = 0.61;
         store.prefs.set_accent("#fedcba").unwrap();
@@ -300,7 +352,7 @@ mod tests {
         store.receipt(receipts.borrow().clone());
         assert_eq!(store.status, "Saved");
         assert_eq!(Preferences::load(&dir).unwrap(), store.prefs);
-        let path = dir.join("preferences.json");
+        let path = dir.join("desktop.toml");
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -336,8 +388,8 @@ mod tests {
     fn old_file_loads_with_defaults_and_drops_relative_recent() {
         let tmp = Fixture::new("prefs-old");
         fs::write(
-            tmp.0.join("preferences.json"),
-            r#"{"preset":"Light","recent":[{"path":"rel","opened_at":1},{"path":"/abs","opened_at":2}]}"#,
+            tmp.0.join(FILE),
+            "preset = \"Light\"\n\n[[recent]]\npath = \"rel\"\nopened_at = 1\n\n[[recent]]\npath = \"/abs\"\nopened_at = 2\n",
         )
         .unwrap();
         let p = Preferences::load(&tmp.0).unwrap();
@@ -345,7 +397,7 @@ mod tests {
         assert_eq!(p.startup, None);
         assert_eq!(p.recent.len(), 1);
         assert_eq!(p.recent[0].path, Path::new("/abs"));
-        fs::write(tmp.0.join("preferences.json"), r#"{"preset":"Dark"}"#).unwrap();
+        fs::write(tmp.0.join(FILE), "preset = \"Dark\"\n").unwrap();
         let p = Preferences::load(&tmp.0).unwrap();
         assert!(p.recent.is_empty());
         assert_eq!(p.startup, None);

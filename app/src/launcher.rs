@@ -695,13 +695,13 @@ impl Desktop {
             h_flex()
                 .gap_2()
                 .child(shell::dot(t.danger))
-                .child("kaged not found — install kaged next to Kage Desktop or set KAGED")
+                .child("kaged not found — install kaged next to Kage Proxy or set KAGED")
         };
         v_flex()
             .size_full()
             .p(px(15.))
             .child(self.header(
-                "Welcome to Kage Desktop. Choose a project directory or start a temporary project.",
+                "Welcome to Kage Proxy. Choose a project directory or start a temporary project.",
                 cx,
             ))
             .child(temporary)

@@ -1,4 +1,5 @@
-//! Repeater: edit a request, send it, read the response; numbered tabs.
+//! Repeater: edit a request, send it, read the response; numbered tabs. WebSocket tabs
+//! (`WS n`) send messages into a WebSocket (see `ws_repeater`).
 
 use gpui::{
     component::{
@@ -19,7 +20,9 @@ use super::{
     field, fill, httpx,
     message::{Message, MessageView, Part, raw_text},
     shared::{self, Handoff, ToolEvent},
+    websocket::WsHandoff,
     widgets,
+    ws_repeater::WsRepeater,
 };
 
 /// `http.send`.
@@ -35,6 +38,15 @@ struct Sent {
 
 struct Tab {
     name: String,
+    body: Body,
+}
+
+enum Body {
+    Http(HttpTab),
+    Ws(Entity<WsRepeater>),
+}
+
+struct HttpTab {
     target: Entity<InputState>,
     request: Entity<MessageView>,
     response: Entity<MessageView>,
@@ -74,8 +86,7 @@ impl RepeaterView {
     fn new_tab(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) -> usize {
         let input = field("https://host:443", window, cx);
         fill(&input, target.to_owned(), window, cx);
-        self.tabs.push(Tab {
-            name: self.next.to_string(),
+        let tab = HttpTab {
             target: input,
             request: cx.new(|cx| MessageView::new("Request", Part::Req, true, window, cx)),
             response: cx.new(|cx| MessageView::new("Response", Part::Resp, false, window, cx)),
@@ -85,11 +96,30 @@ impl RepeaterView {
             load: None,
             summary: None,
             error: None,
-        });
+        };
+        self.push_tab(self.next.to_string(), Body::Http(tab), cx)
+    }
+
+    /// A WebSocket tab for `h`'s socket.
+    fn new_ws_tab(&mut self, h: WsHandoff, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = cx.new(|cx| WsRepeater::new(h, window, cx));
+        self.push_tab(format!("WS {}", self.next), Body::Ws(ws), cx);
+    }
+
+    fn push_tab(&mut self, name: String, body: Body, cx: &mut Context<Self>) -> usize {
+        self.tabs.push(Tab { name, body });
         self.next += 1;
         self.active = self.tabs.len() - 1;
         cx.notify();
         self.active
+    }
+
+    /// HTTP tab `ix`'s request editor.
+    fn request_of(&self, ix: usize) -> Option<Entity<MessageView>> {
+        match self.tabs.get(ix).map(|t| &t.body) {
+            Some(Body::Http(tab)) => Some(tab.request.clone()),
+            _ => None,
+        }
     }
 
     /// A new tab from another tool.
@@ -97,24 +127,29 @@ impl RepeaterView {
         match handoff {
             Handoff::Text(text) => {
                 let ix = self.new_tab("", window, cx);
-                self.tabs[ix]
-                    .request
-                    .update(cx, |r, cx| r.set_text(&text, window, cx));
+                if let Some(request) = self.request_of(ix) {
+                    request.update(cx, |r, cx| r.set_text(&text, window, cx));
+                }
             }
             Handoff::Exchange { id, url } => {
                 let ix = self.new_tab(httpx::origin(&url), window, cx);
                 self.load_request(ix, id, window, cx);
             }
+            Handoff::WebSocket(h) => self.new_ws_tab(h, window, cx),
         }
     }
 
     /// Fills tab `ix`'s request with exchange `id`'s (credentials revealed: it is resent).
     fn load_request(&mut self, ix: usize, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get_mut(ix) else {
+        let Some(Tab {
+            name,
+            body: Body::Http(tab),
+        }) = self.tabs.get_mut(ix)
+        else {
             return;
         };
         let request = tab.request.clone();
-        let name = tab.name.clone();
+        let name = name.clone();
         request.update(cx, |r, cx| r.set_status(Some("Loading…".into()), cx));
         tab.load = Some(shared::request(
             window,
@@ -127,7 +162,7 @@ impl RepeaterView {
                     Ok(msg) => request.update(cx, |r, cx| r.set_text(&raw_text(&msg), window, cx)),
                     Err(e) => request.update(cx, |r, cx| r.set_status(Some(e), cx)),
                 }
-                if let Some(tab) = view.tab_mut(&name) {
+                if let Some(tab) = view.http_mut(&name) {
                     tab.load = None;
                 }
             },
@@ -135,8 +170,11 @@ impl RepeaterView {
     }
 
     /// Tabs are found by name in callbacks: closing a tab shifts the indexes.
-    fn tab_mut(&mut self, name: &str) -> Option<&mut Tab> {
-        self.tabs.iter_mut().find(|t| t.name == name)
+    fn http_mut(&mut self, name: &str) -> Option<&mut HttpTab> {
+        self.tabs.iter_mut().find_map(|t| match &mut t.body {
+            Body::Http(tab) if t.name == name => Some(tab),
+            _ => None,
+        })
     }
 
     fn close_tab(&mut self, cx: &mut Context<Self>) {
@@ -149,7 +187,11 @@ impl RepeaterView {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.active;
-        let Some(tab) = self.tabs.get_mut(ix) else {
+        let Some(Tab {
+            name,
+            body: Body::Http(tab),
+        }) = self.tabs.get_mut(ix)
+        else {
             return;
         };
         if tab.sending.is_some() {
@@ -164,7 +206,7 @@ impl RepeaterView {
         let text = tab.request.read(cx).text(cx);
         let raw = httpx::to_wire(&text);
         let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
-        let name = tab.name.clone();
+        let name = name.clone();
         tab.error = None;
         tab.summary = Some("Sending…".into());
         tab.sending = Some(shared::request(
@@ -174,7 +216,7 @@ impl RepeaterView {
             "http.send",
             json!({"raw": raw, "url": url, "timeout": 30}),
             move |view: &mut Self, result: Result<Sent, String>, window, cx| {
-                let Some(tab) = view.tab_mut(&name) else {
+                let Some(tab) = view.http_mut(&name) else {
                     return;
                 };
                 tab.sending = None;
@@ -203,7 +245,11 @@ impl RepeaterView {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
+        if let Some(Tab {
+            body: Body::Http(tab),
+            ..
+        }) = self.tabs.get_mut(self.active)
+        {
             tab.sending = None;
             tab.summary = Some("Cancelled".into());
             cx.notify();
@@ -213,7 +259,11 @@ impl RepeaterView {
     /// Shows the previous (`-1`) or next (`1`) exchange sent from this tab.
     fn navigate(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.active;
-        let Some(tab) = self.tabs.get_mut(ix) else {
+        let Some(Tab {
+            body: Body::Http(tab),
+            ..
+        }) = self.tabs.get_mut(ix)
+        else {
             return;
         };
         let Some(at) = tab
@@ -267,9 +317,11 @@ impl Render for RepeaterView {
                     .accessibility_label("New Repeater tab")
                     .on_click(cx.listener(|view, _, window, cx| {
                         let ix = view.new_tab("", window, cx);
-                        view.tabs[ix].request.update(cx, |r, cx| {
-                            r.set_text("GET / HTTP/1.1\nHost: \n\n", window, cx)
-                        });
+                        if let Some(request) = view.request_of(ix) {
+                            request.update(cx, |r, cx| {
+                                r.set_text("GET / HTTP/1.1\nHost: \n\n", window, cx)
+                            });
+                        }
                     })),
             )
             .when(!self.tabs.is_empty(), |el| {
@@ -283,12 +335,25 @@ impl Render for RepeaterView {
                         .on_click(cx.listener(|view, _, _, cx| view.close_tab(cx))),
                 )
             });
-        let Some(tab) = self.tabs.get(self.active) else {
-            return widgets::island(cx).child(strip).child(widgets::empty(
-                "No Repeater tabs",
-                "Send a request here from Proxy, Logger or Target (⌘R), or open a new tab with +.",
-                cx,
-            ));
+        let tab = match self.tabs.get(self.active).map(|t| &t.body) {
+            None => {
+                return widgets::island(cx).child(strip).child(widgets::empty(
+                    "No Repeater tabs",
+                    "Send a request here from Proxy, Logger or Target (⌘R), or open a new tab with +.",
+                    cx,
+                ));
+            }
+            Some(Body::Ws(ws)) => {
+                let target = ws.clone();
+                return widgets::island(cx)
+                    .key_context("KageRepeater")
+                    .on_action(move |_: &SendRequest, window, cx| {
+                        target.update(cx, |w, cx| w.send(window, cx))
+                    })
+                    .child(strip)
+                    .child(div().flex_1().min_h_0().child(ws.clone()));
+            }
+            Some(Body::Http(tab)) => tab,
         };
         let sending = tab.sending.is_some();
         let status = tab

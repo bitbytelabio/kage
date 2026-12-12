@@ -369,6 +369,7 @@ impl IntruderView {
 
     pub(super) fn open(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         match handoff {
+            Handoff::WebSocket(_) => {}
             Handoff::Text(text) => {
                 let ix = self.new_attack("", window, cx);
                 self.attacks[ix]

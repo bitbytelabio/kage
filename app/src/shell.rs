@@ -188,7 +188,7 @@ impl Desktop {
                     .text_center()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!(
-                        "Kage Desktop v{} — {name}",
+                        "Kage Proxy v{} — {name}",
                         env!("CARGO_PKG_VERSION")
                     )),
             );
@@ -216,7 +216,7 @@ impl Desktop {
                         .text_center()
                         .truncate()
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!("Kage Desktop v{}", env!("CARGO_PKG_VERSION"))),
+                        .child(format!("Kage Proxy v{}", env!("CARGO_PKG_VERSION"))),
                 )
                 .child(
                     h_flex()

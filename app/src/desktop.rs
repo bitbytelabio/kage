@@ -66,8 +66,12 @@ mod theme;
 mod tools;
 #[path = "traffic.rs"]
 mod traffic;
+#[path = "websocket.rs"]
+mod websocket;
 #[path = "widgets.rs"]
 mod widgets;
+#[path = "ws_repeater.rs"]
+mod ws_repeater;
 
 use std::{
     path::{Path, PathBuf},
@@ -112,7 +116,7 @@ use tools::Views;
 use traffic::Traffic;
 
 #[derive(Parser)]
-#[command(name = "Kage Desktop", version)]
+#[command(name = "Kage Proxy", version)]
 struct Args {
     /// Open an existing project directory instead of the project chooser.
     #[arg(long)]
@@ -437,8 +441,7 @@ impl Desktop {
         })
         .detach();
         let traffic = cx.new(|_| Traffic::default());
-        let (views, tool_events) =
-            Views::new(&traffic, store.prefs.default_browser.clone(), window, cx);
+        let (views, tool_events) = Views::new(&traffic, &store.prefs, window, cx);
         let scope_rule = field("Rule: host, *.suffix, CIDR or URL prefix", window, cx);
         cx.subscribe_in(&scope_rule, window, |app, _, e: &InputEvent, window, cx| {
             if matches!(e, InputEvent::PressEnter { .. }) {
@@ -626,6 +629,14 @@ impl Desktop {
                 self.store.prefs.default_browser = name.clone();
                 self.store.queue();
                 self.views.default_browser(name, cx);
+            }
+            ToolEvent::InterceptSettings(prefs) => {
+                self.store.prefs.intercept = prefs.clone();
+                self.store.queue();
+            }
+            ToolEvent::HistoryFilter(settings) => {
+                self.store.prefs.history_filter = settings.clone();
+                self.store.queue();
             }
         }
     }

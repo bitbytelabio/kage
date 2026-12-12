@@ -25,6 +25,8 @@ pub(crate) type TagMap = Arc<Mutex<HashMap<[u8; 16], String>>>;
 const SEEN_TTL: SignedDuration = SignedDuration::from_mins(10);
 /// Seen-source count above which stale entries are pruned on insert.
 const SEEN_PRUNE_AT: usize = 4096;
+/// How long a "hold this request's response" mark waits for its response.
+const WANT_RESPONSE_TTL: SignedDuration = SignedDuration::from_mins(10);
 /// Cap on a decompressed response body shown to the operator.
 const MAX_DECODED_BODY: usize = 16 << 20;
 
@@ -131,6 +133,8 @@ pub enum InterceptError {
     BadStatus,
     #[error("a WebSocket message takes a body edit only")]
     WsEdit,
+    #[error("only a held request can have its response held")]
+    NotRequest,
 }
 
 /// A validated [`InterceptEdit`].
@@ -343,6 +347,11 @@ struct Held {
     tx: oneshot::Sender<Decision>,
     /// Who holds it (filter-defined, e.g. sessions); empty: held by the source selection.
     owners: BTreeSet<String>,
+    /// The [`Flow::id`] it belongs to.
+    flow: [u8; 16],
+    /// Held on request ([`Intercept::forward_and_hold_response`]), not by the config: a config
+    /// change does not release it.
+    forced: bool,
 }
 
 struct State {
@@ -351,6 +360,8 @@ struct State {
     /// Counts [`Intercept::disown`] calls: a filter decision made before one is stale.
     disowns: u64,
     seen: HashMap<String, Timestamp>,
+    /// Flows whose response is held whatever the config says, and when that was asked.
+    want_response: HashMap<[u8; 16], (Hold, Timestamp)>,
 }
 
 /// Whether `sources` selects `tag`: an exact entry, or an entry ending in `*` whose prefix
@@ -435,6 +446,7 @@ impl Intercept {
                 held: BTreeMap::new(),
                 disowns: 0,
                 seen: HashMap::new(),
+                want_response: HashMap::new(),
             }),
             next_id: AtomicU64::new(1),
             tags,
@@ -459,7 +471,7 @@ impl Intercept {
         let release: Vec<u64> = st
             .held
             .iter()
-            .filter(|(_, h)| !st.selects(&h.item.tag, h.item.phase))
+            .filter(|(_, h)| !h.forced && !st.selects(&h.item.tag, h.item.phase))
             .map(|(id, _)| *id)
             .collect();
         for id in release {
@@ -541,12 +553,51 @@ impl Intercept {
         self.release(id, Decision::Drop)
     }
 
-    /// Forwards every held item unchanged.
-    pub fn forward_all(&self) {
+    /// Forwards held request `id` (applying `edit` when given) and holds its response per
+    /// `hold`, whether or not the config holds responses. An invalid edit or an item that is not
+    /// a request leaves it held.
+    pub fn forward_and_hold_response(
+        &self,
+        id: u64,
+        edit: Option<InterceptEdit>,
+        hold: Hold,
+    ) -> Result<(), InterceptError> {
+        let edit = edit.map(Edit::parse).transpose()?;
+        let h = {
+            let mut st = self.lock();
+            let h = st.held.get(&id).ok_or(InterceptError::NotFound)?;
+            if h.item.phase != InterceptPhase::Request {
+                return Err(InterceptError::NotRequest);
+            }
+            let flow = h.flow;
+            let now = Timestamp::now();
+            st.want_response
+                .retain(|_, (_, at)| now.duration_since(*at) < WANT_RESPONSE_TTL);
+            st.want_response.insert(flow, (hold, now));
+            st.held.remove(&id).ok_or(InterceptError::NotFound)?
+        };
+        // The client may be gone; its flow then needs no decision.
+        let _ = h.tx.send(Decision::Forward(edit));
+        Ok(())
+    }
+
+    /// Forwards every held item unchanged; how many.
+    pub fn forward_all(&self) -> usize {
+        self.release_all(|| Decision::Forward(None))
+    }
+
+    /// Drops every held item; how many.
+    pub fn drop_all(&self) -> usize {
+        self.release_all(|| Decision::Drop)
+    }
+
+    fn release_all(&self, d: impl Fn() -> Decision) -> usize {
         let held = std::mem::take(&mut self.lock().held);
+        let n = held.len();
         for h in held.into_values() {
-            let _ = h.tx.send(Decision::Forward(None));
+            let _ = h.tx.send(d());
         }
+        n
     }
 
     /// Removes `owner` from every held item; items it was the last owner of are forwarded
@@ -554,6 +605,9 @@ impl Intercept {
     pub fn disown(&self, owner: &str) {
         let mut st = self.lock();
         st.disowns = st.disowns.wrapping_add(1);
+        // A response asked for by `owner` alone is not held once it is gone.
+        st.want_response
+            .retain(|_, (h, _)| !(h.owners.remove(owner) && h.owners.is_empty()));
         let orphaned: Vec<u64> = st
             .held
             .iter_mut()
@@ -625,21 +679,25 @@ impl Intercept {
         }
     }
 
-    /// Queues `item` unless the config stopped selecting it or one of the owners the filter
-    /// named (at disown epoch `epoch`) may have been disowned since, and tells the hold hook.
+    /// Queues `item` unless the config stopped selecting it (unless `forced`) or one of the
+    /// owners the filter named (at disown epoch `epoch`) may have been disowned since, and tells
+    /// the hold hook.
+    #[allow(clippy::too_many_arguments)]
     fn park(
         &self,
         tag: &str,
         phase: InterceptPhase,
         epoch: u64,
         owners: BTreeSet<String>,
+        flow: [u8; 16],
+        forced: bool,
         item: Arc<InterceptItem>,
     ) -> Park {
         let (tx, rx) = oneshot::channel();
         let id = item.id;
         let mut st = self.lock();
         // The config may have changed while deciding.
-        if !st.selects(tag, phase) {
+        if !forced && !st.selects(tag, phase) {
             return Park::Unselected;
         }
         if !owners.is_empty() && st.disowns != epoch {
@@ -651,6 +709,8 @@ impl Intercept {
                 item: Arc::clone(&item),
                 tx,
                 owners,
+                flow,
+                forced,
             },
         );
         drop(st);
@@ -667,10 +727,13 @@ impl Intercept {
 
     /// Parks the item `build(id)` per `hold`, re-running `refilter` (at most
     /// [`MAX_REFILTER`] times) when owners were disowned meanwhile; `None`: forward unchanged.
+    #[allow(clippy::too_many_arguments)]
     fn park_filtered(
         &self,
         tag: &str,
         phase: InterceptPhase,
+        flow: [u8; 16],
+        forced: bool,
         mut epoch: u64,
         mut hold: Option<Hold>,
         mut build: impl FnMut(u64, u64) -> InterceptItem,
@@ -681,7 +744,7 @@ impl Intercept {
             let timeout_secs = h.timeout_secs.min(MAX_TIMEOUT_SECS);
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let item = Arc::new(build(id, timeout_secs));
-            match self.park(tag, phase, epoch, h.owners, item) {
+            match self.park(tag, phase, epoch, h.owners, flow, forced, item) {
                 Park::Held(id, rx) => return Some((id, rx, timeout_secs)),
                 Park::Unselected => return None,
                 Park::Stale(e) => {
@@ -713,10 +776,28 @@ impl Intercept {
         }
     }
 
+    /// The hold asked for `flow`'s response ([`Self::forward_and_hold_response`]) and the
+    /// current disown epoch; consumes the mark.
+    fn wanted_response(&self, flow: &[u8; 16]) -> Option<(Hold, u64)> {
+        let mut st = self.lock();
+        let (hold, _) = st.want_response.remove(flow)?;
+        Some((hold, st.disowns))
+    }
+
     async fn hold(&self, flow: &mut Flow, phase: InterceptPhase) -> Verdict {
         let tag = self.tag_of(flow);
-        let Some((default_timeout, epoch)) = self.selected(&tag, phase) else {
-            return Verdict::Forward;
+        let wanted = if phase == InterceptPhase::Response {
+            self.wanted_response(&flow.id)
+        } else {
+            None
+        };
+        let forced = wanted.is_some();
+        let (default_timeout, epoch) = match &wanted {
+            Some((h, epoch)) => (h.timeout_secs, *epoch),
+            None => match self.selected(&tag, phase) {
+                Some(selected) => selected,
+                None => return Verdict::Forward,
+            },
         };
         // Decoding and the filter (regexes, scripts, scope) may take a while: off the async
         // worker. Keep `Content-Encoding` intact on `flow` until `park_filtered` succeeds so any
@@ -730,15 +811,21 @@ impl Intercept {
                 flow,
                 ws: None,
             };
-            let hold = self.filtered(&ctx, default_timeout);
+            let hold = match wanted {
+                Some((h, _)) => Some(h),
+                None => self.filtered(&ctx, default_timeout),
+            };
             (encoded, hold)
         });
         let was_decoded = encoded.is_some();
+        let flow_id = flow.id;
         let parked = {
             let flow_ref: &Flow = flow;
             self.park_filtered(
                 &tag,
                 phase,
+                flow_id,
+                forced,
                 epoch,
                 hold,
                 |id, timeout_secs| {
@@ -750,6 +837,10 @@ impl Intercept {
                     item
                 },
                 || {
+                    // A forced hold whose owner went away is forwarded.
+                    if forced {
+                        return None;
+                    }
                     let ctx = HoldCtx {
                         tag: &tag,
                         phase,
@@ -806,6 +897,8 @@ impl Intercept {
             self.park_filtered(
                 &tag,
                 phase,
+                flow.id,
+                false,
                 epoch,
                 hold,
                 |id, timeout_secs| {

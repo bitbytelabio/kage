@@ -9,9 +9,11 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 
 use super::{
+    history::filter::FilterSettings,
     live::{self, Api},
-    preferences::Tool,
+    preferences::{InterceptPrefs, Tool},
     theme::Metrics,
+    websocket::WsHandoff,
 };
 
 pub(super) struct Shared {
@@ -29,8 +31,13 @@ impl Global for Shared {}
 /// What one tool hands another ("Send to …").
 #[derive(Clone, Debug)]
 pub(super) enum Handoff {
-    Exchange { id: String, url: String },
+    Exchange {
+        id: String,
+        url: String,
+    },
     Text(String),
+    /// A WebSocket (and one of its messages) for the Repeater.
+    WebSocket(WsHandoff),
 }
 
 pub(super) enum ToolEvent {
@@ -41,6 +48,10 @@ pub(super) enum ToolEvent {
     Error(String),
     /// The browser profile "Open browser" starts changed.
     DefaultBrowser(String),
+    /// Intercept's rules changed (persisted).
+    InterceptSettings(InterceptPrefs),
+    /// Proxy's HTTP history filter settings changed (persisted).
+    HistoryFilter(FilterSettings),
 }
 
 const OFFLINE: &str = "Not connected to kaged";

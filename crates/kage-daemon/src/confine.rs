@@ -2,8 +2,8 @@
 //! `issue.report --out`, intruder `file:` payloads, descriptor sets, wordlists) must be regular
 //! files inside the project directory, opened without following a final symlink and read
 //! bounded. Kage internals (the data dir's `_*` entries, `kage.toml`, `scope.toml`, `links.toml`
-//! and `scan/`, names compared ignoring case; the user kage dir and the user CA dir) are always
-//! refused. Files are written mode 0600.
+//! and `scan/`, names compared ignoring case; the user kage dir, the user config dir and the user
+//! CA dir) are always refused. Files are written mode 0600.
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -116,6 +116,7 @@ impl Bounds {
         let user_dirs = [
             kage_rpc::paths::user_kage_dir(),
             kage_rpc::paths::user_ca_dir(),
+            kage_rpc::paths::user_config_dir(),
         ];
         Self::new(
             &project_root(d),

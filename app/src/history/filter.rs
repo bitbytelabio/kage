@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use kage_scope::ScopeRules;
 use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 
 use super::super::live::Row;
 use super::super::traffic::{self, contains_ci};
@@ -86,7 +87,8 @@ pub(in crate::desktop) fn mime_class(ct: &str, url: &str) -> Mime {
 }
 
 /// The settings panel's state.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub(in crate::desktop) struct FilterSettings {
     pub in_scope: bool,
     /// Hide exchanges without a response (`s == 0`).
@@ -106,6 +108,8 @@ pub(in crate::desktop) struct FilterSettings {
     pub case: bool,
     /// Hide what the search text matches instead.
     pub negative: bool,
+    /// The search text is a Rhai filter kaged runs over each exchange.
+    pub rhai: bool,
 }
 
 impl Default for FilterSettings {
@@ -123,6 +127,7 @@ impl Default for FilterSettings {
             regex: false,
             case: false,
             negative: false,
+            rhai: false,
         }
     }
 }

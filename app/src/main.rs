@@ -2,7 +2,7 @@
 fn main() -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "Kage Desktop requires macOS",
+        "Kage Proxy requires macOS",
     ))
 }
 

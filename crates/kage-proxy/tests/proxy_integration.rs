@@ -2597,6 +2597,100 @@ async fn intercept_tag_survives_connect_and_untagged_is_other() {
 }
 
 #[tokio::test]
+async fn intercept_holds_the_response_of_one_request() {
+    let tmp = TempDir::new("intercept-hold-response");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = spawn_echo_origin(false).await;
+    let base = format!("http://{origin}");
+    let client = proxy_client(&tr);
+    let ic = Arc::clone(tr.intercept());
+    let hold = || kage_proxy::Hold {
+        timeout_secs: 0,
+        owners: BTreeSet::new(),
+    };
+
+    // Responses are not held, but A's is asked for; a config change keeps it held.
+    ic.set_config(intercept_cfg(&[""], false, 0));
+    let req = tokio::spawn(client.get(format!("{base}/a")).send());
+    let items = wait_held(&tr, 1).await;
+    ic.forward_and_hold_response(items[0].id, None, hold())
+        .expect("forward and hold");
+    let items = wait_held_response(&tr).await;
+    assert_eq!(items[0].url, format!("{base}/a"));
+    ic.set_config(intercept_cfg(&[""], false, 0));
+    assert_eq!(
+        ic.items().len(),
+        1,
+        "set_config must not release a forced hold"
+    );
+    ic.forward(items[0].id, None).expect("forward response");
+    assert_eq!(body_of(req).await, (200, "path=/a edit=".to_owned()));
+
+    // B is forwarded plainly: its response passes.
+    let req = tokio::spawn(client.get(format!("{base}/b")).send());
+    let items = wait_held(&tr, 1).await;
+    ic.forward(items[0].id, None).expect("forward");
+    assert_eq!(body_of(req).await, (200, "path=/b edit=".to_owned()));
+    assert!(ic.items().is_empty());
+
+    // Only a request can have its response held.
+    ic.set_config(intercept_cfg(&[""], true, 0));
+    let req = tokio::spawn(client.get(format!("{base}/c")).send());
+    let items = wait_held(&tr, 1).await;
+    ic.forward(items[0].id, None).expect("forward request");
+    let items = wait_held_response(&tr).await;
+    assert!(matches!(
+        ic.forward_and_hold_response(items[0].id, None, hold()),
+        Err(InterceptError::NotRequest)
+    ));
+    assert_eq!(ic.items().len(), 1, "a refused response stays held");
+    ic.forward(items[0].id, None).expect("forward response");
+    assert_eq!(body_of(req).await, (200, "path=/c edit=".to_owned()));
+
+    // A mark whose only owner is gone holds nothing.
+    ic.set_config(intercept_cfg(&[""], false, 0));
+    let req = tokio::spawn(client.get(format!("{base}/d")).send());
+    let items = wait_held(&tr, 1).await;
+    let owned = kage_proxy::Hold {
+        timeout_secs: 0,
+        owners: BTreeSet::from(["s1".to_owned()]),
+    };
+    ic.disown("s2");
+    ic.forward_and_hold_response(items[0].id, None, owned)
+        .expect("forward and hold");
+    ic.disown("s1");
+    assert_eq!(body_of(req).await, (200, "path=/d edit=".to_owned()));
+
+    ic.set_config(InterceptConfig::default());
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn intercept_drop_all_drops_every_item() {
+    let tmp = TempDir::new("intercept-drop-all");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = spawn_echo_origin(false).await;
+    let client = proxy_client(&tr);
+    let ic = Arc::clone(tr.intercept());
+
+    ic.set_config(intercept_cfg(&[""], false, 0));
+    let a = tokio::spawn(client.get(format!("http://{origin}/1")).send());
+    let b = tokio::spawn(client.get(format!("http://{origin}/2")).send());
+    wait_held(&tr, 2).await;
+    assert_eq!(ic.drop_all(), 2);
+    assert_eq!(body_of(a).await, (502, String::new()));
+    assert_eq!(body_of(b).await, (502, String::new()));
+    assert_eq!(ic.drop_all(), 0);
+
+    ic.set_config(InterceptConfig::default());
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
 async fn intercept_prefix_source_selects_every_profile() {
     let tmp = TempDir::new("intercept-prefix");
     let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
@@ -4342,6 +4436,9 @@ async fn ws_intercept_holds_edits_drops_and_injects() {
         .expect("forward echo");
     assert_eq!(ws_read_text(&mut ws).await, "to-server");
     assert!(tr.ws_send("nope", true, false, Vec::new()).is_err());
+    // Larger than a page preview: `stream_message` reads it whole (the client skips it).
+    tr.ws_send(&id, false, false, "x".repeat(10_240).into_bytes())
+        .expect("inject a long message");
 
     tr.ws_close(&id).expect("close");
     let closed = timeout(TEST_TIMEOUT, async {
@@ -4358,16 +4455,24 @@ async fn ws_intercept_holds_edits_drops_and_injects() {
 
     // Recorded: the edit and the injections, not the dropped message.
     let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
-    let payloads = loop {
+    let (payloads, long_seq) = loop {
         let msgs = tr.stream_messages(&id, 0, 50).expect("stream messages").0;
+        let long = msgs.iter().find(|m| m.size == 10_240).map(|m| m.seq);
         let p: Vec<String> = msgs.into_iter().map(|m| m.payload).collect();
-        if p.iter().any(|x| x == "to-server") && p.iter().filter(|x| *x == "to-server").count() >= 2
+        if (p.iter().filter(|x| *x == "to-server").count() >= 2 && long.is_some())
             || tokio::time::Instant::now() > deadline
         {
-            break p;
+            break (p, long);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    let long_seq = long_seq.expect("the long message is recorded");
+    let whole = tr
+        .stream_message(&id, long_seq)
+        .expect("read")
+        .expect("found");
+    assert_eq!(whole.payload.len(), 10_240);
+    assert!(tr.stream_message(&id, 9_999).expect("read").is_none());
     assert!(payloads.iter().any(|p| p == "HELLO"), "{payloads:?}");
     assert!(payloads.iter().any(|p| p == "to-client"), "{payloads:?}");
     assert!(

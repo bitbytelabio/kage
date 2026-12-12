@@ -196,6 +196,32 @@ fn live_rules_hooks_filters_taps_and_sequencer() {
             .cloned()
     });
 
+    // history.match runs a Rhai filter over recorded exchanges.
+    let id_of = |suffix: &str| {
+        eventually(10, || {
+            lines(&p.ok("t", &["ls"]))
+                .into_iter()
+                .find(|r| r["url"].as_str().is_some_and(|u| u.ends_with(suffix)))
+                .and_then(|r| r["id"].as_str().map(str::to_owned))
+        })
+    };
+    let (tapme, other) = (id_of("/tapme"), id_of("/other"));
+    let matched = p.json(
+        "t",
+        &[
+            "call",
+            "history.match",
+            &json!({"filter": r#"f.path == "/tapme""#, "ids": [tapme, other]}).to_string(),
+        ],
+    );
+    assert_eq!(matched["items"], json!([tapme]), "{matched}");
+    assert_eq!(matched["meta"]["checked"], 2, "{matched}");
+    let out = p.kage(
+        "t",
+        &["call", "history.match", r#"{"filter":"f.method ==","ids":[]}"#],
+    );
+    assert_eq!(out.status.code(), Some(2), "a bad filter is a usage error");
+
     // The intercept holds only what its Rhai filter selects.
     p.ok(
         "t",
@@ -228,6 +254,62 @@ fn live_rules_hooks_filters_taps_and_sequencer() {
     p.ok("t", &["icpt", "off"]);
     let out = p.kage("t", &["icpt", "on", "--filter", "f.method =="]);
     assert_eq!(out.status.code(), Some(2), "a bad filter is a usage error");
+
+    // skip_host never holds that host.
+    p.ok(
+        "t",
+        &[
+            "call",
+            "icpt.on",
+            r#"{"scope":"all","timeout":60,"skip_host":["127.0.0.1"]}"#,
+        ],
+    );
+    assert!(
+        fetch(&proxy, &tag, &app.url("/hold/2")).starts_with("hello"),
+        "a skipped host is not held"
+    );
+    p.ok("t", &["icpt", "off"]);
+
+    // Forward a request and hold its response, though responses are not held.
+    p.ok(
+        "t",
+        &[
+            "icpt",
+            "on",
+            "--scope",
+            "all",
+            "--timeout",
+            "60",
+            "--filter",
+            r#"f.path.starts_with("/hold")"#,
+        ],
+    );
+    let held_proxy = proxy.clone();
+    let held_tag = tag.clone();
+    let held_url = app.url("/hold/3");
+    let curl = std::thread::spawn(move || fetch(&held_proxy, &held_tag, &held_url));
+    let held = |phase: &'static str| {
+        eventually(15, || {
+            lines(&p.ok("t", &["icpt", "ls"])).into_iter().find(|r| {
+                r["phase"] == phase && r["url"].as_str().is_some_and(|u| u.ends_with("/hold/3"))
+            })
+        })
+    };
+    let request = held("request");
+    p.ok(
+        "t",
+        &[
+            "call",
+            "icpt.fwd",
+            &json!({"id": request["h"], "intercept_response": true}).to_string(),
+        ],
+    );
+    let response = held("response");
+    p.ok("t", &["icpt", "fwd", response["h"].as_str().unwrap()]);
+    assert!(curl.join().unwrap().starts_with("hello"));
+    let all = p.json("t", &["call", "icpt.fwd_all", "{}"]);
+    assert_eq!(all["forwarded"], 0, "{all}");
+    p.ok("t", &["icpt", "off"]);
 
     // Sequencer: replay /token and analyse the tokens.
     fetch(&proxy, &tag, &app.url("/token"));
@@ -1562,6 +1644,7 @@ fn hook_rpc_bridges_live_hooks_to_a_helper() {
         .arg(format!("unix://{}", sock.display()))
         .env("XDG_RUNTIME_DIR", p.root.join("run"))
         .env("XDG_STATE_HOME", p.root.join("state"))
+        .env("KAGE_CONFIG_DIR", p.root.join("config"))
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn kaged");

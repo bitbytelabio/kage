@@ -13,7 +13,7 @@ use super::{
     live::{Job, ScopeInfo},
     logger::LoggerView,
     organizer::OrganizerView,
-    preferences::Tool,
+    preferences::{Preferences, Tool},
     proxy::ProxyView,
     repeater::RepeaterView,
     sequencer::SequencerView,
@@ -50,15 +50,23 @@ fn listen<V: EventEmitter<ToolEvent>>(
 impl Views {
     pub(super) fn new(
         traffic: &Entity<Traffic>,
-        default_browser: String,
+        prefs: &Preferences,
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) -> (Self, Vec<Subscription>) {
         let views = Self {
             sitemap: cx.new(|cx| SiteMapView::new(traffic.clone(), window, cx)),
-            proxy: cx
-                .new(|cx| ProxyView::new(traffic.clone(), default_browser.clone(), window, cx)),
-            browser: cx.new(|cx| BrowserView::new(default_browser, window, cx)),
+            proxy: cx.new(|cx| {
+                ProxyView::new(
+                    traffic.clone(),
+                    prefs.default_browser.clone(),
+                    prefs.intercept.clone(),
+                    prefs.history_filter.clone(),
+                    window,
+                    cx,
+                )
+            }),
+            browser: cx.new(|cx| BrowserView::new(prefs.default_browser.clone(), window, cx)),
             intruder: cx.new(|cx| IntruderView::new(window, cx)),
             repeater: cx.new(|cx| RepeaterView::new(window, cx)),
             collaborator: cx.new(|cx| CollaboratorView::new(window, cx)),

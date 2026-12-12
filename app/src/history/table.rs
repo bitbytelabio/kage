@@ -1,7 +1,11 @@
 //! The HTTP history table over `Traffic` rows (Proxy, Logger, Target), with the standard
 //! "Send to" context menu.
 
-use std::rc::Rc;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    time::Duration,
+};
 
 use gpui::{
     component::{
@@ -22,9 +26,11 @@ use super::super::{
     live::Row,
     message::{MessageView, Part},
     preferences::Tool,
-    shared::{Handoff, ToolEvent},
+    shared::{self, Handoff, ToolEvent},
     traffic::{self, Traffic},
 };
+use serde::Deserialize;
+use serde_json::json;
 
 pub(in crate::desktop) type SendFn = Rc<dyn Fn(Tool, Handoff, &mut Window, &mut App)>;
 
@@ -333,6 +339,44 @@ impl TableDelegate for HistoryTable {
 
 pub(in crate::desktop) type Filter = Box<dyn Fn(&Row) -> bool>;
 
+/// Exchanges one `history.match` call checks.
+const RHAI_BATCH: usize = 200;
+/// Verdicts kept before those of rows no longer listed are dropped.
+const RHAI_VERDICTS: usize = 100_000;
+
+/// A Rhai filter kaged runs over exchanges (`history.match`); rows show once it said yes.
+struct RhaiFilter {
+    source: String,
+    verdicts: HashMap<String, bool>,
+    task: Option<Task<()>>,
+    /// The filter does not compile: checking stopped.
+    error: Option<String>,
+    /// Some rows failed to evaluate.
+    warning: Option<String>,
+}
+
+/// What the Rhai filter is doing, for the toolbar.
+pub(in crate::desktop) struct RhaiStatus {
+    pub busy: bool,
+    pub checked: usize,
+    pub error: Option<String>,
+    pub warning: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MatchReply {
+    items: Vec<String>,
+    #[serde(default)]
+    meta: MatchMeta,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct MatchMeta {
+    errors: usize,
+    error: Option<String>,
+}
+
 /// A history table over the `Traffic` rows a filter keeps, with Request and Response
 /// viewers below it. Keeps the selection (by exchange) while rows arrive.
 pub(in crate::desktop) struct HistoryPane {
@@ -342,6 +386,9 @@ pub(in crate::desktop) struct HistoryPane {
     request: Entity<MessageView>,
     response: Entity<MessageView>,
     filter: Filter,
+    rhai: Option<RhaiFilter>,
+    /// The plain filter changed: the next render asks about rows it now keeps.
+    pump_pending: bool,
     /// No recomputation while frozen (Logger with logging off).
     frozen: bool,
     selected: Option<String>,
@@ -364,7 +411,10 @@ impl HistoryPane {
             cx,
         );
         let subscriptions = vec![
-            cx.observe(&traffic, |pane, _, cx| pane.recompute(cx)),
+            cx.observe_in(&traffic, window, |pane, _, window, cx| {
+                pane.recompute(cx);
+                pane.pump(window, cx);
+            }),
             cx.subscribe_in(&table, window, |pane, _, event: &TableEvent, window, cx| {
                 if let TableEvent::SelectRow(ix) = event {
                     pane.select(*ix, window, cx);
@@ -378,6 +428,8 @@ impl HistoryPane {
             request: cx.new(|cx| MessageView::new("Request", Part::Req, false, window, cx)),
             response: cx.new(|cx| MessageView::new("Response", Part::Resp, false, window, cx)),
             filter: Box::new(|_| true),
+            rhai: None,
+            pump_pending: false,
             frozen: false,
             selected: None,
             send,
@@ -387,14 +439,145 @@ impl HistoryPane {
 
     pub(in crate::desktop) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filter = filter;
+        self.pump_pending = self.rhai.is_some();
         self.recompute(cx);
     }
 
-    pub(in crate::desktop) fn set_frozen(&mut self, frozen: bool, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn set_frozen(
+        &mut self,
+        frozen: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.frozen = frozen;
         if !frozen {
             self.recompute(cx);
+            self.pump(window, cx);
         }
+    }
+
+    /// Also shows only rows the Rhai filter `source` returns true for (`None` or blank: off).
+    pub(in crate::desktop) fn set_rhai(
+        &mut self,
+        source: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = source
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        // The same source again is a no-op, unless it failed: then it is a retry.
+        if source.as_deref() == self.rhai.as_ref().map(|r| r.source.as_str())
+            && self.rhai.as_ref().is_none_or(|r| r.error.is_none())
+        {
+            return;
+        }
+        self.rhai = source.map(|source| RhaiFilter {
+            source,
+            verdicts: HashMap::new(),
+            task: None,
+            error: None,
+            warning: None,
+        });
+        self.recompute(cx);
+        self.pump(window, cx);
+    }
+
+    pub(in crate::desktop) fn rhai_status(&self) -> Option<RhaiStatus> {
+        self.rhai.as_ref().map(|r| RhaiStatus {
+            busy: r.task.is_some(),
+            checked: r.verdicts.len(),
+            error: r.error.clone(),
+            warning: r.warning.clone(),
+        })
+    }
+
+    /// Asks kaged about the next unchecked rows (newest first) the plain filter keeps.
+    fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.frozen {
+            return;
+        }
+        let traffic = self.traffic.read(cx);
+        let Some(rhai) = self.rhai.as_mut() else {
+            return;
+        };
+        if rhai.task.is_some() || rhai.error.is_some() {
+            return;
+        }
+        if rhai.verdicts.len() > RHAI_VERDICTS {
+            let listed: HashSet<&str> = traffic.rows.iter().map(|r| r.id.as_str()).collect();
+            rhai.verdicts.retain(|id, _| listed.contains(id.as_str()));
+        }
+        let ids: Vec<String> = traffic
+            .rows
+            .iter()
+            .rev()
+            .filter(|r| !rhai.verdicts.contains_key(&r.id) && (self.filter)(r))
+            .take(RHAI_BATCH)
+            .map(|r| r.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let source = rhai.source.clone();
+        let args = json!({"filter": source, "ids": ids});
+        rhai.task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "history.match",
+            args,
+            move |pane: &mut Self, result: Result<MatchReply, String>, window, cx| {
+                let Some(rhai) = pane.rhai.as_mut().filter(|r| r.source == source) else {
+                    return;
+                };
+                rhai.task = None;
+                match result {
+                    Ok(reply) => {
+                        for id in ids {
+                            rhai.verdicts.insert(id, false);
+                        }
+                        for id in reply.items {
+                            rhai.verdicts.insert(id, true);
+                        }
+                        if reply.meta.errors > 0 {
+                            rhai.warning = Some(format!(
+                                "{} rows failed: {}",
+                                reply.meta.errors,
+                                reply.meta.error.unwrap_or_default()
+                            ));
+                        } else if rhai
+                            .warning
+                            .as_deref()
+                            .is_some_and(|w| w.starts_with("Rhai check failed"))
+                        {
+                            rhai.warning = None;
+                        }
+                        pane.recompute(cx);
+                        pane.pump(window, cx);
+                    }
+                    // Only a filter that does not compile stops checking; other failures
+                    // (connection changes) retry shortly.
+                    Err(e) if e.starts_with("filter:") => {
+                        rhai.error = Some(e);
+                        pane.recompute(cx);
+                    }
+                    Err(e) => {
+                        rhai.warning = Some(format!("Rhai check failed: {e}; retrying"));
+                        rhai.task = Some(cx.spawn_in(window, async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_secs(2)).await;
+                            let _ = this.update_in(cx, |pane, window, cx| {
+                                if let Some(r) = pane.rhai.as_mut() {
+                                    r.task = None;
+                                }
+                                pane.pump(window, cx);
+                            });
+                        }));
+                    }
+                }
+            },
+        ));
+        cx.notify();
     }
 
     pub(in crate::desktop) fn count(&self, cx: &App) -> usize {
@@ -406,10 +589,11 @@ impl HistoryPane {
             return;
         }
         let traffic = self.traffic.read(cx);
+        let verdicts = self.rhai.as_ref().map(|r| &r.verdicts);
         let ns: Vec<u64> = traffic
             .rows
             .iter()
-            .filter(|r| (self.filter)(r))
+            .filter(|r| (self.filter)(r) && verdicts.is_none_or(|v| v.get(&r.id) == Some(&true)))
             .map(|r| r.n)
             .collect();
         let selected = self
@@ -458,7 +642,14 @@ impl HistoryPane {
         self.table.update(cx, |t, cx| t.clear_selection(cx));
         self.request.update(cx, |v, cx| v.load(None, window, cx));
         self.response.update(cx, |v, cx| v.load(None, window, cx));
+        if let Some(rhai) = &mut self.rhai {
+            rhai.verdicts.clear();
+            rhai.task = None;
+            rhai.error = None;
+            rhai.warning = None;
+        }
         self.recompute(cx);
+        self.pump(window, cx);
     }
 
     fn send_selected(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
@@ -470,6 +661,9 @@ impl HistoryPane {
 
 impl Render for HistoryPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.pump_pending) {
+            self.pump(window, cx);
+        }
         let height = window.viewport_size().height;
         let width = window.viewport_size().width;
         v_flex()

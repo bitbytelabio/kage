@@ -1,4 +1,4 @@
-//! Daemon settings (proxy listener, OAST server, fumi, browser engine…): `<user kage dir>/kage.toml`
+//! Daemon settings (proxy listener, OAST server, fumi, browser engine…): `~/.kage/config.toml`
 //! shared by every project, overridden per key by `<data>/kage.toml`. Environment variables
 //! override both; secrets (tokens, API keys) live in the vault.
 
@@ -258,7 +258,7 @@ impl Config {
 /// Which settings file an edit goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Layer {
-    /// `<user kage dir>/kage.toml`, read by every project's daemon.
+    /// `~/.kage/config.toml`, read by every project's daemon.
     Global,
     /// `<data>/kage.toml`, overriding the global layer per key.
     Project,
@@ -292,7 +292,7 @@ struct Layers {
     merged: Config,
 }
 
-/// `<data>/kage.toml` over `<user kage dir>/kage.toml`: a project key replaces the global one
+/// `<data>/kage.toml` over `~/.kage/config.toml`: a project key replaces the global one
 /// (lists whole; `[pools]` merge by name). Each file holds only the keys set in its layer.
 pub(crate) struct ConfigFile {
     project_path: PathBuf,
@@ -642,7 +642,7 @@ impl ConfigFile {
         match layer {
             Layer::Global => {
                 let path = self.global_path.as_deref().ok_or_else(|| {
-                    CallError::runtime("no per-user kage directory (set HOME or XDG_STATE_HOME)")
+                    CallError::runtime("no per-user config directory (set HOME or KAGE_CONFIG_DIR)")
                 })?;
                 if let Some(dir) = path.parent() {
                     kage_rpc::paths::create_dir_0700(dir).map_err(|e| {

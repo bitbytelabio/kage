@@ -113,6 +113,17 @@ pub fn user_kage_dir() -> Option<PathBuf> {
     }
 }
 
+/// The per-user settings directory: `$KAGE_CONFIG_DIR` when set and absolute, else `~/.kage`.
+/// Settings files only (`config.toml`, `desktop.toml`): the CA ([`user_ca_dir`]) and the daemon
+/// index ([`user_index_dir`]) stay under [`user_kage_dir`].
+pub fn user_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("KAGE_CONFIG_DIR").filter(|d| Path::new(d).is_absolute()) {
+        return Some(PathBuf::from(dir));
+    }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(PathBuf::from(home).join(".kage"))
+}
+
 /// What a running `kaged` publishes in `kaged.json` (and the per-user index).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {

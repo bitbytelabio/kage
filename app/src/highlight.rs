@@ -1,7 +1,9 @@
 //! Syntax highlighting for the editors. HTTP heads, JSON and form bodies, payload markers
 //! and Rhai use a hand lexer (no grammar exists for HTTP or Rhai); the Rhai one follows the
 //! token rules of `rhai.sublime-syntax` (thirstydevil/rhai-syntax). Other HTTP bodies (HTML
-//! with its scripts and styles, XML, JavaScript, CSS, YAML, …) go through syntect.
+//! with its scripts and styles, XML, JavaScript, CSS, YAML, …) go through syntect when they are
+//! at most 32 KiB with no line over 2 KiB; larger or minified ones stay plain under a colored
+//! head.
 
 use std::{
     cell::RefCell,
@@ -29,8 +31,11 @@ pub(super) type Span = (Range<usize>, &'static str);
 
 /// Text past this many bytes stays plain.
 const MAX_LEX: usize = 512 * 1024;
-/// Body bytes given to syntect, a regex engine run on the UI thread at each edit.
-const SYNTECT_MAX: usize = 128 * 1024;
+/// Bodies larger than this skip syntect, a regex engine run on the UI thread at each edit.
+const SYNTAX_BODY_MAX: usize = 32 * 1024;
+/// A body with a line longer than this (minified script or style) skips syntect too: its cost
+/// grows with line length.
+const LONG_LINE: usize = 2 * 1024;
 /// Bodies kept parsed, so typing in a head or switching messages skips syntect.
 const PARSED_CACHE: usize = 8;
 
@@ -405,15 +410,9 @@ fn json(text: &str, base: usize, out: &mut Vec<Span>) {
 
 /// `text` (a body at `base`) through syntect's grammar for the extension `token`.
 fn syntax(token: &'static str, text: &str, base: usize, out: &mut Vec<Span>) {
-    let text = if text.len() > SYNTECT_MAX {
-        let mut end = SYNTECT_MAX;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &text[..text[..end].rfind('\n').map_or(0, |i| i + 1)]
-    } else {
-        text
-    };
+    if text.len() > SYNTAX_BODY_MAX || text.split('\n').any(|l| l.len() > LONG_LINE) {
+        return;
+    }
     let mut hasher = DefaultHasher::new();
     (token, text).hash(&mut hasher);
     let key = hasher.finish();
@@ -918,7 +917,8 @@ impl InputHighlighter for Lexed {
         _: &mut Window,
         _: &mut Context<EditorState>,
     ) {
-        self.spans = lex(self.lang, &text.to_string());
+        let end = text.floor_char_boundary(text.len().min(MAX_LEX));
+        self.spans = lex(self.lang, &text.slice(..end).to_string());
     }
 
     fn styles(
@@ -1047,6 +1047,22 @@ mod tests {
         // Sniffed without a Content-Type.
         let sniffed = "HTTP/1.1 200 OK\n\n<?xml version=\"1.0\"?><a b=\"c\"/>";
         assert_has(sniffed, &lex(Lang::Http, sniffed), &[("a", "tag")]);
+    }
+
+    #[test]
+    fn large_or_minified_script_bodies_highlight_head_only() {
+        let head = "HTTP/1.1 200 OK\nContent-Type: application/javascript\n\n";
+        for body in ["var a = 1;\n".repeat(4000), "var a=1;".repeat(400)] {
+            let text = format!("{head}{body}");
+            let spans = lex(Lang::Http, &text);
+            assert_sorted(&text, &spans);
+            assert!(
+                spans.iter().all(|(r, _)| r.end <= head.len()),
+                "body of {} bytes was highlighted",
+                body.len()
+            );
+            assert_has(&text, &spans, &[("Content-Type", "attribute")]);
+        }
     }
 
     #[test]
