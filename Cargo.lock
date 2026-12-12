@@ -5250,7 +5250,7 @@ dependencies = [
  "memchr",
  "nix 0.32.0",
  "p12-keystore",
- "pem 3.0.6",
+ "pem",
  "rcgen",
  "regex",
  "rmpv",
@@ -5325,7 +5325,7 @@ dependencies = [
  "kage-scope",
  "loona-hpack",
  "nix 0.32.0",
- "pem 3.0.6",
+ "pem",
  "percent-encoding",
  "quinn",
  "quinn-proto",
@@ -5379,7 +5379,7 @@ dependencies = [
  "md-5 0.11.0",
  "md4",
  "nix 0.32.0",
- "pem 3.0.6",
+ "pem",
  "regex",
  "rhai",
  "ripemd",
@@ -5493,7 +5493,7 @@ dependencies = [
  "kage-wire",
  "netstack-smoltcp",
  "nix 0.32.0",
- "pem 3.0.6",
+ "pem",
  "percent-encoding",
  "rcgen",
  "regex",
@@ -7448,16 +7448,6 @@ dependencies = [
 
 [[package]]
 name = "pem"
-version = "3.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
-dependencies = [
- "base64 0.22.1",
- "serde_core",
-]
-
-[[package]]
-name = "pem"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
@@ -8378,7 +8368,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83cc7c8e8367375810f3aaec74e67c1eeecbd2a32efabeaaa7fd210dc61f0ceb"
 dependencies = [
  "aws-lc-rs",
- "pem 4.0.0",
+ "pem",
  "rustls-pki-types",
  "time",
  "x509-parser",
