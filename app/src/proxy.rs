@@ -1,15 +1,16 @@
 //! Proxy: Intercept, HTTP history, WebSockets history, Match and replace.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable, IconName, Selectable, Sizable,
+        ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         h_flex, h_resizable,
         input::{Editor, EditorState, InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
         resizable_panel,
         table::{TableEvent, TableState},
         v_flex, v_resizable,
@@ -84,6 +85,59 @@ struct HeldList {
 struct HeldMeta {
     #[serde(default)]
     settings: Option<Value>,
+}
+
+/// A `browser.ls` row; Intercept needs only the name and state.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct ProfileRow {
+    name: String,
+    state: String,
+}
+
+/// The `icpt.on` source covering every browser profile (agent-driven ones too).
+const ALL_PROFILES: &str = "profile-*";
+
+/// The traffic tag of browser profile `name` (`browser.new` tags it this way).
+fn profile_tag(name: &str) -> String {
+    format!("profile-{name}")
+}
+
+/// Intercept's default sources: the default browser profile and untagged traffic.
+fn default_sources(default_browser: &str) -> BTreeSet<String> {
+    BTreeSet::from([String::new(), profile_tag(default_browser)])
+}
+
+/// Checks or unchecks `tag`; never leaves the set empty. "All profiles" and single
+/// profiles exclude each other.
+fn toggle_source(set: &mut BTreeSet<String>, tag: &str) {
+    if set.contains(tag) {
+        if set.len() > 1 {
+            set.remove(tag);
+        }
+        return;
+    }
+    if tag == ALL_PROFILES {
+        set.retain(|t| !t.starts_with("profile-"));
+    } else if tag.starts_with("profile-") {
+        set.remove(ALL_PROFILES);
+    }
+    set.insert(tag.to_owned());
+}
+
+/// The Hold button text, e.g. `Hold: desktop, untagged`.
+fn sources_label(set: &BTreeSet<String>) -> String {
+    let mut parts: Vec<&str> = if set.contains(ALL_PROFILES) {
+        vec!["All profiles"]
+    } else {
+        set.iter()
+            .filter_map(|t| t.strip_prefix("profile-"))
+            .collect()
+    };
+    if set.contains("") {
+        parts.push("untagged");
+    }
+    format!("Hold: {}", parts.join(", "))
 }
 
 /// `icpt.get`.
@@ -223,6 +277,13 @@ pub(super) struct ProxyView {
     held_load: Option<Task<()>>,
     icpt_error: Option<String>,
     icpt_debounce: Debounce,
+    /// The `icpt.on` sources Intercept holds (tags, `profile-*`, `""` for untagged).
+    icpt_sources: BTreeSet<String>,
+    default_browser: String,
+    /// The Hold menu's profiles.
+    profiles: Vec<ProfileRow>,
+    profiles_task: Option<Task<()>>,
+    profiles_debounce: Debounce,
     // WebSockets
     sockets: HashMap<String, Socket>,
     ws_rows: Vec<String>,
@@ -251,6 +312,7 @@ impl EventEmitter<ToolEvent> for ProxyView {}
 impl ProxyView {
     pub(super) fn new(
         traffic: Entity<Traffic>,
+        default_browser: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -398,6 +460,11 @@ impl ProxyView {
             held_load: None,
             icpt_error: None,
             icpt_debounce: Debounce::default(),
+            icpt_sources: default_sources(&default_browser),
+            default_browser,
+            profiles: Vec::new(),
+            profiles_task: None,
+            profiles_debounce: Debounce::default(),
             sockets: HashMap::new(),
             ws_rows: Vec::new(),
             ws_table,
@@ -470,6 +537,7 @@ impl ProxyView {
 
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_held(window, cx);
+        self.refresh_profiles(window, cx);
         self.refresh_sockets(window, cx);
         self.refresh_rules(window, cx);
     }
@@ -489,6 +557,10 @@ impl ProxyView {
         self.held_load = None;
         self.icpt_error = None;
         self.icpt_debounce.cancel();
+        self.icpt_sources = default_sources(&self.default_browser);
+        self.profiles.clear();
+        self.profiles_task = None;
+        self.profiles_debounce.cancel();
         self.held_editor
             .update(cx, |e, cx| e.set_text("", window, cx));
         self.update_held_table(cx);
@@ -533,6 +605,16 @@ impl ProxyView {
                             view.responses = s["phases"]
                                 .as_array()
                                 .is_some_and(|p| p.iter().any(|x| x == "response"));
+                            // What the daemon holds wins, e.g. after an app restart.
+                            let sources: BTreeSet<String> = s["sources"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|t| t.as_str().map(str::to_owned))
+                                .collect();
+                            if !sources.is_empty() {
+                                view.icpt_sources = sources;
+                            }
                         }
                         view.held = list.items;
                         view.update_held_table(cx);
@@ -552,6 +634,47 @@ impl ProxyView {
                 }
             },
         ));
+    }
+
+    /// The daemon started, stopped, created or removed a browser profile.
+    pub(super) fn profiles_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.profiles_debounce
+            .schedule(window, cx, 200, |view: &mut Self, window, cx| {
+                view.refresh_profiles(window, cx)
+            });
+    }
+
+    fn refresh_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A failure keeps the old list; the Browser tool reports `browser.ls` errors.
+        self.profiles_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "browser.ls",
+            json!({}),
+            |view: &mut Self, result: Result<Items<ProfileRow>, String>, _, cx| {
+                view.profiles_task = None;
+                if let Ok(list) = result {
+                    view.profiles = list.items;
+                    cx.notify();
+                }
+            },
+        ));
+    }
+
+    /// Moves the "· default" marker; the current selection stays.
+    pub(super) fn set_default_browser(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.default_browser = name.to_owned();
+        cx.notify();
+    }
+
+    /// Checks or unchecks a Hold source; re-applies it at once while intercept is on.
+    fn set_source(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+        toggle_source(&mut self.icpt_sources, tag);
+        if self.intercept_on {
+            self.toggle_intercept(true, window, cx);
+        }
+        cx.notify();
     }
 
     fn update_held_table(&mut self, cx: &mut Context<Self>) {
@@ -626,9 +749,10 @@ impl ProxyView {
 
     fn toggle_intercept(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (f, args) = if on {
+            self.refresh_profiles(window, cx);
             (
                 "icpt.on",
-                json!({"sources": ["", "profile-*"], "responses": self.responses, "websocket": false, "timeout": 0, "scope": "all"}),
+                json!({"sources": self.icpt_sources, "responses": self.responses, "websocket": false, "timeout": 0, "scope": "all"}),
             )
         } else {
             ("icpt.off", json!({}))
@@ -699,6 +823,80 @@ impl ProxyView {
         cx.notify();
     }
 
+    /// The Hold dropdown: which traffic sources Intercept holds.
+    fn sources_menu(&self, busy: bool, cx: &Context<Self>) -> impl IntoElement {
+        let selected = &self.icpt_sources;
+        let all = selected.contains(ALL_PROFILES);
+        // (label, tag, checked); running profiles first, then `browser.ls` order.
+        let mut running: Vec<&ProfileRow> = self.profiles.iter().collect();
+        running.sort_by_key(|p| p.state != "running");
+        let mut profiles: Vec<(String, String, bool)> = running
+            .into_iter()
+            .map(|p| {
+                let mut label = p.name.clone();
+                if p.state == "running" {
+                    label.push_str(" · running");
+                }
+                if p.name == self.default_browser {
+                    label.push_str(" · default");
+                }
+                let tag = profile_tag(&p.name);
+                let checked = all || selected.contains(&tag);
+                (label, tag, checked)
+            })
+            .collect();
+        // Selected profiles the daemon no longer lists, so they can still be unchecked.
+        profiles.extend(
+            selected
+                .iter()
+                .filter(|t| t.as_str() != ALL_PROFILES)
+                .filter_map(|t| t.strip_prefix("profile-").map(|name| (t, name)))
+                .filter(|(_, name)| self.profiles.iter().all(|p| p.name != *name))
+                .map(|(t, name)| (format!("{name} · not found"), t.clone(), true)),
+        );
+        let untagged = selected.contains("");
+        let view = cx.weak_entity();
+        let item = move |label: SharedString, tag: String, checked: bool| {
+            let view = view.clone();
+            PopupMenuItem::new(label)
+                .checked(checked)
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |v, cx| v.set_source(&tag, window, cx));
+                })
+        };
+        widgets::button("intercept-sources", sources_label(selected), cx)
+            .ghost()
+            .bg(widgets::metrics(cx).input_bg)
+            .border_1()
+            .border_color(cx.theme().input)
+            .child(Icon::new(IconName::ChevronDown).xsmall())
+            .tooltip("Traffic sources Intercept holds")
+            .disabled(busy)
+            .dropdown_menu(move |mut menu, _, _| {
+                if profiles.len() + 2 > 16 {
+                    menu = menu.scrollable(true).max_h(px(360.));
+                }
+                menu = menu
+                    .item(item(
+                        "All browser profiles (agents too)".into(),
+                        ALL_PROFILES.to_owned(),
+                        all,
+                    ))
+                    .separator();
+                if profiles.is_empty() {
+                    menu = menu.item(PopupMenuItem::new("No browser profiles yet").disabled(true));
+                }
+                for (label, tag, checked) in &profiles {
+                    menu = menu.item(item(label.clone().into(), tag.clone(), *checked));
+                }
+                menu.separator().item(item(
+                    "Untagged traffic (curl, other browsers)".into(),
+                    String::new(),
+                    untagged,
+                ))
+            })
+    }
+
     fn intercept(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let busy = self.icpt_task.is_some();
@@ -724,6 +922,7 @@ impl ProxyView {
                             view.toggle_intercept(!on, window, cx)
                         })),
                     )
+                    .child(self.sources_menu(busy, cx))
                     .child(
                         Checkbox::new("intercept-responses")
                             .label("Intercept responses")
@@ -769,7 +968,7 @@ impl ProxyView {
                                         if on {
                                             "Requests sent through the proxy wait here until you forward or drop them."
                                         } else {
-                                            "Turn intercept on to hold browser traffic for review before it is sent."
+                                            "Turn intercept on to hold traffic of the sources chosen in Hold for review before it is sent."
                                         },
                                         cx,
                                     )
@@ -1457,5 +1656,21 @@ mod tests {
             strip_fences("<<<kage:untrusted req 1>>>\nGET /\n<<<end>>>"),
             "GET /"
         );
+    }
+
+    #[test]
+    fn intercept_sources_toggle() {
+        let set =
+            |tags: &[&str]| -> BTreeSet<String> { tags.iter().map(|t| t.to_string()).collect() };
+        let mut s = default_sources("desktop");
+        assert_eq!(sources_label(&s), "Hold: desktop, untagged");
+        toggle_source(&mut s, ALL_PROFILES);
+        assert_eq!(s, set(&["", "profile-*"]));
+        assert_eq!(sources_label(&s), "Hold: All profiles, untagged");
+        toggle_source(&mut s, "profile-a");
+        assert_eq!(s, set(&["", "profile-a"]));
+        toggle_source(&mut s, "");
+        toggle_source(&mut s, "profile-a");
+        assert_eq!(s, set(&["profile-a"]));
     }
 }

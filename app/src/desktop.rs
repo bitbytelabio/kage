@@ -588,6 +588,7 @@ impl Desktop {
             ToolEvent::DefaultBrowser(name) => {
                 self.store.prefs.default_browser = name.clone();
                 self.store.queue();
+                self.views.default_browser(name, cx);
             }
         }
     }

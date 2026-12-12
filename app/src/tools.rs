@@ -56,7 +56,8 @@ impl Views {
     ) -> (Self, Vec<Subscription>) {
         let views = Self {
             sitemap: cx.new(|cx| SiteMapView::new(traffic.clone(), window, cx)),
-            proxy: cx.new(|cx| ProxyView::new(traffic.clone(), window, cx)),
+            proxy: cx
+                .new(|cx| ProxyView::new(traffic.clone(), default_browser.clone(), window, cx)),
             browser: cx.new(|cx| BrowserView::new(default_browser, window, cx)),
             intruder: cx.new(|cx| IntruderView::new(window, cx)),
             repeater: cx.new(|cx| RepeaterView::new(window, cx)),
@@ -133,6 +134,12 @@ impl Views {
         self.browser.update(cx, |v, cx| v.open_default(window, cx));
     }
 
+    /// The default browser profile changed (Intercept's Hold menu marks it).
+    pub(super) fn default_browser(&self, name: &str, cx: &mut App) {
+        self.proxy
+            .update(cx, |v, cx| v.set_default_browser(name, cx));
+    }
+
     /// The project scope changed (Proxy's in-scope history filter).
     pub(super) fn scope(&self, scope: &ScopeInfo, cx: &mut App) {
         self.proxy.update(cx, |v, cx| v.set_scope(scope, cx));
@@ -145,7 +152,11 @@ impl Views {
                 .proxy
                 .update(cx, |v, cx| v.intercept_changed(window, cx)),
             "oast" => self.collaborator.update(cx, |v, cx| v.changed(window, cx)),
-            "browser" => self.browser.update(cx, |v, cx| v.changed(window, cx)),
+            "browser" => {
+                self.browser.update(cx, |v, cx| v.changed(window, cx));
+                self.proxy
+                    .update(cx, |v, cx| v.profiles_changed(window, cx));
+            }
             _ => (),
         }
     }
