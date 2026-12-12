@@ -172,6 +172,7 @@ pub(crate) fn structured_view(
     data: &[u8],
     complete: bool,
     schema: Option<(&DescriptorPool, &str)>,
+    encoding: Option<&str>,
 ) -> Option<(&'static str, String)> {
     let mime = ct
         .split(';')
@@ -185,7 +186,8 @@ pub(crate) fn structured_view(
         } else {
             data.to_vec()
         };
-        let (msgs, trailers) = kage_api::grpc::frame::decode_frames_partial(&framed).ok()?;
+        let (msgs, trailers) =
+            kage_api::grpc::frame::decode_frames_partial(&framed, encoding).ok()?;
         if msgs.is_empty() && trailers.is_empty() {
             return None;
         }
@@ -215,6 +217,29 @@ pub(crate) fn structured_view(
             rd.is_empty().then(|| ("msgpack", pretty(&msgpack_json(v))))
         }
         _ => None,
+    }
+}
+
+/// The first `name` header value of a raw header block (its start line skipped).
+fn head_header(head: &str, name: &str) -> Option<String> {
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().to_owned())
+    })
+}
+
+/// The message coding header of a gRPC (`grpc-encoding`) or Connect
+/// (`connect-content-encoding`) body, from its side's raw header block.
+fn message_encoding(head: &str, ct: &str) -> Option<String> {
+    let mime = ct.trim_start().to_ascii_lowercase();
+    if mime.starts_with("application/grpc") {
+        head_header(head, "grpc-encoding")
+    } else if mime.starts_with("application/connect") {
+        head_header(head, "connect-content-encoding")
+    } else {
+        None
     }
 }
 
@@ -313,6 +338,11 @@ enum Side {
     Any,
 }
 
+/// The `in` values [`Side::parse`] takes.
+pub(super) const SIDES: &[&str] = &["any", "req", "res", "resp"];
+/// The `scope` views.
+pub(super) const SCOPES: &[&str] = &["in", "out", "all"];
+
 impl Side {
     fn parse(a: &Args<'_>) -> Result<Self, CallError> {
         match a.str_or("in", "any").as_str() {
@@ -361,22 +391,49 @@ fn regex_snippet(text: &str, re: &regex::Regex) -> Option<String> {
 }
 
 /// The first match of `re` in one exchange: URL, then heads, then decoded text bodies.
-fn regex_match(cx: &Cx, m: &ExchangeMeta, re: &regex::Regex, side: Side) -> Option<String> {
+/// Redacts credential headers and masks vault values before matching unless `reveal` (or a normal
+fn mask_cow<'a>(s: &'a str, pairs: Option<&[(String, String)]>) -> std::borrow::Cow<'a, str> {
+    match pairs {
+        Some(p) if !p.is_empty() => std::borrow::Cow::Owned(crate::daemon::mask_text(s, p)),
+        _ => std::borrow::Cow::Borrowed(s),
+    }
+}
+
+/// `exec` script without `vault.reveal=never`).
+fn regex_match(
+    cx: &Cx,
+    m: &ExchangeMeta,
+    re: &regex::Regex,
+    side: Side,
+    reveal: bool,
+    pairs: Option<&[(String, String)]>,
+) -> Option<String> {
+    let redact = !reveal && (!cx.exec || cx.s.reveal_never());
     if side.req()
-        && let Some(s) = regex_snippet(&m.url, re)
+        && let Some(s) = regex_snippet(&mask_cow(&m.url, pairs), re)
     {
         return Some(s);
     }
     let parts = cx.d.traffic.exchange_parts(&m.id).ok()?;
-    if side.req()
-        && let Some(s) = regex_snippet(&parts.req_head, re)
-    {
-        return Some(s);
+    if side.req() {
+        let head = if redact {
+            kage_view::redact_head(&parts.req_head)
+        } else {
+            parts.req_head
+        };
+        if let Some(s) = regex_snippet(&mask_cow(&head, pairs), re) {
+            return Some(s);
+        }
     }
-    if side.res()
-        && let Some(s) = regex_snippet(&parts.resp_head, re)
-    {
-        return Some(s);
+    if side.res() {
+        let head = if redact {
+            kage_view::redact_head(&parts.resp_head)
+        } else {
+            parts.resp_head
+        };
+        if let Some(s) = regex_snippet(&mask_cow(&head, pairs), re) {
+            return Some(s);
+        }
     }
     let bodies = [(side.req(), BodySide::Req), (side.res(), BodySide::Resp)];
     for (on, b) in bodies {
@@ -389,7 +446,8 @@ fn regex_match(cx: &Cx, m: &ExchangeMeta, re: &regex::Regex, side: Side) -> Opti
         if body.binary {
             continue;
         }
-        if let Some(s) = regex_snippet(&String::from_utf8_lossy(&body.data), re) {
+        let text = String::from_utf8_lossy(&body.data);
+        if let Some(s) = regex_snippet(&mask_cow(&text, pairs), re) {
             return Some(s);
         }
     }
@@ -405,36 +463,67 @@ fn regex_scan(
     q: &PageQuery,
     re: &regex::Regex,
     side: Side,
+    reveal: bool,
     mut cursor: Option<String>,
     limit: usize,
 ) -> Result<(Vec<(ExchangeMeta, String)>, Option<String>, usize), CallError> {
+    // Vault values are masked for every caller (scripts included) unless revealed; credential
+    // headers only for direct calls (see `regex_match`).
+    let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
     let mut found = Vec::new();
     let mut scanned = 0usize;
     loop {
-        let page =
+        // Rows only: the page totals would cost COUNT queries per page.
+        let (rows, next) =
             cx.d.traffic
-                .list(q, cursor.as_deref(), 200)
+                .list_rows(q, cursor.as_deref(), 200)
                 .map_err(proxy_err)?;
-        let n = page.rows.len();
-        for (i, m) in page.rows.into_iter().enumerate() {
+        let n = rows.len();
+        for (i, m) in rows.into_iter().enumerate() {
             scanned += 1;
             let at = format!("{}:{}", m.ts, m.id);
-            if let Some(s) = regex_match(cx, &m, re, side) {
+            if let Some(s) = regex_match(cx, &m, re, side, reveal, pairs.as_deref()) {
                 found.push((m, s));
             }
             if found.len() >= limit || scanned >= MAX_REGEX_SCAN {
-                let last = i + 1 == n && page.next.is_none();
+                let last = i + 1 == n && next.is_none();
                 return Ok((found, (!last).then_some(at), scanned));
             }
         }
-        match page.next {
+        match next {
             Some(n) => cursor = Some(n),
             None => return Ok((found, None, scanned)),
         }
     }
 }
 
+/// Exchange IDs of `q` whose URL, heads or bodies match `re`, for `export.har --regex`, and the
+/// cursor where the scan stopped when it did not reach the end (match or scan cap).
+pub(super) fn regex_ids(
+    cx: &Cx,
+    a: &Args<'_>,
+    q: &PageQuery,
+    re: &regex::Regex,
+    cursor: Option<String>,
+    limit: usize,
+) -> Result<(Vec<String>, Option<String>), CallError> {
+    let side = Side::parse(a)?;
+    // HAR export is `Effect::Mutates` and exports full traffic, so match against raw traffic
+    // unless the session enforces `vault.reveal=never`.
+    let reveal = !cx.s.reveal_never();
+    let (found, next, _) = regex_scan(cx, q, re, side, reveal, cursor, limit)?;
+    Ok((found.into_iter().map(|(m, _)| m.id).collect(), next))
+}
+
 /// A regex page as `{items, meta: {scanned, matched, next}}`.
+/// A case-insensitive regex matching `text` literally.
+fn literal_regex(text: &str) -> Result<regex::Regex, CallError> {
+    regex::RegexBuilder::new(&regex::escape(text))
+        .case_insensitive(true)
+        .build()
+        .map_err(|e| CallError::usage(format!("text: {e}")))
+}
+
 fn regex_page(
     cx: &Cx,
     a: &Args<'_>,
@@ -443,12 +532,27 @@ fn regex_page(
     limit: usize,
 ) -> Result<Value, CallError> {
     let side = Side::parse(a)?;
-    let (found, next, scanned) = regex_scan(cx, q, re, side, a.str("cursor"), limit)?;
+    let reveal = a.bool("reveal")?;
+    // A text filter beside the regex would read the unredacted index.
+    if !reveal && (!q.body.is_empty() || !q.query.is_empty()) {
+        return Err(CallError::usage(
+            "text/body filters with regex read the unredacted index: put the text in the regex, or pass reveal",
+        ));
+    }
+    if reveal && !cx.exec {
+        super::vault::audit_reveal(cx, a.func);
+    }
+    let (found, next, scanned) = regex_scan(cx, q, re, side, reveal, a.str("cursor"), limit)?;
     let items: Vec<Value> = found
         .iter()
         .map(|(m, s)| {
             let mut r = row(m);
-            r["snip"] = json!(kage_view::one_line(&masked(cx, s.clone()), 400));
+            let snip = if reveal {
+                s.clone()
+            } else {
+                masked(cx, s.clone())
+            };
+            r["snip"] = json!(kage_view::one_line(&snip, 400));
             r
         })
         .collect();
@@ -466,8 +570,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("method", "string", "exact method"),
                 ("status", "string", "200 or 2xx"),
                 ("path", "string", "URL template substring"),
-                ("text", "string", "id, URL, method, content type or body text (FTS)"),
-                ("body", "string", "body text (FTS, ≥ 3 chars)"),
+                ("text", "string", "URL, heads or body text (a scan of the newest rows; with reveal: id, URL, method, content type or body via the unredacted FTS index)"),
+                ("body", "string", "body text (≥ 3 chars; as text)"),
                 ("origin", "string", "proxy, repeater, intruder, authz, macro, import, api"),
                 ("tag", "string", "exact source tag (agent-<session>, profile-<name>)"),
                 ("since", "string", "unix seconds or an age like 10m"),
@@ -478,7 +582,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("cursor", "string", "meta.next of the previous page"),
                 ("scope", "string", "in (default view), out or all"),
                 ("exclude_probes", "bool", "hide intruder, authz, sequencer and scanner probes"),
-            ]),
+                ("reveal", "bool", "regex: search unredacted credential headers (audited)"),
+            ])
+            .enum_values("in", SIDES)
+            .enum_values("scope", SCOPES)
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.ls", &v);
@@ -486,6 +594,20 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let limit = usize::try_from(a.i64_or("limit", 20)?.clamp(1, 500)).unwrap_or(20);
                 if let Some(re) = regex_opt(&a)? {
                     return regex_page(&cx, &a, &q, &re, limit);
+                }
+                // Text filters read the unredacted index (see history.search): without `reveal`
+                // they scan the newest rows' view instead.
+                if (!q.body.is_empty() || !q.query.is_empty()) && !a.bool("reveal")? {
+                    if !q.body.is_empty() && !q.query.is_empty() {
+                        return Err(CallError::usage("pass text or body, not both (or reveal)"));
+                    }
+                    let lit = if q.body.is_empty() { &q.query } else { &q.body };
+                    let re = literal_regex(lit)?;
+                    let q = PageQuery { body: String::new(), query: String::new(), ..q };
+                    return regex_page(&cx, &a, &q, &re, limit);
+                }
+                if a.bool("reveal")? && (!q.body.is_empty() || !q.query.is_empty()) && !cx.exec {
+                    super::vault::audit_reveal(&cx, "history.ls");
                 }
                 let page = cx
                     .d
@@ -526,7 +648,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("part", "string", "req, resp or both (default both)"),
                 ("grep", "string", "regex: print only matching lines (with line numbers)"),
                 ("context", "int", "context lines around grep matches (default 2)"),
-                ("range", "string", "A:B byte range of the body (pages through big bodies)"),
+                ("range", "string", "A:B byte range of the body, or of its decoded view when one applies (pages through big bodies)"),
                 ("max", "int", "body bytes shown per side (default 2048, max 65536)"),
                 ("headers", "string", "all (default), key or none"),
                 ("raw", "bool", "do not undo Content-Encoding (and no decoded view)"),
@@ -534,7 +656,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("plain", "bool", "show the binary summary instead of a decoded grpc/protobuf/msgpack view"),
                 ("proto", "path", "FileDescriptorSet (protoc --descriptor_set_out) for typed protobuf/grpc decode"),
                 ("message", "string", "fully-qualified message name for protobuf bodies (with proto)"),
-            ]),
+            ])
+            .enum_values("part", &["req", "resp", "both", "request", "response"])
+            .enum_values("headers", &["all", "key", "none"])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.show", &v);
@@ -542,7 +667,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
                 let pool = match a.str("proto") {
                     Some(p) => {
-                        let bytes = std::fs::read(&p).map_err(|e| CallError::usage(format!("proto {p}: {e}")))?;
+                        let (_, bytes) = crate::confine::read_confined(&cx.d, &p, super::api::MAX_DESCRIPTOR_SET, "proto")?;
                         Some(kage_api::grpc::schema::pool_from_file(&bytes).map_err(|e| CallError::usage(format!("proto {p}: {e}")))?)
                     }
                     None => None,
@@ -575,29 +700,41 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 };
                 for side in sides {
                     let (off, len) = match (range, &grep) {
-                        (Some(r), _) => r,
+                        (Some(r), _) => (r.0, r.1.min(GREP_BODY)),
                         (None, Some(_)) => (0, GREP_BODY),
                         (None, None) => (0, max as u64),
                     };
-                    let mut body = cx.d.traffic.read_body(&h.id, side, decode, off, if len == 0 { max as u64 } else { len }).map_err(proxy_err)?;
+                    let body = read_body_masked(&cx, &h.id, side, decode, off, if len == 0 { max as u64 } else { len })?;
                     let head = match side {
                         BodySide::Req => parts.req_head.clone(),
                         BodySide::Resp => parts.resp_head.clone(),
                     };
-                    if views && range.is_none() && has_view(&body.content_type) {
-                        if body.offset == 0 && (body.data.len() as u64) < body.total && body.total <= MESSAGE_BODY {
-                            body = cx.d.traffic.read_body(&h.id, side, decode, 0, MESSAGE_BODY).map_err(proxy_err)?;
-                        }
-                        let complete = body.offset == 0 && body.data.len() as u64 == body.total;
-                        let type_name = pool.as_ref().and_then(|p| schema_type(p, &parts.meta.url, &body.content_type, side, message.as_deref()));
+                    if views && has_view(&body.content_type) {
+                        // The view decodes from offset 0 (up to `MESSAGE_BODY` bytes); `range`
+                        // then pages its text. `body` stays as read, for the raw fallback.
+                        let want = body.total.min(MESSAGE_BODY);
+                        let reread = body.offset != 0 || (body.data.len() as u64) < want;
+                        let full_owned;
+                        let full = if reread {
+                            full_owned = cx.d.traffic.read_body(&h.id, side, decode, 0, MESSAGE_BODY).map_err(proxy_err)?;
+                            &full_owned
+                        } else {
+                            &body
+                        };
+                        let complete = full.offset == 0 && full.data.len() as u64 == full.total;
+                        let type_name = pool.as_ref().and_then(|p| schema_type(p, &parts.meta.url, &full.content_type, side, message.as_deref()));
                         let schema = pool.as_ref().zip(type_name.as_deref());
-                        if let Some((name, text)) = structured_view(&body.content_type, &body.data, complete, schema) {
-                            let text = format!("[view: {name}]\n{text}");
+                        let encoding = message_encoding(&head, &full.content_type);
+                        if let Some((name, text)) = structured_view(&full.content_type, &full.data, complete, schema, encoding.as_deref()) {
+                            // Masked whole before `range` pages it.
+                            let text = masked(&cx, format!("[view: {name}]\n{text}")).into_bytes();
+                            let body_total = text.len() as u64;
+                            let (body_offset, body) = view_window(text, range);
                             let pv = PartView {
                                 head,
-                                body_total: text.len() as u64,
-                                body: text.into_bytes(),
-                                body_offset: 0,
+                                body_total,
+                                body,
+                                body_offset,
                                 binary: None,
                             };
                             match side {
@@ -624,6 +761,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         BodySide::Resp => view.resp = Some(pv),
                     }
                 }
+                let reveal = a.bool("reveal")?;
                 let headers = match a.str("headers").as_deref() {
                     None | Some("all") => HeadersMode::All,
                     Some("key") => HeadersMode::Key,
@@ -635,8 +773,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     grep,
                     context: usize::try_from(a.i64_or("context", 2)?.clamp(0, 50)).unwrap_or(2),
                     headers,
-                    reveal: a.bool("reveal")?,
+                    reveal,
                 };
+                if reveal && !cx.exec {
+                    super::vault::audit_reveal(&cx, &Handle::exchange(&h.id));
+                }
                 Ok(json!({"text": masked(&cx, render_exchange(&view, &opts))}))
             })
         },
@@ -644,7 +785,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.message", Effect::Reads)
-            .doc("One side of an exchange for scripts: head, headers [[name, value]], status, decoded body (≤ 1 MiB), body_total. Unredacted.")
+            .doc("One side of an exchange for scripts: head, headers [[name, value]], status, decoded body (≤ 1 MiB), body_total. Credential headers as recorded in scripts, redacted when called directly (CLI/MCP); vault values masked unless vault.reveal=always.")
             .arg("id", "string", "exchange id or handle")
             .opt_arg("part", "string", "req or resp (default resp)")
             .returns("Message"),
@@ -654,18 +795,29 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let h = ex_id(&a, "id")?;
                 let side = side_of(&a, &h)?;
                 let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
-                let head = match side {
-                    BodySide::Req => parts.req_head,
-                    BodySide::Resp => parts.resp_head,
-                };
+                // Scripts get credential headers as recorded; vault values (and what scripts sent
+                // of them) stay masked everywhere unless the session reveals them: reading one
+                // back is a `vault.reveal`, audited.
+                let raw_script = cx.exec && !cx.s.reveal_never();
+                let head = masked(
+                    &cx,
+                    message_head(
+                        match side {
+                            BodySide::Req => parts.req_head,
+                            BodySide::Resp => parts.resp_head,
+                        },
+                        raw_script,
+                    ),
+                );
                 let body = cx.d.traffic.read_body(&h.id, side, true, 0, MESSAGE_BODY).map_err(proxy_err)?;
+                let body_text = masked(&cx, String::from_utf8_lossy(&body.data).into_owned());
                 Ok(json!({
                     "id": h.id,
                     "part": if side == BodySide::Req { "req" } else { "resp" },
                     "status": if side == BodySide::Resp { status_of(&head) } else { 0 },
                     "headers": headers_of(&head),
                     "head": head,
-                    "body": String::from_utf8_lossy(&body.data),
+                    "body": body_text,
                     "body_total": body.total,
                     "truncated": (body.data.len() as u64) < body.total,
                     "binary": body.binary,
@@ -676,7 +828,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.request", Effect::Reads)
-            .doc("An exchange's request as an editable Request {method, url, headers, body, parent} (Host is taken from the URL when sent).")
+            .doc("An exchange's request as an editable Request {method, url, headers, body, parent} (Host is taken from the URL when sent). Credential headers as recorded in scripts, redacted when called directly (CLI/MCP); a field holding a vault value is sent as recorded and reads back masked.")
             .arg("id", "string", "exchange id or handle")
             .returns("Request"),
         |cx: Cx, v| {
@@ -684,17 +836,27 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("history.request", &v);
                 let h = ex_id(&a, "id")?;
                 let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
-                let headers: Vec<Value> = headers_of(&parts.req_head)
+                // As `history.message`: credential headers raw for scripts. A field holding a
+                // vault value is a Secret for scripts (replayed as recorded, read masked) and
+                // masked text for direct calls.
+                let raw_script = cx.exec && !cx.s.reveal_never();
+                let headers: Vec<Value> = headers_of(&message_head(parts.req_head.clone(), raw_script))
                     .into_iter()
                     .filter(|h| !h[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case("host")))
+                    .map(|h| {
+                        let v = h[1].as_str().unwrap_or_default().to_owned();
+                        json!([h[0], script_text(&cx, v)])
+                    })
                     .collect();
                 let body = cx.d.traffic.read_body(&h.id, BodySide::Req, false, 0, 0).map_err(proxy_err)?;
+                let body_text = script_text(&cx, String::from_utf8_lossy(&body.data).into_owned());
                 Ok(json!({
                     "method": parts.meta.method,
-                    "url": parts.meta.url,
+                    "url": script_text(&cx, parts.meta.url.clone()),
                     "headers": headers,
-                    "body": if cx.exec { String::from_utf8_lossy(&body.data).into_owned() } else { masked(&cx, String::from_utf8_lossy(&body.data).into_owned()) },
+                    "body": body_text,
                     "parent": h.id,
+                    "recorded": true,
                 }))
             })
         },
@@ -719,15 +881,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     Some(r) => parse_range(&r).ok_or_else(|| CallError::usage("range must be A:B"))?,
                     None => h.range.unwrap_or((0, MESSAGE_BODY)),
                 };
-                let b = cx.d.traffic.read_body(&h.id, side, !a.bool("raw")?, off, if len == 0 { MESSAGE_BODY } else { len }).map_err(proxy_err)?;
-                Ok(json!({"data": masked(&cx, String::from_utf8_lossy(&b.data).into_owned()), "offset": b.offset, "total": b.total, "binary": b.binary}))
+                let b = read_body_masked(&cx, &h.id, side, !a.bool("raw")?, off, if len == 0 { MESSAGE_BODY } else { len.min(GREP_BODY) })?;
+                Ok(json!({"data": String::from_utf8_lossy(&b.data), "offset": b.offset, "total": b.total, "binary": b.binary}))
             })
         },
     );
 
     r.register(
         FnDesc::new("history.search", Effect::Reads)
-            .doc("Full-text search (trigram FTS over URLs, heads and bodies) returning rows with a snippet around the first match. With `regex`, scans URLs, heads and decoded bodies instead (meta {scanned, matched, next}).")
+            .doc("Search URLs, heads and decoded bodies, newest first, returning rows with a snippet around the first match (meta {scanned, matched, next}; up to 5000 rows scanned per call). `text` is a case-insensitive literal, `regex` a Rust regex. Credentials are redacted for direct calls and vault values masked for everyone; `reveal` (audited) searches the unredacted full-text index instead (meta {total, next}).")
             .opt_arg("text", "string", "at least 3 characters (optional with regex)")
             .returns("Page")
             .opts(&[
@@ -738,7 +900,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("limit", "int", "rows (default 20)"),
                 ("cursor", "string", "meta.next of the previous page"),
                 ("scope", "string", "in (default view), out or all"),
-            ]),
+                ("reveal", "bool", "search unredacted credential headers (audited)"),
+            ])
+            .enum_values("in", SIDES)
+            .enum_values("scope", SCOPES)
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.search", &v);
@@ -762,17 +928,31 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if let Some(re) = re {
                     return regex_page(&cx, &a, &q, &re, limit);
                 }
-                let page = cx.d.traffic.list(&q, a.str("cursor").as_deref(), limit).map_err(proxy_err)?;
+                let reveal = a.bool("reveal")?;
+                if !reveal {
+                    // The FTS index holds credentials and vault values unredacted: any use of it
+                    // (counts, cursors, how far a page reaches) answers a guess. Without `reveal`
+                    // a search scans the newest rows' view instead, as `regex` does (credentials
+                    // redacted for direct calls, vault values masked for everyone).
+                    let re = literal_regex(&text)?;
+                    let q = PageQuery { body: String::new(), ..q };
+                    return regex_page(&cx, &a, &q, &re, limit);
+                }
+                if reveal && !cx.exec {
+                    super::vault::audit_reveal(&cx, "history.search");
+                }
+                // `reveal` (audited; refused under vault.reveal=never): the index answers.
                 let where_ = a.str_or("in", "any");
+                let sides: &[BodySide] = match where_.as_str() {
+                    "req" => &[BodySide::Req],
+                    "resp" => &[BodySide::Resp],
+                    _ => &[BodySide::Resp, BodySide::Req],
+                };
+                let page = cx.d.traffic.list(&q, a.str("cursor").as_deref(), limit).map_err(proxy_err)?;
                 let mut items = Vec::with_capacity(page.rows.len());
                 for m in &page.rows {
                     let mut r = row(m);
                     let mut found = None;
-                    let sides: &[BodySide] = match where_.as_str() {
-                        "req" => &[BodySide::Req],
-                        "resp" => &[BodySide::Resp],
-                        _ => &[BodySide::Resp, BodySide::Req],
-                    };
                     for side in sides {
                         if let Ok(b) = cx.d.traffic.read_body(&m.id, *side, true, 0, MESSAGE_BODY)
                             && let Some(s) = snippet(&String::from_utf8_lossy(&b.data), &text)
@@ -784,9 +964,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     if found.is_none()
                         && let Ok(p) = cx.d.traffic.exchange_parts(&m.id)
                     {
-                        found = snippet(&p.req_head, &text)
-                            .map(|s| (&BodySide::Req, s))
-                            .or_else(|| snippet(&p.resp_head, &text).map(|s| (&BodySide::Resp, s)));
+                        if where_ != "resp" {
+                            found = snippet(&p.req_head, &text).map(|s| (&BodySide::Req, s));
+                        }
+                        if found.is_none() && where_ != "req" {
+                            found = snippet(&p.resp_head, &text).map(|s| (&BodySide::Resp, s));
+                        }
                     }
                     if let Some((side, s)) = found {
                         r["in"] = json!(if *side == BodySide::Req { "req" } else { "resp" });
@@ -876,7 +1059,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if !h.id.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(CallError::usage("bad out id"));
                 }
-                let path = cx.d.paths.dir.join("out").join(format!("{}.json", h.id));
+                let out_dir = cx.d.paths.dir.join("out");
+                let owner_path = out_dir.join(format!("{}.owner", h.id));
+                // The owner (first line) and its ancestors when it spilled; an unreadable owner
+                // file shows nothing.
+                let owners = std::fs::read_to_string(&owner_path)
+                    .map_err(|_| CallError::not_found(format!("no output {}", h)))?;
+                let mut lines = owners.lines().map(str::trim);
+                let owner = lines.next().unwrap_or_default();
+                let allowed = owner == cx.s.id
+                    || (!cx.s.ro
+                        && (lines.any(|p| p == cx.s.id)
+                            || cx.d.sessions.is_ancestor(&cx.s.id, owner)));
+                if !allowed {
+                    return Err(CallError::not_found(format!("no output {}", h)));
+                }
+                let path = out_dir.join(format!("{}.json", h.id));
                 let text = std::fs::read(&path).map_err(|_| CallError::not_found(format!("no output {}", h)))?;
                 let (off, len) = match a.str("range") {
                     Some(r) => parse_range(&r).ok_or_else(|| CallError::usage("range must be A:B"))?,
@@ -890,18 +1088,121 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
 }
 
-/// Vault values this session sent, masked unless the session reveals them (`vault.reveal=always`).
+/// A recorded head as a direct (CLI/MCP) call sees it: credential headers redacted; scripts
+/// (`exec`) get it as recorded.
+fn message_head(head: String, exec: bool) -> String {
+    if exec {
+        head
+    } else {
+        kage_view::redact_head(&head)
+    }
+}
+
+/// `text` with vault values (and values this session sent) masked, unless the session
+/// reveals them (`vault.reveal=always`). Scripts see history this way too, so a script cannot
+/// transform a vault value it was never given.
 fn masked(cx: &Cx, text: String) -> String {
     if cx.s.reveal_always() {
         text
     } else {
-        cx.s.mask(&text)
+        crate::daemon::mask_text(&text, &cx.d.mask_pairs(&cx.s))
     }
+}
+
+/// `text` for the caller: unchanged when it holds no vault value (or the session reveals
+/// them); else, for a script, a Secret that is sent as recorded and reads back masked, and
+/// for a direct call the masked text.
+fn script_text(cx: &Cx, text: String) -> Value {
+    if cx.s.reveal_always() {
+        return json!(text);
+    }
+    let m = crate::daemon::mask_text(&text, &cx.d.mask_pairs(&cx.s));
+    if m == text {
+        json!(text)
+    } else if cx.exec {
+        json!({"$secret": {"masked": m, "value": text, "ref": ""}})
+    } else {
+        json!(m)
+    }
+}
+
+/// [`Traffic::read_body`] of `len` bytes at `off` with vault values masked before the window
+/// is cut (see [`crate::daemon::mask_window`]), unless the session reveals them.
+fn read_body_masked(
+    cx: &Cx,
+    id: &str,
+    side: BodySide,
+    decode: bool,
+    off: u64,
+    len: u64,
+) -> Result<kage_proxy::BodyRead, CallError> {
+    if cx.s.reveal_always() {
+        return cx
+            .d
+            .traffic
+            .read_body(id, side, decode, off, len)
+            .map_err(proxy_err);
+    }
+    let pairs = cx.d.mask_pairs(&cx.s);
+    let margin = crate::daemon::mask_margin(&pairs) as u64;
+    let ext_off = off.saturating_sub(margin);
+    let mut ext =
+        cx.d.traffic
+            .read_body(
+                id,
+                side,
+                decode,
+                ext_off,
+                len.saturating_add(off - ext_off).saturating_add(margin),
+            )
+            .map_err(proxy_err)?;
+    let lo = usize::try_from(off.saturating_sub(ext.offset)).unwrap_or(usize::MAX);
+    let hi = lo.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+    ext.data = crate::daemon::mask_window(&ext.data, lo, hi, &pairs);
+    ext.offset = ext.offset.saturating_add(lo as u64).min(ext.total.max(off));
+    Ok(ext)
+}
+
+/// The `range` window of a decoded view's text: `(offset, bytes)`; `len == 0` means to the end.
+fn view_window(mut text: Vec<u8>, range: Option<(u64, u64)>) -> (u64, Vec<u8>) {
+    let Some((off, len)) = range else {
+        return (0, text);
+    };
+    let total = text.len();
+    let start = usize::try_from(off).unwrap_or(usize::MAX).min(total);
+    let end = if len == 0 {
+        total
+    } else {
+        usize::try_from(off.saturating_add(len))
+            .unwrap_or(usize::MAX)
+            .min(total)
+    };
+    text.truncate(end);
+    text.drain(..start);
+    (start as u64, text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_window_pages_decoded_text() {
+        let t = || b"0123456789".to_vec();
+        assert_eq!(view_window(t(), Some((4, 3))), (4, b"456".to_vec()));
+        assert_eq!(view_window(t(), Some((4, 0))), (4, b"456789".to_vec()));
+        assert_eq!(view_window(t(), Some((20, 0))), (10, Vec::new()));
+        assert_eq!(view_window(t(), None), (0, t()));
+    }
+
+    #[test]
+    fn direct_message_head_is_redacted() {
+        let head = "HTTP/1.1 200\nSet-Cookie: sid=AbC123secretvalue\nX-A: 1".to_owned();
+        let out = message_head(head.clone(), false);
+        assert!(!out.contains("secretvalue"), "{out}");
+        assert_eq!(headers_of(&out)[1], json!(["X-A", "1"]));
+        assert_eq!(message_head(head.clone(), true), head);
+    }
 
     #[test]
     fn snippets_find_the_match_when_lowercasing_changes_lengths() {
@@ -922,17 +1223,33 @@ mod tests {
         let msg = [0x0a, 0x02, b'h', b'i'];
         let body = kage_api::grpc::frame::encode_frames(&[msg.to_vec()]);
         let (name, text) =
-            structured_view("application/grpc", &body, true, None).expect("a gRPC view");
+            structured_view("application/grpc", &body, true, None, None).expect("a gRPC view");
         assert_eq!(name, "grpc");
         assert!(text.contains("// message 0"), "{text}");
         assert!(text.contains("\"hi\""), "{text}");
     }
 
     #[test]
+    fn grpc_gzip_frames_render_their_messages() {
+        use kage_api::grpc::frame::{Compression, encode_frames_with};
+        let msg = [0x0a, 0x02, b'h', b'i'];
+        let body = encode_frames_with(&[msg.to_vec()], Compression::Gzip).expect("gzip frame");
+        let head = "HTTP/2 200\r\ncontent-type: application/grpc\r\nGRPC-Encoding: gzip\r\n";
+        let encoding = message_encoding(head, "application/grpc");
+        assert_eq!(encoding.as_deref(), Some("gzip"));
+        let (name, text) =
+            structured_view("application/grpc", &body, true, None, encoding.as_deref())
+                .expect("a gRPC view");
+        assert_eq!(name, "grpc");
+        assert!(text.contains("\"hi\""), "{text}");
+        assert!(structured_view("application/grpc", &body, true, None, None).is_none());
+    }
+
+    #[test]
     fn msgpack_map_renders_as_json() {
         let body = [0x81, 0xa1, b'a', 0x01];
-        let (name, text) =
-            structured_view("application/msgpack", &body, true, None).expect("a msgpack view");
+        let (name, text) = structured_view("application/msgpack", &body, true, None, None)
+            .expect("a msgpack view");
         assert_eq!(name, "msgpack");
         assert!(text.contains("\"a\": 1"), "{text}");
     }
@@ -940,8 +1257,8 @@ mod tests {
     #[test]
     fn undecodable_or_partial_bodies_have_no_view() {
         // An array of two holding one element.
-        assert!(structured_view("application/msgpack", &[0x92, 0x01], true, None).is_none());
-        assert!(structured_view("application/msgpack", &[0x81, 0xa1], false, None).is_none());
-        assert!(structured_view("text/html", b"<p>", true, None).is_none());
+        assert!(structured_view("application/msgpack", &[0x92, 0x01], true, None, None).is_none());
+        assert!(structured_view("application/msgpack", &[0x81, 0xa1], false, None, None).is_none());
+        assert!(structured_view("text/html", b"<p>", true, None, None).is_none());
     }
 }

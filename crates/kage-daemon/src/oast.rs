@@ -3,10 +3,13 @@
 
 use std::sync::Arc;
 
+use std::net::SocketAddr;
+
 use kage_oast::{
-    Config as OastCfg, Endpoint, Interaction, PUBLIC_POOL, Session, SessionState,
+    Config as OastCfg, Endpoint, Interaction, PUBLIC_POOL, ResolveOverride, Session, SessionState,
     is_known_public_server,
 };
+use kage_scope::ScopeRules;
 use kage_script::CallError;
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -22,9 +25,16 @@ pub(crate) const PROBE_TTL: i64 = 24 * 3600;
 /// Vault label (kind `tool`) of the persisted session: it holds the session's private key.
 const SAVED: &str = "oast.session";
 
+/// A registered session, the server it is on and the addresses it dials (pinned when vetted).
+struct Live {
+    server: String,
+    s: Arc<Session>,
+    addrs: Vec<SocketAddr>,
+}
+
 pub(crate) struct Oast {
-    /// The registered session and the server it is on.
-    session: tokio::sync::Mutex<Option<(String, Arc<Session>)>>,
+    /// The registered session.
+    session: tokio::sync::Mutex<Option<Live>>,
     state: Arc<StateDb>,
     config: Arc<ConfigFile>,
     vault: Arc<kage_vault::Vault>,
@@ -43,6 +53,7 @@ pub(crate) struct Hit {
     pub raw_request: String,
     pub smtp_from: String,
     pub exchange: String,
+    pub threshold: String,
 }
 
 impl Hit {
@@ -67,6 +78,35 @@ fn oast_err(e: kage_oast::Error) -> CallError {
     CallError::runtime(format!("oast: {e}"))
 }
 
+/// Refuses a known public Interactsh server unless `oast.allow_public` (DR-2).
+pub(crate) fn public_gate(host: &str, allow_public: bool) -> Result<(), CallError> {
+    if is_known_public_server(host) && !allow_public {
+        return Err(CallError::new(
+            "oast_public",
+            format!("{host} is a public Interactsh server: its operator sees every callback"),
+            2,
+        )
+        .with_hint("self-host one, or set oast.allow_public=true"));
+    }
+    Ok(())
+}
+
+/// `cfg` resolved once and pinned to the addresses vetted under `rules` (DR-2 infrastructure):
+/// every request of a session built from the result dials only those.
+pub(crate) async fn vetted(
+    cfg: &OastCfg,
+    rules: Option<&ScopeRules>,
+) -> Result<(OastCfg, Vec<SocketAddr>), CallError> {
+    let ep = Endpoint::parse(&cfg.server).map_err(oast_err)?;
+    let pin = crate::egress::infra_pin(rules, ep.base.as_str()).await?;
+    let mut cfg = cfg.clone();
+    cfg.resolve = vec![ResolveOverride {
+        host: ep.host,
+        addrs: pin.addrs.clone(),
+    }];
+    Ok((cfg, pin.addrs))
+}
+
 impl Oast {
     pub(crate) fn new(
         state: Arc<StateDb>,
@@ -88,17 +128,7 @@ impl Oast {
         let c = self.config.get().oast;
         if !c.server.trim().is_empty() {
             let ep = Endpoint::parse(&c.server).map_err(oast_err)?;
-            if is_known_public_server(&ep.host) && !c.allow_public {
-                return Err(CallError::new(
-                    "oast_public",
-                    format!(
-                        "{} is a public Interactsh server: its operator sees every callback",
-                        ep.host
-                    ),
-                    2,
-                )
-                .with_hint("self-host one, or set oast.allow_public=true"));
-            }
+            public_gate(&ep.host, c.allow_public)?;
             let mut cfg = OastCfg::new(c.server);
             cfg.token = token;
             return Ok(vec![cfg]);
@@ -174,63 +204,77 @@ impl Oast {
         }
     }
 
-    /// Restores the saved session when its server is still a candidate.
-    async fn restore(&self, cands: &[OastCfg]) -> Option<(String, Session)> {
-        let (server, st) = self.load_saved().await?;
-        let cfg = cands.iter().find(|c| c.server == server)?;
-        let s = Session::restore(cfg, st).ok()?;
+    /// Restores the saved session when its server is still a candidate: vetted and pinned
+    /// under `rules` before it says anything to the server.
+    async fn restore(
+        &self,
+        cands: &[OastCfg],
+        rules: Option<&ScopeRules>,
+    ) -> Result<Option<Live>, CallError> {
+        let Some((server, st)) = self.load_saved().await else {
+            return Ok(None);
+        };
+        let Some(cfg) = cands.iter().find(|c| c.server == server) else {
+            return Ok(None);
+        };
+        let (pinned, addrs) = vetted(cfg, rules).await?;
+        let Ok(s) = Session::restore(&pinned, st) else {
+            return Ok(None);
+        };
         // The server may have forgotten us (restart, expiry): register again.
         let _ = s.register_again().await;
-        Some((server, s))
+        Ok(Some(Live {
+            server,
+            s: Arc::new(s),
+            addrs,
+        }))
     }
 
     /// The registered session: the cached one, else the saved one, else a new registration
-    /// on the first candidate that accepts. With `gate`, every server is first checked as
-    /// infrastructure under the session's egress enforcement (DR-2): a refused candidate is
-    /// skipped; a refused cached server is an error.
+    /// on the first candidate that accepts. With `rules` (enforced egress), every server is
+    /// vetted as infrastructure first (DR-2) and dialed only at the vetted addresses: a refused
+    /// candidate is skipped; a refused cached server is an error.
     pub(crate) async fn session(
         &self,
         token: Option<String>,
-        gate: Option<&Cx>,
+        rules: Option<&ScopeRules>,
     ) -> Result<Arc<Session>, CallError> {
         let cands = self.candidates(token)?;
-        let check = async |server: &str| -> Result<(), CallError> {
-            match gate {
-                Some(cx) => {
-                    let ep = Endpoint::parse(server).map_err(oast_err)?;
-                    crate::egress::check_infra(cx, ep.base.as_str()).await
-                }
-                None => Ok(()),
-            }
-        };
         let mut g = self.session.lock().await;
-        if let Some((server, s)) = g.as_ref() {
-            if cands.iter().any(|c| &c.server == server) {
-                check(server).await?;
-                return Ok(Arc::clone(s));
+        if let Some(l) = g.as_ref() {
+            if cands.iter().any(|c| c.server == l.server) {
+                if let Some(r) = rules {
+                    crate::egress::infra_addrs_ok(r, &l.s.endpoint().host, &l.addrs)?;
+                }
+                return Ok(Arc::clone(&l.s));
             }
             // The configuration moved on (e.g. a self-hosted server replaced the pool).
             *g = None;
         }
-        if let Some((server, s)) = self.restore(&cands).await
-            && check(&server).await.is_ok()
-        {
-            let s = Arc::new(s);
-            *g = Some((server, Arc::clone(&s)));
+        if let Ok(Some(l)) = self.restore(&cands, rules).await {
+            let s = Arc::clone(&l.s);
+            *g = Some(l);
             return Ok(s);
         }
         let single = cands.len() == 1;
         let mut last: Option<CallError> = None;
         for cfg in &cands {
-            if let Err(e) = check(&cfg.server).await {
-                last = Some(e);
-                continue;
-            }
-            match Session::register(cfg).await {
+            let (pinned, addrs) = match vetted(cfg, rules).await {
+                Ok(v) => v,
+                Err(e) => {
+                    last = Some(e);
+                    continue;
+                }
+            };
+            match Session::register(&pinned).await {
                 Ok(s) => {
                     self.save(&cfg.server, &s).await;
                     let s = Arc::new(s);
-                    *g = Some((cfg.server.clone(), Arc::clone(&s)));
+                    *g = Some(Live {
+                        server: cfg.server.clone(),
+                        s: Arc::clone(&s),
+                        addrs,
+                    });
                     return Ok(s);
                 }
                 Err(e) => last = Some(oast_err(e)),
@@ -247,17 +291,21 @@ impl Oast {
     }
 
     /// Restores the saved session without registering a new one (the poll loop after a
-    /// restart); `false` when nothing valid is saved.
-    pub(crate) async fn resume(&self, token: Option<String>) -> Result<bool, CallError> {
+    /// restart), vetted under `rules`; `false` when nothing valid is saved.
+    pub(crate) async fn resume(
+        &self,
+        token: Option<String>,
+        rules: Option<&ScopeRules>,
+    ) -> Result<bool, CallError> {
         let cands = self.candidates(token)?;
         let mut g = self.session.lock().await;
         if g.is_some() {
             return Ok(true);
         }
-        let Some((server, s)) = self.restore(&cands).await else {
+        let Some(l) = self.restore(&cands, rules).await? else {
             return Ok(false);
         };
-        *g = Some((server, Arc::new(s)));
+        *g = Some(l);
         Ok(true)
     }
 
@@ -274,8 +322,14 @@ impl Oast {
         purpose: &str,
         token: Option<String>,
     ) -> Result<(String, String), CallError> {
-        let s = self.session(token, Some(cx)).await?;
-        self.record_probe(&s, label, &cx.s.id, purpose)
+        let s = self
+            .session(token, crate::egress::enforced_rules(cx).as_ref())
+            .await?;
+        let threshold = cx
+            .scan_threshold
+            .map(kage_scan::Confidence::as_str)
+            .unwrap_or("");
+        self.record_probe(&s, label, &cx.s.id, purpose, threshold)
     }
 
     fn record_probe(
@@ -284,13 +338,14 @@ impl Oast {
         label: &str,
         session: &str,
         purpose: &str,
+        threshold: &str,
     ) -> Result<(String, String), CallError> {
         let p = s.next_probe().map_err(oast_err)?;
         self.state
             .conn()
             .execute(
-                "INSERT INTO oast_probes(nonce,domain,label,session,purpose,created) VALUES(?,?,?,?,?,?)",
-                params![p.nonce, p.domain, label, session, purpose, now()],
+                "INSERT INTO oast_probes(nonce,domain,label,session,purpose,created,threshold) VALUES(?,?,?,?,?,?,?)",
+                params![p.nonce, p.domain, label, session, purpose, now(), threshold],
             )
             .map_err(db_err)?;
         Ok((p.nonce, p.domain))
@@ -309,15 +364,21 @@ impl Oast {
     }
 
     /// Polls the server once and stores new hits; `correlate(nonce)` finds the exchange that
-    /// carried a nonce.
+    /// carried a nonce. With `rules`, the session's pinned addresses are checked first.
     pub(crate) async fn poll(
         &self,
+        rules: Option<&ScopeRules>,
         correlate: impl Fn(&str) -> String,
     ) -> Result<Vec<Hit>, CallError> {
         let s = {
             let mut g = self.session.lock().await;
             match g.as_ref() {
-                Some((server, s)) if self.valid_servers().contains(server) => Arc::clone(s),
+                Some(l) if self.valid_servers().contains(&l.server) => {
+                    if let Some(r) = rules {
+                        crate::egress::infra_addrs_ok(r, &l.s.endpoint().host, &l.addrs)?;
+                    }
+                    Arc::clone(&l.s)
+                }
                 // A session on a server the configuration no longer names is dropped.
                 Some(_) => {
                     *g = None;
@@ -326,7 +387,19 @@ impl Oast {
                 None => return Ok(Vec::new()),
             }
         };
-        let batch = s.poll().await.map_err(oast_err)?;
+        let batch = match s.poll().await {
+            Ok(b) => b,
+            Err(e) => {
+                // The server may have moved: the next resume resolves and pins it again.
+                if matches!(e, kage_oast::Error::Http(_)) {
+                    let mut g = self.session.lock().await;
+                    if g.as_ref().is_some_and(|l| Arc::ptr_eq(&l.s, &s)) {
+                        *g = None;
+                    }
+                }
+                return Err(oast_err(e));
+            }
+        };
         let mut out = Vec::new();
         for i in batch.interactions {
             if let Some(h) = self.store(&i, &correlate)? {
@@ -346,14 +419,14 @@ impl Oast {
         };
         let nonce = nonce.to_ascii_lowercase();
         let c = self.state.conn();
-        let probe: Option<(String, String, String)> = c
+        let probe: Option<(String, String, String, String)> = c
             .query_row(
-                "SELECT label,session,purpose FROM oast_probes WHERE nonce=?",
+                "SELECT label,session,purpose,threshold FROM oast_probes WHERE nonce=?",
                 params![nonce],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .ok();
-        let Some((label, session, purpose)) = probe else {
+        let Some((label, session, purpose, threshold)) = probe else {
             return Ok(None);
         };
         drop(c);
@@ -379,6 +452,7 @@ impl Oast {
             raw_request: i.raw_request.clone(),
             smtp_from: i.smtp_from.clone(),
             exchange,
+            threshold,
         }))
     }
 
@@ -392,7 +466,7 @@ impl Oast {
         let c = self.state.conn();
         let mut stmt = c
             .prepare(
-                "SELECT h.id,h.nonce,h.protocol,h.remote,p.purpose,p.label,p.session,h.raw_request,h.smtp_from,h.exchange FROM oast_hits h JOIN oast_probes p ON p.nonce=h.nonce WHERE (?1 IS NULL OR h.nonce=?1) AND h.id>?2 ORDER BY h.id LIMIT ?3",
+                "SELECT h.id,h.nonce,h.protocol,h.remote,p.purpose,p.label,p.session,h.raw_request,h.smtp_from,h.exchange,p.threshold FROM oast_hits h JOIN oast_probes p ON p.nonce=h.nonce WHERE (?1 IS NULL OR h.nonce=?1) AND h.id>?2 ORDER BY h.id LIMIT ?3",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -408,6 +482,7 @@ impl Oast {
                     raw_request: r.get(7)?,
                     smtp_from: r.get(8)?,
                     exchange: r.get(9)?,
+                    threshold: r.get(10)?,
                 })
             })
             .map_err(db_err)?;
@@ -486,7 +561,7 @@ mod tests {
         let (nonce, domain) = {
             let o = f.oast();
             let s = o.session(None, None).await.expect("register");
-            o.record_probe(&s, "l", "sess", "probe").expect("probe")
+            o.record_probe(&s, "l", "sess", "probe", "").expect("probe")
         };
         assert!(
             f.state.kv_get(SAVED).is_none(),
@@ -496,7 +571,7 @@ mod tests {
         let o = f.oast();
         assert!(!o.active().await);
         assert!(
-            o.resume(None).await.expect("resume"),
+            o.resume(None, None).await.expect("resume"),
             "the saved session resumes"
         );
         let unique = domain.split('.').next().expect("label");
@@ -504,7 +579,7 @@ mod tests {
             mock.push_interaction(unique, "dns", ""),
             "the mock knows the session"
         );
-        let hits = o.poll(|_| String::new()).await.expect("poll");
+        let hits = o.poll(None, |_| String::new()).await.expect("poll");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].nonce, nonce);
 
@@ -512,7 +587,12 @@ mod tests {
         f.config
             .set("oast.server", "http://127.0.0.1:9")
             .expect("server");
-        assert!(o.poll(|_| String::new()).await.expect("poll").is_empty());
+        assert!(
+            o.poll(None, |_| String::new())
+                .await
+                .expect("poll")
+                .is_empty()
+        );
         assert!(!o.active().await);
     }
 
@@ -532,9 +612,32 @@ mod tests {
             )
             .expect("kv");
         let o = f.oast();
-        assert!(o.resume(None).await.expect("resume"));
+        assert!(o.resume(None, None).await.expect("resume"));
         assert!(f.state.kv_get(SAVED).is_none());
         assert!(f.vault.secret_get(None, Some("tool"), SAVED).is_ok());
+    }
+
+    #[tokio::test]
+    async fn resume_is_vetted_before_register() {
+        let mock = MockServer::start(None).await.expect("mock");
+        let f = Fixture::new("vetted");
+        f.config.set("oast.server", &mock.url()).expect("server");
+        f.oast().session(None, None).await.expect("register");
+        let r = ScopeRules::parse(&kage_scope::ScopeFile {
+            include: vec!["*.example.test".to_owned()],
+            ..kage_scope::ScopeFile::default()
+        })
+        .expect("rules");
+        let o = f.oast();
+        assert_eq!(
+            o.resume(None, Some(&r)).await.expect_err("refused").code,
+            "scope_blocked"
+        );
+        assert!(!o.active().await);
+        assert_eq!(
+            o.session(None, Some(&r)).await.expect_err("refused").code,
+            "scope_blocked"
+        );
     }
 
     #[test]

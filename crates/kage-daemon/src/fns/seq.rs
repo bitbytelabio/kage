@@ -111,6 +111,15 @@ fn head_pairs(head: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether `seq.analyze` reads its tokens out of recorded traffic (not `tokens` or a `job`).
+/// Those are credentials: a caller mixing in tokens it knows, or narrowing with a regex, reads
+/// them out of the statistics, so the call is a reveal (audited, refused under
+/// `vault.reveal=never` and read-only).
+pub(crate) fn reads_traffic(v: &Value) -> bool {
+    let a = Args::new("seq.analyze", v);
+    a.get("tokens").is_none() && a.str("job").is_none()
+}
+
 /// Tokens of recorded exchanges (`--from`/`--ids`/`--host`).
 fn from_history(cx: &Cx, a: &Args<'_>, ex: &Extract) -> Result<(Vec<String>, usize), CallError> {
     let ids = super::jobs::targets(cx, a)?;
@@ -180,8 +189,33 @@ pub(crate) fn report_json(tokens: &[String], full: bool) -> Value {
     v
 }
 
+/// Removes what spells out the analysed tokens: the alphabet, and which value a biased bit
+/// leans to (a bit every token shares is that bit of every token). The bias stays, as
+/// `bias` = |2·ones − 1|.
+fn redact_report(v: &mut Value) {
+    if let Some(o) = v.as_object_mut() {
+        o.remove("alphabet");
+    }
+    if let Some(d) = v
+        .pointer_mut("/bit_level/failing")
+        .and_then(Value::as_array_mut)
+    {
+        for p in d {
+            if let Some(o) = p.as_object_mut()
+                && let Some(ones) = o.remove("ones").and_then(|x| x.as_f64())
+            {
+                o.insert("bias".to_owned(), json!((2.0 * ones - 1.0).abs()));
+            }
+        }
+    }
+}
+
 /// Starts a `sequencer` job: replays `--from` `count` times and keeps each response's token.
-pub(crate) fn start_job(cx: &Cx, v: &Value) -> Result<Value, CallError> {
+pub(crate) fn start_job(
+    cx: &Cx,
+    v: &Value,
+    resume: Option<crate::jobs::Resume>,
+) -> Result<Value, CallError> {
     let a = Args::new("job.start", v);
     let ex = Extract::from_args(&a)?;
     let draft = build_draft(cx, &a)?;
@@ -189,16 +223,24 @@ pub(crate) fn start_job(cx: &Cx, v: &Value) -> Result<Value, CallError> {
     let workers = usize::try_from(a.i64_or("concurrency", 4)?.clamp(1, 32)).unwrap_or(4);
     let persona = a.str("persona");
     let rate = Some(super::jobs::rps(cx, &a)?);
-    let (id, live) = cx.d.jobs.create(
-        &cx.d.state,
-        "sequencer",
-        &cx.s.id,
-        &a.str_or("label", ""),
-        count,
-        &json!({"from": draft.parent, "url": draft.url, "count": count}),
-    )?;
-    let next = Arc::new(AtomicUsize::new(0));
-    let cx0 = cx.clone();
+    let job = crate::jobs::Resume::or_new(resume, || {
+        cx.d.jobs.create(
+            &cx.d.state,
+            "sequencer",
+            &cx.s.id,
+            &a.str_or("label", ""),
+            count,
+            &json!({"from": draft.parent, "url": draft.url, "count": count}),
+            &super::jobs::pool_of(cx, &a)?,
+        )
+    })?;
+    let (id, live) = (job.id, job.live);
+    // A resumed job collects only the samples it still lacks.
+    let next = Arc::new(AtomicUsize::new(
+        usize::try_from(job.done_count).unwrap_or(0),
+    ));
+    let mut cx0 = cx.clone();
+    cx0.job = Some(Arc::clone(&live.ctl));
     tokio::spawn(async move {
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..workers {
@@ -226,6 +268,9 @@ pub(crate) fn start_job(cx: &Cx, v: &Value) -> Result<Value, CallError> {
                             origin: kage_proxy::origin::SEQUENCER.to_owned(),
                             timeout: Duration::from_secs(30),
                             rps: rate,
+                            after_persona: None,
+                            raw_verbatim: false,
+                            refresh: true,
                         },
                     )
                     .await;
@@ -258,6 +303,8 @@ pub(crate) fn start_job(cx: &Cx, v: &Value) -> Result<Value, CallError> {
                                 ..Row::default()
                             }
                         }
+                        // Cut short by a cancel or shutdown: collected again on resume.
+                        Err(_) if live.cancel.is_cancelled() => break,
                         Err(e) => Row {
                             error: e.message,
                             ..Row::default()
@@ -310,18 +357,27 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("pointer", "string", "token = this JSON pointer in the body (/a/b or a.b)"),
                 ("regex", "string", "token = group 1 (else the match) in the cookie/header/body"),
                 ("full", "bool", "every position, not only failing ones"),
-            ]),
+            ])
+            .dynamic_effect(|v| if reads_traffic(v) { Effect::Mutates } else { Effect::Reads }),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
                 let a = Args::new("seq.analyze", &v);
                 let mut scanned = None;
+                // Tokens read from traffic are credentials: outside scripts (or with
+                // vault.reveal=never) the report must not spell them out.
+                let redact = !cx.exec || cx.s.reveal_never();
+                let mut recorded = true;
                 let tokens = if let Some(j) = a.str("job") {
                     let id = super::jobs::job_id(&j)?;
                     from_job(&cx, id)?
                 } else if a.get("tokens").is_some() {
+                    recorded = false;
                     literal_tokens(&a)
                 } else {
                     let ex = Extract::from_args(&a)?;
+                    if !cx.exec {
+                        super::vault::audit_reveal(&cx, "seq.analyze/traffic");
+                    }
                     let (t, n) = from_history(&cx, &a, &ex)?;
                     scanned = Some(n);
                     t
@@ -331,6 +387,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         .with_hint("check the extractor (--cookie/--header/--pointer/--regex) or collect with `kage job start sequencer --from ID --cookie NAME`"));
                 }
                 let mut out = report_json(&tokens, a.bool("full")?);
+                if redact && recorded {
+                    redact_report(&mut out);
+                }
                 if let Some(n) = scanned {
                     out["scanned"] = json!(n);
                 }
@@ -347,6 +406,26 @@ mod tests {
 
     fn ex(v: Value) -> Extract {
         Extract::from_args(&Args::new("t", &v)).unwrap()
+    }
+
+    #[test]
+    fn a_redacted_report_does_not_spell_out_the_tokens() {
+        // A constant prefix makes constant bits: each one spells out that bit of every token.
+        let toks: Vec<String> = (0..300u32)
+            .map(|i| format!("abc0{:08x}", i.wrapping_mul(2_654_435_761)))
+            .collect();
+        let mut v = report_json(&toks, true);
+        redact_report(&mut v);
+        assert!(v.get("alphabet").is_none(), "{v}");
+        let failing = v["bit_level"]["failing"].as_array().expect("failing bits");
+        assert!(!failing.is_empty(), "{v}");
+        for p in failing {
+            assert!(p.get("ones").is_none(), "{p}");
+            let bias = p["bias"].as_f64().expect("bias");
+            assert!((0.0..=1.0).contains(&bias), "{p}");
+        }
+        assert_eq!(failing[0]["pos"], json!(0));
+        assert_eq!(failing[0]["bias"], json!(1.0));
     }
 
     #[test]

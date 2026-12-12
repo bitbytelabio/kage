@@ -69,7 +69,8 @@ pub fn hotp(alg: Algorithm, key: &[u8], counter: u64, digits: u32) -> String {
 /// The TOTP time step of unix time `t`: `floor((t − t0) / period)`.
 pub fn totp_counter(t: i64, period: u64, t0: i64) -> u64 {
     let period = i64::try_from(period.max(1)).unwrap_or(i64::MAX);
-    u64::try_from((t - t0).div_euclid(period)).unwrap_or(0)
+    // `period` >= 1, so `div_euclid` cannot overflow; times out of range saturate.
+    u64::try_from(t.saturating_sub(t0).div_euclid(period)).unwrap_or(0)
 }
 
 /// The TOTP code at unix time `t`.
@@ -116,6 +117,13 @@ pub fn base32_encode(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn totp_counter_saturates_instead_of_overflowing() {
+        assert_eq!(totp_counter(i64::MAX, 30, -1), (i64::MAX / 30) as u64);
+        assert_eq!(totp_counter(i64::MIN, 30, 1), 0);
+        assert_eq!(steam(b"k", i64::MIN).len(), 5);
+    }
 
     const RFC_SEED20: &[u8] = b"12345678901234567890";
     const RFC_SEED32: &[u8] = b"12345678901234567890123456789012";

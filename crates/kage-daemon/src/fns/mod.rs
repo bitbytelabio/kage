@@ -4,10 +4,12 @@ mod active;
 mod api;
 pub(crate) mod audit;
 pub(crate) mod browser;
+pub(crate) mod browser_login;
 pub(crate) mod captcha;
 mod codec;
 mod config;
 mod crawl;
+mod crawl_browser;
 pub(crate) mod expand;
 pub(crate) mod history;
 pub(crate) mod http;
@@ -20,6 +22,7 @@ pub(crate) mod oast;
 pub(crate) mod pack;
 mod payloads;
 pub(crate) mod persona;
+mod pool;
 mod porting;
 mod report;
 pub(crate) mod rewrite;
@@ -30,10 +33,86 @@ pub(crate) mod tap;
 pub(crate) mod vault;
 mod ws;
 
-use kage_script::{CallError, Registry};
+use kage_rpc::exit;
+use kage_script::{Args, CallError, Effect, FnDesc, Registry, registry::CallGuard};
 use serde_json::Value;
 
 use crate::daemon::Cx;
+
+/// Functions whose purpose is to return vault plaintext (or live OTP secrets).
+const REVEALS: &[&str] = &[
+    "account.reveal",
+    "account.totp",
+    "account.hotp",
+    "vault.reveal",
+    "passkey.export",
+    "pack.export",
+    // Recorded credentials and bodies, unredacted, in a file or a replayable snippet.
+    "export.har",
+    "export.snippet",
+    // Un-masks recorded traffic holding what scripts derived from secrets.
+    "secret.forget_derived",
+];
+
+/// Whether calling `fn_name` with `args` reveals vault or credential plaintext.
+pub(crate) fn is_reveal(fn_name: &str, args: &Value) -> bool {
+    let a = Args::new(fn_name, args);
+    REVEALS.contains(&fn_name)
+        || a.flag("reveal")
+        || a.flag("include_secrets")
+        || (fn_name == "seq.analyze" && seq::reads_traffic(args))
+}
+
+/// Session policy guard checked before every registry call (RPC, `exec`, `job.start script`).
+/// A paused job's sends wait for it to resume (or fail when it is cancelled), whichever
+/// function sends: `http.send` and the rest alike.
+pub(crate) fn call_gate() -> kage_script::registry::CallGate<Cx> {
+    std::sync::Arc::new(|cx: &Cx, effect: Effect| {
+        if effect != Effect::Sends {
+            return None;
+        }
+        let j = cx.job.as_ref().filter(|j| j.is_paused())?.clone();
+        Some(Box::pin(async move { j.gate().await }))
+    })
+}
+
+pub(crate) fn call_guard() -> CallGuard<Cx> {
+    std::sync::Arc::new(|cx: &Cx, desc: &FnDesc, args: &Value| {
+        let effect = desc.effect_of(args);
+        if cx.s.ro && effect != Effect::Reads {
+            return Err(CallError::new(
+                "read_only",
+                format!("{} {} in a read-only session", desc.name, effect.as_str()),
+                exit::DAEMON,
+            ));
+        }
+        let reveals = is_reveal(&desc.name, args);
+        if cx.s.ro && reveals {
+            return Err(CallError::new(
+                "read_only",
+                format!(
+                    "{} reveals vault values: not in a read-only session",
+                    desc.name
+                ),
+                exit::DAEMON,
+            ));
+        }
+        if reveals && cx.s.reveal_never() {
+            return Err(CallError::new(
+                "reveal_denied",
+                format!(
+                    "{} reveals vault values: this session set vault.reveal=never",
+                    desc.name
+                ),
+                exit::DAEMON,
+            )
+            .with_hint(
+                "clear it with `kage session set vault.reveal=` to allow audited per-call reveals",
+            ));
+        }
+        Ok(())
+    })
+}
 
 /// Builds the full registry.
 pub(crate) fn build() -> Registry<Cx> {
@@ -52,6 +131,7 @@ pub(crate) fn build() -> Registry<Cx> {
     jobs::register(&mut r);
     issues::register(&mut r);
     browser::register(&mut r);
+    browser_login::register(&mut r);
     captcha::register(&mut r);
     pack::register(&mut r);
     seq::register(&mut r);
@@ -64,6 +144,7 @@ pub(crate) fn build() -> Registry<Cx> {
     ws::register(&mut r);
     tap::register(&mut r);
     net::register(&mut r);
+    pool::register(&mut r);
     r
 }
 

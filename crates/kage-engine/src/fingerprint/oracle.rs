@@ -109,7 +109,11 @@ fn classify(ua: &str) -> (&'static str, String, &'static str) {
     } else {
         ("unknown", "0".to_owned())
     };
-    let os = if ua.contains("Macintosh") {
+    let os = if ua.contains("Android") {
+        "android"
+    } else if ua.contains("iPhone") || ua.contains("iPad") {
+        "ios"
+    } else if ua.contains("Macintosh") {
         "macos"
     } else if ua.contains("Windows") {
         "windows"
@@ -617,6 +621,10 @@ mod tests {
         assert_eq!(profile_id(edge), "edge-158-windows");
         assert_eq!(profile_id(firefox), "firefox-161-windows");
         assert_eq!(profile_id(safari), "safari-27-macos");
+        let android = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Mobile Safari/537.36";
+        let ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6 Mobile/15E148 Safari/604.1";
+        assert_eq!(profile_id(android), "chrome-160-android");
+        assert_eq!(profile_id(ios), "safari-26-ios");
     }
 
     /// The `|`-separated identity segment starting with `tag`.

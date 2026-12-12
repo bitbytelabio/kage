@@ -61,7 +61,8 @@ impl Stored {
     }
 }
 
-/// Stores a message (deduplicated by `ext_id`) and emits a `mail` event; returns its id when new.
+/// Stores a message (deduplicated by `ext_id`) and emits a `mail` event; returns its id when
+/// new, `None` when already stored, and the error when the insert failed.
 #[allow(clippy::too_many_arguments)]
 fn store(
     d: &Daemon,
@@ -75,7 +76,7 @@ fn store(
     links: &[String],
     raw: &str,
     flow: &str,
-) -> Option<i64> {
+) -> rusqlite::Result<Option<i64>> {
     // Header fields are target data printed outside fences: one line each.
     let (from, to, subject) = (
         kage_view::one_line(from, 300),
@@ -88,10 +89,9 @@ fn store(
         .execute(
             "INSERT OR IGNORE INTO mail_messages(box,ext_id,from_addr,to_addr,subject,text,codes,links,raw,flow,ts) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             params![box_id, ext_id, from, to, subject, text, serde_json::to_string(codes).unwrap_or_default(), serde_json::to_string(links).unwrap_or_default(), raw, flow, now()],
-        )
-        .ok()?;
+        )?;
     if n == 0 {
-        return None;
+        return Ok(None);
     }
     let id = c.last_insert_rowid();
     let session: String = c
@@ -108,7 +108,7 @@ fn store(
         &format!("{} from={} subject={:?} codes={} links={}", Handle::new(Kind::Mail, format!("{box_id}/{id}")), from, subject.chars().take(80).collect::<String>(), codes.len(), links.len()),
         json!({"box": box_id, "id": id, "from": from, "subject": subject, "codes": codes, "links": links.len()}),
     );
-    Some(id)
+    Ok(Some(id))
 }
 
 /// Routes an Interactsh SMTP hit on a mail probe into its mailbox.
@@ -137,7 +137,7 @@ pub(crate) fn ingest_oast_hit(d: &Daemon, h: &Hit) {
     } else {
         m.from.clone()
     };
-    store(
+    if let Err(e) = store(
         d,
         &box_id,
         &format!("oast:{}", h.id),
@@ -149,10 +149,12 @@ pub(crate) fn ingest_oast_hit(d: &Daemon, h: &Hit) {
         &m.links,
         raw,
         "smtp",
-    );
+    ) {
+        tracing::warn!("mail store: {e}");
+    }
 }
 
-fn store_fumi(d: &Daemon, m: &FumiMessage) {
+fn store_fumi(d: &Daemon, m: &FumiMessage) -> Result<(), CallError> {
     let to = m.envelope_to.to_ascii_lowercase();
     let box_id: String = d
         .state
@@ -196,12 +198,34 @@ fn store_fumi(d: &Daemon, m: &FumiMessage) {
         &links,
         "",
         &m.flow,
-    );
+    )
+    .map(drop)
+    .map_err(db_err)
+}
+
+/// Stores `msgs` in id order and stops at the first failure. Returns how many were stored, the
+/// highest id stored (the only safe ack point: acking moves a cursor) and the error, if any.
+fn store_batch(
+    mut msgs: Vec<FumiMessage>,
+    mut save: impl FnMut(&FumiMessage) -> Result<(), CallError>,
+) -> (usize, Option<i64>, Option<CallError>) {
+    msgs.sort_by_key(|m| m.id);
+    let mut last = None;
+    for (i, m) in msgs.iter().enumerate() {
+        if let Err(e) = save(m) {
+            return (i, last, Some(e));
+        }
+        last = Some(m.id);
+    }
+    (msgs.len(), last, None)
 }
 
 /// Pulls new fumi mail once. Read-only (own cursor, never DELETE) unless the server reports
 /// `api >= 2`, then per-consumer cursor plus `POST /v1/ack`. Returns `(new, degraded)`.
-pub(crate) async fn fetch_fumi(d: &Arc<Daemon>) -> Result<(usize, bool), CallError> {
+pub(crate) async fn fetch_fumi(
+    d: &Arc<Daemon>,
+    rules: Option<&kage_scope::ScopeRules>,
+) -> Result<(usize, bool), CallError> {
     let d2 = Arc::clone(d);
     let token = tokio::task::spawn_blocking(move || fumi_token(&d2))
         .await
@@ -212,7 +236,9 @@ pub(crate) async fn fetch_fumi(d: &Arc<Daemon>) -> Result<(usize, bool), CallErr
             .with_hint("kage secret set fumi.token TOKEN (or KAGE_FUMI_TOKEN)"));
     };
     let cfg = d.config.get().fumi;
-    let f = Fumi::new(&cfg.url, &token);
+    // Operator infrastructure (DR-2): resolved once, vetted, and dialed only there.
+    let pin = crate::egress::infra_pin(rules, &cfg.url).await?;
+    let f = Fumi::new(&cfg.url, &token).pinned(&pin.host, &pin.addrs);
     let api = f.health().await.map(|h| h.api).unwrap_or(0);
     let v2 = api >= 2;
     // A multi-consumer fumi: this consumer sees all mail (the `{}` recipient filter), once.
@@ -233,17 +259,15 @@ pub(crate) async fn fetch_fumi(d: &Arc<Daemon>) -> Result<(usize, bool), CallErr
             .list(if v2 { None } else { Some(cursor) }, 100, None, None)
             .await
             .map_err(|e| CallError::runtime(e.to_string()))?;
+        let more = page.has_more;
         let d2 = Arc::clone(d);
-        let msgs = page.messages.clone();
-        tokio::task::spawn_blocking(move || {
-            for m in &msgs {
-                store_fumi(&d2, m);
-            }
-        })
-        .await
-        .map_err(|e| CallError::runtime(e.to_string()))?;
-        n += page.messages.len();
-        if let Some(last) = page.messages.iter().map(|m| m.id).max() {
+        // Only mail durably in `mail_messages` is acked: fumi never returns acked mail.
+        let (stored, last, err) =
+            tokio::task::spawn_blocking(move || store_batch(page.messages, |m| store_fumi(&d2, m)))
+                .await
+                .map_err(|e| CallError::runtime(e.to_string()))?;
+        n += stored;
+        if let Some(last) = last {
             cursor = cursor.max(last);
             d.state.kv_set("fumi.cursor", &cursor.to_string())?;
             if v2 {
@@ -252,7 +276,10 @@ pub(crate) async fn fetch_fumi(d: &Arc<Daemon>) -> Result<(usize, bool), CallErr
                     .map_err(|e| CallError::runtime(e.to_string()))?;
             }
         }
-        if !page.has_more {
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if !more {
             break;
         }
     }
@@ -296,7 +323,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("mail.new", Effect::Mutates)
             .doc("A test mailbox: fumi (`k-<random>@<fumi.domain>`, needs secret fumi.token) or oast (Interactsh SMTP on a probe domain). Linked to an account when given. `{{mail:BOX}}` expands to its address.")
             .returns("map")
-            .opts(&[("provider", "string", "fumi or oast (default: fumi when a token is set, else oast)"), ("label", "string", "label"), ("account", "string", "account to link")]),
+            .opts(&[("provider", "string", "fumi or oast (default: fumi when a token is set, else oast)"), ("label", "string", "label"), ("account", "string", "account to link")])
+            .enum_values("provider", &["fumi", "oast"]),
         |cx: Cx, v| async move {
             let a = Args::new("mail.new", &v);
             let d = Arc::clone(&cx.d);
@@ -311,6 +339,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     (format!("{local}@{}", cx.d.config.get().fumi.domain), String::new())
                 }
                 "oast" => {
+                    super::http::spend_async(&cx, 1).await?;
                     let t = super::expand::token(&cx).await;
                     let (nonce, domain) = cx.d.oast.probe(&cx, &a.str_or("label", ""), "mail", t).await?;
                     (format!("{local}@{domain}"), nonce)
@@ -342,7 +371,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let mut out = json!({"box": id, "h": format!("kage://mail/{id}"), "address": address, "provider": provider});
             if provider == "fumi" {
                 let d = Arc::clone(&cx.d);
-                if let Ok((_, true)) = fetch_fumi(&d).await {
+                if let Ok((_, true)) = fetch_fumi(&d, crate::egress::enforced_rules(&cx).as_ref()).await {
                     out["warning"] = json!("fumi: api<2, degraded (another consumer may delete mail first)");
                 }
             }
@@ -351,17 +380,33 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("mail.ls", Effect::Reads)
-            .doc("Mailboxes, or the messages of one (subject, from, codes, links). `all` lists fumi mail not addressed to a Kage mailbox (sink forwards included).")
+            .dynamic_effect(|args| {
+                let a = Args::new("mail.ls", args);
+                if a.flag("cached") {
+                    Effect::Reads
+                } else if a.flag("all") || a.str("box").is_some() {
+                    Effect::Mutates
+                } else {
+                    Effect::Reads
+                }
+            })
+            .doc("Mailboxes, or the messages of one (subject, from, codes, links). `all` lists fumi mail not addressed to a Kage mailbox (sink forwards included). With `cached=true`, reads stored messages without polling (read-only).")
             .opt_arg("box", "string", "mailbox id or kage://mail/ handle")
             .returns("map")
-            .opts(&[("all", "bool", "fumi mail outside Kage mailboxes"), ("after", "int", "messages with id > after"), ("limit", "int", "rows (default 50)")]),
+            .opts(&[
+                ("all", "bool", "fumi mail outside Kage mailboxes"),
+                ("after", "int", "messages with id > after"),
+                ("limit", "int", "rows (default 50)"),
+                ("cached", "bool", "read stored messages only without polling"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("mail.ls", &v);
             let limit = usize::try_from(a.i64_or("limit", 50)?.clamp(1, 1000)).unwrap_or(50);
+            let cached = a.bool("cached")?;
             if a.bool("all")? {
-                // A read-only session sees what is stored; fetching would write.
-                if !cx.s.ro {
-                    let _ = fetch_fumi(&cx.d).await;
+                if !cached && !cx.s.ro {
+                    super::http::spend_async(&cx, 1).await?;
+                    let _ = fetch_fumi(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await;
                 }
                 return Ok(json!({"items": messages(&cx.d, "all", a.i64_or("after", 0)?, limit)?}));
             }
@@ -369,7 +414,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 None => Ok(json!({"items": boxes(&cx.d)?})),
                 Some(b) => {
                     let (id, _) = box_of(&b)?;
-                    if !cx.s.ro {
+                    if !cached && !cx.s.ro {
+                        super::http::spend_async(&cx, 1).await?;
                         let _ = poll_box(&cx, &id).await;
                     }
                     Ok(json!({"items": messages(&cx.d, &id, a.i64_or("after", 0)?, limit)?}))
@@ -402,14 +448,28 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("mail.wait", Effect::Reads)
-            .doc("Waits (≤ 55 s) for a new message in a mailbox matching `from`/`subject` regexes; returns {subject, from, codes[≤10], links[≤50]} or {pending: true} (CLI exit 5: wait again).")
+        FnDesc::new("mail.wait", Effect::Mutates)
+            .dynamic_effect(|args| {
+                if Args::new("mail.wait", args).flag("cached") {
+                    Effect::Reads
+                } else {
+                    Effect::Mutates
+                }
+            })
+            .doc("Waits (≤ 55 s) for a new message in a mailbox matching `from`/`subject` regexes; returns {subject, from, codes[≤10], links[≤50]} or {pending: true} (CLI exit 5: wait again). With `cached=true`, checks stored messages once without polling or advancing the session cursor (read-only).")
             .arg("box", "string", "mailbox id or handle")
             .returns("map")
-            .opts(&[("from", "string", "regex on From"), ("subject", "string", "regex on Subject"), ("timeout", "int", "seconds (default 50)"), ("after", "int", "only messages with id > after (default: after the last one this session's waits returned)")]),
+            .opts(&[
+                ("from", "string", "regex on From"),
+                ("subject", "string", "regex on Subject"),
+                ("timeout", "int", "seconds (default 50)"),
+                ("after", "int", "only messages with id > after (default: after the last one this session's waits returned)"),
+                ("cached", "bool", "check stored messages only without polling or updating cursor"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("mail.wait", &v);
             let (id, _) = box_of(&a.req_str("box")?)?;
+            let cached = a.bool("cached")?;
             let re = |k: &str| -> Result<Option<regex::Regex>, CallError> {
                 a.str(k).map(|p| regex::Regex::new(&format!("(?i){p}")).map_err(|e| CallError::usage(format!("{k}: {e}")))).transpose()
             };
@@ -420,9 +480,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 Some(n) => n,
                 None => cx.d.state.kv_get(&seen_key).and_then(|v| v.parse().ok()).unwrap_or(0),
             };
-            let deadline = Instant::now() + Duration::from_secs(u64::try_from(a.i64_or("timeout", 50)?.clamp(0, 55)).unwrap_or(50));
+            let deadline = if cached {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(u64::try_from(a.i64_or("timeout", 50)?.clamp(0, 55)).unwrap_or(50))
+            };
+            // One wait call (however many polls) is one request of the session's budget.
+            if !cached && !cx.s.ro {
+                super::http::spend_async(&cx, 1).await?;
+            }
             loop {
-                if !cx.s.ro {
+                if !cached && !cx.s.ro {
                     let _ = poll_box(&cx, &id).await;
                 }
                 let found = messages(&cx.d, &id, after, 500)?.into_iter().find(|m| {
@@ -430,7 +498,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         && subj_re.as_ref().is_none_or(|r| r.is_match(m["subject"].as_str().unwrap_or_default()))
                 });
                 if let Some(m) = found {
-                    if !cx.s.ro {
+                    if !cached && !cx.s.ro {
                         cx.d.state.kv_set(&seen_key, &m["id"].as_i64().unwrap_or(0).to_string())?;
                     }
                     return Ok(m);
@@ -511,7 +579,14 @@ async fn poll_imported(cx: &Cx, id: &str) -> Result<(), CallError> {
     let der = base64::engine::general_purpose::STANDARD
         .decode(s("private_key").trim())
         .map_err(|e| CallError::runtime(format!("private key: {e}")))?;
-    let cfg = kage_oast::Config::new(s("endpoint"));
+    let ep = kage_oast::Endpoint::parse(&s("endpoint"))
+        .map_err(|e| CallError::usage(format!("imported Interactsh endpoint: {e}")))?;
+    crate::oast::public_gate(&ep.host, cx.d.config.get().oast.allow_public)?;
+    let (cfg, _) = crate::oast::vetted(
+        &kage_oast::Config::new(s("endpoint")),
+        crate::egress::enforced_rules(cx).as_ref(),
+    )
+    .await?;
     let sess = kage_oast::Session::restore(
         &cfg,
         kage_oast::SessionState {
@@ -539,15 +614,13 @@ async fn poll_imported(cx: &Cx, id: &str) -> Result<(), CallError> {
             } else {
                 m.from.clone()
             };
-            store(
+            if let Err(e) = store(
                 &d,
                 &id,
                 &format!(
                     "oast:{}:{}",
                     i.unique_id,
-                    i.timestamp
-                        .map(|t| t.timestamp_millis())
-                        .unwrap_or_default()
+                    i.timestamp.map(|t| t.as_millisecond()).unwrap_or_default()
                 ),
                 &from,
                 &m.to,
@@ -557,7 +630,9 @@ async fn poll_imported(cx: &Cx, id: &str) -> Result<(), CallError> {
                 &m.links,
                 &i.raw_request,
                 "smtp",
-            );
+            ) {
+                tracing::warn!("mail store: {e}");
+            }
         }
     })
     .await
@@ -569,6 +644,12 @@ async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
     // Polling stores messages and OAST hits (and files findings): not for read-only sessions.
     if cx.s.ro {
         return Ok(());
+    }
+    // `all` is the fumi catch-all (sink forwards), not a `mail_boxes` row.
+    if id == "all" {
+        return fetch_fumi(&cx.d, crate::egress::enforced_rules(cx).as_ref())
+            .await
+            .map(drop);
     }
     let provider: String =
         cx.d.state
@@ -582,10 +663,48 @@ async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
             .map_err(db_err)?
             .ok_or_else(|| CallError::not_found(format!("no mailbox {id}")))?;
     if provider == "fumi" {
-        fetch_fumi(&cx.d).await.map(drop)
+        fetch_fumi(&cx.d, crate::egress::enforced_rules(cx).as_ref())
+            .await
+            .map(drop)
     } else if provider == "oast-import" {
         poll_imported(cx, id).await
     } else {
-        super::oast::poll_and_emit(&cx.d).await.map(drop)
+        super::oast::poll_and_emit(&cx.d, crate::egress::enforced_rules(cx).as_ref())
+            .await
+            .map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msgs(ids: &[i64]) -> Vec<FumiMessage> {
+        ids.iter()
+            .map(|&id| FumiMessage {
+                id,
+                ..FumiMessage::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_store_is_not_acked() {
+        let mut seen = Vec::new();
+        let (stored, last, err) = store_batch(msgs(&[7, 5, 6]), |m| {
+            seen.push(m.id);
+            if m.id == 6 {
+                Err(CallError::runtime("disk full"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!((stored, last), (1, Some(5)));
+        assert!(err.is_some());
+        assert_eq!(seen, [5, 6]);
+
+        let (stored, last, err) = store_batch(msgs(&[7, 5, 6]), |_| Ok(()));
+        assert_eq!((stored, last), (3, Some(7)));
+        assert!(err.is_none());
     }
 }

@@ -151,6 +151,12 @@ pub(crate) fn file_from(
     }
 }
 
+/// Whether a finding of confidence `c` is below the project's `scan.threshold`.
+pub(crate) fn below_threshold(d: &Daemon, c: kage_scan::Confidence) -> bool {
+    c < kage_scan::Confidence::parse(&d.config.get().scan.threshold)
+        .unwrap_or(kage_scan::Confidence::Tentative)
+}
+
 /// Rebuilds the policy from `kage.toml` (after an edit of `[scan]`).
 pub(crate) fn reload_policy(d: &Daemon) -> Result<(), CallError> {
     let p = ScanPolicy::build(&d.config.get().scan)?;
@@ -183,8 +189,6 @@ impl Passive {
     /// Scans exchanges and files new issues; returns their ids.
     pub(crate) fn scan(&self, d: &Daemon, ids: &[String]) -> Vec<i64> {
         let mut out = Vec::new();
-        let threshold = kage_scan::Confidence::parse(&d.config.get().scan.threshold)
-            .unwrap_or(kage_scan::Confidence::Tentative);
         for id in ids {
             let Ok(Some(v)) = d.traffic.scan_view(id, SCAN_BODY) else {
                 continue;
@@ -205,7 +209,7 @@ impl Passive {
                 content_type: &v.content_type,
             });
             for i in res.issues {
-                if i.confidence < threshold {
+                if below_threshold(d, i.confidence) {
                     continue;
                 }
                 let ni = NewIssue {
@@ -289,13 +293,15 @@ fn filters_json(s: &ScanConfig) -> Value {
 /// Whether `id` names a passive rule or a built-in active check.
 fn known_rule(d: &Daemon, id: &str) -> bool {
     d.passive.scanner.rules().any(|r| r.id == id)
-        || kage_scan::ACTIVE_CHECKS.iter().any(|(c, _)| *c == id)
+        || kage_scan::ACTIVE_CHECKS
+            .iter()
+            .any(|c| c.name == id || c.rules.contains(&id))
 }
 
 fn register_policy(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("scan.rules", Effect::Reads)
-            .doc("The passive rules (built-in and <data>/scan/*.rhai) and built-in active checks, with whether the scan policy disables them: {id, name, severity, cwe, kind, disabled}.")
+            .doc("The passive rules (built-in and <data>/scan/*.rhai) and built-in active checks, with whether the scan policy disables them: {id, name, severity, cwe, kind, disabled}; active checks add scope (exchange, or host: once per origin per job) and the issue rules they file.")
             .returns("map"),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
@@ -310,8 +316,12 @@ fn register_policy(r: &mut Registry<Cx>) {
                     })
                     .collect();
                 items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-                for (c, _) in kage_scan::ACTIVE_CHECKS {
-                    items.push(json!({"id": c, "name": c, "severity": "", "cwe": [], "kind": "active", "disabled": disabled.contains(*c)}));
+                for c in kage_scan::ACTIVE_CHECKS {
+                    let scope = match c.scope {
+                        kage_scan::CheckScope::Exchange => "exchange",
+                        kage_scan::CheckScope::Host => "host",
+                    };
+                    items.push(json!({"id": c.name, "name": c.name, "severity": "", "cwe": [], "kind": "active", "scope": scope, "rules": c.rules, "disabled": disabled.contains(c.name)}));
                 }
                 Ok(json!({"items": items, "meta": {"total": items.len()}}))
             })
@@ -369,6 +379,8 @@ fn register_policy(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("scan.filter_rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Removes the alert filter at `index` (see scan.filter_ls).")
             .arg("index", "int", "filter index")
             .returns("map"),
@@ -516,6 +528,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("issue.set", Effect::Mutates)
+            .idempotent()
             .doc("Triage: sets state (new, confirmed, false_positive, fixed, reported), severity and/or a note.")
             .arg("id", "string", "issue id or handle")
             .returns("map")

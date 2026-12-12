@@ -202,7 +202,7 @@ fn error_log_counts_and_forgets() {
     s.note_error(1, ERR_CLASS_EXPANSION);
     let e = log.get(1).expect("entry");
     assert_eq!((e.class.as_str(), e.count), (ERR_CLASS_EXPANSION, 2));
-    assert!(e.at <= chrono::Utc::now());
+    assert!(e.at <= jiff::Timestamp::now());
     log.forget(1);
     assert!(log.get(1).is_none());
     // A set compiled without a log drops errors.

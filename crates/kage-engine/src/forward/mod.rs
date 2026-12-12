@@ -65,6 +65,11 @@ pub(crate) struct ProxyCore {
     pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
     pub upstream_h3: std::sync::RwLock<crate::UpstreamH3>,
     pub alt_svc: crate::altsvc::AltSvcCache,
+    /// Optional TCP dialer override (e.g. macOS `--tun` `IP_BOUND_IF` binding) so direct dials,
+    /// upstream proxy dials, and rewrite/intercept retargets do not self-loop into `utunN`.
+    pub direct_tcp: std::sync::RwLock<Option<crate::upstream::DirectTcpDialFn>>,
+    /// Set `false` while macOS `--tun` is active so unbound QUIC sockets do not loop into `utunN`.
+    pub allow_tunnel_h3: std::sync::atomic::AtomicBool,
 }
 
 impl ProxyCore {
@@ -75,12 +80,37 @@ impl ProxyCore {
         target_addr: &str,
     ) -> Result<crate::upstream::BoxUpstreamIo, ProxyError> {
         let tls = self.tls_policy();
+        let direct_tcp = self
+            .direct_tcp
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         match &self.scope_gate {
-            None => crate::upstream::dial_upstream(proxy_url, target_addr, &tls).await,
+            None => {
+                crate::upstream::dial_upstream_with(
+                    proxy_url,
+                    target_addr,
+                    &tls,
+                    direct_tcp.as_ref(),
+                )
+                .await
+            }
             Some(gate) => {
-                crate::upstream::dial_gated(gate.as_ref(), proxy_url, target_addr, &tls).await
+                crate::upstream::dial_gated_with(
+                    gate.as_ref(),
+                    proxy_url,
+                    target_addr,
+                    &tls,
+                    direct_tcp.as_ref(),
+                )
+                .await
             }
         }
+    }
+
+    pub(crate) fn allow_tunnel_h3(&self) -> bool {
+        self.allow_tunnel_h3
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Dials for a flow of `conn_ctx`: a tunnel from `Proxy::serve_tunnel` re-dials its own
@@ -93,7 +123,7 @@ impl ProxyCore {
         target_addr: &str,
     ) -> Result<crate::upstream::BoxUpstreamIo, ProxyError> {
         match conn_ctx.tunnel_dial.get() {
-            Some(d) => (d.0)().await,
+            Some(d) => (d.0)(None).await,
             None => self.dial(proxy_url, target_addr).await,
         }
     }
@@ -171,6 +201,9 @@ pub(crate) enum UpstreamTransport {
     PlainHttp(Arc<H1Pool>),
     /// MITM TLS (or tunneled) HTTP/1.1: live sender plus optional redialer when the upstream closes.
     MitmH1(Arc<H1Upstream>),
+    /// MITM HTTP/1.1 to one fixed target for a multiplexed client (HTTP/3): pooled, so a long
+    /// response never blocks another stream.
+    PooledH1(Arc<PooledH1>),
     /// MITM TLS HTTP/2: multiplexed over the established TLS upstream connection, redialed when
     /// the server did not process a request.
     MitmH2(Arc<H2Upstream<HyperH2Sender>>),
@@ -189,7 +222,7 @@ impl UpstreamTransport {
             #[cfg(feature = "browser-fingerprint")]
             Self::MitmH2Mirror(_) => Version::HTTP_2,
             Self::H3(_) => Version::HTTP_3,
-            Self::PlainHttp(_) | Self::MitmH1(_) => Version::HTTP_11,
+            Self::PlainHttp(_) | Self::MitmH1(_) | Self::PooledH1(_) => Version::HTTP_11,
         }
     }
 }
@@ -340,6 +373,45 @@ impl H1Pool {
         if idle.len() > H1_POOL_MAX_IDLE {
             idle.remove(0);
         }
+    }
+}
+
+/// MITM HTTP/1.1 to one fixed target for a multiplexed client (HTTP/3): each request takes a
+/// ready pooled connection or dials another, so a long response never blocks another stream.
+pub(crate) struct PooledH1 {
+    pub(crate) idle: H1Pool,
+    pub(crate) key: H1Key,
+    pub(crate) dial: H1DialFn,
+}
+
+impl PooledH1 {
+    pub(crate) async fn send(
+        &self,
+        req: Request<HttpBody>,
+        is_head: bool,
+    ) -> Result<Response<hyper::body::Incoming>, ProxyError> {
+        let mut sender = loop {
+            match self.idle.take(&self.key) {
+                Some(mut s) => {
+                    if s.ready().await.is_ok() {
+                        break s;
+                    }
+                }
+                None => break (self.dial)().await?,
+            }
+        };
+        sender
+            .ready()
+            .await
+            .map_err(|e| crate::detect::map_hyper_error(&e, is_head))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| crate::detect::map_hyper_error(&e, is_head))?;
+        if !is_upstream_close(&resp) {
+            self.idle.put(self.key.clone(), sender);
+        }
+        Ok(resp)
     }
 }
 
@@ -683,4 +755,87 @@ pub(crate) async fn forward_flow(
         stream_done_guard,
         client_version,
     )
+}
+
+#[cfg(test)]
+mod pooled_h1_tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_streaming_response_does_not_block_the_next_request() {
+        let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = ln.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&accepts);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = ln.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    loop {
+                        let mut buf = vec![0u8; 4096];
+                        let mut head = Vec::new();
+                        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let Ok(n) = s.read(&mut buf).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            head.extend_from_slice(&buf[..n]);
+                        }
+                        if head.starts_with(b"GET /slow") {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+                                .await;
+                            // Held open: the response never ends.
+                            tokio::time::sleep(Duration::from_secs(3600)).await;
+                            return;
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+        let dial: H1DialFn = Arc::new(move || {
+            Box::pin(async move {
+                let s = TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| ProxyError::UpstreamDial(e.to_string()))?;
+                let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(s))
+                    .await
+                    .map_err(|e| ProxyError::UpstreamDial(e.to_string()))?;
+                tokio::spawn(conn);
+                Ok(sender)
+            })
+        });
+        let pooled = PooledH1 {
+            idle: H1Pool::default(),
+            key: ("https".to_owned(), addr.to_string(), None),
+            dial,
+        };
+        let get = |path: &str| {
+            Request::get(path)
+                .header("host", "x")
+                .body(empty_body())
+                .expect("request")
+        };
+        let slow = pooled.send(get("/slow"), false).await.expect("slow");
+        assert_eq!(slow.status(), StatusCode::OK);
+        let fast = tokio::time::timeout(Duration::from_secs(2), pooled.send(get("/fast"), false))
+            .await
+            .expect("not blocked by the streaming response")
+            .expect("fast");
+        assert_eq!(fast.status(), StatusCode::OK);
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        drop(slow);
+    }
 }

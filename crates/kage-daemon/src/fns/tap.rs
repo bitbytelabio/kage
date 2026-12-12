@@ -209,6 +209,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("tap.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Removes a tap.")
             .arg("id", "int", "tap id")
             .returns("map"),

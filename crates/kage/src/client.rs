@@ -408,11 +408,3 @@ impl Conn {
 pub(crate) fn stdout_tty() -> bool {
     std::io::stdout().is_terminal()
 }
-
-/// A unique-enough suffix for files in the project's private daemon dir.
-pub(crate) fn rand_suffix() -> String {
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    format!("{n:x}")
-}

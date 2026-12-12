@@ -1,10 +1,13 @@
-//! HTTP/1 header-name canonicalization.
+//! HTTP header helpers shared by kage crates: HTTP/1 header-name canonicalization and a
+//! stateless HPACK encoder ([`hpack`]).
 //!
 //! Persisted and wire header maps key their entries by the Title-Case form of the header
 //! name (`content-type` becomes `Content-Type`), so lookups and stored data agree on one
 //! spelling.
 
 #![forbid(unsafe_code)]
+
+pub mod hpack;
 
 /// Returns the Title-Case form of the header name `name`: the first letter and every letter
 /// after a `-` are upper-cased, all other letters lower-cased.

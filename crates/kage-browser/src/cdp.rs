@@ -20,6 +20,8 @@ use crate::{Error, Result};
 
 const MAX_MESSAGE_BYTES: usize = 64 << 20;
 const EVENT_CAPACITY: usize = 1024;
+/// Shortest wait of a paused-aware deadline (paused time moves it as fast as the clock).
+pub(crate) const PAUSED_POLL: Duration = Duration::from_millis(100);
 
 /// A CDP notification.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +75,18 @@ struct Frame {
 struct FrameError {
     code: i64,
     message: String,
+}
+
+/// A call's pending entry, removed on drop (a no-op once its reply took it).
+struct PendingGuard<'a> {
+    pending: &'a Mutex<Pending>,
+    id: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.pending).remove(&self.id);
+    }
 }
 
 fn lock(m: &Mutex<Pending>) -> std::sync::MutexGuard<'_, Pending> {
@@ -288,9 +302,19 @@ impl CdpClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        if self.is_closed() {
-            return Err(Error::Transport("CDP connection is closed".into()));
-        }
+        self.call_ext(session, method, params, timeout, &|| Duration::ZERO)
+            .await
+    }
+
+    /// Like [`Self::call`], extending `timeout` by any pause duration reported by `paused`.
+    pub async fn call_ext(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        paused: &(dyn Fn() -> Duration + Send + Sync),
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = Map::with_capacity(4);
         msg.insert("id".into(), id.into());
@@ -301,17 +325,37 @@ impl CdpClient {
         if let Some(s) = session {
             msg.insert("sessionId".into(), s.into());
         }
-        let (tx, rx) = oneshot::channel();
-        lock(&self.pending).insert(id, tx);
+        let (tx, mut rx) = oneshot::channel();
+        {
+            // Check `closed` under the same lock as `pending.insert` so a concurrent `shut()`
+            // cannot drain `pending` just before we insert.
+            let mut pending = lock(&self.pending);
+            if self.is_closed() {
+                return Err(Error::Transport("CDP connection is closed".into()));
+            }
+            pending.insert(id, tx);
+        }
+        // Removes the entry however this call ends, a dropped future included.
+        let _pending = PendingGuard {
+            pending: &self.pending,
+            id,
+        };
         if self.tx.send(Value::Object(msg).to_string()).is_err() {
-            lock(&self.pending).remove(&id);
             return Err(Error::Transport("CDP writer closed".into()));
         }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(r) => r.unwrap_or_else(|_| Err(Error::Transport("CDP reply dropped".into()))),
-            Err(_) => {
-                lock(&self.pending).remove(&id);
-                Err(Error::Timeout(format!("CDP {method}")))
+        let (start, p0) = (tokio::time::Instant::now(), paused());
+        loop {
+            // While paused the deadline keeps moving with the clock: wait in steps, not a spin.
+            let deadline = (start + timeout + paused().saturating_sub(p0))
+                .max(tokio::time::Instant::now() + PAUSED_POLL);
+            match tokio::time::timeout_at(deadline, &mut rx).await {
+                Ok(r) => {
+                    return r.unwrap_or_else(|_| Err(Error::Transport("CDP reply dropped".into())));
+                }
+                Err(_)
+                    if tokio::time::Instant::now()
+                        < start + timeout + paused().saturating_sub(p0) => {}
+                Err(_) => return Err(Error::Timeout(format!("CDP {method}"))),
             }
         }
     }

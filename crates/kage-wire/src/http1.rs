@@ -90,6 +90,8 @@ pub struct RawResponse {
     pub head: Vec<u8>,
     /// The body with transfer and content encodings removed.
     pub body: Vec<u8>,
+    /// A `Content-Encoding` was removed from `body` (a corrupt or unsupported one is kept).
+    pub decoded: bool,
     pub close_after: bool,
     pub header_end_at: Instant,
     pub body_end_at: Instant,
@@ -301,11 +303,12 @@ pub async fn read_response(
     };
     let body_end_at = Instant::now();
 
-    let body = decode_body(&head, body);
+    let (body, _, decoded) = decode_body_checked(&head, body, MAX_RESPONSE);
     continue_block.extend_from_slice(&head);
     Ok(RawResponse {
         head: continue_block,
         body,
+        decoded,
         close_after,
         header_end_at,
         body_end_at,
@@ -396,6 +399,13 @@ pub fn decode_body(head: &[u8], body: Vec<u8>) -> Vec<u8> {
 
 /// Like [`decode_body`], capping the decoded output at `cap` bytes and reporting truncation.
 pub fn decode_body_capped(head: &[u8], body: Vec<u8>, cap: usize) -> (Vec<u8>, bool) {
+    let (body, truncated, _) = decode_body_checked(head, body, cap);
+    (body, truncated)
+}
+
+/// Like [`decode_body_capped`], also saying whether a coding was removed (`false`: `body` is
+/// returned as received, still encoded when the header names a coding).
+pub fn decode_body_checked(head: &[u8], body: Vec<u8>, cap: usize) -> (Vec<u8>, bool, bool) {
     let mut single_enc: Option<Vec<u8>> = None;
     for raw in headers_all(head, "content-encoding") {
         for tok in raw.split(|&b| b == b',') {
@@ -405,13 +415,13 @@ pub fn decode_body_capped(head: &[u8], body: Vec<u8>, cap: usize) -> (Vec<u8>, b
             }
             if single_enc.is_some() {
                 // Stacked Content-Encoding: leave untouched.
-                return (body, false);
+                return (body, false, false);
             }
             single_enc = Some(tok.to_ascii_lowercase());
         }
     }
     let Some(enc) = single_enc else {
-        return (body, false);
+        return (body, false, false);
     };
     let decoded = match enc.as_slice() {
         b"gzip" | b"x-gzip" => read_capped(flate2::read::MultiGzDecoder::new(body.as_slice()), cap),
@@ -432,15 +442,25 @@ pub fn decode_body_capped(head: &[u8], body: Vec<u8>, cap: usize) -> (Vec<u8>, b
         _ => None,
     };
     match decoded {
-        Some((out, truncated)) => (out, truncated),
-        None => (body, false),
+        Some((out, truncated)) => (out, truncated, true),
+        None => (body, false, false),
     }
 }
 
-fn read_capped(reader: impl Read, cap: usize) -> Option<(Vec<u8>, bool)> {
+fn read_capped(mut reader: impl Read, cap: usize) -> Option<(Vec<u8>, bool)> {
     let mut out = Vec::new();
-    let take_limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
-    reader.take(take_limit).read_to_end(&mut out).ok()?;
+    let mut buf = [0u8; 8192];
+    while out.len() <= cap {
+        let want = buf.len().min(cap + 1 - out.len());
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // A body cut short (a capped raw read) still yields the prefix it decoded.
+            Err(_) if !out.is_empty() => return Some((out, true)),
+            Err(_) => return None,
+        }
+    }
     let truncated = out.len() > cap;
     if truncated {
         out.truncate(cap);

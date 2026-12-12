@@ -23,6 +23,113 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncConn f
 /// Boxed connection returned by a [`DialFn`].
 pub type BoxConn = Box<dyn AsyncConn>;
 
+/// How long a [`LazyConn`] read waits before dialing (a client speaking first has sent its
+/// TLS hello by then).
+pub(crate) const LAZY_DIAL_GRACE: Duration = Duration::from_millis(500);
+
+/// An upstream dialed only when first needed: on the first write, or when a read has waited
+/// `grace` (a server-first protocol). A tunnel to an IP can so learn its client's TLS name,
+/// and follow that name's route, before anything is dialed; dropped unused, it never dials.
+pub(crate) struct LazyConn {
+    state: LazyState,
+    grace: Duration,
+}
+
+enum LazyState {
+    Idle {
+        dial: Option<BoxFuture<'static, Option<BoxConn>>>,
+        wait: Option<Pin<Box<tokio::time::Sleep>>>,
+    },
+    Dialing(BoxFuture<'static, Option<BoxConn>>),
+    Ready(BoxConn),
+    Failed,
+}
+
+impl LazyConn {
+    pub(crate) fn new(dial: BoxFuture<'static, Option<BoxConn>>, grace: Duration) -> Self {
+        Self {
+            state: LazyState::Idle {
+                dial: Some(dial),
+                wait: None,
+            },
+            grace,
+        }
+    }
+
+    /// Drives the state to a connection; `read` waits out the grace period first.
+    fn poll_conn(&mut self, cx: &mut Context<'_>, read: bool) -> Poll<io::Result<&mut BoxConn>> {
+        loop {
+            match &mut self.state {
+                LazyState::Idle { dial, wait } => {
+                    if read {
+                        let grace = self.grace;
+                        let w = wait.get_or_insert_with(|| Box::pin(tokio::time::sleep(grace)));
+                        ready!(w.as_mut().poll(cx));
+                    }
+                    let Some(d) = dial.take() else {
+                        self.state = LazyState::Failed;
+                        continue;
+                    };
+                    self.state = LazyState::Dialing(d);
+                }
+                LazyState::Dialing(f) => {
+                    self.state = match ready!(f.as_mut().poll(cx)) {
+                        Some(c) => LazyState::Ready(c),
+                        None => LazyState::Failed,
+                    };
+                }
+                LazyState::Ready(_) => break,
+                LazyState::Failed => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "upstream dial failed",
+                    )));
+                }
+            }
+        }
+        match &mut self.state {
+            LazyState::Ready(c) => Poll::Ready(Ok(c)),
+            _ => unreachable!("the loop breaks only when ready"),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for LazyConn {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let c = ready!(self.get_mut().poll_conn(cx, true))?;
+        Pin::new(c).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for LazyConn {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let c = ready!(self.get_mut().poll_conn(cx, false))?;
+        Pin::new(c).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().state {
+            LazyState::Ready(c) => Pin::new(c).poll_flush(cx),
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().state {
+            LazyState::Ready(c) => Pin::new(c).poll_shutdown(cx),
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+}
+
 /// Why a dial or resolve failed.
 #[derive(Debug, thiserror::Error)]
 pub enum DialError {
@@ -50,7 +157,51 @@ pub type Udp4ResolverFn = Arc<
 >;
 
 /// Connect timeout of [`direct_dialer`] (`http.DefaultTransport`'s 30 s).
-const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The upstream proxy (and TLS policy for an `https://` proxy) a TCP target goes through.
+pub type RouteFn =
+    Arc<dyn Fn(&str) -> (Option<url::Url>, Arc<kage_engine::UpstreamTlsPolicy>) + Send + Sync>;
+
+/// Adapts a [`DialFn`] into a `kage_engine::DirectTcpDialFn` so upstream proxy connects go
+/// through custom transports (e.g. macOS `--tun` `IP_BOUND_IF` sockets).
+fn as_direct_tcp(cancel: CancellationToken, direct: DialFn) -> kage_engine::DirectTcpDialFn {
+    Arc::new(move |addr: String| {
+        let cancel = cancel.clone();
+        let direct = Arc::clone(&direct);
+        Box::pin(async move {
+            let conn = direct(cancel, "tcp".to_owned(), addr)
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            Ok(Box::new(ConnIo(conn)) as kage_engine::BoxUpstreamIo)
+        })
+    })
+}
+
+/// A dialer honoring `--upstream`/`net.routes`: `direct` when `route` names no proxy, and uses
+/// `direct` to reach the upstream proxy itself (preserving e.g. `IP_BOUND_IF` on macOS TUN).
+pub fn routed_dialer(route: RouteFn, direct: DialFn) -> DialFn {
+    Arc::new(
+        move |cancel: CancellationToken, network: String, addr: String| {
+            let (proxy, tls) = route(&addr);
+            let Some(proxy) = proxy else {
+                return direct(cancel, network, addr);
+            };
+            let direct_tcp = as_direct_tcp(cancel.clone(), Arc::clone(&direct));
+            Box::pin(async move {
+                tokio::select! {
+                    () = cancel.cancelled() => Err(DialError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        format!("dial {addr}: cancelled"),
+                    ))),
+                    res = kage_engine::dial_upstream_with(Some(&proxy), &addr, &tls, Some(&direct_tcp)) => res
+                        .map(|io| Box::new(io) as BoxConn)
+                        .map_err(|e| DialError::Other(Box::new(e))),
+                }
+            })
+        },
+    )
+}
 
 /// A dialer connecting straight to the target with a 30 s timeout.
 pub fn direct_dialer() -> DialFn {
@@ -146,6 +297,8 @@ pub fn gated_dialer(gate: Arc<dyn ScopeGate>, base: DialFn) -> DialFn {
                     Route::Pinned(ips) => ips,
                 };
                 let port = addr_port(&addr)?;
+                // Single deadline across all pinned IPs so multi-A/AAAA hosts cannot multiply timeout.
+                let deadline = tokio::time::Instant::now() + DIRECT_DIAL_TIMEOUT;
                 let mut last = None;
                 for &ip in &ips {
                     if (network == "tcp4" && !ip.is_ipv4()) || (network == "tcp6" && !ip.is_ipv6())
@@ -153,9 +306,20 @@ pub fn gated_dialer(gate: Arc<dyn ScopeGate>, base: DialFn) -> DialFn {
                         continue;
                     }
                     let target = SocketAddr::new(ip, port).to_string();
-                    match base(cancel.clone(), network.clone(), target).await {
-                        Ok(conn) => return Ok(conn),
-                        Err(err) => last = Some(err),
+                    match tokio::time::timeout_at(
+                        deadline,
+                        base(cancel.clone(), network.clone(), target),
+                    )
+                    .await
+                    {
+                        Err(_) => {
+                            return Err(DialError::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("dial {addr}: timed out"),
+                            )));
+                        }
+                        Ok(Ok(conn)) => return Ok(conn),
+                        Ok(Err(err)) => last = Some(err),
                     }
                 }
                 Err(last.unwrap_or_else(|| {
@@ -356,6 +520,71 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for IdleIo<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn routed_dialer_uses_the_route_proxy() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let proxy_ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let proxy_addr = proxy_ln.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = proxy_ln.accept().await.expect("accept");
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .expect("reply");
+            String::from_utf8_lossy(&got)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        });
+        let proxy = url::Url::parse(&format!("http://{proxy_addr}")).expect("url");
+        let insecure = Arc::new(kage_engine::UpstreamTlsPolicy::insecure());
+        let via = {
+            let (p, t) = (proxy.clone(), Arc::clone(&insecure));
+            routed_dialer(
+                Arc::new(move |_: &str| (Some(p.clone()), Arc::clone(&t))),
+                direct_dialer(),
+            )
+        };
+        via(
+            CancellationToken::new(),
+            "tcp".into(),
+            "example.test:443".into(),
+        )
+        .await
+        .expect("dial through the route");
+        assert_eq!(
+            srv.await.expect("server"),
+            "CONNECT example.test:443 HTTP/1.1"
+        );
+        // No route: straight to the target.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let direct = routed_dialer(
+            Arc::new(move |_: &str| (None, Arc::clone(&insecure))),
+            direct_dialer(),
+        );
+        direct(
+            CancellationToken::new(),
+            "tcp".into(),
+            target.local_addr().expect("addr").to_string(),
+        )
+        .await
+        .expect("direct dial");
+        target.accept().await.expect("accepted directly");
+    }
 
     #[tokio::test]
     async fn split_idle_halves_each_time_out() {

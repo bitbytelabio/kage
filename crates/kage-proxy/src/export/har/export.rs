@@ -28,6 +28,9 @@ impl Traffic {
         mut opts: HarExportOptions,
     ) -> Result<(Har, HarExportMeta)> {
         self.flush();
+        if f.scope != crate::store::ScopeFilter::All && self.scope_active() {
+            let _ = self.scope_sync()?;
+        }
         if opts.max_entries == 0 {
             opts.max_entries = DEFAULT_HAR_MAX_EXPORT_ENTRIES;
         }

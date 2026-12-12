@@ -117,6 +117,24 @@ fn extract_101_forward_headers(
     out
 }
 
+/// The `ws://` URL of a plain WebSocket inside a CONNECT tunnel: the dialed CONNECT authority
+/// plus the request's path and query.
+fn plain_ws_url(connect_authority: &str, target: &str) -> Result<Uri, ProxyError> {
+    let path = if target.contains("://") {
+        target
+            .parse::<Uri>()
+            .ok()
+            .and_then(|u| u.path_and_query().map(|p| p.as_str().to_owned()))
+    } else {
+        Some(target.to_owned())
+    }
+    .filter(|p| p.starts_with('/'))
+    .unwrap_or_else(|| "/".to_owned());
+    format!("ws://{connect_authority}{path}")
+        .parse::<Uri>()
+        .map_err(|e| ProxyError::WebSocket(format!("parse ws url: {e}")))
+}
+
 /// Handles a plain `ws://` upgrade inside a `CONNECT` tunnel, reusing the CONNECT `flow`.
 pub(crate) async fn handle_plain_ws<C>(
     server_conn: BoxUpstreamIo,
@@ -180,6 +198,10 @@ where
     } else {
         head.target.clone()
     };
+    // The flow's URL is the dialed CONNECT authority plus the path, so the recorder and
+    // `ws.send` see an absolute ws:// URL (the CONNECT flow's is authority-form).
+    let connect_authority = uri_host_port(&flow.request.url).to_owned();
+    flow.request.url = plain_ws_url(&connect_authority, &head.target)?;
     let server_url = format!("ws://{host}{target_path}");
     let mut upstream_req = server_url
         .into_client_request()
@@ -216,14 +238,18 @@ where
         }
     }
     reply.push_str("\r\n");
-    client_conn
-        .write_all(reply.as_bytes())
-        .await
-        .map_err(|e| ProxyError::WebSocket(format!("write client 101: {e}")))?;
-    client_conn
-        .flush()
-        .await
-        .map_err(|e| ProxyError::WebSocket(format!("flush client 101: {e}")))?;
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        client_conn
+            .write_all(reply.as_bytes())
+            .await
+            .map_err(|e| ProxyError::WebSocket(format!("write client 101: {e}")))?;
+        client_conn
+            .flush()
+            .await
+            .map_err(|e| ProxyError::WebSocket(format!("flush client 101: {e}")))
+    })
+    .await
+    .map_err(|_| ProxyError::WebSocket("write client 101 timed out".to_owned()))??;
 
     let client_stream = if trailing.is_empty() {
         WebSocketStream::from_raw_socket(client_conn, Role::Server, Some(ws_config())).await
@@ -243,6 +269,7 @@ where
 /// Dials the upstream `wss://` (`tls`) or `ws://` (honoring upstream proxy and stripping
 /// handshake headers) and returns the upstream WebSocket stream plus the
 /// `Sec-WebSocket-Accept` value for the client 101 reply.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dial_upstream_wss(
     req: &FlowRequest,
     connect_authority: &str,
@@ -251,6 +278,7 @@ pub(crate) async fn dial_upstream_wss(
     core: &ProxyCore,
     addons: &[Arc<dyn Addon>],
     tls: bool,
+    retargeted: bool,
 ) -> Result<
     (
         WebSocketStream<BoxUpstreamIo>,
@@ -291,9 +319,12 @@ pub(crate) async fn dial_upstream_wss(
         .map_err(|e| ProxyError::WebSocket(format!("parse wss url: {e}")))?;
     let target_addr = uri_addr(&parsed_url);
 
-    let plain_conn = core
-        .dial_for(conn_ctx, upstream_proxy_url, &target_addr)
-        .await?;
+    let plain_conn = if retargeted {
+        core.dial(upstream_proxy_url, &target_addr).await?
+    } else {
+        core.dial_for(conn_ctx, upstream_proxy_url, &target_addr)
+            .await?
+    };
     let server_conn = Arc::new(ServerConn::new(
         host_str.clone(),
         plain_conn.local_addr_opt(),
@@ -305,6 +336,13 @@ pub(crate) async fn dial_upstream_wss(
     }
 
     let (hostname, _) = split_host_port(&host_str);
+    // Client certificates follow the peer actually reached: an IP tunnel dials the tunnel's
+    // address whatever the Host says, so without verification only that address may pick one.
+    let cert_key = if !retargeted && conn_ctx.tunnel_dial.get().is_some() {
+        crate::entry::cert_target(core, connect_authority, target_addr.clone())
+    } else {
+        target_addr.clone()
+    };
     let conn = if tls {
         wss_upstream_tls(
             conn_ctx,
@@ -312,7 +350,9 @@ pub(crate) async fn dial_upstream_wss(
             hostname,
             upstream_proxy_url,
             &target_addr,
+            &cert_key,
             core,
+            retargeted,
         )
         .await?
     } else {
@@ -350,6 +390,7 @@ pub(crate) async fn dial_upstream_wss(
 /// TLS for an upstream `wss://` dial: the client's mirrored fingerprint (ALPN `http/1.1`, as
 /// browsers offer for WebSocket) when its hello is known, else rustls without ALPN. A failed
 /// mirrored handshake re-dials `target_addr` once and falls back to rustls.
+#[allow(clippy::too_many_arguments)]
 async fn wss_upstream_tls(
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
     conn_ctx: &ConnContext,
@@ -357,12 +398,14 @@ async fn wss_upstream_tls(
     hostname: &str,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
     upstream_proxy_url: Option<&url::Url>,
-    target_addr: &str,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] target_addr: &str,
+    cert_key: &str,
     core: &ProxyCore,
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] retargeted: bool,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     #[cfg(feature = "browser-fingerprint")]
     let plain_conn = match conn_ctx.client_hello() {
-        Some(spec) if core.mirror_ok(target_addr) => {
+        Some(spec) if core.mirror_ok(cert_key) => {
             let alpn = [b"http/1.1".to_vec()];
             let mirrored = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
@@ -384,14 +427,18 @@ async fn wss_upstream_tls(
                 Ok(tls) => return Ok(Box::new(tls)),
                 Err(err) => {
                     tracing::debug!("mirrored wss upstream TLS failed, using rustls: {err}");
-                    core.dial_for(conn_ctx, upstream_proxy_url, target_addr)
-                        .await?
+                    if retargeted {
+                        core.dial(upstream_proxy_url, target_addr).await?
+                    } else {
+                        core.dial_for(conn_ctx, upstream_proxy_url, target_addr)
+                            .await?
+                    }
                 }
             }
         }
         _ => plain_conn,
     };
-    let tls_cfg = core.upstream_tls_config(target_addr, Vec::new())?;
+    let tls_cfg = core.upstream_tls_config(cert_key, Vec::new())?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
     let server_name = server_name_for_upstream(hostname, hostname)?;
     let tls_conn = tokio::time::timeout(
@@ -737,5 +784,26 @@ pub(crate) fn wss_upstream_info(req: &FlowRequest) -> UpstreamRequestInfo {
         method: req.method.clone(),
         host,
         url: req.url.clone(),
+    }
+}
+
+#[cfg(test)]
+mod plain_ws_tests {
+    use super::plain_ws_url;
+
+    #[test]
+    fn plain_ws_url_is_absolute() {
+        let u = |a: &str, t: &str| plain_ws_url(a, t).expect("url").to_string();
+        assert_eq!(
+            u("example.com:8080", "/chat?x=1"),
+            "ws://example.com:8080/chat?x=1"
+        );
+        assert_eq!(
+            u("example.com:80", "http://other/p"),
+            "ws://example.com:80/p"
+        );
+        assert_eq!(u("h:1", "*"), "ws://h:1/");
+        let parsed = url::Url::parse(&u("example.com:8080", "/chat")).expect("parse");
+        assert_eq!(parsed.host_str(), Some("example.com"));
     }
 }

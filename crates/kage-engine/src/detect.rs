@@ -388,12 +388,11 @@ pub(crate) fn sni_alpn(msg: &[u8]) -> (Option<String>, Vec<Vec<u8>>) {
     parsed.unwrap_or((None, Vec::new()))
 }
 
+/// TLS hello bytes for tests.
 #[cfg(test)]
-mod tests {
-    use super::{HelloScan, detect_content_type, scan_client_hello, sni_alpn};
-
+pub(crate) mod hello_fixtures {
     /// A minimal ClientHello handshake message with SNI `host`.
-    fn client_hello(host: &str) -> Vec<u8> {
+    pub(crate) fn client_hello(host: &str) -> Vec<u8> {
         let name = host.as_bytes();
         let mut sni = vec![0u8]; // host_name
         sni.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
@@ -413,12 +412,18 @@ mod tests {
         msg
     }
 
-    fn record(payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn record(payload: &[u8]) -> Vec<u8> {
         let mut r = vec![0x16, 3, 1];
         r.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
         r.extend_from_slice(payload);
         r
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hello_fixtures::{client_hello, record};
+    use super::{HelloScan, detect_content_type, scan_client_hello, sni_alpn};
 
     #[test]
     fn hellos_reassemble_across_records() {

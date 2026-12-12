@@ -3,10 +3,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use kage_api::grpc::frame::Compression;
 use kage_api::grpc::reflection::{Reflector, reflection_symbol};
 use kage_api::grpc::{Wire, call, schema};
 use kage_api::http::{ClientConfig, Connection};
-use kage_api::protobuf;
+use kage_hook::protobuf;
 use serde_json::json;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
@@ -104,9 +105,18 @@ async fn reflection_list_describe_and_calls() {
         &json!({"listServices": ""}),
     )
     .expect("encode");
-    let res = call(&mut conn, &base, Wire::Grpc, METHOD, &[], &[req], TIMEOUT)
-        .await
-        .expect("call");
+    let res = call(
+        &mut conn,
+        &base,
+        Wire::Grpc,
+        METHOD,
+        &[],
+        &[req],
+        TIMEOUT,
+        Compression::Identity,
+    )
+    .await
+    .expect("call");
     assert_eq!(res.grpc_status, Some(0), "{res:?}");
     let decoded =
         schema::decode_json(&pool, method.output().full_name(), &res.messages[0]).expect("decode");
@@ -128,6 +138,7 @@ async fn reflection_list_describe_and_calls() {
         &[],
         std::slice::from_ref(&raw),
         TIMEOUT,
+        Compression::Identity,
     )
     .await
     .expect("raw call");
@@ -143,6 +154,7 @@ async fn reflection_list_describe_and_calls() {
         &[],
         std::slice::from_ref(&raw),
         TIMEOUT,
+        Compression::Identity,
     )
     .await
     .expect("unknown call");
@@ -159,6 +171,7 @@ async fn reflection_list_describe_and_calls() {
             &[],
             std::slice::from_ref(&raw),
             TIMEOUT,
+            Compression::Identity,
         )
         .await
         .expect("grpc-web call");
@@ -173,6 +186,35 @@ async fn reflection_list_describe_and_calls() {
             res.trailers
         );
     }
+}
+
+#[tokio::test]
+async fn reflection_gate_runs_once_per_rpc() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let addr = start_server().await;
+    let (base, mut conn) = connect(addr, Wire::Grpc).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    let mut refl = Reflector::new(&base, Wire::Grpc, &[], TIMEOUT).on_call(Box::new(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }));
+    let services = refl.list_services(&mut conn).await.expect("list services");
+    refl.pool_for_symbols(&mut conn, &services[..1])
+        .await
+        .expect("describe");
+    let n = count.load(Ordering::SeqCst);
+    assert_eq!(n, refl.calls.len());
+    assert!(n >= 2, "{n}");
+
+    // A failing gate stops the session before any RPC.
+    let mut refl = Reflector::new(&base, Wire::Grpc, &[], TIMEOUT)
+        .on_call(Box::new(|| Box::pin(async { Err("stop".to_owned()) })));
+    let err = refl.list_services(&mut conn).await.expect_err("gated");
+    assert!(err.contains("stop"), "{err}");
+    assert!(refl.calls.is_empty());
 }
 
 #[tokio::test]
@@ -193,6 +235,7 @@ async fn call_json_encodes_with_reflection_and_decodes_replies() {
         TIMEOUT,
         Some(&pool),
         &json!({"listServices": ""}),
+        Compression::Identity,
     )
     .await
     .expect("call");
@@ -213,8 +256,77 @@ async fn call_json_encodes_with_reflection_and_decodes_replies() {
         TIMEOUT,
         None,
         &json!({"7": ""}),
+        Compression::Identity,
     )
     .await
     .expect("raw call");
     assert_eq!(raw.view["grpc_status"], 0, "{}", raw.view);
+}
+
+#[tokio::test]
+async fn compressed_calls_round_trip() {
+    use tonic::codec::CompressionEncoding;
+    let v1 = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET)
+        .build_v1()
+        .expect("build v1 reflection")
+        .send_compressed(CompressionEncoding::Gzip)
+        .accept_compressed(CompressionEncoding::Gzip);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        Server::builder()
+            .add_service(v1)
+            .serve_with_incoming(TcpIncoming::from(listener))
+            .await
+            .expect("tonic server");
+    });
+    let (base, mut conn) = connect(addr, Wire::Grpc).await;
+    let mut refl = Reflector::new(&base, Wire::Grpc, &[], TIMEOUT);
+    let pool = refl
+        .pool_for_symbols(&mut conn, &[reflection_symbol(METHOD).to_owned()])
+        .await
+        .expect("reflection over a compressing server");
+    let done = kage_api::grpc::call_json(
+        &mut conn,
+        &base,
+        Wire::Grpc,
+        METHOD,
+        &[],
+        TIMEOUT,
+        Some(&pool),
+        &json!({"listServices": ""}),
+        Compression::Gzip,
+    )
+    .await
+    .expect("compressed call");
+    assert!(
+        done.result
+            .request
+            .headers
+            .iter()
+            .any(|(k, v)| k == "grpc-encoding" && v == "gzip"),
+        "{:?}",
+        done.result.request.headers
+    );
+    assert_eq!(
+        done.result.request.body[0], 1,
+        "request frame is compressed"
+    );
+    assert_eq!(
+        kage_api::grpc::first(&done.result.headers, "grpc-encoding"),
+        Some("gzip"),
+        "the server answers compressed"
+    );
+    assert_eq!(done.result.decode_error, None);
+    assert_eq!(done.view["grpc_status"], 0, "{}", done.view);
+    assert!(
+        done.view["messages"][0]
+            .to_string()
+            .contains("grpc.reflection.v1.ServerReflection"),
+        "{}",
+        done.view
+    );
 }

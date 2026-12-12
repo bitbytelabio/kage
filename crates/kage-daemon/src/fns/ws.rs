@@ -39,6 +39,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("ws.send", Effect::Sends)
+            .takes_secrets()
             .doc("Injects a message into a live WebSocket, to the server (default) or to the client. It is recorded with the connection's messages; tamper hooks and intercept do not touch it. Placeholders expand.")
             .example("ws.send(\"kage://ex/1765000000-12\", \"{\\\"op\\\":\\\"subscribe\\\",\\\"id\\\":2}\")")
             .arg("id", "string", "the WebSocket's exchange id or handle")
@@ -47,7 +48,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[
                 ("to", "string", "server (default) or client"),
                 ("binary", "bool", "send a binary message; `message` is base64"),
-            ]),
+            ])
+            .enum_values("to", &["server", "client"]),
         |cx: Cx, v| async move {
             let a = Args::new("ws.send", &v);
             let id = exchange(&a)?;
@@ -63,10 +65,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .decode(raw.trim())
                     .map_err(|_| CallError::usage("binary message must be base64"))?
             } else {
-                let probes = super::expand::Probes::default();
-                let e = super::expand::expand_text(&cx, &raw, &probes)?;
-                cx.s.remember_secrets(&e.secrets);
-                e.text.into_bytes()
+                let cx2 = cx.clone();
+                tokio::task::spawn_blocking(move || -> Result<Vec<u8>, CallError> {
+                    let probes = super::expand::Probes::default();
+                    let e = super::expand::expand_text(&cx2, &raw, &probes)?;
+                    cx2.s.remember_secrets(&e.secrets);
+                    Ok(e.text.into_bytes())
+                })
+                .await
+                .map_err(|e| CallError::runtime(e.to_string()))??
             };
             let len = content.len();
             if to_server {
@@ -75,12 +82,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let w = w.ok_or_else(|| not_live(kage_proxy::WsSendError::NotLive))?;
                 crate::egress::check(&cx, &w.url).await?;
             }
+            super::http::spend_async(&cx, 1).await?;
             cx.d.traffic.ws_send(&id, to_server, binary, content).map_err(not_live)?;
             Ok(json!({"sent": len, "to": if to_server { "server" } else { "client" }, "x": Handle::exchange(&id)}))
         },
     );
     r.register(
         FnDesc::new("ws.close", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Closes a live WebSocket on both sides (close code 1000).")
             .arg("id", "string", "the WebSocket's exchange id or handle")
             .returns("map"),

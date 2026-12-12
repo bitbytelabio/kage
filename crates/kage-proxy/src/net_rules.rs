@@ -72,12 +72,22 @@ pub(crate) struct NetRules {
 impl NetRules {
     /// Whether a CONNECT (or tunnel) to `target` may be MITMed.
     pub(crate) fn mitm_allowed(&self, target: &str) -> bool {
-        if self.passthrough.as_ref().is_some_and(|l| l.matches(target)) {
+        self.mitm_allowed_any(&[target])
+    }
+
+    /// Whether a tunnel known by all of `targets` (its name and its address) may be MITMed:
+    /// a passthrough of any of them keeps it opaque; `intercept_only` needs one of them.
+    pub(crate) fn mitm_allowed_any(&self, targets: &[&str]) -> bool {
+        if self
+            .passthrough
+            .as_ref()
+            .is_some_and(|l| targets.iter().any(|t| l.matches(t)))
+        {
             return false;
         }
         self.intercept_only
             .as_ref()
-            .is_none_or(|l| l.matches(target))
+            .is_none_or(|l| targets.iter().any(|t| l.matches(t)))
     }
 
     /// The route of `target`: `Some(proxy or None=direct)` when a rule matches.
@@ -135,13 +145,30 @@ impl Traffic {
     /// The upstream proxy for a direct send to `target` (`host:port` or a URL): the first
     /// matching route (`direct`: none), else the global upstream.
     pub fn upstream_for(&self, target: &str) -> Option<url::Url> {
-        if let Some(route) = self
+        self.upstream_for_any(&[target])
+    }
+
+    /// Whether any per-host upstream route is set (a tunnel to an IP may then need its TLS
+    /// name before dialing).
+    pub(crate) fn has_routes(&self) -> bool {
+        !self
             .net
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .route(target)
+            .routes
+            .is_empty()
+    }
+
+    /// Like [`Self::upstream_for`], checking explicit routes against each name in `targets` in
+    /// order (e.g. TLS SNI first, then dialed IP) before falling back to the global upstream.
+    pub(crate) fn upstream_for_any(&self, targets: &[&str]) -> Option<url::Url> {
         {
-            return route;
+            let net = self.net.read().unwrap_or_else(|e| e.into_inner());
+            for target in targets {
+                if let Some(route) = net.route(target) {
+                    return route;
+                }
+            }
         }
         self.upstream
             .read()
@@ -157,6 +184,63 @@ impl Traffic {
     /// The upstream TLS policy in force (for direct sends that should match the proxy).
     pub fn upstream_tls(&self) -> Arc<kage_engine::UpstreamTlsPolicy> {
         self.proxy.upstream_tls()
+    }
+
+    /// A listener's direct dialer, chosen at each dial: while a macOS `--tun` device runs, its
+    /// interface-bound dialer (a dial must not route back into the device), else a plain one.
+    pub(crate) fn direct_dialer(self: &Arc<Self>) -> crate::net::DialFn {
+        #[cfg(target_os = "macos")]
+        {
+            let t = Arc::downgrade(self);
+            let plain = crate::net::direct_dialer();
+            Arc::new(move |cancel, network, addr| {
+                let bound = t.upgrade().and_then(|t| {
+                    t.tun
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|s| s.bound_dial())
+                });
+                match bound {
+                    Some(d) => d(cancel, network, addr),
+                    None => plain(cancel, network, addr),
+                }
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            crate::net::direct_dialer()
+        }
+    }
+
+    /// Prepares a listener's upstream UDP socket: bound to the macOS `--tun` device's
+    /// interface while one runs.
+    pub(crate) fn bind_upstream_udp(&self, s: &tokio::net::UdpSocket) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let srv = self.tun.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(srv) = srv {
+                return crate::listener::netstack::StackHost::bind_udp(srv.as_ref(), s);
+            }
+        }
+        let _ = s;
+        Ok(())
+    }
+
+    /// A listener dialer through `--upstream`/`net.routes` (the routes read at each dial),
+    /// `direct` for targets without a route.
+    pub(crate) fn routed_dialer(
+        self: &Arc<Self>,
+        direct: crate::net::DialFn,
+    ) -> crate::net::DialFn {
+        let t = Arc::downgrade(self);
+        crate::net::routed_dialer(
+            Arc::new(move |addr: &str| match t.upgrade() {
+                Some(t) => (t.upstream_for(addr), t.upstream_tls()),
+                None => (None, Arc::new(kage_engine::UpstreamTlsPolicy::insecure())),
+            }),
+            direct,
+        )
     }
 
     /// Turns invisible proxying on the main port on or off: origin-form requests go to their
@@ -211,6 +295,11 @@ mod tests {
         assert!(n.mitm_allowed("app.target.io:443"));
         assert!(n.mitm_allowed("10.1.2.3:8080"));
         assert!(!n.mitm_allowed("example.com:443"));
+        // A tunnel known by its name and its address: a passthrough of either wins, and
+        // intercept_only needs one of them.
+        assert!(n.mitm_allowed_any(&["example.com:443", "10.1.2.3:443"]));
+        assert!(!n.mitm_allowed_any(&["api.apple.com:443", "10.1.2.3:443"]));
+        assert!(!n.mitm_allowed_any(&["app.target.io:8443", "pinned.test:8443"]));
         assert!(HostList::parse(&["10.0.0.0/99".to_owned()]).is_err());
         assert!(HostList::parse(&[String::new()]).unwrap().is_none());
     }

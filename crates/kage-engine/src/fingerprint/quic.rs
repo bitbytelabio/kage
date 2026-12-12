@@ -326,6 +326,16 @@ impl crypto::Session for BtlsSession {
 const MAX_MIRROR_STREAMS: u64 = 1024;
 /// Safe upper bound for mirrored `max_datagram_frame_size`.
 const MAX_MIRROR_DATAGRAM_BUF: usize = 1 << 20;
+/// Longest local idle timeout (ms) of a mirrored upstream QUIC connection; the advertised
+/// transport parameter is still written unchanged. quiche's kMaximumIdleTimeoutSecs.
+const MAX_MIRROR_IDLE_MS: u64 = 600_000;
+
+/// The local idle timeout for an advertised `max_idle_timeout` (0 or absent: quinn's default).
+fn mirror_idle_ms(advertised: Option<u64>) -> Option<u64> {
+    advertised
+        .filter(|ms| *ms != 0)
+        .map(|ms| ms.min(MAX_MIRROR_IDLE_MS))
+}
 
 /// The client transport parameters sent upstream: the captured list in its order, with quinn's
 /// real source connection id, fresh GREASE, the CID limit clamped to quinn's and the chosen
@@ -447,11 +457,8 @@ pub(crate) fn quinn_configs(
     let varint = |v: u64| quinn::VarInt::from_u64(v.min(kage_quic::varint::MAX)).ok();
     // A client advertising no idle timeout (0) still gets quinn's local default, so a dead
     // upstream ends; the advertised transport parameter is written unchanged.
-    match quic.int(tp::MAX_IDLE) {
-        Some(0) | None => {}
-        Some(ms) => {
-            t.max_idle_timeout(varint(ms).map(quinn::IdleTimeout::from));
-        }
+    if let Some(ms) = mirror_idle_ms(quic.int(tp::MAX_IDLE)) {
+        t.max_idle_timeout(varint(ms).map(quinn::IdleTimeout::from));
     }
     if let Some(v) = quic.int(tp::MAX_UDP_PAYLOAD).filter(|v| *v >= 1200) {
         let _ = ep.max_udp_payload_size(u16::try_from(v.min(65_527)).unwrap_or(65_527));
@@ -629,6 +636,14 @@ pub(crate) fn tcp_mirror_spec(conn_ctx: &ConnContext) -> Option<HelloSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirrored_idle_timeout_is_clamped() {
+        assert_eq!(mirror_idle_ms(Some(0)), None);
+        assert_eq!(mirror_idle_ms(None), None);
+        assert_eq!(mirror_idle_ms(Some(30_000)), Some(30_000));
+        assert_eq!(mirror_idle_ms(Some(1 << 61)), Some(600_000));
+    }
 
     fn chrome_like() -> QuicSpec {
         let int = |v: u64| {

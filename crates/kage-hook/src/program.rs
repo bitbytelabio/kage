@@ -168,7 +168,7 @@ impl Program {
         state: &Shared,
         deadline: Option<Instant>,
     ) -> Result<(), RunError> {
-        let budget = BudgetGuard::enter(deadline);
+        let budget = BudgetGuard::enter_hook(deadline);
         let out = ENGINE.call_fn_with_options::<Dynamic>(
             CallFnOptions::new().eval_ast(false).rewind_scope(true),
             &mut Scope::new(),

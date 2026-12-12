@@ -1,6 +1,7 @@
 //! Upstream connection dialing: direct TCP, hand-written SOCKS5 client, and HTTP/HTTPS CONNECT
 //! client.
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -448,6 +449,24 @@ pub fn server_name_for_upstream(
     )))
 }
 
+/// Custom TCP dialer used when connecting directly or to an upstream proxy (e.g. macOS `--tun`
+/// sockets bound with `IP_BOUND_IF`).
+pub type DirectTcpDialFn = Arc<
+    dyn Fn(String) -> Pin<Box<dyn std::future::Future<Output = io::Result<BoxUpstreamIo>> + Send>>
+        + Send
+        + Sync,
+>;
+
+async fn connect_tcp(
+    addr: &str,
+    direct_tcp: Option<&DirectTcpDialFn>,
+) -> io::Result<BoxUpstreamIo> {
+    match direct_tcp {
+        Some(f) => f(addr.to_owned()).await,
+        None => Ok(Box::new(TcpStream::connect(addr).await?)),
+    }
+}
+
 /// Dials `target_addr` (`host:port`) directly or through `proxy_url` (`http://`, `https://`,
 /// `socks5://`, `socks5h://`, `socks4://`, `socks4a://`).
 pub async fn dial_upstream(
@@ -455,36 +474,63 @@ pub async fn dial_upstream(
     target_addr: &str,
     tls: &UpstreamTlsPolicy,
 ) -> Result<BoxUpstreamIo, ProxyError> {
+    dial_upstream_with(proxy_url, target_addr, tls, None).await
+}
+
+/// Like [`dial_upstream`], using `direct_tcp` (when set) for the underlying TCP connection to
+/// the target or upstream proxy.
+pub async fn dial_upstream_with(
+    proxy_url: Option<&url::Url>,
+    target_addr: &str,
+    tls: &UpstreamTlsPolicy,
+    direct_tcp: Option<&DirectTcpDialFn>,
+) -> Result<BoxUpstreamIo, ProxyError> {
     let Some(proxy) = proxy_url else {
-        let tcp = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
-            .await
-            .map_err(|_| ProxyError::UpstreamDial(format!("dial tcp {target_addr}: timed out")))?
-            .map_err(|e| ProxyError::UpstreamDial(format!("dial tcp {target_addr}: {e}")))?;
-        return Ok(Box::new(tcp));
+        let tcp = tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            connect_tcp(target_addr, direct_tcp),
+        )
+        .await
+        .map_err(|_| ProxyError::UpstreamDial(format!("dial tcp {target_addr}: timed out")))?
+        .map_err(|e| ProxyError::UpstreamDial(format!("dial tcp {target_addr}: {e}")))?;
+        return Ok(tcp);
     };
 
     match proxy.scheme() {
         // Domain names always go to the proxy unresolved, so `socks5` and `socks5h` match.
-        "socks5" | "socks5h" => dial_socks5_upstream(proxy, target_addr).await,
-        "socks4" => dial_socks4_upstream(proxy, target_addr, false).await,
-        "socks4a" => dial_socks4_upstream(proxy, target_addr, true).await,
-        "http" | "https" => dial_http_connect_upstream(proxy, target_addr, tls).await,
+        "socks5" | "socks5h" => dial_socks5_upstream_with(proxy, target_addr, direct_tcp).await,
+        "socks4" => dial_socks4_upstream_with(proxy, target_addr, false, direct_tcp).await,
+        "socks4a" => dial_socks4_upstream_with(proxy, target_addr, true, direct_tcp).await,
+        "http" | "https" => {
+            dial_http_connect_upstream_with(proxy, target_addr, tls, direct_tcp).await
+        }
         other => Err(ProxyError::UpstreamDial(format!(
             "unsupported proxy scheme {other:?}"
         ))),
     }
 }
 
-/// [`dial_upstream`] after asking `gate` where `target_addr` may go: a refusal fails with
-/// [`ProxyError::Blocked`]; a direct dial connects only to the route's addresses (a pinned
-/// route's IPs in order, or the system resolver's answer). Through an upstream proxy a pinned
-/// route asks the proxy for each allowed IP in order (no re-resolution by the proxy, so a
-/// rebinding name cannot swap the address); a system route sends the name.
+#[cfg(test)]
 pub(crate) async fn dial_gated(
     gate: &dyn kage_scope::ScopeGate,
     proxy_url: Option<&url::Url>,
     target_addr: &str,
     tls: &UpstreamTlsPolicy,
+) -> Result<BoxUpstreamIo, ProxyError> {
+    dial_gated_with(gate, proxy_url, target_addr, tls, None).await
+}
+
+/// [`dial_upstream_with`] after asking `gate` where `target_addr` may go: a refusal fails with
+/// [`ProxyError::Blocked`]; a direct dial connects only to the route's addresses (a pinned
+/// route's IPs in order, or the system resolver's answer). Through an upstream proxy a pinned
+/// route asks the proxy for each allowed IP in order (no re-resolution by the proxy, so a
+/// rebinding name cannot swap the address); a system route sends the name.
+pub(crate) async fn dial_gated_with(
+    gate: &dyn kage_scope::ScopeGate,
+    proxy_url: Option<&url::Url>,
+    target_addr: &str,
+    tls: &UpstreamTlsPolicy,
+    direct_tcp: Option<&DirectTcpDialFn>,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     let dial_err = |e: &dyn std::fmt::Display| {
         ProxyError::UpstreamDial(format!("dial tcp {target_addr}: {e}"))
@@ -499,14 +545,22 @@ pub(crate) async fn dial_gated(
     let (host, port) = kage_scope::split_host_port(target_addr).map_err(|e| dial_err(&e))?;
     if proxy_url.is_some() {
         let Route::Pinned(ips) = route else {
-            return dial_upstream(proxy_url, target_addr, tls).await;
+            return dial_upstream_with(proxy_url, target_addr, tls, direct_tcp).await;
         };
+        // One deadline for every pinned address, as the direct path has.
+        let deadline = tokio::time::Instant::now() + UPSTREAM_CONNECT_TIMEOUT;
         let mut last = dial_err(&"the route allows no address");
         for ip in ips {
             let pinned = kage_scope::join_host_port(&ip.to_string(), port);
-            match dial_upstream(proxy_url, &pinned, tls).await {
-                Ok(io) => return Ok(io),
-                Err(e) => last = e,
+            match tokio::time::timeout_at(
+                deadline,
+                dial_upstream_with(proxy_url, &pinned, tls, direct_tcp),
+            )
+            .await
+            {
+                Ok(Ok(io)) => return Ok(io),
+                Ok(Err(e)) => last = e,
+                Err(_) => return Err(dial_err(&"timed out")),
             }
         }
         return Err(last);
@@ -519,14 +573,24 @@ pub(crate) async fn dial_gated(
         if addrs.is_empty() {
             return Err(dial_err(&"the route allows no address"));
         }
-        TcpStream::connect(&addrs[..])
+        if let Some(f) = direct_tcp {
+            let mut last = dial_err(&"the route allows no address");
+            for a in addrs {
+                match f(a.to_string()).await {
+                    Ok(io) => return Ok(io),
+                    Err(e) => last = dial_err(&e),
+                }
+            }
+            return Err(last);
+        }
+        let tcp = TcpStream::connect(&addrs[..])
             .await
-            .map_err(|e| dial_err(&e))
+            .map_err(|e| dial_err(&e))?;
+        Ok(Box::new(tcp) as BoxUpstreamIo)
     };
-    let tcp = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, direct)
+    tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, direct)
         .await
-        .map_err(|_| dial_err(&"timed out"))??;
-    Ok(Box::new(tcp))
+        .map_err(|_| dial_err(&"timed out"))?
 }
 
 /// Hand-written SOCKS5 client:
@@ -538,9 +602,17 @@ pub async fn dial_socks5_upstream(
     proxy_url: &url::Url,
     target_addr: &str,
 ) -> Result<BoxUpstreamIo, ProxyError> {
+    dial_socks5_upstream_with(proxy_url, target_addr, None).await
+}
+
+async fn dial_socks5_upstream_with(
+    proxy_url: &url::Url,
+    target_addr: &str,
+    direct_tcp: Option<&DirectTcpDialFn>,
+) -> Result<BoxUpstreamIo, ProxyError> {
     tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
-        dial_socks5_upstream_inner(proxy_url, target_addr),
+        dial_socks5_upstream_inner(proxy_url, target_addr, direct_tcp),
     )
     .await
     .map_err(|_| ProxyError::UpstreamDial("context deadline exceeded".to_owned()))?
@@ -549,9 +621,10 @@ pub async fn dial_socks5_upstream(
 async fn dial_socks5_upstream_inner(
     proxy_url: &url::Url,
     target_addr: &str,
+    direct_tcp: Option<&DirectTcpDialFn>,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     let proxy_addr = url_addr(proxy_url);
-    let mut conn = TcpStream::connect(&proxy_addr)
+    let mut conn = connect_tcp(&proxy_addr, direct_tcp)
         .await
         .map_err(|e| ProxyError::UpstreamDial(format!("socks5 dial {proxy_addr}: {e}")))?;
 
@@ -698,7 +771,7 @@ async fn dial_socks5_upstream_inner(
         }
     }
 
-    Ok(Box::new(conn))
+    Ok(conn)
 }
 
 /// HTTP/HTTPS `CONNECT` upstream client.
@@ -706,6 +779,15 @@ pub async fn dial_http_connect_upstream(
     proxy_url: &url::Url,
     target_addr: &str,
     tls: &UpstreamTlsPolicy,
+) -> Result<BoxUpstreamIo, ProxyError> {
+    dial_http_connect_upstream_with(proxy_url, target_addr, tls, None).await
+}
+
+async fn dial_http_connect_upstream_with(
+    proxy_url: &url::Url,
+    target_addr: &str,
+    tls: &UpstreamTlsPolicy,
+    direct_tcp: Option<&DirectTcpDialFn>,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     // P2-5: reject CRLF/whitespace/control characters in CONNECT request-target/Host.
     if target_addr.is_empty()
@@ -720,7 +802,7 @@ pub async fn dial_http_connect_upstream(
 
     let proxy_addr = url_addr(proxy_url);
     let handshake = async {
-        let tcp = TcpStream::connect(&proxy_addr)
+        let tcp = connect_tcp(&proxy_addr, direct_tcp)
             .await
             .map_err(|e| ProxyError::UpstreamDial(format!("dial proxy {proxy_addr}: {e}")))?;
 
@@ -736,12 +818,10 @@ pub async fn dial_http_connect_upstream(
                 .map_err(|e| ProxyError::Tls(format!("upstream https proxy handshake: {e}")))?;
             Box::new(tls)
         } else {
-            Box::new(tcp)
+            tcp
         };
 
-        let mut req = format!(
-            "CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\nUser-Agent: Go-http-client/1.1\r\n"
-        );
+        let mut req = format!("CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n");
         if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
             // The credentials are sent percent-encoded as in the URL (`user[:pass]`).
             let mut userinfo = proxy_url.username().to_owned();
@@ -835,9 +915,18 @@ pub async fn dial_socks4_upstream(
     target_addr: &str,
     remote_dns: bool,
 ) -> Result<BoxUpstreamIo, ProxyError> {
+    dial_socks4_upstream_with(proxy_url, target_addr, remote_dns, None).await
+}
+
+async fn dial_socks4_upstream_with(
+    proxy_url: &url::Url,
+    target_addr: &str,
+    remote_dns: bool,
+    direct_tcp: Option<&DirectTcpDialFn>,
+) -> Result<BoxUpstreamIo, ProxyError> {
     tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
-        dial_socks4_inner(proxy_url, target_addr, remote_dns),
+        dial_socks4_inner(proxy_url, target_addr, remote_dns, direct_tcp),
     )
     .await
     .map_err(|_| ProxyError::UpstreamDial("context deadline exceeded".to_owned()))?
@@ -847,6 +936,7 @@ async fn dial_socks4_inner(
     proxy_url: &url::Url,
     target_addr: &str,
     remote_dns: bool,
+    direct_tcp: Option<&DirectTcpDialFn>,
 ) -> Result<BoxUpstreamIo, ProxyError> {
     let (host, port_opt) = split_host_port(target_addr);
     let port: u16 = port_opt
@@ -899,7 +989,7 @@ async fn dial_socks4_inner(
     req.extend_from_slice(&trailer);
 
     let proxy_addr = url_addr(proxy_url);
-    let mut conn = TcpStream::connect(&proxy_addr)
+    let mut conn = connect_tcp(&proxy_addr, direct_tcp)
         .await
         .map_err(|e| ProxyError::UpstreamDial(format!("socks4 dial {proxy_addr}: {e}")))?;
     conn.write_all(&req)
@@ -1058,6 +1148,83 @@ mod gate_tests {
             "CONNECT 127.0.0.1:443 HTTP/1.1",
             "the proxy must be asked for the pinned IP, not the name"
         );
+    }
+
+    struct PinTwice;
+
+    impl kage_scope::ScopeGate for PinTwice {
+        fn route(
+            &self,
+            _network: String,
+            _addr: String,
+        ) -> kage_scope::BoxFuture<'static, Result<Route, GateError>> {
+            Box::pin(async {
+                Ok(Route::Pinned(vec![
+                    IpAddr::from([127, 0, 0, 1]),
+                    IpAddr::from([127, 0, 0, 1]),
+                ]))
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_ips_share_one_deadline() {
+        let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = ln.local_addr().expect("addr");
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&accepts);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = ln.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(s);
+            }
+        });
+        let proxy = url::Url::parse(&format!("http://{addr}")).expect("url");
+        let t0 = tokio::time::Instant::now();
+        let res = dial_gated(
+            &PinTwice,
+            Some(&proxy),
+            "x.invalid:443",
+            &UpstreamTlsPolicy::insecure(),
+        )
+        .await;
+        assert!(res.is_err());
+        // Two addresses with a timeout each would take twice as long.
+        assert!(t0.elapsed() < UPSTREAM_CONNECT_TIMEOUT + Duration::from_secs(1));
+        assert!(accepts.load(std::sync::atomic::Ordering::SeqCst) <= 1);
+    }
+
+    #[tokio::test]
+    async fn connect_sends_no_user_agent() {
+        let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = ln.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = ln.accept().await.expect("accept");
+            let mut buf = vec![0u8; 1024];
+            let mut got = Vec::new();
+            while find_header_end(&got).is_none() {
+                let n = s.read(&mut buf).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .expect("reply");
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        let proxy = url::Url::parse(&format!("http://{addr}")).expect("url");
+        dial_upstream(
+            Some(&proxy),
+            "example.test:443",
+            &UpstreamTlsPolicy::insecure(),
+        )
+        .await
+        .expect("dial");
+        let head = srv.await.expect("server");
+        assert!(!head.to_ascii_lowercase().contains("user-agent"), "{head}");
     }
 }
 

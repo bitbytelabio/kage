@@ -5,12 +5,13 @@
 //! credentials (see `Sink::request_headers`); connections without one are the source `""`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use kage_engine::{Breakpoint, BreakpointFuture, Flow, Headers, Verdict, WsFrame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -21,7 +22,7 @@ use crate::encoding::decode_body_exact;
 pub(crate) type TagMap = Arc<Mutex<HashMap<[u8; 16], String>>>;
 
 /// How long a source stays listed after its last flow.
-const SEEN_TTL: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+const SEEN_TTL: SignedDuration = SignedDuration::from_mins(10);
 /// Seen-source count above which stale entries are pruned on insert.
 const SEEN_PRUNE_AT: usize = 4096;
 /// Cap on a decompressed response body shown to the operator.
@@ -68,9 +69,9 @@ pub struct InterceptItem {
     pub id: u64,
     pub tag: String,
     pub phase: InterceptPhase,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// When the item is forwarded unchanged; `None` when it waits forever.
-    pub deadline_at: Option<DateTime<Utc>>,
+    pub deadline_at: Option<Timestamp>,
     pub method: String,
     pub url: String,
     /// Response status; `0` for requests.
@@ -108,7 +109,7 @@ pub struct InterceptEdit {
 pub struct InterceptSource {
     pub tag: String,
     /// Last flow from the source within the last 10 minutes; `None` when only configured.
-    pub last_seen: Option<DateTime<Utc>>,
+    pub last_seen: Option<Timestamp>,
     /// Items of the source currently held.
     pub held: usize,
 }
@@ -223,22 +224,45 @@ impl Edit {
                 if let Some(m) = self.method {
                     r.method = m;
                 }
+                let old_host = r.header.get_bytes("Host").to_vec();
+                // The `Host` a URL edit moves the request to (outgoing H1 prefers the header).
+                let mut new_auth = None;
                 if let Some(u) = self.url
                     && u != r.url
                 {
                     if let Some(auth) = u.authority() {
+                        if !auth.as_str().as_bytes().eq_ignore_ascii_case(&old_host) {
+                            new_auth = Some(auth.as_str().to_owned());
+                        }
                         r.raw.host = auth.as_str().to_owned();
                     }
                     r.url = u;
                 }
+                let headers_given = self.headers.is_some();
+                let caller_set_ce = self.headers.as_ref().is_some_and(|hs| {
+                    hs.iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                });
                 if let Some(hs) = self.headers {
                     let (h, order) = build_headers(hs);
                     r.header = h;
                     r.header_order = order;
                 }
+                // A `Host` the operator typed wins over the URL's.
+                if let Some(auth) = new_auth
+                    && r.header.has("Host")
+                    && (!headers_given || r.header.get_bytes("Host") == old_host.as_slice())
+                {
+                    r.header.set("Host", auth);
+                }
                 if let Some(b) = self.body {
                     r.body = b;
-                    r.header.del("Content-Length");
+                    for h in STALE_ON_BODY {
+                        r.header.del(h);
+                    }
+                    if !caller_set_ce {
+                        r.header.del("Content-Encoding");
+                    }
                 }
             }
             InterceptPhase::Response => {
@@ -248,18 +272,47 @@ impl Edit {
                 if let Some(s) = self.status {
                     r.status_code = s;
                 }
+                let caller_set_ce = self.headers.as_ref().is_some_and(|hs| {
+                    hs.iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                });
                 if let Some(hs) = self.headers {
                     r.header = build_headers(hs).0;
                 }
                 if let Some(b) = self.body {
                     r.body = Some(b);
-                    r.header.del("Content-Length");
+                    for h in STALE_ON_BODY {
+                        r.header.del(h);
+                    }
+                    if !caller_set_ce {
+                        r.header.del("Content-Encoding");
+                    }
                     r.header.del("ETag");
-                    r.header.del("Content-Md5");
                 }
             }
         }
     }
+}
+
+/// Headers describing a body that an edit replaced.
+const STALE_ON_BODY: &[&str] = &[
+    "Content-Length",
+    "Content-Md5",
+    "Digest",
+    "Content-Digest",
+    "Repr-Digest",
+];
+
+/// How often an item is re-filtered when its owners changed while it was being filtered.
+const MAX_REFILTER: usize = 4;
+
+/// What [`Intercept::park`] did.
+enum Park {
+    Held(u64, oneshot::Receiver<Decision>),
+    /// The config stopped selecting it.
+    Unselected,
+    /// An owner was disowned since the filter ran (the current disown epoch).
+    Stale(u64),
 }
 
 /// Builds headers from `pairs` and the canonical names in first-seen order.
@@ -285,7 +338,7 @@ enum Decision {
 }
 
 struct Held {
-    item: InterceptItem,
+    item: Arc<InterceptItem>,
     tx: oneshot::Sender<Decision>,
     /// Who holds it (filter-defined, e.g. sessions); empty: held by the source selection.
     owners: BTreeSet<String>,
@@ -293,9 +346,10 @@ struct Held {
 
 struct State {
     cfg: InterceptConfig,
-    next_id: u64,
     held: BTreeMap<u64, Held>,
-    seen: HashMap<String, DateTime<Utc>>,
+    /// Counts [`Intercept::disown`] calls: a filter decision made before one is stale.
+    disowns: u64,
+    seen: HashMap<String, Timestamp>,
 }
 
 impl State {
@@ -309,7 +363,7 @@ impl State {
     }
 
     fn prune_seen(&mut self) {
-        let cutoff = Utc::now() - SEEN_TTL;
+        let cutoff = Timestamp::now() - SEEN_TTL;
         self.seen.retain(|_, t| *t >= cutoff);
     }
 }
@@ -318,6 +372,7 @@ impl State {
 /// [`kage_engine::Breakpoint`]. Configuration lives in memory only.
 pub struct Intercept {
     state: Mutex<State>,
+    next_id: AtomicU64,
     tags: TagMap,
     /// Called with every newly held item (outside the state lock).
     on_hold: Mutex<Option<HoldHook>>,
@@ -367,10 +422,11 @@ impl Intercept {
         Self {
             state: Mutex::new(State {
                 cfg: InterceptConfig::default(),
-                next_id: 1,
                 held: BTreeMap::new(),
+                disowns: 0,
                 seen: HashMap::new(),
             }),
+            next_id: AtomicU64::new(1),
             tags,
             on_hold: Mutex::new(None),
             filter: Mutex::new(None),
@@ -419,9 +475,14 @@ impl Intercept {
         self.lock().held.len()
     }
 
-    /// Held items in arrival order.
-    pub fn items(&self) -> Vec<InterceptItem> {
-        self.lock().held.values().map(|h| h.item.clone()).collect()
+    /// Held items in arrival order (shared via `Arc`, avoiding deep-cloning large bodies under
+    /// the global intercept mutex).
+    pub fn items(&self) -> Vec<Arc<InterceptItem>> {
+        self.lock()
+            .held
+            .values()
+            .map(|h| Arc::clone(&h.item))
+            .collect()
     }
 
     /// Sources seen in the last 10 minutes plus configured ones, sorted by tag.
@@ -479,6 +540,7 @@ impl Intercept {
     /// unchanged. Items held without owners are not touched.
     pub fn disown(&self, owner: &str) {
         let mut st = self.lock();
+        st.disowns = st.disowns.wrapping_add(1);
         let orphaned: Vec<u64> = st
             .held
             .iter_mut()
@@ -511,8 +573,9 @@ impl Intercept {
             .unwrap_or_default()
     }
 
-    /// Notes `tag` as seen; the default hold timeout when the config selects it.
-    fn selected(&self, tag: &str, phase: InterceptPhase) -> Option<u64> {
+    /// Notes `tag` as seen; the default hold timeout and the disown epoch when the config
+    /// selects it.
+    fn selected(&self, tag: &str, phase: InterceptPhase) -> Option<(u64, u64)> {
         let mut st = self.lock();
         if st.seen.len() >= SEEN_PRUNE_AT {
             st.prune_seen();
@@ -528,8 +591,9 @@ impl Intercept {
                 }
             }
         }
-        st.seen.insert(tag.to_owned(), Utc::now());
-        st.selects(tag, phase).then_some(st.cfg.timeout_secs)
+        st.seen.insert(tag.to_owned(), Timestamp::now());
+        st.selects(tag, phase)
+            .then_some((st.cfg.timeout_secs, st.disowns))
     }
 
     /// How a selected item is held: the filter's decision, else `default_timeout`.
@@ -548,26 +612,34 @@ impl Intercept {
         }
     }
 
-    /// Queues an item built by `item(id)` unless the config stopped selecting it meanwhile, and
-    /// tells the hold hook.
+    /// Queues `item` unless the config stopped selecting it or one of the owners the filter
+    /// named (at disown epoch `epoch`) may have been disowned since, and tells the hold hook.
     fn park(
         &self,
         tag: &str,
         phase: InterceptPhase,
+        epoch: u64,
         owners: BTreeSet<String>,
-        item: impl FnOnce(u64) -> InterceptItem,
-    ) -> Option<(u64, oneshot::Receiver<Decision>)> {
+        item: Arc<InterceptItem>,
+    ) -> Park {
         let (tx, rx) = oneshot::channel();
+        let id = item.id;
         let mut st = self.lock();
         // The config may have changed while deciding.
         if !st.selects(tag, phase) {
-            return None;
+            return Park::Unselected;
         }
-        let id = st.next_id;
-        st.next_id += 1;
-        let item = item(id);
-        let notify = item.clone();
-        st.held.insert(id, Held { item, tx, owners });
+        if !owners.is_empty() && st.disowns != epoch {
+            return Park::Stale(st.disowns);
+        }
+        st.held.insert(
+            id,
+            Held {
+                item: Arc::clone(&item),
+                tx,
+                owners,
+            },
+        );
         drop(st);
         let hook = self
             .on_hold
@@ -575,9 +647,37 @@ impl Intercept {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(h) = hook {
-            h(&notify);
+            h(&item);
         }
-        Some((id, rx))
+        Park::Held(id, rx)
+    }
+
+    /// Parks the item `build(id)` per `hold`, re-running `refilter` (at most
+    /// [`MAX_REFILTER`] times) when owners were disowned meanwhile; `None`: forward unchanged.
+    fn park_filtered(
+        &self,
+        tag: &str,
+        phase: InterceptPhase,
+        mut epoch: u64,
+        mut hold: Option<Hold>,
+        mut build: impl FnMut(u64, u64) -> InterceptItem,
+        mut refilter: impl FnMut() -> Option<Hold>,
+    ) -> Option<(u64, oneshot::Receiver<Decision>, u64)> {
+        for _ in 0..MAX_REFILTER {
+            let h = hold?;
+            let timeout_secs = h.timeout_secs.min(MAX_TIMEOUT_SECS);
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let item = Arc::new(build(id, timeout_secs));
+            match self.park(tag, phase, epoch, h.owners, item) {
+                Park::Held(id, rx) => return Some((id, rx, timeout_secs)),
+                Park::Unselected => return None,
+                Park::Stale(e) => {
+                    epoch = e;
+                    hold = blocking(&mut refilter);
+                }
+            }
+        }
+        None
     }
 
     /// Waits for the operator's decision on item `id`; `None` when it timed out or was
@@ -602,54 +702,70 @@ impl Intercept {
 
     async fn hold(&self, flow: &mut Flow, phase: InterceptPhase) -> Verdict {
         let tag = self.tag_of(flow);
-        let Some(default_timeout) = self.selected(&tag, phase) else {
+        let Some((default_timeout, epoch)) = self.selected(&tag, phase) else {
             return Verdict::Forward;
         };
         // Decoding and the filter (regexes, scripts, scope) may take a while: off the async
-        // worker. The filter sees the plaintext the operator would edit.
+        // worker. Keep `Content-Encoding` intact on `flow` until `park_filtered` succeeds so any
+        // `Park::Stale` refilter sees the exact received headers; the held `InterceptItem` hides
+        // `Content-Encoding` when decoded so the operator edits plaintext cleanly.
         let (encoded, hold) = blocking(|| {
-            let mut encoded: Option<Encoded> = None;
-            if phase == InterceptPhase::Response
-                && let Some(r) = flow.response.as_mut()
-                && r.header.has("Content-Encoding")
-                && let Some(plain) = r
-                    .body
-                    .as_deref()
-                    .and_then(|b| decode_body_exact(&r.header, b, MAX_DECODED_BODY))
-            {
-                let body = r.body.replace(plain).unwrap_or_default();
-                let encoding = r.header.values("Content-Encoding").to_vec();
-                r.header.del("Content-Encoding");
-                encoded = Some(Encoded { body, encoding });
-            }
+            let encoded = decode_for_hold(flow, phase);
             let ctx = HoldCtx {
                 tag: &tag,
                 phase,
                 flow,
                 ws: None,
             };
-            (encoded, self.filtered(&ctx, default_timeout))
+            let hold = self.filtered(&ctx, default_timeout);
+            (encoded, hold)
         });
+        let was_decoded = encoded.is_some();
+        let parked = {
+            let flow_ref: &Flow = flow;
+            self.park_filtered(
+                &tag,
+                phase,
+                epoch,
+                hold,
+                |id, timeout_secs| {
+                    let mut item = new_item(id, tag.clone(), phase, flow_ref, timeout_secs);
+                    if was_decoded {
+                        item.headers
+                            .retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+                    }
+                    item
+                },
+                || {
+                    let ctx = HoldCtx {
+                        tag: &tag,
+                        phase,
+                        flow: flow_ref,
+                        ws: None,
+                    };
+                    self.filtered(&ctx, default_timeout)
+                },
+            )
+        };
         // A flow forwarded unchanged gets its encoded body back.
-        let Some(hold) = hold else {
-            restore_encoding(flow, encoded);
+        let Some((id, rx, timeout_secs)) = parked else {
+            restore_encoding(flow, phase, encoded);
             return Verdict::Forward;
         };
-        let timeout_secs = hold.timeout_secs.min(MAX_TIMEOUT_SECS);
-        let parked = self.park(&tag, phase, hold.owners, |id| {
-            new_item(id, tag.clone(), phase, flow, timeout_secs)
-        });
-        let Some((id, rx)) = parked else {
-            restore_encoding(flow, encoded);
-            return Verdict::Forward;
-        };
+        if was_decoded && let Some(h) = phase_headers(flow, phase) {
+            h.del("Content-Encoding");
+        }
         match self.decision(id, rx, timeout_secs).await {
             None | Some(Decision::Forward(None)) => {
-                restore_encoding(flow, encoded);
+                restore_encoding(flow, phase, encoded);
                 Verdict::Forward
             }
             Some(Decision::Forward(Some(edit))) => {
+                let keep = edit.body.is_none();
                 edit.apply(flow, phase);
+                if keep {
+                    restore_encoding(flow, phase, encoded);
+                }
                 Verdict::Forward
             }
             Some(Decision::Drop) => Verdict::Drop,
@@ -659,10 +775,10 @@ impl Intercept {
     async fn hold_ws(&self, flow: &Flow, frame: &mut WsFrame) -> Verdict {
         let tag = self.tag_of(flow);
         let phase = InterceptPhase::Ws;
-        let Some(default_timeout) = self.selected(&tag, phase) else {
+        let Some((default_timeout, epoch)) = self.selected(&tag, phase) else {
             return Verdict::Forward;
         };
-        let hold = blocking(|| {
+        let filter = |frame: &WsFrame| {
             let ctx = HoldCtx {
                 tag: &tag,
                 phase,
@@ -670,19 +786,26 @@ impl Intercept {
                 ws: Some(frame),
             };
             self.filtered(&ctx, default_timeout)
-        });
-        let Some(hold) = hold else {
-            return Verdict::Forward;
         };
-        let timeout_secs = hold.timeout_secs.min(MAX_TIMEOUT_SECS);
-        let parked = self.park(&tag, phase, hold.owners, |id| {
-            let mut item = new_item(id, tag.clone(), phase, flow, timeout_secs);
-            item.direction = if frame.from_client { "c2s" } else { "s2c" }.to_owned();
-            item.binary = frame.binary;
-            (item.body, item.body_base64) = body_text(&frame.content);
-            item
-        });
-        let Some((id, rx)) = parked else {
+        let hold = blocking(|| filter(frame));
+        let parked = {
+            let frame_ref: &WsFrame = frame;
+            self.park_filtered(
+                &tag,
+                phase,
+                epoch,
+                hold,
+                |id, timeout_secs| {
+                    let mut item = new_item(id, tag.clone(), phase, flow, timeout_secs);
+                    item.direction = if frame_ref.from_client { "c2s" } else { "s2c" }.to_owned();
+                    item.binary = frame_ref.binary;
+                    (item.body, item.body_base64) = body_text(&frame_ref.content);
+                    item
+                },
+                || filter(frame_ref),
+            )
+        };
+        let Some((id, rx, timeout_secs)) = parked else {
             return Verdict::Forward;
         };
         match self.decision(id, rx, timeout_secs).await {
@@ -698,19 +821,59 @@ impl Intercept {
     }
 }
 
-/// A response body and `Content-Encoding` values as received, before decoding.
+/// A body and its `Content-Encoding` values as received, before decoding.
 struct Encoded {
     body: Vec<u8>,
     encoding: Vec<Vec<u8>>,
 }
 
-fn restore_encoding(flow: &mut Flow, encoded: Option<Encoded>) {
-    if let Some(Encoded { body, encoding }) = encoded
-        && let Some(r) = flow.response.as_mut()
-    {
-        r.body = Some(body);
+/// The headers of the message `phase` holds.
+fn phase_headers(flow: &mut Flow, phase: InterceptPhase) -> Option<&mut Headers> {
+    match phase {
+        InterceptPhase::Request => Some(&mut flow.request.header),
+        InterceptPhase::Response => flow.response.as_mut().map(|r| &mut r.header),
+        InterceptPhase::Ws => None,
+    }
+}
+
+/// Decodes the held message's body in place when it has a `Content-Encoding` (the header is
+/// left as is); the encoded body to restore.
+fn decode_for_hold(flow: &mut Flow, phase: InterceptPhase) -> Option<Encoded> {
+    let (header, body): (&Headers, &mut Vec<u8>) = match phase {
+        InterceptPhase::Request => (&flow.request.header, &mut flow.request.body),
+        InterceptPhase::Response => {
+            let r = flow.response.as_mut()?;
+            (&r.header, r.body.as_mut()?)
+        }
+        InterceptPhase::Ws => return None,
+    };
+    if !header.has("Content-Encoding") {
+        return None;
+    }
+    let plain = decode_body_exact(header, body, MAX_DECODED_BODY)?;
+    Some(Encoded {
+        body: std::mem::replace(body, plain),
+        encoding: header.values("Content-Encoding").to_vec(),
+    })
+}
+
+/// Puts the encoded body and its `Content-Encoding` back (once).
+fn restore_encoding(flow: &mut Flow, phase: InterceptPhase, encoded: Option<Encoded>) {
+    let Some(Encoded { body, encoding }) = encoded else {
+        return;
+    };
+    match phase {
+        InterceptPhase::Request => flow.request.body = body,
+        InterceptPhase::Response => match flow.response.as_mut() {
+            Some(r) => r.body = Some(body),
+            None => return,
+        },
+        InterceptPhase::Ws => return,
+    }
+    if let Some(h) = phase_headers(flow, phase) {
+        h.del("Content-Encoding");
         for v in encoding {
-            r.header.add("Content-Encoding", v);
+            h.add("Content-Encoding", v);
         }
     }
 }
@@ -726,7 +889,7 @@ impl Drop for HeldGuard<'_> {
     }
 }
 
-/// Maximum allowed intercept hold timeout (1 year), avoiding `chrono::TimeDelta` / `Instant` overflow.
+/// Maximum allowed intercept hold timeout (1 year), avoiding `jiff::Timestamp` / `Instant` overflow.
 const MAX_TIMEOUT_SECS: u64 = 365 * 86_400;
 
 fn new_item(
@@ -736,12 +899,13 @@ fn new_item(
     flow: &Flow,
     timeout_secs: u64,
 ) -> InterceptItem {
-    let created_at = Utc::now();
+    let created_at = Timestamp::now();
     let timeout_secs = timeout_secs.min(MAX_TIMEOUT_SECS);
     let deadline_at = (timeout_secs > 0)
         .then(|| {
-            chrono::TimeDelta::try_seconds(timeout_secs as i64)
-                .and_then(|d| created_at.checked_add_signed(d))
+            created_at
+                .checked_add(SignedDuration::from_secs(timeout_secs as i64))
+                .ok()
         })
         .flatten();
     let req = &flow.request;
@@ -830,7 +994,12 @@ pub fn item_url(flow: &Flow, phase: InterceptPhase) -> String {
         return u.to_string();
     }
     if flow.request.method.eq_ignore_ascii_case("CONNECT") {
-        return format!("ws://{}/", kage_engine::uri_host_port(u));
+        // A plain WebSocket inside a tunnel: the upgrade's path and query, as history shows it.
+        return format!(
+            "ws://{}{}",
+            kage_engine::uri_host_port(u),
+            kage_rewrite::request_uri(u)
+        );
     }
     let scheme = match u.scheme_str() {
         Some(s) if s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("wss") => "wss",

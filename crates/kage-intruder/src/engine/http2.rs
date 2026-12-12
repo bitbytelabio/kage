@@ -14,9 +14,9 @@ use tokio::task::JoinHandle;
 
 use super::{BoxIo, EngineCore, Job, lock, signed_us};
 use crate::h2::translate::{render_head, to_h2};
+use kage_http::hpack;
 use kage_wire::endpoint::Scheme;
 use kage_wire::frame::{self, Frame};
-use kage_wire::hpack;
 use kage_wire::http1::{MAX_RESPONSE, decode_body};
 
 const DEFAULT_WINDOW: i64 = 65_535;
@@ -114,10 +114,13 @@ impl H2Conn {
             (frame::SETTINGS_INITIAL_WINDOW_SIZE, OUR_WINDOW),
         ]));
         hello.extend(frame::window_update(0, OUR_WINDOW - DEFAULT_WINDOW as u32));
-        wr.write_all(&hello)
-            .await
-            .map_err(|e| format!("write: {e}"))?;
-        wr.flush().await.map_err(|e| format!("write: {e}"))?;
+        tokio::time::timeout(core.cfg.timeout, async {
+            wr.write_all(&hello).await?;
+            wr.flush().await
+        })
+        .await
+        .map_err(|_| "write preface: timed out".to_owned())?
+        .map_err(|e| format!("write: {e}"))?;
         let shared = Arc::new(ConnShared {
             core: Arc::clone(core),
             conn_id,
@@ -215,6 +218,7 @@ impl ConnShared {
         let ended = s.ended.unwrap_or_else(Instant::now);
         let header_at = s.header_at.unwrap_or(ended);
         let head = render_head(s.status.as_deref().unwrap_or(b"0"), &s.headers);
+        self.core.responded(&head);
         let body = decode_body(&head, s.body);
         {
             let core = &self.core;
@@ -662,7 +666,7 @@ async fn run(core: Arc<EngineCore>) {
     let mut failures: u32 = 0;
     let per_conn = core.cfg.requests_per_connection;
     loop {
-        let Some(job) = core.queue.next_job(&core.cancel).await else {
+        let Some(job) = core.next_job().await else {
             return;
         };
         let conn = match H2Conn::open(&core).await {
@@ -695,7 +699,7 @@ async fn run(core: Arc<EngineCore>) {
             let job = match held.take() {
                 Some(job) => job,
                 None => tokio::select! {
-                    job = core.queue.next_job(&core.cancel) => match job {
+                    job = core.next_job() => match job {
                         Some(job) => job,
                         None => return,
                     },
@@ -736,9 +740,9 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::{RunConfig, TableRow, run};
+    use kage_http::hpack;
     use kage_wire::bytes::find;
     use kage_wire::frame;
-    use kage_wire::hpack;
 
     /// What the HTTP/1 back-end behind the downgrading front-end keeps between requests.
     #[derive(Clone, Copy, PartialEq, Eq)]

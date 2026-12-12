@@ -5,10 +5,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kage_proxy::{MacroExpand, MacroGate, ReplayMode, Resolve};
+use kage_proxy::{MacroAdmit, MacroExpand, MacroGate, ReplayMode, Resolve};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_session::{
-    Extraction, Indicator, MacroStep, Persona, PersonaState, RefreshMacro, SessionCookie,
+    BrowserLogin, Extraction, Indicator, MacroStep, Persona, PersonaState, RefreshMacro,
+    SessionCookie,
 };
 use kage_view::redact_value;
 use serde_json::{Value, json};
@@ -17,35 +18,60 @@ use super::http::{Draft, SendOpts, send_draft};
 use crate::daemon::{Cx, Daemon};
 
 /// Dials macro targets through the system resolver (the scope view never blocks).
-fn open_gate() -> MacroGate {
-    Arc::new(|_host: &str, _method: &str| {
-        let r: Resolve = Arc::new(|host: String, port: u16| {
-            Box::pin(async move {
-                tokio::net::lookup_host((host.as_str(), port))
-                    .await
-                    .map(|i| i.collect())
-                    .map_err(|e| e.to_string())
-            })
-                as Pin<
-                    Box<
-                        dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, String>>
-                            + Send,
-                    >,
-                >
-        });
-        Ok(r)
+fn open_resolve() -> Resolve {
+    Arc::new(|host: String, port: u16| {
+        Box::pin(async move {
+            tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map(|i| i.collect())
+                .map_err(|e| e.to_string())
+        })
+            as Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, String>>
+                        + Send,
+                >,
+            >
     })
 }
 
-/// The gate login macros of `cx`'s sends dial through: the egress gate when the session's
-/// egress is enforced, else [`open_gate`].
+/// The gate login macro steps of `cx`'s sends pass, like any send: the full-URL scope check
+/// when the session's egress is enforced (dialed through the egress gate), the request budget,
+/// the host's back-off and pace, and a pool slot when one is free. A refresh runs inside a send
+/// that already holds a slot of the same pool, so waiting for another could never end.
 pub(crate) fn macro_gate(cx: &Cx) -> MacroGate {
-    match crate::egress::EgressGate::for_session(cx) {
-        Some(g) => Arc::new(move |_host: &str, _method: &str| {
-            Ok(kage_intruder::gated_resolve(Arc::clone(&g)))
-        }),
-        None => open_gate(),
-    }
+    let cx = cx.clone();
+    Arc::new(move |url: &url::Url, _method: &str| {
+        let cx = cx.clone();
+        let url = url.clone();
+        Box::pin(async move {
+            crate::egress::check_url(&cx, url.as_str()).map_err(|e| e.message)?;
+            super::http::spend(&cx, 1).map_err(|e| e.message)?;
+            let host = url.host_str().unwrap_or_default().to_owned();
+            let pool =
+                cx.d.pools
+                    .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))
+                    .map_err(|e| e.message)?;
+            pool.backoff(&host, cx.job.as_deref())
+                .await
+                .map_err(|e| e.message)?;
+            // Paced first: the pacer wait holds no slot.
+            let rps = cx.d.config.get().pacer.rps.unwrap_or(10.0);
+            if !host.is_empty() && rps > 0.0 {
+                cx.d.pacer.acquire(&host, rps).await;
+            }
+            let permit = pool.try_slot();
+            let resolve = match crate::egress::EgressGate::for_session(&cx) {
+                Some(g) => kage_intruder::gated_resolve(g),
+                None => open_resolve(),
+            };
+            Ok(MacroAdmit {
+                resolve,
+                wire_check: crate::egress::wire_check(&cx),
+                permit: permit.map(|p| Box::new(p) as Box<dyn Send>),
+            })
+        })
+    })
 }
 
 /// Expands vault placeholders in login macro steps as `cx`'s session (values it sends stay
@@ -171,7 +197,8 @@ fn summary(d: &Daemon, key: &str, reveal: bool) -> Value {
         "headers": state.headers.iter().map(|(k, v)| json!([k, show(v)])).collect::<Vec<_>>(),
         "cookies": state.cookies.iter().map(|c| json!({"name": c.name, "value": show(&c.value), "domain": c.domain, "path": c.path})).collect::<Vec<_>>(),
         "refresh": mac.as_ref().map(|m| &m.exchange_id),
-        "refresh_steps": mac.as_ref().map_or(0, |m| m.steps.len().max(1)),
+        "refresh_steps": mac.as_ref().filter(|m| m.browser.is_none()).map_or(0, |m| m.steps.len().max(1)),
+        "browser_login": mac.as_ref().and_then(|m| m.browser.as_ref()).map(|b| json!({"profile": b.profile, "steps": b.steps.len(), "success_url": b.success_url})),
         "logged_in": mac.as_ref().and_then(|m| m.logged_in.clone()),
         "logged_out": mac.as_ref().and_then(|m| m.logged_out.clone()),
     })
@@ -246,6 +273,24 @@ fn indicator_arg(a: &Args<'_>, key: &str) -> Result<Option<Indicator>, CallError
 /// The refresh macro of `persona.set`: `refresh_from` (+ `extract`), or `steps`, with the
 /// logged-in/out indicators.
 fn macro_arg(a: &Args<'_>) -> Result<Option<RefreshMacro>, CallError> {
+    if let Some(raw) = a.get("browser_login") {
+        if a.get("steps").is_some() || a.get("refresh_from").is_some() {
+            return Err(CallError::usage(
+                "browser_login replaces refresh_from and steps; give one of them",
+            ));
+        }
+        let login: BrowserLogin = serde_json::from_value(raw.clone())
+            .map_err(|e| CallError::usage(format!("browser_login: {e}")))?;
+        login
+            .validate()
+            .map_err(|e| CallError::usage(format!("browser_login: {e}")))?;
+        return Ok(Some(RefreshMacro {
+            browser: Some(login),
+            logged_in: indicator_arg(a, "logged_in")?,
+            logged_out: indicator_arg(a, "logged_out")?,
+            ..RefreshMacro::default()
+        }));
+    }
     let mut steps = Vec::new();
     if let Some(Value::Array(items)) = a.get("steps") {
         for (i, s) in items.iter().enumerate() {
@@ -288,12 +333,15 @@ fn macro_arg(a: &Args<'_>) -> Result<Option<RefreshMacro>, CallError> {
         steps,
         logged_in: indicator_arg(a, "logged_in")?,
         logged_out: indicator_arg(a, "logged_out")?,
+        browser: None,
     }))
 }
 
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("persona.set", Effect::Mutates)
+            .vaults_secrets()
+            .idempotent()
             .doc("Creates or replaces a persona: headers, cookies, a refresh macro (one recorded login exchange plus extraction rules, or `steps`: a multi-step login with the jar carried between steps and {{var:NAME}} captures) and what triggers it: statuses (`refresh_on`) and logged-in/out indicators. Sends as the persona refresh it once and retry when a response shows it logged out. `tag` makes traffic of that source tag teach the persona (cookies, Authorization).")
             .arg("key", "string", "persona name")
             .returns("map")
@@ -308,6 +356,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("logged_in", "map", "indicator {status?, body?, header?, url_contains?}: a covered response NOT matching it means logged out"),
                 ("logged_out", "map", "indicator {status?, body?, header?, url_contains?}: a response matching it means logged out"),
                 ("tag", "string", "learn from this source tag's traffic"),
+                ("browser_login", "map", "browser login macro {profile, steps:[{action: goto|click|fill|select|check|press|wait_for|wait_url|sleep, …}], success_url, success_selector, cookie_domains, storage:[{origin, area, key, pointer, header, template}]}; replaces HTTP refresh steps"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("persona.set", &v);
@@ -345,22 +394,25 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("One persona (values redacted unless reveal).")
             .arg("key", "string", "persona name")
             .returns("map")
-            .opts(&[("reveal", "bool", "show values")]),
+            .opts(&[("reveal", "bool", "show values")])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("persona.show", &v);
             let key = a.req_str("key")?;
             if cx.d.traffic.sessions().snapshot(&key).is_none() {
                 return Err(CallError::not_found(format!("persona {key}")));
             }
-            Ok(summary(
-                &cx.d,
-                &key,
-                a.bool("reveal")? || cx.s.reveal_always(),
-            ))
+            let reveal = a.bool("reveal")?;
+            if reveal && !cx.exec {
+                super::vault::audit_reveal(&cx, &format!("persona:{key}"));
+            }
+            Ok(summary(&cx.d, &key, reveal || cx.s.reveal_always()))
         },
     );
     r.register(
         FnDesc::new("persona.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Deletes a persona.")
             .arg("key", "string", "persona name")
             .returns("map"),
@@ -382,21 +434,23 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("persona.refresh", Effect::Sends)
+            .takes_secrets()
             .doc("Replays the persona's login macro now and applies its extraction rules.")
             .arg("key", "string", "persona name")
             .returns("map"),
         |cx: Cx, v| async move {
             let a = Args::new("persona.refresh", &v);
             let key = a.req_str("key")?;
-            super::http::spend(&cx, 1)?;
+            super::http::spend_async(&cx, 1).await?;
             let generation =
                 cx.d.traffic
                     .refresh_persona(
                         &key,
                         Some(macro_gate(&cx)),
                         Some(macro_expand(&cx)),
+                        Some(super::browser_login::macro_browser(&cx)),
                         None,
-                        Some(tokio::time::Instant::now() + Duration::from_secs(60)),
+                        Some(tokio::time::Instant::now() + Duration::from_secs(120)),
                     )
                     .await
                     .map_err(|e| CallError::runtime(format!("refresh: {e}")))?;
@@ -406,6 +460,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("persona.login", Effect::Sends)
+            .takes_secrets()
             .doc("Account-backed login: replays a login request (`from`, with `body`/`set_header` templates using {{acct:NAME.user}}, {{acct:NAME.password}}, {{acct:NAME.totp}}…) as the persona so its jar learns the Set-Cookies, applies `extract` rules (e.g. a JSON token into Authorization), stores the exchange as the refresh macro and links the account to the persona.")
             .arg("account", "string", "account name")
             .returns("map")
@@ -429,43 +484,65 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }
             let cx2 = cx.clone();
             let v2 = v.clone();
-            let draft = super::blocking(cx2, move |cx| {
+            let d = tokio::task::spawn_blocking(move || -> Result<Draft, CallError> {
                 let a = Args::new("persona.login", &v2);
-                let parts = cx.d.traffic.exchange_parts(&from.id).map_err(crate::util::proxy_err)?;
-                let body = match a.str("body") {
-                    Some(b) => b,
-                    None => String::from_utf8_lossy(&cx.d.traffic.read_body(&from.id, kage_proxy::BodySide::Req, false, 0, 0).map_err(crate::util::proxy_err)?.data).into_owned(),
+                let parts = cx2.d.traffic.exchange_parts(&from.id).map_err(crate::util::proxy_err)?;
+                // Only the caller's own overrides (`body`, `set_header`) may expand vault values;
+                // recorded fields stay unexpanded so target-written `{{secret:…}}` cannot leak.
+                let mut placeholders: Vec<String> = Vec::new();
+                let mut mine = |t: String| -> Result<String, CallError> {
+                    let e = super::expand::expand_kinds(
+                        &cx2,
+                        &t,
+                        &super::expand::Probes::default(),
+                        super::expand::Kinds::VaultOnly,
+                    )?;
+                    cx2.s.remember_secrets(&e.secrets);
+                    for p in kage_vault::template::placeholders(&e.text) {
+                        if !placeholders.iter().any(|x| x == p) {
+                            placeholders.push(p.to_owned());
+                        }
+                    }
+                    Ok(e.text)
                 };
-                let mut headers: Vec<Value> = parts
+                let body = match a.str("body") {
+                    Some(b) => mine(b)?,
+                    None => String::from_utf8_lossy(&cx2.d.traffic.read_body(&from.id, kage_proxy::BodySide::Req, false, 0, 0).map_err(crate::util::proxy_err)?.data).into_owned(),
+                };
+                let mut headers: Vec<(String, String)> = parts
                     .req_head
                     .lines()
                     .skip(1)
                     .filter_map(|l| l.split_once(':'))
                     .filter(|(k, _)| !["host", "cookie", "proxy-connection", "content-length"].contains(&k.trim().to_ascii_lowercase().as_str()))
-                    .map(|(k, v)| json!([k.trim(), v.trim()]))
+                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
                     .collect();
                 for l in a.strings("set_header") {
                     if let Some((k, val)) = l.split_once(':') {
-                        headers.retain(|h| !h[0].as_str().is_some_and(|x| x.eq_ignore_ascii_case(k.trim())));
-                        headers.push(json!([k.trim(), val.trim()]));
+                        let k = k.trim();
+                        let val = mine(val.trim().to_owned())?;
+                        headers.retain(|(x, _)| !x.eq_ignore_ascii_case(k));
+                        headers.push((k.to_owned(), val));
                     }
                 }
-                Ok(json!({"method": parts.meta.method, "url": parts.meta.url, "headers": headers, "body": body, "parent": from.id}))
+                Ok(Draft {
+                    method: parts.meta.method,
+                    url: parts.meta.url,
+                    headers,
+                    body,
+                    parent: from.id,
+                    raw: None,
+                    recorded: true,
+                    placeholders,
+                })
             })
-            .await?;
-            let d: Draft = Draft {
-                method: draft["method"].as_str().unwrap_or("POST").to_owned(),
-                url: draft["url"].as_str().unwrap_or_default().to_owned(),
-                headers: draft["headers"].as_array().map(|hs| hs.iter().map(|h| (h[0].as_str().unwrap_or_default().to_owned(), h[1].as_str().unwrap_or_default().to_owned())).collect()).unwrap_or_default(),
-                body: draft["body"].as_str().unwrap_or_default().to_owned(),
-                parent: draft["parent"].as_str().unwrap_or_default().to_owned(),
-                raw: None,
-            };
+            .await
+            .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))??;
             let url = url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("login url: {e}")))?;
             let (res, _, _) = send_draft(
                 &cx,
                 d,
-                SendOpts { persona: Some(key.clone()), mode: ReplayMode::Proxy, http: None, hooks: false, origin: kage_proxy::origin::MACRO.to_owned(), timeout: Duration::from_secs(60), rps: None },
+                SendOpts { persona: Some(key.clone()), mode: ReplayMode::Proxy, http: None, hooks: false, origin: kage_proxy::origin::MACRO.to_owned(), timeout: Duration::from_secs(60), rps: None, after_persona: None, raw_verbatim: false, refresh: true },
             )
             .await?;
             let headers: Vec<(String, String)> = res.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect();
@@ -492,6 +569,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 steps: vec![MacroStep { exchange_id: from_id, body: a.str("body"), set_headers, ..MacroStep::default() }],
                 logged_in: prev_mac.and_then(|m| m.logged_in.clone()),
                 logged_out: prev_mac.and_then(|m| m.logged_out.clone()),
+                browser: None,
             };
             let refresh_on = prev.map(|p| p.refresh_on).unwrap_or_default();
             let (current, generation) = sessions.snapshot(&key).unwrap_or_default();
@@ -518,4 +596,32 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             Ok(out)
         },
     );
+}
+
+/// Makes `login` persona `key`'s refresh macro (creating the persona), keeping its indicators
+/// and refresh statuses.
+pub(crate) fn set_browser_login(
+    d: &Daemon,
+    key: &str,
+    login: BrowserLogin,
+) -> Result<(), CallError> {
+    let prev = stored(d, key);
+    let prev_mac = prev.as_ref().and_then(|p| p.refresh.as_ref());
+    let refresh = RefreshMacro {
+        browser: Some(login),
+        logged_in: prev_mac.and_then(|m| m.logged_in.clone()),
+        logged_out: prev_mac.and_then(|m| m.logged_out.clone()),
+        ..RefreshMacro::default()
+    };
+    let refresh_on = prev.map(|p| p.refresh_on).unwrap_or_default();
+    let sessions = d.traffic.sessions();
+    let (state, generation) = sessions.snapshot(key).unwrap_or_default();
+    sessions.upsert(Persona {
+        key: key.to_owned(),
+        state,
+        refresh: Some(refresh.clone()),
+        refresh_on_status: refresh_on.clone(),
+        generation,
+    });
+    save(d, key, Some(refresh), refresh_on)
 }

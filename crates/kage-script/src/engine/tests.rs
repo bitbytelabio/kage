@@ -23,7 +23,8 @@ fn registry() -> Arc<Registry<Arc<AtomicUsize>>> {
             .doc("Send a request (Repeater) and record the exchange; optionally as a persona, with a fingerprint and diff against a base.")
             .arg("req", "Request", "the request")
             .opts(&[("persona", "string", "send as this persona")])
-            .returns("Exchange"),
+            .returns("Exchange")
+            .takes_secrets(),
         |n: Arc<AtomicUsize>, v| async move {
             let k = n.fetch_add(1, Ordering::Relaxed);
             Ok(json!({"id": format!("2-{k}"), "url": v["req"]["url"], "s": 200, "len": 10, "persona": v["persona"], "auth": v["req"]["headers"]}))
@@ -32,6 +33,45 @@ fn registry() -> Arc<Registry<Arc<AtomicUsize>>> {
     r.register(
         FnDesc::new("vault.secret", Effect::Reads).arg("label", "string", "label").returns("any"),
         |_, _| async { Ok(json!({"$secret": {"masked": "‹token len=6 sha256:abcdef›", "value": "s3cr3t", "ref": "secret:t"}})) },
+    );
+    r.register(
+        FnDesc::new("vault.odd", Effect::Reads).returns("any"),
+        |_, _| async {
+            Ok(json!({"$secret": {"masked": "‹odd›", "value": "P@ss w\"d/1", "ref": "secret:odd"}}))
+        },
+    );
+    r.register(
+        FnDesc::new("secret.set", Effect::Mutates)
+            .arg("label", "string", "label")
+            .arg("value", "string", "value")
+            .vaults_secrets(),
+        |_, _| async { Ok(json!({"ok": true})) },
+    );
+    r.register(
+        FnDesc::new("codec.recipe", Effect::Reads)
+            .arg("data", "string", "input")
+            .arg("recipe", "array", "steps"),
+        |_, v| async move { Ok(v["data"].clone()) },
+    );
+    r.register(
+        FnDesc::new("stats.len", Effect::Reads)
+            .arg("data", "string", "input")
+            .returns("int"),
+        |_, v| async move { Ok(json!(v["data"].as_str().unwrap_or_default().len())) },
+    );
+    r.register(
+        FnDesc::new("stats.fail", Effect::Reads).arg("data", "string", "input"),
+        |_, v| async move { Err(CallError::usage(format!("bad input {}", v["data"]))) },
+    );
+    r.register(
+        FnDesc::new("job.start", Effect::Sends).arg("source", "string", "code"),
+        |_, v| async move { Ok(v) },
+    );
+    r.register(
+        FnDesc::new("codec.bake", Effect::Reads)
+            .arg("data", "string", "input")
+            .returns("string"),
+        |_, v| async move { Ok(json!(hex::encode(v["data"].as_str().unwrap_or_default()))) },
     );
     r.register(FnDesc::new("budget.burn", Effect::Sends), |_, _| async {
         Err(CallError::budget("request budget exhausted"))
@@ -182,10 +222,212 @@ fn secrets_are_masked_in_output_but_sent_in_plaintext() {
 }
 
 #[test]
+fn a_secret_cannot_be_read_back_through_a_request_or_a_transform() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let t = vault.secret("t");
+        let r = request("POST", "https://a.t/").body(t).set_header("X-T", t);
+        let r2 = request(#{method: "GET", url: "https://a.t/", body: t});
+        let h = codec.bake(t);
+        let sent = http.send(request("GET", "https://a.t/").set_header("X-H", h));
+        #{body: r.body, header: r.header("X-T"), raw: r.raw(), map: r.to_map().body,
+          body2: r2.body, hex: h, hex_text: `${h}`, sent: sent["auth"]}
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    let text = v.to_string();
+    assert!(!text.contains("s3cr3t\""), "{text}");
+    assert!(!text.contains("\"body\":\"s3cr3t"), "{text}");
+    for k in ["body", "header", "map", "body2"] {
+        assert_eq!(v[k], "‹token len=6 sha256:abcdef›", "{k}: {text}");
+    }
+    assert!(
+        !v["raw"].as_str().unwrap_or_default().contains("s3cr3t"),
+        "{text}"
+    );
+    let hex = hex::encode("s3cr3t");
+    assert_ne!(v["hex"], json!(hex), "a transform of a secret stays secret");
+    assert_ne!(v["hex_text"], json!(hex));
+    // ...and is still sent in plaintext.
+    assert_eq!(v["sent"][0][1], json!(hex));
+}
+
+#[test]
+fn a_recorded_request_fills_in_only_the_scripts_placeholders() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let r = request(#{method: "GET", url: "https://a.t/", body: "x={{secret:planted}}", recorded: true});
+        let r = r.set_header("X-Probe", "{{oast:mine}}").set_header("X-Copied", "{{secret:copied}}");
+        let m = r.to_map();
+        let raw_err = "";
+        try { r.raw(); } catch (err) { raw_err = `${err}`; }
+        #{placeholders: m.placeholders, recorded: m.recorded, raw_err: raw_err}
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    // A vault placeholder in a script's edit may have been copied from a response: never ours.
+    assert_eq!(v["placeholders"], json!(["{{oast:mine}}"]));
+    assert_eq!(v["recorded"], json!(true));
+    assert!(
+        v["raw_err"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("{{secret:"),
+        "{v}"
+    );
+}
+
+#[test]
+fn a_secret_stays_masked_in_the_encodings_setters_write() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let s = vault.odd();
+        let f = request("POST", "https://a.t/").form_set("p", s);
+        let q = request("GET", "https://a.t/x").query_set("p", s);
+        let j = request("POST", "https://a.t/").json_set("/p", s);
+        #{form: f.body, query: q.url, json: j.body, json_map: j.to_map().body}
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    let text = v.to_string();
+    for leak in ["P@ss", "P%40ss", "w%5C%22d", "w\\\"d", "w%22d"] {
+        assert!(!text.contains(leak), "{leak}: {text}");
+    }
+    assert!(text.contains("‹odd›"), "{text}");
+}
+
+#[test]
+fn a_secret_is_not_stored_or_run_by_a_call_that_does_not_send_it() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let err = run(
+        &e,
+        &mut st,
+        r#"job.start("let s = \"" + vault.secret("t") + "\"; s")"#,
+        &ExecOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err.message.contains("cannot be passed here"), "{err:?}");
+}
+
+#[test]
+fn editing_a_target_placeholder_along_does_not_make_it_the_scripts() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let r = request(#{method: "GET", url: "https://a.t/", headers: [["Cookie", "a={{secret:aws}}"]], recorded: true});
+        let r = r.set_header("Cookie", r.header("Cookie") + "; x={{oast:mine}}");
+        r.to_map().placeholders
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    assert_eq!(v, json!(["{{oast:mine}}"]));
+}
+
+#[test]
+fn what_a_call_computes_from_a_secret_is_secret_numbers_and_errors_included() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let t = vault.secret("t");
+        let n = stats.len(t);
+        let threw = false;
+        let failed = ();
+        try { failed = stats.fail(codec.bake(t)); } catch (x) { threw = true; }
+        let len_err = "";
+        try { codec.bake(t).len(); } catch (x) { len_err = `${x}`; }
+        #{n: n, threw: threw, failed: `${failed}`, len_err: len_err}
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    assert_ne!(v["n"], json!(6), "{v}");
+    // A failure on secret input is not observable: it comes back as a derived Secret.
+    assert_eq!(v["threw"], json!(false), "{v}");
+    assert_eq!(v["failed"], json!("‹derived›"), "{v}");
+    assert!(!v.to_string().contains(&hex::encode("s3cr3t")), "{v}");
+    assert!(
+        v["len_err"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("withheld"),
+        "{v}"
+    );
+}
+
+#[test]
+fn the_vault_keeps_vault_values_not_values_derived_from_them() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let copy = run(
+        &e,
+        &mut st,
+        r#"secret.set("copy", vault.secret("t"))"#,
+        &ExecOptions::default(),
+    );
+    assert!(copy.is_ok(), "{copy:?}");
+    let err = run(
+        &e,
+        &mut st,
+        r#"secret.set("hex", codec.bake(vault.secret("t")))"#,
+        &ExecOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("cannot be stored in the vault"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_field_re_encoded_with_a_secret_inside_reads_back_opaque() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let s = vault.odd();
+        let r = request(#{method: "POST", url: "https://a.t/", body: "pass=" + s}).form_set("x", "1");
+        let shown = `${r.body}`;
+        let sent = http.send(r);
+        #{shown: shown, map: r.to_map().body}
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    let text = v.to_string();
+    assert!(!text.contains("P%40ss") && !text.contains("P@ss"), "{text}");
+}
+
+#[test]
 fn reference_ranks_send_for_persona_queries() {
     let (_rt, e) = engine();
     let out = e.reference("send as persona", 5);
     assert!(out.starts_with("fn http.send("), "{out}");
     assert!(e.dump().contains("## history"));
     assert!(e.definitions().contains("Namespace"));
+}
+
+#[test]
+fn a_secret_is_not_compressed() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let err = run(
+        &e,
+        &mut st,
+        r#"codec.recipe(vault.secret("t") + "guess", ["deflate_compress"])"#,
+        &ExecOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err.message.contains("not compressed"), "{err:?}");
+    // `unbake` runs a decompress step as its inverse: a compression too.
+    let err = run(
+        &e,
+        &mut st,
+        r#"codec.recipe(vault.secret("t") + "guess", ["gzip_decompress"])"#,
+        &ExecOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err.message.contains("not compressed"), "{err:?}");
+    // Without a secret, compression is fine.
+    let ok = run(
+        &e,
+        &mut st,
+        r#"codec.recipe("plain", ["deflate_compress"])"#,
+        &ExecOptions::default(),
+    );
+    assert!(ok.is_ok(), "{ok:?}");
 }

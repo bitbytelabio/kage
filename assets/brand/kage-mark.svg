@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>KAGE</title>
+  <style>
+    .kage-ink { fill: #121010; }
+    @media (prefers-color-scheme: dark) {
+      .kage-ink { fill: #f3eee6; }
+    }
+  </style>
+  <path class="kage-ink" fill-rule="evenodd" d="M32 6 L62 38 Q32 46 2 38 Z" />
+  <path class="kage-ink" fill-rule="evenodd" d="M14 46 L29 50 L28 54 L15 50.5 Z M50 46 L35 50 L36 54 L49 50.5 Z" />
+</svg>

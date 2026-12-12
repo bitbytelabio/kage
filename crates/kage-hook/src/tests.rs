@@ -365,6 +365,54 @@ fn native_stdlib_and_headers_enforce_memory_limits() {
         "#,
     );
     assert!(res.is_err(), "add_header bomb must fail");
+
+    // 6. text_decode/text_encode doubling chain must throw, not reach GiBs.
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let b = blob(1, 0xff);
+            for i in 0..60 { b = text_encode(text_decode(b, "utf-8"), "utf-16le"); }
+        }
+        "#,
+    );
+    assert!(res.is_err(), "text_encode chain must fail");
+
+    // 7. protobuf_encode_raw over shared 64 KiB strings must throw.
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let s = "a";
+            for i in 0..16 { s += s; } // 64 KiB
+            let a = [];
+            for i in 0..64 { a.push(s); } // 4 MiB
+            protobuf_encode_raw(#{ "1": a });
+        }
+        "#,
+    );
+    assert!(res.is_err(), "protobuf_encode_raw bomb must fail");
+
+    // 8. json_decode / query_parse maps past the map size limit must throw.
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let q = "";
+            for i in 0..1500 { q += `k${i}=1&`; }
+            query_parse(q);
+        }
+        "#,
+    );
+    assert!(res.is_err(), "query_parse map bomb must fail");
+    let (res, _) = run_req(
+        r#"
+        fn on_request(req) {
+            let j = "{";
+            for i in 0..1500 { j += `"k${i}":1,`; }
+            j += "\"z\":1}";
+            json_decode(j);
+        }
+        "#,
+    );
+    assert!(res.is_err(), "json_decode map bomb must fail");
 }
 
 #[test]
@@ -762,4 +810,324 @@ fn smart_decode_layers() {
     assert_eq!(header("X-Html"), r#"<b>|["html_decode"]"#);
     assert_eq!(header("X-Uni"), r#"<b>|["unicode_unescape"]"#);
     assert_eq!(header("X-Kept"), "4");
+}
+
+/// PEM blocks with LF line ends.
+fn pem_text(blocks: &[(&str, &[u8])]) -> String {
+    let pems: Vec<pem::Pem> = blocks
+        .iter()
+        .map(|&(tag, der)| pem::Pem::new(tag, der))
+        .collect();
+    pem::encode_many_config(
+        &pems,
+        pem::EncodeConfig::new().set_line_ending(pem::LineEnding::LF),
+    )
+}
+
+/// Runs request hook `src` on a request carrying `inputs` as headers, which the script reads
+/// with `req.get_header`.
+fn run_req_with(src: &str, inputs: &[(&str, String)]) -> (Result<(), RunError>, Request) {
+    let prog = Program::compile("request", src.as_bytes()).expect("compiles");
+    let mut req = request();
+    for (name, value) in inputs {
+        req.headers.insert((*name).to_owned(), vec![value.clone()]);
+    }
+    let out = prog.run_request(&mut req, None);
+    (out, req)
+}
+
+#[test]
+fn public_key_functions() {
+    use aws_lc_rs::encoding::AsDer;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::rsa::{
+        KeySize, OAEP_SHA256_MGF1SHA256, OaepPrivateDecryptingKey, Pkcs1PrivateDecryptingKey,
+        PrivateDecryptingKey,
+    };
+    use aws_lc_rs::signature::{self as sig, KeyPair, UnparsedPublicKey};
+    use rsa::pkcs8::DecodePrivateKey;
+
+    let rng = SystemRandom::new();
+    let rsa_kp = aws_lc_rs::rsa::KeyPair::generate(KeySize::Rsa2048).expect("RSA keygen");
+    let pkcs8 = rsa_kp.as_der().expect("RSA PKCS#8");
+    let spki = rsa_kp.public_key().as_der().expect("RSA SPKI");
+    let rsa_sig = |alg: &'static dyn sig::RsaEncoding| {
+        let mut s = vec![0u8; rsa_kp.public_modulus_len()];
+        rsa_kp.sign(alg, &rng, b"msg", &mut s).expect("RSA sign");
+        hex::encode(s)
+    };
+    let p256 = sig::EcdsaKeyPair::generate_pkcs8(&sig::ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+        .expect("P-256 keygen");
+    let p256_pub =
+        sig::EcdsaKeyPair::from_pkcs8(&sig::ECDSA_P256_SHA256_ASN1_SIGNING, p256.as_ref())
+            .expect("P-256 key")
+            .public_key()
+            .as_ref()
+            .to_vec();
+    let p384 = sig::EcdsaKeyPair::generate(&sig::ECDSA_P384_SHA384_ASN1_SIGNING).expect("P-384");
+    let p384_sec1 = p384.private_key().as_der().expect("P-384 SEC1");
+    // secp384r1 OID, as `openssl ecparam` writes it before the key.
+    let p384_params = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+    let ed = sig::Ed25519KeyPair::generate_pkcs8(&rng).expect("Ed25519 keygen");
+    let ed_pub = sig::Ed25519KeyPair::from_pkcs8_maybe_unchecked(ed.as_ref())
+        .expect("Ed25519 key")
+        .public_key()
+        .as_ref()
+        .to_vec();
+
+    let (out, req) = run_req_with(
+        r#"
+        fn on_request(req) {
+            let pem = req.get_header("In-Pub-Pem");
+            let der = hex_decode(req.get_header("In-Pub-Der"));
+            let pkcs1_sig = hex_decode(req.get_header("In-Sig-Pkcs1"));
+            req.set_header("X-Pkcs1", hex_encode(rsa_encrypt(pem, "secret")));
+            req.set_header("X-Oaep", hex_encode(rsa_encrypt(der, "secret", #{ padding: "oaep", hash: "sha256" })));
+            req.set_header("X-Oaep-Mgf", hex_encode(rsa_encrypt(pem, "secret", #{ padding: "oaep", hash: "sha256", mgf1_hash: "sha1", label: "L" })));
+            req.set_header("X-V1", `${rsa_verify(pem, "msg", pkcs1_sig)}`);
+            req.set_header("X-V1-Bad", `${rsa_verify(pem, "msg2", pkcs1_sig)}`);
+            req.set_header("X-Pss", `${rsa_verify(pem, "msg", hex_decode(req.get_header("In-Sig-Pss")), #{ padding: "pss" })}`);
+            let e = "";
+            try { rsa_encrypt(pem, "x", #{ pading: "oaep" }); } catch (err) { e = err; }
+            req.set_header("X-Opt", e);
+            e = "";
+            try { rsa_encrypt(req.get_header("In-Pub-Der"), "x"); } catch (err) { e = err; }
+            req.set_header("X-Str", e);
+            let p256 = hex_decode(req.get_header("In-P256"));
+            req.set_header("X-P256", hex_encode(ecdsa_sign(p256, "msg")));
+            req.set_header("X-P256-Raw", hex_encode(ecdsa_sign(p256, "msg", #{ format: "raw" })));
+            req.set_header("X-P384", hex_encode(ecdsa_sign(req.get_header("In-P384-Pem"), "msg")));
+            let seed = hex_decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+            req.set_header("X-Ed", hex_encode(ed25519_sign(seed, "")));
+            req.set_header("X-Ed64", hex_encode(ed25519_sign(seed + hex_decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"), "")));
+            e = "";
+            try { ed25519_sign(seed + hex_decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511b"), ""); } catch (err) { e = err; }
+            req.set_header("X-Ed-Bad", e);
+            req.set_header("X-Ed-Pem", hex_encode(ed25519_sign(req.get_header("In-Ed-Pem"), "msg")));
+        }
+        "#,
+        &[
+            ("In-Pub-Pem", pem_text(&[("PUBLIC KEY", spki.as_ref())])),
+            ("In-Pub-Der", hex::encode(spki.as_ref())),
+            ("In-Sig-Pkcs1", rsa_sig(&sig::RSA_PKCS1_SHA256)),
+            ("In-Sig-Pss", rsa_sig(&sig::RSA_PSS_SHA256)),
+            ("In-P256", hex::encode(p256.as_ref())),
+            (
+                "In-P384-Pem",
+                pem_text(&[
+                    ("EC PARAMETERS", &p384_params),
+                    ("EC PRIVATE KEY", p384_sec1.as_ref()),
+                ]),
+            ),
+            ("In-Ed-Pem", pem_text(&[("PRIVATE KEY", ed.as_ref())])),
+        ],
+    );
+    out.expect("runs");
+    let header = |name: &str| req.headers[name][0].clone();
+    let bytes = |name: &str| hex::decode(header(name)).expect("hex header");
+
+    let decrypting = || PrivateDecryptingKey::from_pkcs8(pkcs8.as_ref()).expect("RSA key");
+    let pkcs1 = Pkcs1PrivateDecryptingKey::new(decrypting()).expect("PKCS#1 key");
+    let mut buf = vec![0u8; pkcs1.min_output_size()];
+    let plain = pkcs1
+        .decrypt(&bytes("X-Pkcs1"), &mut buf)
+        .expect("PKCS#1 decrypt");
+    assert_eq!(plain, b"secret");
+    let oaep = OaepPrivateDecryptingKey::new(decrypting()).expect("OAEP key");
+    let mut buf = vec![0u8; oaep.min_output_size()];
+    let plain = oaep
+        .decrypt(&OAEP_SHA256_MGF1SHA256, &bytes("X-Oaep"), &mut buf, None)
+        .expect("OAEP decrypt");
+    assert_eq!(plain, b"secret");
+    let plain = rsa::PrivateKey::from_pkcs8_der(pkcs8.as_ref())
+        .expect("RSA key")
+        .decrypt(
+            rsa::Oaep::<sha2::Sha256, sha1::Sha1>::new_with_mgf_hash_and_label(b"L".to_vec()),
+            &bytes("X-Oaep-Mgf"),
+        )
+        .expect("OAEP SHA-256 / MGF1 SHA-1 decrypt");
+    assert_eq!(plain, b"secret");
+    assert_eq!(header("X-V1"), "true");
+    assert_eq!(header("X-V1-Bad"), "false");
+    assert_eq!(header("X-Pss"), "true");
+    assert!(
+        header("X-Opt").starts_with("rsa_encrypt: unknown option pading"),
+        "{}",
+        header("X-Opt")
+    );
+    assert!(
+        header("X-Str").starts_with("rsa_encrypt: a key string must be PEM"),
+        "{}",
+        header("X-Str")
+    );
+
+    let verify = |alg: &'static dyn sig::VerificationAlgorithm, key: &[u8], sig_hex: &str| {
+        UnparsedPublicKey::new(alg, key)
+            .verify(b"msg", &hex::decode(sig_hex).expect("hex signature"))
+            .is_ok()
+    };
+    assert!(verify(
+        &sig::ECDSA_P256_SHA256_ASN1,
+        &p256_pub,
+        &header("X-P256")
+    ));
+    assert_eq!(header("X-P256-Raw").len(), 128);
+    assert!(verify(
+        &sig::ECDSA_P256_SHA256_FIXED,
+        &p256_pub,
+        &header("X-P256-Raw")
+    ));
+    assert!(verify(
+        &sig::ECDSA_P384_SHA384_ASN1,
+        p384.public_key().as_ref(),
+        &header("X-P384")
+    ));
+    // RFC 8032 §7.1, test 1.
+    let rfc8032 = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+    assert_eq!(header("X-Ed"), rfc8032);
+    assert_eq!(header("X-Ed64"), rfc8032);
+    assert_eq!(
+        header("X-Ed-Bad"),
+        "ed25519_sign: the public half does not match the seed"
+    );
+    assert!(verify(&sig::ED25519, &ed_pub, &header("X-Ed-Pem")));
+}
+
+#[test]
+fn chacha20_poly1305_and_hkdf() {
+    let (out, req) = run_req(
+        r#"
+        fn on_request(req) {
+            let key = hex_decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+            let nonce = hex_decode("070000004041424344454647");
+            let aad = hex_decode("50515253c0c1c2c3c4c5c6c7");
+            let pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+            let ct = chacha20_poly1305_encrypt(key, nonce, pt, aad);
+            req.set_header("X-Ct", hex_encode(ct));
+            req.set_header("X-Pt", chacha20_poly1305_decrypt(key, nonce, ct, aad).as_string());
+            ct[0] = ct[0] ^ 1;
+            let bad = "";
+            try { chacha20_poly1305_decrypt(key, nonce, ct, aad); } catch (e) { bad = e; }
+            req.set_header("X-Bad", bad);
+            let recipe = [["chacha20_poly1305_encrypt", key, nonce, ""]];
+            req.set_header("X-Bake", unbake(bake("msg", recipe), recipe).as_string());
+            let salt = hex_decode("000102030405060708090a0b0c");
+            let info = hex_decode("f0f1f2f3f4f5f6f7f8f9");
+            req.set_header("X-Hkdf", hex_encode(hkdf(hex_decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), salt, info, 42)));
+            req.set_header("X-Hkdf-Sha1", hex_encode(hkdf(hex_decode("0b0b0b0b0b0b0b0b0b0b0b"), salt, info, 42, "SHA-1")));
+            let long = "";
+            try { hkdf("k", "", "", 8161); } catch (e) { long = e; }
+            req.set_header("X-Hkdf-Long", long);
+        }
+        "#,
+    );
+    out.expect("runs");
+    let header = |name: &str| req.headers[name][0].clone();
+    // RFC 8439 §2.8.2: ciphertext then tag.
+    let ct = header("X-Ct");
+    assert_eq!(ct.len(), 260);
+    assert!(ct.starts_with("d31a8d34648e60db7b86afbc53ef7ec2"), "{ct}");
+    assert!(ct.ends_with("1ae10b594f09e26a7e902ecbd0600691"), "{ct}");
+    assert!(header("X-Pt").starts_with("Ladies and Gentlemen"));
+    assert_eq!(
+        header("X-Bad"),
+        "chacha20_poly1305_decrypt: authentication failed"
+    );
+    assert_eq!(header("X-Bake"), "msg");
+    // RFC 5869 test cases 1 (SHA-256) and 4 (SHA-1).
+    assert_eq!(
+        header("X-Hkdf"),
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    );
+    assert_eq!(
+        header("X-Hkdf-Sha1"),
+        "085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2c22e422478d305f3f896"
+    );
+    assert_eq!(header("X-Hkdf-Long"), "hkdf: length must be 1..=8160");
+}
+
+#[test]
+fn protobuf_raw_codec() {
+    // 63 nested messages, the decoder's limit, around a fixed64 field.
+    let mut deep = vec![0x09, 1, 0, 0, 0, 0, 0, 0, 0];
+    for _ in 0..63 {
+        let mut outer = vec![0x0a];
+        let mut len = deep.len();
+        while len >= 0x80 {
+            outer.push((len as u8) | 0x80);
+            len >>= 7;
+        }
+        outer.push(len as u8);
+        outer.extend_from_slice(&deep);
+        deep = outer;
+    }
+    let (out, req) = run_req_with(
+        r#"
+        fn on_request(req) {
+            let deep = hex_decode(req.get_header("In-Deep"));
+            req.set_header("X-Deep", hex_encode(protobuf_encode_raw(protobuf_decode_raw(deep))));
+            let m = protobuf_decode_raw(hex_decode("089601120568656c6c6f1a0208011a020802"));
+            req.set_header("X-F1", `${m["1"]}`);
+            req.set_header("X-F2", m["2"]);
+            req.set_header("X-F3", `${m["3"].len()}`);
+            m["2"] = "patched";
+            req.set_header("X-Patched", hex_encode(protobuf_encode_raw(m)));
+            let b = protobuf_encode_raw(#{ "1": -5, "2": #{ "$fixed64": -1 }, "3": hex_decode("0001ff") });
+            req.set_header("X-Signed", hex_encode(b));
+            let d = protobuf_decode_raw(b);
+            req.set_header("X-D1", `${d["1"]}`);
+            req.set_header("X-D2", `${d["2"]["$fixed64"]}`);
+            req.set_header("X-D3", d["3"]["$bytes"]);
+            req.set_header("X-Again", hex_encode(protobuf_encode_raw(d)));
+            let bad = "";
+            try { protobuf_decode_raw(hex_decode("0a0561")); } catch (e) { bad = e; }
+            req.set_header("X-Bad", bad);
+        }
+        "#,
+        &[("In-Deep", hex::encode(&deep))],
+    );
+    out.expect("runs");
+    let header = |name: &str| req.headers[name][0].clone();
+    assert_eq!(header("X-Deep"), hex::encode(&deep));
+    assert_eq!(header("X-F1"), "150");
+    assert_eq!(header("X-F2"), "hello");
+    assert_eq!(header("X-F3"), "2");
+    assert_eq!(
+        header("X-Patched"),
+        "0896011207706174636865641a0208011a020802"
+    );
+    let signed = "08fbffffffffffffffff0111ffffffffffffffff1a030001ff";
+    assert_eq!(header("X-Signed"), signed);
+    assert_eq!(header("X-D1"), "-5");
+    assert_eq!(header("X-D2"), "-1");
+    assert_eq!(header("X-D3"), "AAH/");
+    assert_eq!(header("X-Again"), signed);
+    assert_eq!(
+        header("X-Bad"),
+        "protobuf_decode_raw: malformed protobuf at byte 0"
+    );
+}
+
+#[test]
+fn local_rpc_is_off_by_default() {
+    // This test binary never enables the bridge.
+    let (out, req) = run_req(
+        r#"
+        fn on_request(req) {
+            let e = "";
+            try { local_rpc("x"); } catch (err) { e = err; }
+            req.set_header("X-Rpc", e);
+        }
+        "#,
+    );
+    out.expect("runs");
+    let msg = &req.headers["X-Rpc"][0];
+    assert!(msg.starts_with("local_rpc: disabled"), "{msg}");
+    // Exec, scan and intruder engines get the stdlib only.
+    let mut engine = rhai::Engine::new();
+    crate::register_stdlib(&mut engine);
+    let err = engine
+        .eval::<rhai::Dynamic>("local_rpc(\"x\")")
+        .expect_err("no local_rpc outside the hook engine");
+    assert_matches!(*err, rhai::EvalAltResult::ErrorFunctionNotFound(..));
 }

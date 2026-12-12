@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit};
+use aws_lc_rs::{aead as lc_aead, hkdf as lc_hkdf};
 use base64::Engine as _;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{
@@ -60,6 +61,44 @@ pub(crate) fn register(engine: &mut Engine) {
             },
         )
         .register_fn(
+            "chacha20_poly1305_encrypt",
+            |key: Dynamic, nonce: Dynamic, plaintext: Dynamic, aad: Dynamic| {
+                chacha20_poly1305(
+                    &key,
+                    &nonce,
+                    &plaintext,
+                    &aad,
+                    true,
+                    "chacha20_poly1305_encrypt",
+                )
+            },
+        )
+        .register_fn(
+            "chacha20_poly1305_decrypt",
+            |key: Dynamic, nonce: Dynamic, data: Dynamic, aad: Dynamic| {
+                chacha20_poly1305(
+                    &key,
+                    &nonce,
+                    &data,
+                    &aad,
+                    false,
+                    "chacha20_poly1305_decrypt",
+                )
+            },
+        )
+        .register_fn(
+            "hkdf",
+            |ikm: Dynamic, salt: Dynamic, info: Dynamic, len: INT| {
+                hkdf(&ikm, &salt, &info, len, "sha256")
+            },
+        )
+        .register_fn(
+            "hkdf",
+            |ikm: Dynamic, salt: Dynamic, info: Dynamic, len: INT, alg: &str| {
+                hkdf(&ikm, &salt, &info, len, alg)
+            },
+        )
+        .register_fn(
             "aes_cbc_encrypt",
             |key: Dynamic, iv: Dynamic, plaintext: Dynamic| {
                 aes_cbc(&key, &iv, &plaintext, true, "aes_cbc_encrypt")
@@ -72,8 +111,13 @@ pub(crate) fn register(engine: &mut Engine) {
             },
         )
         .register_fn("random_bytes", random_bytes)
-        .register_fn("base32_encode", |data: Dynamic| {
-            with_bytes(&data, "base32_encode", |b| data_encoding::BASE32.encode(b))
+        .register_fn("base32_encode", |data: Dynamic| -> Fallible<String> {
+            with_bytes(&data, "base32_encode", |b| {
+                if data_encoding::BASE32.encode_len(b.len()) > crate::engine::MAX_DATA_BYTES {
+                    return Err(crate::codec::too_large());
+                }
+                Ok(data_encoding::BASE32.encode(b))
+            })?
         })
         .register_fn("base32_decode", |data: Dynamic| -> Fallible<Blob> {
             with_text(&data, "base32_decode", |t| {
@@ -155,8 +199,83 @@ pub(crate) fn hmac_dyn<M: Mac + KeyInit>(
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
-fn bytes(value: &Dynamic, func: &str) -> Fallible<Vec<u8>> {
+pub(crate) fn bytes(value: &Dynamic, func: &str) -> Fallible<Vec<u8>> {
     with_bytes(value, func, <[u8]>::to_vec)
+}
+
+/// ChaCha20-Poly1305 (RFC 8439) with a 12-byte nonce; the ciphertext carries the 16-byte tag at
+/// its end, as with AES-GCM.
+fn chacha20_poly1305(
+    key: &Dynamic,
+    nonce: &Dynamic,
+    data: &Dynamic,
+    aad: &Dynamic,
+    encrypt: bool,
+    func: &str,
+) -> Fallible<Blob> {
+    let key = bytes(key, func)?;
+    let nonce = bytes(nonce, func)?;
+    let mut buf = bytes(data, func)?;
+    let aad = bytes(aad, func)?;
+    let key = lc_aead::UnboundKey::new(&lc_aead::CHACHA20_POLY1305, &key)
+        .map(lc_aead::LessSafeKey::new)
+        .map_err(|_| format!("{func}: key must be 32 bytes"))?;
+    let nonce = lc_aead::Nonce::try_assume_unique_for_key(&nonce)
+        .map_err(|_| format!("{func}: nonce must be 12 bytes"))?;
+    let aad = lc_aead::Aad::from(aad);
+    if encrypt {
+        key.seal_in_place_append_tag(nonce, aad, &mut buf)
+            .map_err(|_| format!("{func}: encryption failed"))?;
+    } else {
+        let plain_len = key
+            .open_in_place(nonce, aad, &mut buf)
+            .map_err(|_| format!("{func}: authentication failed"))?
+            .len();
+        buf.truncate(plain_len);
+    }
+    Ok(buf)
+}
+
+/// Output length of an HKDF expansion.
+struct HkdfLen(usize);
+
+impl lc_hkdf::KeyType for HkdfLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+/// RFC 5869 HKDF (extract, then expand) over the digest named by `alg`. An empty salt is the
+/// RFC's absent salt.
+fn hkdf(ikm: &Dynamic, salt: &Dynamic, info: &Dynamic, len: INT, alg: &str) -> Fallible<Blob> {
+    const F: &str = "hkdf";
+    let (algorithm, hash_len) = match normalize_alg(alg).as_str() {
+        "sha1" => (lc_hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY, 20),
+        "sha256" => (lc_hkdf::HKDF_SHA256, 32),
+        "sha384" => (lc_hkdf::HKDF_SHA384, 48),
+        "sha512" => (lc_hkdf::HKDF_SHA512, 64),
+        _ => {
+            return Err(format!(
+                "hkdf: unsupported algorithm {alg} (sha1, sha256, sha384, sha512)"
+            )
+            .into());
+        }
+    };
+    let max = 255 * hash_len;
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|n| (1..=max).contains(n))
+        .ok_or_else(|| format!("hkdf: length must be 1..={max}"))?;
+    let ikm = bytes(ikm, F)?;
+    let salt = bytes(salt, F)?;
+    let info = bytes(info, F)?;
+    let mut out = vec![0u8; len];
+    lc_hkdf::Salt::new(algorithm, &salt)
+        .extract(&ikm)
+        .expand(&[info.as_slice()], HkdfLen(len))
+        .and_then(|okm| okm.fill(&mut out))
+        .map_err(|_| format!("hkdf: length must be 1..={max}"))?;
+    Ok(out)
 }
 
 /// AES-GCM with a 12-byte nonce; the ciphertext carries the 16-byte tag at its end.
@@ -426,7 +545,7 @@ fn xor(key: &Dynamic, data: &Dynamic) -> Fallible<Blob> {
 }
 
 /// Lowercase `alg` without `-`, `_` and `/`, so `SHA-512/256` is `sha512256`.
-fn normalize_alg(alg: &str) -> String {
+pub(crate) fn normalize_alg(alg: &str) -> String {
     alg.chars()
         .filter(|c| !matches!(c, '-' | '_' | '/'))
         .map(|c| c.to_ascii_lowercase())

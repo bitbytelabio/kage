@@ -45,14 +45,15 @@ Audits: do not re-raise.
 Status: decided
 
 Files named by the user or agent (`map_local`, `issue.report --out`, intruder `file:` payloads,
-`grpc.describe` / `grpc.decode` descriptor sets, the `graphql.recover` wordlist) must be regular
-files, opened `O_NOFOLLOW` and read bounded, inside the project root:
+descriptor sets (`grpc.*`, `history.show --proto`), wordlists, HAR/spec/pack files,
+`job.start scan --checks`, captcha and QR images, CA and client-certificate files, FUJIN exports)
+must be regular files, opened `O_NOFOLLOW` and read bounded, inside the project root:
 
 - the parent of `kage-data/`;
 - when the data dir is not named `kage-data`, the data dir itself.
 
-Always refused: kage internals, i.e. the data dir's `_*` entries and `kage.toml`, the user kage dir
-and the user CA dir.
+Always refused: kage internals, i.e. the data dir's `_*` entries, `kage.toml`, `scope.toml`,
+`links.toml` and `scan/` (names compared ignoring case), the user kage dir and the user CA dir.
 
 Reason: every session, including agent sessions, may name files; the project directory is the only
 place they need.
@@ -68,5 +69,55 @@ Status: decided
 `kage import har`, and `kage job start intruder`.
 
 Reason: one implementation per feature, with scope enforcement, budgets and audit applied.
+
+Audits: do not re-raise.
+
+## DR-5 Hook RPC bridge
+
+Status: decided
+
+`local_rpc(method, params)` lets tamper hooks call a helper process the operator runs (a Frida
+bridge, a crypto sidecar). It exists only when the operator starts `kaged` or `kage proxy` with
+`--hook-rpc unix:///path.sock`; no environment variable, `kage.toml` key or registry function turns
+it on, and the managed daemon `kage` spawns never has it.
+
+- Only tamper hooks on live traffic can call it. `hook.test` dry runs, filters, `codec.*`
+  recipes, exec, scan and intruder scripts cannot, so read-only functions stay read-only and
+  reaching the helper always takes `hook.add`, a mutating call that approval policies and the
+  audit log cover.
+- Each call is one JSON-RPC line each way on a fresh connection, bounded by `--hook-rpc-timeout`
+  (1 to 10 s, default 2 s) and by the hook's deadline; hook budgets grow by that timeout. At most
+  32 calls wait on the helper at once; more fail at once, so a stuck helper cannot exhaust the
+  daemon's blocking threads.
+- kage does not authenticate the helper: the socket belongs in a directory only the operator can
+  write, and the helper should expose only the methods hooks need, since any hook can call any
+  method.
+
+Reason: reverse-engineering hooks need the app's own crypto, which only the operator's tooling can
+reach, while the agent sandbox stays as it is.
+
+Audits: do not re-raise.
+
+## DR-6 PKCS#11 modules
+
+Status: decided
+
+A PKCS#11 module is native code that `kaged` loads into its own process, so only the operator can
+name one: `kaged` (or `kage proxy`) started with `--pkcs11-module /path/module.so` (repeatable).
+No environment variable, `kage.toml` key or registry function adds a module, and the managed
+daemon `kage` spawns has none.
+
+- At start each path must be absolute and resolve to a regular file; kaged records its canonical
+  path and prints `KAGED-PKCS11 module=<path>`.
+- `net.cert_add pkcs11_module=…` is refused (`pkcs11_module <path>: not allowed by
+  --pkcs11-module`) unless the path resolves to a listed module; the rule stores the canonical
+  path.
+- Every load checks it again: startup, `config.set net.*`, `vault.unseal` and each `net.*` edit.
+  A rule whose module is not listed is skipped with a `net-warning` event.
+- kage does not vet the module itself: list only vendor modules in directories only root or the
+  operator can write.
+
+Reason: an agent can write files in the project, and ownership or mode checks cannot tell a
+vendor module from a library it dropped there; the operator's command line can.
 
 Audits: do not re-raise.

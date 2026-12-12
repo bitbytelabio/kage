@@ -1,0 +1,30 @@
+{
+  "name": "kage-brand",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "render:logo": "remotion still src/index.ts Logo ../assets/brand/kage-logo.png",
+    "render:icon": "remotion still src/index.ts Icon ../assets/brand/kage-icon.png && bash scripts/export-icons.sh",
+    "render:banner": "remotion still src/index.ts Banner ../assets/brand/kage-banner.png",
+    "render:banner-gif": "remotion render src/index.ts BannerGif ../assets/brand/kage-banner.gif --codec=gif --every-nth-frame=2",
+    "render:intro": "remotion render src/index.ts Intro ../assets/brand/kage-intro.mp4 --codec=h264",
+    "render:gif": "remotion render src/index.ts IntroGif ../assets/brand/kage-intro.gif --codec=gif --every-nth-frame=2",
+    "export:svg": "bun scripts/export-svg.ts",
+    "render": "bun run export:svg && bun run render:logo && bun run render:icon && bun run render:banner && bun run render:banner-gif && bun run render:intro && bun run render:gif"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.548",
+    "@remotion/google-fonts": "4.0.548",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.548"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "typescript": "6.0.3"
+  }
+}

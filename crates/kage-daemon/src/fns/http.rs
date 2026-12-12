@@ -12,9 +12,10 @@ use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use serde_json::{Map, Value, json};
 
 use super::blocking;
-use super::expand::{Probes, expand_text, oast_probes};
+use super::expand::{Probes, oast_probes};
 use super::history::ex_id;
-use crate::daemon::Cx;
+use crate::daemon::{Cx, Daemon};
+use crate::sessions::Session;
 use crate::util::proxy_err;
 
 /// Response body bytes compared by `diff` and fingerprinted.
@@ -29,6 +30,12 @@ pub(crate) struct Draft {
     pub body: String,
     pub parent: String,
     pub raw: Option<String>,
+    /// Built from recorded (target-written) text: no placeholder in it is filled in (a vault
+    /// value would go back to the target, an OAST or mail placeholder would hand it the
+    /// operator's addresses), except the ones the caller wrote in its edits: `placeholders`.
+    pub recorded: bool,
+    /// With `recorded`: placeholders (as written) the caller's edits added, filled in at send.
+    pub placeholders: Vec<String>,
 }
 
 impl Draft {
@@ -73,6 +80,17 @@ impl Draft {
             body: s("body"),
             parent: s("parent"),
             raw: v.get("raw").and_then(Value::as_str).map(str::to_owned),
+            recorded: v.get("recorded").and_then(Value::as_bool).unwrap_or(false),
+            placeholders: v
+                .get("placeholders")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -83,7 +101,7 @@ impl Draft {
 }
 
 /// Header lines `"Name: value"` from an array or one string.
-fn header_list(a: &Args<'_>, k: &str) -> Vec<(String, String)> {
+pub(super) fn header_list(a: &Args<'_>, k: &str) -> Vec<(String, String)> {
     match a.get(k) {
         Some(Value::Object(o)) => o
             .iter()
@@ -151,6 +169,8 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
             body: String::from_utf8_lossy(&body.data).into_owned(),
             parent: h.id,
             raw: None,
+            recorded: true,
+            placeholders: Vec::new(),
         }
     } else {
         Draft {
@@ -161,13 +181,35 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
             ..Draft::default()
         }
     };
+    // On a recorded request only the caller's edits may name placeholders: vault values are
+    // expanded here, the others (OAST, mail) noted to be filled in at send.
+    let recorded = d.recorded;
+    let mut noted: Vec<String> = Vec::new();
+    let mut mine = |t: String| -> Result<String, CallError> {
+        if !recorded {
+            return Ok(t);
+        }
+        let e = super::expand::expand_kinds(
+            cx,
+            &t,
+            &super::expand::Probes::default(),
+            super::expand::Kinds::VaultOnly,
+        )?;
+        cx.s.remember_secrets(&e.secrets);
+        for p in kage_vault::template::placeholders(&e.text) {
+            if !noted.iter().any(|x| x == p) {
+                noted.push(p.to_owned());
+            }
+        }
+        Ok(e.text)
+    };
     if let Some(m) = a.str("method") {
         d.method = m.to_uppercase();
     }
     if let Some(u) = a.str("url") {
-        d.url = u;
+        d.url = mine(u)?;
     }
-    if let Some(p) = a.str("path") {
+    if let Some(p) = a.str("path").map(&mut mine).transpose()? {
         let mut u = url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("url: {e}")))?;
         match p.split_once('?') {
             Some((path, q)) => {
@@ -179,16 +221,21 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
         d.url = u.to_string();
     }
     for (k, v) in header_list(a, "set_header") {
-        d.set_header(&k, &v);
+        d.set_header(&k, &mine(v)?);
     }
     for k in a.strings("del_header") {
         d.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&k));
     }
     if let Some(b) = a.get("body") {
-        d.body = b.as_str().map_or_else(|| b.to_string(), str::to_owned);
+        d.body = mine(b.as_str().map_or_else(|| b.to_string(), str::to_owned))?;
     }
     if let Some(r) = a.str("raw") {
-        d.raw = Some(r);
+        d.raw = Some(mine(r)?);
+    }
+    for p in noted {
+        if !d.placeholders.contains(&p) {
+            d.placeholders.push(p);
+        }
     }
     if d.url.is_empty() {
         return Err(CallError::usage("the request has no URL"));
@@ -301,32 +348,64 @@ pub(crate) fn diff_ids(cx: &Cx, a: &str, b: &str) -> Result<Value, CallError> {
     Ok(v)
 }
 
+/// A session's `budget.requests` cap. A cap above i64::MAX is as good as none, but still a
+/// cap: saturated, never dropped.
+pub(crate) fn budget_cap(s: &Session) -> Result<Option<i64>, CallError> {
+    s.setting("budget.requests")
+        .map(|v| {
+            v.trim()
+                .parse::<u64>()
+                .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+                .map_err(|_| CallError::usage(format!("budget.requests is not a number: {v}")))
+        })
+        .transpose()
+}
+
+/// The budget links `(id, parent, cap)` of `s` and its live ancestors, `s` first; a parent
+/// that closed or expired is followed through the recorded chain instead.
+pub(crate) fn budget_links(
+    d: &Daemon,
+    s: &Session,
+) -> Result<Vec<(String, String, Option<i64>)>, CallError> {
+    let mut live: Vec<(String, String, Option<i64>)> =
+        vec![(s.id.clone(), s.parent.clone(), budget_cap(s)?)];
+    let mut parent = s.parent.clone();
+    while !parent.is_empty()
+        && live.len() <= crate::state::MAX_CHAIN
+        && !live.iter().any(|(id, ..)| *id == parent)
+    {
+        let Some(p) = d.sessions.resolve(&parent) else {
+            break;
+        };
+        live.push((p.id.clone(), p.parent.clone(), budget_cap(&p)?));
+        parent = p.parent.clone();
+    }
+    Ok(live)
+}
+
+/// Records `s`'s budget links now (at open/startup), never clearing an already-recorded cap.
+pub(crate) fn budget_record(d: &Daemon, s: &Session) -> Result<(), CallError> {
+    d.state.budget_link(&budget_links(d, s)?)
+}
+
+/// Applies an explicit `session.set budget.requests=...` edit for live session `s`.
+pub(crate) fn budget_set_cap(d: &Daemon, s: &Session) -> Result<(), CallError> {
+    d.state.budget_set_cap(&budget_links(d, s)?)
+}
+
 /// Checks and counts the request budget (`budget.requests`) of the session and of every
 /// ancestor session: a subagent's requests count against its parents' caps too. Counters live
 /// in the project state, so a daemon restart does not reset them.
+/// [`spend`] off the async workers: the budget is a SQLite write.
+pub(crate) async fn spend_async(cx: &Cx, n: i64) -> Result<(), CallError> {
+    let cx = cx.clone();
+    tokio::task::spawn_blocking(move || spend(&cx, n))
+        .await
+        .map_err(|e| CallError::runtime(e.to_string()))?
+}
+
 pub(crate) fn spend(cx: &Cx, n: i64) -> Result<(), CallError> {
-    // A cap above i64::MAX is as good as none, but still a cap: saturate, never drop it.
-    let cap = |s: &crate::sessions::Session| -> Result<Option<i64>, CallError> {
-        s.setting("budget.requests")
-            .map(|v| {
-                v.trim()
-                    .parse::<u64>()
-                    .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
-                    .map_err(|_| CallError::usage(format!("budget.requests is not a number: {v}")))
-            })
-            .transpose()
-    };
-    let mut live: Vec<(String, String, Option<i64>)> =
-        vec![(cx.s.id.clone(), cx.s.parent.clone(), cap(&cx.s)?)];
-    let mut parent = cx.s.parent.clone();
-    while !parent.is_empty() && live.len() < 16 {
-        // A parent that closed or expired is followed through the recorded chain.
-        let Some(p) = cx.d.sessions.resolve(&parent) else {
-            break;
-        };
-        live.push((p.id.clone(), p.parent.clone(), cap(&p)?));
-        parent = p.parent.clone();
-    }
+    let live = budget_links(&cx.d, &cx.s)?;
     cx.d.state.budget_spend(&live, n).map_err(|e| match e {
         crate::state::BudgetErr::Db(e) => {
             CallError::runtime(format!("request budget check failed: {e}"))
@@ -373,8 +452,15 @@ pub(crate) struct SendOpts {
     /// Recorded origin (empty = repeater).
     pub(crate) origin: String,
     pub(crate) timeout: Duration,
-    /// Sends per second per host (None: config `pacer.rps`).
+    /// Sends per second per host (None: the job's rate, else config `pacer.rps`).
     pub(crate) rps: Option<f64>,
+    /// Reapplied to the raw request after the persona's lines (a scan probe's shape wins).
+    pub(crate) after_persona: Option<kage_proxy::RawEdit>,
+    /// `draft.raw` is final: sent without placeholder expansion or newline rewriting.
+    pub(crate) raw_verbatim: bool,
+    /// A persona's login macro may run when the answer says it logged out. Off for a send
+    /// that tampers with the credentials itself (its 401 is the finding, not an expiry).
+    pub(crate) refresh: bool,
 }
 
 /// Sends a draft as the session (placeholders expanded, budget spent) and returns the
@@ -392,32 +478,63 @@ pub(crate) async fn send_draft(
         origin,
         timeout,
         rps,
+        after_persona,
+        raw_verbatim,
+        refresh,
     } = o;
-    let mut texts: Vec<&str> = vec![&d.url, &d.body];
-    texts.extend(d.headers.iter().map(|(_, v)| v.as_str()));
-    if let Some(r) = &d.raw {
-        texts.push(r);
-    }
-    let probes = oast_probes(cx, &texts).await?;
+    let rps = rps.or(cx.rps);
+    // When `raw_verbatim` is set (e.g. `scan.probe`), `d.raw` is already expanded and sent
+    // verbatim; recorded `d.url`/`d.body`/`d.headers` are not sent, so do not create orphan
+    // OAST probes or expand target-written placeholders in them.
+    let probes = if raw_verbatim {
+        Probes::default()
+    } else if d.recorded {
+        // Only the caller's own placeholders: never one the target wrote.
+        let texts: Vec<&str> = d.placeholders.iter().map(String::as_str).collect();
+        oast_probes(cx, &texts).await?
+    } else {
+        let mut texts: Vec<&str> = vec![&d.url, &d.body];
+        texts.extend(d.headers.iter().map(|(_, v)| v.as_str()));
+        if let Some(r) = &d.raw {
+            texts.push(r);
+        }
+        oast_probes(cx, &texts).await?
+    };
     let cx2 = cx.clone();
     let probes2 = probes.clone();
     let (req, secrets) = tokio::task::spawn_blocking(move || -> Result<_, CallError> {
         let mut secrets = Vec::new();
+        let kinds = if d.recorded {
+            super::expand::Kinds::Only(&d.placeholders)
+        } else {
+            super::expand::Kinds::All
+        };
         let mut ex = |t: &str| -> Result<String, CallError> {
-            let e = expand_text(&cx2, t, &probes2)?;
+            let e = super::expand::expand_kinds(&cx2, t, &probes2, kinds)?;
             secrets.extend(e.secrets);
             Ok(e.text)
         };
-        let url = ex(&d.url)?;
-        let body = ex(&d.body)?;
-        let mut headers = Vec::with_capacity(d.headers.len());
-        for (k, v) in &d.headers {
-            headers.push(ReplayHeader {
-                name: k.clone(),
-                value: ex(v)?,
-            });
-        }
+        let (url, body, headers) = if raw_verbatim {
+            let headers = d
+                .headers
+                .into_iter()
+                .map(|(name, value)| ReplayHeader { name, value })
+                .collect();
+            (d.url, d.body, headers)
+        } else {
+            let url = ex(&d.url)?;
+            let body = ex(&d.body)?;
+            let mut headers = Vec::with_capacity(d.headers.len());
+            for (k, v) in &d.headers {
+                headers.push(ReplayHeader {
+                    name: k.clone(),
+                    value: ex(v)?,
+                });
+            }
+            (url, body, headers)
+        };
         let raw = match &d.raw {
+            Some(r) if raw_verbatim => Some(r.clone().into_bytes()),
             Some(r) => Some(
                 ex(r)?
                     .replace("\r\n", "\n")
@@ -441,14 +558,19 @@ pub(crate) async fn send_draft(
                 mode,
                 http_version: http,
                 raw,
-                macro_gate: persona.is_some().then(|| super::persona::macro_gate(&cx2)),
+                macro_gate: (persona.is_some() && refresh)
+                    .then(|| super::persona::macro_gate(&cx2)),
                 macro_expand: persona
                     .is_some()
                     .then(|| super::persona::macro_expand(&cx2)),
+                macro_browser: persona
+                    .is_some()
+                    .then(|| super::browser_login::macro_browser(&cx2)),
                 persona,
                 parent_id: d.parent.clone(),
                 tag: cx2.s.tag.clone(),
                 origin,
+                after_persona,
                 ..ReplayRequest::default()
             },
             secrets,
@@ -460,6 +582,30 @@ pub(crate) async fn send_draft(
     let mut req = req;
     let url = req.url.clone();
     crate::egress::check(cx, &url).await?;
+    // A raw request goes where its own request line and Host say: that URL is checked too.
+    if let Some(raw) = &req.raw {
+        let u = url::Url::parse(&url).map_err(|e| CallError::usage(format!("url: {e}")))?;
+        let auth = match u.port() {
+            Some(p) => format!("{}:{p}", u.host_str().unwrap_or_default()),
+            None => u.host_str().unwrap_or_default().to_owned(),
+        };
+        match crate::egress::raw_request_urls(u.scheme(), &auth, raw) {
+            // Every pipelined request, not only the first.
+            Some(urls) => {
+                for eff in &urls {
+                    crate::egress::check_url(cx, eff)?;
+                }
+            }
+            None if crate::egress::enforced(&cx.d, &cx.s) => {
+                return Err(CallError::new(
+                    "scope_blocked",
+                    "raw request has no HTTP/1 request line, or its pipelined requests cannot be framed",
+                    kage_rpc::exit::DAEMON,
+                ));
+            }
+            None => {}
+        }
+    }
     // Enforced: dial the addresses the gate approves (no re-resolution in between), which
     // takes a direct mode. Rewrite rules and hooks need proxy mode, where the capture proxy
     // resolves and dials itself (and a map-remote rule can change the target): refused.
@@ -473,23 +619,58 @@ pub(crate) async fn send_draft(
             .with_hint("hooks: false while scope.enforce is on"));
         }
         req.resolve = Some(kage_intruder::gated_resolve(gate));
+        // The bytes that go out (after the persona's lines and a probe's shape) are checked
+        // again: caller or persona `Host`, framing headers and pipelined bodies included.
+        req.wire_check = crate::egress::wire_check(cx);
         if req.mode == ReplayMode::Proxy {
             req.mode = ReplayMode::Auto;
         }
     }
-    spend(cx, 1)?;
-    if let Ok(u) = url::Url::parse(&url) {
-        let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
-        cx.d.pacer
-            .acquire(u.host_str().unwrap_or_default(), rps)
-            .await;
+    // A paused job spends nothing until it resumes.
+    if let Some(j) = &cx.job {
+        j.gate().await?;
     }
+    spend_async(cx, 1).await?;
+    let host = url::Url::parse(&url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    // Pace before taking a pool concurrency permit so pacer sleeps never hold a pool slot.
+    if !host.is_empty() {
+        let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
+        cx.d.pacer.acquire(&host, rps).await;
+    }
+    let pool =
+        cx.d.pools
+            .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
+    let _permit = pool.acquire(&host, cx.job.as_deref()).await?;
     let deadline = tokio::time::Instant::now() + timeout;
     let res =
         cx.d.traffic
             .replay(req, Some(deadline))
             .await
-            .map_err(|e| CallError::runtime(format!("send: {e}")))?;
+            .map_err(|e| match e {
+                kage_proxy::ReplayError::Blocked { reason } => crate::egress::blocked(reason),
+                e => CallError::runtime(format!("send: {e}")),
+            })?;
+    let retry_after = res
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("retry-after"))
+        .map(|h| h.value.as_str());
+    if let Some((wait, strikes)) =
+        pool.observe(&host, u16::try_from(res.status).unwrap_or(0), retry_after)
+    {
+        crate::pools::backoff_event(
+            &cx.d,
+            &cx.s.id,
+            &pool.name,
+            &host,
+            u16::try_from(res.status).unwrap_or(0),
+            wait,
+            strikes,
+        );
+    }
     Ok((res, probes, url))
 }
 
@@ -524,6 +705,7 @@ fn http_of(a: &Args<'_>) -> Result<Option<ReplayHttp>, CallError> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("http.send", Effect::Sends)
+            .takes_secrets()
             .doc("Repeater: send a request as this session (recorded with origin=repeater, the session tag and the parent link) and return the new exchange with a response fingerprint (title, redirect, cookie names, words, notable headers), a diff against `diff` (or the parent) and the OAST probes its {{oast}} placeholders created. Placeholders {{acct:NAME.FIELD}}, {{secret:LABEL}}, {{oast[:label]}}, {{mail:BOX}} expand at send time; vault values are masked in later views. Out-of-scope targets are sent and warned about (scope-out event). Send as a persona to apply its headers and cookie jar.")
             .opt_arg("req", "Request", "the request (Exchange.to_req(), request(...), or a map)")
             .returns("Exchange")
@@ -543,7 +725,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("hooks", "bool", "apply rewrite rules and tamper hooks (proxy mode)"),
                 ("diff", "string", "exchange to diff the response against (default: the parent)"),
                 ("timeout", "int", "seconds (default 30)"),
-            ]),
+            ])
+            .enum_values("mode", &["proxy", "auto", "raw", "fingerprint"])
+            .enum_values("http", &["1.1", "1", "2", "3"]),
         |cx: Cx, v| async move {
             let v = flatten_req_opts(v);
             // Options that came inside the request map skipped the registry's argument check:
@@ -551,20 +735,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let (desc, _) = cx.d.registry().handler("http.send")?;
             desc.check_args(&v)?;
             let a = Args::new("http.send", &v);
-            let draft = {
+            let d = {
                 let cx2 = cx.clone();
                 let v2 = v.clone();
-                blocking(cx2, move |cx| {
+                tokio::task::spawn_blocking(move || {
                     let a = Args::new("http.send", &v2);
-                    let d = build_draft(&cx, &a)?;
-                    Ok(json!({"method": d.method, "url": d.url, "headers": d.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(), "body": d.body, "parent": d.parent, "raw": d.raw}))
+                    build_draft(&cx2, &a)
                 })
-                .await?
+                .await
+                .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))??
             };
-            let d = Draft::from_json(&draft);
             let parent = d.parent.clone();
             let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
-            let (res, probes, url) = send_draft(&cx, d, SendOpts { persona: a.str("persona"), mode: mode_of(&a)?, http: http_of(&a)?, hooks: a.bool("hooks")?, origin: String::new(), timeout, rps: None }).await?;
+            let (res, probes, url) = send_draft(&cx, d, SendOpts { persona: a.str("persona"), mode: mode_of(&a)?, http: http_of(&a)?, hooks: a.bool("hooks")?, origin: String::new(), timeout, rps: None, after_persona: None, raw_verbatim: false, refresh: true }).await?;
             let diff_base = a.str("diff").or_else(|| (!parent.is_empty()).then(|| parent.clone()));
             let headers: Vec<(String, String)> = res.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect();
             let id = res.exchange_id.clone();
@@ -668,6 +851,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("http.ws", Effect::Sends)
+            .takes_secrets()
             .doc("WebSocket repeater: connect (handshake headers from `from` or given), send messages in order, collect replies until idle, record the conversation. At most 200 sent and 500 received messages; each shown clipped to 512 bytes.")
             .arg("url", "string", "ws:// or wss:// (or http(s)://) URL")
             .returns("map")
@@ -709,7 +893,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .take(kage_proxy::MAX_WS_REPLAY_MESSAGES)
                 .map(|m| WsReplayMessage { data: m.into_bytes(), binary: false, delay_ms: 0 })
                 .collect();
-            spend(&cx, 1)?;
+            spend_async(&cx, 1).await?;
             let res = cx
                 .d
                 .traffic

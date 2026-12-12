@@ -10,11 +10,14 @@ use super::expand::token;
 use crate::daemon::{Cx, Daemon};
 
 /// Polls once, stores hits and emits their events; returns the new hits as JSON.
-pub(crate) async fn poll_and_emit(d: &std::sync::Arc<Daemon>) -> Result<Vec<Value>, CallError> {
+pub(crate) async fn poll_and_emit(
+    d: &std::sync::Arc<Daemon>,
+    rules: Option<&kage_scope::ScopeRules>,
+) -> Result<Vec<Value>, CallError> {
     let traffic = std::sync::Arc::clone(&d.traffic);
     let hits = d
         .oast
-        .poll(move |nonce| {
+        .poll(rules, move |nonce| {
             traffic
                 .find_exchanges_containing(nonce, 1)
                 .ok()
@@ -52,6 +55,14 @@ fn file_blind_hit(d: &Daemon, h: &crate::oast::Hit) {
     if h.exchange.is_empty() {
         return;
     }
+    let below = if let Some(job_thr) = kage_scan::Confidence::parse(&h.threshold) {
+        kage_scan::Confidence::Firm < job_thr
+    } else {
+        super::issues::below_threshold(d, kage_scan::Confidence::Firm)
+    };
+    if below {
+        return;
+    }
     let Ok(meta) = d.traffic.meta(&h.exchange) else {
         return;
     };
@@ -59,23 +70,54 @@ fn file_blind_hit(d: &Daemon, h: &crate::oast::Hit) {
         return;
     }
     let first_line = h.raw_request.lines().next().unwrap_or_default();
-    let issue = kage_proxy::NewIssue {
-        source: "active".to_owned(),
-        rule: "oast-interaction".to_owned(),
-        severity: "high".to_owned(),
-        confidence: "firm".to_owned(),
-        title: format!("Out-of-band {} interaction from an injected payload", h.protocol),
-        host: meta.host.clone(),
-        url: meta.url.clone(),
-        exchange: h.exchange.clone(),
-        evidence: format!("{} from {}: {first_line}", h.protocol, if h.remote.is_empty() { "?" } else { &h.remote }),
-        detail: "A probe carrying a unique {{oast}} domain caused the target side to contact it: blind SSRF, command injection or XML external entity resolution, depending on the payload (see the exchange).".to_owned(),
-        session: h.session.clone(),
-        dedup: format!("oast|{}|{}|{}", meta.method, meta.url_template, h.protocol),
-        cwe: "918,78,611".to_owned(),
-        remediation: "Find which payload in the probe triggered the lookup; block server-side fetches of user-supplied hosts, avoid shells and disable XML external entities.".to_owned(),
+    let evidence = format!(
+        "{} from {}: {first_line}",
+        h.protocol,
+        if h.remote.is_empty() { "?" } else { &h.remote }
+    );
+    // A labelled probe (`{{oast:<rule>[.<detail>]}}`) of a built-in check files under that rule.
+    let issue = match kage_scan::blind_rule(&h.label) {
+        Some(b) => {
+            let detail = h.label.split_once('.').map(|(_, d)| format!(" ({d})")).unwrap_or_default();
+            kage_proxy::NewIssue {
+                source: "active".to_owned(),
+                rule: b.rule.to_owned(),
+                severity: b.severity.to_owned(),
+                confidence: "firm".to_owned(),
+                title: format!("{}{detail} — {} interaction", b.title, h.protocol),
+                host: meta.host.clone(),
+                url: meta.url.clone(),
+                exchange: h.exchange.clone(),
+                evidence,
+                detail: format!("A probe carrying a unique OAST domain (label {}) made the target side contact it.", h.label),
+                session: h.session.clone(),
+                dedup: format!("oast|{}|{}|{}|{}", b.rule, meta.method, meta.url_template, h.label),
+                cwe: b.cwe.to_owned(),
+                remediation: b.remediation.to_owned(),
+            }
+        }
+        None => kage_proxy::NewIssue {
+            source: "active".to_owned(),
+            rule: "oast-interaction".to_owned(),
+            severity: "high".to_owned(),
+            confidence: "firm".to_owned(),
+            title: format!("Out-of-band {} interaction from an injected payload", h.protocol),
+            host: meta.host.clone(),
+            url: meta.url.clone(),
+            exchange: h.exchange.clone(),
+            evidence,
+            detail: "A probe carrying a unique {{oast}} domain caused the target side to contact it: blind SSRF, command injection or XML external entity resolution, depending on the payload (see the exchange).".to_owned(),
+            session: h.session.clone(),
+            dedup: format!("oast|{}|{}|{}", meta.method, meta.url_template, h.protocol),
+            cwe: "918,78,611".to_owned(),
+            remediation: "Find which payload in the probe triggered the lookup; block server-side fetches of user-supplied hosts, avoid shells and disable XML external entities.".to_owned(),
+        },
     };
-    if let Ok(Some(id)) = super::issues::file(d, issue) {
+    // A built-in check's rule also answers to the check's name in the policy.
+    let check = kage_scan::blind_rule(&h.label)
+        .and_then(|b| kage_scan::check_of_rule(b.rule))
+        .map(|c| c.name);
+    if let Ok(Some(id)) = super::issues::file_from(d, issue, check) {
         super::issues::announce(d, id);
     }
 }
@@ -95,28 +137,48 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[("label", "string", "a label shown with hits")]),
         |cx: Cx, v| async move {
             let a = Args::new("oast.new", &v);
+            // Registering a probe is a request to the OAST server, billed to the session.
+            super::http::spend_async(&cx, 1).await?;
             let t = token(&cx).await;
             let (nonce, domain) = cx.d.oast.probe(&cx, &a.str_or("label", ""), "probe", t).await?;
             Ok(json!({"probe": Handle::new(Kind::Oast, &nonce).to_string(), "domain": domain, "nonce": nonce}))
         },
     );
     r.register(
-        FnDesc::new("oast.poll", Effect::Reads)
-            .doc("Polls now and returns the hits of a probe (or of every probe). With `wait`, keeps polling up to that many seconds until a hit arrives; still nothing → {pending: true} (CLI exit 5, not a failure).")
+        FnDesc::new("oast.poll", Effect::Mutates)
+            .dynamic_effect(|args| {
+                if Args::new("oast.poll", args).flag("cached") {
+                    Effect::Reads
+                } else {
+                    Effect::Mutates
+                }
+            })
+            .doc("Polls now and returns the hits of a probe (or of every probe). With `wait`, keeps polling up to that many seconds until a hit arrives; still nothing → {pending: true} (CLI exit 5, not a failure). With `cached=true`, reads stored hits only without polling (read-only).")
             .opt_arg("probe", "string", "kage://oast/<nonce> or nonce")
             .returns("map")
-            .opts(&[("wait", "int", "seconds to wait for a hit (≤ 55)"), ("after", "int", "only hits with id > after")]),
+            .opts(&[
+                ("wait", "int", "seconds to wait for a hit (≤ 55)"),
+                ("after", "int", "only hits with id > after"),
+                ("cached", "bool", "read stored hits only without polling"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("oast.poll", &v);
             let nonce = a.str("probe").map(|p| nonce_of(&p)).transpose()?;
             let after = a.i64_or("after", 0)?;
-            let wait = Duration::from_secs(u64::try_from(a.i64_or("wait", 0)?.clamp(0, 55)).unwrap_or(0));
+            let cached = a.bool("cached")?;
+            let wait = if cached {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(u64::try_from(a.i64_or("wait", 0)?.clamp(0, 55)).unwrap_or(0))
+            };
             let deadline = Instant::now() + wait;
+            // One poll call (however long it waits) is one request of the session's budget.
+            if !cached && !cx.s.ro {
+                super::http::spend_async(&cx, 1).await?;
+            }
             loop {
-                // A read-only session reads the hits the daemon's pump stored; polling would
-                // store hits and file findings.
-                if !cx.s.ro {
-                    poll_and_emit(&cx.d).await?;
+                if !cached && !cx.s.ro {
+                    poll_and_emit(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await?;
                 }
                 let hits = cx.d.oast.hits(nonce.as_deref(), after, 200)?;
                 let hits: Vec<_> = hits.iter().filter(|h| h.purpose == "probe").map(super::super::oast::Hit::json).collect();

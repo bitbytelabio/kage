@@ -191,21 +191,45 @@ pub enum FumiError {
 pub struct Fumi {
     base: String,
     token: String,
-    http: reqwest::Client,
+    /// `Err` when the client could not be built: every call fails (never a default client,
+    /// which would follow redirects and ignore the pinned addresses).
+    http: Result<reqwest::Client, String>,
+}
+
+/// Most bytes read from one fumi API response (stops unbounded memory growth).
+const MAX_FUMI_BODY: usize = 16 << 20;
+
+/// The fumi HTTP client; with `pin`, `host` resolves only to those addresses. Redirects are
+/// never followed so a 302 from `fumi.url` cannot reach an unpinned or private host (DR-2).
+fn fumi_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    if let Some((host, addrs)) = pin {
+        b = b.resolve_to_addrs(host, addrs);
+    }
+    b.build().map_err(|e| format!("HTTP client: {e}"))
 }
 
 impl Fumi {
     pub fn new(base: &str, token: &str) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .no_proxy()
-            .build()
-            .unwrap_or_default();
         Self {
             base: base.trim_end_matches('/').to_owned(),
             token: token.trim().to_owned(),
-            http,
+            http: fumi_http(None),
         }
+    }
+
+    /// Dials `host` only at `addrs` (vetted by the caller).
+    #[must_use]
+    pub fn pinned(mut self, host: &str, addrs: &[std::net::SocketAddr]) -> Self {
+        self.http = fumi_http(Some((host, addrs)));
+        self
+    }
+
+    fn client(&self) -> Result<&reqwest::Client, FumiError> {
+        self.http.as_ref().map_err(|e| FumiError::Http(e.clone()))
     }
 
     async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, FumiError> {
@@ -216,7 +240,7 @@ impl Fumi {
                 .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
         }
         let resp = self
-            .http
+            .client()?
             .get(url)
             .bearer_auth(&self.token)
             .send()
@@ -225,12 +249,22 @@ impl Fumi {
         Self::json(resp).await
     }
 
-    async fn json(resp: reqwest::Response) -> Result<Value, FumiError> {
+    async fn json(mut resp: reqwest::Response) -> Result<Value, FumiError> {
         let status = resp.status();
-        let body = resp
-            .text()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| FumiError::Http(e.without_url().to_string()))?;
+            .map_err(|e| FumiError::Http(e.without_url().to_string()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_FUMI_BODY {
+                return Err(FumiError::Http(format!(
+                    "response exceeds {MAX_FUMI_BODY} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&bytes);
         if !status.is_success() {
             return Err(FumiError::Status {
                 status: status.as_u16(),
@@ -271,7 +305,7 @@ impl Fumi {
     /// Moves this consumer's cursor (spec `POST /v1/ack`; never deletes for others).
     pub async fn ack(&self, up_to_id: i64) -> Result<i64, FumiError> {
         let resp = self
-            .http
+            .client()?
             .post(format!("{}/v1/ack", self.base))
             .bearer_auth(&self.token)
             .json(&serde_json::json!({"up_to_id": up_to_id}))
@@ -285,7 +319,7 @@ impl Fumi {
     /// Sets this consumer's recipient filter (spec `PUT /v1/consumer`); `{}` = all mail.
     pub async fn set_filter(&self, filter: &Value) -> Result<Value, FumiError> {
         let resp = self
-            .http
+            .client()?
             .put(format!("{}/v1/consumer", self.base))
             .bearer_auth(&self.token)
             .json(&serde_json::json!({"to_filter": filter}))

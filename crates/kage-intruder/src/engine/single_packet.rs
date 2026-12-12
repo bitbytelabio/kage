@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use super::http2::{FinalFrame, H2Conn};
 use super::{EngineCore, Job, lock};
 use crate::h2::translate::to_h2;
+use kage_http::hpack;
 use kage_wire::frame;
-use kage_wire::hpack;
 
 /// Sends `jobs` as one batch on a dedicated connection.
 pub(crate) async fn run_batch(core: Arc<EngineCore>, jobs: Vec<Job>) {
@@ -27,6 +27,12 @@ fn fail_all(core: &Arc<EngineCore>, jobs: Vec<Job>, err: &str) {
 }
 
 async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
+    if !core.acquire_batch_slots(&mut jobs).await {
+        return fail_all(&core, jobs, "cancelled");
+    }
+    if jobs.is_empty() {
+        return;
+    }
     let conn = match H2Conn::open(&core).await {
         Ok(c) => c,
         Err(e) => return fail_all(&core, jobs, &e),
@@ -57,7 +63,8 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
     let mut phase1 = Vec::new();
     let mut finals: BTreeMap<u64, Vec<(u32, Vec<u8>)>> = BTreeMap::new();
     let mut id: u32 = 1;
-    for job in jobs {
+    let mut pending = jobs.into_iter();
+    while let Some(job) = pending.next() {
         let req = match to_h2(&job.bytes, &core.cfg.endpoint, job.kettled) {
             Ok(r) => r,
             Err(e) => {
@@ -95,6 +102,11 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
             .or_default()
             .push((id, frame::data(id, last, true)));
         if !shared.register(id, job, req.body.len(), FinalFrame::Held) {
+            // The connection is going away: the batch's other jobs go back to the queue too
+            // (dropping them would leave the run waiting on them forever).
+            for rest in pending.by_ref() {
+                core.requeue(rest);
+            }
             break;
         }
         id += 2;
@@ -147,8 +159,8 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::{RunConfig, run};
+    use kage_http::hpack;
     use kage_wire::frame::{self, Frame};
-    use kage_wire::hpack;
 
     /// What one server `read()` held: whether the PING ACK had been written before it, and the
     /// (stream, payload length) of every END_STREAM frame completed in it.

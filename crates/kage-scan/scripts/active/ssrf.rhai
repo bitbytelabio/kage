@@ -1,5 +1,5 @@
-// Server-side request forgery (CWE-918): URL-like values pointed at {{oast}} (filed when the
-// out-of-band hit arrives) and at the cloud metadata service.
+// Server-side request forgery (CWE-918): URL-like values (every value at high strength) pointed
+// at {{oast:ssrf-oob}} (filed when the out-of-band hit arrives) and at the cloud metadata service.
 
 fn check(ex) {
     let found = [];
@@ -8,12 +8,16 @@ fn check(ex) {
     if regex_is_match(marker, scan.probe(ex.id).body) {
         return found;
     }
+    let every = kg_strength() == "high";
     for p in kg_points(ex, 40) {
         let n = p.name.to_lower();
-        if !(names.contains(n) || p.value.starts_with("http") || regex_is_match("^[a-z0-9.-]+\\.[a-z]{2,}(/|$)", p.value)) {
+        if !(every || names.contains(n) || p.value.starts_with("http") || regex_is_match("^[a-z0-9.-]+\\.[a-z]{2,}(/|$)", p.value)) {
             continue;
         }
-        kg_blind(ex.id, p.id, "http://{{oast}}/", #{});
+        kg_blind(ex.id, p.id, "http://{{oast:ssrf-oob}}/", #{});
+        if kg_strength() != "low" {
+            kg_blind(ex.id, p.id, "https://{{oast:ssrf-oob}}/", #{});
+        }
         let r = scan.probe(ex.id, p.id, "http://169.254.169.254/latest/meta-data/");
         let m = regex_find(marker, r.body);
         if m != () {

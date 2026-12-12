@@ -25,6 +25,7 @@ base64 = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+hex = { workspace = true }
 
 [lints]
 workspace = true

@@ -10,12 +10,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS oast_probes (
-  nonce   TEXT PRIMARY KEY,
-  domain  TEXT NOT NULL,
-  label   TEXT NOT NULL DEFAULT '',
-  session TEXT NOT NULL DEFAULT '',
-  purpose TEXT NOT NULL DEFAULT 'probe',   -- probe | mail
-  created INTEGER NOT NULL
+  nonce     TEXT PRIMARY KEY,
+  domain    TEXT NOT NULL,
+  label     TEXT NOT NULL DEFAULT '',
+  session   TEXT NOT NULL DEFAULT '',
+  purpose   TEXT NOT NULL DEFAULT 'probe',   -- probe | mail
+  created   INTEGER NOT NULL,
+  threshold TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS oast_hits (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,10 +67,10 @@ CREATE TABLE IF NOT EXISTS profiles (
 );
 CREATE TABLE IF NOT EXISTS jobs (
   id       INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind     TEXT NOT NULL,                  -- intruder, scan, script, authz
+  kind     TEXT NOT NULL,                  -- intruder, scan, crawl, script, authz, sequencer
   session  TEXT NOT NULL DEFAULT '',
   label    TEXT NOT NULL DEFAULT '',
-  state    TEXT NOT NULL,                  -- running, done, partial, failed, cancelled, interrupted
+  state    TEXT NOT NULL,                  -- running, paused, done, partial, failed, cancelled, interrupted
   planned  INTEGER NOT NULL DEFAULT 0,
   done     INTEGER NOT NULL DEFAULT 0,
   created  INTEGER NOT NULL,
@@ -188,6 +189,21 @@ impl StateDb {
         if !has_args {
             conn.execute_batch("ALTER TABLE jobs ADD COLUMN args TEXT NOT NULL DEFAULT ''")?;
         }
+        let has_cursor: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='cursor'")?
+            .exists([])?;
+        if !has_cursor {
+            conn.execute_batch("ALTER TABLE jobs ADD COLUMN cursor TEXT NOT NULL DEFAULT ''")?;
+        }
+        let has_probe_threshold: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('oast_probes') WHERE name='threshold'")?
+            .exists([])?;
+        if !has_probe_threshold {
+            conn.execute_batch(
+                "ALTER TABLE oast_probes ADD COLUMN threshold TEXT NOT NULL DEFAULT ''",
+            )?;
+        }
+        // Running jobs died with the last daemon; paused ones stay paused (job.resume).
         conn.execute("UPDATE jobs SET state='interrupted', finished=strftime('%s','now') WHERE state='running'", [])?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -238,10 +254,43 @@ impl StateDb {
             .unwrap_or(0)
     }
 
+    /// Records sessions' budget links `(id, parent, cap)` (at open/startup): the parent is fixed
+    /// by the first record, and an existing cap is never cleared or relaxed by a reopened handle.
+    pub(crate) fn budget_link(
+        &self,
+        links: &[(String, String, Option<i64>)],
+    ) -> Result<(), CallError> {
+        let mut c = self.conn();
+        let tx = c.transaction().map_err(db_err)?;
+        for (id, parent, cap) in links {
+            tx.execute(LINK, params![id, parent, cap]).map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// Updates a live session's own recorded budget cap (explicit `session.set budget.requests=...`);
+    /// ancestor links still preserve their recorded caps.
+    pub(crate) fn budget_set_cap(
+        &self,
+        links: &[(String, String, Option<i64>)],
+    ) -> Result<(), CallError> {
+        let mut c = self.conn();
+        let tx = c.transaction().map_err(db_err)?;
+        if let Some((first, rest)) = links.split_first() {
+            tx.execute(LINK_SET_CAP, params![&first.0, &first.1, &first.2])
+                .map_err(db_err)?;
+            for (id, parent, cap) in rest {
+                tx.execute(LINK, params![id, parent, cap]).map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
+    }
+
     /// Spends `n` requests for the caller and every ancestor, all or none. `live` is the chain
     /// of live sessions as `(id, parent, cap)`, caller first; it is recorded, so the walk
-    /// continues through ancestors that have since closed or expired (at most 16 levels).
-    /// Fails closed: a database error refuses the send.
+    /// continues through ancestors that have since closed or expired, along the parents first
+    /// recorded. Fails closed: a database error, an ancestor with no recorded budget, or a
+    /// cyclic or over-deep ([`MAX_CHAIN`]) chain refuses the send.
     pub(crate) fn budget_spend(
         &self,
         live: &[(String, String, Option<i64>)],
@@ -250,29 +299,48 @@ impl StateDb {
         let db = |e: rusqlite::Error| BudgetErr::Db(e.to_string());
         let mut c = self.conn();
         let tx = c.transaction().map_err(db)?;
+        let mut chain: Vec<(String, Option<i64>)> = Vec::with_capacity(live.len());
         for (id, parent, cap) in live {
-            tx.execute(
-                "INSERT INTO budget_chain(session,parent,cap) VALUES(?1,?2,?3) ON CONFLICT(session) DO UPDATE SET parent=?2, cap=?3",
-                params![id, parent, cap],
-            )
-            .map_err(db)?;
+            tx.execute(LINK, params![id, parent, cap]).map_err(db)?;
+            let eff_cap: Option<i64> = tx
+                .query_row(
+                    "SELECT cap FROM budget_chain WHERE session=?",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(db)?;
+            chain.push((id.clone(), eff_cap));
         }
-        let mut chain: Vec<(String, Option<i64>)> =
-            live.iter().map(|(id, _, cap)| (id.clone(), *cap)).collect();
-        let mut parent = live.last().map(|l| l.1.clone()).unwrap_or_default();
-        while !parent.is_empty() && chain.len() < 16 {
-            let Some((next, cap)) = tx
+        let mut next = match live.last() {
+            Some((id, _, _)) => tx
+                .query_row(
+                    "SELECT parent FROM budget_chain WHERE session=?",
+                    params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(db)?,
+            None => String::new(),
+        };
+        while !next.is_empty() {
+            if chain.len() >= MAX_CHAIN || chain.iter().any(|(id, _)| *id == next) {
+                return Err(BudgetErr::Db(format!(
+                    "the session chain above {next} is cyclic or deeper than {MAX_CHAIN}"
+                )));
+            }
+            let Some((parent, cap)) = tx
                 .query_row(
                     "SELECT parent,cap FROM budget_chain WHERE session=?",
-                    params![parent],
+                    params![next],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
                 )
                 .optional()
                 .map_err(db)?
             else {
-                break;
+                return Err(BudgetErr::Db(format!(
+                    "ancestor session {next} has no recorded budget"
+                )));
             };
-            chain.push((std::mem::replace(&mut parent, next), cap));
+            chain.push((std::mem::replace(&mut next, parent), cap));
         }
         for (id, cap) in &chain {
             if let Some(cap) = cap {
@@ -353,9 +421,88 @@ impl StateDb {
     }
 }
 
+/// Most sessions in one budget chain.
+pub(crate) const MAX_CHAIN: usize = 256;
+
+/// Records a budget link: the parent is fixed by the first record, and an existing cap is never
+/// wiped to `NULL` or weakened by reopening a closed/expired session handle.
+const LINK: &str = "INSERT INTO budget_chain(session,parent,cap) VALUES(?1,?2,?3) ON CONFLICT(session) DO UPDATE SET cap = CASE WHEN budget_chain.cap IS NULL THEN excluded.cap WHEN excluded.cap IS NULL THEN budget_chain.cap ELSE MIN(budget_chain.cap, excluded.cap) END";
+
+/// Explicit cap update from `session.set budget.requests=...` on a live session.
+const LINK_SET_CAP: &str = "INSERT INTO budget_chain(session,parent,cap) VALUES(?1,?2,?3) ON CONFLICT(session) DO UPDATE SET cap=excluded.cap";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_parent_closed_before_any_send_still_caps_its_child() {
+        let s = db("closedfirst");
+        s.budget_link(&[link("c", "p", None), link("p", "", Some(1))])
+            .expect("link");
+        s.budget_spend(&[link("c", "p", None)], 1).expect("first");
+        assert_eq!(
+            s.budget_spend(&[link("c", "p", None)], 1),
+            Err(BudgetErr::Exhausted {
+                session: "p".to_owned(),
+                sent: 1,
+                cap: 1
+            })
+        );
+    }
+
+    #[test]
+    fn a_deep_chain_is_capped_by_its_root() {
+        let s = db("deep");
+        let mut links = vec![link("s0", "", Some(1))];
+        for i in 1..40 {
+            links.push(link(&format!("s{i}"), &format!("s{}", i - 1), None));
+        }
+        s.budget_link(&links).expect("link");
+        s.budget_spend(&[link("s39", "s38", None)], 1)
+            .expect("first");
+        match s.budget_spend(&[link("s39", "s38", None)], 1) {
+            Err(BudgetErr::Exhausted { session, .. }) => assert_eq!(session, "s0"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reopened_session_keeps_its_recorded_parent() {
+        let s = db("reopen");
+        s.budget_spend(&[link("c", "p", None), link("p", "", Some(1))], 1)
+            .expect("first");
+        assert!(matches!(
+            s.budget_spend(&[link("c", "", None)], 1),
+            Err(BudgetErr::Exhausted { ref session, .. }) if session == "p"
+        ));
+    }
+
+    #[test]
+    fn a_cyclic_deep_or_broken_chain_refuses() {
+        let s = db("broken");
+        s.budget_link(&[link("a", "b", None), link("b", "a", None)])
+            .expect("link");
+        assert!(matches!(
+            s.budget_spend(&[link("a", "b", None)], 1),
+            Err(BudgetErr::Db(_))
+        ));
+        let mut links = Vec::new();
+        for i in 0..=MAX_CHAIN {
+            links.push(link(&format!("l{i}"), &format!("l{}", i + 1), None));
+        }
+        links.push(link(&format!("l{}", MAX_CHAIN + 1), "", None));
+        s.budget_link(&links).expect("link");
+        assert!(matches!(
+            s.budget_spend(&[link("l0", "l1", None)], 1),
+            Err(BudgetErr::Db(_))
+        ));
+        assert!(matches!(
+            s.budget_spend(&[link("x", "gone", None)], 1),
+            Err(BudgetErr::Db(_))
+        ));
+        assert_eq!(s.budget_sent("a"), 0);
+    }
 
     fn db(name: &str) -> StateDb {
         let dir = std::env::temp_dir().join(format!("kage-state-{}-{name}", std::process::id()));
@@ -401,5 +548,29 @@ mod tests {
             }
         );
         assert_eq!(s.budget_sent("c"), 1, "all or nothing");
+    }
+
+    #[test]
+    fn reopening_closed_parent_never_wipes_its_cap() {
+        let s = db("reopen_cap");
+        s.budget_set_cap(&[link("p", "", Some(1))])
+            .expect("set cap");
+        s.budget_link(&[link("c", "p", None)]).expect("link child");
+        // Simulates reopening closed parent handle with empty settings (cap = None).
+        s.budget_link(&[link("p", "", None)])
+            .expect("reopen parent");
+        s.budget_spend(&[link("c", "p", None), link("p", "", None)], 1)
+            .expect("first send");
+        let err = s
+            .budget_spend(&[link("c", "p", None), link("p", "", None)], 1)
+            .expect_err("cap must remain enforced");
+        assert_eq!(
+            err,
+            BudgetErr::Exhausted {
+                session: "p".to_owned(),
+                sent: 1,
+                cap: 1
+            }
+        );
     }
 }

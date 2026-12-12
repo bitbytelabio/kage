@@ -41,61 +41,91 @@ const PAGE_OPTS: &[(&str, &str, &str)] = &[
     ),
     ("scope", "string", "in (default view), out or all"),
     (
+        "regex",
+        "string",
+        "regex over URL, heads and decoded bodies (newest first, up to 5000 scanned)",
+    ),
+    ("in", "string", "with regex: any (default), req or resp"),
+    (
         "exclude_probes",
         "bool",
         "leave out intruder, authz, sequencer and scanner probes",
     ),
 ];
 
-fn read_file(path: &str, max: u64) -> Result<Vec<u8>, CallError> {
-    let meta = std::fs::metadata(path).map_err(|e| CallError::not_found(format!("{path}: {e}")))?;
-    if meta.len() > max {
-        return Err(CallError::usage(format!(
-            "{path}: {} bytes, more than the {max} allowed",
-            meta.len()
-        )));
-    }
-    std::fs::read(path).map_err(|e| CallError::runtime(format!("{path}: {e}")))
-}
+/// Largest HAR file `import.har` reads.
+const MAX_HAR: u64 = 2 << 30;
 
 pub(super) fn register(r: &mut Registry<Cx>) {
-    let mut export_opts: Vec<(&str, &str, &str)> = vec![("max", "int", "entries (default 5000)")];
+    let mut export_opts: Vec<(&str, &str, &str)> = vec![
+        ("max", "int", "entries (default 5000)"),
+        (
+            "cursor",
+            "string",
+            "with regex: go on from a previous export's `next`",
+        ),
+    ];
     export_opts.extend_from_slice(PAGE_OPTS);
     r.register(
         FnDesc::new("export.har", Effect::Mutates)
             .doc("Writes the exchanges matching the history.ls filters to a HAR 1.2 file, oldest first (bodies included, base64 when binary). Returns {out, exported, matched, bytes, truncated}.")
-            .arg("out", "path", "the .har file to write")
+            .arg("out", "path", "the .har file to write (inside the project)")
             .returns("map")
-            .opts(&export_opts),
+            .opts(&export_opts)
+            .enum_values("scope", super::history::SCOPES)
+            .enum_values("in", super::history::SIDES),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("export.har", &v);
                 let out = a.req_str("out")?;
                 let mut q = page_query(&cx, &a)?;
                 q.hosts = a.strings("hosts");
+                let max_entries = usize::try_from(a.i64_or("max", 5000)?.clamp(1, 100_000)).unwrap_or(5000);
+                // Where a regex scan stopped short of the end: the export is not all matches.
+                let mut regex_next = None;
+                if let Some(pat) = a.str("regex") {
+                    let re = regex::Regex::new(&pat)
+                        .map_err(|e| CallError::usage(format!("regex: {e}")))?;
+                    let (ids, next) =
+                        super::history::regex_ids(&cx, &a, &q, &re, a.str("cursor"), max_entries)?;
+                    regex_next = next;
+                    if ids.is_empty() {
+                        q.match_none = true;
+                    } else {
+                        q.ids = ids;
+                    }
+                }
                 let opts = HarExportOptions {
                     creator_name: "kage".to_owned(),
                     creator_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    max_entries: usize::try_from(a.i64_or("max", 5000)?.clamp(1, 100_000)).unwrap_or(5000),
+                    max_entries,
                     ..HarExportOptions::default()
                 };
                 let (doc, meta) = cx.d.traffic.export_har(&q, opts).map_err(proxy_err)?;
                 let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| CallError::runtime(e.to_string()))?;
-                std::fs::write(&out, &bytes).map_err(|e| CallError::runtime(format!("{out}: {e}")))?;
-                Ok(json!({"out": out, "exported": meta.exported, "matched": meta.total_matched, "bytes": bytes.len(), "truncated": meta.truncated}))
+                let path = crate::confine::write_confined(&cx.d, &out, &bytes, "out")?;
+                if !cx.exec {
+                    super::vault::audit_reveal(&cx, &format!("export.har/{}", path.display()));
+                }
+                let mut out = json!({"out": path.display().to_string(), "exported": meta.exported, "matched": meta.total_matched, "bytes": bytes.len(), "truncated": meta.truncated || regex_next.is_some()});
+                if let Some(n) = regex_next {
+                    // The rest of the matches: export again with `cursor` set to it.
+                    out["next"] = json!(n);
+                }
+                Ok(out)
             })
         },
     );
     r.register(
         FnDesc::new("import.har", Effect::Mutates)
             .doc("Imports a HAR file's entries as exchanges (origin import; duplicates skipped). Returns {imported, skipped, failed, truncated, errors}.")
-            .arg("file", "path", "the .har file")
+            .arg("file", "path", "the .har file (inside the project)")
             .returns("map")
             .opts(&[("max", "int", "entries (default 20000)")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("import.har", &v);
-                let raw = read_file(&a.req_str("file")?, 2 << 30)?;
+                let (_, raw) = crate::confine::read_confined(&cx.d, &a.req_str("file")?, MAX_HAR, "file")?;
                 let opts = HarImportOptions {
                     max_entries: usize::try_from(a.i64_or("max", 20_000)?.clamp(1, 1_000_000)).unwrap_or(20_000),
                     ..HarImportOptions::default()
@@ -108,7 +138,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("import.spec", Effect::Mutates)
             .doc("Imports an API description, OpenAPI 3 or Swagger 2 (JSON or YAML) or a Postman v2 collection: each operation becomes a request-only exchange (origin import) with example values, ready for repeater, intruder or `job start scan`. Returns {format, imported, skipped, failed, truncated, ids, errors}.")
-            .arg("file", "path", "the spec or collection")
+            .arg("file", "path", "the spec or collection (inside the project)")
             .returns("map")
             .opts(&[
                 ("base_url", "string", "absolute base URL; overrides the document's servers/host"),
@@ -118,7 +148,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("import.spec", &v);
-                let raw = read_file(&a.req_str("file")?, kage_proxy::MAX_SPEC_BYTES as u64)?;
+                let (_, raw) = crate::confine::read_confined(&cx.d, &a.req_str("file")?, kage_proxy::MAX_SPEC_BYTES as u64, "file")?;
                 let variables: BTreeMap<String, String> = match a.get("vars") {
                     None | Some(Value::Null) => BTreeMap::new(),
                     Some(Value::Object(m)) => m
@@ -146,7 +176,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .example("export.snippet(\"<id>\", #{format: \"python\"})")
             .arg("id", "string", "exchange id or handle")
             .returns("map")
-            .opts(&[("format", "string", "curl (default), python or http")]),
+            .opts(&[("format", "string", "curl (default), python or http")])
+            .enum_values("format", &["curl", "python", "http"]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("export.snippet", &v);
@@ -158,6 +189,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .export_snippet(&h.id, format)
                     .map_err(proxy_err)?
                     .ok_or_else(|| CallError::not_found(format!("no exchange {}", h.id)))?;
+                if !cx.exec {
+                    super::vault::audit_reveal(&cx, &format!("export.snippet/{}", Handle::exchange(&h.id)));
+                }
                 Ok(json!({"text": text}))
             })
         },

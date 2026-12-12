@@ -18,6 +18,9 @@ use crate::daemon::{Cx, Daemon};
 use crate::state::db_err;
 use crate::util::{now, proxy_err};
 
+/// Largest `--image` file.
+const MAX_IMAGE: u64 = 4 << 20;
+
 fn api_key(d: &Daemon) -> Option<String> {
     d.vault
         .secret_get(None, None, "2captcha.api_key")
@@ -25,6 +28,14 @@ fn api_key(d: &Daemon) -> Option<String> {
         .map(|(_, v)| String::from_utf8_lossy(&v).trim().to_owned())
         .or_else(|| std::env::var("KAGE_2CAPTCHA_KEY").ok())
         .filter(|k| !k.is_empty())
+}
+
+/// A 2Captcha client on `captcha.api`, resolved once, vetted as operator infrastructure under
+/// the session's egress enforcement (DR-2) and pinned there.
+async fn two_captcha(cx: &Cx, key: &str) -> Result<TwoCaptcha, CallError> {
+    let api = cx.d.config.get().captcha.api;
+    let p = crate::egress::infra_pin(crate::egress::enforced_rules(cx).as_ref(), &api).await?;
+    Ok(TwoCaptcha::new(key, &api).pinned(&p.host, &p.addrs))
 }
 
 fn solve_err(e: SolveError) -> CallError {
@@ -135,6 +146,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let d = Arc::clone(&cx.d);
             let (key, used) = tokio::task::spawn_blocking(move || (api_key(&d), today(&d))).await.map_err(|e| CallError::runtime(e.to_string()))?;
             let key = key.ok_or_else(|| CallError::new("captcha_unconfigured", "no 2Captcha API key", 2).with_hint("kage secret set 2captcha.api_key KEY"))?;
+            // A solve is an outbound request of the session: its request budget covers it.
+            super::http::spend_async(&cx, 1).await?;
             let cap = i64::from(cx.d.config.get().captcha.cap);
             if let Some(max) = cx.s.setting("captcha.max_solves").and_then(|v| v.parse::<i64>().ok()) {
                 let mine: i64 = cx
@@ -152,13 +165,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 return Err(CallError::budget(format!("captcha cap reached ({used}/{cap} today)")).with_hint("kage config set captcha.cap N"));
             }
             let (task, kind, url) = if let Some(img) = a.str("image") {
-                let path = {
-                    let p = std::path::PathBuf::from(&img);
-                    if p.is_relative() { cx.d.paths.data.parent().unwrap_or(&cx.d.paths.data).join(p) } else { p }
+                let file = {
+                    let (d, img) = (Arc::clone(&cx.d), img.clone());
+                    tokio::task::spawn_blocking(move || crate::confine::read_file_or_text(&d, &img, MAX_IMAGE, "image"))
+                        .await
+                        .map_err(|e| CallError::runtime(e.to_string()))??
                 };
-                let b64 = match std::fs::read(&path) {
-                    Ok(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
-                    Err(_) => img,
+                let b64 = match file {
+                    Some(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
+                    None => img,
                 };
                 let kind = a.str_or("kind", "normal");
                 let mut extra = Map::new();
@@ -197,7 +212,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 };
                 (token_task(&w, &url, &ua).map_err(solve_err)?, w.kind, url)
             };
-            let client = TwoCaptcha::new(&key, &cx.d.config.get().captcha.api);
+            let client = two_captcha(&cx, &key).await?;
             let res = client.solve(task).await;
             let d = Arc::clone(&cx.d);
             let sid = cx.s.id.clone();
@@ -252,7 +267,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .ok_or_else(|| CallError::usage("no 2Captcha API key"))?;
             let id = u64::try_from(a.i64_or("task_id", 0)?).unwrap_or(0);
             let correct = a.bool("correct")?;
-            TwoCaptcha::new(&key, &cx.d.config.get().captcha.api)
+            super::http::spend_async(&cx, 1).await?;
+            two_captcha(&cx, &key)
+                .await?
                 .report(id, correct)
                 .await
                 .map_err(solve_err)?;
@@ -276,7 +293,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("captcha.usage", Effect::Reads)
             .doc("Captcha usage: solves, failures and reports per session and in total, today's count against the cap, and (with `balance`) the 2Captcha balance.")
             .returns("map")
-            .opts(&[("balance", "bool", "ask 2Captcha for the balance")]),
+            .opts(&[("balance", "bool", "ask 2Captcha for the balance")])
+            .escalates("balance", Effect::Sends),
         |cx: Cx, v| async move {
             let a = Args::new("captcha.usage", &v);
             let rows: Vec<Value> = {
@@ -299,7 +317,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if a.bool("balance")?
                 && let Some(k) = api_key(&cx.d)
             {
-                out["meta"]["balance"] = json!(TwoCaptcha::new(&k, &cx.d.config.get().captcha.api).balance().await.map_err(solve_err)?);
+                super::http::spend_async(&cx, 1).await?;
+                out["meta"]["balance"] = json!(two_captcha(&cx, &k).await?.balance().await.map_err(solve_err)?);
             }
             Ok(out)
         },

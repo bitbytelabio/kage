@@ -10,7 +10,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 /// What calling a function does; read-only sessions (project links) may only run `Reads`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Ordered weakest first: `Reads < Mutates < Sends`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effect {
     Reads,
@@ -53,6 +54,29 @@ pub struct FnDesc {
     pub effect: Effect,
     /// Option keys a flattened options map accepts, `name: type — doc`.
     pub options: Vec<(&'static str, &'static str, &'static str)>,
+    /// May delete or overwrite state (MCP `destructiveHint`).
+    pub destructive: bool,
+    /// Repeating the call with the same arguments has no further effect (MCP `idempotentHint`).
+    pub idempotent: bool,
+    /// Options that, when set ([`Args::flag`], fails closed), raise the call's effect.
+    #[serde(skip)]
+    pub escalations: Vec<(&'static str, Effect)>,
+    /// Optional per-call effect override (e.g. `cached: true` keeping a polling function read-only).
+    #[serde(skip)]
+    pub effect_fn: Option<fn(&Value) -> Effect>,
+    /// Allowed string values for closed-enum arguments/options (emitted in `json_schema` and
+    /// checked in `check_args`).
+    #[serde(skip)]
+    pub enums: Vec<(&'static str, &'static [&'static str])>,
+    /// A script's `Secret` values may be passed as plaintext: the call sends them in a request
+    /// or keeps them in the vault. Other calls that send or change state refuse them (they
+    /// would store or run them where the script can read them back).
+    #[serde(skip)]
+    pub takes_secrets: bool,
+    /// The call keeps its `Secret` arguments in the vault: only vault values themselves (a
+    /// derived value would show its length and digest in the vault's masks).
+    #[serde(skip)]
+    pub vaults_secrets: bool,
 }
 
 impl FnDesc {
@@ -63,9 +87,77 @@ impl FnDesc {
             returns: "map",
             doc: "",
             example: "",
+            idempotent: effect == Effect::Reads,
             effect,
             options: Vec::new(),
+            destructive: false,
+            escalations: Vec::new(),
+            effect_fn: None,
+            enums: Vec::new(),
+            takes_secrets: false,
+            vaults_secrets: false,
         }
+    }
+
+    /// Declares that `Secret` arguments are sent or vaulted, never stored readable.
+    #[must_use]
+    pub fn takes_secrets(mut self) -> Self {
+        self.takes_secrets = true;
+        self
+    }
+
+    /// Declares that `Secret` arguments are kept in the vault (vault values only).
+    #[must_use]
+    pub fn vaults_secrets(mut self) -> Self {
+        self.takes_secrets = true;
+        self.vaults_secrets = true;
+        self
+    }
+
+    /// Declares allowed string values for closed-enum parameter or option `name`.
+    #[must_use]
+    pub fn enum_values(mut self, name: &'static str, values: &'static [&'static str]) -> Self {
+        self.enums.push((name, values));
+        self
+    }
+
+    /// Computes a call's base effect from its arguments before escalations.
+    #[must_use]
+    pub fn dynamic_effect(mut self, f: fn(&Value) -> Effect) -> Self {
+        self.effect_fn = Some(f);
+        self
+    }
+
+    /// Raises the call's effect to `effect` when option `opt` is set.
+    #[must_use]
+    pub fn escalates(mut self, opt: &'static str, effect: Effect) -> Self {
+        self.escalations.push((opt, effect));
+        self
+    }
+
+    /// The effect of one call: the declared one, raised by every set escalating option.
+    pub fn effect_of(&self, args: &Value) -> Effect {
+        let base = self.effect_fn.map_or(self.effect, |f| f(args));
+        let a = Args::new(&self.name, args);
+        self.escalations
+            .iter()
+            .filter(|(k, _)| a.flag(k))
+            .map(|(_, e)| *e)
+            .fold(base, Effect::max)
+    }
+
+    /// Marks the function as deleting or overwriting state.
+    #[must_use]
+    pub fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
+    }
+
+    /// Marks the function as safe to repeat with the same arguments.
+    #[must_use]
+    pub fn idempotent(mut self) -> Self {
+        self.idempotent = true;
+        self
     }
 
     #[must_use]
@@ -172,6 +264,19 @@ impl FnDesc {
                 self.name
             )));
         };
+        for p in self.params.iter().filter(|p| !p.flatten && p.required) {
+            if map.get(p.name).is_none_or(Value::is_null) {
+                return Err(CallError::usage(format!(
+                    "{}: missing required argument `{}`",
+                    self.name, p.name
+                ))
+                .with_hint(format!(
+                    "signature: {} (kage ref {})",
+                    self.signature(),
+                    self.name
+                )));
+            }
+        }
         for (k, v) in map {
             let Some(ty) = self.type_of(k) else {
                 let names = self
@@ -196,22 +301,70 @@ impl FnDesc {
                     type_phrase(ty)
                 )));
             }
+            // Numbers and booleans are read as their text by handlers: checked the same way.
+            let text = match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            };
+            if let Some((_, allowed)) = self.enums.iter().find(|(n, _)| *n == k.as_str())
+                && let Some(s) = text.as_deref()
+                && !s.is_empty()
+                && !allowed.iter().any(|a| a.eq_ignore_ascii_case(s))
+            {
+                return Err(CallError::usage(format!(
+                    "{}: `{k}` must be one of {}, got {s:?}",
+                    self.name,
+                    allowed.join(", ")
+                )));
+            }
         }
         Ok(())
+    }
+
+    /// `args` with every enum argument written as declared (a case-insensitive match takes the
+    /// declared spelling), so handlers comparing exactly see what the check accepted.
+    #[must_use]
+    pub fn normalize_enums(&self, mut args: Value) -> Value {
+        let Some(m) = args.as_object_mut() else {
+            return args;
+        };
+        for (name, allowed) in &self.enums {
+            let Some(v) = m.get_mut(*name) else {
+                continue;
+            };
+            let text = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            if let Some(a) = allowed.iter().find(|a| a.eq_ignore_ascii_case(&text)) {
+                *v = Value::String((*a).to_owned());
+            }
+        }
+        args
     }
 
     /// A JSON Schema (draft 2020-12) of the argument object.
     pub fn json_schema(&self) -> Value {
         let mut props = Map::new();
         let mut required = Vec::new();
+        let enum_for = |name: &str| {
+            self.enums
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, vs)| *vs)
+        };
         for p in self.params.iter().filter(|p| !p.flatten) {
-            props.insert(p.name.to_owned(), schema_of(p.ty, p.doc));
+            props.insert(p.name.to_owned(), schema_of(p.ty, p.doc, enum_for(p.name)));
             if p.required {
                 required.push(Value::String(p.name.to_owned()));
             }
         }
         for (name, ty, doc) in &self.options {
-            props.insert((*name).to_owned(), schema_of(ty, doc));
+            props.insert((*name).to_owned(), schema_of(ty, doc, enum_for(name)));
         }
         let mut s = Map::new();
         s.insert("type".to_owned(), Value::String("object".to_owned()));
@@ -324,10 +477,27 @@ struct Entry<C> {
 pub type CallObserver<C> =
     Arc<dyn Fn(&C, &FnDesc, &Value, &Result<Value, CallError>, std::time::Duration) + Send + Sync>;
 
+/// Checked before every [`Registry::call`] handler runs (RPC, `exec`, script jobs).
+pub type CallGuard<C> = Arc<dyn Fn(&C, &FnDesc, &Value) -> Result<(), CallError> + Send + Sync>;
+
+/// Told the plaintexts (and their masks) of the secrets a script hands to a function that
+/// sends them, so what that function records is masked like the vault values themselves.
+/// An error stops the send.
+pub type SecretHook<C> =
+    Arc<dyn Fn(&C, &[(String, String)]) -> Result<(), CallError> + Send + Sync>;
+
+/// Awaited before a checked call of the given effect runs when it returns a wait (a paused
+/// job holds its sends here, whichever function sends).
+pub type CallGate<C> =
+    Arc<dyn Fn(&C, Effect) -> Option<BoxFuture<Result<(), CallError>>> + Send + Sync>;
+
 /// Registered functions, by dotted name.
 pub struct Registry<C> {
     fns: BTreeMap<String, Entry<C>>,
     observer: std::sync::OnceLock<CallObserver<C>>,
+    guard: std::sync::OnceLock<CallGuard<C>>,
+    gate: std::sync::OnceLock<CallGate<C>>,
+    secrets: std::sync::OnceLock<SecretHook<C>>,
 }
 
 impl<C> Default for Registry<C> {
@@ -335,6 +505,9 @@ impl<C> Default for Registry<C> {
         Self {
             fns: BTreeMap::new(),
             observer: std::sync::OnceLock::new(),
+            guard: std::sync::OnceLock::new(),
+            gate: std::sync::OnceLock::new(),
+            secrets: std::sync::OnceLock::new(),
         }
     }
 }
@@ -386,15 +559,31 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
         let args = if args.is_null() {
             Value::Object(Map::new())
         } else {
-            args
+            desc.normalize_enums(args)
         };
+        let check = |cx: &C, args: &Value| -> Result<(), CallError> {
+            if let Some(g) = self.guard.get() {
+                g(cx, desc, args)?;
+            }
+            desc.check_args(args)
+        };
+        let wait = |cx: &C, args: &Value| self.gate.get().and_then(|g| g(cx, desc.effect_of(args)));
         let Some(o) = self.observer.get() else {
-            desc.check_args(&args)?;
+            check(&cx, &args)?;
+            if let Some(w) = wait(&cx, &args) {
+                w.await?;
+            }
             return h(cx, args).await;
         };
         let started = std::time::Instant::now();
-        let res = match desc.check_args(&args) {
-            Ok(()) => h(cx.clone(), args.clone()).await,
+        let res = match check(&cx, &args) {
+            Ok(()) => match wait(&cx, &args) {
+                Some(w) => match w.await {
+                    Ok(()) => h(cx.clone(), args.clone()).await,
+                    Err(e) => Err(e),
+                },
+                None => h(cx.clone(), args.clone()).await,
+            },
             Err(e) => Err(e),
         };
         o(&cx, desc, &args, &res, started.elapsed());
@@ -404,6 +593,30 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
     /// Installs the observer told about every call (once; later calls are ignored).
     pub fn observe(&self, f: CallObserver<C>) {
         let _ = self.observer.set(f);
+    }
+
+    /// Installs the guard checked before every call (once; later calls are ignored).
+    pub fn guard(&self, f: CallGuard<C>) {
+        let _ = self.guard.set(f);
+    }
+
+    /// Installs the gate awaited after the checks, before the handler (once; later calls are
+    /// ignored).
+    pub fn gate(&self, f: CallGate<C>) {
+        let _ = self.gate.set(f);
+    }
+
+    /// Installs the hook told about secrets handed to a sending function (once).
+    pub fn on_secrets(&self, f: SecretHook<C>) {
+        let _ = self.secrets.set(f);
+    }
+
+    /// Tells the hook about `pairs` (plaintext, mask).
+    pub fn remember_secrets(&self, cx: &C, pairs: &[(String, String)]) -> Result<(), CallError> {
+        match self.secrets.get() {
+            Some(h) => h(cx, pairs),
+            None => Ok(()),
+        }
     }
 
     /// The registered name closest to `name` (method part or whole name), when close enough.
@@ -451,7 +664,7 @@ fn type_phrase(ty: &str) -> &'static str {
     }
 }
 
-fn schema_of(ty: &str, doc: &str) -> Value {
+fn schema_of(ty: &str, doc: &str, allowed: Option<&[&str]>) -> Value {
     let t = match ty {
         "int" => Some("integer"),
         "float" => Some("number"),
@@ -464,6 +677,15 @@ fn schema_of(ty: &str, doc: &str) -> Value {
     let mut m = Map::new();
     if let Some(t) = t {
         m.insert("type".to_owned(), Value::String(t.to_owned()));
+        if t == "array" {
+            m.insert("items".to_owned(), Value::Object(Map::new()));
+        }
+    }
+    if let Some(vs) = allowed {
+        m.insert(
+            "enum".to_owned(),
+            Value::Array(vs.iter().map(|s| Value::String((*s).to_owned())).collect()),
+        );
     }
     if !doc.is_empty() {
         m.insert("description".to_owned(), Value::String(doc.to_owned()));
@@ -618,6 +840,48 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn effect_of_raises_on_set_options() {
+        let d = FnDesc::new("x", Effect::Reads)
+            .opts(&[("reveal", "bool", ""), ("balance", "bool", "")])
+            .escalates("reveal", Effect::Mutates)
+            .escalates("balance", Effect::Sends);
+        assert_eq!(d.effect_of(&json!({})), Effect::Reads);
+        assert_eq!(d.effect_of(&json!({"reveal": false})), Effect::Reads);
+        assert_eq!(d.effect_of(&json!({"reveal": true})), Effect::Mutates);
+        assert_eq!(d.effect_of(&json!({"reveal": "bogus"})), Effect::Mutates);
+        assert_eq!(
+            d.effect_of(&json!({"reveal": true, "balance": 1})),
+            Effect::Sends
+        );
+    }
+
+    #[tokio::test]
+    async fn enums_check_scalars_and_reach_handlers_as_declared() {
+        let mut r: Registry<()> = Registry::new();
+        r.register(
+            FnDesc::new("ws.send", Effect::Sends)
+                .opts(&[("to", "string", "server or client")])
+                .enum_values("to", &["server", "client"]),
+            |(), v| async move { Ok(v) },
+        );
+        for bad in [json!(123), json!(true), json!("browser")] {
+            let err = r.call((), "ws.send", json!({"to": bad})).await.unwrap_err();
+            assert!(
+                err.message.contains("must be one of"),
+                "{bad}: {}",
+                err.message
+            );
+        }
+        let v = r
+            .call((), "ws.send", json!({"to": "SERVER"}))
+            .await
+            .unwrap();
+        assert_eq!(v["to"], json!("server"));
+        let v = r.call((), "ws.send", json!({"to": ""})).await.unwrap();
+        assert_eq!(v["to"], json!(""), "empty is absent: the handler's default");
+    }
+
     fn reg() -> Registry<()> {
         let mut r = Registry::new();
         r.register(
@@ -694,9 +958,32 @@ mod tests {
         let s = r.get("http.send").unwrap().json_schema();
         assert_eq!(s["additionalProperties"], json!(false));
         assert_eq!(s["properties"]["timeout"]["type"], "integer");
+        assert_eq!(s["properties"]["set_header"]["items"], json!({}));
         assert_eq!(
             r.get("history.get").unwrap().json_schema()["required"],
             json!(["id"])
+        );
+        // Required params are enforced in check_args.
+        let miss = r.call((), "history.get", json!({})).await.unwrap_err();
+        assert!(
+            miss.message.contains("missing required argument `id`"),
+            "{}",
+            miss.message
+        );
+        // Closed enum values are emitted in schema and enforced in check_args.
+        r.register(
+            FnDesc::new("demo.op", Effect::Reads)
+                .arg("mode", "string", "mode")
+                .enum_values("mode", &["fast", "slow"]),
+            |(), v| async move { Ok(v) },
+        );
+        let ds = r.get("demo.op").unwrap().json_schema();
+        assert_eq!(ds["properties"]["mode"]["enum"], json!(["fast", "slow"]));
+        assert!(r.call((), "demo.op", json!({"mode": "fast"})).await.is_ok());
+        assert!(
+            r.call((), "demo.op", json!({"mode": "invalid"}))
+                .await
+                .is_err()
         );
     }
 

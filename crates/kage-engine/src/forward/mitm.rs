@@ -266,8 +266,25 @@ async fn mitm_tunnel<C>(
         }
         Ok(Err(err)) => {
             debug!("client TLS handshake failed: {err}");
+            // Auto-passthrough key: a tunnel to an IP matched by its hello's name pins the
+            // pair `ip|name` (a shared CDN IP keeps intercepting its other names, and a spoofed
+            // name on one IP cannot blind every other client's CONNECT to that name); anything
+            // else pins the authority it was asked for, which is what its next CONNECT checks.
+            let (host, _) = split_host_port(&connect_authority);
+            let pin_host = if conn_ctx.tunnel_dial.get().is_some()
+                && !sni.is_empty()
+                && host.parse::<std::net::IpAddr>().is_ok()
+            {
+                format!(
+                    "{}|{}",
+                    host.trim_matches(['[', ']']),
+                    sni.trim_end_matches('.')
+                )
+            } else {
+                connect_authority.clone()
+            };
             for addon in &core.addons_snapshot() {
-                addon.client_tls_failed(&conn_ctx, &connect_authority, &err);
+                addon.client_tls_failed(&conn_ctx, &pin_host, &err);
             }
             return;
         }
@@ -424,11 +441,24 @@ async fn upstream_h3(
     target: &UpstreamTarget,
 ) -> Option<UpstreamTransport> {
     let policy = core.upstream_h3();
-    if policy == crate::UpstreamH3::Off || target.proxy_url.is_some() {
+    if policy == crate::UpstreamH3::Off || target.proxy_url.is_some() || !core.allow_tunnel_h3() {
         return None;
     }
     let (host, port) = split_host_port(authority);
     let port: u16 = port.and_then(|p| p.parse().ok()).unwrap_or(443);
+    // A tunnel to an IP: the hello's name may have a route (an upstream proxy) the IP did
+    // not; QUIC would dial around it, so the TCP path (which routes by SNI) is taken.
+    if !sni.is_empty() && sni != host {
+        let named = crate::altsvc::key(sni, port);
+        let info = crate::upstream::UpstreamRequestInfo {
+            method: "CONNECT".to_owned(),
+            host: named.clone(),
+            url: crate::entry::authority_uri(&named),
+        };
+        if !matches!(core.resolve_upstream_proxy(&info), Ok(None)) {
+            return None;
+        }
+    }
     let key = crate::altsvc::key(host, port);
     if core.alt_svc.in_backoff(&key) {
         return None;
@@ -441,8 +471,10 @@ async fn upstream_h3(
     let h3_authority = crate::altsvc::key(host, h3_port);
     let resolve = core.udp_resolver(h3_authority.clone());
     let server_name = if sni.is_empty() { host } else { sni };
+    let (cert_host, _) = split_host_port(&target.addr);
+    let h3_cert_target = crate::altsvc::key(cert_host, h3_port);
     let dialer =
-        crate::quic::UpstreamQuic::new(core, conn_ctx, server_name, &h3_authority, &resolve);
+        crate::quic::UpstreamQuic::new(core, conn_ctx, server_name, &h3_cert_target, &resolve);
     let conn = match tokio::time::timeout(QUIC_UPGRADE_TIMEOUT, dialer.connect()).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(err)) => {
@@ -677,10 +709,13 @@ pub(crate) async fn hyper_h2(
     conn_ctx: &Arc<ConnContext>,
     io: BoxUpstreamIo,
 ) -> Result<HyperH2Sender, ProxyError> {
-    let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-        .handshake(TokioIo::new(io))
-        .await
-        .map_err(|e| ProxyError::UpstreamDial(format!("upstream h2 handshake: {e}")))?;
+    let (sender, conn) = tokio::time::timeout(
+        crate::upstream::HANDSHAKE_TIMEOUT,
+        hyper::client::conn::http2::Builder::new(TokioExecutor::new()).handshake(TokioIo::new(io)),
+    )
+    .await
+    .map_err(|_| ProxyError::UpstreamDial("upstream h2 handshake: timed out".to_owned()))?
+    .map_err(|e| ProxyError::UpstreamDial(format!("upstream h2 handshake: {e}")))?;
     spawn_upstream_conn(core, conn_ctx, conn);
     Ok(sender)
 }
@@ -694,11 +729,13 @@ async fn mirror_h2(
     spec: &crate::fingerprint::h2tap::H2Spec,
     io: BoxUpstreamIo,
 ) -> Result<MirrorH2Sender, ProxyError> {
-    let (sender, conn) = spec
-        .client_builder()
-        .handshake::<_, bytes::Bytes>(io)
-        .await
-        .map_err(|e| ProxyError::UpstreamDial(format!("upstream h2 handshake: {e}")))?;
+    let (sender, conn) = tokio::time::timeout(
+        crate::upstream::HANDSHAKE_TIMEOUT,
+        spec.client_builder().handshake::<_, bytes::Bytes>(io),
+    )
+    .await
+    .map_err(|_| ProxyError::UpstreamDial("upstream h2 handshake: timed out".to_owned()))?
+    .map_err(|e| ProxyError::UpstreamDial(format!("upstream h2 handshake: {e}")))?;
     spawn_upstream_conn(core, conn_ctx, conn);
     Ok(sender)
 }
@@ -801,6 +838,8 @@ pub(crate) async fn upgrade_websocket(
 ) -> Response<HttpBody> {
     let scheme = if tls { "https" } else { "http" };
     let flow_req = build_flow_request(&req, scheme, authority);
+    let orig_host = crate::detect::uri_host_port(&flow_req.url).to_owned();
+    let orig_scheme = flow_req.url.scheme().cloned();
     let flow = Flow::new(Arc::clone(&conn_ctx), flow_req);
     conn_ctx.flow_count.fetch_add(1, Ordering::Relaxed);
     let addons = core.addons_snapshot();
@@ -815,6 +854,11 @@ pub(crate) async fn upgrade_websocket(
         return build_client_response(&flow.request.method, resp, None, None, None, req.version());
     }
     let base_req = flow.request.clone();
+    let retargeted = crate::detect::uri_host_port(&base_req.url) != orig_host
+        || base_req.url.scheme() != orig_scheme.as_ref();
+    let effective_tls = base_req.url.scheme_str().map_or(tls, |s| {
+        s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("wss")
+    });
 
     // Dial the upstream before upgrading the client.
     let dialed = match core.resolve_upstream_proxy(&wss_upstream_info(&base_req)) {
@@ -826,7 +870,8 @@ pub(crate) async fn upgrade_websocket(
                 proxy_url.as_ref(),
                 &core,
                 &addons,
-                tls,
+                effective_tls,
+                retargeted,
             )
             .await
         }
@@ -851,8 +896,8 @@ pub(crate) async fn upgrade_websocket(
     let on_upgrade = hyper::upgrade::on(&mut req);
     let breakpoint = core.breakpoint_snapshot();
     tokio::spawn(async move {
-        match on_upgrade.await {
-            Ok(upgraded) => {
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, on_upgrade).await {
+            Ok(Ok(upgraded)) => {
                 let _ = run_upgraded_wss(
                     TokioIo::new(upgraded),
                     server_ws,
@@ -864,7 +909,8 @@ pub(crate) async fn upgrade_websocket(
                 )
                 .await;
             }
-            Err(err) => debug!("websocket client upgrade failed: {err}"),
+            Ok(Err(err)) => debug!("websocket client upgrade failed: {err}"),
+            Err(_) => debug!("websocket client upgrade timed out"),
         }
     });
 

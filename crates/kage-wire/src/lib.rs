@@ -9,7 +9,6 @@
 pub mod bytes;
 pub mod endpoint;
 pub mod frame;
-pub mod hpack;
 pub mod http1;
 pub mod send;
 

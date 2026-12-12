@@ -18,7 +18,7 @@ pub mod mock;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Client, StatusCode};
 use rsa::PrivateKey;
@@ -260,7 +260,7 @@ pub struct Interaction {
     #[serde(default)]
     pub remote_address: String,
     #[serde(default)]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
 }
 
 impl Interaction {

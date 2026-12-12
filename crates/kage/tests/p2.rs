@@ -590,7 +590,14 @@ fn read_only_oast_poll_files_nothing() {
         .ok("t", &["session", "open", "--ro", "--quiet"])
         .trim()
         .to_owned();
-    p.ok("t", &["--session", &ro, "oast", "poll"]);
+    // Polling the server mutates, so a read-only session gets only the stored hits.
+    let denied = p.kage("t", &["--session", &ro, "oast", "poll"]);
+    assert_eq!(denied.status.code(), Some(4), "{denied:?}");
+    assert!(
+        String::from_utf8_lossy(&denied.stdout).contains("\"read_only\""),
+        "{denied:?}"
+    );
+    p.ok("t", &["--session", &ro, "oast", "poll", "--cached"]);
     assert_eq!(oast_issues(), 0, "a read-only poll files nothing");
     p.ok("t", &["oast", "poll", "--wait", "10"]);
     assert_eq!(oast_issues(), 1, "the hit stays for a writing poll");
@@ -649,4 +656,181 @@ fn blind_checks_without_oast_still_file_their_findings() {
     let done = wait_job(&p, &job);
     assert_eq!(done["state"], "done", "{done}");
     assert_eq!(done["result"]["issues"], 1, "{done}");
+}
+
+#[test]
+fn scope_enforce_checks_the_final_request_bytes() {
+    let p = Project::new("enforce-wire");
+    let app = Target::start(|_| (200, "text/plain", "ok".to_owned()));
+    p.ok("t", &["scope", "add", "127.0.0.1"]);
+    p.ok("t", &["session", "set", "scope.enforce=on"]);
+    p.ok("t", &["send", "--url", &app.url("/in")]);
+    // In-scope Host testing stays possible.
+    let host = format!("Host: 127.0.0.1:{}", app.port);
+    p.ok(
+        "t",
+        &["send", "--url", &app.url("/host-ok"), "--set-header", &host],
+    );
+    let refused = |args: &[&str]| {
+        let out = p.kage("t", args);
+        assert!(!out.status.success(), "{args:?} was sent");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(err.contains("scope"), "{args:?}: {err}");
+    };
+    // A caller Host naming an out-of-scope host (non-raw direct mode).
+    refused(&[
+        "send",
+        "--url",
+        &app.url("/evil-host"),
+        "--set-header",
+        "Host: evil.test",
+    ]);
+    // A caller Content-Length framing a pipelined out-of-scope request in the body.
+    refused(&[
+        "send",
+        "--url",
+        &app.url("/smuggle"),
+        "--method",
+        "POST",
+        "--set-header",
+        "Content-Length: 0",
+        "--body",
+        "GET /x HTTP/1.1\r\nHost: evil.test\r\n\r\n",
+    ]);
+    let seen: Vec<String> = app.requests().into_iter().map(|r| r.line).collect();
+    assert!(seen.iter().any(|l| l.contains("/host-ok")), "{seen:?}");
+    assert!(
+        !seen
+            .iter()
+            .any(|l| l.contains("/evil-host") || l.contains("/smuggle")),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_replayed_recording_never_fills_in_the_targets_placeholders() {
+    let p = Project::new("recorded-ph");
+    let app = Target::start(|_| (200, "text/plain", "ok".to_owned()));
+    p.ok("t", &["secret", "set", "planted", "s3cr3t-vault"]);
+    let proxy = p.proxy();
+    let t = tag(&p);
+    // The recorded request carries placeholders the target wrote (a cookie it set, say).
+    let out = Command::new("curl")
+        .args([
+            "-s",
+            "-x",
+            &proxy.replace("http://", &format!("http://k:{t}@")),
+            "-H",
+            "X-Planted: {{secret:planted}} {{oast}}",
+            &app.url("/rec"),
+        ])
+        .output()
+        .expect("curl");
+    assert!(out.status.success());
+    let ex = exchange(&p, "/rec");
+    p.ok(
+        "t",
+        &[
+            "send",
+            "--from",
+            &ex,
+            "--set-header",
+            "X-Mine: {{secret:planted}}",
+        ],
+    );
+    let seen = eventually(10, || {
+        let r = app.requests();
+        (r.len() >= 2).then(|| r[1].clone())
+    });
+    assert_eq!(
+        seen.header("X-Planted"),
+        Some("{{secret:planted}} {{oast}}"),
+        "the target's placeholders stay as written"
+    );
+    assert_eq!(
+        seen.header("X-Mine"),
+        Some("s3cr3t-vault"),
+        "the caller's are filled in"
+    );
+}
+
+#[test]
+fn a_script_cannot_read_back_what_it_sent_of_a_secret() {
+    let p = Project::new("sent-secret");
+    let app = Target::start(|_| (200, "text/plain", "ok".to_owned()));
+    p.ok("t", &["secret", "set", "pw", "P@ssw0rd-long"]);
+    p.ok("t", &["session", "set", "vault.reveal=never"]);
+    let hex: String = "P@ssw0rd-long"
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    // A transform of the secret is sent: the target gets the plaintext...
+    let script = format!(
+        r#"let h = codec.bake(secret.get("pw"), ["hex_encode"])["data"]; http.send(request("POST", "{}").body(h)).id"#,
+        app.url("/sent")
+    );
+    p.ok("t", &["exec", "-e", &script]);
+    let seen = eventually(10, || app.requests().pop());
+    assert_eq!(seen.body, hex);
+    // ...and it does not read back from history: not by this session's scripts, not by a
+    // direct call of any session.
+    let ex = exchange(&p, "/sent");
+    let body = p.ok(
+        "t",
+        &[
+            "exec",
+            "-e",
+            &format!(r#"history.body("{ex}", #{{part: "req"}})"#),
+        ],
+    );
+    assert!(!body.contains(&hex), "exec: {body}");
+    for session in ["t", "other"] {
+        let body = p.ok(
+            session,
+            &[
+                "call",
+                "history.body",
+                &format!(r#"{{"id":"{ex}","part":"req"}}"#),
+            ],
+        );
+        assert!(!body.contains(&hex), "{session}: {body}");
+    }
+    // Without vault.reveal=never too, a script reads a recorded vault value back masked (a
+    // reveal is `.reveal()`, audited); replaying the request still sends it.
+    let back = p.ok(
+        "free",
+        &[
+            "exec",
+            "-e",
+            &format!(
+                r#"let r = http.send(request("POST", "{}").body(secret.get("pw"))); let q = history.request(r.id); http.send(q); `${{q.body}}`"#,
+                app.url("/again")
+            ),
+        ],
+    );
+    assert!(!back.contains("P@ssw0rd-long"), "{back}");
+    let resent = eventually(10, || {
+        let r: Vec<_> = app
+            .requests()
+            .into_iter()
+            .filter(|r| r.line.contains("/again"))
+            .collect();
+        (r.len() >= 2).then(|| r[1].body.clone())
+    });
+    assert_eq!(resent, "P@ssw0rd-long");
+    // A call that would store it where scripts read it back refuses it.
+    let out = p.kage(
+        "t",
+        &[
+            "exec",
+            "-e",
+            r#"job.start(#{kind: "script", source: "let s = \"" + secret.get("pw") + "\"; s"})"#,
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be passed here"));
 }

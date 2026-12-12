@@ -1,6 +1,8 @@
 //! gRPC server reflection client (`grpc.reflection.v1`, falling back to `v1alpha`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use prost::Message;
@@ -77,7 +79,12 @@ struct ErrorResponse {
     error_message: String,
 }
 
-/// Reflection session against one endpoint; every HTTP exchange it made is kept in `calls`.
+/// Runs before every reflection RPC (billing, pacing); an error aborts the session.
+pub type BeforeCall =
+    Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
+/// Reflection session against one endpoint; every HTTP exchange it made is kept in `calls`
+/// (the first `MAX_KEPT_CALLS`).
 pub struct Reflector {
     base_url: String,
     wire: Wire,
@@ -86,6 +93,7 @@ pub struct Reflector {
     /// Reflection path that answered; `None` until the first call.
     path: Option<&'static str>,
     pub calls: Vec<CallResult>,
+    before: Option<BeforeCall>,
 }
 
 impl Reflector {
@@ -102,7 +110,15 @@ impl Reflector {
             timeout,
             path: None,
             calls: Vec::new(),
+            before: None,
         }
+    }
+
+    /// Runs `f` before every reflection RPC (each v1/v1alpha try is one).
+    #[must_use]
+    pub fn on_call(mut self, f: BeforeCall) -> Self {
+        self.before = Some(f);
+        self
     }
 
     /// One request on its own (half-closed) stream; tries v1, then v1alpha on UNIMPLEMENTED.
@@ -121,6 +137,9 @@ impl Reflector {
             None => vec![V1, V1ALPHA],
         };
         for path in paths {
+            if let Some(f) = &self.before {
+                f().await?;
+            }
             let res = call(
                 conn,
                 &self.base_url,
@@ -129,6 +148,7 @@ impl Reflector {
                 &self.metadata,
                 std::slice::from_ref(&body),
                 self.timeout,
+                super::frame::Compression::Identity,
             )
             .await?;
             let outcome = match res.grpc_status {

@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use kage_wire::{Endpoint, dial, frame, hpack, send_h1, send_h2};
+use kage_http::hpack;
+use kage_wire::{Endpoint, dial, frame, send_h1, send_h2};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

@@ -8,9 +8,13 @@ on:
         type: choice
         options: [patch, minor, major]
         default: patch
+      version:
+        description: Exact version (e.g. 3.0.0); overrides bump
+        type: string
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
@@ -18,18 +22,24 @@ concurrency:
 
 jobs:
   ci:
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] actionlint rejects the `$/` form
 
   release:
     needs: ci
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: v${{ steps.version.outputs.new }}
+      version: ${{ steps.version.outputs.new }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.0
 
@@ -37,17 +47,26 @@ jobs:
         id: version
         env:
           BUMP: ${{ inputs.bump }}
+          VERSION_INPUT: ${{ inputs.version }}
         run: |
           set -euo pipefail
           current=$(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "kage") | .version' | head -1)
-          IFS=. read -r major minor patch <<< "$current"
-          case "$BUMP" in
-            major) major=$((major + 1)); minor=0; patch=0 ;;
-            minor) minor=$((minor + 1)); patch=0 ;;
-            patch) patch=$((patch + 1)) ;;
-          esac
-          new="$major.$minor.$patch"
+          if [ -n "$VERSION_INPUT" ]; then
+            if ! [[ "$VERSION_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::version '$VERSION_INPUT' is not MAJOR.MINOR.PATCH"
+              exit 1
+            fi
+            new="$VERSION_INPUT"
+          else
+            IFS=. read -r major minor patch <<< "$current"
+            case "$BUMP" in
+              major) major=$((major + 1)); minor=0; patch=0 ;;
+              minor) minor=$((minor + 1)); patch=0 ;;
+              patch) patch=$((patch + 1)) ;;
+            esac
+            new="$major.$minor.$patch"
+          fi
           if git rev-parse -q --verify "refs/tags/v$new" >/dev/null; then
             echo "::error::tag v$new already exists"
             exit 1
@@ -66,9 +85,11 @@ jobs:
 
       - name: Commit, tag, push
         env:
+          GH_TOKEN: ${{ github.token }}
           NEW: ${{ steps.version.outputs.new }}
         run: |
           set -euo pipefail
+          gh auth setup-git
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "chore(release): v$NEW"
@@ -81,3 +102,121 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NEW: ${{ steps.version.outputs.new }}
         run: gh release create "v$NEW" --generate-notes --title "v$NEW"
+
+  cli:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install BoringSSL build deps (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
+
+      - name: Install BoringSSL build deps (macOS)
+        if: runner.os == 'macOS'
+        run: command -v cmake || brew install cmake
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked -p kage -p kage-daemon --target "$TARGET"
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          "target/$TARGET/release/kage" --version | grep -Fx "kage $VERSION"
+          test -x "target/$TARGET/release/kaged"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="kage-$VERSION-$TARGET.tar.gz"
+          tar -czf "$name" -C "target/$TARGET/release" kage kaged
+          shasum -a 256 "$name" > "$name.sha256"
+          echo "ASSET=$name" >> "$GITHUB_ENV"
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
+
+  # Regenerates Formula/kage.rb in bitbytelabio/homebrew-tap. HOMEBREW_TAP_DEPLOY_KEY is the private
+  # half of a write deploy key on that repo; without it the job warns and skips.
+  homebrew:
+    needs: [release, cli]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Bump the Homebrew formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY is not set; the Homebrew formula was not bumped"
+            exit 0
+          fi
+          gh release download "$TAG" -p '*.sha256' -D "$RUNNER_TEMP/shas"
+          sha() { cut -d' ' -f1 "$RUNNER_TEMP/shas/$1.sha256"; }
+          mac_arm=$(sha "kage-$VERSION-aarch64-apple-darwin.tar.gz")
+          linux_arm=$(sha "kage-$VERSION-aarch64-unknown-linux-gnu.tar.gz")
+          linux_x86=$(sha "kage-$VERSION-x86_64-unknown-linux-gnu.tar.gz")
+          ssh_dir="$RUNNER_TEMP/tap-ssh"
+          mkdir -m 700 "$ssh_dir"
+          (umask 077; printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" | tr -d '\r' > "$ssh_dir/key")
+          if ! ssh-keygen -y -P '' -f "$ssh_dir/key" > /dev/null; then
+            echo "::error::HOMEBREW_TAP_DEPLOY_KEY is not an unencrypted OpenSSH private key (gh secret set HOMEBREW_TAP_DEPLOY_KEY < key)"
+            exit 1
+          fi
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
+          git clone --depth 1 git@github.com:bitbytelabio/homebrew-tap.git "$RUNNER_TEMP/tap"
+          mkdir -p "$RUNNER_TEMP/tap/Formula"
+          .github/scripts/render-homebrew-formula.sh "$VERSION" "$mac_arm" "$linux_arm" "$linux_x86" > "$RUNNER_TEMP/tap/Formula/kage.rb"
+          cd "$RUNNER_TEMP/tap"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/kage.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "kage $VERSION"
+          for _ in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git pull --rebase origin main
+          done
+          echo "::error::could not push the Homebrew formula bump"
+          exit 1

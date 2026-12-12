@@ -7,6 +7,10 @@ use sha2::Digest as _;
 
 /// Payloads one generator may produce.
 const MAX_SET: usize = 1_000_000;
+/// Longest payload a processing chain may produce.
+const MAX_PAYLOAD: usize = 64 << 10;
+/// Longest `date:` FORMAT.
+const MAX_DATE_FORMAT: usize = 64;
 /// Requests one marker attack may plan.
 pub(super) const MAX_COMBOS: usize = 1_000_000;
 /// Zero-padding width of `num:`.
@@ -127,10 +131,13 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
                             m.parse::<i64>().map_err(|_| bad("bad month"))?,
                             d.parse::<i64>().map_err(|_| bad("bad day"))?,
                         );
-                        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+                        if !(-9999..=9999).contains(&y)
+                            || !(1..=12).contains(&m)
+                            || !(1..=31).contains(&d)
+                        {
                             return Err(bad("bad date"));
                         }
-                        Ok(days_from_civil(y, m, d))
+                        days_from_civil(y, m, d).ok_or_else(|| bad("bad date"))
                     }
                     _ => Err(bad("dates are YYYY-MM-DD")),
                 }
@@ -140,23 +147,38 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
                 .next()
                 .filter(|f| !f.is_empty())
                 .unwrap_or("YYYY-MM-DD");
-            if step <= 0 || (b - a).abs() / step >= MAX_SET as i64 {
+            if format.len() > MAX_DATE_FORMAT {
+                return Err(bad("the FORMAT is at most 64 bytes"));
+            }
+            let diff = b
+                .checked_sub(a)
+                .and_then(i64::checked_abs)
+                .ok_or_else(|| bad("date range overflows"))?;
+            if step <= 0 || diff / step >= MAX_SET as i64 {
                 return Err(bad(
                     "the /STEPd step must be positive and the range at most 1000000 dates",
                 ));
             }
-            let dir = if b < a { -step } else { step };
+            let dir = if b < a {
+                step.checked_neg().ok_or_else(|| bad("bad date step"))?
+            } else {
+                step
+            };
             let mut out = Vec::new();
             let mut n = a;
             while if dir < 0 { n >= b } else { n <= b } {
-                let (y, m, d) = civil_from_days(n);
+                let (y, m, d) =
+                    civil_from_days(n).ok_or_else(|| bad("date out of supported range"))?;
                 out.push(
                     format
                         .replace("YYYY", &format!("{y:04}"))
                         .replace("MM", &format!("{m:02}"))
                         .replace("DD", &format!("{d:02}")),
                 );
-                n += dir;
+                let Some(next) = n.checked_add(dir) else {
+                    break;
+                };
+                n = next;
             }
             Ok(out)
         }
@@ -177,7 +199,16 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
                 .take(MAX_SET)
                 .collect())
         }
-        "list" => Ok(rest.split(',').map(str::to_owned).collect()),
+        "list" => {
+            let mut out = Vec::new();
+            for item in rest.split(',') {
+                if out.len() >= MAX_SET {
+                    return Err(bad("more than 1000000 payloads"));
+                }
+                out.push(item.to_owned());
+            }
+            Ok(out)
+        }
         "chars" => {
             let (set, len) = rest
                 .rsplit_once(':')
@@ -204,26 +235,31 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
+fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
+    let y = if m <= 2 { y.checked_sub(1)? } else { y };
     let era = y.div_euclid(400);
-    let yoe = y - era * 400;
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
     let mp = (m + 9) % 12;
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
+fn civil_from_days(z: i64) -> Option<(i64, i64, i64)> {
+    let z = z.checked_add(719_468)?;
     let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
+    let doe = z.checked_sub(era.checked_mul(146_097)?)?;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
+    let y = yoe
+        .checked_add(era.checked_mul(400)?)?
+        .checked_add(i64::from(m <= 2))?;
+    Some((y, m, d))
 }
 
 /// One processing rule, applied to every payload in order.
@@ -268,16 +304,40 @@ pub(super) fn rules(specs: &[String]) -> Result<Vec<Rule>, CallError> {
         .collect()
 }
 
-pub(super) fn process(p: &str, rules: &[Rule]) -> String {
+/// `p` through the processing `rules`; refused when a step would make it longer than
+/// [`MAX_PAYLOAD`] (each step at most multiplies a bounded input by a constant, except
+/// `replace`, checked before it runs).
+pub(super) fn process(p: &str, rules: &[Rule]) -> Result<String, CallError> {
+    let too_long = || {
+        CallError::usage(format!(
+            "processing makes a payload longer than {MAX_PAYLOAD} bytes"
+        ))
+    };
     let mut s = p.to_owned();
     for r in rules {
+        if s.len() > MAX_PAYLOAD {
+            return Err(too_long());
+        }
         s = match r {
             Rule::Prefix(x) => format!("{x}{s}"),
             Rule::Suffix(x) => format!("{s}{x}"),
-            Rule::Replace(a, b) if !a.is_empty() => s.replace(a.as_str(), b),
+            Rule::Replace(a, b) if !a.is_empty() => {
+                let grows = b.len().saturating_sub(a.len());
+                if grows > 0
+                    && s.len()
+                        .saturating_add(s.matches(a.as_str()).count().saturating_mul(grows))
+                        > MAX_PAYLOAD
+                {
+                    return Err(too_long());
+                }
+                s.replace(a.as_str(), b)
+            }
             Rule::Replace(..) => s,
             Rule::Encode(e) => match e.as_str() {
-                "url" => url::form_urlencoded::byte_serialize(s.as_bytes()).collect(),
+                // A literal `+` is `%2B`, so every `+` left is a space: `%20` fits any URL part.
+                "url" => url::form_urlencoded::byte_serialize(s.as_bytes())
+                    .collect::<String>()
+                    .replace('+', "%20"),
                 "urlall" => s.bytes().map(|b| format!("%{b:02X}")).collect(),
                 "base64" => base64::engine::general_purpose::STANDARD.encode(s.as_bytes()),
                 "base64url" => {
@@ -306,7 +366,10 @@ pub(super) fn process(p: &str, rules: &[Rule]) -> String {
             Rule::Reverse => s.chars().rev().collect(),
         };
     }
-    s
+    if s.len() > MAX_PAYLOAD {
+        return Err(too_long());
+    }
+    Ok(s)
 }
 
 /// The payload tuples (one value per position) of an attack, at most `max`.
@@ -429,16 +492,25 @@ mod tests {
                 .len(),
             2
         );
+        // Extreme years and huge ranges return usage error instead of panicking/wrapping.
+        assert!(set_of(&json!("date:999999999999999-01-01..2024-01-01")).is_err());
+        assert!(set_of(&json!("date:-999999999999999-01-01..999999999999999-01-01")).is_err());
+        assert!(set_of(&json!("date:0001-01-01..9999-12-31")).is_err());
     }
 
     #[test]
     fn processing_chain() {
         let r = rules(&["prefix:a=".into(), "encode:url".into(), "suffix:!".into()]).unwrap();
-        assert_eq!(process("b c&", &r), "a%3Db+c%26!");
+        assert_eq!(process("b c&", &r).unwrap(), "a%3Db%20c%26!");
+        let r = rules(&["encode:url".into()]).unwrap();
+        assert_eq!(process("x y+", &r).unwrap(), "x%20y%2B");
         let r = rules(&["hash:md5".into()]).unwrap();
-        assert_eq!(process("admin", &r), "21232f297a57a5a743894a0e4a801fc3");
+        assert_eq!(
+            process("admin", &r).unwrap(),
+            "21232f297a57a5a743894a0e4a801fc3"
+        );
         let r = rules(&["encode:base64".into(), "reverse".into()]).unwrap();
-        assert_eq!(process("hi", &r), "=kGa");
+        assert_eq!(process("hi", &r).unwrap(), "=kGa");
         assert!(rules(&["encode:rot13".into()]).is_err());
     }
 

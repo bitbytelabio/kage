@@ -195,6 +195,10 @@ pub struct SecretInfo {
     pub last_revealed: Option<i64>,
 }
 
+/// Kind of the values scripts derived from secrets and sent (kept only so output masks them):
+/// never listed, read, revealed or filled in, only masked (without length or digest).
+pub const DERIVED_KIND: &str = "derived";
+
 /// Secret kinds (free-form values are accepted as `other`-like labels).
 pub const SECRET_KINDS: &[&str] = &[
     "password",
@@ -366,6 +370,8 @@ pub struct Vault {
     db: Mutex<Connection>,
     dir: PathBuf,
     key: Mutex<Option<SealKey>>,
+    /// Bumped on every write that can change the mask table.
+    mask_gen: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Vault {
@@ -421,6 +427,7 @@ impl Vault {
             db: Mutex::new(conn),
             dir: dir.to_path_buf(),
             key: Mutex::new(None),
+            mask_gen: std::sync::atomic::AtomicU64::new(0),
         };
         if let Some(k) = v.find_key()? {
             *v.key.lock().unwrap_or_else(|e| e.into_inner()) = Some(k);
@@ -611,7 +618,18 @@ impl Vault {
             c.execute(&format!("DELETE FROM {t} WHERE account_id=?"), params![id])?;
         }
         c.execute("DELETE FROM accounts WHERE id=?", params![id])?;
+        self.bump();
         Ok(())
+    }
+
+    /// Changes whenever a secret value may have changed (callers cache [`Self::mask_table`]).
+    pub fn mask_generation(&self) -> u64 {
+        self.mask_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn bump(&self) {
+        self.mask_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     // ---- secrets ----
@@ -642,6 +660,32 @@ impl Vault {
             .expect("just written"))
     }
 
+    /// Keeps `value`, derived from a secret, as a [`DERIVED_KIND`] secret labelled `label` so
+    /// output masks it; `false` (nothing written) when `max` are kept already.
+    pub fn derived_put(&self, label: &str, value: &[u8], max: usize) -> Result<bool> {
+        let c = self.db();
+        let held: i64 = c.query_row(
+            "SELECT COUNT(*) FROM secrets WHERE account_id=0 AND kind='derived'",
+            [],
+            |r| r.get(0),
+        )?;
+        if usize::try_from(held).unwrap_or(usize::MAX) >= max {
+            return Ok(false);
+        }
+        self.secret_put(&c, 0, DERIVED_KIND, label, value, &Value::Null)?;
+        Ok(true)
+    }
+
+    /// Forgets every [`DERIVED_KIND`] value; returns how many.
+    pub fn derived_clear(&self) -> Result<usize> {
+        let n = self.db().execute(
+            "DELETE FROM secrets WHERE account_id=0 AND kind='derived'",
+            [],
+        )?;
+        self.bump();
+        Ok(n)
+    }
+
     /// Inserts or replaces one secret row (sealed when the vault is).
     fn secret_put(
         &self,
@@ -659,6 +703,7 @@ impl Vault {
              ON CONFLICT(account_id,kind,label) DO UPDATE SET value=excluded.value, meta=excluded.meta, updated=excluded.updated",
             params![aid, kind, label, stored, meta.to_string(), t, t],
         )?;
+        self.bump();
         Ok(())
     }
 
@@ -675,7 +720,7 @@ impl Vault {
         };
         let row = c
             .query_row(
-                "SELECT id,kind,label,value,meta,created,updated,last_revealed FROM secrets WHERE account_id=? AND label=? AND (?3 IS NULL OR kind=?3) ORDER BY id LIMIT 1",
+                "SELECT id,kind,label,value,meta,created,updated,last_revealed FROM secrets WHERE account_id=? AND label=? AND (?3 IS NULL OR kind=?3) AND kind<>'derived' ORDER BY id LIMIT 1",
                 params![aid, label, kind],
                 |r| {
                     Ok((
@@ -766,7 +811,7 @@ impl Vault {
             None => 0,
         };
         let mut stmt = c.prepare(
-            "SELECT id,kind,label,value,meta,created,updated,last_revealed FROM secrets WHERE account_id=? ORDER BY kind,label",
+            "SELECT id,kind,label,value,meta,created,updated,last_revealed FROM secrets WHERE account_id=? AND kind<>'derived' ORDER BY kind,label",
         )?;
         let rows: Vec<_> = stmt
             .query_map(params![aid], |r| {
@@ -822,6 +867,7 @@ impl Vault {
         {
             return Err(VaultError::NotFound(format!("secret {label}")));
         }
+        self.bump();
         Ok(())
     }
 
@@ -877,6 +923,7 @@ impl Vault {
             .ok_or_else(|| VaultError::NotFound(format!("unused recovery code of {account}")))?;
         let value = self.get(sealed, "secrets.value", &stored)?;
         tx.commit()?;
+        self.bump();
         Ok(String::from_utf8_lossy(&value).into_owned())
     }
 
@@ -1004,12 +1051,12 @@ impl Vault {
             OtpKind::Totp => otp::totp(
                 s.algorithm,
                 &s.secret,
-                at + window * i64::try_from(s.period).unwrap_or(30),
+                at.saturating_add(window.saturating_mul(i64::try_from(s.period).unwrap_or(30))),
                 s.period,
                 s.t0,
                 s.digits,
             ),
-            OtpKind::Steam => otp::steam(&s.secret, at + window * 30),
+            OtpKind::Steam => otp::steam(&s.secret, at.saturating_add(window.saturating_mul(30))),
             OtpKind::Hotp => otp::hotp(
                 s.algorithm,
                 &s.secret,
@@ -1400,6 +1447,7 @@ impl Vault {
         }
         drop(key);
         tx.commit()?;
+        self.bump();
         Ok(())
     }
 }
@@ -1408,6 +1456,19 @@ impl Vault {
 mod tests {
     use super::*;
     use crate::seal::is_sealed;
+
+    #[test]
+    fn mask_generation_bumps_on_secret_writes() {
+        let (d, v) = vault("maskgen");
+        let g0 = v.mask_generation();
+        v.secret_set(None, "token", "t1", b"abcdefgh", &json!({}))
+            .unwrap();
+        assert!(v.mask_generation() > g0);
+        let g1 = v.mask_generation();
+        v.secret_rm(None, "t1").unwrap();
+        assert!(v.mask_generation() > g1);
+        let _ = fs::remove_dir_all(d);
+    }
 
     fn vault(name: &str) -> (PathBuf, Vault) {
         let d = std::env::temp_dir().join(format!("kage-vault-{name}-{}", std::process::id()));
@@ -1496,6 +1557,7 @@ mod tests {
         .unwrap();
         assert_eq!(v.otp_code("bob", None, 59, 0).unwrap(), "94287082");
         assert_eq!(v.otp_code("bob", None, 29, 1).unwrap(), "94287082");
+        assert!(v.otp_code("bob", None, i64::MAX, i64::MAX).is_ok());
         v.otp_set("bob", None, |s| {
             s.kind = OtpKind::Hotp;
             s.digits = 6;

@@ -1,4 +1,5 @@
-//! Opt-in Linux `SO_ORIGINAL_DST` transparent TCP inbound listener (IPv4 only, zero `unsafe`).
+//! Opt-in transparent TCP inbound listener (IPv4 only): the original destination comes from
+//! `SO_ORIGINAL_DST` on Linux and from pf's redirect state (`DIOCNATLOOK`, kage-sys) on macOS.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,9 +29,9 @@ pub(crate) const AF_INET: u16 = 2;
 const LINUX_AF_INET6: u16 = 10;
 pub(crate) const SOCKADDR_IN_SIZE: usize = 16;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const TRANSPARENT_TCP_SUPPORTED: bool = true;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const TRANSPARENT_TCP_SUPPORTED: bool = false;
 
 pub type OrigDstFn =
@@ -171,9 +172,33 @@ fn original_dst_ipv4(conn: &TcpStream) -> Result<(Ipv4Addr, i32), TransparentTcp
     Ok((ip, port))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn original_dst_ipv4(conn: &TcpStream) -> Result<(Ipv4Addr, i32), TransparentTcpError> {
+    let v4 = |a: SocketAddr| match a {
+        SocketAddr::V4(v4) => Ok(v4),
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map(|ip| std::net::SocketAddrV4::new(ip, v6.port()))
+            .ok_or(TransparentTcpError::Ipv6Unsupported),
+    };
+    let io = |source| TransparentTcpError::Natlook { source };
+    let client = v4(conn.peer_addr().map_err(io)?)?;
+    let local = v4(conn.local_addr().map_err(io)?)?;
+    let orig = kage_sys::pf::natlook(client, local).map_err(io)?;
+    let port = i32::from(orig.port());
+    if !(1..=65535).contains(&port) {
+        return Err(TransparentTcpError::InvalidPort { port });
+    }
+    if orig.ip().is_unspecified() {
+        return Err(TransparentTcpError::InvalidAddress { ip: *orig.ip() });
+    }
+    Ok((*orig.ip(), port))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn original_dst_ipv4(_conn: &TcpStream) -> Result<(Ipv4Addr, i32), TransparentTcpError> {
-    Err(TransparentTcpError::NotLinux)
+    Err(TransparentTcpError::Unsupported)
 }
 
 pub(crate) struct TransparentServer {
@@ -184,6 +209,8 @@ pub(crate) struct TransparentServer {
     sem: Arc<Semaphore>,
     stop_tx: watch::Sender<bool>,
     stopped: AtomicBool,
+    /// Dials go through kage's routes (no `dial_context` was given): see `Socks5Server`.
+    own_routes: bool,
 }
 
 impl TransparentServer {
@@ -216,15 +243,24 @@ impl TransparentServer {
 }
 
 impl Traffic {
-    /// Binds and starts the opt-in Linux transparent TCP inbound listener.
-    /// On non-Linux OSes returns [`TransparentTcpError::NotLinux`] unless a test
-    /// `orig_dst` hook is supplied.
+    /// Binds and starts the opt-in transparent TCP inbound listener. Outside Linux and macOS
+    /// returns [`TransparentTcpError::Unsupported`] unless a test `orig_dst` hook is supplied.
     pub async fn start_transparent_tcp(
         self: &Arc<Self>,
         cfg: TransparentTcpConfig,
     ) -> Result<String> {
         if !TRANSPARENT_TCP_SUPPORTED && cfg.orig_dst.is_none() {
-            return Err(TransparentTcpError::NotLinux.into());
+            return Err(TransparentTcpError::Unsupported.into());
+        }
+        // Every connection's lookup needs /dev/pf (root): fail now, not per connection.
+        #[cfg(target_os = "macos")]
+        if cfg.orig_dst.is_none() {
+            kage_sys::pf::probe().map_err(|source| TransparentTcpError::Natlook { source })?;
+        }
+        let mut cfg = cfg;
+        let own_routes = cfg.dial_context.is_none();
+        if own_routes {
+            cfg.dial_context = Some(self.routed_dialer(self.direct_dialer()));
         }
         let cfg = cfg.with_defaults();
         let Some((host, _port)) = split_host_port_strict(&cfg.addr) else {
@@ -270,6 +306,7 @@ impl Traffic {
             stopped: AtomicBool::new(false),
             cfg,
             bound_addr,
+            own_routes,
         });
 
         {
@@ -332,13 +369,28 @@ async fn serve_transparent(srv: Arc<TransparentServer>, listener: TcpListener) {
     }
 }
 
+/// Runs a blocking OS lookup (`/dev/pf` ioctl, `getsockopt`) without stalling other tasks
+/// on a multi-threaded runtime.
+fn blocking_io<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream) {
     let orig_fn = srv
         .cfg
         .orig_dst
         .clone()
         .unwrap_or_else(|| Arc::new(original_dst_ipv4));
-    let Ok((orig_ip, orig_port)) = orig_fn(&client) else {
+    // The permit first: a flood of connections cannot queue lookups past the limit.
+    let Ok(_permit) = srv.sem.clone().try_acquire_owned() else {
+        return;
+    };
+    let Ok((orig_ip, orig_port)) = blocking_io(|| orig_fn(&client)) else {
         return;
     };
     if orig_ip.is_unspecified() || !(1..=65535).contains(&orig_port) {
@@ -348,14 +400,22 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
         return;
     }
 
-    let Ok(_permit) = srv.sem.clone().try_acquire_owned() else {
-        return;
-    };
-
     let host = orig_ip.to_string();
     let target_addr = join_host_port(&host, &orig_port.to_string());
-    let Some(upstream) = srv.dial(&target_addr).await else {
-        return;
+    // With per-host routes the MITM learns the TLS name first: the dial waits for it, so a
+    // name routed through a proxy is never dialed directly by its IP.
+    let lazy = srv.cfg.mitm && srv.t.upgrade().is_some_and(|t| t.has_routes());
+    let upstream: BoxConn = if lazy {
+        let (s2, target) = (Arc::clone(&srv), target_addr.clone());
+        Box::new(crate::net::LazyConn::new(
+            Box::pin(async move { s2.dial(&target).await }),
+            crate::net::LAZY_DIAL_GRACE,
+        ))
+    } else {
+        let Some(u) = srv.dial(&target_addr).await else {
+            return;
+        };
+        u
     };
 
     let started_at = SystemTime::now();
@@ -371,18 +431,23 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     let redial: kage_engine::TunnelDialFn = {
         let srv = Arc::clone(&srv);
         let target_addr = target_addr.clone();
-        Arc::new(move || {
+        Arc::new(move |hint: Option<kage_engine::RouteHint>| {
             let srv = Arc::clone(&srv);
             let target = target_addr.clone();
             Box::pin(async move {
-                srv.dial(&target)
-                    .await
-                    .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
-                    .ok_or_else(|| {
-                        kage_engine::ProxyError::UpstreamDial(format!(
-                            "tunnel re-dial to {target} failed"
-                        ))
-                    })
+                match hint {
+                    Some(h) if srv.own_routes => {
+                        dial_hinted(&srv.t, srv.pacer.as_ref(), srv.subscribe_stop(), &target, h)
+                            .await
+                    }
+                    _ => srv.dial(&target).await,
+                }
+                .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
+                .ok_or_else(|| {
+                    kage_engine::ProxyError::UpstreamDial(format!(
+                        "tunnel re-dial to {target} failed"
+                    ))
+                })
             })
         })
     };
@@ -399,25 +464,53 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     };
     let ended_at = SystemTime::now();
 
-    if let Some(t) = srv.t.upgrade()
-        && let Err(err) = t.record_raw_tcp_stream(
-            RawTcpCapture {
-                host,
-                port: orig_port,
-                started_at: Some(started_at),
-                ended_at: Some(ended_at),
-                c2s_bytes: c2s_cap.total,
-                s2c_bytes: s2c_cap.total,
-                c2s_data: c2s_cap.buf,
-                s2c_data: s2c_cap.buf,
-                truncated: c2s_cap.truncated || s2c_cap.truncated,
-                paced: false,
-            },
-            srv.cfg.preview_bytes,
-        )
-    {
+    let Some(t) = srv.t.upgrade() else {
+        return;
+    };
+    let cap = RawTcpCapture {
+        host,
+        port: orig_port,
+        started_at: Some(started_at),
+        ended_at: Some(ended_at),
+        c2s_bytes: c2s_cap.total,
+        s2c_bytes: s2c_cap.total,
+        c2s_data: c2s_cap.buf,
+        s2c_data: s2c_cap.buf,
+        truncated: c2s_cap.truncated || s2c_cap.truncated,
+        paced: false,
+    };
+    let preview = srv.cfg.preview_bytes;
+    let res = tokio::task::spawn_blocking(move || t.record_raw_tcp_stream(cap, preview)).await;
+    if let Ok(Err(err)) = res {
         error!(target = %target_addr, err = %err, "[traffic/transparent] failed to record raw TCP stream");
     }
+}
+
+/// A front end's re-dial of `target_addr` the way its TLS name routes (`hint`), not its
+/// address: through the hint's upstream proxy or direct, paced like the front end's own dials.
+pub(crate) async fn dial_hinted(
+    t: &Weak<Traffic>,
+    pacer: &dyn Pacer,
+    stop_rx: watch::Receiver<bool>,
+    target_addr: &str,
+    hint: kage_engine::RouteHint,
+) -> Option<BoxConn> {
+    let t = t.upgrade()?;
+    let tls = t.upstream_tls();
+    let proxy = hint.0;
+    let dial_fn = crate::net::routed_dialer(
+        Arc::new(move |_: &str| (proxy.clone(), Arc::clone(&tls))),
+        t.direct_dialer(),
+    );
+    dial_governed(
+        pacer,
+        &dial_fn,
+        DEFAULT_SOCKS5_PACE_TIMEOUT,
+        DEFAULT_SOCKS5_DIAL_TIMEOUT,
+        stop_rx,
+        target_addr,
+    )
+    .await
 }
 
 /// Dials `target_addr` through the egress governor; `None` when the dial failed or `stop_rx`

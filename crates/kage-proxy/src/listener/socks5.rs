@@ -191,6 +191,9 @@ pub(crate) struct Socks5Server {
     pub(crate) hs_sem: Arc<Semaphore>,
     pub(crate) stop_tx: watch::Sender<bool>,
     pub(crate) stopped: AtomicBool,
+    /// Dials go through kage's routes (no `dial_context` was given): a tunnel's TLS name may
+    /// pick another route (`RouteHint`). A caller's own dialer keeps its routing.
+    pub(crate) own_routes: bool,
 }
 
 impl Socks5Server {
@@ -207,16 +210,20 @@ impl Socks5Server {
         self.stopped.load(Ordering::Acquire)
     }
 
-    pub(crate) fn record_capture(&self, rec: RawTcpCapture) {
-        if let Some(t) = self.t.upgrade()
-            && let Err(err) = t.record_raw_tcp_stream(rec.clone(), self.cfg.preview_bytes)
-        {
-            error!(
-                host = %rec.host,
-                port = rec.port,
-                err = %err,
-                "[traffic/socks5] failed to record raw tcp stream"
-            );
+    /// Records a stream off the async workers (the store write is blocking).
+    pub(crate) async fn record_capture(&self, rec: RawTcpCapture) {
+        if let Some(t) = self.t.upgrade() {
+            let (copy, preview) = (rec.clone(), self.cfg.preview_bytes);
+            let res =
+                tokio::task::spawn_blocking(move || t.record_raw_tcp_stream(copy, preview)).await;
+            if let Ok(Err(err)) = res {
+                error!(
+                    host = %rec.host,
+                    port = rec.port,
+                    err = %err,
+                    "[traffic/socks5] failed to record raw tcp stream"
+                );
+            }
         }
         if let Some(cb) = &self.cfg.on_record {
             cb(rec);
@@ -227,6 +234,11 @@ impl Socks5Server {
 impl Traffic {
     /// Binds and starts the opt-in RFC 1928 SOCKS5 listener on this `Traffic` instance.
     pub async fn start_socks5(self: &Arc<Self>, cfg: Socks5Config) -> Result<String> {
+        let mut cfg = cfg;
+        let own_routes = cfg.dial_context.is_none();
+        if own_routes {
+            cfg.dial_context = Some(self.routed_dialer(self.direct_dialer()));
+        }
         let cfg = cfg.with_defaults();
         let bind_addr = normalize_bind_addr(&cfg.addr);
         let listener =
@@ -250,6 +262,7 @@ impl Traffic {
             stopped: AtomicBool::new(false),
             cfg,
             bound_addr,
+            own_routes,
         });
 
         {
@@ -405,13 +418,23 @@ async fn handle_socks5_conn(
     let redial: kage_engine::TunnelDialFn = {
         let srv = Arc::clone(&srv);
         let target_addr = target_addr.clone();
-        Arc::new(move || {
+        Arc::new(move |hint: Option<kage_engine::RouteHint>| {
             let srv = Arc::clone(&srv);
             let target = target_addr.clone();
             Box::pin(async move {
-                dial_socks5_target(&srv, &target)
+                let conn = match hint {
+                    Some(h) if srv.own_routes => crate::listener::transparent::dial_hinted(
+                        &srv.t,
+                        srv.pacer.as_ref(),
+                        srv.subscribe_stop(),
+                        &target,
+                        h,
+                    )
                     .await
-                    .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
+                    .ok_or(SOCKS5_REP_GENERAL_FAILURE),
+                    _ => dial_socks5_target(&srv, &target).await,
+                };
+                conn.map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
                     .map_err(|rep| {
                         kage_engine::ProxyError::UpstreamDial(format!(
                             "tunnel re-dial to {target} failed (SOCKS5 reply {rep:#04x})"
@@ -444,7 +467,8 @@ async fn handle_socks5_conn(
         s2c_data: s2c_cap.buf,
         truncated: c2s_cap.truncated || s2c_cap.truncated,
         paced,
-    });
+    })
+    .await;
 }
 
 /// What the SOCKS5 handshake authenticated.

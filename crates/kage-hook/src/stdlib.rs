@@ -132,48 +132,71 @@ pub(crate) fn register(engine: &mut Engine) {
                 .map_err(|e| format!("json_encode: {e}").into())
         })
         .register_fn("json_decode", |data: Dynamic| -> Fallible<Dynamic> {
-            with_bytes(&data, "json_decode", |b| {
+            let v = with_bytes(&data, "json_decode", |b| {
                 serde_json::from_slice::<Dynamic>(b)
             })?
-            .map_err(|e| format!("json_decode: {e}").into())
+            .map_err(|e| format!("json_decode: {e}"))?;
+            check_shape(&v, "json_decode")?;
+            Ok(v)
         })
-        .register_fn("base64_encode", |data: Dynamic| {
-            with_bytes(&data, "base64_encode", |b| STANDARD.encode(b))
+        .register_fn("base64_encode", |data: Dynamic| -> Fallible<String> {
+            with_bytes(&data, "base64_encode", |b| {
+                if b.len().div_ceil(3).saturating_mul(4) > MAX_DATA_BYTES {
+                    return Err(crate::codec::too_large());
+                }
+                Ok(STANDARD.encode(b))
+            })?
         })
         .register_fn("base64_decode", |data: Dynamic| -> Fallible<Blob> {
             with_bytes(&data, "base64_decode", |b| {
                 base64_decode_with(&BASE64_STD_LENIENT, b, "base64_decode")
             })?
         })
-        .register_fn("base64url_encode", |data: Dynamic| {
-            with_bytes(&data, "base64url_encode", |b| BASE64_URL.encode(b))
+        .register_fn("base64url_encode", |data: Dynamic| -> Fallible<String> {
+            with_bytes(&data, "base64url_encode", |b| {
+                if b.len().div_ceil(3).saturating_mul(4) > MAX_DATA_BYTES {
+                    return Err(crate::codec::too_large());
+                }
+                Ok(BASE64_URL.encode(b))
+            })?
         })
         .register_fn("base64url_decode", |data: Dynamic| -> Fallible<Blob> {
             with_bytes(&data, "base64url_decode", |b| {
                 base64_decode_with(&BASE64_URL, b, "base64url_decode")
             })?
         })
-        .register_fn("hex_encode", |data: Dynamic| {
-            with_bytes(&data, "hex_encode", |b| hex::encode(b))
+        .register_fn("hex_encode", |data: Dynamic| -> Fallible<String> {
+            with_bytes(&data, "hex_encode", |b| {
+                if b.len().saturating_mul(2) > MAX_DATA_BYTES {
+                    return Err(crate::codec::too_large());
+                }
+                Ok(hex::encode(b))
+            })?
         })
         .register_fn("hex_decode", |data: Dynamic| -> Fallible<Blob> {
             with_bytes(&data, "hex_decode", |b| {
                 crate::codec::hex_decode_lenient(b, "hex_decode")
             })?
         })
-        .register_fn("url_encode", |data: Dynamic| {
+        .register_fn("url_encode", |data: Dynamic| -> Fallible<String> {
             with_bytes(&data, "url_encode", |b| {
-                form_urlencoded::byte_serialize(b).collect::<String>()
-            })
+                let mut out = String::with_capacity(b.len().min(MAX_DATA_BYTES));
+                for piece in form_urlencoded::byte_serialize(b) {
+                    if !push_str_bounded(&mut out, piece, MAX_DATA_BYTES) {
+                        return Err(crate::codec::too_large());
+                    }
+                }
+                Ok(out)
+            })?
         })
         .register_fn("url_decode", |data: Dynamic| -> Fallible<String> {
             let out = with_bytes(&data, "url_decode", |b| {
                 crate::codec::percent_decode(b, true, "url_decode")
             })??;
-            Ok(String::from_utf8_lossy(&out).into_owned())
+            crate::codec::capped(String::from_utf8_lossy(&out).into_owned())
         })
-        .register_fn("query_parse", |data: Dynamic| {
-            with_bytes(&data, "query_parse", query_parse)
+        .register_fn("query_parse", |data: Dynamic| -> Fallible<Map> {
+            with_bytes(&data, "query_parse", query_parse)?
         })
         .register_fn("query_encode", query_encode)
         .register_fn("sha256", |data: Dynamic| {
@@ -189,6 +212,8 @@ pub(crate) fn register(engine: &mut Engine) {
             hmac_dyn::<Hmac<Sha256>>(&key, &data, "hmac_sha256_hex").map(hex::encode)
         });
     crate::crypto::register(engine);
+    crate::pubkey::register(engine);
+    crate::protobuf::register(engine);
     crate::codec::register(engine);
     crate::compress::register(engine);
     crate::bake::register(engine);
@@ -420,18 +445,73 @@ pub(crate) fn base64_decode_with(
 }
 
 /// Parses a query string into a map of name to the array of its values, in order.
-fn query_parse(query: &[u8]) -> Map {
+fn query_parse(query: &[u8]) -> Fallible<Map> {
     let mut pairs: BTreeMap<String, Array> = BTreeMap::new();
     for (name, value) in form_urlencoded::parse(query) {
+        let name = name.into_owned();
+        if !pairs.contains_key(&name) && pairs.len() >= MAX_MAP_ENTRIES {
+            return Err(format!("query_parse: more than {MAX_MAP_ENTRIES} names").into());
+        }
         pairs
-            .entry(name.into_owned())
+            .entry(name)
             .or_default()
             .push(value.into_owned().into());
     }
-    pairs
+    Ok(pairs
         .into_iter()
         .map(|(name, values)| (name.into(), Dynamic::from_array(values)))
-        .collect()
+        .collect())
+}
+
+/// Entries of a script map (the engine's `set_max_map_size`, which native results bypass).
+pub(crate) const MAX_MAP_ENTRIES: usize = 1_000;
+
+/// Fails when `v` holds a map over [`MAX_MAP_ENTRIES`] or, strings, BLOBs and entries
+/// counted, more than `MAX_DATA_BYTES` (a native result bypasses the engine's own limits).
+pub(crate) fn check_shape(v: &Dynamic, func: &str) -> Fallible<()> {
+    shape_bytes(v, func).map(|_| ())
+}
+
+/// The bytes `v` holds as [`check_shape`] counts them; fails past its bounds.
+pub(crate) fn shape_bytes(v: &Dynamic, func: &str) -> Fallible<usize> {
+    fn spend(budget: &mut usize, n: usize, func: &str) -> Fallible<()> {
+        *budget = budget
+            .checked_sub(n)
+            .ok_or_else(|| format!("{func}: value exceeds {MAX_DATA_BYTES} bytes"))?;
+        Ok(())
+    }
+    fn walk(v: &Dynamic, budget: &mut usize, func: &str) -> Fallible<()> {
+        if let Some(s) = v.read_lock::<ImmutableString>() {
+            return spend(budget, s.len(), func);
+        }
+        if let Some(b) = v.read_lock::<Blob>() {
+            return spend(budget, b.len(), func);
+        }
+        if let Some(a) = v.read_lock::<Array>() {
+            spend(budget, a.len(), func)?;
+            for x in a.iter() {
+                walk(x, budget, func)?;
+            }
+            return Ok(());
+        }
+        if let Some(m) = v.read_lock::<Map>() {
+            if m.len() > MAX_MAP_ENTRIES {
+                return Err(
+                    format!("{func}: a map holds more than {MAX_MAP_ENTRIES} entries").into(),
+                );
+            }
+            spend(budget, m.len(), func)?;
+            for (k, x) in m.iter() {
+                spend(budget, k.len(), func)?;
+                walk(x, budget, func)?;
+            }
+            return Ok(());
+        }
+        spend(budget, 8, func)
+    }
+    let mut budget = MAX_DATA_BYTES;
+    walk(v, &mut budget, func)?;
+    Ok(MAX_DATA_BYTES - budget)
 }
 
 /// Encodes a map as a query string, names sorted. An array value repeats the name once per

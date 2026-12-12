@@ -17,6 +17,7 @@ pub use agent::{
     BlobLocation, BodyRead, BodySide, ExchangeParts, IssueQuery, IssueRow, ListPage, NewHost,
     NewIssue, ScopeAuditRow, StoredEvent, severity_rank,
 };
+pub use agent::{MAX_DECODED_TOTAL, clamp_range};
 pub(crate) use perms::{
     create_dir_0700, enforce_mode_0600, enforce_mode_0700, tighten_blob_perms, write_file_0600,
 };
@@ -111,6 +112,11 @@ pub struct Traffic {
     pub(crate) snaps: Arc<SnapTable>,
     pub(crate) socks: Mutex<Option<Arc<Socks5Server>>>,
     pub(crate) transparent: Mutex<Option<Arc<TransparentServer>>>,
+    pub(crate) tcp_reverse: Mutex<Vec<Arc<crate::listener::tcp_reverse::TcpReverseServer>>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) tun: Mutex<Option<Arc<crate::listener::tun::TunServer>>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) local: crate::listener::local::LocalServers,
     pub(crate) quic_reverse: Mutex<Option<Arc<crate::listener::quic_reverse::QuicReverseServer>>>,
     pub(crate) transparent_udp:
         Mutex<Option<Arc<crate::listener::transparent_udp::TransparentUdpServer>>>,
@@ -253,6 +259,11 @@ impl Traffic {
             snaps: Arc::clone(&snaps),
             socks: Mutex::new(None),
             transparent: Mutex::new(None),
+            tcp_reverse: Mutex::new(Vec::new()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tun: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            local: Mutex::new(HashMap::new()),
             quic_reverse: Mutex::new(None),
             transparent_udp: Mutex::new(None),
             wireguard: Mutex::new(None),
@@ -275,12 +286,20 @@ impl Traffic {
             let Some(t) = t_up.upgrade() else {
                 return Ok(None);
             };
-            let target = if info.url.scheme().is_some() {
-                info.url.to_string()
-            } else {
-                info.host.clone()
-            };
-            Ok(t.upstream_for(&target))
+            if info.url.scheme().is_some() {
+                let target = info.url.to_string();
+                return Ok(t.upstream_for(&target));
+            }
+            // A tunnel to an IP matched by its TLS SNI carries SNI in `host` and dialed IP in
+            // `url`: prefer an explicit route on SNI, then an explicit route on the dialed IP
+            // (e.g. CIDR), then the global upstream.
+            let dialed = info
+                .url
+                .authority()
+                .map(|a| a.as_str())
+                .filter(|a| !a.eq_ignore_ascii_case(&info.host));
+            let targets: Vec<&str> = std::iter::once(info.host.as_str()).chain(dialed).collect();
+            Ok(t.upstream_for_any(&targets))
         }));
 
         let t_int = Arc::downgrade(&traffic);
@@ -288,11 +307,22 @@ impl Traffic {
             let Some(t) = t_int.upgrade() else {
                 return true;
             };
-            !t.tunneling(&host_only(&info.host))
+            // A tunnel to an IP matched by its TLS name carries the dialed address in `url`:
+            // rules on either name apply (passthrough of either wins).
+            let dialed = info
+                .url
+                .authority()
+                .map(|a| a.as_str())
+                .filter(|a| !a.eq_ignore_ascii_case(&info.host));
+            let targets: Vec<&str> = std::iter::once(info.host.as_str()).chain(dialed).collect();
+            // An IP tunnel's name and address together (see `note_client_tls_failure`).
+            let pair = dialed.map(|d| format!("{}|{}", host_only(d), host_only(&info.host)));
+            !targets.iter().any(|x| t.tunneling(&host_only(x)))
+                && !pair.is_some_and(|p| t.tunneling(&p))
                 && t.net
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
-                    .mitm_allowed(&info.host)
+                    .mitm_allowed_any(&targets)
         }));
 
         proxy.add_addon(Arc::new(Sink::new(Arc::downgrade(&traffic), pacer, tags)));
@@ -438,6 +468,22 @@ impl Traffic {
         {
             tsrv.close();
         }
+        for srv in self
+            .tcp_reverse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            srv.close();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(tun) = self.tun.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            tun.close();
+        }
+        #[cfg(target_os = "linux")]
+        for (_, srv) in self.local.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+            srv.close();
+        }
         if let Some(q) = self
             .quic_reverse
             .lock()
@@ -522,7 +568,12 @@ impl Traffic {
     /// connection is lost; the next CONNECT to the host is tunneled.
     pub(crate) fn note_client_tls_failure(&self, authority: &str, err: &std::io::Error) {
         use std::io::ErrorKind;
-        let host = host_only(authority);
+        // `ip|name`: an IP tunnel matched by its hello's name, pinned as a pair.
+        let host = if authority.contains('|') {
+            authority.to_ascii_lowercase()
+        } else {
+            host_only(authority)
+        };
         if host.is_empty() || self.tunneling(&host) {
             return;
         }
@@ -581,8 +632,16 @@ impl Traffic {
         err: &dyn fmt::Display,
         msg: &'static str,
     ) {
-        let until = Instant::now() + ttl;
+        let now = Instant::now();
+        let until = now + ttl;
         let mut guard = self.pass.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(&host) && guard.len() >= PASS_WARNED_CAP {
+            guard.retain(|_, u| *u > now);
+            if guard.len() >= PASS_WARNED_CAP {
+                debug!(host = %host, "[traffic] passthrough table full, not adding");
+                return;
+            }
+        }
         if !guard.contains_key(&host) {
             guard.insert(host.clone(), until);
             // A host that keeps failing re-enters passthrough every TTL: warn only the first time.

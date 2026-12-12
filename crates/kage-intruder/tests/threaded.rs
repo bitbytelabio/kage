@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kage_intruder::{
-    CancellationToken, CheckRequest, Error, Limits, LogSink, OpenFile, Resolve, RunConfig,
-    RunOutcome, RunPersona, run,
+    CancellationToken, CheckRequest, Error, Limits, LogSink, OnResponse, OpenFile, Resolve,
+    RunConfig, RunOutcome, RunPersona, run,
 };
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -522,10 +522,10 @@ async fn check_request_vets_each_queued_request() {
     let srv = serve(Opts::default()).await;
     let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let s = Arc::clone(&seen);
-    let check: CheckRequest = Arc::new(move |host, req| {
+    let check: CheckRequest = Arc::new(move |ep, req| {
         let method = String::from_utf8_lossy(req.split(|b| *b == b' ').next().unwrap_or_default())
             .into_owned();
-        s.lock().unwrap().push((host.to_owned(), method.clone()));
+        s.lock().unwrap().push((ep.host.clone(), method.clone()));
         if method == "POST" {
             Err("mutation lease required".to_owned())
         } else {
@@ -555,6 +555,65 @@ async fn check_request_vets_each_queued_request() {
             ("127.0.0.1".to_owned(), "POST".to_owned())
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_goes_through_upstream() {
+    // A CONNECT proxy that then answers the request itself.
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let proxy = ln.local_addr().expect("addr");
+    let seen = Arc::new(Mutex::new(String::new()));
+    let seen2 = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let (mut s, _) = ln.accept().await.expect("accept");
+        let mut got = Vec::new();
+        let mut buf = [0u8; 2048];
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut buf).await.expect("read");
+            if n == 0 {
+                return;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        *seen2.lock().unwrap() = String::from_utf8_lossy(&got)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await
+            .expect("established");
+        let mut req = Vec::new();
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut buf).await.expect("read");
+            if n == 0 {
+                return;
+            }
+            req.extend_from_slice(&buf[..n]);
+        }
+        let _ = s
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await;
+    });
+    let script = r#"
+        fn queue_requests(target, wordlists) {
+            let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 1 });
+            engine.queue(target.req, "x");
+        }
+        fn handle_response(req, interesting) { table.add(req); }
+    "#;
+    let route = url::Url::parse(&format!("http://{proxy}")).expect("url");
+    let base = RunConfig {
+        upstream: Some(Arc::new(move |_: &str| Some(route.clone()))),
+        ..RunConfig::default()
+    };
+    let out = run_with(script, "http://target.test:8080".to_owned(), base)
+        .await
+        .unwrap();
+    assert_eq!(out.script_error, None);
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.rows[0].status, 200, "{:?}", out.rows[0]);
+    assert_eq!(*seen.lock().unwrap(), "CONNECT target.test:8080 HTTP/1.1");
 }
 
 fn with_extra_wordlist(name: &str, text: &str) -> RunConfig {
@@ -686,6 +745,72 @@ async fn limits_cap_rhai_operations() {
     .unwrap();
     let err = out.script_error.expect("operation limit exceeded");
     assert!(err.contains("Too many operations"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_stop_a_run_past_its_time_limit() {
+    let srv = serve(Opts::default()).await;
+    let script = r#"
+        fn queue_requests(target, wordlists) { sleep(100000000); }
+        fn handle_response(req, interesting) {}
+    "#;
+    let limits = Limits {
+        max_duration: Some(Duration::from_millis(300)),
+        ..Limits::default()
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_with(script, srv.endpoint("http"), with_limits(limits)),
+    )
+    .await
+    .expect("the time limit ends the run")
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn script_resources_are_bounded() {
+    let srv = serve(Opts::default()).await;
+    let file = std::env::temp_dir().join(format!("kage-lines-{}.txt", std::process::id()));
+    std::fs::write(&file, "a\nb\n").unwrap();
+    let path = file.display().to_string().replace('\\', "/");
+    let run_body = |body: String| {
+        let script = format!(
+            "fn queue_requests(target, wordlists) {{ {body} }}
+             fn handle_response(req, interesting) {{}}"
+        );
+        let endpoint = srv.endpoint("http");
+        async move {
+            run_with(&script, endpoint, RunConfig::default())
+                .await
+                .unwrap()
+        }
+    };
+    // Open files are capped; closed ones free their slot.
+    let out = run_body(format!(
+        "let open = []; for i in 0..17 {{ open.push(read_lines(\"{path}\")); }}"
+    ))
+    .await;
+    let err = out.script_error.expect("the 17th file is refused");
+    assert!(err.contains("files already open"), "{err}");
+    let out = run_body(format!(
+        "for i in 0..40 {{ for l in read_lines(\"{path}\") {{}} }}"
+    ))
+    .await;
+    assert_eq!(out.script_error, None);
+    // bruteforce.generate stays within the array size.
+    let out = run_body("wordlists.bruteforce.generate(0, 1048576);".to_owned()).await;
+    assert!(out.script_error.is_some_and(|e| e.contains("at most")));
+    // set_state refuses a value over the data size.
+    let out = run_body(
+        "let e = request_engine(#{ endpoint: target.endpoint });
+         let s = \"a\"; for i in 0..16 { s += s; }
+         let a = []; for i in 0..32 { a.push(s); }
+         e.set_state(\"k\", a);"
+            .to_owned(),
+    )
+    .await;
+    assert!(out.script_error.is_some(), "a 2 MiB state value is refused");
+    let _ = std::fs::remove_file(&file);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -991,4 +1116,39 @@ async fn unopened_gate_and_pipeline_gate_and_large_learn_bucket_are_safe() {
     .unwrap();
     assert_eq!(out.script_error, None);
     assert_eq!(out.rows.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_response_sees_every_completion() {
+    let srv = serve(Opts {
+        odd_404: true,
+        ..Opts::default()
+    })
+    .await;
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let s2 = Arc::clone(&seen);
+    let hook: OnResponse = Arc::new(move |host: &str, head: &[u8]| {
+        let line = String::from_utf8_lossy(head)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        s2.lock().unwrap().push((host.to_owned(), line));
+    });
+    let out = run_with(
+        include_str!("../scripts/numbers.rhai"),
+        srv.endpoint("http"),
+        RunConfig {
+            on_response: Some(hook),
+            ..RunConfig::default()
+        },
+    )
+    .await
+    .expect("run");
+    assert_eq!(out.rows.len(), 10);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 10, "one observation per response: {seen:?}");
+    assert!(seen.iter().all(|(h, _)| h == "127.0.0.1"), "{seen:?}");
+    let not_found = seen.iter().filter(|(_, l)| l.contains(" 404")).count();
+    assert_eq!(not_found, 5, "{seen:?}");
 }

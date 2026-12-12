@@ -6,9 +6,7 @@
 //! other UDP is relayed, and DNS sent to [`WIREGUARD_TUNNEL_ADDR`] is forwarded to the
 //! upstream resolver. Every flow carries its peer's name as the exchange tag.
 
-mod flows;
 mod keys;
-mod onboard;
 mod tunnel;
 
 use std::collections::HashMap;
@@ -179,6 +177,11 @@ impl Traffic {
             }
             .into());
         }
+        let mut cfg = cfg;
+        let own_routes = cfg.dial_context.is_none();
+        if own_routes {
+            cfg.dial_context = Some(self.routed_dialer(self.direct_dialer()));
+        }
         let cfg = cfg.with_defaults();
         let bind_err = |source| WireGuardError::Bind {
             addr: cfg.addr.clone(),
@@ -215,7 +218,7 @@ impl Traffic {
             }
             .into());
         }
-        let srv = WireGuardServer::spawn(self, cfg, sock, bound, secret)?;
+        let srv = WireGuardServer::spawn(self, cfg, sock, bound, secret, own_routes)?;
         srv.set_peers(&file.peers);
         *slot = Some(srv);
         Ok(bound.to_string())
@@ -290,7 +293,7 @@ impl Traffic {
                 name: name.to_owned(),
                 private_key: keys::encode_secret(&keys::gen_secret()?),
                 address,
-                created_at: chrono::Utc::now().timestamp(),
+                created_at: jiff::Timestamp::now().as_second(),
             };
             let view = peer_view(&peer);
             file.peers.push(peer);

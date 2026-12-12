@@ -2,8 +2,11 @@
 //! archive format), issues, scope rules and account metadata; secret material only with
 //! `include_secrets`, age-encrypted to a passphrase.
 
-use std::io::{Read as _, Write as _};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 
 use kage_proxy::{IssueQuery, NewIssue};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
@@ -19,6 +22,8 @@ const PACK_VERSION: i64 = 1;
 /// Largest uncompressed entry and total a pack may unpack to (zip bombs).
 const MAX_ENTRY: u64 = 512 << 20;
 const MAX_TOTAL: u64 = 4 << 30;
+/// Largest pack `pack.export inline` returns and `pack.import data` takes.
+const MAX_INLINE_PACK: u64 = 16 << 20;
 
 fn io(e: impl std::fmt::Display) -> CallError {
     CallError::runtime(format!("pack: {e}"))
@@ -36,17 +41,19 @@ fn project_name(d: &Daemon) -> String {
 }
 
 fn temp_dir(d: &Daemon, what: &str) -> Result<PathBuf, CallError> {
-    let dir = d
-        .paths
-        .dir
-        .join("tmp")
-        .join(format!("{what}-{}", crate::util::now_millis()));
+    let mut nonce = [0u8; 8];
+    let _ = getrandom::fill(&mut nonce);
+    let dir = d.paths.dir.join("tmp").join(format!(
+        "{what}-{}-{}",
+        crate::util::now_millis(),
+        hex::encode(nonce)
+    ));
     std::fs::create_dir_all(&dir).map_err(io)?;
     Ok(dir)
 }
 
-fn zip_dir(
-    z: &mut zip::ZipWriter<std::fs::File>,
+fn zip_dir<W: Write + Seek>(
+    z: &mut zip::ZipWriter<W>,
     base: &Path,
     prefix: &str,
 ) -> Result<(), CallError> {
@@ -73,7 +80,11 @@ fn zip_dir(
     Ok(())
 }
 
-fn put(z: &mut zip::ZipWriter<std::fs::File>, name: &str, data: &[u8]) -> Result<(), CallError> {
+fn put<W: Write + Seek>(
+    z: &mut zip::ZipWriter<W>,
+    name: &str,
+    data: &[u8],
+) -> Result<(), CallError> {
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o600);
@@ -81,8 +92,41 @@ fn put(z: &mut zip::ZipWriter<std::fs::File>, name: &str, data: &[u8]) -> Result
     z.write_all(data).map_err(io)
 }
 
+/// Writes a pack's entries: the manifest, the exported traffic under `tmp`, then `entries`.
+fn fill<W: Write + Seek>(
+    z: &mut zip::ZipWriter<W>,
+    manifest: &Value,
+    tmp: &Path,
+    entries: &[(&str, Vec<u8>)],
+) -> Result<(), CallError> {
+    put(
+        z,
+        "manifest.json",
+        serde_json::to_string_pretty(manifest)
+            .map_err(io)?
+            .as_bytes(),
+    )?;
+    for dir in ["traffic", "traffic-ids"] {
+        if tmp.join(dir).is_dir() {
+            zip_dir(z, &tmp.join(dir), dir)?;
+        }
+    }
+    for (name, data) in entries {
+        put(z, name, data)?;
+    }
+    Ok(())
+}
+
 fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
-    let out = PathBuf::from(a.req_str("out")?);
+    let out = match (a.str("out"), a.bool("inline")?) {
+        (Some(o), false) => Some(o),
+        (None, true) => None,
+        _ => {
+            return Err(CallError::usage(
+                "pack.export needs out PATH or inline=true",
+            ));
+        }
+    };
     let d = &cx.d;
     let hosts = a.strings("hosts");
     let mut ids: Vec<String> = a.strings("exchanges");
@@ -170,52 +214,49 @@ fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
             "scope": scope.is_some(),
             "secrets": secrets,
         });
-        if let Some(p) = out.parent() {
-            std::fs::create_dir_all(p).map_err(io)?;
-        }
-        let f = std::fs::File::create(&out)
-            .map_err(|e| CallError::usage(format!("{}: {e}", out.display())))?;
-        let mut z = zip::ZipWriter::new(f);
-        put(
-            &mut z,
-            "manifest.json",
-            serde_json::to_string_pretty(&manifest)
-                .map_err(io)?
-                .as_bytes(),
-        )?;
-        for dir in ["traffic", "traffic-ids"] {
-            if tmp.join(dir).is_dir() {
-                zip_dir(&mut z, &tmp.join(dir), dir)?;
-            }
-        }
+        let mut entries: Vec<(&str, Vec<u8>)> = Vec::new();
         if !issues.is_empty() {
-            put(
-                &mut z,
-                "issues.json",
-                &serde_json::to_vec(&issues).map_err(io)?,
-            )?;
+            entries.push(("issues.json", serde_json::to_vec(&issues).map_err(io)?));
         }
         if let Some(s) = &scope {
-            put(&mut z, "scope.json", &serde_json::to_vec(s).map_err(io)?)?;
+            entries.push(("scope.json", serde_json::to_vec(s).map_err(io)?));
         }
         if !metas.is_empty() {
-            put(
-                &mut z,
-                "accounts.json",
-                &serde_json::to_vec(&metas).map_err(io)?,
-            )?;
+            entries.push(("accounts.json", serde_json::to_vec(&metas).map_err(io)?));
         }
         if secrets {
             let plain = serde_json::to_vec(&secret_parts).map_err(io)?;
             let sealed = seal_passphrase(passphrase.as_deref().unwrap_or_default(), &plain)
                 .map_err(super::vault::vault_err)?;
-            put(&mut z, "secrets.age", &sealed)?;
+            entries.push(("secrets.age", sealed));
+        }
+        let res = match &out {
+            Some(o) => {
+                let (path, f) = crate::confine::open_confined(d, o, "out", true)?;
+                let mut z = zip::ZipWriter::new(f);
+                fill(&mut z, &manifest, &tmp, &entries)?;
+                z.finish().map_err(io)?;
+                json!({"pack": path.display().to_string(), "manifest": manifest})
+            }
+            None => {
+                let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+                fill(&mut z, &manifest, &tmp, &entries)?;
+                let buf = z.finish().map_err(io)?.into_inner();
+                if buf.len() as u64 > MAX_INLINE_PACK {
+                    return Err(CallError::usage(format!(
+                        "pack is {} bytes, more than the {MAX_INLINE_PACK} inline limit; use out",
+                        buf.len()
+                    )));
+                }
+                json!({"pack": null, "data": STANDARD.encode(buf), "manifest": manifest})
+            }
+        };
+        if secrets {
             let _ = d
                 .vault
                 .audit(&cx.s.id, "pack-export-secrets", &accounts.join(","), true);
         }
-        z.finish().map_err(io)?;
-        Ok(json!({"pack": out, "manifest": manifest}))
+        Ok(res)
     })();
     let _ = std::fs::remove_dir_all(&tmp);
     result
@@ -236,8 +277,8 @@ fn read_capped(f: &mut impl std::io::Read, declared: u64) -> Result<Vec<u8>, Cal
     Ok(b)
 }
 
-fn read_entry(
-    z: &mut zip::ZipArchive<std::fs::File>,
+fn read_entry<R: Read + Seek>(
+    z: &mut zip::ZipArchive<R>,
     name: &str,
 ) -> Result<Option<Vec<u8>>, CallError> {
     match z.by_name(name) {
@@ -250,10 +291,9 @@ fn read_entry(
     }
 }
 
-fn open_pack(path: &str) -> Result<(zip::ZipArchive<std::fs::File>, Value), CallError> {
-    let f = std::fs::File::open(path).map_err(|e| CallError::usage(format!("{path}: {e}")))?;
-    let mut z = zip::ZipArchive::new(f)
-        .map_err(|e| CallError::usage(format!("{path} is not a .kpack: {e}")))?;
+fn open_pack<R: Read + Seek>(src: R) -> Result<(zip::ZipArchive<R>, Value), CallError> {
+    let mut z =
+        zip::ZipArchive::new(src).map_err(|e| CallError::usage(format!("not a .kpack: {e}")))?;
     let m: Value = serde_json::from_slice(
         &read_entry(&mut z, "manifest.json")?
             .ok_or_else(|| CallError::usage("no manifest.json in the pack"))?,
@@ -269,8 +309,31 @@ fn open_pack(path: &str) -> Result<(zip::ZipArchive<std::fs::File>, Value), Call
 }
 
 fn import(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
-    let path = a.req_str("file")?;
-    let (mut z, m) = open_pack(&path)?;
+    match (a.str("file"), a.str("data")) {
+        (Some(f), None) => {
+            let (z, m) = open_pack(crate::confine::open_confined(&cx.d, &f, "file", false)?.1)?;
+            import_from(cx, a, z, m)
+        }
+        (None, Some(b)) => {
+            if b.len() as u64 > MAX_INLINE_PACK / 3 * 4 + 4 {
+                return Err(CallError::usage("data: more than the inline pack limit"));
+            }
+            let raw = STANDARD
+                .decode(b.trim())
+                .map_err(|_| CallError::usage("data: not base64"))?;
+            let (z, m) = open_pack(Cursor::new(raw))?;
+            import_from(cx, a, z, m)
+        }
+        _ => Err(CallError::usage("pack.import needs file PATH or data")),
+    }
+}
+
+fn import_from<R: Read + Seek>(
+    cx: &Cx,
+    a: &Args<'_>,
+    mut z: zip::ZipArchive<R>,
+    m: Value,
+) -> Result<Value, CallError> {
     let d = &cx.d;
     // The pack id is part of the source: only the same pack may add secrets later.
     let source = format!(
@@ -297,6 +360,11 @@ fn import(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         let mut total = 0u64;
         for i in 0..z.len() {
             let mut f = z.by_index(i).map_err(io)?;
+            // Directory entries (archives made by `zip -r`): the files under them make the
+            // directories.
+            if f.is_dir() {
+                continue;
+            }
             let Some(rel) = f.enclosed_name() else {
                 continue;
             };
@@ -421,9 +489,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("pack.export", Effect::Mutates)
             .doc("Writes a .kpack: exchanges (by host and/or id), issues, scope rules and account metadata. Secret material (passwords, seeds, passkey keys, recovery codes) only with include_secrets, age-encrypted to `passphrase` (use @file or @- to keep it off the command line).")
-            .arg("out", "path", "the .kpack file to write")
+            .opt_arg("out", "path", "the .kpack file to write (inside the project)")
             .returns("map")
             .opts(&[
+                ("inline", "bool", "return the pack as base64 `data` instead of writing a file (≤ 16 MiB)"),
                 ("hosts", "array", "exchanges of these hosts"),
                 ("exchanges", "array", "exchange ids"),
                 ("issues", "bool", "all issues (of `hosts` when given)"),
@@ -439,20 +508,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("pack.import", Effect::Mutates)
             .doc("Imports a .kpack: missing exchanges, new issues, accounts that do not exist yet (never overwritten; source pack:<project>), scope rules with `scope`, and secrets with the pack's `passphrase`.")
-            .arg("file", "path", ".kpack file")
+            .opt_arg("file", "path", ".kpack file (inside the project)")
             .returns("map")
-            .opts(&[("passphrase", "string", "passphrase of the secrets"), ("scope", "bool", "merge the pack's scope rules")]),
+            .opts(&[("data", "string", "the pack as base64 (pack.export inline)"), ("passphrase", "string", "passphrase of the secrets"), ("scope", "bool", "merge the pack's scope rules")]),
         |cx: Cx, v| blocking(cx, move |cx| import(&cx, &Args::new("pack.import", &v))),
     );
     r.register(
         FnDesc::new("pack.show", Effect::Reads)
             .doc("A .kpack's manifest and entries, without importing.")
-            .arg("file", "path", ".kpack file")
+            .arg("file", "path", ".kpack file (inside the project)")
             .returns("map"),
         |cx: Cx, v| {
-            blocking(cx, move |_cx| {
+            blocking(cx, move |cx| {
                 let a = Args::new("pack.show", &v);
-                let (z, m) = open_pack(&a.req_str("file")?)?;
+                let (z, m) = open_pack(
+                    crate::confine::open_confined(&cx.d, &a.req_str("file")?, "file", false)?.1,
+                )?;
                 let entries: Vec<String> = z
                     .file_names()
                     .filter_map(Result::ok)

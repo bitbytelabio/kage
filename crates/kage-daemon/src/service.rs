@@ -16,7 +16,7 @@ use kage_rpc::{MAX_CHUNK, RpcError, exit};
 use kage_script::engine::{
     DEFAULT_MAX_OPS, DEFAULT_TIMEOUT, ExecOptions, MAX_OPS_CEILING, TIMEOUT_CEILING,
 };
-use kage_script::{Args, CallError, Effect};
+use kage_script::{CallError, Effect};
 use kage_view::{Handle, Kind};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -65,14 +65,43 @@ fn kage_error(e: CallError) -> KageError {
 }
 
 /// Stores a large exec result and returns its stand-in.
-fn spill(d: &Daemon, v: &Value) -> Value {
+fn spill(d: &Daemon, owner_session: &str, v: &Value) -> Value {
     let text = serde_json::to_string_pretty(v).unwrap_or_default();
     if text.len() <= MAX_EXEC_RESULT {
         return v.clone();
     }
-    let n = (now() * 1000) + d.out_seq.fetch_add(1, Ordering::Relaxed) % 1000;
     let dir = d.paths.dir.join("out");
     let _ = kage_rpc::paths::create_dir_0700(&dir);
+    // The owner, then its ancestors at spill time: a parent keeps access after the child
+    // closes. Claimed with create_new, so two spills never share an id.
+    let mut owners = vec![owner_session.to_owned()];
+    owners.extend(d.sessions.ancestors(owner_session));
+    let mut claimed = None;
+    for _ in 0..16 {
+        let seq = d.out_seq.fetch_add(1, Ordering::Relaxed).rem_euclid(1000);
+        let salt = i64::try_from(getrandom::u64().unwrap_or(0) % 1000).unwrap_or(0);
+        let n = now()
+            .saturating_mul(1_000_000)
+            .saturating_add(seq * 1000)
+            .saturating_add(salt);
+        let created = {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(format!("{n}.owner")))
+                .and_then(|mut f| f.write_all(owners.join("\n").as_bytes()))
+        };
+        if created.is_ok() {
+            claimed = Some(n);
+            break;
+        }
+    }
+    let Some(n) = claimed else {
+        return json!({"truncated": true, "bytes": text.len(), "preview": text.chars().take(2048).collect::<String>(), "hint": "the result could not be stored; narrow the script's output"});
+    };
     let _ = kage_rpc::paths::write_atomic_0600(&dir.join(format!("{n}.json")), text.as_bytes());
     let preview: String = text.chars().take(2048).collect();
     json!({
@@ -145,6 +174,14 @@ impl Kage for Service {
             })
             .map_err(|e| RpcError::new("usage", e, exit::USAGE).to_status())?;
         if created {
+            // A failed record leaves a missing row, which budget_spend refuses.
+            if let Err(e) = crate::fns::http::budget_record(&self.d, &s) {
+                tracing::warn!(
+                    "[kaged] session {} budget not recorded: {}",
+                    s.handle(),
+                    e.message
+                );
+            }
             self.d.events.emit(
                 "session",
                 &s.id,
@@ -186,24 +223,10 @@ impl Kage for Service {
     }
 
     async fn call(&self, r: Request<CallReq>) -> Result<Response<CallResp>, Status> {
-        /// Functions whose purpose is to return vault plaintext (audited where they run).
-        const REVEALS: &[&str] = &[
-            "account.reveal",
-            "vault.reveal",
-            "passkey.export",
-            "pack.export",
-        ];
         let r = r.into_inner();
         let s = self.d.session_for(&r.session).map_err(|e| e.to_status())?;
         self.d.sessions.touch(&s);
         let (desc, _) = self.d.registry().handler(&r.r#fn).map_err(call_status)?;
-        if s.ro && desc.effect != Effect::Reads {
-            return Err(call_status(CallError::new(
-                "read_only",
-                format!("{} {} in a read-only session", r.r#fn, desc.effect.as_str()),
-                exit::DAEMON,
-            )));
-        }
         let args: Value = if r.args_json.trim().is_empty() {
             json!({})
         } else {
@@ -216,11 +239,15 @@ impl Kage for Service {
                 "arguments must be a JSON object",
             )));
         }
-        // `flag` fails closed: any spelling a handler might read as true counts as a reveal.
-        let reveals = {
-            let a = Args::new(&r.r#fn, &args);
-            REVEALS.contains(&r.r#fn.as_str()) || a.flag("reveal") || a.flag("include_secrets")
-        };
+        let effect = desc.effect_of(&args);
+        let reveals = crate::fns::is_reveal(&r.r#fn, &args);
+        if s.ro && effect != Effect::Reads {
+            return Err(call_status(CallError::new(
+                "read_only",
+                format!("{} {} in a read-only session", r.r#fn, effect.as_str()),
+                exit::DAEMON,
+            )));
+        }
         // Secrets leave a linked (read-only) project only in an encrypted pack made there.
         if s.ro && reveals {
             return Err(call_status(CallError::new(
@@ -232,12 +259,27 @@ impl Kage for Service {
                 exit::DAEMON,
             )));
         }
+        if reveals && s.reveal_never() {
+            return Err(call_status(
+                CallError::new(
+                    "reveal_denied",
+                    format!(
+                        "{} reveals vault values: this session set vault.reveal=never",
+                        r.r#fn
+                    ),
+                    exit::DAEMON,
+                )
+                .with_hint(
+                    "clear it with `kage session set vault.reveal=` to allow audited per-call reveals",
+                ),
+            ));
+        }
         // Idempotent retries: the first result of (session, key, fn) answers a repeat with the
         // same arguments; a repeat while the first is still running is told to wait (exit 5).
         // Revealing calls are never cached: the stored result would hold plaintext secrets and
         // a replay would skip the reveal audit.
-        let idem = (!r.idempotency_key.is_empty() && desc.effect != Effect::Reads && !reveals)
-            .then(|| {
+        let idem =
+            (!r.idempotency_key.is_empty() && effect != Effect::Reads && !reveals).then(|| {
                 use sha2::Digest as _;
                 let hash = hex::encode(sha2::Sha256::digest(args.to_string().as_bytes()));
                 (format!("{}\0{}\0{}", s.id, r.idempotency_key, r.r#fn), hash)
@@ -300,6 +342,9 @@ impl Kage for Service {
                         s: Arc::clone(&s),
                         exec: false,
                         persona: None,
+                        job: None,
+                        rps: None,
+                        scan_threshold: None,
                     },
                     &r.r#fn,
                     args,
@@ -357,6 +402,7 @@ impl Kage for Service {
             max_ops,
             timeout: Some(timeout),
             cancel: Arc::clone(&cancel),
+            paused: None,
         };
         let (tx, rx) = mpsc::channel::<Result<ExecEvent, Status>>(256);
         let d = Arc::clone(&self.d);
@@ -391,6 +437,9 @@ impl Kage for Service {
                 s: Arc::clone(&s),
                 exec: true,
                 persona: None,
+                job: None,
+                rps: None,
+                scan_threshold: None,
             };
             let res = d.engine.exec(st, cx, &r.source, &opts, print);
             drop(state);
@@ -399,7 +448,7 @@ impl Kage for Service {
             let ev = match res {
                 Ok(v) => {
                     let v = d.mask_output(&s, v);
-                    exec_event::Ev::ResultJson(spill(&d, &v).to_string())
+                    exec_event::Ev::ResultJson(spill(&d, &s.id, &v).to_string())
                 }
                 Err(e) => exec_event::Ev::Error(kage_error(e)),
             };
@@ -459,9 +508,9 @@ impl Kage for Service {
                 ts: e.ts,
             };
             let mut last = r.since_seq.max(0);
-            // Replay persisted events after `since_seq` (all of them when it is 0? no: only
-            // when asked; a fresh watcher starts live).
-            if r.since_seq > 0 {
+            // Replay persisted events after `since_seq` (every kept one when it is negative); 0 starts
+            // live.
+            if r.since_seq != 0 {
                 loop {
                     let d2 = Arc::clone(&d);
                     let after = last;
@@ -548,6 +597,7 @@ impl Kage for Service {
             (0, 0, Some(range)) => range,
             (o, l, _) => (o, l),
         };
+        let (offset, len) = kage_proxy::clamp_range(offset, len);
         let s = self.d.session_for(&r.session).map_err(|e| e.to_status())?;
         self.d.sessions.touch(&s);
         // Raw bytes cannot be masked without changing them: unless the session reveals, a body
@@ -590,31 +640,80 @@ impl Kage for Service {
             use std::io::Read;
             if guard {
                 let pairs = d.mask_pairs(&s);
-                let hit = d
-                    .traffic
-                    .body_reader(&id, side, true)
-                    .map_err(|e| call_status(crate::util::proxy_err(e)))
-                    .and_then(|(reader, _)| {
-                        holds_any(reader, &pairs).map_err(|e| Status::internal(e.to_string()))
-                    });
-                match hit {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        let part = if side == BodySide::Req {
-                            "request"
-                        } else {
-                            "response"
-                        };
+                if !pairs.is_empty() {
+                    /// Cap on decompressed bytes scanned by `ReadBlob` (stops decompression bombs).
+                    const MAX_GUARD_SCAN: u64 = 64 << 20;
+                    // Only bytes that could be streamed, plus the longest needle's overlap.
+                    let needle = pairs
+                        .iter()
+                        .map(|p| {
+                            p.0.len()
+                                .saturating_mul(3)
+                                .max(crate::daemon::json_escaped(&p.0).map_or(0, |e| e.len()))
+                        })
+                        .max()
+                        .unwrap_or(0) as u64;
+                    // A decoded range needs only its own bytes (and the overlap) scanned; when
+                    // they reach past the cap, the stream would hold unscanned bytes.
+                    let wanted = offset.saturating_add(len).saturating_add(needle);
+                    let covered = r.decoded && wanted <= MAX_GUARD_SCAN;
+                    let limit = if covered { wanted } else { MAX_GUARD_SCAN };
+                    let part = if side == BodySide::Req {
+                        "request"
+                    } else {
+                        "response"
+                    };
+                    let refuse = |msg: String| {
                         let _ = tx.blocking_send(Err(call_status(CallError::new(
                             "masked_body",
-                            format!("{part} body of {id} contains a vault value; read it with `kage show` (masked) or set vault.reveal=always"),
+                            msg,
                             exit::DAEMON,
                         ))));
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = tx.blocking_send(Err(e));
-                        return;
+                    };
+                    let check = d
+                        .traffic
+                        .body_reader(&id, side, true)
+                        .map_err(|e| call_status(crate::util::proxy_err(e)));
+                    match check {
+                        Err(e) => {
+                            let _ = tx.blocking_send(Err(e));
+                            return;
+                        }
+                        Ok((reader, meta)) => {
+                            // If a non-identity Content-Encoding could not be decoded and raw bytes
+                            // were requested, we cannot prove the encoded bytes hold no vault value.
+                            let has_coding = meta.content_encoding.split(',').any(|t| {
+                                let t = t.trim();
+                                !t.is_empty() && !t.eq_ignore_ascii_case("identity")
+                            });
+                            if has_coding && !meta.decoded {
+                                refuse(format!(
+                                    "{part} body of {id} uses undecodable Content-Encoding ({}); cannot verify it holds no vault value (set vault.reveal=always to read raw)",
+                                    meta.content_encoding
+                                ));
+                                return;
+                            }
+                            match holds_any_bounded(reader, &pairs, limit) {
+                                Ok(ScanOutcome::Found) => {
+                                    refuse(format!(
+                                        "{part} body of {id} contains a vault value; read it with `kage show` (masked) or set vault.reveal=always"
+                                    ));
+                                    return;
+                                }
+                                Ok(ScanOutcome::Truncated) if !covered => {
+                                    refuse(format!(
+                                        "{part} body of {id} exceeds the {} MiB vault scan cap; read a decoded range or set vault.reveal=always",
+                                        MAX_GUARD_SCAN >> 20
+                                    ));
+                                    return;
+                                }
+                                Ok(ScanOutcome::Clean | ScanOutcome::Truncated) => {}
+                                Err(e) => {
+                                    let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -629,7 +728,7 @@ impl Kage for Service {
                 let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
                 return;
             }
-            let mut remaining = if len == 0 { u64::MAX } else { len };
+            let mut remaining = len;
             let mut pos = offset;
             let total = if meta.decoded { 0 } else { meta.total };
             let mut buf = vec![0u8; MAX_CHUNK];
@@ -694,32 +793,117 @@ impl Kage for Service {
     }
 }
 
-/// Whether the stream contains any plaintext of `pairs`, read in chunks with an overlap so a
-/// value split across chunks is still found.
-fn holds_any(mut r: impl std::io::Read, pairs: &[(String, String)]) -> std::io::Result<bool> {
-    let Some(max) = pairs.iter().map(|p| p.0.len()).max() else {
-        return Ok(false);
+/// Outcome of scanning a stream for vault secrets up to a byte cap.
+#[derive(Debug, PartialEq, Eq)]
+enum ScanOutcome {
+    Clean,
+    Found,
+    /// Reached the byte limit before EOF without finding a secret.
+    Truncated,
+}
+
+/// Percent-encoded spellings of `plain` when encoding changes it (uppercase `%XX`, lowercase `%xx`,
+/// and form `+` for spaces).
+fn url_encoded_variants(plain: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let form: String = url::form_urlencoded::byte_serialize(plain.as_bytes()).collect();
+    if form != plain {
+        let form_lo = lowercase_percent(&form);
+        let pct = form.replace('+', "%20");
+        let pct_lo = lowercase_percent(&pct);
+        for v in [form, form_lo, pct, pct_lo] {
+            if v != plain && !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+fn lowercase_percent(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            out.push('%');
+            out.push(char::from(b[i + 1].to_ascii_lowercase()));
+            out.push(char::from(b[i + 2].to_ascii_lowercase()));
+            i += 3;
+        } else {
+            let ch = s[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Whether the stream contains any plaintext (or JSON/URL-encoded form) of `pairs`, read in chunks
+/// with an overlap up to `limit` bytes.
+fn holds_any_bounded(
+    mut r: impl std::io::Read,
+    pairs: &[(String, String)],
+    limit: u64,
+) -> std::io::Result<ScanOutcome> {
+    let mut needles: Vec<String> = Vec::new();
+    for (plain, _) in pairs {
+        needles.push(plain.clone());
+        if let Some(esc) = crate::daemon::json_escaped(plain) {
+            needles.push(esc);
+        }
+        needles.extend(url_encoded_variants(plain));
+    }
+    let Some(max) = needles.iter().map(String::len).max() else {
+        return Ok(ScanOutcome::Clean);
     };
-    let finders: Vec<memchr::memmem::Finder<'_>> = pairs
+    let finders: Vec<memchr::memmem::Finder<'_>> = needles
         .iter()
-        .map(|p| memchr::memmem::Finder::new(p.0.as_bytes()))
+        .map(|n| memchr::memmem::Finder::new(n.as_bytes()))
         .collect();
     let mut chunk = vec![0u8; MAX_CHUNK];
     let mut window = Vec::with_capacity(MAX_CHUNK + max);
+    let mut seen: u64 = 0;
     loop {
-        let n = match r.read(&mut chunk) {
-            Ok(0) => return Ok(false),
+        if seen >= limit {
+            // Probe one more byte to tell EOF from truncation.
+            let mut probe = [0u8; 1];
+            loop {
+                match r.read(&mut probe) {
+                    Ok(0) => return Ok(ScanOutcome::Clean),
+                    Ok(_) => return Ok(ScanOutcome::Truncated),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let want = usize::try_from((limit - seen).min(MAX_CHUNK as u64)).unwrap_or(MAX_CHUNK);
+        let n = match r.read(&mut chunk[..want]) {
+            Ok(0) => return Ok(ScanOutcome::Clean),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
+        seen += n as u64;
         window.extend_from_slice(&chunk[..n]);
         if finders.iter().any(|f| f.find(&window).is_some()) {
-            return Ok(true);
+            return Ok(ScanOutcome::Found);
         }
         let keep = (max - 1).min(window.len());
         window.drain(..window.len() - keep);
     }
+}
+
+#[cfg(test)]
+fn holds_any(
+    r: impl std::io::Read,
+    pairs: &[(String, String)],
+    limit: u64,
+) -> std::io::Result<bool> {
+    Ok(matches!(
+        holds_any_bounded(r, pairs, limit)?,
+        ScanOutcome::Found
+    ))
 }
 
 fn hex_to_bytes(h: &str) -> Vec<u8> {
@@ -741,5 +925,24 @@ impl Drop for InflightGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScanOutcome, holds_any, holds_any_bounded};
+
+    #[test]
+    fn holds_any_finds_escaped_and_respects_limit() {
+        let pairs = vec![("p\"w1234".to_owned(), "m".to_owned())];
+        assert!(holds_any(&br#"{"a":"p\"w1234"}"#[..], &pairs, 1 << 20).expect("read"));
+        assert!(!holds_any(&b"xxxxxxxxxxp\"w1234"[..], &pairs, 5).expect("read"));
+        assert_eq!(
+            holds_any_bounded(&b"xxxxxxxxxxp\"w1234"[..], &pairs, 5).expect("read"),
+            ScanOutcome::Truncated
+        );
+        let pct_pairs = vec![("tok+a/b=1".to_owned(), "m".to_owned())];
+        assert!(holds_any(&b"q=tok%2Ba%2Fb%3D1&z=0"[..], &pct_pairs, 1 << 20).expect("pct"));
+        assert!(holds_any(&b"q=tok%2ba%2fb%3d1&z=0"[..], &pct_pairs, 1 << 20).expect("pct lower"));
     }
 }

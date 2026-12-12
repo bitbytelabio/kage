@@ -32,23 +32,35 @@ fn sarif_level(sev: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// The SARIF rule of a finding: hand-filed ones (rule `agent`) each get their own.
+fn rule_id(i: &IssueRow) -> String {
+    if i.rule == "agent" || i.rule.is_empty() {
+        format!("agent/{}", i.id)
+    } else {
+        i.rule.clone()
+    }
+}
+
 fn sarif(rows: &[IssueRow]) -> Value {
     let mut rules: Vec<Value> = Vec::new();
-    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut results = Vec::with_capacity(rows.len());
     for i in rows {
-        let at = *index.entry(i.rule.as_str()).or_insert_with(|| {
+        let id = rule_id(i);
+        let at = *index.entry(id.clone()).or_insert_with(|| {
             let tags: Vec<String> = std::iter::once("security".to_owned())
                 .chain(cwes(i).iter().map(|c| format!("external/cwe/cwe-{c}")))
                 .collect();
             let mut rule = json!({
-                "id": i.rule,
-                "name": i.rule,
+                "id": id,
+                "name": id,
                 "shortDescription": {"text": i.title},
                 "fullDescription": {"text": if i.detail.is_empty() { &i.title } else { &i.detail }},
-                "help": {"text": i.remediation},
                 "properties": {"tags": tags, "security-severity": sarif_level(&i.severity).1},
             });
+            if !i.remediation.is_empty() {
+                rule["help"] = json!({"text": i.remediation});
+            }
             if let Some(c) = cwes(i).first() {
                 rule["helpUri"] = json!(cwe_url(c));
             }
@@ -56,12 +68,11 @@ fn sarif(rows: &[IssueRow]) -> Value {
             rules.len() - 1
         });
         let (level, score) = sarif_level(&i.severity);
-        results.push(json!({
-            "ruleId": i.rule,
+        let mut r = json!({
+            "ruleId": id,
             "ruleIndex": at,
             "level": level,
             "message": {"text": format!("{}\n{}", i.title, i.evidence).trim()},
-            "locations": [{"physicalLocation": {"artifactLocation": {"uri": i.url}}}],
             "partialFingerprints": {"kageIssue": i.id.to_string()},
             "properties": {
                 "severity": i.severity,
@@ -71,7 +82,11 @@ fn sarif(rows: &[IssueRow]) -> Value {
                 "exchange": i.exchange,
                 "host": i.host,
             },
-        }));
+        });
+        if !i.url.is_empty() {
+            r["locations"] = json!([{"physicalLocation": {"artifactLocation": {"uri": i.url}}}]);
+        }
+        results.push(r);
     }
     json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -116,6 +131,23 @@ fn md_inline(s: &str) -> String {
     kage_view::one_line(s, 300).replace('|', "\\|")
 }
 
+/// A URL inside inline code: backticks and control characters (newlines) percent-encoded.
+fn md_code(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '`' => o.push_str("%60"),
+            // Cc is at most U+009F: two hex digits.
+            c if c.is_control() => {
+                let _ = write!(o, "%{:02X}", u32::from(c));
+            }
+            c => o.push(c),
+        }
+    }
+    o
+}
+
 fn markdown(rows: &[IssueRow]) -> String {
     let mut out = String::from("# kage findings\n\n| Severity | Count |\n|---|---|\n");
     for (s, n) in counts(rows) {
@@ -143,7 +175,7 @@ fn markdown(rows: &[IssueRow]) -> String {
             i.severity,
             i.confidence,
             i.state,
-            i.url.replace('`', "%60")
+            md_code(&i.url)
         ));
         if !i.exchange.is_empty() {
             out.push_str(&format!("- Exchange: `kage://ex/{}`\n", i.exchange));
@@ -342,6 +374,31 @@ mod tests {
         assert_eq!(run["results"][0]["level"], "error");
         assert_eq!(run["results"][1]["level"], "note");
         assert_eq!(run["results"][2]["ruleIndex"], 2);
+    }
+
+    #[test]
+    fn sarif_agent_findings_keep_their_own_rule_and_md_url_stays_inline() {
+        let mut a = issue(1, "high", "79");
+        a.rule = "agent".into();
+        a.source = "agent".into();
+        let mut b = issue(2, "low", "");
+        b.rule = "agent".into();
+        b.url = String::new();
+        b.remediation = String::new();
+        let v = sarif(&[a, b]);
+        let run = &v["runs"][0];
+        let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["id"], "agent/1");
+        assert_eq!(rules[1]["id"], "agent/2");
+        assert!(rules[1].get("help").is_none());
+        assert!(run["results"][1].get("locations").is_none());
+        assert_eq!(run["results"][1]["ruleIndex"], 1);
+        let mut e = issue(3, "low", "");
+        e.url = "https://h/\n# injected".into();
+        let m = markdown(&[e]);
+        assert!(m.contains("`https://h/%0A# injected`"), "{m}");
+        assert!(!m.contains("\n# injected"), "{m}");
     }
 
     #[test]

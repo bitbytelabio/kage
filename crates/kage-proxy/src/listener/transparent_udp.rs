@@ -301,7 +301,10 @@ mod imp {
                 }
             }
             if map.len() >= cfg.max_flows {
-                continue;
+                map.retain(|_, f| !f.tx.is_closed());
+                if map.len() >= cfg.max_flows {
+                    continue;
+                }
             }
             let quic = d.len() >= 1200 && d[0] & 0x80 != 0;
             let (tx, rx) = mpsc::channel(FLOW_QUEUE_CAP);
@@ -405,7 +408,7 @@ mod imp {
                         tokio::select! {
                             biased;
                             () = flow_stop.cancelled() => {}
-                            () = relay_opaque(&addrs, buffered, rx, reply, idle) => {}
+                            () = relay_opaque(&addrs, buffered, rx, reply, idle, &|_| Ok(())) => {}
                         }
                     }
                 }

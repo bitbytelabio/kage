@@ -1,8 +1,8 @@
-//! WireGuard crypto (boringtun) and packet routing between the UDP socket and the netstack.
+//! WireGuard crypto (boringtun) and packet routing between the UDP socket and the netstack
+//! ([`crate::listener::netstack`]).
 
 use std::collections::HashMap;
-use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 use std::time::Duration;
@@ -11,30 +11,24 @@ use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use futures_util::{SinkExt, StreamExt};
-use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
-use netstack_smoltcp::udp::UdpMsg;
-use netstack_smoltcp::{StackBuilder, TcpListener};
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::keys::{StoredPeer, secret_from_b64};
-use super::{PeerStats, PeerStatsMap, WIREGUARD_MTU, WireGuardConfig, flows, lock};
+use super::{PeerStats, PeerStatsMap, WIREGUARD_MTU, WIREGUARD_TUNNEL_ADDR, WireGuardConfig, lock};
 use crate::error::WireGuardError;
+use crate::listener::netstack::{self, FlowOwner, StackHost};
 use crate::listener::socks5::{DEFAULT_SOCKS5_MAX_CONCURRENT, wait_stop};
+use crate::net::{DialFn, Udp4ResolverFn};
 use crate::pace::Pacer;
 use crate::store::Traffic;
 
 /// Room for a full datagram plus the WireGuard data header.
 const BUF_LEN: usize = 65_535 + 32;
-/// Decrypted packets waiting for the netstack; more are dropped.
-const INGRESS_QUEUE: usize = 1024;
 /// Handshake messages per second before the rate limiter demands cookies. Each handshake is
 /// counted twice (the peer lookup, then boringtun's own check), so this allows ~100/s.
 const HANDSHAKE_RATE_LIMIT: u64 = 200;
-/// Netstack-bound UDP replies waiting; more are dropped.
-const UDP_REPLY_QUEUE: usize = 1024;
 /// boringtun's cookie reply: message type 3, 64 bytes.
 const COOKIE_REPLY: (u8, usize) = (3, 64);
 /// boringtun shifts a session index left by 8 bits.
@@ -72,6 +66,8 @@ pub(crate) struct WireGuardServer {
     pub(super) sem: Arc<Semaphore>,
     pub(super) stop_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Dials go through kage's routes (no `dial_context` was given).
+    own_routes: bool,
 }
 
 impl WireGuardServer {
@@ -82,19 +78,8 @@ impl WireGuardServer {
         sock: UdpSocket,
         bound_addr: SocketAddr,
         server_secret: StaticSecret,
+        own_routes: bool,
     ) -> Result<Arc<Self>, WireGuardError> {
-        let (stack, runner, udp, tcp) = StackBuilder::default()
-            .enable_tcp(true)
-            .enable_udp(true)
-            .enable_icmp(true)
-            .mtu(WIREGUARD_MTU)
-            .build()
-            .map_err(WireGuardError::Netstack)?;
-        let (Some(runner), Some(udp), Some(tcp)) = (runner, udp, tcp) else {
-            return Err(WireGuardError::Netstack(io::Error::other(
-                "netstack built without TCP or UDP",
-            )));
-        };
         let server_public = PublicKey::from(&server_secret);
         let (stop_tx, _) = watch::channel(false);
         let srv = Arc::new(Self {
@@ -110,27 +95,18 @@ impl WireGuardServer {
             sem: Arc::new(Semaphore::new(DEFAULT_SOCKS5_MAX_CONCURRENT)),
             stop_tx,
             tasks: Mutex::new(Vec::new()),
+            own_routes,
         });
 
+        let stack = netstack::spawn(Arc::clone(&srv) as Arc<dyn StackHost>, WIREGUARD_MTU)
+            .map_err(WireGuardError::Netstack)?;
         let sock = Arc::new(sock);
-        let (stack_sink, stack_stream) = stack.split();
-        let (ingress_tx, ingress_rx) = mpsc::channel(INGRESS_QUEUE);
-        let (udp_read, udp_write) = udp.split();
-        let (udp_tx, udp_rx) = mpsc::channel(UDP_REPLY_QUEUE);
-        let tasks = vec![
-            tokio::spawn(async move {
-                if let Err(err) = runner.await {
-                    tracing::debug!("[traffic/wireguard] netstack runner ended: {err}");
-                }
-            }),
-            tokio::spawn(Arc::clone(&srv).net_in(Arc::clone(&sock), ingress_tx)),
-            tokio::spawn(Arc::clone(&srv).stack_in(stack_sink, ingress_rx)),
-            tokio::spawn(Arc::clone(&srv).net_out(Arc::clone(&sock), stack_stream)),
+        let mut tasks = stack.tasks;
+        tasks.extend([
+            tokio::spawn(Arc::clone(&srv).net_in(Arc::clone(&sock), stack.ingress)),
+            tokio::spawn(Arc::clone(&srv).net_out(Arc::clone(&sock), stack.egress)),
             tokio::spawn(Arc::clone(&srv).timers(sock)),
-            tokio::spawn(Arc::clone(&srv).tcp_accept(tcp)),
-            tokio::spawn(flows::serve_udp(Arc::clone(&srv), udp_read, udp_tx)),
-            tokio::spawn(Arc::clone(&srv).udp_out(udp_write, udp_rx)),
-        ];
+        ]);
         *lock(&srv.tasks) = tasks;
         Ok(srv)
     }
@@ -289,7 +265,7 @@ impl WireGuardServer {
                     }
                     // A peer may only send from its own tunnel address.
                     TunnResult::WriteToTunnelV4(p, src) => {
-                        if src == peer.ip && stack_accepts(p) {
+                        if src == peer.ip {
                             to_stack = Some(p.to_vec());
                         }
                         true
@@ -310,42 +286,15 @@ impl WireGuardServer {
         }
     }
 
-    /// Feeds decrypted packets into the netstack.
-    async fn stack_in<S>(self: Arc<Self>, mut sink: S, mut ingress: mpsc::Receiver<Vec<u8>>)
-    where
-        S: futures_util::Sink<Vec<u8>, Error = io::Error> + Unpin,
-    {
-        let mut stop = self.stop_tx.subscribe();
-        loop {
-            let p = tokio::select! {
-                () = wait_stop(&mut stop) => return,
-                p = ingress.recv() => match p {
-                    Some(p) => p,
-                    None => return,
-                },
-            };
-            if let Err(err) = sink.send(p).await {
-                if err.kind() == io::ErrorKind::BrokenPipe {
-                    return;
-                }
-                tracing::debug!("[traffic/wireguard] netstack rejected a packet: {err}");
-            }
-        }
-    }
-
     /// Encrypts the netstack's packets to the device owning their destination address.
-    async fn net_out<S>(self: Arc<Self>, sock: Arc<UdpSocket>, mut stream: S)
-    where
-        S: futures_util::Stream<Item = io::Result<Vec<u8>>> + Unpin,
-    {
+    async fn net_out(self: Arc<Self>, sock: Arc<UdpSocket>, mut egress: mpsc::Receiver<Vec<u8>>) {
         let mut stop = self.stop_tx.subscribe();
         let mut obuf = vec![0u8; BUF_LEN];
         loop {
             let p = tokio::select! {
                 () = wait_stop(&mut stop) => return,
-                p = stream.next() => match p {
-                    Some(Ok(p)) => p,
-                    Some(Err(_)) => continue,
+                p = egress.recv() => match p {
+                    Some(p) => p,
                     None => return,
                 },
             };
@@ -395,53 +344,55 @@ impl WireGuardServer {
             }
         }
     }
-
-    async fn tcp_accept(self: Arc<Self>, mut listener: TcpListener) {
-        let mut stop = self.stop_tx.subscribe();
-        loop {
-            let (stream, src, dst) = tokio::select! {
-                () = wait_stop(&mut stop) => return,
-                c = listener.next() => match c {
-                    Some(c) => c,
-                    None => return,
-                },
-            };
-            tokio::spawn(flows::handle_tcp(Arc::clone(&self), stream, src, dst));
-        }
-    }
-
-    /// Writes UDP replies (payload, reply source, device address) into the netstack.
-    async fn udp_out<S>(self: Arc<Self>, mut sink: S, mut rx: mpsc::Receiver<UdpMsg>)
-    where
-        S: futures_util::Sink<UdpMsg, Error = io::Error> + Unpin,
-    {
-        let mut stop = self.stop_tx.subscribe();
-        loop {
-            let msg = tokio::select! {
-                () = wait_stop(&mut stop) => return,
-                m = rx.recv() => match m {
-                    Some(m) => m,
-                    None => return,
-                },
-            };
-            if let Err(err) = sink.send(msg).await {
-                tracing::debug!("[traffic/wireguard] UDP reply dropped: {err}");
-            }
-        }
-    }
 }
 
-/// Whether the netstack can parse `p`: a well-formed IPv4 packet whose TCP or UDP header is
-/// intact. The netstack's UDP stream ends at the first malformed datagram, so a device must not
-/// be able to send one.
-fn stack_accepts(p: &[u8]) -> bool {
-    let Ok(ip) = Ipv4Packet::new_checked(p) else {
-        return false;
-    };
-    match ip.next_header() {
-        IpProtocol::Udp => UdpPacket::new_checked(ip.payload()).is_ok(),
-        IpProtocol::Tcp => TcpPacket::new_checked(ip.payload()).is_ok(),
-        IpProtocol::Icmp => true,
-        _ => false,
+impl StackHost for WireGuardServer {
+    fn traffic(&self) -> &Weak<Traffic> {
+        &self.t
+    }
+
+    fn pacer(&self) -> &Arc<dyn Pacer> {
+        &self.pacer
+    }
+
+    fn sem(&self) -> &Arc<Semaphore> {
+        &self.sem
+    }
+
+    fn stop(&self) -> watch::Receiver<bool> {
+        self.stop_tx.subscribe()
+    }
+
+    fn mitm(&self) -> bool {
+        self.cfg.mitm
+    }
+
+    fn dial_context(&self) -> Option<DialFn> {
+        self.cfg.dial_context.clone()
+    }
+
+    fn own_routes(&self) -> bool {
+        self.own_routes
+    }
+
+    fn dial_context_udp(&self) -> Option<Udp4ResolverFn> {
+        self.cfg.dial_context_udp.clone()
+    }
+
+    fn service_addr(&self) -> Option<Ipv4Addr> {
+        Some(WIREGUARD_TUNNEL_ADDR)
+    }
+
+    fn dns_upstream(&self) -> Option<SocketAddr> {
+        self.cfg.dns_upstream
+    }
+
+    /// The peer owning the tunnel address; its flows end when it is removed.
+    fn owner(&self, src: SocketAddrV4) -> Option<FlowOwner> {
+        let peer = self.peers().by_ip.get(src.ip()).cloned()?;
+        Some(FlowOwner {
+            tag: format!("wireguard:{}", peer.name),
+            stop: peer.stop.subscribe(),
+        })
     }
 }

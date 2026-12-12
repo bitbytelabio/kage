@@ -100,13 +100,21 @@ impl Traffic {
             *guard = Some(Arc::new(QuicReverseServer { stop: stop.clone() }));
         }
         let proxy = Arc::clone(&self.proxy);
-        tokio::spawn(serve(proxy, Arc::new(sock), local, authority, stop));
+        tokio::spawn(serve(
+            proxy,
+            Arc::downgrade(self),
+            Arc::new(sock),
+            local,
+            authority,
+            stop,
+        ));
         Ok(local.to_string())
     }
 }
 
 async fn serve(
     proxy: Arc<kage_engine::Proxy>,
+    t: std::sync::Weak<Traffic>,
     sock: Arc<UdpSocket>,
     local: SocketAddr,
     authority: String,
@@ -190,6 +198,7 @@ async fn serve(
         let authority = authority.clone();
         let sessions = Arc::clone(&sessions);
         let sess_stop = stop.clone();
+        let t = t.clone();
         tokio::spawn(async move {
             let resolve = proxy.udp_resolver(authority.clone());
             let outcome = tokio::select! {
@@ -214,10 +223,14 @@ async fn serve(
                     r = resolve() => r.ok(),
                 };
                 if let Some(addrs) = resolved {
+                    let bind = |s: &UdpSocket| match t.upgrade() {
+                        Some(t) => t.bind_upstream_udp(s),
+                        None => Ok(()),
+                    };
                     tokio::select! {
                         biased;
                         () = sess_stop.cancelled() => {}
-                        () = relay_opaque(&addrs, buffered, rx, reply, DEFAULT_QUIC_REVERSE_IDLE) => {}
+                        () = relay_opaque(&addrs, buffered, rx, reply, DEFAULT_QUIC_REVERSE_IDLE, &bind) => {}
                     }
                 }
             }
@@ -237,18 +250,22 @@ pub(crate) async fn relay_opaque(
     mut rx: mpsc::Receiver<Bytes>,
     reply: Arc<dyn Fn(Bytes) + Send + Sync>,
     idle: Duration,
+    bind: &(dyn Fn(&UdpSocket) -> std::io::Result<()> + Send + Sync),
 ) {
     let Some(target) = addrs.first().copied() else {
         return;
     };
-    let bind: SocketAddr = if target.is_ipv4() {
+    let local: SocketAddr = if target.is_ipv4() {
         ([0, 0, 0, 0], 0).into()
     } else {
         (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let Ok(up) = UdpSocket::bind(bind).await else {
+    let Ok(up) = UdpSocket::bind(local).await else {
         return;
     };
+    if bind(&up).is_err() {
+        return;
+    }
     if up.connect(target).await.is_err() {
         return;
     }

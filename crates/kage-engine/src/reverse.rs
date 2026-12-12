@@ -129,7 +129,7 @@ async fn reverse_conn(
         Err(_) => return,
     };
     if !tls {
-        serve(core, conn_ctx, stream, target).await;
+        serve(core, conn_ctx, stream, target, true).await;
         drop(guard);
         return;
     }
@@ -197,67 +197,118 @@ async fn reverse_conn(
     conn_ctx
         .client_conn
         .set_negotiated_protocol(String::from_utf8_lossy(&proto).into_owned());
-    serve(core, conn_ctx, tls, target).await;
+    serve(core, conn_ctx, tls, target, false).await;
     drop(guard);
 }
 
-/// Serves HTTP/1.1 or HTTP/2 on `io`, sending every request to `target`.
+/// Per-connection state of the reverse service.
+#[derive(Clone)]
+struct ReverseConn {
+    core: Arc<ProxyCore>,
+    ctx: Arc<ConnContext>,
+    pool: UpstreamTransport,
+    /// HTTP/2 upstream for HTTP/2 clients, dialed on first use (`None`: it did not negotiate h2).
+    h2: Arc<OnceCell<Option<UpstreamTransport>>>,
+    target: Arc<ReverseTarget>,
+    /// Cleartext client connection: `Upgrade: h2c` is honoured.
+    plain: bool,
+}
+
+impl ReverseConn {
+    fn service(
+        &self,
+    ) -> impl hyper::service::Service<
+        Request<Incoming>,
+        Response = Response<HttpBody>,
+        Error = Infallible,
+        Future = crate::h2c::ResponseFuture,
+    > + Clone
+    + Send
+    + 'static {
+        let conn = self.clone();
+        service_fn(
+            move |req: Request<Incoming>| -> crate::h2c::ResponseFuture {
+                Box::pin(conn.clone().handle(req))
+            },
+        )
+    }
+
+    async fn handle(self, req: Request<Incoming>) -> Result<Response<HttpBody>, Infallible> {
+        let Self {
+            core,
+            ctx,
+            pool,
+            h2,
+            target,
+            plain,
+        } = self.clone();
+        if plain
+            && let Some(settings) = crate::h2c::wants_upgrade(&req)
+            && let Some(block) = crate::h2c::stream1_block(&req)
+        {
+            let service = Self {
+                plain: false,
+                ..self
+            }
+            .service();
+            return Ok(crate::h2c::upgrade(req, settings, block, service));
+        }
+        let req = retarget(req, &target);
+        let tls = target.scheme == "https";
+        if is_ws_upgrade(req.headers(), req.version()) {
+            return Ok(upgrade_websocket(core, ctx, &target.authority, tls, req).await);
+        }
+        // gRPC needs HTTP/2 end to end (trailers); a plain target gets h2c only for it.
+        let wants_h2 = req.version() == Version::HTTP_2 && (tls || is_grpc(req.headers()));
+        let transport = if wants_h2 {
+            // A target that answered without h2 is remembered; a failed dial is retried
+            // by the next request.
+            match h2
+                .get_or_try_init(|| reverse_h2(&core, &ctx, &target))
+                .await
+            {
+                Ok(Some(t)) => t.clone(),
+                Ok(None) => pool,
+                Err(err) => {
+                    debug!("reverse h2 upstream {}: {err}", target.authority);
+                    pool
+                }
+            }
+        } else {
+            pool
+        };
+        Ok(forward_flow(
+            core,
+            ctx,
+            transport,
+            &target.scheme,
+            &target.authority,
+            req.map(RecvBody::Hyper),
+        )
+        .await)
+    }
+}
+
+/// Serves HTTP/1.1 or HTTP/2 on `io`, sending every request to `target`; a `plain` (not TLS)
+/// connection may upgrade to h2c.
 async fn serve<C>(
     core: Arc<ProxyCore>,
     conn_ctx: Arc<ConnContext>,
     io: C,
     target: Arc<ReverseTarget>,
+    plain: bool,
 ) where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let pool = UpstreamTransport::PlainHttp(Arc::default());
-    // HTTP/2 upstream for HTTP/2 clients, dialed on first use (`None`: it did not negotiate h2).
-    let h2: Arc<OnceCell<Option<UpstreamTransport>>> = Arc::default();
-
-    let service = service_fn(move |req: Request<Incoming>| {
-        let core = Arc::clone(&core);
-        let ctx = Arc::clone(&conn_ctx);
-        let pool = pool.clone();
-        let h2 = Arc::clone(&h2);
-        let target = Arc::clone(&target);
-        async move {
-            let req = retarget(req, &target);
-            let tls = target.scheme == "https";
-            if is_ws_upgrade(req.headers(), req.version()) {
-                return Ok(upgrade_websocket(core, ctx, &target.authority, tls, req).await);
-            }
-            // gRPC needs HTTP/2 end to end (trailers); a plain target gets h2c only for it.
-            let wants_h2 = req.version() == Version::HTTP_2 && (tls || is_grpc(req.headers()));
-            let transport = if wants_h2 {
-                // A target that answered without h2 is remembered; a failed dial is retried
-                // by the next request.
-                match h2
-                    .get_or_try_init(|| reverse_h2(&core, &ctx, &target))
-                    .await
-                {
-                    Ok(Some(t)) => t.clone(),
-                    Ok(None) => pool,
-                    Err(err) => {
-                        debug!("reverse h2 upstream {}: {err}", target.authority);
-                        pool
-                    }
-                }
-            } else {
-                pool
-            };
-            Ok::<Response<HttpBody>, Infallible>(
-                forward_flow(
-                    core,
-                    ctx,
-                    transport,
-                    &target.scheme,
-                    &target.authority,
-                    req.map(RecvBody::Hyper),
-                )
-                .await,
-            )
-        }
-    });
+    let service = ReverseConn {
+        core,
+        ctx: conn_ctx,
+        pool: UpstreamTransport::PlainHttp(Arc::default()),
+        h2: Arc::default(),
+        target,
+        plain,
+    }
+    .service();
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     builder
         .http1()

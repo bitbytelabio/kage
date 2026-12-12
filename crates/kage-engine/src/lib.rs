@@ -18,6 +18,8 @@ mod error;
 mod fingerprint;
 mod flow;
 mod forward;
+mod h2c;
+mod pkcs11;
 mod quic;
 mod reverse;
 mod sse;
@@ -35,7 +37,7 @@ pub use detect::{
     url_hostname,
 };
 pub use entry::{
-    InterceptRequestInfo, Proxy, ProxyOptions, ShouldInterceptFn, TUNNEL_PEEK_TIMEOUT,
+    InterceptRequestInfo, Proxy, ProxyOptions, RouteHint, ShouldInterceptFn, TUNNEL_PEEK_TIMEOUT,
     TunnelDialFn, TunnelDialFuture, TunnelOutcome,
 };
 pub use error::{CaError, ProxyError, ProxyErrorKind};
@@ -52,12 +54,13 @@ pub use flow::{
     Flow, FlowDone, FlowRequest, FlowResponse, Headers, RawRequestInfo, SseData, SseEvent,
     WebSocketData, WebSocketMessage, WsInject,
 };
+pub use pkcs11::{Pkcs11Spec, load_pkcs11_key};
 pub use quic::{QUIC_HELLO_TIMEOUT, QuicClientIo, QuicOutcome, QuicResolveFn};
 pub use reverse::ReverseTarget;
 pub use sse::{MAX_SSE_BUFFER, SseParser, parse_sse_event};
 pub use upstream::{
-    BoxUpstreamIo, ClientCertRule, PrefixedStream, UpstreamIo, UpstreamProxyFn,
+    BoxUpstreamIo, ClientCertRule, DirectTcpDialFn, PrefixedStream, UpstreamIo, UpstreamProxyFn,
     UpstreamRequestInfo, UpstreamTlsPolicy, build_upstream_tls_config, dial_http_connect_upstream,
-    dial_socks4_upstream, dial_socks5_upstream, dial_upstream, load_ca_bundle, load_client_cert,
-    quic_crypto, server_name_for_upstream,
+    dial_socks4_upstream, dial_socks5_upstream, dial_upstream, dial_upstream_with, load_ca_bundle,
+    load_client_cert, quic_crypto, server_name_for_upstream,
 };

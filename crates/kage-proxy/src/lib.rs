@@ -23,11 +23,11 @@ mod ws_replay;
 
 pub use capture::external::{ExternalExchange, RawExchange};
 pub use capture::stream::{StreamMessage, StreamMessagePage, stream_tool_preview};
-pub use encoding::{decode_body, index_body};
+pub use encoding::{decode_body, decoding_reader, index_body};
 pub use error::{
     BoxError, CleanupError, Error, HarError, HookError, InvalidReplay, ProxyUrlError,
     RawCaptureError, RecordError, RecordStep, ReplayError, ReplayFailure, Result, SnippetError,
-    SpecError, TransparentTcpError, TransparentUdpError, WireGuardError,
+    SpecError, TcpReverseError, TransparentTcpError, TransparentUdpError, WireGuardError,
 };
 pub use export::archive::{ArchiveExchange, ArchiveSnapshot};
 pub use export::har::{
@@ -47,10 +47,13 @@ pub use intercept::{
     InterceptItem, InterceptPhase, InterceptSource, item_url,
 };
 pub use kage_engine::{
-    ClientCertRule, UpstreamH3, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
+    ClientCertRule, Pkcs11Spec, UpstreamH3, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
+    load_pkcs11_key,
 };
 pub use kage_wire::Resolve;
 pub use listener::dns::DnsConfig;
+#[cfg(target_os = "linux")]
+pub use listener::local::{LOCAL_ADDRESS, LOCAL_GATEWAY, LocalConfig, MAX_LOCAL_CAPTURES};
 pub use listener::quic_reverse::{DEFAULT_QUIC_REVERSE_IDLE, QuicReverseConfig};
 pub use listener::raw_tcp::{RawTcpCapture, RawTcpFilter, RawTcpStream};
 pub use listener::raw_udp::{RawUdpCapture, RawUdpDatagram, RawUdpFilter};
@@ -62,26 +65,29 @@ pub use listener::socks5::{
     DEFAULT_SOCKS5_UDP_MAX_DATAGRAMS, OnRecordTcpFn, OnRecordUdpFn, Socks5Config,
 };
 pub use listener::socks5_udp::{Socks5UdpError, build_socks5_udp_packet, parse_socks5_udp_header};
+pub use listener::tcp_reverse::TcpReverseConfig;
 pub use listener::transparent::{
     DEFAULT_TRANSPARENT_TCP_ADDR, OrigDstFn, TransparentTcpConfig, is_self_redirect,
     parse_original_dst_ipv4,
 };
 pub use listener::transparent_udp::{DEFAULT_TRANSPARENT_UDP_ADDR, TransparentUdpConfig};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use listener::tun::TunConfig;
 pub use listener::wireguard::{
     DEFAULT_WIREGUARD_ADDR, WIREGUARD_TUNNEL_ADDR, WireGuardConfig, WireGuardPeer,
     WireGuardPeerStatus, WireGuardStatus, system_dns_upstream,
 };
 pub use natural_key::template_path;
 pub use net::{
-    AsyncConn, BoxConn, CancellationToken, DialError, DialFn, Udp4ResolverFn, direct_dialer,
-    gated_dialer, gated_udp4_resolver, system_udp4_resolver,
+    AsyncConn, BoxConn, CancellationToken, DialError, DialFn, RouteFn, Udp4ResolverFn,
+    direct_dialer, gated_dialer, gated_udp4_resolver, routed_dialer, system_udp4_resolver,
 };
 pub use net_rules::UpstreamRoute;
 pub use pace::{NoopPacer, PACE_WAIT_MAX, PaceGuard, Pacer};
 pub use repeater::{
-    FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroExpand,
-    MacroGate, REPLAY_NONCE_HEADER, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest,
-    ReplayResult,
+    FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroAdmit,
+    MacroBrowser, MacroExpand, MacroGate, REPLAY_NONCE_HEADER, RawEdit, ReplayHeader, ReplayHttp,
+    ReplayMode, ReplayRequest, ReplayResult, WireCheck,
 };
 pub use rewrite::flow::{RewriteStats, RewriteTraceRow, SnapTable};
 pub use rewrite::hooks::{
@@ -98,7 +104,9 @@ pub use store::{
     SiteMapNode, SiteMapQuery, StoredEvent, Traffic, TrafficOptions, severity_rank,
     validate_proxy_url,
 };
-pub use store::{MAX_BLOB_READ, clip_bytes, is_binary_body, truncate_utf8};
+pub use store::{
+    MAX_BLOB_READ, MAX_DECODED_TOTAL, clamp_range, clip_bytes, is_binary_body, truncate_utf8,
+};
 pub use ws_live::{LiveWebSocket, WsSendError};
 pub use ws_replay::{
     DEFAULT_WS_IDLE_MS, MAX_WS_IDLE_MS, MAX_WS_REPLAY_MESSAGES, MAX_WS_REPLAY_RECEIVED,

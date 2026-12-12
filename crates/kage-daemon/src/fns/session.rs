@@ -51,7 +51,32 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("session.set", Effect::Mutates)
-            .doc("Sets a session setting: scope (in|all), vault.reveal (never|always), captcha.max_solves, budget.requests, browser.max_running. An empty value clears it.")
+            // A change that may loosen a guardrail (a budget or cap, scope enforcement, vault
+            // reveal) is asked for like a send: an agent cannot quietly lift its own limits.
+            .dynamic_effect(|args| {
+                let a = Args::new("session.set", args);
+                let key = a.str("key").unwrap_or_default();
+                let value = a.str("value").unwrap_or_default();
+                let tightens = matches!(
+                    (key.as_str(), value.as_str()),
+                    ("vault.reveal", "never") | ("scope.enforce", "on" | "true" | "1")
+                );
+                let guarded = matches!(
+                    key.as_str(),
+                    "budget.requests"
+                        | "captcha.max_solves"
+                        | "browser.max_running"
+                        | "scope.enforce"
+                        | "vault.reveal"
+                );
+                if guarded && !tightens {
+                    Effect::Sends
+                } else {
+                    Effect::Mutates
+                }
+            })
+            .idempotent()
+            .doc("Sets a session setting: scope (in|all), vault.reveal (never refuses reveal calls, always unmasks all output; empty, the default, masks output and allows audited per-call reveal), captcha.max_solves, budget.requests, browser.max_running. An empty value clears it.")
             .arg("key", "string", "setting name")
             .arg("value", "string", "new value; empty clears")
             .returns("map")
@@ -94,6 +119,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 } else {
                     s.insert(key.clone(), value.clone());
                 }
+            }
+            if key == "budget.requests" {
+                super::http::budget_set_cap(&cx.d, &cx.s)?;
             }
             cx.d.sessions.save();
             Ok(info(&cx))

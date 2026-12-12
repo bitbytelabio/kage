@@ -163,13 +163,49 @@ pub enum ReplayHttp {
     Http3,
 }
 
-/// Approves a persona's login macro before it is sent: given the macro's host and method,
-/// returns the resolver it is dialed with, or why it may not run.
-pub type MacroGate = Arc<dyn Fn(&str, &str) -> Result<kage_wire::Resolve, String> + Send + Sync>;
+/// Approves a persona's login macro step before it is sent: given the step's full URL and
+/// method, admits it (the resolver it is dialed with, and a permit held while it runs), or
+/// says why it may not run.
+pub type MacroGate = Arc<
+    dyn Fn(&Url, &str) -> std::pin::Pin<Box<dyn Future<Output = Result<MacroAdmit, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What a [`MacroGate`] grants one macro step.
+pub struct MacroAdmit {
+    /// The resolver the step is dialed with.
+    pub resolve: kage_wire::Resolve,
+    /// Vets the step's final HTTP/1 bytes (an enforced scope).
+    pub wire_check: Option<WireCheck>,
+    /// Held until the step's response is read (a pool slot, say).
+    pub permit: Option<Box<dyn Send>>,
+}
 
 /// Expands placeholders (`{{acct:…}}`, `{{secret:…}}`) in a login macro step's URL, body and
 /// header values at send time. Runs on a blocking thread (vault reads).
 pub type MacroExpand = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// Runs a persona's browser login (kaged drives the browser): the login and the refresh
+/// deadline in, the cookies and headers it yields out.
+pub type MacroBrowser = Arc<
+    dyn Fn(
+            kage_session::BrowserLogin,
+            Option<tokio::time::Instant>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<kage_session::BrowserHarvest, String>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+/// Edits a raw HTTP/1 request after the persona's lines are applied (a scan probe's shape: it
+/// wins over the persona).
+pub type RawEdit = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// Vets the HTTP/1 bytes a direct replay is about to send, given the target's scheme and
+/// authority: an enforced scope sees every `Host` and pipelined request after persona, probe
+/// and macro edits. An error refuses the send ([`ReplayError::Blocked`]).
+pub type WireCheck = Arc<dyn Fn(&str, &str, &[u8]) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct ReplayRequest {
@@ -188,6 +224,9 @@ pub struct ReplayRequest {
     pub raw: Option<Vec<u8>>,
     /// Scope gate of direct modes: the addresses the target may be reached at.
     pub resolve: Option<kage_wire::Resolve>,
+    /// Scope check of direct modes on the final request bytes (HTTP/2 and HTTP/3 are derived
+    /// from them).
+    pub wire_check: Option<WireCheck>,
     /// Persona (registry key) the request is sent as: its headers and cookies replace the
     /// request's, its jar learns the response, and a refresh-trigger status refreshes it
     /// once and resends (only with `macro_gate`).
@@ -197,6 +236,8 @@ pub struct ReplayRequest {
     pub macro_gate: Option<MacroGate>,
     /// Placeholder expansion of the persona's login macro steps.
     pub macro_expand: Option<MacroExpand>,
+    /// Runner of the persona's browser login, when its macro is one.
+    pub macro_browser: Option<MacroBrowser>,
     /// Browser profile id (`kage_engine::browser_profiles`): fingerprint and auto modes send
     /// with its fingerprint instead of the parent exchange's.
     pub profile: Option<String>,
@@ -206,6 +247,8 @@ pub struct ReplayRequest {
     pub tag: String,
     /// `exchanges.origin` of the recorded replay; empty records `repeater`.
     pub origin: String,
+    /// Reapplied to `raw` after every persona application (refresh retries too).
+    pub after_persona: Option<RawEdit>,
 }
 
 impl std::fmt::Debug for ReplayRequest {
@@ -346,6 +389,7 @@ impl Traffic {
                 &key,
                 Some(gate),
                 base.macro_expand.clone(),
+                base.macro_browser.clone(),
                 Some(generation),
                 deadline,
             )
@@ -377,13 +421,18 @@ impl Traffic {
             if self.sessions.snapshot(key).is_none() {
                 return Err(missing());
             }
-            req.raw = Some(
-                self.sessions
-                    .apply_raw_h1(key, url.scheme(), raw)
-                    .ok_or_else(|| InvalidReplay::RawRequest {
-                        reason: "no blank line ends the request head".to_owned(),
-                    })?,
-            );
+            let applied = self
+                .sessions
+                .apply_raw_h1(key, url.scheme(), raw)
+                .ok_or_else(|| InvalidReplay::RawRequest {
+                    reason: "no blank line ends the request head".to_owned(),
+                })?;
+            req.raw = Some(match &req.after_persona {
+                Some(edit) => {
+                    edit(&applied).map_err(|reason| InvalidReplay::RawRequest { reason })?
+                }
+                None => applied,
+            });
             return Ok(());
         }
         let mut headers: Vec<(String, String)> =
@@ -418,6 +467,7 @@ impl Traffic {
         key: &str,
         gate: Option<MacroGate>,
         expand: Option<MacroExpand>,
+        browser: Option<MacroBrowser>,
         seen_generation: Option<u64>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<u64, ReplayError> {
@@ -440,6 +490,17 @@ impl Traffic {
             .ok_or_else(|| persona_err("no refresh macro".to_owned()))?;
         self.sessions
             .refresh(key, seen, |state| async move {
+                if let Some(login) = mac.browser.clone() {
+                    let run = browser.ok_or_else(|| {
+                        "persona logs in with a browser; refresh it through kaged".to_owned()
+                    })?;
+                    let harvest = run(login, deadline).await?;
+                    let mut next = state;
+                    if next.merge_harvest(harvest) == 0 {
+                        return Err("browser login yielded no new cookies or headers".to_owned());
+                    }
+                    return Ok(next);
+                }
                 // A macro without steps replays its one recorded request: the same loop, so
                 // its Set-Cookie is learned too.
                 let steps: std::borrow::Cow<'_, [kage_session::MacroStep]> = if mac.steps.is_empty()
@@ -519,21 +580,11 @@ impl Traffic {
             .map_err(|e| format!("macro exchange read: {e}"))?
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("macro exchange {} not found", step.exchange_id))?;
-        // The step's own texts, variables filled, then placeholders expanded (vault reads).
-        let step_url = step
-            .url
-            .as_deref()
-            .map(|u| kage_session::fill_vars(u, vars))
-            .transpose()?;
-        let step_body = step
-            .body
-            .as_deref()
-            .map(|b| kage_session::fill_vars(b, vars))
-            .transpose()?;
-        let mut step_headers = Vec::with_capacity(step.set_headers.len());
-        for (n, v) in &step.set_headers {
-            step_headers.push((n.clone(), kage_session::fill_vars(v, vars)?));
-        }
+        // Expand vault placeholders on the step's static templates *before* substituting
+        // target-captured `{{var:…}}` values so a server response cannot inject `{{secret:…}}`.
+        let step_url = step.url.clone();
+        let step_body = step.body.clone();
+        let step_headers = step.set_headers.clone();
         let (step_url, step_body, step_headers) = match expand {
             Some(ex) => {
                 let ex = Arc::clone(ex);
@@ -551,12 +602,27 @@ impl Traffic {
             }
             None => (step_url, step_body, step_headers),
         };
+        let step_url = step_url
+            .as_deref()
+            .map(|u| kage_session::fill_vars(u, vars))
+            .transpose()?;
+        let step_body = step_body
+            .as_deref()
+            .map(|b| kage_session::fill_vars(b, vars))
+            .transpose()?;
+        let mut filled_headers = Vec::with_capacity(step_headers.len());
+        for (n, v) in step_headers {
+            filled_headers.push((n, kage_session::fill_vars(&v, vars)?));
+        }
+        let step_headers = filled_headers;
         let target = step_url.clone().unwrap_or_else(|| view.url.clone());
         let url = url::Url::parse(&target).map_err(|e| format!("macro url: {e}"))?;
-        let resolve = match gate {
-            Some(gate) => Some(gate(url.host_str().unwrap_or_default(), &view.method)?),
+        let admit = match gate {
+            Some(gate) => Some(gate(&url, &view.method).await?),
             None => None,
         };
+        let resolve = admit.as_ref().map(|a| Arc::clone(&a.resolve));
+        let wire_check = admit.as_ref().and_then(|a| a.wire_check.clone());
         let mut headers: Vec<(String, String)> = view
             .req_head
             .lines()
@@ -598,12 +664,14 @@ impl Traffic {
                     parent_id: step.exchange_id.clone(),
                     origin: crate::origin::MACRO.to_owned(),
                     resolve,
+                    wire_check,
                     ..ReplayRequest::default()
                 },
                 deadline,
             )
             .await
             .map_err(|e| format!("macro replay: {e}"))?;
+        drop(admit);
         let resp_headers = res
             .headers
             .iter()
@@ -796,12 +864,20 @@ impl Traffic {
             .ok_or_else(|| fail(ReplayFailure::Timeout))?
             .map_err(|e| fail(ReplayFailure::Send(e.without_url())))?;
 
+        let compressed = resp
+            .headers()
+            .contains_key(reqwest::header::CONTENT_ENCODING);
+        let wire_cap = if compressed {
+            MAX_REPLAY_RESPONSE.saturating_mul(4)
+        } else {
+            MAX_REPLAY_RESPONSE
+        };
         let read = until(deadline, async {
             let mut data = Vec::new();
             while let Some(chunk) = resp.chunk().await? {
-                let remain = (MAX_REPLAY_RESPONSE + 1).saturating_sub(data.len());
+                let remain = (wire_cap + 1).saturating_sub(data.len());
                 data.extend_from_slice(&chunk[..chunk.len().min(remain)]);
-                if data.len() > MAX_REPLAY_RESPONSE {
+                if data.len() > wire_cap {
                     break;
                 }
             }
@@ -832,8 +908,8 @@ impl Traffic {
         }
 
         let mut truncated = false;
-        if data.len() > MAX_REPLAY_RESPONSE {
-            data.truncate(MAX_REPLAY_RESPONSE);
+        if data.len() > wire_cap {
+            data.truncate(wire_cap);
             truncated = true;
         }
         // The client asks for no transparent decompression (the raw bytes are recorded), so
@@ -842,7 +918,7 @@ impl Traffic {
             .iter()
             .map(|h| (h.name.clone(), h.value.clone()))
             .collect();
-        let (data, dec_trunc) = decode_replay_body(resp.status().as_u16(), &pairs, data);
+        let (data, dec_trunc, _) = decode_replay_body(resp.status().as_u16(), &pairs, data);
         truncated |= dec_trunc;
         let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         let exchange_id = self.recorded_replay_id(&sent_nonce).await;
@@ -979,6 +1055,8 @@ struct DirectOutcome {
     raw: Vec<u8>,
     truncated: bool,
     http: ReplayHttp,
+    /// A `Content-Encoding` was removed from `body`: the recorded head drops it.
+    decoded: bool,
 }
 
 impl DirectOutcome {
@@ -989,6 +1067,7 @@ impl DirectOutcome {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
         truncated: bool,
+        decoded: bool,
     ) -> Self {
         let v = if http == ReplayHttp::Http3 { "3" } else { "2" };
         let mut raw = format!("HTTP/{v} {status}\r\n");
@@ -1005,6 +1084,7 @@ impl DirectOutcome {
             raw,
             truncated,
             http,
+            decoded,
         }
     }
 }
@@ -1174,6 +1254,10 @@ impl Traffic {
             return Err(InvalidReplay::UserInfo.into());
         }
         let wire = build_wire_request(&req, &target, &authority)?;
+        if let Some(check) = &req.wire_check {
+            check(&scheme, &authority, &wire.bytes)
+                .map_err(|reason| ReplayError::Blocked { reason })?;
+        }
         let fail = |source: ReplayFailure| ReplayError::Failed {
             method: wire.method.clone(),
             target: target.to_string(),
@@ -1232,7 +1316,7 @@ impl Traffic {
                     .map_err(|_| fail(ReplayFailure::Timeout))?
                     .map_err(wire_fail)?;
                     let host = uri_hostname(&target).to_owned();
-                    let ((status, headers, data, truncated), ja4) = fp_h3_send(
+                    let ((status, headers, data, truncated, decoded), ja4) = fp_h3_send(
                         addrs,
                         &host,
                         &tls_target,
@@ -1251,6 +1335,7 @@ impl Traffic {
                             headers,
                             data,
                             truncated,
+                            decoded,
                         ),
                         ja4,
                     )
@@ -1276,6 +1361,7 @@ impl Traffic {
                             r.headers,
                             r.body,
                             r.truncated,
+                            r.decoded,
                         ),
                         String::new(),
                     )
@@ -1339,7 +1425,7 @@ impl Traffic {
             if req.raw.is_none() {
                 normalize_multiplexed_fields(&mut fields);
             }
-            let (status, headers, data, truncated) = match &fp {
+            let (status, headers, data, truncated, decoded) = match &fp {
                 Some(fp) => fp_h2_send(io, fp, &fields, body, remaining())
                     .await
                     .map_err(|e| fail(ReplayFailure::Wire(e)))?,
@@ -1347,10 +1433,10 @@ impl Traffic {
                     let r = kage_wire::send_h2(io, &fields, body, remaining(), MAX_REPLAY_RESPONSE)
                         .await
                         .map_err(wire_fail)?;
-                    (r.status, r.headers, r.body, r.truncated)
+                    (r.status, r.headers, r.body, r.truncated, r.decoded)
                 }
             };
-            DirectOutcome::multiplexed(ReplayHttp::Http2, status, headers, data, truncated)
+            DirectOutcome::multiplexed(ReplayHttp::Http2, status, headers, data, truncated, decoded)
         } else {
             let head_request = wire.method.eq_ignore_ascii_case("HEAD");
             let r = kage_wire::send_h1(
@@ -1369,6 +1455,7 @@ impl Traffic {
                 raw: r.raw,
                 truncated: r.truncated,
                 http: ReplayHttp::Http1,
+                decoded: r.decoded,
             }
         };
         Ok(self
@@ -1455,27 +1542,8 @@ impl Traffic {
         } else {
             req.origin.clone()
         };
-        let decoded_ce = {
-            let mut single: Option<String> = None;
-            let mut stacked = false;
-            for (n, v) in resp_headers {
-                if !n.eq_ignore_ascii_case("content-encoding") {
-                    continue;
-                }
-                for tok in v.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                    if single.is_some() {
-                        stacked = true;
-                        break;
-                    }
-                    single = Some(tok.to_ascii_lowercase());
-                }
-            }
-            !stacked
-                && matches!(
-                    single.as_deref(),
-                    Some("gzip" | "x-gzip" | "deflate" | "br")
-                )
-        };
+        // A corrupt body is kept encoded, so its Content-Encoding stays with it.
+        let decoded_ce = outcome.decoded;
         let exchange = crate::RawExchange {
             method: wire.method.clone(),
             url: target.to_string(),
@@ -1735,15 +1803,24 @@ fn fields_request(
         .map_err(|e| format!("request: {e}"))
 }
 
-/// `data` with a single gzip/deflate/br/zstd `Content-Encoding` undone (capped at
-/// [`MAX_REPLAY_RESPONSE`]), and whether the cap cut it.
-fn decode_replay_body(status: u16, headers: &[(String, String)], data: Vec<u8>) -> (Vec<u8>, bool) {
+/// `data` with a single gzip/deflate/br/zstd `Content-Encoding` undone, capped at
+/// [`MAX_REPLAY_RESPONSE`] either way (a body read under the larger compressed-wire cap that
+/// did not decode is cut too), whether the cap cut it, and whether a coding was removed.
+fn decode_replay_body(
+    status: u16,
+    headers: &[(String, String)],
+    data: Vec<u8>,
+) -> (Vec<u8>, bool, bool) {
     let mut head = format!("HTTP/1.1 {status}\r\n").into_bytes();
     for (n, v) in headers {
         head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
     }
     head.extend_from_slice(b"\r\n");
-    kage_wire::http1::decode_body_capped(&head, data, MAX_REPLAY_RESPONSE)
+    let (mut body, dec_trunc, decoded) =
+        kage_wire::http1::decode_body_checked(&head, data, MAX_REPLAY_RESPONSE);
+    let cut = body.len() > MAX_REPLAY_RESPONSE;
+    body.truncate(MAX_REPLAY_RESPONSE);
+    (body, dec_trunc || cut, decoded)
 }
 
 /// Status, fields and decoded body of a fingerprinted multiplexed response.
@@ -1759,9 +1836,9 @@ fn decode_parts(parts: &http::response::Parts, data: Vec<u8>, mut truncated: boo
             )
         })
         .collect();
-    let (data, dec_trunc) = decode_replay_body(parts.status.as_u16(), &headers, data);
+    let (data, dec_trunc, decoded) = decode_replay_body(parts.status.as_u16(), &headers, data);
     truncated |= dec_trunc;
-    (parts.status.as_u16(), headers, data, truncated)
+    (parts.status.as_u16(), headers, data, truncated, decoded)
 }
 
 /// The stored form of the fingerprint a direct replay is sent with (over HTTP/3 the one
@@ -1814,8 +1891,8 @@ async fn fp_tls(
     match *fp {}
 }
 
-/// Status, headers, body and truncation of a fingerprinted HTTP/2 send.
-type H2Outcome = (u16, Vec<(String, String)>, Vec<u8>, bool);
+/// Status, headers, body, truncation and content decoding of a fingerprinted multiplexed send.
+type H2Outcome = (u16, Vec<(String, String)>, Vec<u8>, bool, bool);
 
 #[cfg(feature = "browser-fingerprint")]
 async fn fp_h2_send(
@@ -1845,4 +1922,24 @@ async fn fp_h2_send(
     _timeout: Duration,
 ) -> Result<H2Outcome, String> {
     match *fp {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_REPLAY_RESPONSE, decode_replay_body};
+
+    #[test]
+    fn an_undecoded_body_read_under_the_compressed_cap_is_cut_to_the_replay_cap() {
+        for coding in ["identity", "x-unknown", "gzip"] {
+            let headers = vec![("Content-Encoding".to_owned(), coding.to_owned())];
+            let (body, truncated, _) =
+                decode_replay_body(200, &headers, vec![b'a'; MAX_REPLAY_RESPONSE * 3]);
+            assert!(
+                body.len() <= MAX_REPLAY_RESPONSE,
+                "{coding}: {}",
+                body.len()
+            );
+            assert!(truncated, "{coding}");
+        }
+    }
 }

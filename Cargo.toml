@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["crates/kage-rewrite/fuzz"]
 
 [workspace.package]
-version = "0.2.1"
+version = "3.3.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -33,6 +33,7 @@ kage-scan = { path = "crates/kage-scan" }
 kage-assist = { path = "crates/kage-assist" }
 kage-shardx = { path = "crates/kage-shardx" }
 kage-browser = { path = "crates/kage-browser" }
+kage-sys = { path = "crates/kage-sys" }
 # Without `store` only the OTP algorithms build (kage-hook uses them).
 kage-vault = { path = "crates/kage-vault", default-features = false }
 
@@ -49,7 +50,6 @@ base64 = "0.23"
 bytes = "1"
 # Userspace WireGuard (kage-proxy WireGuard listener).
 boringtun = { version = "0.7.1", default-features = false }
-chrono = "0.4"
 flate2 = "1.1"
 form_urlencoded = "1.2.3"
 futures-util = "0.3"
@@ -65,6 +65,7 @@ hyper-util = "0.1"
 etherparse = "0.21"
 idna = "1.1"
 infer = "0.22"
+jiff = "1.1"
 loona-hpack = "0.4.3"
 nix = { version = "0.32", default-features = false }
 netstack-smoltcp = "0.2.5"
@@ -160,6 +161,14 @@ rhai = { version = "1.27", default-features = false }
 x509-parser = "0.18"
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Official MCP SDK (kage mcp), stdio server.
+rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io", "elicitation"] }
+# PKCS#11 client keys and PKCS#12 import (mTLS).
+cryptoki = "0.12"
+p12-keystore = "0.4"
+# TUN listener and the `kage run` namespace (Linux).
+tun-rs = { version = "2.8", features = ["async_tokio"] }
+rtnetlink = "0.24"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

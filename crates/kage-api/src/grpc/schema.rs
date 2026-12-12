@@ -231,11 +231,11 @@ pub fn encode_json(pool: &DescriptorPool, msg_name: &str, json: &Value) -> Resul
 }
 
 /// A message as JSON: ProtoJSON of `schema`'s message type, else the schema-less grammar of
-/// [`crate::protobuf`]; bytes that do not decode become `{"$error", "$hex"}` (first 256 bytes).
+/// [`kage_hook::protobuf`]; bytes that do not decode become `{"$error", "$hex"}` (first 256 bytes).
 pub fn message_json(schema: Option<(&DescriptorPool, &str)>, bytes: &[u8]) -> Value {
     let decoded = match schema {
         Some((pool, name)) => decode_json(pool, name, bytes),
-        None => crate::protobuf::decode(bytes),
+        None => kage_hook::protobuf::decode(bytes),
     };
     decoded.unwrap_or_else(
         |e| serde_json::json!({ "$error": e, "$hex": hex::encode(&bytes[..bytes.len().min(256)]) }),

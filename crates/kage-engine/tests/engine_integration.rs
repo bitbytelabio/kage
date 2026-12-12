@@ -2926,11 +2926,14 @@ async fn try_tunneled_get(proxy_addr: SocketAddr, target: &str, ca_pem: &[u8]) -
         .flatten()
 }
 
-#[tokio::test]
-async fn upstream_tls_policy_verifies_and_presents_client_certs() {
-    use kage_engine::{ClientCertRule, UpstreamTlsPolicy, load_ca_bundle, load_client_cert};
-
-    // An HTTPS origin requiring a client certificate.
+/// An HTTPS origin on localhost requiring a client certificate (recorded by the verifier);
+/// returns its port, verifier, certificate PEM and task.
+async fn mtls_origin() -> (
+    u16,
+    Arc<RecordingClientVerifier>,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
     let origin_ck =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("origin cert");
     let origin_pem = origin_ck.cert.pem();
@@ -2975,6 +2978,16 @@ async fn upstream_tls_policy_verifies_and_presents_client_certs() {
             });
         }
     });
+
+    (port, verifier, origin_pem, origin_task)
+}
+
+#[tokio::test]
+async fn upstream_tls_policy_verifies_and_presents_client_certs() {
+    use kage_engine::{ClientCertRule, UpstreamTlsPolicy, load_ca_bundle, load_client_cert};
+
+    // An HTTPS origin requiring a client certificate.
+    let (port, verifier, origin_pem, origin_task) = mtls_origin().await;
 
     let client_ck =
         rcgen::generate_simple_self_signed(vec!["kage-client".to_owned()]).expect("client cert");
@@ -3442,5 +3455,226 @@ async fn operator_close_ends_the_relay_when_the_origin_ignores_it() {
         .expect("the relay ends within the close drain");
     proxy.close();
     let _ = proxy_task.await;
+    origin_task.abort();
+}
+
+/// Needs a PKCS#11 token holding a private key and its certificate, both labelled `client`
+/// (`KAGE_TEST_PKCS11_KEY` overrides): `softhsm2-util --init-token --free --label kage …`, then
+/// `pkcs11-tool --write-object`. Run with `KAGE_TEST_PKCS11_MODULE=… KAGE_TEST_PKCS11_PIN=…`.
+#[tokio::test]
+#[ignore = "needs a PKCS#11 token (SoftHSM)"]
+async fn pkcs11_key_signs_client_auth() {
+    use kage_engine::{ClientCertRule, Pkcs11Spec, UpstreamTlsPolicy, load_pkcs11_key};
+    let module = std::env::var("KAGE_TEST_PKCS11_MODULE").expect("KAGE_TEST_PKCS11_MODULE");
+    let spec = Pkcs11Spec {
+        module: module.into(),
+        token: std::env::var("KAGE_TEST_PKCS11_TOKEN").unwrap_or_default(),
+        key: std::env::var("KAGE_TEST_PKCS11_KEY").unwrap_or_else(|_| "client".to_owned()),
+        pin: std::env::var("KAGE_TEST_PKCS11_PIN").ok(),
+    };
+    let key = load_pkcs11_key(&spec, None).expect("the token's key and certificate");
+    let token_cert = key.cert[0].clone();
+    let (port, verifier, _origin_pem, origin_task) = mtls_origin().await;
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let ca_pem = proxy.ca().root_cert_pem().into_bytes();
+    proxy.set_upstream_tls(UpstreamTlsPolicy::new(
+        false,
+        Vec::new(),
+        vec![ClientCertRule {
+            rule: "localhost".to_owned(),
+            matches: Arc::new(|t: &str| t.starts_with("localhost:")),
+            key,
+        }],
+    ));
+    assert_eq!(
+        try_tunneled_get(proxy_addr, &format!("localhost:{port}"), &ca_pem)
+            .await
+            .as_deref(),
+        Some("mtls-ok")
+    );
+    assert_eq!(
+        verifier.seen.lock().unwrap().as_deref(),
+        Some(token_cert.as_ref()),
+        "the origin saw the token's certificate"
+    );
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}
+
+/// A raw HTTP/2 frame: `(type, flags, stream, payload)`.
+type H2Frame = (u8, u8, u32, Vec<u8>);
+
+async fn read_h2_frame(s: &mut TcpStream) -> H2Frame {
+    let mut h = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut h))
+        .await
+        .expect("a frame in time")
+        .expect("frame header");
+    let len = usize::from(h[0]) << 16 | usize::from(h[1]) << 8 | usize::from(h[2]);
+    let mut payload = vec![0u8; len];
+    s.read_exact(&mut payload).await.expect("frame payload");
+    let stream = u32::from_be_bytes([h[5] & 0x7f, h[6], h[7], h[8]]);
+    (h[3], h[4], stream, payload)
+}
+
+fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let l = (payload.len() as u32).to_be_bytes();
+    let mut f = vec![l[1], l[2], l[3], kind, flags];
+    f.extend_from_slice(&stream.to_be_bytes());
+    f.extend_from_slice(payload);
+    f
+}
+
+/// Reads frames until `stream` ends; returns its `:status` and body. Acknowledges SETTINGS.
+async fn h2_response(
+    s: &mut TcpStream,
+    decoder: &mut loona_hpack::Decoder<'static>,
+    stream: u32,
+) -> (String, String) {
+    let (mut status, mut body) = (String::new(), Vec::new());
+    loop {
+        let (kind, flags, id, payload) = read_h2_frame(s).await;
+        match kind {
+            0x4 if flags & 0x1 == 0 => s
+                .write_all(&h2_frame(0x4, 0x1, 0, &[]))
+                .await
+                .expect("SETTINGS ACK"),
+            0x1 if id == stream => {
+                for (k, v) in decoder.decode(&payload).expect("HPACK") {
+                    if k == b":status" {
+                        status = String::from_utf8_lossy(&v).into_owned();
+                    }
+                }
+            }
+            0x0 if id == stream => body.extend_from_slice(&payload),
+            0x7 => panic!("GOAWAY: {payload:?}"),
+            _ => {}
+        }
+        if id == stream && matches!(kind, 0x0 | 0x1) && flags & 0x1 != 0 {
+            return (status, String::from_utf8_lossy(&body).into_owned());
+        }
+    }
+}
+
+/// Sends `GET <target>` with `Upgrade: h2c` to `addr`, then a second request on stream 3;
+/// returns both responses.
+async fn h2c_upgrade_two_requests(
+    addr: SocketAddr,
+    target: &str,
+    host: &str,
+    second: Vec<(&[u8], &[u8])>,
+) -> [(String, String); 2] {
+    let mut s = TcpStream::connect(addr).await.expect("connect");
+    // SETTINGS_MAX_CONCURRENT_STREAMS = 100, base64url without padding.
+    s.write_all(
+        format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n").as_bytes(),
+    )
+    .await
+    .expect("write upgrade");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut b = [0u8; 1];
+        s.read_exact(&mut b).await.expect("101 head");
+        head.push(b[0]);
+    }
+    let head = String::from_utf8_lossy(&head);
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert!(head.to_ascii_lowercase().contains("upgrade: h2c"), "{head}");
+    let mut preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    preface.extend_from_slice(&h2_frame(0x4, 0, 0, &[]));
+    s.write_all(&preface).await.expect("preface");
+    let mut decoder = loona_hpack::Decoder::new();
+    let first = h2_response(&mut s, &mut decoder, 1).await;
+    let block = kage_http::hpack::encode(&second);
+    s.write_all(&h2_frame(0x1, 0x5, 3, &block))
+        .await
+        .expect("stream 3");
+    let second = h2_response(&mut s, &mut decoder, 3).await;
+    [first, second]
+}
+
+#[tokio::test]
+async fn h2c_upgrade_answers_stream_1_and_keeps_the_connection() {
+    let (origin, origin_task) = spawn_echo_origin().await;
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let authority = origin.to_string();
+    let [first, second] = h2c_upgrade_two_requests(
+        proxy_addr,
+        &format!("http://{origin}/one"),
+        &authority,
+        vec![
+            (b":method", b"GET"),
+            (b":scheme", b"http"),
+            (b":authority", authority.as_bytes()),
+            (b":path", b"/two"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        first,
+        ("200".to_owned(), format!("host={origin} path=/one"))
+    );
+    assert_eq!(
+        second,
+        ("200".to_owned(), format!("host={origin} path=/two"))
+    );
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}
+
+#[tokio::test]
+async fn reverse_listener_accepts_h2c_upgrade() {
+    let (origin, origin_task) = spawn_echo_origin().await;
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let (_proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let rl = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reverse");
+    let raddr = rl.local_addr().expect("reverse addr");
+    let target = kage_engine::ReverseTarget::parse(&format!("http://{origin}")).expect("target");
+    let p = Arc::clone(&proxy);
+    let reverse_task = tokio::spawn(async move {
+        let _ = p.serve_reverse(rl, target).await;
+    });
+    let host = raddr.to_string();
+    let [first, second] = h2c_upgrade_two_requests(
+        raddr,
+        "/one",
+        &host,
+        vec![
+            (b":method", b"GET"),
+            (b":scheme", b"http"),
+            (b":authority", host.as_bytes()),
+            (b":path", b"/two"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        first,
+        ("200".to_owned(), format!("host={origin} path=/one"))
+    );
+    assert_eq!(
+        second,
+        ("200".to_owned(), format!("host={origin} path=/two"))
+    );
+    proxy.close();
+    let _ = proxy_task.await;
+    let _ = reverse_task.await;
     origin_task.abort();
 }

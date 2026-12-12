@@ -43,6 +43,9 @@ pub struct ClientConfig {
     /// Upstream TLS policy (extra CAs, client certificates); `verify_certificates` still
     /// forces verification on. `None`: system roots, no client certificate.
     pub tls_policy: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
+    /// Upstream proxy the connection goes through (`--upstream`/`net.routes`); `None`: direct.
+    /// HTTP/3 cannot use one.
+    pub upstream: Option<url::Url>,
 }
 
 impl Default for ClientConfig {
@@ -52,6 +55,7 @@ impl Default for ClientConfig {
             timeout: Duration::from_secs(30),
             verify_certificates: false,
             tls_policy: None,
+            upstream: None,
         }
     }
 }
@@ -126,6 +130,9 @@ impl Connection {
         if version == Version::Http3 && u.scheme() != "https" {
             return Err("HTTP/3 needs https".to_owned());
         }
+        if version == Version::Http3 && cfg.upstream.is_some() {
+            return Err("HTTP/3 cannot go through an upstream proxy".to_owned());
+        }
         let host = u.host_str().unwrap_or_default();
         let bare = host.trim_matches(|c| c == '[' || c == ']').to_owned();
         let port = u.port_or_known_default().unwrap_or(80);
@@ -142,23 +149,57 @@ impl Connection {
             format!("{bare}:{port}")
         };
         let connect = async {
+            // Without a gate the proxy resolves the name (socks5h, CONNECT by name): no local
+            // lookup leaks around it.
+            let by_name = cfg.resolve.is_none() && cfg.upstream.is_some();
             let addrs: Vec<SocketAddr> = match &cfg.resolve {
                 Some(resolve) => resolve(bare.clone(), port).await?,
+                None if by_name => Vec::new(),
                 None => tokio::net::lookup_host((bare.as_str(), port))
                     .await
                     .map_err(|e| format!("resolve {bare}: {e}"))?
                     .collect(),
             };
-            if addrs.is_empty() {
+            if addrs.is_empty() && !by_name {
                 return Err(format!("no addresses for {bare}"));
             }
             if version == Version::Http3 {
                 return h3_connect(addrs, &bare, &target, &policy, cfg.timeout).await;
             }
-            let tcp = TcpStream::connect(&addrs[..])
-                .await
-                .map_err(|e| format!("connect {bare}:{port}: {e}"))?;
-            let _ = tcp.set_nodelay(true);
+            let tcp: kage_engine::BoxUpstreamIo = match &cfg.upstream {
+                // Each allowed address through the proxy, else the name (the whole connect has
+                // one deadline).
+                Some(proxy) => {
+                    let dests: Vec<String> = if by_name {
+                        vec![target.clone()]
+                    } else {
+                        addrs.iter().map(ToString::to_string).collect()
+                    };
+                    let proxy_tls = cfg
+                        .tls_policy
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(kage_engine::UpstreamTlsPolicy::insecure()));
+                    let mut last = format!("no addresses for {bare}");
+                    let mut io = None;
+                    for a in &dests {
+                        match kage_engine::dial_upstream(Some(proxy), a, &proxy_tls).await {
+                            Ok(c) => {
+                                io = Some(c);
+                                break;
+                            }
+                            Err(e) => last = format!("connect {bare}:{port} via {proxy}: {e}"),
+                        }
+                    }
+                    io.ok_or(last)?
+                }
+                None => {
+                    let tcp = TcpStream::connect(&addrs[..])
+                        .await
+                        .map_err(|e| format!("connect {bare}:{port}: {e}"))?;
+                    let _ = tcp.set_nodelay(true);
+                    Box::new(tcp)
+                }
+            };
             if !tls {
                 return handshake(tcp, version).await;
             }
@@ -462,6 +503,51 @@ impl Transport for ClientTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn open_uses_upstream_proxy() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let proxy_addr = ln.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = ln.accept().await.expect("accept");
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .expect("reply");
+            let line = String::from_utf8_lossy(&got)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            (line, s)
+        });
+        let cfg = ClientConfig {
+            upstream: Some(url::Url::parse(&format!("http://{proxy_addr}")).expect("url")),
+            ..ClientConfig::default()
+        };
+        // The proxy gets the name: nothing is looked up locally.
+        Connection::open(&cfg, "http://target.invalid:9/", Version::Http1)
+            .await
+            .expect("open through the proxy");
+        let (line, _keep) = srv.await.expect("server");
+        assert_eq!(line, "CONNECT target.invalid:9 HTTP/1.1");
+        let err = Connection::open(&cfg, "https://127.0.0.1:9/", Version::Http3)
+            .await
+            .map(drop)
+            .expect_err("no h3 through a proxy");
+        assert!(err.contains("upstream proxy"), "{err}");
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]

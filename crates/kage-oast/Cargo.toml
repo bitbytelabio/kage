@@ -16,7 +16,7 @@ mock = ["dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:t
 aes = { workspace = true }
 base64 = { workspace = true }
 cfb-mode = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
 ctr = { workspace = true }
 getrandom = { workspace = true, features = ["sys_rng"] }
 reqwest = { workspace = true }

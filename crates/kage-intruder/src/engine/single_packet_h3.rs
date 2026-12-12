@@ -72,7 +72,13 @@ struct Pending {
     last: Option<u8>,
 }
 
-async fn run(core: Arc<EngineCore>, jobs: Vec<Job>) {
+async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
+    if !core.acquire_batch_slots(&mut jobs).await {
+        return fail_all(&core, jobs, "cancelled");
+    }
+    if jobs.is_empty() {
+        return;
+    }
     let (sender, conn_id) = match open(&core).await {
         Ok(c) => c,
         Err(e) => return fail_all(&core, jobs, &e),

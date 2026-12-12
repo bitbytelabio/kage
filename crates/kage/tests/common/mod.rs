@@ -198,6 +198,19 @@ impl Target {
     pub(crate) fn start(
         route: impl Fn(&Seen) -> (u16, &'static str, String) + Send + Sync + 'static,
     ) -> Self {
+        Self::start_full(move |r| {
+            let (status, ct, body) = route(r);
+            (status, ct, Vec::new(), body)
+        })
+    }
+
+    /// [`Self::start`] whose route also returns extra response headers.
+    pub(crate) fn start_full(
+        route: impl Fn(&Seen) -> (u16, &'static str, Vec<(String, String)>, String)
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -233,10 +246,12 @@ impl Target {
                         headers,
                         body: String::from_utf8_lossy(&body).into_owned(),
                     };
-                    let (status, ct, body) = route(&req);
+                    let (status, ct, extra, body) = route(&req);
                     seen.lock().unwrap().push(req);
+                    let extra: String =
+                        extra.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
                     let head = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: {ct}\r\nServer: TestApp/1.2.3\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status} X\r\nContent-Type: {ct}\r\nServer: TestApp/1.2.3\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = s.write_all(head.as_bytes());

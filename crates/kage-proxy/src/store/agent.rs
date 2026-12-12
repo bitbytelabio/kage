@@ -90,8 +90,16 @@ const META_COLS: &str =
 const SYNC_BATCH: i64 = 5000;
 /// Hosts named in a page's `hidden_hosts`.
 const HIDDEN_HOSTS: i64 = 5;
-/// Most decoded bytes one read returns.
-const MAX_DECODED_TOTAL: u64 = 512 << 20;
+/// Most decoded bytes one read returns, and the furthest offset a read starts at.
+pub const MAX_DECODED_TOTAL: u64 = 512 << 20;
+
+/// `(offset, len)` clamped to [`MAX_DECODED_TOTAL`]; `len == 0` means to the cap.
+#[must_use]
+pub fn clamp_range(offset: u64, len: u64) -> (u64, u64) {
+    let offset = offset.min(MAX_DECODED_TOTAL);
+    let room = MAX_DECODED_TOTAL - offset;
+    (offset, if len == 0 { room } else { len.min(room) })
+}
 /// Decoded bytes past a read drained to measure the body; past this the total is a lower bound.
 const MAX_DECODED_MEASURE: u64 = 16 << 20;
 
@@ -212,6 +220,18 @@ pub(crate) fn head_header(head: &str, name: &str) -> String {
         .find(|(n, _)| n.trim().eq_ignore_ascii_case(name))
         .map(|(_, v)| v.trim().to_owned())
         .unwrap_or_default()
+}
+
+/// Every value of `name` in an HTTP head joined by `", "` (e.g. duplicate `Content-Encoding` lines).
+pub(crate) fn head_headers_joined(head: &str, name: &str) -> String {
+    head.lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn parse_cursor(c: &str) -> Result<(i64, String)> {
@@ -411,6 +431,31 @@ impl Traffic {
             }
         }
 
+        (page.rows, page.next) = self.page_rows(&where_clause, args, cursor, limit)?;
+        Ok(page)
+    }
+
+    /// One keyset page of rows without totals: [`Self::list`] minus its COUNT queries.
+    pub fn list_rows(
+        &self,
+        q: &PageQuery,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ExchangeMeta>, Option<String>)> {
+        self.flush();
+        self.scope_sync()?;
+        let (w, args) = self.page_where(q);
+        self.page_rows(&w, args, cursor, limit.clamp(1, 500))
+    }
+
+    /// The rows of one keyset page under `where_clause` and the next page's cursor.
+    fn page_rows(
+        &self,
+        where_clause: &str,
+        args: Vec<Box<dyn ToSql>>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ExchangeMeta>, Option<String>)> {
         let mut sql =
             format!("SELECT {META_COLS},{REWRITTEN_EXISTS_SQL} FROM exchanges{where_clause}");
         let mut qargs: Vec<Box<dyn ToSql>> = args;
@@ -438,12 +483,12 @@ impl Traffic {
             }
             Ok(out)
         })?;
+        let mut next = None;
         if rows.len() > limit {
             rows.truncate(limit);
-            page.next = rows.last().map(|m| format!("{}:{}", m.ts, m.id));
+            next = rows.last().map(|m| format!("{}:{}", m.ts, m.id));
         }
-        page.rows = rows;
-        Ok(page)
+        Ok((rows, next))
     }
 
     /// Whether exchange `id` is in the scope view (`None` while the scope is unset).
@@ -451,6 +496,8 @@ impl Traffic {
         if !self.scope_active() {
             return Ok(None);
         }
+        // Queued writes first: the exchange (and its host) may not be in the table yet.
+        self.flush();
         self.scope_sync()?;
         let n: i64 = self.db.query_row(
             &format!("SELECT COUNT(*) FROM exchanges WHERE id=? AND {IN_SCOPE_SQL}"),
@@ -534,7 +581,7 @@ impl Traffic {
         self.flush();
         let (head, src, stored) = self.body_source(id, side)?;
         let content_type = head_header(&head, "Content-Type");
-        let content_encoding = head_header(&head, "Content-Encoding");
+        let content_encoding = head_headers_joined(&head, "Content-Encoding");
         let (reader, decoded): (Box<dyn Read + Send>, bool) = if decode
             && !content_encoding.is_empty()
             && !content_encoding.eq_ignore_ascii_case("identity")
@@ -571,6 +618,7 @@ impl Traffic {
         offset: u64,
         len: u64,
     ) -> Result<BodyRead> {
+        let (offset, want) = clamp_range(offset, len);
         let (mut reader, meta) = self.body_reader(id, side, decode)?;
         let BodyRead {
             decoded,
@@ -579,9 +627,20 @@ impl Traffic {
             content_encoding,
             ..
         } = meta;
+        if want == 0 {
+            return Ok(BodyRead {
+                data: Vec::new(),
+                offset,
+                total: if decoded { offset } else { stored },
+                total_exact: !decoded,
+                decoded,
+                content_type,
+                content_encoding,
+                binary: false,
+            });
+        }
         io::copy(&mut reader.by_ref().take(offset), &mut io::sink())?;
         let mut data = Vec::new();
-        let want = if len == 0 { MAX_DECODED_TOTAL } else { len };
         reader
             .by_ref()
             .take(want)
@@ -638,7 +697,7 @@ impl Traffic {
         Ok(Some(BlobLocation {
             path,
             compression,
-            content_encoding: head_header(&head, "Content-Encoding"),
+            content_encoding: head_headers_joined(&head, "Content-Encoding"),
             hash,
             plaintext_size: u64::try_from(size).unwrap_or(0),
         }))
@@ -862,6 +921,11 @@ impl Traffic {
 
     /// Findings, highest severity first, then newest.
     pub fn issues(&self, q: &IssueQuery) -> Result<Vec<IssueRow>> {
+        if q.in_scope && self.scope_active() {
+            // Hosts captured but not yet written must be classified before findings filter.
+            self.flush();
+            let _ = self.scope_sync()?;
+        }
         let mut sql = format!("SELECT {ISSUE_COLS} FROM issues WHERE id>?1");
         if q.host.is_some() {
             sql.push_str(" AND host=?2");
@@ -966,4 +1030,17 @@ pub(crate) fn ensure_issue_columns(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_DECODED_TOTAL, clamp_range};
+
+    #[test]
+    fn clamp_range_caps_offset_and_len() {
+        assert_eq!(clamp_range(0, 0), (0, MAX_DECODED_TOTAL));
+        assert_eq!(clamp_range(u64::MAX, 5), (MAX_DECODED_TOTAL, 0));
+        assert_eq!(clamp_range(10, u64::MAX), (10, MAX_DECODED_TOTAL - 10));
+        assert_eq!(clamp_range(3, 4), (3, 4));
+    }
 }

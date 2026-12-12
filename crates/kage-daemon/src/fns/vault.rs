@@ -12,7 +12,7 @@ use kage_vault::{
 use serde_json::{Value, json};
 
 use super::blocking;
-use crate::daemon::Cx;
+use crate::daemon::{Cx, Daemon};
 use crate::util::now;
 
 pub(crate) fn vault_err(e: VaultError) -> CallError {
@@ -34,6 +34,9 @@ fn secret_value(cx: &Cx, kind: &str, reference: &str, value: &[u8], reveal: bool
     let masked = mask(kind, value);
     let plain = String::from_utf8_lossy(value).into_owned();
     if cx.exec {
+        // Anything the script outputs or sends is masked by it, even when the vault's own mask
+        // table skips short values.
+        cx.s.remember_secrets(&[(plain.clone(), masked.clone())]);
         json!({"$secret": {"masked": masked, "value": plain, "ref": reference}})
     } else if reveal {
         json!(plain)
@@ -43,7 +46,7 @@ fn secret_value(cx: &Cx, kind: &str, reference: &str, value: &[u8], reveal: bool
 }
 
 /// Records a reveal (audit row + `vault-reveal` event).
-fn audit_reveal(cx: &Cx, object: &str) {
+pub(crate) fn audit_reveal(cx: &Cx, object: &str) {
     let _ = cx.d.vault.audit(&cx.s.id, "reveal", object, true);
     cx.d.events.emit(
         "vault-reveal",
@@ -115,17 +118,23 @@ fn patch_of(a: &Args<'_>) -> AccountPatch {
     }
 }
 
-/// OTP spec from `uri`, `qr` (base64 image or a file path), or `secret` + parameters.
-fn otp_spec(a: &Args<'_>) -> Result<OtpSpec, CallError> {
+/// Largest `--qr` image file.
+const MAX_QR_IMAGE: u64 = 4 << 20;
+/// Largest FUJIN CSV export.
+const MAX_FUJIN_CSV: u64 = 64 << 20;
+/// Largest FUJIN `secret.key` file.
+const MAX_KEY_FILE: u64 = 4096;
+
+/// OTP spec from `uri`, `qr` (base64 image or a file in the project), or `secret` + parameters.
+fn otp_spec(d: &Daemon, a: &Args<'_>) -> Result<OtpSpec, CallError> {
     let mut spec = if let Some(uri) = a.str("uri") {
         otpauth::parse(&uri).map_err(|e| CallError::usage(e.to_string()))?
     } else if let Some(qr) = a.str("qr") {
-        let bytes = if std::path::Path::new(&qr).is_file() {
-            std::fs::read(&qr).map_err(|e| CallError::usage(format!("read {qr}: {e}")))?
-        } else {
-            STANDARD
+        let bytes = match crate::confine::read_file_or_text(d, &qr, MAX_QR_IMAGE, "qr")? {
+            Some(b) => b,
+            None => STANDARD
                 .decode(qr.trim())
-                .map_err(|_| CallError::usage("qr: a readable file path or base64 image bytes"))?
+                .map_err(|_| CallError::usage("qr: a file in the project or base64 image bytes"))?,
         };
         let found = otpauth::qr_decode(&bytes).map_err(|e| CallError::usage(e.to_string()))?;
         let uri = found
@@ -265,6 +274,7 @@ fn ceremony(a: &Args<'_>) -> Result<Ceremony, CallError> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("account.new", Effect::Mutates)
+            .vaults_secrets()
             .doc("Creates a test account: identity fields, role/tenant (for authz.matrix), an optional generated password, and links to a mailbox (`mailbox: \"new\"` creates one) and a browser profile (`profile: \"new\"`). Values are masked in output.")
             .arg("name", "string", "account name (letters, digits, - _ . @)")
             .returns("map")
@@ -383,6 +393,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.set", Effect::Mutates)
+            .vaults_secrets()
+            .idempotent()
             .doc("Changes account fields; `password` replaces the stored password.")
             .arg("name", "string", "account name")
             .returns("map")
@@ -426,6 +438,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Deletes an account with its secrets, OTP seeds and passkeys.")
             .arg("name", "string", "account name")
             .returns("map"),
@@ -459,6 +473,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.otp_add", Effect::Mutates)
+            .vaults_secrets()
             .doc("Enrols an OTP seed from an otpauth:// URI, a QR image (file path or base64) or a base32 secret; parameters override (kind totp|hotp|steam, algorithm, digits, period, t0, counter).")
             .arg("name", "string", "account name")
             .returns("map")
@@ -478,7 +493,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             blocking(cx, move |cx| {
                 let a = Args::new("account.otp_add", &v);
                 let name = a.req_str("name")?;
-                let spec = otp_spec(&a)?;
+                let spec = otp_spec(&cx.d, &a)?;
                 cx.d.vault.otp_add(&name, &a.str_or("label", "default"), &spec).map_err(vault_err)?;
                 Ok(json!({"account": name, "kind": spec.kind.as_str(), "algorithm": spec.algorithm.as_str(), "digits": spec.digits, "period": spec.period, "counter": spec.counter, "issuer": spec.issuer, "secret": mask("otp_seed", &spec.secret)}))
             })
@@ -498,7 +513,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let spec = cx.d.vault.otp_get(&name, a.str("label").as_deref()).map_err(vault_err)?;
                 let code = cx.d.vault.otp_code(&name, a.str("label").as_deref(), at, a.i64_or("window", 0)?).map_err(vault_err)?;
                 let period = i64::try_from(spec.period.max(1)).unwrap_or(30);
-                let valid_for = period - (at - spec.t0).rem_euclid(period);
+                let valid_for = period - at.saturating_sub(spec.t0).rem_euclid(period);
                 Ok(json!({"code": code, "kind": spec.kind.as_str(), "valid_for": valid_for, "counter": spec.counter}))
             })
         },
@@ -527,6 +542,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.otp_set", Effect::Mutates)
+            .vaults_secrets()
+            .idempotent()
             .doc("Edits OTP parameters directly: counter (rollback included), period, digits, algorithm, t0, kind, secret.")
             .arg("name", "string", "account name")
             .returns("map")
@@ -559,6 +576,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.recovery_add", Effect::Mutates)
+            .vaults_secrets()
             .doc("Stores recovery codes of an account.")
             .arg("name", "string", "account name")
             .arg("codes", "array", "codes")
@@ -597,6 +615,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("secret.set", Effect::Mutates)
+            .vaults_secrets()
+            .idempotent()
             .doc("Stores a secret (token, cookie, api_key, tool key such as 2captcha.api_key / fumi.token / oast.token, …), vault-wide or on an account.")
             .arg("label", "string", "label")
             .arg("value", "string", "value")
@@ -618,7 +638,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("A secret: a Secret in scripts (usable without revealing), masked from Call unless `reveal` (audited).")
             .arg("label", "string", "label")
             .returns("any")
-            .opts(&[("account", "string", "account name"), ("reveal", "bool", "show the value (audited)")]),
+            .opts(&[("account", "string", "account name"), ("reveal", "bool", "show the value (audited)")])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("secret.get", &v);
@@ -653,6 +674,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("secret.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Deletes a secret.")
             .arg("label", "string", "label")
             .returns("map")
@@ -665,6 +688,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .secret_rm(a.str("account").as_deref(), &label)
                     .map_err(vault_err)?;
                 Ok(json!({"removed": label}))
+            })
+        },
+    );
+
+    r.register(
+        FnDesc::new("secret.forget_derived", Effect::Mutates)
+            .destructive()
+            .idempotent()
+            .doc("Forgets the values scripts derived from secrets and sent (a hex or base64 of a vault value), kept so every output masks them. Recorded traffic holding them shows them again: a reveal (audited; refused under vault.reveal=never).")
+            .returns("map"),
+        |cx: Cx, _v| {
+            blocking(cx, move |cx| {
+                let n = cx.d.vault.derived_clear().map_err(vault_err)?;
+                audit_reveal(&cx, "secret.forget_derived");
+                Ok(json!({"forgotten": n}))
             })
         },
     );
@@ -723,6 +761,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("vault.seal", Effect::Mutates)
+            .idempotent()
             .doc("Turns on AES-256-GCM sealing of secrets, OTP seeds and passkey keys. The key comes from KAGE_VAULT_KEY or a new _vault/vault.key (0600). Protects backups and disk theft only.")
             .returns("map"),
         |cx: Cx, _v| {
@@ -735,18 +774,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("vault.unseal", Effect::Mutates)
+            .idempotent()
             .doc("Turns sealing off (values stored in plaintext again).")
             .returns("map"),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
                 cx.d.vault.unseal().map_err(vault_err)?;
                 let _ = cx.d.vault.audit(&cx.s.id, "unseal", "vault", false);
+                // PKCS#11 PINs in the vault may be readable now.
+                let _ = super::net::apply(&cx.d);
                 Ok(json!({"sealed": false}))
             })
         },
     );
     r.register(
         FnDesc::new("vault.import", Effect::Mutates)
+            .vaults_secrets()
             .doc("Imports accounts from another tool. `fujin`: CSVs exported with psql `\\copy (SELECT * FROM test_accounts) TO 'test_accounts.csv' CSV HEADER` (and task_accounts, mailboxes); sealed `enc:v1:` values open with FUJIN's key (file, hex/base64, or FUJIN_SECRET_KEY). Accounts keep password, TOTP, role and mailbox (fumi addresses; Interactsh mailboxes as restorable sessions). Existing names are skipped.")
             .arg("from", "string", "fujin")
             .returns("map")
@@ -764,14 +807,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     return Err(CallError::usage("vault import supports: fujin"));
                 }
                 let read = |k: &str| -> Result<Option<String>, CallError> {
-                    a.str(k).map(|p| std::fs::read_to_string(&p).map_err(|e| CallError::usage(format!("{k} {p}: {e}")))).transpose()
+                    a.str(k)
+                        .map(|p| {
+                            crate::confine::read_confined(&cx.d, &p, MAX_FUJIN_CSV, k)
+                                .and_then(|(_, b)| String::from_utf8(b).map_err(|_| CallError::usage(format!("{k} {p}: not UTF-8"))))
+                        })
+                        .transpose()
                 };
                 let accounts = read("accounts")?.ok_or_else(|| CallError::usage("missing --accounts test_accounts.csv"))?;
                 let key_src = a.str("key").or_else(|| std::env::var("FUJIN_SECRET_KEY").ok());
                 let key = match key_src {
                     None => None,
                     Some(k) => {
-                        let text = std::fs::read_to_string(&k).unwrap_or(k);
+                        let text = match crate::confine::read_file_or_text(&cx.d, &k, MAX_KEY_FILE, "key")? {
+                            Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                            None => k,
+                        };
                         Some(kage_vault::seal::SealKey::parse(&text).map_err(|_| CallError::usage("the FUJIN key must be 32 bytes, hex or base64"))?)
                     }
                 };
@@ -936,6 +987,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("passkey.set", Effect::Mutates)
+            .idempotent()
             .doc("Edits stored passkey state: sign_count (N or none), be, bs, key (PKCS#8 base64/hex), user_handle, cred_id, aaguid, rp, user_name, discoverable.")
             .arg("passkey", "string", "passkey id or handle")
             .returns("map")
@@ -1007,6 +1059,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("passkey.import", Effect::Mutates)
+            .vaults_secrets()
             .doc("Imports a passkey from a PKCS#8 key (base64/hex) with its credential id, user handle and counter.")
             .arg("account", "string", "account name")
             .returns("map")
@@ -1060,6 +1113,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("passkey.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Deletes a passkey.")
             .arg("passkey", "string", "passkey id or handle")
             .returns("map"),

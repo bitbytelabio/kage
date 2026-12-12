@@ -18,7 +18,7 @@ use rhai::{Dynamic, FnPtr, Map};
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::{Notify, OnceCell, watch};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
@@ -271,6 +271,8 @@ pub(crate) struct Job {
     pub(crate) head_request: bool,
     /// Translate to HTTP/2 the kettled way (`to_h2`).
     pub(crate) kettled: bool,
+    /// The run's shared slot while the job is out for sending.
+    pub(crate) slot: Option<crate::script::SendSlot>,
 }
 
 pub(crate) enum Event {
@@ -318,10 +320,36 @@ impl JobQueue {
         lock(&self.inner).main.len()
     }
 
+    fn is_empty(&self) -> bool {
+        let q = lock(&self.inner);
+        q.retry.is_empty() && q.main.is_empty()
+    }
+
     fn clear(&self) {
         let mut q = lock(&self.inner);
         q.retry.clear();
         q.main.clear();
+    }
+
+    /// Waits until a job is queued, without taking it; `false` once `cancel` fires.
+    pub(crate) async fn ready(&self, cancel: &CancellationToken) -> bool {
+        loop {
+            let mut notified = pin!(self.notify.notified());
+            notified.as_mut().enable();
+            if cancel.is_cancelled() {
+                return false;
+            }
+            {
+                let q = lock(&self.inner);
+                if !(q.retry.is_empty() && q.main.is_empty()) {
+                    return true;
+                }
+            }
+            tokio::select! {
+                () = notified => {}
+                () = cancel.cancelled() => return false,
+            }
+        }
     }
 
     /// Waits for the next job; `None` once `cancel` fires. Cancel-safe.
@@ -348,6 +376,16 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 
 pub(crate) type BoxIo = Box<dyn Io>;
 
+/// What a run gives its engines: the pause flag and the response observer.
+#[derive(Clone, Default)]
+pub(crate) struct RunHooks {
+    pub(crate) pause: Option<watch::Receiver<bool>>,
+    pub(crate) on_response: Option<crate::script::OnResponse>,
+    pub(crate) slots: Option<Arc<dyn crate::script::SendSlots>>,
+    pub(crate) upstream: Option<crate::script::UpstreamFor>,
+    pub(crate) upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
+}
+
 pub(crate) struct EngineCore {
     pub(crate) cfg: EngineConfig,
     tls: Option<Arc<ClientConfig>>,
@@ -371,11 +409,21 @@ pub(crate) struct EngineCore {
     /// Set when a non-streaming run lifted `max_queue_size`.
     pub(crate) unbounded: AtomicBool,
     pub(crate) user_state: Mutex<Map>,
+    /// Bytes held in the `user_state` of every engine of the run.
+    pub(crate) user_state_bytes: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) learner: Mutex<Learner>,
     pub(crate) log: Log,
     resolve: Option<Resolve>,
     /// What `resolve` answered for the endpoint; asked once per engine.
     addrs: OnceCell<Result<Vec<SocketAddr>, String>>,
+    /// While `true`, workers take no new job (a paused run).
+    pause: Option<watch::Receiver<bool>>,
+    on_response: Option<crate::script::OnResponse>,
+    /// The run's shared cap on requests in flight.
+    slots: Option<Arc<dyn crate::script::SendSlots>>,
+    /// The upstream proxy route of the run.
+    upstream: Option<crate::script::UpstreamFor>,
+    upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
 }
 
 impl EngineCore {
@@ -386,6 +434,7 @@ impl EngineCore {
         log: Log,
         resolve: Option<Resolve>,
         tls_policy: Option<&kage_engine::UpstreamTlsPolicy>,
+        hooks: RunHooks,
     ) -> Result<EngineCore, String> {
         let target = cfg.endpoint.target();
         let quic_crypto = match (cfg.endpoint.scheme, cfg.kind) {
@@ -445,11 +494,165 @@ impl EngineCore {
             ignore_length: AtomicBool::new(false),
             unbounded: AtomicBool::new(false),
             user_state: Mutex::new(Map::new()),
+            user_state_bytes: Arc::default(),
             learner: Mutex::new(Learner::default()),
             log,
             resolve,
             addrs: OnceCell::new(),
+            pause: hooks.pause,
+            on_response: hooks.on_response,
+            slots: hooks.slots,
+            upstream: hooks.upstream,
+            upstream_tls: hooks.upstream_tls,
         })
+    }
+
+    /// Shows a response head to the run's `on_response` observer.
+    pub(crate) fn responded(&self, head: &[u8]) {
+        if let Some(cb) = &self.on_response {
+            cb(&self.cfg.endpoint.host, head);
+        }
+    }
+
+    /// Waits while the run is paused; returns `false` if cancelled while waiting.
+    async fn wait_unpaused(&self) -> bool {
+        if let Some(p) = &self.pause {
+            let mut p = p.clone();
+            tokio::select! {
+                // A dropped sender cannot pause any more: go on.
+                _ = p.wait_for(|paused| !*paused) => {}
+                () = self.cancel.cancelled() => return false,
+            }
+        }
+        !self.cancel.is_cancelled()
+    }
+
+    /// The next job to send, once the run is not paused and (with shared slots) a slot is
+    /// free; `None` when cancelled. Cancel-safe: dropping it can only drop a slot, never a job.
+    pub(crate) async fn next_job(&self) -> Option<Job> {
+        loop {
+            if !self.wait_unpaused().await {
+                return None;
+            }
+            let Some(slots) = &self.slots else {
+                return self.queue.next_job(&self.cancel).await;
+            };
+            if !self.queue.ready(&self.cancel).await {
+                return None;
+            }
+            let slot = tokio::select! {
+                s = slots.acquire(&self.cfg.endpoint.host) => s,
+                () = self.cancel.cancelled() => return None,
+            };
+            let slot = match slot {
+                Ok(s) => s,
+                Err(e) => {
+                    self.cancel(&format!("Pool: {e}"));
+                    return None;
+                }
+            };
+            // Another worker may have taken the job meanwhile: the slot goes back.
+            if let Some(mut job) = self.queue.try_next() {
+                job.slot = Some(slot);
+                return Some(job);
+            }
+        }
+    }
+
+    /// Acquires one shared send slot per job in a single-packet batch (waiting out pause and
+    /// host back-off first), so gated H2/H3 bursts respect resource pool concurrency without
+    /// deadlocking across concurrent batches. Returns `false` if cancelled/errored.
+    pub(crate) async fn acquire_batch_slots(self: &Arc<Self>, jobs: &mut Vec<Job>) -> bool {
+        if !self.wait_unpaused().await {
+            return false;
+        }
+        let Some(slots) = &self.slots else {
+            return true;
+        };
+        if jobs.is_empty() {
+            return true;
+        }
+        // Paced (rate, spacing, back-off) once per batch: a retry after contention takes plain
+        // slots, so waiting for room never spends the host's rate tokens.
+        let mut paced = false;
+        loop {
+            if !self.wait_unpaused().await {
+                return false;
+            }
+            // The pool may shrink while the batch waits: what no longer fits fails.
+            let cap = slots.capacity().max(1);
+            if jobs.len() > cap {
+                let err = format!("gate exceeds pool max_concurrent ({cap})");
+                for job in jobs.split_off(cap) {
+                    self.fail_permanently(job, err.clone());
+                }
+            }
+            let need = jobs.len();
+            let first = if paced {
+                match slots.try_acquire_burst() {
+                    Some(s) => s,
+                    None => {
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_millis(15)) => {}
+                            () = self.cancel.cancelled() => return false,
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                let first = tokio::select! {
+                    s = slots.acquire(&self.cfg.endpoint.host) => s,
+                    () = self.cancel.cancelled() => return false,
+                };
+                match first {
+                    Ok(s) => {
+                        paced = true;
+                        s
+                    }
+                    Err(e) => {
+                        self.cancel(&format!("Pool: {e}"));
+                        return false;
+                    }
+                }
+            };
+            let mut got = Vec::with_capacity(need);
+            got.push(first);
+            while got.len() < need {
+                match slots.try_acquire_burst() {
+                    Some(s) => got.push(s),
+                    None => break,
+                }
+            }
+            if got.len() == need {
+                for (job, slot) in jobs.iter_mut().zip(got) {
+                    job.slot = Some(slot);
+                }
+                return true;
+            }
+            // Another concurrent job holds some permits: drop ours and retry shortly so two
+            // concurrent batches cannot deadlock each other.
+            drop(got);
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(15)) => {}
+                () = self.cancel.cancelled() => return false,
+            }
+        }
+    }
+
+    /// Another queued job for a pipelined batch; with shared slots only while one is free now
+    /// and the host is not backed off (attached to the job).
+    pub(crate) fn try_next_slotted(&self) -> Option<Job> {
+        let Some(slots) = &self.slots else {
+            return self.queue.try_next();
+        };
+        // A slot takes a rate token and a start: only when there is a job to spend them on.
+        if self.queue.is_empty() {
+            return None;
+        }
+        let slot = slots.try_acquire(&self.cfg.endpoint.host)?;
+        let mut job = self.queue.try_next()?;
+        job.slot = Some(slot);
+        Some(job)
     }
 
     pub(crate) fn state(&self) -> u8 {
@@ -530,6 +733,7 @@ impl EngineCore {
             rec.ttfb_us = signed_us(sent, resp.header_end_at);
             rec.ttlb_us = signed_us(sent, resp.body_end_at);
             rec.arrival_us = self.us_since_start(resp.header_end_at);
+            self.responded(&resp.head);
             let mut response = resp.head;
             response.extend_from_slice(&resp.body);
             rec.set_response(Some(response));
@@ -556,6 +760,7 @@ impl EngineCore {
             return self.fail_permanently(job, "not processed by the server".to_owned());
         }
         unreach_gate(&mut job);
+        job.slot = None;
         self.queue.push_retry(job);
     }
 
@@ -597,6 +802,7 @@ impl EngineCore {
                 "Autorecovering error ({err}); retrying request {id}"
             ));
             unreach_gate(&mut job);
+            job.slot = None;
             self.queue.push_retry(job);
             return;
         }
@@ -657,14 +863,29 @@ impl EngineCore {
     }
 
     /// Opens a QUIC connection to the endpoint offering ALPN `h3` (HTTP/3 engine).
+    /// The upstream proxy this engine's TCP connections go through.
+    fn proxy(&self) -> Option<url::Url> {
+        let ep = &self.cfg.endpoint;
+        self.upstream
+            .as_ref()
+            .and_then(|f| f(&kage_scope::join_host_port(&ep.host, &ep.port.to_string())))
+    }
+
     pub(crate) async fn connect_quic(&self) -> Result<kage_quic::quinn::Connection, String> {
+        if self.proxy().is_some() {
+            return Err("HTTP/3 cannot go through an upstream proxy".to_owned());
+        }
         let ep = &self.cfg.endpoint;
         let addrs = match &self.resolve {
             Some(resolve) => self.allowed_addrs(resolve).await?,
-            None => tokio::net::lookup_host((ep.host.as_str(), ep.port))
-                .await
-                .map_err(|e| format!("resolve {}: {e}", ep.host))?
-                .collect(),
+            None => tokio::time::timeout(
+                self.cfg.timeout,
+                tokio::net::lookup_host((ep.host.as_str(), ep.port)),
+            )
+            .await
+            .map_err(|_| format!("resolve {} timed out", ep.host))?
+            .map_err(|e| format!("resolve {}: {e}", ep.host))?
+            .collect(),
         };
         let crypto = self
             .quic_crypto
@@ -688,15 +909,53 @@ impl EngineCore {
             Some(resolve) => Some(self.allowed_addrs(resolve).await?),
             None => None,
         };
-        let tcp = kage_wire::connect_tcp(addrs.as_deref(), &ep.host, ep.port, self.cfg.timeout)
-            .await
-            .map_err(|e| match e {
-                kage_wire::WireError::Timeout => "connect timed out".to_owned(),
-                kage_wire::WireError::Dial(e) => e,
-                other => other.to_string(),
-            })?;
+        let tcp: BoxIo = match self.proxy() {
+            Some(proxy) => {
+                // Through the route's proxy: each allowed address (or the name), one deadline.
+                let targets: Vec<String> = match &addrs {
+                    Some(a) => a.iter().map(ToString::to_string).collect(),
+                    None => vec![kage_scope::join_host_port(&ep.host, &ep.port.to_string())],
+                };
+                // An HTTPS upstream proxy is verified like the target when the engine asks to.
+                let tls = Arc::new(
+                    self.upstream_tls
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_else(kage_engine::UpstreamTlsPolicy::insecure)
+                        .or_verify(self.cfg.verify_certificates),
+                );
+                let deadline = tokio::time::Instant::now() + self.cfg.timeout;
+                let mut last = "the route allows no address".to_owned();
+                let mut io = None;
+                for t in targets {
+                    match tokio::time::timeout_at(
+                        deadline,
+                        kage_engine::dial_upstream(Some(&proxy), &t, &tls),
+                    )
+                    .await
+                    {
+                        Ok(Ok(c)) => {
+                            io = Some(c);
+                            break;
+                        }
+                        Ok(Err(e)) => last = e.to_string(),
+                        Err(_) => return Err("connect timed out".to_owned()),
+                    }
+                }
+                Box::new(io.ok_or(last)?)
+            }
+            None => Box::new(
+                kage_wire::connect_tcp(addrs.as_deref(), &ep.host, ep.port, self.cfg.timeout)
+                    .await
+                    .map_err(|e| match e {
+                        kage_wire::WireError::Timeout => "connect timed out".to_owned(),
+                        kage_wire::WireError::Dial(e) => e,
+                        other => other.to_string(),
+                    })?,
+            ),
+        };
         let Some(tls) = &self.tls else {
-            return Ok((Box::new(tcp), None));
+            return Ok((tcp, None));
         };
         let name =
             kage_engine::server_name_for_upstream("", &ep.host).map_err(|e| e.to_string())?;

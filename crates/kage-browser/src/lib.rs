@@ -70,6 +70,12 @@ pub struct StartOptions {
 }
 
 impl Engine {
+    /// Uses the installed engine as is: no download or update check from now on (until an
+    /// explicit [`Self::install`]). Fails when no engine is installed.
+    pub fn use_installed(&self) -> Result<()> {
+        self.sdk.runtime.use_installed().map_err(engine_err)
+    }
+
     /// Profiles live under `profiles_dir`; the engine cache is per user.
     pub fn new(profiles_dir: PathBuf, provider: &str) -> Result<Self> {
         let sdk = ShardX::new(ShardXOptions {
@@ -243,19 +249,16 @@ impl Running {
     }
 
     /// Page targets: `(target id, url)`.
-    pub async fn pages(&self) -> Result<Vec<(String, String)>> {
+    /// Page targets as `(target id, url, browserContextId)`.
+    pub async fn pages(&self) -> Result<Vec<(String, String, String)>> {
         let r = self.call(None, "Target.getTargets", json!({})).await?;
+        let s = |t: &Value, k: &str| t[k].as_str().unwrap_or_default().to_owned();
         Ok(r["targetInfos"]
             .as_array()
             .map(|ts| {
                 ts.iter()
                     .filter(|t| t["type"] == "page")
-                    .map(|t| {
-                        (
-                            t["targetId"].as_str().unwrap_or_default().to_owned(),
-                            t["url"].as_str().unwrap_or_default().to_owned(),
-                        )
-                    })
+                    .map(|t| (s(t, "targetId"), s(t, "url"), s(t, "browserContextId")))
                     .collect()
             })
             .unwrap_or_default())
@@ -295,7 +298,7 @@ impl Running {
             self.drop_target(&t).await;
         }
         let target = match self.pages().await?.into_iter().next() {
-            Some((t, _)) => t,
+            Some((t, _, _)) => t,
             None => self
                 .call(None, "Target.createTarget", json!({"url": "about:blank"}))
                 .await?["targetId"]
@@ -313,46 +316,86 @@ impl Running {
     /// Navigates the driven page and waits for its load event (≤ `wait`).
     pub async fn goto(&self, url: &str, wait: Duration) -> Result<Value> {
         let sid = self.page().await?;
+        self.goto_session(&sid, url, wait).await
+    }
+
+    /// Navigates the page of session `sid` (attached, `Page` enabled) and waits for its load
+    /// event (≤ `wait`).
+    pub async fn goto_session(&self, sid: &str, url: &str, wait: Duration) -> Result<Value> {
+        self.goto_session_ext(sid, url, wait, &|| Duration::ZERO)
+            .await
+    }
+
+    /// [`Self::goto_session`] whose `wait` does not count time `paused` reports (a paused job).
+    pub async fn goto_session_ext(
+        &self,
+        sid: &str,
+        url: &str,
+        wait: Duration,
+        paused: &(dyn Fn() -> Duration + Send + Sync),
+    ) -> Result<Value> {
         let mut ev = self.cdp.subscribe();
         let nav = self
-            .call(Some(&sid), "Page.navigate", json!({"url": url}))
+            .cdp
+            .call_ext(
+                Some(sid),
+                "Page.navigate",
+                json!({"url": url}),
+                CALL_TIMEOUT,
+                paused,
+            )
             .await?;
         if let Some(e) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
             return Err(Error::Page(format!("navigate {url}: {e}")));
         }
-        let loaded = tokio::time::timeout(wait, async {
-            loop {
-                match ev.recv().await {
-                    Ok(e)
-                        if e.method == "Page.loadEventFired"
-                            && e.session_id.as_deref() == Some(sid.as_str()) =>
-                    {
-                        return true;
-                    }
-                    Ok(_) => {}
-                    // A busy page overflowed the event buffer, maybe past the load event: ask.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let state = self.eval("document.readyState").await.ok();
-                        if state.as_ref().and_then(Value::as_str) == Some("complete") {
-                            return true;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+        let (start, p0) = (tokio::time::Instant::now(), paused());
+        let loaded = loop {
+            let deadline = (start + wait + paused().saturating_sub(p0))
+                .max(tokio::time::Instant::now() + cdp::PAUSED_POLL);
+            match tokio::time::timeout_at(deadline, ev.recv()).await {
+                Ok(Ok(e))
+                    if e.method == "Page.loadEventFired"
+                        && e.session_id.as_deref() == Some(sid) =>
+                {
+                    break true;
                 }
+                Ok(Ok(_)) => {}
+                // A busy page overflowed the event buffer, maybe past the load event: ask.
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let state = self.eval_session(sid, "document.readyState").await.ok();
+                    if state.as_ref().and_then(Value::as_str) == Some("complete") {
+                        break true;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break false,
+                // Paused meanwhile: the deadline moved.
+                Err(_)
+                    if tokio::time::Instant::now() < start + wait + paused().saturating_sub(p0) => {
+                }
+                Err(_) => break false,
             }
-        })
-        .await
-        .unwrap_or(false);
-        let href = self.eval("location.href").await.unwrap_or(Value::Null);
-        let title = self.eval("document.title").await.unwrap_or(Value::Null);
+        };
+        let href = self
+            .eval_session(sid, "location.href")
+            .await
+            .unwrap_or(Value::Null);
+        let title = self
+            .eval_session(sid, "document.title")
+            .await
+            .unwrap_or(Value::Null);
         Ok(json!({"url": href, "title": title, "loaded": loaded, "frame": nav["frameId"]}))
     }
 
     /// Evaluates JS in the driven page (promises awaited, value returned by value).
     pub async fn eval(&self, js: &str) -> Result<Value> {
         let sid = self.page().await?;
+        self.eval_session(&sid, js).await
+    }
+
+    /// Evaluates JS in the page of session `sid` (promises awaited, value by value).
+    pub async fn eval_session(&self, sid: &str, js: &str) -> Result<Value> {
         let r = self
-            .call(Some(&sid), "Runtime.evaluate", json!({"expression": js, "returnByValue": true, "awaitPromise": true, "userGesture": true}))
+            .call(Some(sid), "Runtime.evaluate", json!({"expression": js, "returnByValue": true, "awaitPromise": true, "userGesture": true}))
             .await?;
         if let Some(ex) = r.get("exceptionDetails") {
             let text = ex["exception"]["description"]

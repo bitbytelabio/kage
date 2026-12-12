@@ -4,7 +4,9 @@
 
 mod common;
 
-use std::process::Command;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -373,6 +375,14 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// `X*Y` of the first `{{X*Y}}` in `q` (decimal digits only), as a template engine would.
+fn template_product(q: &str) -> Option<u64> {
+    let start = q.find("{{")? + 2;
+    let end = start + q[start..].find("}}")?;
+    let (x, y) = q[start..end].split_once('*')?;
+    Some(x.parse::<u64>().ok()? * y.parse::<u64>().ok()?)
+}
+
 #[test]
 fn builtin_active_checks_find_injections_with_cwe() {
     let p = Project::new("active");
@@ -388,8 +398,8 @@ fn builtin_active_checks_find_injections_with_cwe() {
         if q.contains('\'') {
             body = "You have an error in your SQL syntax; check the manual".to_owned();
         }
-        if q.contains("{{7*191}}") {
-            body = "<p>1337</p>".to_owned();
+        if let Some(n) = template_product(&q) {
+            body = format!("<p>{n}</p>");
         }
         if q.contains("etc/passwd") {
             body = "root:x:0:0:root:/root:/bin/bash".to_owned();
@@ -570,7 +580,7 @@ fn har_spec_and_snippets_through_the_registry() {
         Some(2)
     );
 
-    let har = p.root.join("out.har");
+    let har = p.root.join("proj/out.har");
     let e = p.json(
         "t",
         &[
@@ -590,7 +600,7 @@ fn har_spec_and_snippets_through_the_registry() {
             .contains("/v1/items")
     );
 
-    let spec = p.root.join("api.json");
+    let spec = p.root.join("proj/api.json");
     std::fs::write(
         &spec,
         format!(
@@ -826,7 +836,7 @@ fn graphql_through_the_daemon_and_schema_imports() {
     let api = rows(&p.ok("t", &["ls", "--origin", "api", "--limit", "50"]));
     assert!(api.len() >= 2, "{api:?}");
 
-    let sdl = p.root.join("schema.graphql");
+    let sdl = p.root.join("proj/schema.graphql");
     std::fs::write(
         &sdl,
         "type Query { user(id: ID!): User }\ntype User { id: ID! name: String }\n",
@@ -841,7 +851,7 @@ fn graphql_through_the_daemon_and_schema_imports() {
         (Some("graphql"), Some(1)),
         "{imp}"
     );
-    let wsdl = p.root.join("svc.wsdl");
+    let wsdl = p.root.join("proj/svc.wsdl");
     std::fs::write(
         &wsdl,
         format!(
@@ -1023,4 +1033,587 @@ fn crawl_job_spiders_links_forms_and_robots() {
         show["result"]["out_of_scope_links"].as_i64().unwrap() >= 1,
         "{show}"
     );
+}
+
+#[test]
+fn job_pause_resume_survives_a_daemon_restart() {
+    let p = Project::new("pause");
+    let app = Target::start(|_| {
+        std::thread::sleep(Duration::from_millis(200));
+        (200, "text/plain", "ok".to_owned())
+    });
+    let payloads: Vec<String> = (0..40).map(|i| format!("pay{i:02}")).collect();
+    std::fs::write(p.root.join("proj/40.txt"), payloads.join("\n")).unwrap();
+    let url = app.url("/x?p=AAA");
+    let job = p.json(
+        "t",
+        &[
+            "job",
+            "start",
+            "intruder",
+            "--url",
+            &url,
+            "--marker",
+            "AAA",
+            "--payloads",
+            "@40.txt",
+            "--concurrency",
+            "1",
+        ],
+    );
+    let jid = job["job"].as_str().unwrap().to_owned();
+    let count = || {
+        p.json("t", &["job", "show", &jid])["done"]
+            .as_i64()
+            .unwrap()
+    };
+    eventually(30, || (count() >= 5).then_some(()));
+    let paused = p.json("t", &["job", "pause", &jid]);
+    assert_eq!(paused["state"], "paused", "{paused}");
+    // The request in flight may still land; after that nothing moves.
+    std::thread::sleep(Duration::from_millis(600));
+    let held = count();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(count(), held, "a paused job sends nothing");
+    assert!(held < 40, "paused before the end: {held}");
+
+    // A paused job does not hold a plain stop back, and stays paused across it.
+    p.ok("t", &["daemon", "stop"]);
+    let shown = p.json("t", &["job", "show", &jid]);
+    assert_eq!(shown["state"], "paused", "{shown}");
+
+    let resumed = p.json("t", &["job", "resume", &jid]);
+    assert_eq!(resumed["state"], "running", "{resumed}");
+    assert_eq!(resumed["resumed_from"], held, "{resumed}");
+    let done: Value = eventually(120, || {
+        let v = p.json("t", &["job", "wait", &jid, "--timeout", "55"]);
+        v.get("pending").is_none().then_some(v)
+    });
+    assert_eq!(done["state"], "done", "{done}");
+
+    let got = rows(&p.ok("t", &["job", "rows", &jid, "--limit", "100"]));
+    assert_eq!(got.len(), 40, "{got:?}");
+    let mut labels: Vec<i64> = got
+        .iter()
+        .map(|r| r["label"].as_str().unwrap().parse().unwrap())
+        .collect();
+    labels.sort_unstable();
+    assert_eq!(labels, (0..40).collect::<Vec<i64>>());
+    let mut sent: Vec<String> = app
+        .requests()
+        .iter()
+        .filter_map(|r| {
+            r.line
+                .split_once("p=")
+                .map(|(_, rest)| rest.split(' ').next().unwrap_or_default().to_owned())
+        })
+        .collect();
+    sent.sort();
+    assert_eq!(sent, payloads, "the target saw each payload once");
+}
+
+#[test]
+fn pool_backs_off_on_429_and_jobs_share_it() {
+    let p = Project::new("pool");
+    let n = std::sync::Arc::new(AtomicU64::new(0));
+    let n2 = std::sync::Arc::clone(&n);
+    let app = Target::start_full(move |_| {
+        // The first request seeds the history; the job's first two are throttled.
+        let i = n2.fetch_add(1, Ordering::SeqCst);
+        let tok = vec![("X-Token".to_owned(), format!("t{i:04}"))];
+        if (1..=2).contains(&i) {
+            let mut h = tok;
+            h.push(("Retry-After".to_owned(), "1".to_owned()));
+            (429, "text/plain", h, "slow down".to_owned())
+        } else {
+            (200, "text/plain", tok, "ok".to_owned())
+        }
+    });
+    let tag = p.json("t", &["session", "info"])["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fetch(&p.proxy(), &tag, &app.url("/tok"));
+    let ex = eventually(10, || {
+        lines(&p.ok("t", &["ls"]))
+            .into_iter()
+            .find(|r| r["url"].as_str().is_some_and(|u| u.ends_with("/tok")))
+            .and_then(|r| r["id"].as_str().map(str::to_owned))
+    });
+    let set = p.json(
+        "t",
+        &[
+            "pool",
+            "set",
+            "slow",
+            "--max-concurrent",
+            "1",
+            "--delay-ms",
+            "100",
+        ],
+    );
+    assert_eq!(set["max_concurrent"], 1, "{set}");
+    // `watch --since N` replays the events after N.
+    let mark = p.json(
+        "t",
+        &[
+            "call",
+            "session.emit",
+            r#"{"kind":"note","text":"pool test"}"#,
+        ],
+    )["seq"]
+        .as_i64()
+        .unwrap();
+    let started = Instant::now();
+    let job = p.json(
+        "t",
+        &[
+            "job",
+            "start",
+            "sequencer",
+            "--from",
+            &ex,
+            "--count",
+            "6",
+            "--header",
+            "X-Token",
+            "--pool",
+            "slow",
+        ],
+    );
+    let jid = job["job"].as_str().unwrap().to_owned();
+    let done: Value = eventually(60, || {
+        let v = p.json("t", &["job", "wait", &jid, "--timeout", "30"]);
+        v.get("pending").is_none().then_some(v)
+    });
+    assert_eq!(done["state"], "done", "{done}");
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the 429s held the job back: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(n.load(Ordering::SeqCst), 7, "seed + 6 samples");
+
+    let mut child = p
+        .cmd("t", None)
+        .args(["watch", "--lines", "--since", &mark.to_string()])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Read on a thread: `watch` streams forever, so a missing event must not block the test.
+    let out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        for line in out.lines().map_while(Result::ok) {
+            if line.contains("pool-backoff") {
+                let _ = tx.send(line);
+                return;
+            }
+        }
+    });
+    let backoff = rx.recv_timeout(Duration::from_secs(20));
+    let _ = child.kill();
+    let _ = child.wait();
+    let line = backoff.expect("a pool-backoff event");
+    assert!(line.contains("pool slow") && line.contains("429"), "{line}");
+
+    let pools = rows(&p.ok("t", &["pool", "ls"]));
+    let names: Vec<&str> = pools.iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(names, ["default", "slow"], "{pools:?}");
+    assert_eq!(
+        p.kage("t", &["pool", "rm", "default"]).status.code(),
+        Some(2)
+    );
+}
+
+/// `kage run` (Linux, unprivileged user namespaces, curl): the command's plain HTTP to a LAN
+/// address goes through kaged and is recorded under the session tag.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs Linux user + network namespaces, /dev/net/tun and curl"]
+fn run_captures_a_process_in_its_own_netns() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let p = Project::new("netns-run");
+    let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnetns-ok",
+            );
+        }
+    });
+    // A routable address of this host (connecting a UDP socket sends nothing).
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("192.0.2.1:9").unwrap();
+    let ip = probe.local_addr().unwrap().ip();
+    let url = format!("http://{ip}:{port}/from-netns");
+
+    let out = p.ok("t", &["run", "--", "curl", "-sS", "--max-time", "10", &url]);
+    assert_eq!(out, "netns-ok");
+    let tag = p.json("t", &["session", "info"])["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rows = eventually(10, || {
+        let rows = lines(&p.ok("t", &["ls", "--scope", "all"]));
+        rows.iter()
+            .any(|r| r.to_string().contains("/from-netns"))
+            .then_some(rows)
+    });
+    let row = rows
+        .iter()
+        .find(|r| r.to_string().contains("/from-netns"))
+        .unwrap();
+    assert!(row.to_string().contains(&tag), "{row}");
+}
+
+/// A login app: `/login` form, `POST /login` sets `sid` for alice and redirects to `/home`,
+/// `/private` answers 401 without the session.
+fn login_app() -> Target {
+    Target::start_full(|r| {
+        let cookie = r.header("cookie").unwrap_or_default().to_owned();
+        let path = r.line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        if r.line.starts_with("POST /login") {
+            return if r.body == "u=alice&p=pw-alice-1" {
+                (
+                    303,
+                    "text/plain",
+                    vec![
+                        ("Set-Cookie".to_owned(), "sid=good; Path=/".to_owned()),
+                        ("Location".to_owned(), "/home".to_owned()),
+                    ],
+                    String::new(),
+                )
+            } else {
+                (403, "text/plain", Vec::new(), "bad login".to_owned())
+            };
+        }
+        match path.as_str() {
+            "/login" => (
+                200,
+                "text/html",
+                Vec::new(),
+                r#"<form method="post" action="/login"><input id="u" name="u"><input id="p" name="p" type="password"><button id="go">Go</button></form>"#.to_owned(),
+            ),
+            "/home" => (200, "text/html", Vec::new(), "<h1 id=\"hi\">home</h1>".to_owned()),
+            _ if cookie.contains("sid=good") => (200, "text/plain", Vec::new(), "secret".to_owned()),
+            _ => (401, "text/plain", Vec::new(), "login first".to_owned()),
+        }
+    })
+}
+
+#[test]
+#[ignore = "needs the browser engine (kage browser engine check)"]
+fn browser_login_refreshes_persona() {
+    let p = Project::new("browser-login");
+    let app = login_app();
+    p.ok(
+        "t",
+        &[
+            "account",
+            "new",
+            "alice",
+            "--user",
+            "alice",
+            "--password",
+            "pw-alice-1",
+        ],
+    );
+    p.ok("t", &["browser", "new", "p1"]);
+    let login = json!({
+        "profile": "p1",
+        "steps": [
+            {"action": "goto", "url": app.url("/login")},
+            {"action": "fill", "selector": "#u", "value": "{{acct:alice.username}}"},
+            {"action": "fill", "selector": "#p", "value": "{{acct:alice.password}}"},
+            {"action": "click", "selector": "#go"}
+        ],
+        "success_url": "/home"
+    });
+    let set = json!({"key": "alice", "browser_login": login, "refresh_on": [401]});
+    let shown = p.json("t", &["call", "persona.set", &set.to_string()]);
+    assert_eq!(shown["browser_login"]["steps"], 4, "{shown}");
+    let r = p.json(
+        "t",
+        &[
+            "call",
+            "http.send",
+            &json!({"url": app.url("/private"), "persona": "alice"}).to_string(),
+        ],
+    );
+    assert_eq!(
+        r["s"], 200,
+        "the 401 refreshed the persona in the browser: {r}"
+    );
+    let persona = p.json(
+        "t",
+        &["call", "persona.show", r#"{"key":"alice","reveal":true}"#],
+    );
+    assert!(persona.to_string().contains("good"), "{persona}");
+    assert!(
+        app.requests()
+            .iter()
+            .any(|s| s.line.starts_with("POST /login") && s.body == "u=alice&p=pw-alice-1")
+    );
+}
+
+#[test]
+#[ignore = "needs the browser engine (kage browser engine check)"]
+fn browser_record_captures_cdp_driven_login() {
+    let p = Project::new("browser-record");
+    let app = login_app();
+    p.ok(
+        "t",
+        &[
+            "account",
+            "new",
+            "alice",
+            "--user",
+            "alice",
+            "--password",
+            "pw-alice-1",
+        ],
+    );
+    p.ok("t", &["browser", "new", "p1"]);
+    let start =
+        json!({"name": "p1", "url": app.url("/login"), "account": "alice", "headed": false});
+    p.json("t", &["call", "browser.record_start", &start.to_string()]);
+    let cdp = |method: &str, params: Value| {
+        let args = json!({"name": "p1", "method": method, "params": params, "recording": true});
+        p.json("t", &["call", "browser.cdp", &args.to_string()])
+    };
+    let eval = |js: &str| {
+        cdp(
+            "Runtime.evaluate",
+            json!({"expression": js, "returnByValue": true}),
+        )["result"]["value"]
+            .clone()
+    };
+    eventually(15, || {
+        (eval("!!document.querySelector('#go')") == json!(true)).then_some(())
+    });
+    eval("document.querySelector('#u').focus()");
+    cdp("Input.insertText", json!({"text": "alice"}));
+    eval("document.querySelector('#p').focus()");
+    cdp("Input.insertText", json!({"text": "pw-alice-1"}));
+    let at = eval(
+        "(() => { const r = document.querySelector('#go').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()",
+    );
+    for kind in ["mousePressed", "mouseReleased"] {
+        cdp(
+            "Input.dispatchMouseEvent",
+            json!({"type": kind, "x": at[0], "y": at[1], "button": "left", "clickCount": 1}),
+        );
+    }
+    eventually(15, || {
+        let shown = p.json("t", &["call", "browser.record_show", r#"{"name":"p1"}"#]);
+        shown["url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/home"))
+            .then_some(())
+    });
+    let stop = p.json(
+        "t",
+        &[
+            "call",
+            "browser.record_stop",
+            r#"{"name":"p1","persona":"alice"}"#,
+        ],
+    );
+    let text = stop.to_string();
+    assert!(text.contains("{{acct:alice.password}}"), "{text}");
+    assert!(text.contains("{{acct:alice.username}}"), "{text}");
+    assert!(!text.contains("pw-alice-1"), "{text}");
+    assert_eq!(stop["login"]["success_url"], "/home", "{text}");
+    let steps = stop["login"]["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["action"], "goto", "{text}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["action"] == "click" && s["selector"] == "#go"),
+        "{text}"
+    );
+    let persona = p.json("t", &["call", "persona.show", r#"{"key":"alice"}"#]);
+    assert_eq!(persona["browser_login"]["profile"], "p1", "{persona}");
+}
+
+#[test]
+#[ignore = "needs the browser engine (kage browser engine check)"]
+fn spa_crawl_clicks_into_client_routes() {
+    const SPA: &str = r#"<div id="app"></div><script>
+function render() {
+  const app = document.getElementById('app');
+  if (location.pathname === '/items') {
+    app.innerHTML = '<button id="details">Details</button> <button id="del">Delete</button>';
+    document.getElementById('details').onclick = () => fetch('/api/items/1').then((r) => r.text()).then((t) => { app.insertAdjacentHTML('beforeend', '<p class="item">' + t + '</p>'); });
+    document.getElementById('del').onclick = () => fetch('/api/delete');
+  } else {
+    app.innerHTML = '<button id="load">Load items</button>';
+    document.getElementById('load').onclick = () => fetch('/api/items').then((r) => r.json()).then(() => { history.pushState({}, '', '/items'); render(); });
+  }
+}
+render();
+</script>"#;
+    let p = Project::new("spa-crawl");
+    let app = Target::start(|r| {
+        let path = r.line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        match path.as_str() {
+            "/" | "/items" => (200, "text/html", SPA.to_owned()),
+            "/api/items" => (200, "application/json", "[1]".to_owned()),
+            "/api/items/1" => (200, "application/json", r#"{"id":1}"#.to_owned()),
+            "/api/delete" => (200, "application/json", "{}".to_owned()),
+            _ => (404, "text/plain", "nope".to_owned()),
+        }
+    });
+    p.ok("t", &["browser", "new", "p1"]);
+    let job = p.json(
+        "t",
+        &[
+            "job",
+            "start",
+            "crawl",
+            "--url",
+            &app.url("/"),
+            "--browser",
+            "p1",
+            "--spa",
+            "--max-pages",
+            "20",
+        ],
+    );
+    let jid = job["job"].as_str().unwrap();
+    let done: Value = eventually(170, || {
+        let v = p.json("t", &["job", "wait", jid, "--timeout", "30"]);
+        (v["state"] != "running").then_some(v)
+    });
+    assert_eq!(done["state"], "done", "{done}");
+    let rows = lines(&p.ok("t", &["job", "rows", jid, "--limit", "100"]));
+    let endpoints: Vec<String> = rows
+        .iter()
+        .filter_map(|r| {
+            let extra: Value = match &r["extra"] {
+                Value::String(s) => serde_json::from_str(s).ok()?,
+                v => v.clone(),
+            };
+            (extra["via"] == "spa").then_some(extra["endpoints"].clone())
+        })
+        .flat_map(|e| e.as_array().cloned().unwrap_or_default())
+        .filter_map(|e| e.as_str().map(str::to_owned))
+        .collect();
+    for want in [
+        format!("GET {}", app.url("/api/items")),
+        format!("GET {}", app.url("/api/items/1")),
+    ] {
+        assert!(
+            endpoints.contains(&want),
+            "{want} in {endpoints:?}\n{rows:?}"
+        );
+    }
+    assert!(
+        !app.requests()
+            .iter()
+            .any(|s| s.line.contains("/api/delete")),
+        "the Delete button is avoided"
+    );
+}
+
+#[test]
+fn hook_rpc_bridges_live_hooks_to_a_helper() {
+    static HELPER_CALLS: AtomicU64 = AtomicU64::new(0);
+    let p = Project::new("hookrpc");
+    let sock = p.root.join("rpc.sock");
+    let helper = UnixListener::bind(&sock).expect("bind the helper socket");
+    std::thread::spawn(move || {
+        for conn in helper.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            HELPER_CALLS.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                if BufReader::new(&conn).read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).expect("a JSON-RPC request line");
+                // Longer than the default 25 ms hook budget: only the --hook-rpc budget fits it.
+                std::thread::sleep(Duration::from_millis(200));
+                let result = format!(
+                    "{}:{}",
+                    req["method"].as_str().unwrap_or_default(),
+                    req["params"]["path"].as_str().unwrap_or_default()
+                );
+                let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                let _ = writeln!(conn, "{reply}");
+            });
+        }
+    });
+    let mut child = Command::new(kaged())
+        .arg("--data")
+        .arg(&p.data)
+        .arg("--hook-rpc")
+        .arg(format!("unix://{}", sock.display()))
+        .env("XDG_RUNTIME_DIR", p.root.join("run"))
+        .env("XDG_STATE_HOME", p.root.join("state"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kaged");
+    let mut err = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut line = String::new();
+    let mut announced = false;
+    while !line.starts_with("KAGED-READY") {
+        announced |= line.starts_with("KAGED-HOOK-RPC socket=");
+        line.clear();
+        assert!(
+            err.read_line(&mut line).expect("kaged stderr") > 0,
+            "kaged exited"
+        );
+    }
+    assert!(announced, "kaged announces the bridge before it is ready");
+
+    let app = Target::start(|r| {
+        (
+            200,
+            "text/plain",
+            format!("sig={}", r.header("x-sig").unwrap_or("-")),
+        )
+    });
+    let tag = p.json("t", &["session", "info"])["tag"]
+        .as_str()
+        .expect("session tag")
+        .to_owned();
+    let hook = p.json(
+        "t",
+        &[
+            "hook",
+            "add",
+            "--name",
+            "rpc",
+            "--source",
+            r#"fn on_request(req) { req.set_header("X-Sig", local_rpc("sign", #{ path: req.path })); }"#,
+        ],
+    );
+    assert_eq!(fetch(&p.proxy(), &tag, &app.url("/pay")), "sig=sign:/pay");
+    assert_eq!(HELPER_CALLS.load(Ordering::SeqCst), 1);
+
+    // A dry run (a read-only function) never reaches the helper.
+    let ex = eventually(10, || {
+        lines(&p.ok("t", &["ls"]))
+            .into_iter()
+            .find(|r| r["url"].as_str().is_some_and(|u| u.ends_with("/pay")))
+            .and_then(|r| r["id"].as_str().map(str::to_owned))
+    });
+    let id = hook["id"].as_i64().expect("hook id").to_string();
+    let dry = p.json("t", &["hook", "test", &ex, "--id", &id]);
+    assert_eq!(dry["changed"], false, "{dry}");
+    assert_eq!(HELPER_CALLS.load(Ordering::SeqCst), 1);
+    p.stop();
+    let _ = child.wait();
 }

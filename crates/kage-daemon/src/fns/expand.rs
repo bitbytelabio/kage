@@ -62,8 +62,49 @@ pub(crate) async fn token_of(d: &crate::daemon::Daemon) -> Option<String> {
 
 /// Expands every placeholder of `text` (blocking: vault reads).
 pub(crate) fn expand_text(cx: &Cx, text: &str, probes: &Probes) -> Result<Expansion, CallError> {
+    expand_kinds(cx, text, probes, Kinds::All)
+}
+
+/// Which placeholders an expansion fills; the others stay as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kinds<'a> {
+    All,
+    /// Everything but vault values: for text the target wrote, whose `{{secret:…}}` must not
+    /// be filled in and sent back to it.
+    NoVault,
+    /// Only vault values: the caller's own edits of a recorded request.
+    VaultOnly,
+    /// Only these placeholders, as written: a recorded request's text, where the caller's
+    /// edits are the only placeholders that are ours.
+    Only(&'a [String]),
+}
+
+/// [`expand_text`] limited to `kinds`.
+pub(crate) fn expand_kinds(
+    cx: &Cx,
+    text: &str,
+    probes: &Probes,
+    kinds: Kinds,
+) -> Result<Expansion, CallError> {
     let mut cache: HashMap<String, Resolved> = HashMap::new();
     expand(text, |kind, arg| {
+        let vault = matches!(kind, "acct" | "secret");
+        let wanted = match kinds {
+            Kinds::All => true,
+            Kinds::NoVault => !vault,
+            Kinds::VaultOnly => vault,
+            Kinds::Only(list) => {
+                let written = if arg.is_empty() {
+                    format!("{{{{{kind}}}}}")
+                } else {
+                    format!("{{{{{kind}:{arg}}}}}")
+                };
+                list.contains(&written)
+            }
+        };
+        if !wanted {
+            return None;
+        }
         let key = format!("{kind}:{arg}");
         if let Some(r) = cache.get(&key) {
             return Some(Ok(r.clone()));

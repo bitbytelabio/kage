@@ -2,11 +2,11 @@
 
 mod api;
 mod dispatch;
-mod http;
+pub(crate) mod http;
 pub(crate) mod insertion;
 
 use std::fs::File;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -33,9 +33,39 @@ pub type OpenFile = Arc<dyn Fn(&str) -> Result<File, String> + Send + Sync>;
 /// to. Called once per engine, before its first connection and outside the connect timeout.
 pub use kage_wire::Resolve;
 
-/// Vets each request as it is queued, with the engine endpoint's host and the request bytes
-/// after payload substitution; an error fails that `queue` call.
-pub type CheckRequest = Arc<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync>;
+/// Vets each request as it is queued, with the engine endpoint and the request bytes after
+/// payload substitution; an error fails that `queue` call.
+pub type CheckRequest =
+    Arc<dyn Fn(&kage_wire::endpoint::Endpoint, &[u8]) -> Result<(), String> + Send + Sync>;
+
+/// The upstream proxy for an engine's `host:port` (`--upstream`/`net.routes`); `None`: direct.
+pub type UpstreamFor = Arc<dyn Fn(&str) -> Option<url::Url> + Send + Sync>;
+
+/// A slot in a shared cap on requests in flight; dropping it frees the slot.
+pub type SendSlot = Box<dyn Send + Sync>;
+
+/// A shared cap on requests in flight (a kage resource pool): engines take a slot before
+/// sending a job and hold it until the job completes or goes back to the queue.
+pub trait SendSlots: Send + Sync {
+    /// Slots in total (more unopened gated requests would deadlock).
+    fn capacity(&self) -> usize;
+    /// Waits for a slot for `host` (including back-off and spacing); an error cancels the engine.
+    fn acquire<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SendSlot, String>> + Send + 'a>>;
+    /// A slot for `host` if one is free now and `host` is not backed off (pipelined batch).
+    fn try_acquire(&self, host: &str) -> Option<SendSlot>;
+    /// A concurrency slot for an additional request in an already-admitted single-packet burst
+    /// (does not re-apply inter-request spacing between requests in the same packet).
+    fn try_acquire_burst(&self) -> Option<SendSlot> {
+        self.try_acquire("")
+    }
+}
+
+/// Sees every response as it arrives: the engine endpoint's host and the response head (status
+/// line and headers), e.g. to back off a host that answers 429.
+pub type OnResponse = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 
 /// The identity a run sends as (a FUJIN task persona).
 pub trait RunPersona: Send + Sync {
@@ -82,6 +112,18 @@ pub struct RunConfig {
     pub limits: Limits,
     /// Cancelling it cancels every engine and stops the script.
     pub cancel: CancellationToken,
+    /// While it reads `true`, engines take no new request from their queues (requests in
+    /// flight finish): a paused run.
+    pub pause: Option<tokio::sync::watch::Receiver<bool>>,
+    /// `None` lets responses pass unobserved.
+    pub on_response: Option<OnResponse>,
+    /// `None` sends without a shared cap.
+    pub slots: Option<Arc<dyn SendSlots>>,
+    /// Upstream proxy for an engine's `host:port` (`--upstream`/`net.routes`); `None` or a
+    /// `None` answer dials directly; HTTP/3 engines refuse a proxy.
+    pub upstream: Option<UpstreamFor>,
+    /// TLS policy for an `https://` upstream proxy; `None`: insecure.
+    pub upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
     /// Wordlists added to the bundled ones as `wordlists.<name>`, iterated line by line like
     /// them. A name must match `[a-z][a-z0-9_]*` and differ from every bundled wordlist and from
     /// `observed_words`, `clipboard`, `bruteforce`; otherwise `run` fails with `Error::Wordlist`.
@@ -123,6 +165,8 @@ pub struct Limits {
     pub max_function_expr_depth: usize,
     /// Longest `randstr(len)` / `randstr(len, allow_digits)`; `randstr()` (12 chars) is unaffected.
     pub max_randstr_len: usize,
+    /// Wall-clock time the whole run may take; past it the run is cancelled.
+    pub max_duration: Option<std::time::Duration>,
 }
 
 #[derive(Debug)]
@@ -133,6 +177,8 @@ pub struct RunOutcome {
     pub script_error: Option<String>,
     /// Callbacks (`handle_response`, `completed`, ...) that threw; the run went on.
     pub callback_errors: u64,
+    /// The run reached [`Limits::max_duration`] and was cancelled for it.
+    pub timed_out: bool,
 }
 
 /// State one run's script handles and dispatcher share.
@@ -157,6 +203,18 @@ pub(crate) struct RunShared {
     persona: Option<Arc<dyn RunPersona>>,
     limits: Limits,
     cancel: CancellationToken,
+    pause: Option<tokio::sync::watch::Receiver<bool>>,
+    on_response: Option<OnResponse>,
+    pub(crate) slots: Option<Arc<dyn SendSlots>>,
+    pub(crate) upstream: Option<UpstreamFor>,
+    pub(crate) upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
+    /// `read_lines` files open now.
+    pub(crate) open_lines: Arc<std::sync::atomic::AtomicUsize>,
+    /// Bytes `set_state` holds across the run's engines.
+    pub(crate) state_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Milliseconds the script thread spent blocked in request checks (a paused job holds it
+    /// there): not active time of `complete` or `sleep`.
+    pub(crate) blocked_ms: AtomicU64,
 }
 
 impl RunShared {
@@ -234,6 +292,14 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         persona: config.persona,
         limits: config.limits,
         cancel: config.cancel,
+        pause: config.pause,
+        on_response: config.on_response,
+        slots: config.slots,
+        upstream: config.upstream,
+        upstream_tls: config.upstream_tls,
+        open_lines: Arc::default(),
+        state_bytes: Arc::default(),
+        blocked_ms: AtomicU64::new(0),
     });
     let target = TargetHandle {
         req: latin1_decode(&request).into(),
@@ -256,11 +322,66 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
     }
     let ast = Arc::new(ast);
     let _ = shared.ast.set(Arc::clone(&ast));
-    let outcome = run_compiled(&engine, &shared, &ast, target);
+    // A deadline cancels like `job.cancel`: every wait (sleep, queue, gates) already ends on it.
+    // Time paused does not count.
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let deadline = shared.limits.max_duration.map(|d| {
+        let cancel = shared.cancel.clone();
+        let log = shared.log.clone();
+        let pause = shared.pause.clone();
+        let hit = Arc::clone(&timed_out);
+        shared.rt.spawn(async move {
+            active_sleep(d, pause).await;
+            hit.store(true, Ordering::Release);
+            log.line(&format!(
+                "Run stopped: past its {}s time limit",
+                d.as_secs()
+            ));
+            cancel.cancel();
+        })
+    });
+    let mut outcome = run_compiled(&engine, &shared, &ast, target);
+    if let Some(t) = deadline {
+        t.abort();
+    }
+    if let Ok(o) = &mut outcome {
+        o.timed_out = timed_out.load(Ordering::Acquire);
+    }
     for core in shared.engines() {
         core.cancel.cancel();
     }
     outcome
+}
+
+/// Sleeps `d` of unpaused time: the clock stops while `pause` is `true`.
+async fn active_sleep(
+    mut left: std::time::Duration,
+    pause: Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    let Some(mut rx) = pause else {
+        tokio::time::sleep(left).await;
+        return;
+    };
+    loop {
+        if *rx.borrow_and_update() {
+            if rx.wait_for(|p| !*p).await.is_err() {
+                // No one can resume the run: it stays paused.
+                std::future::pending::<()>().await;
+            }
+            continue;
+        }
+        let start = tokio::time::Instant::now();
+        tokio::select! {
+            () = tokio::time::sleep(left) => return,
+            r = rx.changed() => {
+                left = left.saturating_sub(start.elapsed());
+                if r.is_err() {
+                    tokio::time::sleep(left).await;
+                    return;
+                }
+            }
+        }
+    }
 }
 
 fn run_compiled(
@@ -340,5 +461,6 @@ fn run_compiled(
         rows,
         script_error,
         callback_errors: shared.callback_errors.load(Ordering::Relaxed),
+        timed_out: false,
     })
 }

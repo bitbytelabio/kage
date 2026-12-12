@@ -436,6 +436,21 @@ impl Runtime {
         (m.chromium_version, m.min_sdk_version)
     }
 
+    /// Uses the engine already on disk without asking the CDN for updates: later
+    /// [`Self::install`] calls (without `force`) do not touch the network either. Fails when no
+    /// engine is installed.
+    pub fn use_installed(&self) -> Result<()> {
+        if self.checked.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if !self.installed() {
+            anyhow::bail!("the browser engine is not installed");
+        }
+        self.stay_on_installed(&self.load_manifest());
+        self.checked.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     pub async fn install(&self, force: bool) -> Result<()> {
         if self.checked.load(Ordering::Relaxed) && !force {
             self.adopt_installed();
@@ -2701,6 +2716,28 @@ mod swap_tests {
         assert!(cdn.calls.lock().unwrap().is_empty(), "no network needed");
         assert_eq!(early.chromium_version(), "157.0.0.1");
         assert_eq!(early.grease().0.as_deref(), Some("Not.A/Brand"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn using_the_installed_engine_never_touches_the_cdn() {
+        let r = root();
+        let cdn = cdn(true).await;
+        let Some(a) = runtime(&r.0, &cdn) else {
+            return;
+        };
+        assert!(a.use_installed().is_err(), "nothing installed");
+        installed(&r.0, &a.spec, "156.0.0.1");
+        let key = a.spec.browser.key.clone();
+        cdn.manifest(&key, "157.0.0.1", serde_json::json!({}));
+        cdn.serve(
+            &key,
+            "e157.0.0.1",
+            zip_of(&entries(&a.spec, "157.0.0.1", 0)),
+        );
+        a.use_installed().unwrap();
+        a.install(false).await.unwrap();
+        assert!(cdn.calls.lock().unwrap().is_empty(), "no update check");
+        assert_eq!(a.chromium_version(), "156.0.0.1");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -181,20 +181,45 @@ fn render_curl(p: &Parsed, url: &str, body: &[u8]) -> String {
     } else {
         sh_quote(&p.method)
     };
-    let mut out = format!("curl -i -s -k -X {method} {}", sh_quote(url));
+    // -g: `[]` and `{}` in the URL are literal, not curl globs.
+    let mut out = format!("curl -g -i -s -k -X {method} {}", sh_quote(url));
     for (name, value) in &p.headers {
         if client_set(name) {
             continue;
         }
         let _ = write!(out, " \\\n  -H {}", sh_quote(&format!("{name}: {value}")));
     }
+    if body.contains(&0) {
+        // A shell argument cannot hold NUL: printf writes the bytes to curl's stdin.
+        // `--` stops a `-`-prefixed body from being parsed as a printf option.
+        let _ = write!(out, " \\\n  --data-binary @-");
+        return format!("printf -- '{}' | {out}", printf_quote(body));
+    }
     if !body.is_empty() {
         let quoted = match std::str::from_utf8(body) {
-            Ok(text) if !text.contains('\0') => sh_quote(text),
-            _ => sh_ansi_quote(body),
+            Ok(text) => sh_quote(text),
+            Err(_) => sh_ansi_quote(body),
         };
         // --data-raw: a body starting with `@` is data, not a file name to read.
         let _ = write!(out, " \\\n  --data-raw {quoted}");
+    }
+    out
+}
+
+/// `b` as a `printf` format inside single quotes: printable ASCII as is (`%`, `\\` and `'`
+/// escaped), every other byte as `\ooo`.
+fn printf_quote(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len());
+    for &c in b {
+        match c {
+            b'%' => out.push_str("%%"),
+            b'\\' => out.push_str("\\\\"),
+            b'\'' => out.push_str("'\\''"),
+            0x20..=0x7e => out.push(char::from(c)),
+            _ => {
+                let _ = write!(out, "\\{c:03o}");
+            }
+        }
     }
     out
 }
@@ -260,4 +285,30 @@ fn render_python(p: &Parsed, url: &str, body: &[u8]) -> String {
     out.push_str("    verify=False,\n    allow_redirects=False,\n)\n");
     out.push_str("print(resp.status_code)\nprint(resp.text[:2000])\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curl_nul_body_pipes_printf() {
+        let p = Parsed {
+            method: "POST".to_owned(),
+            target: String::new(),
+            headers: Vec::new(),
+        };
+        let out = render_curl(&p, "http://h/[a]", b"a\0b%'\\");
+        assert!(
+            out.starts_with("printf -- 'a\\000b%%'\\''\\\\' | curl -g "),
+            "{out}"
+        );
+        assert!(out.contains("--data-binary @-"), "{out}");
+        let dash = render_curl(&p, "http://h/", b"-n\0x");
+        assert!(
+            dash.starts_with("printf -- '-n\\000x' | curl -g "),
+            "{dash}"
+        );
+        assert!(render_curl(&p, "http://h/", b"x").starts_with("curl -g -i -s -k"));
+    }
 }

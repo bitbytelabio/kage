@@ -369,8 +369,14 @@ fn sse_events_since(sse: &SseData, st: &mut StreamState) -> Vec<StreamRow> {
 
 fn stream_display_url(req_method: &str, req_url: &Uri, kind: &str) -> (String, String, String) {
     if kind == "websocket" && req_method.eq_ignore_ascii_case("CONNECT") {
-        let display = format!("ws://{}/", uri_host_port(req_url));
-        return ("GET".to_owned(), display, "/".to_owned());
+        let pq = rewrite::request_uri(req_url);
+        let display = format!("ws://{}{pq}", uri_host_port(req_url));
+        let path = if req_url.path().is_empty() {
+            "/"
+        } else {
+            req_url.path()
+        };
+        return ("GET".to_owned(), display, template_path(path));
     }
     let ws_scheme = match req_url.scheme_str() {
         _ if kind != "websocket" => None,
@@ -895,5 +901,20 @@ pub fn stream_tool_preview(m: &StreamMessage) -> String {
         truncate_utf8(m.payload.as_bytes(), TOOL_STREAM_PREVIEW)
     } else {
         m.payload.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stream_display_url;
+    use http::Uri;
+
+    #[test]
+    fn plain_ws_inside_connect_keeps_path_and_query() {
+        let uri: Uri = "ws://example.com:8080/chat/42?room=1".parse().expect("uri");
+        let (method, url, tpl) = stream_display_url("CONNECT", &uri, "websocket");
+        assert_eq!(method, "GET");
+        assert_eq!(url, "ws://example.com:8080/chat/42?room=1");
+        assert_eq!(tpl, "/chat/{id}");
     }
 }

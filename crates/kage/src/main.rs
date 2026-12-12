@@ -1,12 +1,16 @@
 //! `kage`: the agent-facing client of `kaged` (sessions, traffic views, exec, events), plus
 //! standalone tools (`ca`, `fp`, `oast listen`).
 
+// Doc comments on clap types are the CLI help text, where `<verb>` and `[ARGS]` are literal.
+#![allow(rustdoc::broken_intra_doc_links, rustdoc::invalid_html_tags)]
+
 mod client;
 mod client_blob;
 mod domain;
 #[cfg(feature = "browser-fingerprint")]
 mod fp;
 mod links;
+mod local;
 mod mcp;
 mod oast;
 mod output;
@@ -122,6 +126,12 @@ pub(crate) enum Cmd {
     /// 1 findings ≥ fail_on or a failed job, 2 bad plan, 4 daemon/refused, 8 deadline.
     #[command(subcommand)]
     Plan(plan::PlanCmd),
+    /// Run a command with all its traffic captured (Linux: its own user + network namespace
+    /// routed through kaged). Exits with the command's code.
+    Run(local::RunArgs),
+    /// The namespace side of `kage run` (internal).
+    #[command(name = "__netns-run", hide = true)]
+    NetnsRun(local::NetnsArgs),
     /// Registry verbs: kage <group> <verb> [ARGS] [--opt V] (see `kage <group> --help`).
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -161,6 +171,10 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
+    // Before any runtime thread exists: unshare(CLONE_NEWUSER) refuses a multithreaded process.
+    if let Cmd::NetnsRun(a) = &cli.cmd {
+        return ExitCode::from(local::netns_main(a));
+    }
     let fmt = Fmt::pick(cli.json, cli.text);
     if let Some(k) = cli
         .idempotency_key
@@ -226,7 +240,9 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
             } else {
                 fmt
             };
-            let data = client::resolve_data(g.data.as_deref().or(data_flag.as_deref()))?;
+            let data = client::resolve_data(
+                external_data(cli.project.as_deref(), g.data, data_flag)?.as_deref(),
+            )?;
             let key = client::session_key(g.session.as_deref().or(cli.session.as_deref()));
             domain::run(fmt, &data, key, words).await
         }
@@ -243,6 +259,8 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
             links::run(fmt, &data, cmd)
         }
         Cmd::Proxy(args) => verbs::proxy(data_flag.as_deref(), args),
+        Cmd::Run(args) => local::run(data_flag.as_deref(), cli.session.as_deref(), args).await,
+        Cmd::NetnsRun(_) => unreachable!("handled before the runtime starts"),
         Cmd::Plan(cmd) => {
             let data = client::resolve_data(data_flag.as_deref())?;
             let key = client::session_key(cli.session.as_deref());
@@ -337,12 +355,43 @@ fn ca_run(cmd: Option<&CaCmd>) -> CliResult {
     Ok(())
 }
 
+/// The data dir of a domain verb: its own trailing `--data`, else the global one (which
+/// `--project` resolved); a trailing `--data` with `--project` is ambiguous.
+fn external_data(
+    project: Option<&str>,
+    trailing: Option<std::path::PathBuf>,
+    data_flag: Option<std::path::PathBuf>,
+) -> Result<Option<std::path::PathBuf>, RpcError> {
+    if trailing.is_some() && project.is_some() {
+        return Err(RpcError::new(
+            "usage",
+            "--data after the verb cannot be combined with --project (put --data before the verb: it locates links.toml)",
+            exit::USAGE,
+        ));
+    }
+    Ok(trailing.or(data_flag))
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, Cmd};
+    use super::{Cli, Cmd, external_data};
     use crate::verbs::ScopeCmd;
+
+    #[test]
+    fn trailing_data_conflicts_with_project() {
+        let err = external_data(Some("p"), Some("/x".into()), Some("/linked".into())).unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert_eq!(
+            external_data(None, Some("/x".into()), None).unwrap(),
+            Some("/x".into())
+        );
+        assert_eq!(
+            external_data(None, None, Some("/d".into())).unwrap(),
+            Some("/d".into())
+        );
+    }
 
     #[test]
     fn scope_enforce_takes_a_boolish_value() {

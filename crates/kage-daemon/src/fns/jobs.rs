@@ -2,6 +2,7 @@
 //! and the authorization matrix. Start returns a handle at once; rows stream into
 //! `state.sqlite` and `job.wait` blocks ≤ 55 s (then `{pending: true}`, CLI exit 5).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
@@ -16,17 +17,26 @@ use serde_json::{Value, json};
 
 use super::http::{Draft, SendOpts, build_draft, diff_ids, send_draft};
 use crate::daemon::{Cx, Daemon};
-use crate::jobs::{self, ANOMALY_AT, Live, Row};
+use crate::jobs::{self, ANOMALY_AT, Live, Resume, Row};
 
 /// FUJIN's authz verdict threshold: a response this similar to the owner's is the same data.
 pub(crate) const BYPASS_FROM: f64 = 0.85;
 /// Default request cap of an Intruder job.
 const DEFAULT_MAX_REQUESTS: i64 = 10_000;
+/// Longest an intruder run may take (and its default): `job.start intruder --timeout`.
+const MAX_INTRUDER_SECS: u64 = 86_400;
 
 pub(super) fn job_id(raw: &str) -> Result<i64, CallError> {
     let h = Handle::id_of(raw, Kind::Job).map_err(|e| CallError::usage(e.to_string()))?;
     h.id.parse()
         .map_err(|_| CallError::usage(format!("bad job id {raw:?}")))
+}
+
+/// The resource pool a job sends through: its `pool` option (default `default`), which must exist.
+pub(super) fn pool_of(cx: &Cx, a: &Args<'_>) -> Result<String, CallError> {
+    let name = a.str_or("pool", "default");
+    cx.d.pools.get(&name)?;
+    Ok(name)
 }
 
 /// The send rate of a job: its `rps` option, at most the global `pacer.rps` (unless that is
@@ -101,7 +111,9 @@ fn marker_script(concurrency: i64) -> String {
         r#"fn queue_requests(target, wordlists) {{
     let engine = request_engine(#{{endpoint: target.endpoint, concurrent_connections: {concurrency}, engine: "threaded"}});
     for w in wordlists.combos {{
-        engine.queue(target.req, w.split("\x1f"));
+        let p = w.split("\x1f");
+        let i = p.shift();
+        engine.queue(target.req, p, #{{label: i}});
     }}
 }}
 fn handle_response(req, interesting) {{
@@ -173,6 +185,28 @@ fn record_row(d: &Daemon, tag: &str, parent: &str, row: &TableRow) -> String {
         .unwrap_or_default()
 }
 
+/// Feeds an Intruder run's responses to its pool: a 429/503 backs the host off for every
+/// job in the pool.
+fn pool_observer(
+    d: &Arc<Daemon>,
+    session: &str,
+    pool: &Arc<crate::pools::Pool>,
+) -> kage_intruder::OnResponse {
+    let (d, session, pool) = (Arc::clone(d), session.to_owned(), Arc::clone(pool));
+    Arc::new(move |host: &str, head: &[u8]| {
+        let line = head.split(|&b| b == b'\n').next().unwrap_or_default();
+        let status = String::from_utf8_lossy(line)
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let retry = crate::pools::retry_after_of(head);
+        if let Some((wait, strikes)) = pool.observe(host, status, retry.as_deref()) {
+            crate::pools::backoff_event(&d, &session, &pool.name, host, status, wait, strikes);
+        }
+    })
+}
+
 /// Ends a job with a `job` event summarising its rows.
 pub(super) fn finish(d: &Daemon, id: i64, session: &str, state: &str, error: &str, result: Value) {
     d.jobs.finish(&d.state, id, state, error, &result);
@@ -195,8 +229,10 @@ pub(super) fn finish(d: &Daemon, id: i64, session: &str, state: &str, error: &st
     );
 }
 
-fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
+fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, CallError> {
     let draft = build_draft(cx, a)?;
+    let pool_name = pool_of(cx, a)?;
+    let pool = cx.d.pools.get(&pool_name)?;
     let (mut request, endpoint) = raw_request(&draft)?;
     let payloads: Vec<String> = a.strings("payloads");
     let max = a.i64_or("max_requests", DEFAULT_MAX_REQUESTS)?.max(1);
@@ -215,29 +251,21 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                     "pass --marker TEXT (the value in the request to replace with each payload; --markers for several positions), --script or --example",
                 ));
             }
-            // Positions in request order: (offset, marker index).
-            let mut at: Vec<(usize, usize)> = Vec::with_capacity(markers.len());
-            for (i, m) in markers.iter().enumerate() {
-                let off = request
-                    .find(m.as_str())
-                    .filter(|_| !m.is_empty())
-                    .ok_or_else(|| {
-                        CallError::usage(format!("marker {m:?} is not in the request"))
-                    })?;
-                at.push((off, i));
-            }
-            at.sort_unstable();
-            if at
-                .windows(2)
-                .any(|w| w[0].0 + markers[w[0].1].len() > w[1].0)
-            {
-                return Err(CallError::usage("markers overlap in the request"));
-            }
+            let at = marker_positions(&request, &markers)?;
             for &(off, i) in at.iter().rev() {
                 request.replace_range(off..off + markers[i].len(), "%s");
             }
             let mut sets: Vec<Vec<String>> = match a.get("sets") {
                 Some(Value::Array(s)) => {
+                    // Checked before any set is built: each may be large.
+                    if s.len() > 1 && s.len() != markers.len() {
+                        return Err(CallError::usage(format!(
+                            "{} markers need 1 or {} payload sets, got {}",
+                            markers.len(),
+                            markers.len(),
+                            s.len()
+                        )));
+                    }
                     let read = super::payloads::file_reader(&cx.d);
                     s.iter()
                         .map(|spec| super::payloads::set_of(spec, &read))
@@ -255,7 +283,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
             if !rules.is_empty() {
                 for s in &mut sets {
                     for p in s.iter_mut() {
-                        *p = super::payloads::process(p, &rules);
+                        *p = super::payloads::process(p, &rules)?;
                     }
                 }
             }
@@ -288,7 +316,11 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                 }
                 combos.push(t.join(&COMBO_SEP.to_string()));
             }
-            marker_script(a.i64_or("concurrency", 5)?.clamp(1, 64))
+            marker_script(
+                a.i64_or("concurrency", 5)?
+                    .clamp(1, 64)
+                    .min(i64::try_from(pool.max_concurrent()).unwrap_or(64)),
+            )
         }
     };
     let planned = match (combos.len(), payloads.len()) {
@@ -305,21 +337,57 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         .iter()
         .map(|g| regex::Regex::new(g).map_err(|e| CallError::usage(format!("extract {g:?}: {e}"))))
         .collect::<Result<_, _>>()?;
+    if let Some(r) = &resume
+        && combos.is_empty()
+    {
+        return Err(CallError::usage(format!(
+            "job {} runs an intruder script and cannot resume; job.restart starts it over",
+            r.id
+        )));
+    }
+    // Every argument is checked before the job row exists: a refused start leaves no job.
+    let rate = rps(cx, a)?;
+    let persona_key = a.str("persona");
+    if let Some(key) = &persona_key
+        && cx.d.traffic.sessions().snapshot(key).is_none()
+    {
+        return Err(CallError::not_found(format!("persona {key:?}")));
+    }
+    let max_ops = u64::try_from(a.i64_or("max_ops", MAX_OPS_CEILING as i64)?)
+        .unwrap_or(MAX_OPS_CEILING)
+        .clamp(1, MAX_OPS_CEILING);
+    let max_duration = Duration::from_secs(
+        u64::try_from(
+            a.i64_or("timeout", MAX_INTRUDER_SECS as i64)?
+                .clamp(1, MAX_INTRUDER_SECS as i64),
+        )
+        .unwrap_or(MAX_INTRUDER_SECS),
+    );
     let spec = json!({"from": draft.parent, "endpoint": endpoint, "attack": attack, "requests": combos.len(), "max_requests": max});
-    let (id, live) = cx.d.jobs.create(
-        &cx.d.state,
-        "intruder",
-        &cx.s.id,
-        &a.str_or("label", ""),
-        planned,
-        &spec,
-    )?;
+    let job = Resume::or_new(resume, || {
+        cx.d.jobs.create(
+            &cx.d.state,
+            "intruder",
+            &cx.s.id,
+            &a.str_or("label", ""),
+            planned,
+            &spec,
+            &pool_name,
+        )
+    })?;
+    let (id, live) = (job.id, job.live);
+    // Each combo carries its index as the row label; a resumed job skips the labels it has.
+    let combos: String = combos
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !job.done.contains(&i.to_string()))
+        .map(|(i, c)| format!("{i}{COMBO_SEP}{c}\n"))
+        .collect();
     let d = Arc::clone(&cx.d);
     let tag = cx.s.tag.clone();
     let session = cx.s.id.clone();
     let parent = draft.parent.clone();
-    let rate = rps(cx, a)?;
-    let sent = Arc::new(AtomicI64::new(0));
+    let sent = Arc::new(AtomicI64::new(job.done_count));
     // Why the run was stopped early (request cap or budget).
     let capped: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
     let sink: TableSink = {
@@ -350,50 +418,102 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         })
     };
     let check = {
-        let d = Arc::clone(&d);
         let cancel = live.cancel.clone();
+        let ctl = Arc::clone(&live.ctl);
         let (sent, capped) = (Arc::clone(&sent), Arc::clone(&capped));
         let cx3 = cx.clone();
-        Arc::new(move |host: &str, _req: &[u8]| -> Result<(), String> {
-            if sent.fetch_add(1, Ordering::Relaxed) >= max {
-                let why = format!("stopped at max_requests {max}");
-                capped
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_or_insert(why.clone());
-                cancel.cancel();
-                return Err(why);
-            }
-            // The session's request budget (budget.requests) covers job requests too.
-            if let Err(e) = super::http::spend(&cx3, 1) {
-                capped
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_or_insert(format!("stopped: {}", e.message));
-                cancel.cancel();
-                return Err(e.message);
-            }
-            d.pacer.acquire_blocking(host, rate);
-            Ok(())
-        })
+        let rules = crate::egress::enforced_rules(cx);
+        Arc::new(
+            move |ep: &kage_intruder::Endpoint, req: &[u8]| -> Result<(), String> {
+                // URL-prefix scope rules see each generated request (the dial gate sees only the
+                // authority).
+                if let Some(r) = &rules {
+                    let urls =
+                        crate::egress::raw_request_urls(ep.scheme.as_str(), &ep.authority(), req)
+                            .ok_or(
+                            "not an HTTP/1 request (or its pipelined requests cannot be framed)",
+                        )?;
+                    for u in &urls {
+                        crate::egress::url_rule_ok(r, u)?;
+                    }
+                }
+                ctl.gate_blocking()?;
+                if sent.fetch_add(1, Ordering::Relaxed) >= max {
+                    let why = format!("stopped at max_requests {max}");
+                    capped
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert(why.clone());
+                    cancel.cancel();
+                    return Err(why);
+                }
+                // The session's request budget (budget.requests) covers job requests too.
+                if let Err(e) = super::http::spend(&cx3, 1) {
+                    capped
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert(format!("stopped: {}", e.message));
+                    cancel.cancel();
+                    return Err(e.message);
+                }
+                Ok(())
+            },
+        )
     };
+    let persona = persona_key.map(|key| {
+        // Refreshes run as the job: its pool, pause and cancel.
+        let mut pcx = cx.clone();
+        pcx.job = Some(Arc::clone(&live.ctl));
+        Arc::new(DaemonPersona {
+            cx: pcx,
+            key,
+            rt: tokio::runtime::Handle::current(),
+        }) as Arc<dyn kage_intruder::RunPersona>
+    });
     let cfg = RunConfig {
         script,
         request: request.into_bytes(),
         endpoint,
         base_input: a.str_or("base_input", ""),
         on_table_add: Some(sink),
+        open_file: Some({
+            let d = Arc::clone(&cx.d);
+            Arc::new(move |path: &str| {
+                crate::confine::open_confined(&d, path, "script file", false)
+                    .map(|(_, f)| f)
+                    .map_err(|e| e.message)
+            })
+        }),
         check_request: Some(check),
+        persona,
         cancel: live.cancel.clone(),
+        pause: Some(live.ctl.subscribe()),
         extra_wordlists: vec![
             ("payloads".to_owned(), Arc::from(payloads.join("\n"))),
-            (
-                "combos".to_owned(),
-                Arc::from(combos.iter().map(|c| format!("{c}\n")).collect::<String>()),
-            ),
+            ("combos".to_owned(), Arc::from(combos)),
         ],
         tls_policy: Some((*cx.d.traffic.upstream_tls()).clone()),
         scope_gate: crate::egress::EgressGate::for_session(cx),
+        on_response: Some(pool_observer(&d, &session, &pool)),
+        slots: Some(Arc::new(PoolSlots {
+            d: Arc::clone(&d),
+            pool: Arc::clone(&pool),
+            ctl: Arc::clone(&live.ctl),
+            rate,
+        })),
+        upstream: Some({
+            let t = Arc::clone(&cx.d.traffic);
+            Arc::new(move |a: &str| t.upstream_for(a))
+        }),
+        upstream_tls: Some(cx.d.traffic.upstream_tls()),
+        limits: kage_intruder::Limits {
+            max_concurrent_connections: pool.max_concurrent(),
+            max_operations: max_ops,
+            max_expr_depth: 128,
+            max_function_expr_depth: 64,
+            max_randstr_len: 1 << 20,
+            max_duration: Some(max_duration),
+        },
         ..RunConfig::default()
     };
     let rt = tokio::runtime::Handle::current();
@@ -404,6 +524,10 @@ fn start_intruder(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         let stopped = capped.lock().unwrap_or_else(|e| e.into_inner()).take();
         let (state, err) = match out {
             _ if stopped.is_some() => ("done", stopped.unwrap_or_default()),
+            Ok(ref o) if o.timed_out => (
+                "done",
+                format!("stopped at its {}s time limit", max_duration.as_secs()),
+            ),
             _ if cancel.is_cancelled() => ("cancelled", String::new()),
             Ok(o) => match o.script_error {
                 Some(e) => ("failed", e.to_string()),
@@ -478,18 +602,35 @@ fn scan_policy_of(cx: &Cx, a: &Args<'_>) -> Result<(String, Confidence), CallErr
     Ok((strength, threshold))
 }
 
+/// One check a scan job runs.
+struct ScanCheck {
+    name: String,
+    src: String,
+    scope: kage_scan::CheckScope,
+}
+
+impl ScanCheck {
+    /// A user check (`--checks`, `--source`): runs on every exchange.
+    fn custom(name: String, src: String) -> Self {
+        Self {
+            name,
+            src,
+            scope: kage_scan::CheckScope::Exchange,
+        }
+    }
+}
+
 /// Check scripts with `fn kg_strength()` prepended.
-fn check_scripts(
-    cx: &Cx,
-    a: &Args<'_>,
-    strength: &str,
-) -> Result<Vec<(String, String)>, CallError> {
+fn check_scripts(cx: &Cx, a: &Args<'_>, strength: &str) -> Result<Vec<ScanCheck>, CallError> {
     let head = format!("fn kg_strength() {{ {strength:?} }}\n");
     let disabled = cx.d.config.get().scan.disabled;
-    let checks: Vec<(String, String)> = check_sources(cx, a)?
+    let checks: Vec<ScanCheck> = check_sources(cx, a)?
         .into_iter()
-        .filter(|(name, _)| !disabled.contains(name))
-        .map(|(name, src)| (name, format!("{head}{src}")))
+        .filter(|c| !disabled.contains(&c.name))
+        .map(|c| ScanCheck {
+            src: format!("{head}{}", c.src),
+            ..c
+        })
         .collect();
     if checks.is_empty() {
         return Err(
@@ -500,10 +641,141 @@ fn check_scripts(
     Ok(checks)
 }
 
+/// [`jobs::ranked`] on a blocking thread (it scores every row).
+async fn ranked_async(cx: &Cx, id: i64) -> Result<Vec<jobs::Ranked>, CallError> {
+    let s = Arc::clone(&cx.d.state);
+    tokio::task::spawn_blocking(move || jobs::ranked(&s, id))
+        .await
+        .map_err(|e| CallError::runtime(e.to_string()))?
+}
+
+/// Wires a daemon persona into an Intruder job (`apply`, `persona_learn`, `persona_refresh`).
+struct DaemonPersona {
+    cx: Cx,
+    key: String,
+    rt: tokio::runtime::Handle,
+}
+
+impl kage_intruder::RunPersona for DaemonPersona {
+    fn apply(&self, scheme: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
+        self.cx
+            .d
+            .traffic
+            .sessions()
+            .apply_raw_h1(&self.key, scheme, &request)
+            .ok_or_else(|| {
+                format!(
+                    "persona {:?} not found (or request has no HTTP/1 head)",
+                    self.key
+                )
+            })
+    }
+
+    fn learn(&self, scheme: &str, request: &[u8], set_cookies: &[&str]) {
+        self.cx
+            .d
+            .traffic
+            .sessions()
+            .learn_raw_h1(&self.key, scheme, request, set_cookies);
+    }
+
+    /// Each login step is billed by the macro gate (no extra charge here); a cancel of the
+    /// job ends the wait.
+    fn refresh(&self) -> Result<(), String> {
+        let refresh = self.cx.d.traffic.refresh_persona(
+            &self.key,
+            Some(super::persona::macro_gate(&self.cx)),
+            Some(super::persona::macro_expand(&self.cx)),
+            Some(super::browser_login::macro_browser(&self.cx)),
+            None,
+            Some(tokio::time::Instant::now() + Duration::from_secs(120)),
+        );
+        let res = self.rt.block_on(async {
+            match &self.cx.job {
+                Some(j) => tokio::select! {
+                    r = refresh => r.map_err(|e| e.to_string()),
+                    () = j.cancel.cancelled() => Err(format!("job {} cancelled", j.id)),
+                },
+                None => refresh.await.map_err(|e| e.to_string()),
+            }
+        });
+        super::persona::persist_dirty(&self.cx.d);
+        res.map(|_| ())
+    }
+}
+
+/// A pool's slots as an Intruder run's shared cap: waits out per-host pacer, 429/503 back-off,
+/// and pool spacing at send/retry time (without holding a concurrency slot during sleeps), then
+/// holds one slot while the request is in flight.
+struct PoolSlots {
+    d: Arc<Daemon>,
+    pool: Arc<crate::pools::Pool>,
+    ctl: Arc<crate::jobs::JobCtl>,
+    rate: f64,
+}
+
+impl kage_intruder::SendSlots for PoolSlots {
+    fn capacity(&self) -> usize {
+        self.pool.max_concurrent()
+    }
+
+    fn acquire<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<kage_intruder::SendSlot, String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if !host.is_empty() {
+                tokio::select! {
+                    () = self.d.pacer.acquire(host, self.rate) => {}
+                    () = self.ctl.cancel.cancelled() => {
+                        return Err(format!("job {} cancelled", self.ctl.id));
+                    }
+                }
+            }
+            self.pool
+                .acquire(host, Some(&self.ctl))
+                .await
+                .map(|p| Box::new(p) as kage_intruder::SendSlot)
+                .map_err(|e| e.message)
+        })
+    }
+
+    /// A pipelined request goes now only when everything a paced send waits for is due: a
+    /// free slot, the host's rate token, pool spacing and the host's back-off spacing.
+    fn try_acquire(&self, host: &str) -> Option<kage_intruder::SendSlot> {
+        if !host.is_empty() && self.pool.is_backed_off(host) {
+            return None;
+        }
+        // Spacing is checked before the rate token is taken, so a refusal spends nothing.
+        if !self.pool.start_ready(host) {
+            return None;
+        }
+        let permit = self.pool.try_slot()?;
+        if !host.is_empty() && !self.d.pacer.try_take(host, self.rate) {
+            return None;
+        }
+        if !self.pool.try_start(host) {
+            return None;
+        }
+        Some(Box::new(permit) as kage_intruder::SendSlot)
+    }
+
+    fn try_acquire_burst(&self) -> Option<kage_intruder::SendSlot> {
+        self.pool
+            .try_slot()
+            .map(|p| Box::new(p) as kage_intruder::SendSlot)
+    }
+}
+
+/// Largest `--checks` script.
+const MAX_CHECK_SCRIPT: u64 = 1 << 20;
+
 /// Check scripts: `checks` names a .rhai file or a directory of them (relative to the project).
-fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallError> {
+fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<ScanCheck>, CallError> {
     if let Some(src) = a.str("source") {
-        return Ok(vec![("inline".to_owned(), src)]);
+        return Ok(vec![ScanCheck::custom("inline".to_owned(), src)]);
     }
     let builtin = a.strings("builtin");
     if !builtin.is_empty() || a.str("checks").is_none() {
@@ -512,17 +784,15 @@ fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallErr
     let p = a
         .req_str("checks")
         .map_err(|e| e.with_hint("--checks FILE.rhai|DIR (scripts defining fn check(ex))"))?;
-    let mut path = std::path::PathBuf::from(&p);
-    if path.is_relative() {
-        path =
-            cx.d.paths
-                .data
-                .parent()
-                .unwrap_or(&cx.d.paths.data)
-                .join(path);
-    }
+    let path = crate::confine::resolve_confined(&cx.d, &p, "checks")?;
     let read = |f: &std::path::Path| {
-        std::fs::read_to_string(f).map_err(|e| CallError::usage(format!("{}: {e}", f.display())))
+        let f = f.to_string_lossy();
+        crate::confine::read_confined(&cx.d, &f, MAX_CHECK_SCRIPT, "check script").and_then(
+            |(_, b)| {
+                String::from_utf8(b)
+                    .map_err(|_| CallError::usage(format!("check script {f}: not UTF-8")))
+            },
+        )
     };
     if path.is_dir() {
         let mut files: Vec<_> = std::fs::read_dir(&path)
@@ -535,7 +805,7 @@ fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallErr
         files
             .into_iter()
             .map(|f| {
-                Ok((
+                Ok(ScanCheck::custom(
                     f.file_stem()
                         .unwrap_or_default()
                         .to_string_lossy()
@@ -545,7 +815,7 @@ fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallErr
             })
             .collect()
     } else {
-        Ok(vec![(
+        Ok(vec![ScanCheck::custom(
             path.file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()
@@ -556,11 +826,11 @@ fn check_sources(cx: &Cx, a: &Args<'_>) -> Result<Vec<(String, String)>, CallErr
 }
 
 /// The built-in active checks named in `names` (`all` or empty: every one), with the prelude.
-fn builtin_checks(names: &[String]) -> Result<Vec<(String, String)>, CallError> {
+fn builtin_checks(names: &[String]) -> Result<Vec<ScanCheck>, CallError> {
     let all = names.is_empty() || names.iter().any(|n| n == "all");
     for n in names.iter().filter(|n| *n != "all") {
-        if !kage_scan::ACTIVE_CHECKS.iter().any(|(c, _)| c == n) {
-            let known: Vec<&str> = kage_scan::ACTIVE_CHECKS.iter().map(|(c, _)| *c).collect();
+        if !kage_scan::ACTIVE_CHECKS.iter().any(|c| c.name == n) {
+            let known: Vec<&str> = kage_scan::ACTIVE_CHECKS.iter().map(|c| c.name).collect();
             return Err(CallError::usage(format!(
                 "unknown built-in check {n:?}; checks: {}",
                 known.join(", ")
@@ -569,12 +839,11 @@ fn builtin_checks(names: &[String]) -> Result<Vec<(String, String)>, CallError> 
     }
     Ok(kage_scan::ACTIVE_CHECKS
         .iter()
-        .filter(|(c, _)| all || names.iter().any(|n| n == c))
-        .map(|(c, src)| {
-            (
-                (*c).to_owned(),
-                format!("{}\n{src}", kage_scan::ACTIVE_PRELUDE),
-            )
+        .filter(|c| all || names.iter().any(|n| n == c.name))
+        .map(|c| ScanCheck {
+            name: c.name.to_owned(),
+            src: format!("{}\n{}", kage_scan::ACTIVE_PRELUDE, c.src),
+            scope: c.scope,
         })
         .collect())
 }
@@ -597,10 +866,12 @@ fn exec_opts(live: &Live, max_ops: u64, timeout: Option<Duration>) -> ExecOption
             _ = done.wait_for(|d| *d) => {}
         }
     });
+    let ctl = Arc::clone(&live.ctl);
     ExecOptions {
         max_ops,
         timeout,
         cancel: flag,
+        paused: Some(Arc::new(move || ctl.paused_for())),
     }
 }
 
@@ -645,7 +916,12 @@ fn issue_of(v: &Value, check: &str, ex: &kage_proxy::ExchangeMeta, session: &str
         evidence: s("evidence"),
         detail: s("detail"),
         session: session.to_owned(),
-        dedup: format!("active|{rule}|{}|{}|{title}", ex.method, ex.url_template),
+        // A finding about one URL (host-level checks) is that URL's, whichever exchange led there.
+        dedup: if s("url").is_empty() {
+            format!("active|{rule}|{}|{}|{title}", ex.method, ex.url_template)
+        } else {
+            format!("active|{rule}|{}|{title}", s("url"))
+        },
         cwe: match v.get("cwe") {
             Some(Value::Array(a)) => a
                 .iter()
@@ -661,36 +937,73 @@ fn issue_of(v: &Value, check: &str, ex: &kage_proxy::ExchangeMeta, session: &str
     }
 }
 
+/// Starts a scan job. `origins[i]` is `scheme://host:port` of `ids[i]` ("" when unknown): a
+/// host-scope check runs on the first exchange of each origin only.
+#[allow(clippy::too_many_arguments)]
 fn start_scan(
     cx: &Cx,
     a: &Args<'_>,
     ids: Vec<String>,
-    checks: Vec<(String, String)>,
+    origins: Vec<String>,
+    checks: Vec<ScanCheck>,
     threshold: Confidence,
     persona: Option<String>,
+    resume: Option<Resume>,
 ) -> Result<Value, CallError> {
-    let planned = (ids.len() * checks.len()) as i64;
-    let spec = json!({"targets": ids.len(), "checks": checks.iter().map(|(n, _)| n).collect::<Vec<_>>(), "persona": persona});
-    let (id, live) = cx.d.jobs.create(
-        &cx.d.state,
-        "scan",
-        &cx.s.id,
-        &a.str_or("label", ""),
-        planned,
-        &spec,
-    )?;
+    let hosts = origins
+        .iter()
+        .filter(|o| !o.is_empty())
+        .collect::<HashSet<_>>()
+        .len();
+    let planned: usize = checks
+        .iter()
+        .map(|c| match c.scope {
+            kage_scan::CheckScope::Host => hosts,
+            kage_scan::CheckScope::Exchange => ids.len(),
+        })
+        .sum();
+    let planned = planned as i64;
+    let spec = json!({"targets": ids.len(), "checks": checks.iter().map(|c| &c.name).collect::<Vec<_>>(), "persona": persona});
+    let rate = rps(cx, a)?;
+    let job = Resume::or_new(resume, || {
+        cx.d.jobs.create(
+            &cx.d.state,
+            "scan",
+            &cx.s.id,
+            &a.str_or("label", ""),
+            planned,
+            &spec,
+            &pool_of(cx, a)?,
+        )
+    })?;
+    let (id, live, done) = (job.id, job.live, job.done);
     let opts = exec_opts(&live, MAX_OPS_CEILING, Some(CHECK_TIMEOUT));
     let mut cx2 = cx.clone();
+    // Checks are scripts: they read exchanges as recorded (credentials included).
+    cx2.exec = true;
     cx2.persona = persona.map(Arc::from);
+    cx2.job = Some(Arc::clone(&live.ctl));
+    cx2.rps = Some(rate);
+    cx2.scan_threshold = Some(threshold);
     tokio::task::spawn_blocking(move || {
         let d = Arc::clone(&cx2.d);
         let mut filed = 0;
         let (mut runs, mut errors) = (0u64, 0u64);
         let mut last_err = String::new();
-        'outer: for (name, src) in &checks {
-            for ex_id in &ids {
-                if live.cancel.is_cancelled() {
+        'outer: for c in &checks {
+            let (name, src) = (&c.name, &c.src);
+            let mut seen = HashSet::<&str>::new();
+            for (ex_id, origin) in ids.iter().zip(&origins) {
+                if live.cancel.is_cancelled() || live.ctl.gate_blocking().is_err() {
                     break 'outer;
+                }
+                if c.scope == kage_scan::CheckScope::Host
+                    && (origin.is_empty() || !seen.insert(origin))
+                {
+                    continue;
+                }
+                if done.contains(&format!("{name} {ex_id}")) {
+                    continue;
                 }
                 let Ok(meta) = d.traffic.meta(ex_id) else {
                     continue;
@@ -722,6 +1035,10 @@ fn start_scan(
                     Ok(_) => (0, String::new()),
                     Err(e) => (0, e.message),
                 };
+                if !err.is_empty() && live.cancel.is_cancelled() {
+                    // Cut short by a cancel or shutdown: run again on resume.
+                    break 'outer;
+                }
                 filed += n_issues;
                 runs += 1;
                 if !err.is_empty() {
@@ -764,7 +1081,12 @@ fn start_scan(
     Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
 }
 
-fn start_script(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
+fn start_script(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, CallError> {
+    if resume.is_some() {
+        return Err(CallError::usage(
+            "script jobs cannot resume; job.restart starts them over",
+        ));
+    }
     let src = a
         .req_str("source")
         .map_err(|e| e.with_hint("kage job start script --source @file.rhai"))?;
@@ -775,6 +1097,7 @@ fn start_script(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         &a.str_or("label", ""),
         0,
         &json!({"bytes": src.len()}),
+        &pool_of(cx, a)?,
     )?;
     let max_ops = u64::try_from(a.i64_or("max_ops", MAX_OPS_CEILING as i64)?)
         .unwrap_or(1)
@@ -783,7 +1106,10 @@ fn start_script(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         .unwrap_or(1)
         .clamp(1, SCRIPT_TIMEOUT_MAX);
     let opts = exec_opts(&live, max_ops, Some(Duration::from_secs(timeout)));
-    let cx2 = cx.clone();
+    let mut cx2 = cx.clone();
+    // A script job runs as `kage exec` does; its stored output is masked below.
+    cx2.exec = true;
+    cx2.job = Some(Arc::clone(&live.ctl));
     tokio::task::spawn_blocking(move || {
         let d = Arc::clone(&cx2.d);
         let prints = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -797,6 +1123,12 @@ fn start_script(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         let mut state = kage_script::engine::SessionState::default();
         let res = d.engine.exec(&mut state, cx2.clone(), &src, &opts, print);
         let prints = std::mem::take(&mut *prints.lock().unwrap_or_else(|e| e.into_inner()));
+        // The stored row outlives the session's reveal setting: always masked.
+        let pairs = d.mask_pairs(&cx2.s);
+        let masked = |mut v: Value| {
+            crate::daemon::mask_json(&mut v, &pairs);
+            v
+        };
         match res {
             Ok(v) => finish(
                 &d,
@@ -804,7 +1136,7 @@ fn start_script(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                 &cx2.s.id,
                 "done",
                 "",
-                json!({"value": v, "prints": prints}),
+                masked(json!({"value": v, "prints": prints})),
             ),
             Err(e) if e.exit == 8 => finish(
                 &d,
@@ -812,15 +1144,15 @@ fn start_script(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                 &cx2.s.id,
                 "cancelled",
                 "",
-                json!({"prints": prints}),
+                masked(json!({"prints": prints})),
             ),
             Err(e) => finish(
                 &d,
                 id,
                 &cx2.s.id,
                 "failed",
-                &e.message,
-                json!({"prints": prints, "hint": e.hint}),
+                &crate::daemon::mask_text(&e.message, &pairs),
+                masked(json!({"prints": prints, "hint": e.hint})),
             ),
         }
     });
@@ -862,19 +1194,24 @@ const CRED_HEADERS: &[&str] = &[
     "x-xsrf-token",
 ];
 
-fn start_authz(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
+fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, CallError> {
     let ids = targets(cx, a)?;
     let who = identities(cx, a)?;
     let planned = (ids.len() * who.len()) as i64;
-    let (id, live) = cx.d.jobs.create(
-        &cx.d.state,
-        "authz",
-        &cx.s.id,
-        &a.str_or("label", ""),
-        planned,
-        &json!({"targets": ids.len(), "identities": who}),
-    )?;
-    let cx2 = cx.clone();
+    let job = Resume::or_new(resume, || {
+        cx.d.jobs.create(
+            &cx.d.state,
+            "authz",
+            &cx.s.id,
+            &a.str_or("label", ""),
+            planned,
+            &json!({"targets": ids.len(), "identities": who}),
+            &pool_of(cx, a)?,
+        )
+    })?;
+    let (id, live, done) = (job.id, job.live, job.done);
+    let mut cx2 = cx.clone();
+    cx2.job = Some(Arc::clone(&live.ctl));
     let rate = rps(cx, a)?;
     tokio::spawn(async move {
         let d = Arc::clone(&cx2.d);
@@ -899,6 +1236,21 @@ fn start_authz(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                 if live.cancel.is_cancelled() {
                     break 'outer;
                 }
+                let key = format!("{ex_id} as {ident}");
+                if done.contains(&key) {
+                    // A resumed job: the unauthenticated verdict still marks what is public.
+                    if ident == "none" {
+                        let d2 = Arc::clone(&d);
+                        let label = tokio::task::spawn_blocking(move || {
+                            jobs::row_label(&d2.state, id, &key)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        none_same = matches!(label.as_deref(), Some("public" | "unauth-same"));
+                    }
+                    continue;
+                }
                 let mut dr = base.clone();
                 // Credentials of the recorded identity never leak into another identity's probe.
                 dr.headers
@@ -915,6 +1267,9 @@ fn start_authz(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                         origin: kage_proxy::origin::AUTHZ.to_owned(),
                         timeout: Duration::from_secs(30),
                         rps: Some(rate),
+                        after_persona: None,
+                        raw_verbatim: false,
+                        refresh: true,
                     },
                 )
                 .await;
@@ -932,6 +1287,10 @@ fn start_authz(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                     }
                     Err(e) => (0, String::new(), 0.0, e.message),
                 };
+                if !err.is_empty() && live.cancel.is_cancelled() {
+                    // Cut short by a cancel or shutdown: probed again on resume.
+                    break 'outer;
+                }
                 let same = (200..300).contains(&status) && sim >= BYPASS_FROM;
                 let verdict = match status {
                     401 | 403 => "denied",
@@ -1014,9 +1373,9 @@ async fn wait(cx: &Cx, id: i64, secs: u64) -> Result<Value, CallError> {
     }
     let mut v =
         jobs::get(&cx.d.state, id)?.ok_or_else(|| CallError::not_found(format!("no job {id}")))?;
-    if v["state"] == "running" {
+    if v["state"] == "running" || v["state"] == "paused" {
         v["pending"] = json!(true);
-    } else if let Ok(r) = jobs::ranked(&cx.d.state, id) {
+    } else if let Ok(r) = ranked_async(cx, id).await {
         v["rows"] = json!(r.len());
         v["anomalies"] = json!(r.iter().filter(|x| x.anomaly >= ANOMALY_AT).count());
     }
@@ -1026,8 +1385,12 @@ async fn wait(cx: &Cx, id: i64, secs: u64) -> Result<Value, CallError> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.start", Effect::Sends)
-            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active checks on --from IDs or --host: the built-in SQLi, XSS, SSTI, traversal, command injection, XXE, open redirect, SSRF and CRLF checks by default (--builtin to pick), or your Rhai `fn check(ex)` scripts (--checks FILE|DIR, --source) returning issue maps {title, severity, confidence, evidence, detail, cwe, remediation}; blind payloads use {{oast}} and their hits are filed when they arrive), crawl (a breadth-first spider from --url/--from over the scope, or the seeds' hosts without one: links, GET forms, script paths, robots.txt and sitemap.xml; pages recorded as origin spider; --browser PROFILE reads links from the live DOM and captures XHR; --max-pages, --max-depth), script (--source, no op/time budget; prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
+            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active checks on --from IDs or --host: every built-in active check by default (--builtin to pick; scan.rules lists them, kind=active), or your Rhai `fn check(ex)` scripts (--checks FILE|DIR, --source) returning issue maps {title, severity, confidence, evidence, detail, cwe, remediation}; blind payloads use {{oast}} and their hits are filed when they arrive), crawl (a breadth-first spider from --url/--from over the scope, or the seeds' hosts without one: links, GET forms, script paths, robots.txt and sitemap.xml; pages recorded as origin spider; --browser PROFILE reads links from the live DOM and captures XHR; --max-pages, --max-depth), script (--source; --max_ops caps Rhai operations (default and max 50000000), --timeout caps wall-clock seconds (default 3600, max 86400); prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
             .arg("kind", "string", "intruder, scan, crawl, script, authz or sequencer")
+            .enum_values(
+                "kind",
+                &["intruder", "scan", "crawl", "script", "authz", "sequencer"],
+            )
             .returns("map")
             .opts(&[
                 ("from", "string", "exchange id(s), comma-separated"),
@@ -1047,13 +1410,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("concurrency", "int", "intruder: connections (default 5)"),
                 ("max_requests", "int", "intruder: request cap (default 10000)"),
                 ("rps", "float", "requests per second per host (default pacer.rps)"),
+                ("pool", "string", "resource pool (default: default): concurrency, spacing and 429/503 back-off shared by every job in it"),
                 ("url", "string", "intruder: target URL instead of --from; crawl: seed URL(s), comma-separated"),
                 ("method", "string", "intruder: method"),
                 ("body", "string", "intruder: body"),
                 ("set_header", "array", "intruder: `Name: value` headers to set"),
                 ("raw", "string", "intruder: raw HTTP/1 request (with --url as endpoint)"),
                 ("checks", "path", "scan: .rhai file or directory"),
-                ("builtin", "array", "scan: built-in checks (all, sqli, xss, ssti, traversal, cmdi, xxe, redirect, ssrf, crlf); the default without --checks/--source"),
+                ("builtin", "array", "scan: built-in checks by name (all, or ids from scan.rules kind=active); the default without --checks/--source"),
                 ("source", "string", "script: Rhai source; scan: one inline check"),
                 ("strength", "string", "scan: low, medium or high (insertion points and payloads per check; default session/kage.toml scan.strength)"),
                 ("threshold", "string", "scan: minimum confidence to file: tentative, firm or certain (default kage.toml scan.threshold)"),
@@ -1067,15 +1431,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("regex", "string", "sequencer: token = group 1 of this regex"),
                 ("persona", "string", "scan/sequencer/crawl: send as this persona"),
                 ("max_ops", "int", "script: Rhai operation budget (default and cap 50000000)"),
-                ("timeout", "int", "script: seconds (default 3600, max 86400)"),
+                ("timeout", "int", "script: seconds (default 3600, max 86400); intruder: seconds (default and max 86400)"),
                 ("base_input", "string", "intruder: target.base_input of the script"),
                 ("max_pages", "int", "crawl: pages fetched (default 200)"),
                 ("max_depth", "int", "crawl: link depth from the seeds (default 5)"),
                 ("browser", "string", "crawl: load pages in this browser profile (DOM links, XHR captured) instead of fetching them"),
+                ("spa", "bool", "crawl: with --browser, explore app states: click buttons, submit forms, follow client-side routes (rows via spa list the XHR/fetch endpoints each action called)"),
+                ("submit_forms", "bool", "crawl: also POST the forms found with default values (spa: submit non-GET forms)"),
+                ("avoid", "string", "crawl: regex of element texts never clicked (default: logout, sign out, delete, remove, destroy, unsubscribe, deactivate, cancel)"),
+                ("max_actions", "int", "crawl spa: actions queued per state (default 30, 1..=200)"),
                 ("label", "string", "label"),
             ]),
         |cx: Cx, v| async move {
-            let out = start_kind(&cx, v.clone()).await?;
+            let out = start_kind(&cx, v.clone(), None).await?;
             if let Some(id) = out["job"].as_str().and_then(|h| h.rsplit('/').next()).and_then(|n| n.parse().ok()) {
                 jobs::set_args(&cx.d.state, id, &v);
             }
@@ -1096,7 +1464,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if let Some(l) = a.str("label") {
                 args["label"] = json!(l);
             }
-            let mut out = start_kind(&cx, args.clone()).await?;
+            let mut out = start_kind(&cx, args.clone(), None).await?;
             if let Some(n) = out["job"].as_str().and_then(|h| h.rsplit('/').next()).and_then(|n| n.parse().ok()) {
                 jobs::set_args(&cx.d.state, n, &args);
             }
@@ -1118,7 +1486,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 }
 
 /// Starts a job of `v.kind` (the body of `job.start`).
-async fn start_kind(cx: &Cx, v: Value) -> Result<Value, CallError> {
+async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, CallError> {
     {
         {
             let a = Args::new("job.start", &v);
@@ -1139,6 +1507,11 @@ async fn start_kind(cx: &Cx, v: Value) -> Result<Value, CallError> {
                     if let Some(raw) = draft.raw {
                         v3["req"]["raw"] = json!(raw);
                     }
+                    // A recorded request keeps the target's placeholders unfilled.
+                    if draft.recorded {
+                        v3["req"]["recorded"] = json!(true);
+                        v3["req"]["placeholders"] = json!(draft.placeholders);
+                    }
                     if let Some(m) = v3.as_object_mut() {
                         for k in [
                             "from",
@@ -1152,20 +1525,35 @@ async fn start_kind(cx: &Cx, v: Value) -> Result<Value, CallError> {
                             m.remove(k);
                         }
                     }
-                    start_intruder(cx, &Args::new("job.start", &v3))
+                    // Wordlists (up to 64 MiB), combinations and the job row: off the async workers.
+                    let cx3 = cx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        start_intruder(&cx3, &Args::new("job.start", &v3), resume)
+                    })
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))?
                 }
                 "scan" => {
                     let cx2 = cx.clone();
                     let v2 = v.clone();
-                    let (ids, checks, threshold) =
+                    let (ids, origins, checks, threshold) =
                         tokio::task::spawn_blocking(move || -> Result<_, CallError> {
                             let a = Args::new("job.start", &v2);
                             let (strength, threshold) = scan_policy_of(&cx2, &a)?;
-                            Ok((
-                                targets(&cx2, &a)?,
-                                check_scripts(&cx2, &a, &strength)?,
-                                threshold,
-                            ))
+                            let ids = targets(&cx2, &a)?;
+                            let origins: Vec<String> = ids
+                                .iter()
+                                .map(|id| {
+                                    cx2.d
+                                        .traffic
+                                        .meta(id)
+                                        .ok()
+                                        .and_then(|m| url::Url::parse(&m.url).ok())
+                                        .map(|u| u.origin().ascii_serialization())
+                                        .unwrap_or_default()
+                                })
+                                .collect();
+                            Ok((ids, origins, check_scripts(&cx2, &a, &strength)?, threshold))
                         })
                         .await
                         .map_err(|e| CallError::runtime(e.to_string()))??;
@@ -1175,14 +1563,14 @@ async fn start_kind(cx: &Cx, v: Value) -> Result<Value, CallError> {
                     {
                         return Err(CallError::not_found(format!("persona {p}")));
                     }
-                    start_scan(cx, &a, ids, checks, threshold, persona)
+                    start_scan(cx, &a, ids, origins, checks, threshold, persona, resume)
                 }
-                "script" => start_script(cx, &a),
+                "script" => start_script(cx, &a, resume),
                 "crawl" => {
                     let cx2 = cx.clone();
                     let v2 = v.clone();
                     tokio::task::spawn_blocking(move || {
-                        super::crawl::start_crawl(&cx2, &Args::new("job.start", &v2))
+                        super::crawl::start_crawl(&cx2, &Args::new("job.start", &v2), resume)
                     })
                     .await
                     .map_err(|e| CallError::runtime(e.to_string()))?
@@ -1190,7 +1578,7 @@ async fn start_kind(cx: &Cx, v: Value) -> Result<Value, CallError> {
                 "sequencer" => {
                     let cx2 = cx.clone();
                     // Drafts read the store: build on the blocking pool.
-                    tokio::task::spawn_blocking(move || super::seq::start_job(&cx2, &v))
+                    tokio::task::spawn_blocking(move || super::seq::start_job(&cx2, &v, resume))
                         .await
                         .map_err(|e| CallError::runtime(e.to_string()))?
                 }
@@ -1214,7 +1602,7 @@ async fn start_kind(cx: &Cx, v: Value) -> Result<Value, CallError> {
                         m.remove("host");
                         m.remove("accounts");
                     }
-                    start_authz_resolved(cx, &v3)
+                    start_authz_resolved(cx, &v3, resume)
                 }
                 o => Err(CallError::usage(format!(
                     "job kind must be intruder, scan, crawl, script, authz or sequencer, got {o:?}"
@@ -1254,7 +1642,7 @@ fn register_more(r: &mut Registry<Cx>) {
             let a = Args::new("job.show", &v);
             let id = job_id(&a.req_str("job")?)?;
             let mut out = jobs::get(&cx.d.state, id)?.ok_or_else(|| CallError::not_found(format!("no job {id}")))?;
-            let mut r = jobs::ranked(&cx.d.state, id)?;
+            let mut r = ranked_async(&cx, id).await?;
             out["rows"] = json!(r.len());
             out["anomalies"] = json!(r.iter().filter(|x| x.anomaly >= ANOMALY_AT).count());
             r.sort_by(|x, y| y.anomaly.total_cmp(&x.anomaly));
@@ -1286,10 +1674,7 @@ fn register_more(r: &mut Registry<Cx>) {
             if after.is_some() && sort == "anomaly" {
                 return Err(CallError::usage("after needs sort n, status, len or time (anomaly scores change while a job runs); use offset"));
             }
-            let state = Arc::clone(&cx.d.state);
-            let mut r = tokio::task::spawn_blocking(move || jobs::ranked(&state, id))
-                .await
-                .map_err(|e| CallError::runtime(e.to_string()))??;
+            let mut r = ranked_async(&cx, id).await?;
             let total = r.len();
             // The cursor row's key, from the unfiltered rows (it may be filtered away now).
             let cursor = after.map(|n| (n, r.iter().find(|x| x.n == n).map(|x| sort_key(&sort, x)).or((sort == "n").then_some(0))));
@@ -1338,18 +1723,102 @@ fn register_more(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("job.cancel", Effect::Mutates)
+            .destructive()
+            .idempotent()
             .doc("Cancels a running job (rows so far are kept).")
             .arg("job", "string", "job id or handle")
             .returns("map"),
         |cx: Cx, v| async move {
             let a = Args::new("job.cancel", &v);
             let id = job_id(&a.req_str("job")?)?;
-            let live =
-                cx.d.jobs
-                    .live(id)
-                    .ok_or_else(|| CallError::not_found(format!("job {id} is not running")))?;
-            live.cancel.cancel();
+            match cx.d.jobs.live(id) {
+                Some(live) => {
+                    live.cancel.cancel();
+                    // A cancelled job is no longer paused: its paused clock stops, so waits
+                    // whose deadlines move with it (browser crawl pages) end.
+                    live.ctl.set_paused(false);
+                }
+                None => {
+                    // A paused job of an earlier daemon has no runner: end its row.
+                    let n = cx
+                        .d
+                        .state
+                        .conn()
+                        .execute(
+                            "UPDATE jobs SET state='cancelled', finished=?2 WHERE id=?1 AND state='paused'",
+                            rusqlite::params![id, crate::util::now()],
+                        )
+                        .map_err(crate::state::db_err)?;
+                    if n == 0 {
+                        return Err(CallError::not_found(format!("job {id} is not running")));
+                    }
+                }
+            }
             wait(&cx, id, 10).await
+        },
+    );
+    r.register(
+        FnDesc::new("job.pause", Effect::Mutates)
+            .idempotent()
+            .doc("Pauses a running job: requests in flight finish, no new one starts (or spends budget) until job.resume. A paused job keeps kaged alive and survives a daemon restart.")
+            .arg("job", "string", "job id or handle")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            let a = Args::new("job.pause", &v);
+            let id = job_id(&a.req_str("job")?)?;
+            cx.d.jobs.pause(&cx.d.state, id)?;
+            cx.d.events.emit(
+                "job-paused",
+                &cx.s.id,
+                &format!("kage://job/{id} paused"),
+                json!({"job": id}),
+            );
+            Ok(json!({"job": format!("kage://job/{id}"), "state": "paused"}))
+        },
+    );
+    r.register(
+        FnDesc::new("job.resume", Effect::Sends)
+            .idempotent()
+            .doc("Resumes a paused job, or continues a paused or interrupted one after a daemon restart from where it stopped (rows done are kept and skipped). Script jobs and intruder scripts cannot continue: job.restart starts them over.")
+            .arg("job", "string", "job id or handle")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            let a = Args::new("job.resume", &v);
+            let id = job_id(&a.req_str("job")?)?;
+            let resumed = |done: i64| {
+                cx.d.events.emit(
+                    "job-resumed",
+                    &cx.s.id,
+                    &format!("kage://job/{id} resumed"),
+                    json!({"job": id}),
+                );
+                json!({"job": format!("kage://job/{id}"), "state": "running", "resumed_from": done})
+            };
+            if cx.d.jobs.resume_live(&cx.d.state, id) {
+                return Ok(resumed(jobs::done_count(&cx.d.state, id)));
+            }
+            let row = jobs::get(&cx.d.state, id)?.ok_or_else(|| CallError::not_found(format!("no job {id}")))?;
+            let state = row["state"].as_str().unwrap_or_default().to_owned();
+            if state != "paused" && state != "interrupted" {
+                return Err(CallError::usage(format!("job {id} is {state}; only paused or interrupted jobs resume")));
+            }
+            let args = jobs::args(&cx.d.state, id)?
+                .ok_or_else(|| CallError::not_found(format!("job {id} has no recorded arguments (started before kage could resume jobs)")))?;
+            let col = if row["kind"] == "intruder" { "label" } else { "words" };
+            let d = Arc::clone(&cx.d);
+            let (done, done_count, cursor) = tokio::task::spawn_blocking(move || {
+                (jobs::done_keys(&d.state, id, col), jobs::done_count(&d.state, id), jobs::cursor(&d.state, id))
+            })
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))?;
+            let pool = pool_of(&cx, &Args::new("job.resume", &args))?;
+            let live = cx.d.jobs.adopt(&cx.d.state, id, &pool)?;
+            let resume = Resume { id, live, done, done_count, cursor };
+            if let Err(e) = start_kind(&cx, args, Some(resume)).await {
+                cx.d.jobs.abandon(&cx.d.state, id, &state);
+                return Err(e);
+            }
+            Ok(resumed(done_count))
         },
     );
     r.register(
@@ -1387,11 +1856,18 @@ fn register_more(r: &mut Registry<Cx>) {
                 m.remove("host");
                 m.remove("accounts");
             }
-            let started = start_authz_resolved(&cx, &v3)?;
+            let started = start_authz_resolved(&cx, &v3, None)?;
             let id = job_id(started["job"].as_str().unwrap_or_default())?;
+            // Recorded so job.restart / job.resume can run it again.
+            let mut args = v3.clone();
+            args["kind"] = json!("authz");
+            if let Some(m) = args.as_object_mut() {
+                m.remove("wait");
+            }
+            jobs::set_args(&cx.d.state, id, &args);
             let mut out = wait(&cx, id, secs).await?;
             if out.get("pending").is_none() {
-                let rows = jobs::ranked(&cx.d.state, id)?;
+                let rows = ranked_async(&cx, id).await?;
                 out["matrix"] = rows
                     .iter()
                     .map(|r| {
@@ -1407,13 +1883,54 @@ fn register_more(r: &mut Registry<Cx>) {
     );
 }
 
-fn start_authz_resolved(cx: &Cx, v: &Value) -> Result<Value, CallError> {
-    start_authz(cx, &Args::new("job.start", v))
+fn start_authz_resolved(cx: &Cx, v: &Value, resume: Option<Resume>) -> Result<Value, CallError> {
+    start_authz(cx, &Args::new("job.start", v), resume)
+}
+
+/// Each marker's offset in request order, as `(offset, marker index)`; a repeated marker
+/// text takes its next occurrence.
+fn marker_positions(request: &str, markers: &[String]) -> Result<Vec<(usize, usize)>, CallError> {
+    let mut next: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut at = Vec::with_capacity(markers.len());
+    for (i, m) in markers.iter().enumerate() {
+        let from = next.get(m.as_str()).copied().unwrap_or(0);
+        let off = request
+            .get(from..)
+            .and_then(|r| r.find(m.as_str()))
+            .map(|o| o + from)
+            .filter(|_| !m.is_empty())
+            .ok_or_else(|| {
+                let nth = markers[..=i].iter().filter(|x| *x == m).count();
+                CallError::usage(format!(
+                    "marker {m:?} is not in the request (occurrence {nth})"
+                ))
+            })?;
+        next.insert(m.as_str(), off + m.len());
+        at.push((off, i));
+    }
+    at.sort_unstable();
+    if at
+        .windows(2)
+        .any(|w| w[0].0 + markers[w[0].1].len() > w[1].0)
+    {
+        return Err(CallError::usage("markers overlap in the request"));
+    }
+    Ok(at)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_markers_take_successive_occurrences() {
+        let ones = |n: usize| vec!["1".to_owned(); n];
+        assert_eq!(
+            marker_positions("GET /?a=1&b=1", &ones(2)).unwrap(),
+            [(8, 0), (12, 1)]
+        );
+        assert!(marker_positions("GET /?a=1&b=1", &ones(3)).is_err());
+    }
 
     fn row(n: i64, status: i64) -> jobs::Ranked {
         jobs::Ranked {

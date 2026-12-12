@@ -13,7 +13,7 @@ service Kage {
   // Rhai source → print | result | error.
   rpc Exec(ExecReq) returns (stream ExecEvent);
   rpc Ref(RefReq) returns (RefResp);
-  // Persisted events from `since_seq` on, then live ones.
+  // Persisted events after `since_seq` (all kept ones when negative; none when 0), then live ones.
   rpc Watch(WatchReq) returns (stream Event);
   // Plaintext range of a stored body in chunks of at most 1 MiB.
   rpc ReadBlob(BlobReq) returns (stream Chunk);

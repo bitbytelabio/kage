@@ -13,14 +13,14 @@ path = "src/main.rs"
 
 [features]
 # Upstream connections mirror the client's TLS/HTTP-2 fingerprint (see kage-engine).
-browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fingerprint", "kage-daemon/browser-fingerprint", "dep:sha2", "dep:x509-parser", "dep:tokio-util", "dep:http", "dep:bytes"]
+browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fingerprint", "kage-daemon/browser-fingerprint", "dep:x509-parser", "dep:tokio-util", "dep:http", "dep:bytes"]
 
 [dependencies]
 base64 = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 kage-engine = { workspace = true }
 kage-wire = { workspace = true }
-sha2 = { workspace = true, optional = true }
+sha2 = { workspace = true }
 x509-parser = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
@@ -34,8 +34,6 @@ kage-view = { workspace = true }
 tonic = { workspace = true }
 tokio-stream = { workspace = true }
 zstd = { workspace = true }
-flate2 = { workspace = true }
-brotli-decompressor = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
@@ -43,6 +41,15 @@ regex = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "io-std", "io-util"] }
 tracing-subscriber = { workspace = true }
+rmcp = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+jiff = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# `kage run`: the user + network namespace, its TUN device and routes.
+nix = { workspace = true, features = ["sched", "mount", "user", "fs", "signal"] }
+tun-rs = { workspace = true }
+rtnetlink = { workspace = true }
 
 [dev-dependencies]
 kage-oast = { workspace = true, features = ["mock"] }

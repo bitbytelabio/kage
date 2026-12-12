@@ -44,7 +44,7 @@ pub(crate) async fn worker(core: Arc<EngineCore>) {
 async fn run(core: Arc<EngineCore>) {
     let mut failures: u32 = 0;
     loop {
-        let Some(job) = core.queue.next_job(&core.cancel).await else {
+        let Some(job) = core.next_job().await else {
             return;
         };
         let io = match core.connect().await {
@@ -70,7 +70,7 @@ async fn run(core: Arc<EngineCore>) {
         loop {
             let first = match held.take() {
                 Some(job) => job,
-                None => match core.queue.next_job(&core.cancel).await {
+                None => match core.next_job().await {
                     Some(job) => job,
                     None => return,
                 },
@@ -81,9 +81,12 @@ async fn run(core: Arc<EngineCore>) {
             // Never pipeline gated jobs: two jobs on the same worker cannot both wait at a gate.
             if !first_gated {
                 while batch.len() < core.cfg.read_freq.min(room) {
-                    match core.queue.try_next() {
-                        Some(job) if job.gate.is_some() => {
-                            held = Some(job);
+                    match core.try_next_slotted() {
+                        Some(mut job) if job.gate.is_some() => {
+                            // Do not hold a second pool permit while `batch` runs: release its
+                            // slot and return it to the front of the retry queue.
+                            job.slot = None;
+                            core.queue.push_retry(job);
                             break;
                         }
                         Some(job) => batch.push(job),

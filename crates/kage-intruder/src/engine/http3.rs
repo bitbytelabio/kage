@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 
 use super::{EngineCore, Job};
 use crate::h2::translate::{H2Request, render_head_as, to_h2};
-use kage_wire::http1::{MAX_RESPONSE, RawResponse, decode_body};
+use kage_wire::http1::{MAX_RESPONSE, RawResponse, decode_body_checked};
 
 pub(crate) async fn worker(core: Arc<EngineCore>) {
     tokio::select! {
@@ -25,9 +25,13 @@ pub(crate) async fn open(core: &Arc<EngineCore>) -> Result<(SendRequest, String)
         .connect_quic()
         .await
         .map_err(|e| format!("connect: {e}"))?;
-    let (sender, driver) = h3::handshake(conn, &h3::ClientSpec::raw())
-        .await
-        .map_err(|e| format!("HTTP/3 handshake: {e}"))?;
+    let (sender, driver) = tokio::time::timeout(
+        core.cfg.timeout,
+        h3::handshake(conn, &h3::ClientSpec::raw()),
+    )
+    .await
+    .map_err(|_| "HTTP/3 handshake: timed out".to_owned())?
+    .map_err(|e| format!("HTTP/3 handshake: {e}"))?;
     tokio::spawn(driver);
     let conn_id = (core.connections.fetch_add(1, Ordering::Relaxed) + 1).to_string();
     Ok((sender, conn_id))
@@ -72,7 +76,7 @@ pub(crate) async fn complete(
                 .map(|(n, v)| (n.into_bytes(), v.into_bytes()))
                 .collect();
             let head = render_head_as(b"HTTP/3", r.status.to_string().as_bytes(), &fields);
-            let body = decode_body(&head, r.body);
+            let (body, _, decoded) = decode_body_checked(&head, r.body, MAX_RESPONSE);
             core.finish(
                 job,
                 conn_id,
@@ -80,6 +84,7 @@ pub(crate) async fn complete(
                 RawResponse {
                     head,
                     body,
+                    decoded,
                     close_after: false,
                     header_end_at: r.head_at,
                     body_end_at: r.end_at,
@@ -135,7 +140,7 @@ async fn run(core: Arc<EngineCore>) {
     let mut failures: u32 = 0;
     let per_conn = core.cfg.requests_per_connection;
     loop {
-        let Some(job) = core.queue.next_job(&core.cancel).await else {
+        let Some(job) = core.next_job().await else {
             return;
         };
         let (sender, conn_id) = match open(&core).await {
@@ -159,7 +164,7 @@ async fn run(core: Arc<EngineCore>) {
             }
             let job = match held.take() {
                 Some(job) => job,
-                None => match core.queue.next_job(&core.cancel).await {
+                None => match core.next_job().await {
                     Some(job) => job,
                     None => return,
                 },

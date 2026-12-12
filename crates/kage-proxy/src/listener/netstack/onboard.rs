@@ -1,4 +1,5 @@
-//! `http://10.66.0.1/` inside the tunnel: a page that hands the device kage's CA certificate.
+//! `http://<service address>/` of a userspace network (WireGuard tunnel, `kage run`): a page
+//! that hands the device kage's CA certificate.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -98,6 +99,6 @@ pub(super) async fn serve(stream: TcpStream, ca_path: PathBuf) {
     });
     let conn = http1::Builder::new().serve_connection(TokioIo::new(stream), svc);
     if let Ok(Err(err)) = tokio::time::timeout(CONN_TIMEOUT, conn).await {
-        tracing::debug!("[traffic/wireguard] onboarding page: {err}");
+        tracing::debug!("[traffic/netstack] onboarding page: {err}");
     }
 }

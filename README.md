@@ -1,8 +1,14 @@
+<p align="center">
+  <img src="assets/brand/kage-banner.gif" alt="KAGE — HTTP capture and testing toolkit" width="100%">
+</p>
+
 # Kage
+
+[![CI](https://github.com/bitbytelabio/kage/actions/workflows/ci.yml/badge.svg)](https://github.com/bitbytelabio/kage/actions/workflows/ci.yml) [![License](https://img.shields.io/github/license/bitbytelabio/kage)](LICENSE)
 
 **A Rust toolkit for capturing and testing HTTP traffic.**
 
-Kage brings a recording MITM proxy, traffic history, HAR tools, out-of-band interaction monitoring, and scripted request testing together in one workspace. Use the CLI on its own or embed its libraries in another application.
+Kage (影, "shadow") brings a recording MITM proxy, traffic history, HAR tools, out-of-band interaction monitoring, and scripted request testing together in one workspace. Use the CLI on its own or embed its libraries in another application.
 
 > Use Kage only against systems you own or are authorized to test. Captured traffic and the proxy CA's private key are sensitive; protect the data directory.
 
@@ -97,6 +103,7 @@ kage net invisible true                     # clients redirected by DNS or a hos
 # Rewrite live traffic, hold only what a Rhai filter selects, analyse session tokens.
 kage rewrite add --name no-csp --phase response --del-header Content-Security-Policy
 kage hook add --name sign --source @sign.rhai
+kage proxy --hook-rpc unix://$HOME/.frida-bridge.sock   # hooks may call local_rpc("sign", #{body: req.body_text}) on your helper
 kage icpt on --websocket --filter 'f.method == "POST" && f.path.starts_with("/api/")'
 kage job start sequencer --from 1796880000-0000002a --cookie SESSIONID --count 1000
 
@@ -190,12 +197,16 @@ Embedded browser profiles (`crates/kage-engine/profiles`) let a request go out a
 
 ```sh
 kage fp profiles                                   # list them
-kage fp send --profile chrome-158-windows --http 3 https://quic.browserleaks.com/
+kage fp send --profile chrome-windows --http 3 https://quic.browserleaks.com/  # newest Chrome on Windows; chrome-158-windows picks an exact major
 kage fp serve --listen '[::]:4433' --out profiles  # capture oracle: HTTPS + HTTP/3 on one port
 uv run scripts/fp-capture.py                       # capture Chrome, Firefox, Safari on macOS
 uv run scripts/fp-capture.py --remote pc-wsl --browsers chrome,edge,firefox  # Windows via WSL
-uv run scripts/fp-diff.py --quic --profile chrome-158-macos  # live check against Chrome
+uv run scripts/fp-capture.py --browsers "" --android emulator-5554 --vphone myphone  # Android Chrome, iOS Safari
+uv run scripts/fp-versions.py --vphone myphone      # which profiles trail the stable releases
+uv run scripts/fp-diff.py --quic --profile chrome-macos  # live check against Chrome
 ```
+
+Embedded: Chrome 158/159 (macOS, Windows), Edge 158 (Windows), Firefox 161/162 (macOS) and 162 (Windows), Safari 27 (macOS), Chrome 159 (Android) and Safari 26 (iOS). `<browser>-<os>` (`chrome-macos`) names the newest major, and `kage fp profiles` marks it `latest`; old majors stay selectable by exact id. A mobile profile serves a client whose hello matches it, or a request that names it; it is never the fallback for an unmatched client. Refreshing them is a playbook: [docs/browser-profiles.md](docs/browser-profiles.md).
 
 Building the feature needs CMake, a C++17 compiler and libclang (BoringSSL and its bindings). Without the feature, or with `KAGE_BROWSER_FINGERPRINT=0`, upstream connections use rustls and hyper. `KAGE_FP_DUMP_DIR=<dir>` saves each client's raw ClientHello and first HTTP/2 bytes there, for debugging.
 

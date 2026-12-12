@@ -49,31 +49,314 @@ fn with_body(raw: &str, body: &str, content_type: Option<&str>) -> String {
     out
 }
 
+/// How `scan.probe` changes the recorded request.
+#[derive(Default)]
+struct Shape {
+    body: Option<String>,
+    content_type: Option<String>,
+    point: String,
+    payload: String,
+    raw: bool,
+    method: Option<String>,
+    path: Option<String>,
+    del_headers: Vec<String>,
+    set_headers: Vec<(String, String)>,
+}
+
+/// Whether a probe writes into the credentials a persona sends (a cookie, `Authorization`, an
+/// API-key header): its 401 is the probe's answer, not a sign the persona logged out.
+fn tampers_credentials((point, set, del): &(String, Vec<(String, String)>, Vec<String>)) -> bool {
+    let cred = |name: &str| kage_view::is_credential_header(name);
+    point.starts_with("cookie:")
+        || point
+            .strip_prefix("header:")
+            .is_some_and(|h| cred(h.split(['>', '#']).next().unwrap_or(h)))
+        || set.iter().any(|(n, _)| cred(n))
+        || del.iter().any(|n| cred(n))
+}
+
+/// Whether `name` can be a cookie name (an RFC 6265 token) written as is.
+fn cookie_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_graphic()
+                && !matches!(
+                    b,
+                    b'(' | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                        | b'#'
+                )
+        })
+}
+
+impl Shape {
+    /// Expands placeholders in every string the shape writes, so `Content-Length` counts the
+    /// sent bytes.
+    fn expand_with(
+        &mut self,
+        mut ex: impl FnMut(&str) -> Result<String, CallError>,
+    ) -> Result<(), CallError> {
+        if self.payload.contains("{{") {
+            self.payload = ex(&self.payload)?;
+        }
+        if let Some(b) = self.body.as_mut().filter(|b| b.contains("{{")) {
+            *b = ex(b)?;
+        }
+        if let Some(p) = self.path.as_mut().filter(|p| p.contains("{{")) {
+            *p = ex(p)?;
+        }
+        for (_, v) in &mut self.set_headers {
+            if v.contains("{{") {
+                *v = ex(v)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Methods whose empty body needs no `Content-Length`.
+const BODYLESS: [&str; 5] = ["GET", "HEAD", "OPTIONS", "TRACE", "TRACK"];
+
+/// `raw` changed by `s`, in order: body replaced, payload written into `point` of the result,
+/// request line method/target replaced (the other part kept), headers removed, headers set
+/// (replace or add; `Host` included). An emptied body under a bodyless method (`GET`,
+/// `TRACE`…) also drops `Content-Length`.
+fn shape(raw: &str, s: &Shape) -> Result<String, String> {
+    shape_inner(raw, s, false)
+}
+
+/// Like [`shape`], used after persona application: if `s.point` targets `cookie:<name>` that
+/// the persona replaced/dropped, appends that cookie rather than failing with
+/// `unknown insertion point cookie:<name>`.
+fn shape_after_persona(raw: &str, s: &Shape) -> Result<String, String> {
+    shape_inner(raw, s, true)
+}
+
+/// Applies only `method`/`path` from `s` onto `raw` so `apply_raw_h1` evaluates persona cookies
+/// against the shaped request path.
+fn shape_request_line(raw: &str, s: &Shape) -> Result<String, String> {
+    if s.method.is_none() && s.path.is_none() {
+        return Ok(raw.to_owned());
+    }
+    if s.path.as_deref().is_some_and(|p| !p.starts_with('/')) {
+        return Err("path must start with /".to_owned());
+    }
+    let mut current = raw.lines().next().unwrap_or_default().split(' ');
+    let method = s
+        .method
+        .as_deref()
+        .unwrap_or(current.next().unwrap_or_default())
+        .to_owned();
+    let target = s
+        .path
+        .as_deref()
+        .unwrap_or(current.next().unwrap_or("/"))
+        .to_owned();
+    kage_intruder::set_request_line(raw, &method, &target)
+}
+
+/// Encodes a cookie value for fallback injection unless `raw_mode` is set.
+fn encode_cookie_val(payload: &str, raw_mode: bool) -> String {
+    if raw_mode {
+        return payload.to_owned();
+    }
+    let mut out = String::with_capacity(payload.len());
+    for b in payload.bytes() {
+        match b {
+            b';' | b',' | b' ' | b'\r' | b'\n' | b'"' | b'\\' | b'%' => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+            0x21..=0x7E => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Appends `name=val` to the first `Cookie:` header of `raw`, or adds one if absent.
+fn upsert_cookie(raw: &str, name: &str, val: &str) -> Result<String, String> {
+    let pair = format!("{name}={val}");
+    let head = raw.split_once("\r\n\r\n").map_or(raw, |(h, _)| h);
+    let existing = head.split("\r\n").skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("cookie").then(|| v.trim())
+    });
+    let combined = match existing {
+        Some(c) if !c.is_empty() => format!("{c}; {pair}"),
+        _ => pair,
+    };
+    kage_intruder::set_header(raw, "Cookie", &combined)
+}
+
+fn shape_inner(raw: &str, s: &Shape, cookie_fallback: bool) -> Result<String, String> {
+    let mut out = match &s.body {
+        Some(b) => with_body(raw, b, s.content_type.as_deref()),
+        None => raw.to_owned(),
+    };
+    if !s.point.is_empty() {
+        out = match kage_intruder::insert_payload(&out, &s.point, &s.payload, s.raw) {
+            Ok(v) => v,
+            Err(e) if cookie_fallback && s.point.starts_with("cookie:") => {
+                // Only a plain cookie the persona dropped is added back; a nested
+                // (`cookie:a>b64>json:/id`) or numbered (`cookie:a#2`) point is not a name.
+                let name = &s.point["cookie:".len()..];
+                if !cookie_name_ok(name) {
+                    return Err(e);
+                }
+                upsert_cookie(&out, name, &encode_cookie_val(&s.payload, s.raw))?
+            }
+            Err(e) => return Err(e),
+        };
+    }
+    if s.method.is_some() || s.path.is_some() {
+        out = shape_request_line(&out, s)?;
+        let method = out
+            .lines()
+            .next()
+            .and_then(|l| l.split(' ').next())
+            .unwrap_or_default();
+        if s.body.as_deref() == Some("") && BODYLESS.iter().any(|m| m.eq_ignore_ascii_case(method))
+        {
+            out = kage_intruder::remove_header(&out, "Content-Length")?;
+        }
+    }
+    for name in &s.del_headers {
+        out = kage_intruder::remove_header(&out, name)?;
+    }
+    for (name, value) in &s.set_headers {
+        out = kage_intruder::set_header(&out, name, value)?;
+    }
+    Ok(out)
+}
+
+/// Parses `Name: value` header pairs from a raw HTTP/1 head (redacting if requested).
+fn raw_head_headers(raw: &str, redact: bool) -> Vec<[String; 2]> {
+    let head = raw.split_once("\r\n\r\n").map_or(raw, |(h, _)| h);
+    let head = if redact {
+        std::borrow::Cow::Owned(kage_view::redact_head(head))
+    } else {
+        std::borrow::Cow::Borrowed(head)
+    };
+    head.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            let k = k.trim();
+            (!k.is_empty()).then(|| [k.to_owned(), v.trim().to_owned()])
+        })
+        .collect()
+}
+
+/// `scheme://authority` of `url`, as written.
+fn origin_of(url: &str) -> &str {
+    let after = url.find("://").map_or(0, |i| i + 3);
+    let end = url[after..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| after + i);
+    &url[..end]
+}
+
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("scan.points", Effect::Reads)
-            .doc("Insertion points of a recorded request: path ids, query, injectable headers, cookies, form, JSON leaves, multipart fields and nested JSON/base64-JSON values, as {id, kind, name, value}. Feed an id to scan.probe.")
+            .doc("Insertion points of a recorded request: path ids, query, injectable headers, cookies, form, JSON leaves, XML element text, attribute and CDATA values (SOAP too), multipart fields and nested JSON/XML values (plain or base64), as {id, kind, name, value}. Feed an id to scan.probe.")
             .arg("ex", "string", "exchange id or handle")
+            .opts(&[("persona", "string", "apply this persona before extracting points/headers")])
             .returns("map"),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
                 let a = Args::new("scan.points", &v);
-                let (_, raw) = base(&cx, &a.req_str("ex")?)?;
+                let persona = a
+                    .str("persona")
+                    .or_else(|| cx.persona.as_deref().map(str::to_owned));
+                let (draft, mut raw) = base(&cx, &a.req_str("ex")?)?;
+                let recorded_headers = raw_head_headers(&raw, false);
+                if let Some(key) = &persona {
+                    let scheme = url::Url::parse(&draft.url)
+                        .map(|u| u.scheme().to_owned())
+                        .unwrap_or_else(|_| "https".to_owned());
+                    if let Some(applied) = cx
+                        .d
+                        .traffic
+                        .sessions()
+                        .apply_raw_h1(key, &scheme, raw.as_bytes())
+                    {
+                        raw = String::from_utf8_lossy(&applied).into_owned();
+                    }
+                }
+                let redact = !cx.exec || cx.s.reveal_never();
+                // Headers the persona set carry its credentials, whatever their names.
+                let persona_set: Vec<String> = raw_head_headers(&raw, false)
+                    .into_iter()
+                    .filter(|h| !recorded_headers.contains(h))
+                    .map(|[k, _]| k.to_ascii_lowercase())
+                    .collect();
+                let pairs = (redact && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+                let mask = |v: &str| match &pairs {
+                    Some(p) => crate::daemon::mask_text(v, p),
+                    None => v.to_owned(),
+                };
+                let headers: Vec<[String; 2]> = raw_head_headers(&raw, redact)
+                    .into_iter()
+                    .map(|[k, v]| {
+                        let v = if redact && persona_set.contains(&k.to_ascii_lowercase()) {
+                            kage_view::redact_value(&v)
+                        } else {
+                            mask(&v)
+                        };
+                        [k, v]
+                    })
+                    .collect();
                 let items: Vec<Value> = kage_intruder::insertion_points(&raw)
                     .into_iter()
                     .map(|p| {
-                        let value: String = p.value.chars().take(200).collect();
+                        // Nested points (`cookie:sid>b64>json:/token`) keep the credential
+                        // of the cookie or header they sit in.
+                        let in_header = p.id.strip_prefix("header:").map(|h| {
+                            h.split(['>', '#']).next().unwrap_or(h).to_ascii_lowercase()
+                        });
+                        let credential = matches!(p.kind, "cookie" | "header")
+                            || p.id.starts_with("cookie:")
+                            || in_header.is_some_and(|h| {
+                                persona_set.contains(&h)
+                                    || kage_view::is_credential_header(&h)
+                            });
+                        let value: String = if redact && credential {
+                            kage_view::redact_value(&p.value)
+                        } else if redact {
+                            // Masked whole, then cut: a cut through a vault value would not
+                            // match it.
+                            mask(&p.value).chars().take(200).collect::<String>()
+                        } else {
+                            // Scripts get whole values (a long JWT, a padding-oracle token).
+                            p.value
+                        };
                         json!({"id": p.id, "kind": p.kind, "name": p.name, "value": value})
                     })
                     .collect();
-                Ok(json!({"items": items, "meta": {"total": items.len()}}))
+                Ok(json!({"items": items, "headers": headers, "meta": {"total": items.len()}}))
             })
             .await
         },
     );
     r.register(
         FnDesc::new("scan.probe", Effect::Sends)
-            .doc("Re-sends a recorded request with `payload` written into insertion point `point` (encoded for its place unless raw=true; empty point = unchanged), or with its body replaced (body, content_type). Recorded as origin scanner (hidden from site map and passive scan); placeholders such as {{oast}} expand, so blind hits correlate to the probe. Returns {status, ms, len, headers, body (≤ 256 KiB), x}.")
+            .takes_secrets()
+            .doc("Re-sends a recorded request with `payload` written into insertion point `point` (encoded for its place unless raw=true; empty point = unchanged), or with its body replaced (body, content_type). Recorded as origin scanner (hidden from site map and passive scan); placeholders such as {{oast}} expand, so blind hits correlate to the probe. Shapes apply in order: body, point, method/path, del_header, set_header. Returns {status, ms, len, headers, body (≤ 256 KiB), x, url}.")
             .example("let r = scan.probe(ex.id, \"query:id\", \"'\"); r.status")
             .arg("ex", "string", "exchange id or handle")
             .opt_arg("point", "string", "insertion point id from scan.points (empty: none)")
@@ -83,6 +366,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("raw", "bool", "write the payload as is"),
                 ("body", "string", "replace the whole body instead"),
                 ("content_type", "string", "with body: the new Content-Type"),
+                ("method", "string", "replace the method"),
+                ("path", "string", "replace the request target (path and query, as written)"),
+                ("set_header", "array", "`Name: value` headers to set (replace or add; Host too)"),
+                ("del_header", "array", "header names to remove"),
                 ("persona", "string", "send as this persona"),
                 ("timeout", "int", "seconds (default 30)"),
             ]),
@@ -93,29 +380,95 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let payload = a.str_or("payload", "");
             let raw_mode = a.bool("raw")?;
             let body = a.str("body");
-            let ct = a.str("content_type");
+            let content_type = a.str("content_type");
+            let method = a.str("method");
+            let path = a.str("path");
+            let set_headers = super::http::header_list(&a, "set_header");
+            let del_headers = a.strings("del_header");
+            let credential_shape = (point.clone(), set_headers.clone(), del_headers.clone());
             let persona = a.str("persona").or_else(|| cx.persona.as_deref().map(str::to_owned));
             let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
             let cx2 = cx.clone();
             let (mut draft, raw) = tokio::task::spawn_blocking(move || base(&cx2, &ex))
                 .await
                 .map_err(|e| CallError::runtime(e.to_string()))??;
-            // Placeholders ({{oast}}, {{secret:…}}) expand before the payload is encoded into its
-            // place, or `{` `}` would be percent-encoded and never recognised.
-            let payload = if payload.contains("{{") {
-                let probes = super::expand::oast_probes(&cx, &[&payload]).await?;
-                let e = super::expand::expand_text(&cx, &payload, &probes)?;
-                cx.s.remember_secrets(&e.secrets);
-                e.text
+            let mut s = Shape {
+                body,
+                content_type,
+                point,
+                payload,
+                raw: raw_mode,
+                method,
+                path,
+                del_headers,
+                set_headers,
+            };
+            // Placeholders ({{oast}}, {{mail:…}}) in what the probe writes expand first: before
+            // the payload is encoded into its place (or `{` `}` would be percent-encoded and
+            // never recognised) and before `Content-Length` is counted. The recorded request
+            // itself is sent verbatim (its `{{…}}` text is the target's, not ours). Payloads
+            // are built from recorded values, so vault placeholders are never filled in: the
+            // target could otherwise name a secret and receive it.
+            let probes = {
+                let mut texts: Vec<&str> = vec![&s.payload];
+                texts.extend(s.body.as_deref());
+                texts.extend(s.path.as_deref());
+                texts.extend(s.set_headers.iter().map(|(_, v)| v.as_str()));
+                super::expand::oast_probes(&cx, &texts).await?
+            };
+            // Offload placeholder expansion (may read SQLite mailboxes) off Tokio workers.
+            let (cx_exp, probes_exp) = (cx.clone(), probes);
+            let s = tokio::task::spawn_blocking(move || -> Result<Shape, CallError> {
+                s.expand_with(|t| {
+                    let e = super::expand::expand_kinds(
+                        &cx_exp,
+                        t,
+                        &probes_exp,
+                        super::expand::Kinds::NoVault,
+                    )?;
+                    cx_exp.s.remember_secrets(&e.secrets);
+                    Ok(e.text)
+                })?;
+                Ok(s)
+            })
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))??;
+            if let Some(p) = &s.path {
+                draft.url = format!("{}{p}", origin_of(&draft.url));
+            }
+            // Pre-apply method/path before persona so `apply_raw_h1` attaches path-scoped
+            // cookies for the shaped target path.
+            let raw_for_persona = shape_request_line(&raw, &s).map_err(CallError::usage)?;
+            let shaped = if let Some(key) = &persona {
+                let scheme = url::Url::parse(&draft.url)
+                    .map(|u| u.scheme().to_owned())
+                    .unwrap_or_else(|_| "https".to_owned());
+                let preview = cx
+                    .d
+                    .traffic
+                    .sessions()
+                    .apply_raw_h1(key, &scheme, raw_for_persona.as_bytes())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_else(|| raw_for_persona.clone());
+                shape_after_persona(&preview, &s).map_err(CallError::usage)?
             } else {
-                payload
+                shape(&raw, &s).map_err(CallError::usage)?
             };
-            let mutated = match (&body, point.is_empty()) {
-                (Some(b), _) => with_body(&raw, b, ct.as_deref()),
-                (None, true) => raw,
-                (None, false) => kage_intruder::insert_payload(&raw, &point, &payload, raw_mode).map_err(CallError::usage)?,
+            // With a persona the shape goes on again after the persona's headers and cookies,
+            // so what the probe set or removed wins (with cookie fallback if persona replaced
+            // recorded cookies).
+            let after_persona: Option<kage_proxy::RawEdit> = match &persona {
+                Some(_) => {
+                    draft.raw = Some(raw_for_persona);
+                    Some(std::sync::Arc::new(move |b: &[u8]| {
+                        shape_after_persona(&String::from_utf8_lossy(b), &s).map(String::into_bytes)
+                    }))
+                }
+                None => {
+                    draft.raw = Some(shaped);
+                    None
+                }
             };
-            draft.raw = Some(mutated);
             let (r, _, url) = send_draft(
                 &cx,
                 draft,
@@ -127,6 +480,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     origin: kage_proxy::origin::SCANNER.to_owned(),
                     timeout,
                     rps: None,
+                    after_persona,
+                    raw_verbatim: true,
+                    refresh: !tampers_credentials(&credential_shape),
                 },
             )
             .await?;
@@ -150,6 +506,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expanded_body_sets_content_length() {
+        let mut s = Shape {
+            body: Some("<a>{{oast:xxe-oob}}</a>".into()),
+            ..Shape::default()
+        };
+        s.expand_with(|t| Ok(t.replace("{{oast:xxe-oob}}", "abcdefghij.oast.example")))
+            .expect("expand");
+        let out = shape("POST / HTTP/1.1\r\nHost: h\r\n\r\n", &s).expect("shape");
+        assert!(
+            out.ends_with("Content-Length: 30\r\n\r\n<a>abcdefghij.oast.example</a>"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn body_replacement_fixes_length_and_type() {
         let raw = "POST /a HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
         let out = with_body(raw, "<x/>", Some("application/xml"));
@@ -159,5 +530,88 @@ mod tests {
         );
         let keep = with_body("GET / HTTP/1.1\r\nHost: h\r\n\r\n", "ab", None);
         assert!(keep.ends_with("Content-Length: 2\r\n\r\nab"), "{keep}");
+    }
+
+    const POST: &str = "POST /a?x=1 HTTP/1.1\r\nHost: h\r\nCookie: a=1\r\nX-T: 1\r\nCookie: b=2\r\nContent-Type: application/xml\r\nContent-Length: 16\r\n\r\n<r><a>1</a></r>!";
+
+    #[test]
+    fn shape_replaces_request_line_and_headers() {
+        let s = Shape {
+            method: Some("GET".into()),
+            path: Some("/admin/.".into()),
+            body: Some(String::new()),
+            del_headers: vec!["Content-Type".into(), "cookie".into()],
+            set_headers: vec![("Host".into(), "x.example".into())],
+            ..Shape::default()
+        };
+        assert_eq!(
+            shape(POST, &s).expect("shape"),
+            "GET /admin/. HTTP/1.1\r\nHost: x.example\r\nX-T: 1\r\n\r\n"
+        );
+        let s = Shape {
+            method: Some("TRACE".into()),
+            ..Shape::default()
+        };
+        let out = shape(POST, &s).expect("method only");
+        assert!(
+            out.starts_with("TRACE /a?x=1 HTTP/1.1\r\nHost: h\r\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("Content-Length: 16\r\n\r\n<r><a>1</a></r>!"),
+            "{out}"
+        );
+        let err = shape(
+            POST,
+            &Shape {
+                path: Some("admin".into()),
+                ..Shape::default()
+            },
+        )
+        .expect_err("relative path");
+        assert_eq!(err, "path must start with /");
+    }
+
+    #[test]
+    fn shape_writes_the_point_after_the_body() {
+        let body = "<!DOCTYPE r [<!ENTITY kgx SYSTEM \"file:///etc/passwd\">]><r><a>1</a></r>";
+        let s = Shape {
+            body: Some(body.into()),
+            point: "xml:/r/a".into(),
+            payload: "&kgx;".into(),
+            raw: true,
+            ..Shape::default()
+        };
+        let out = shape(POST, &s).expect("shape");
+        let want = body.replace(">1<", ">&kgx;<");
+        assert!(
+            out.ends_with(&format!("Content-Length: {}\r\n\r\n{want}", want.len())),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn origin_keeps_scheme_and_authority() {
+        assert_eq!(origin_of("https://h:8443/a/b?c"), "https://h:8443");
+        assert_eq!(origin_of("http://h?q"), "http://h");
+        assert_eq!(origin_of("http://h"), "http://h");
+    }
+
+    #[test]
+    fn shape_after_persona_handles_replaced_cookies_and_path_preapply() {
+        let s = Shape {
+            point: "cookie:old_sid".into(),
+            payload: "' OR 1=1".into(),
+            path: Some("/admin/panel".into()),
+            ..Shape::default()
+        };
+        let pre = shape_request_line(POST, &s).expect("preapply path");
+        assert!(pre.starts_with("POST /admin/panel HTTP/1.1\r\n"), "{pre}");
+        let with_persona = "POST /admin/panel HTTP/1.1\r\nHost: h\r\nCookie: auth=tok\r\n\r\n";
+        let out = shape_after_persona(with_persona, &s).expect("cookie fallback");
+        assert!(
+            out.contains("Cookie: auth=tok; old_sid='%20OR%201=1\r\n"),
+            "{out}"
+        );
     }
 }
