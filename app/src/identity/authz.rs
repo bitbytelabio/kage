@@ -161,6 +161,17 @@ impl AuthzPanel {
             });
     }
 
+    /// "Send to Authz": targets exchange ids and adds `id` unless it is listed.
+    pub(super) fn add_exchange(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = 1;
+        let mut ids = csv(&self.ids.read(cx).value());
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+        fill(&self.ids, ids.join(", "), window, cx);
+        cx.notify();
+    }
+
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.personas.clear();
         self.checked.clear();

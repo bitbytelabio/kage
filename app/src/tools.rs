@@ -251,6 +251,7 @@ impl ToolEntity {
             Self::Organizer(v) => v.update(cx, |v, cx| v.add(handoff, window, cx)),
             Self::Sequencer(v) => v.update(cx, |v, cx| v.add(handoff, window, cx)),
             Self::Decoder(v) => v.update(cx, |v, cx| v.add(handoff, window, cx)),
+            Self::Identity(v) => v.update(cx, |v, cx| v.open_authz(handoff, window, cx)),
             _ => (),
         }
     }

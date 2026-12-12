@@ -161,6 +161,57 @@ impl Traffic {
         cx.notify();
     }
 
+    /// Sets the highlight (`hl`) and/or the note of the rows with these ids, as
+    /// `history.annotate` stored them.
+    pub(super) fn annotate(
+        &mut self,
+        ids: &[String],
+        hl: Option<&str>,
+        note: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let marked = self.rows.iter_mut().filter(|r| ids.contains(r.id.as_str()));
+        for row in marked {
+            if let Some(hl) = hl {
+                hl.clone_into(&mut row.hl);
+            }
+            if let Some(note) = note {
+                note.clone_into(&mut row.note);
+            }
+        }
+        self.revision += 1;
+        cx.notify();
+    }
+
+    /// Drops the rows of these host names (`hostname`), after `history.rm` deleted them.
+    pub(super) fn remove_hosts(&mut self, hosts: &[String], cx: &mut Context<Self>) {
+        self.drop_hosts(hosts);
+        cx.notify();
+    }
+
+    fn drop_hosts(&mut self, hosts: &[String]) {
+        let Some(first) = self.rows.first().map(|r| r.n) else {
+            return;
+        };
+        let before = self.rows.len();
+        self.rows.retain(|r| !hosts.contains(&hostname(&r.url)));
+        let removed = before - self.rows.len();
+        self.total = self.total.saturating_sub(removed as u64);
+        self.seen.clear();
+        self.hosts.clear();
+        for (i, row) in self.rows.iter_mut().enumerate() {
+            // `get` relies on gap-free numbers.
+            row.n = first + i as u64;
+            self.seen.insert(row.id.clone());
+            if !self.hosts.contains(host_of(&row.url)) {
+                self.hosts.insert(host_of(&row.url).to_owned());
+            }
+        }
+        self.next_n = self.rows.last().map_or(first - 1, |r| r.n);
+        self.revision += 1;
+    }
+
     /// Distinct `host[:port]`s seen since the last clear, sorted.
     pub(super) fn hosts(&self) -> Vec<&str> {
         let mut hosts: Vec<&str> = self.hosts.iter().map(String::as_str).collect();
@@ -189,6 +240,28 @@ pub(super) fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     &rest[..end]
+}
+
+/// The lower-case host name of `url`, without userinfo, port or IPv6 brackets.
+pub(super) fn hostname(url: &str) -> String {
+    let host = host_of(url);
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or(rest, |(h, _)| h),
+        None => match host.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => host,
+        },
+    };
+    host.to_ascii_lowercase()
+}
+
+/// Whether the request has parameters: a query, or a `POST`/`PUT`/`PATCH` body.
+pub(super) fn has_params(row: &Row) -> bool {
+    !path_query(&row.url).1.is_empty()
+        || ["POST", "PUT", "PATCH"]
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&row.m))
 }
 
 /// The path (`/` when empty) and the query (without `?`) of an absolute URL.
@@ -350,5 +423,59 @@ mod tests {
         assert!(contains_ci("http://A.test/Login", "a.TEST/log"));
         assert!(contains_ci("x", ""));
         assert!(!contains_ci("ab", "abc"));
+        assert_eq!(hostname("http://[::1]:8080/x"), "::1");
+        assert_eq!(hostname("http://u@Ex.COM:80/"), "ex.com");
+        assert_eq!(hostname("https://u:p@Example.org/x?y"), "example.org");
+        let post = Row {
+            m: "post".into(),
+            url: "http://a.test/".into(),
+            ..Row::default()
+        };
+        assert!(has_params(&post));
+        let get = Row {
+            m: "GET".into(),
+            url: "http://a.test/?".into(),
+            ..Row::default()
+        };
+        assert!(!has_params(&get));
+    }
+
+    fn at(id: &str, url: &str) -> Row {
+        Row {
+            id: id.into(),
+            url: url.into(),
+            ..Row::default()
+        }
+    }
+
+    #[test]
+    fn remove_hosts_renumbers_without_gaps() {
+        let mut t = Traffic::default();
+        t.backlog(
+            vec![
+                at("e", "http://b.test/"),
+                at("d", "http://A.test:8080/x"),
+                at("c", "http://b.test/"),
+                at("b", "https://a.test/"),
+                at("a", "http://b.test/"),
+            ],
+            None,
+            10,
+        );
+        assert_eq!(t.rows[0].n, 6);
+        t.drop_hosts(&["a.test".into()]);
+        let ids: Vec<(&str, u64)> = t.rows.iter().map(|r| (r.id.as_str(), r.n)).collect();
+        assert_eq!(ids, [("a", 6), ("c", 7), ("e", 8)]);
+        contiguous(&t);
+        assert_eq!(t.get(8).map(|r| r.id.as_str()), Some("e"));
+        assert_eq!(t.hosts(), ["b.test"]);
+        assert_eq!(t.total, 8);
+        // Removed ids are new again; numbering continues after the survivors.
+        assert!(t.add(vec![at("b", "https://a.test/")]));
+        assert_eq!(t.rows.last().map(|r| r.n), Some(9));
+        t.drop_hosts(&["a.test".into(), "b.test".into()]);
+        assert!(t.rows.is_empty());
+        t.add(vec![at("f", "http://c.test/")]);
+        assert_eq!(t.rows[0].n, 6);
     }
 }

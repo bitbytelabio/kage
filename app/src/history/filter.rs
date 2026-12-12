@@ -449,12 +449,7 @@ pub(in crate::desktop) fn build(
         if s.hide_empty && row.s == 0 {
             return false;
         }
-        if s.params_only
-            && traffic::path_query(&row.url).1.is_empty()
-            && !["POST", "PUT", "PATCH"]
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(&row.m))
-        {
+        if s.params_only && !traffic::has_params(row) {
             return false;
         }
         let mime = mime_class(&row.ct, &row.url);

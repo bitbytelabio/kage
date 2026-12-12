@@ -105,6 +105,10 @@ pub(super) struct Row {
     pub o: String,
     pub tag: String,
     pub parent: String,
+    /// The highlight colour (a `widgets::HIGHLIGHTS` name), `""` for none.
+    pub hl: String,
+    /// The user's note, `""` for none.
+    pub note: String,
     /// Arrival number in this app (`#`), set by `Traffic`.
     #[serde(skip)]
     pub n: u64,

@@ -4,7 +4,7 @@ use std::{cell::Cell, future::Future, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui::{Context, Global, PathPromptOptions, Task, Window};
 use kage_rpc::v1::BlobReq;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::runtime::Handle;
 
@@ -43,6 +43,72 @@ pub(super) enum Handoff {
     },
     /// A WebSocket (and one of its messages) for the Repeater.
     WebSocket(WsHandoff),
+    /// A whole Repeater HTTP tab ("Move to new window").
+    RepeaterTab(Box<RepeaterTab>),
+}
+
+/// A Repeater HTTP tab's state, as moved between windows and saved with the project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct RepeaterTab {
+    pub name: String,
+    /// A `widgets::HIGHLIGHTS` name, `""` for none.
+    #[serde(default)]
+    pub color: String,
+    /// The target URL input.
+    pub target: String,
+    /// The request editor's text.
+    pub request: String,
+    #[serde(default = "yes")]
+    pub update_length: bool,
+    /// Every send, oldest first.
+    #[serde(default)]
+    pub sends: Vec<SentSummary>,
+    /// The index into `sends` shown.
+    #[serde(default)]
+    pub at: usize,
+    #[serde(default)]
+    pub opts: SendOptions,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// One Repeater send: its exchange id, status, response length, time taken and when.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct SentSummary {
+    pub id: String,
+    pub s: u16,
+    pub len: u64,
+    pub ms: u64,
+    pub t: i64,
+}
+
+/// The `http.send` options of a Repeater tab.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct SendOptions {
+    /// `""` (auto), `"1.1"`, `"2"` or `"3"`.
+    pub http: String,
+    /// Sends with `mode: "fingerprint"`.
+    pub fingerprint: bool,
+    /// The persona key, `""` for none.
+    pub persona: String,
+    /// Seconds, 1..=300.
+    pub timeout: u32,
+    pub hooks: bool,
+}
+
+impl Default for SendOptions {
+    fn default() -> Self {
+        Self {
+            http: String::new(),
+            fingerprint: false,
+            persona: String::new(),
+            timeout: 30,
+            hooks: false,
+        }
+    }
 }
 
 pub(super) enum ToolEvent {

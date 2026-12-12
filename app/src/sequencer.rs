@@ -159,7 +159,7 @@ impl SequencerView {
                 self.update_table(cx);
                 self.load_cookies(window, cx);
             }
-            Handoff::WebSocket(_) | Handoff::Request { .. } => {}
+            Handoff::WebSocket(_) | Handoff::Request { .. } | Handoff::RepeaterTab(_) => {}
             Handoff::Text(text) => {
                 self.tab = 1;
                 self.tokens

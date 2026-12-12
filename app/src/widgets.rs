@@ -28,6 +28,37 @@ pub(super) fn ui_size(cx: &App) -> f32 {
     cx.global::<Shared>().ui_size
 }
 
+/// The row and tab highlight colours: the stored name and its label.
+pub(super) const HIGHLIGHTS: [(&str, &str); 9] = [
+    ("red", "Red"),
+    ("orange", "Orange"),
+    ("yellow", "Yellow"),
+    ("green", "Green"),
+    ("cyan", "Cyan"),
+    ("blue", "Blue"),
+    ("purple", "Purple"),
+    ("pink", "Pink"),
+    ("gray", "Gray"),
+];
+
+/// The opaque colour of a `HIGHLIGHTS` name; `None` for `""` or an unknown name. Callers
+/// set their own alpha (row tints `color.alpha(0.18)`, tab dots as is).
+pub(super) fn highlight_color(name: &str) -> Option<Hsla> {
+    let (h, s) = match name {
+        "red" => (0., 0.75),
+        "orange" => (30., 0.75),
+        "yellow" => (55., 0.75),
+        "green" => (130., 0.75),
+        "cyan" => (185., 0.75),
+        "blue" => (215., 0.75),
+        "purple" => (275., 0.75),
+        "pink" => (320., 0.75),
+        "gray" => (0., 0.),
+        _ => return None,
+    };
+    Some(hsla(h / 360., s, 0.55, 1.))
+}
+
 /// A strip of tabs; `selected` is highlighted Islands style, `small` for sub-tabs.
 pub(super) fn tabs<V: 'static>(
     id: &'static str,

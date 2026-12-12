@@ -518,6 +518,29 @@ impl MessageView {
         !self.length_toggle || self.update_length
     }
 
+    /// Sets the "Update Content-Length" toggle (a restored Repeater tab).
+    pub(super) fn set_update_length(&mut self, on: bool) {
+        self.update_length = on;
+    }
+
+    /// Which side of an exchange this view shows from now on (its menus follow it).
+    pub(super) fn set_part(&mut self, part: Part) {
+        self.part = part;
+    }
+
+    /// The Raw editor (subscribe to it for text changes).
+    pub(super) fn editor(&self) -> &Entity<EditorState> {
+        &self.editor
+    }
+
+    /// Opens Find (literal, case-insensitive) searching for `query`.
+    pub(super) fn find_text(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
+        if let Some(find) = &self.find {
+            find.update(cx, |f, cx| f.set_query(query, window, cx));
+        }
+    }
+
     /// Shows one side of exchange `id`, or nothing.
     pub(super) fn load(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.msg = None;

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::{
     live::{self, Job},
-    shared::{Items, ToolEvent},
+    shared::{Handoff, Items, ToolEvent},
     widgets,
 };
 
@@ -72,7 +72,7 @@ pub(super) fn when(v: &Value) -> String {
 }
 
 /// The `field` of every item of the read-only list function `f`.
-pub(super) async fn names(
+pub(in crate::desktop) async fn names(
     api: &mut live::Api,
     f: &'static str,
     field: &'static str,

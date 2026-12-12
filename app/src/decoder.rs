@@ -195,14 +195,14 @@ impl DecoderView {
     }
 
     pub(super) fn add(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
-        if let Handoff::WebSocket(_) = handoff {
+        if let Handoff::WebSocket(_) | Handoff::RepeaterTab(_) = handoff {
             return;
         }
         self.task = None;
         self.error = None;
         self.panels.clear();
         match handoff {
-            Handoff::WebSocket(_) => {}
+            Handoff::WebSocket(_) | Handoff::RepeaterTab(_) => {}
             Handoff::Text(text) | Handoff::Request { text, .. } => {
                 self.push(text.into_bytes(), None, window, cx)
             }

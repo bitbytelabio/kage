@@ -204,6 +204,7 @@ impl RepeaterView {
                 self.load_request(ix, id, window, cx);
             }
             Handoff::WebSocket(h) => self.new_ws_tab(h, window, cx),
+            Handoff::RepeaterTab(_) => {}
         }
     }
 

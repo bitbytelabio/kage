@@ -182,7 +182,7 @@ impl ComparerView {
         match handoff {
             Handoff::Text(text) => self.push(text.into_bytes(), "Text".into(), cx),
             Handoff::Request { text, .. } => self.push(text.into_bytes(), "Request".into(), cx),
-            Handoff::WebSocket(_) => {}
+            Handoff::WebSocket(_) | Handoff::RepeaterTab(_) => {}
             Handoff::Exchange { id, .. } => {
                 let label = format!("Response {id}");
                 let key = self.next_add;

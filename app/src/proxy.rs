@@ -297,20 +297,6 @@ fn list(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The lower-case host name of `url`, without userinfo, port or IPv6 brackets.
-fn hostname(url: &str) -> String {
-    let host = traffic::host_of(url);
-    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-    let host = match host.strip_prefix('[') {
-        Some(rest) => rest.split_once(']').map_or(rest, |(h, _)| h),
-        None => match host.rsplit_once(':') {
-            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
-            _ => host,
-        },
-    };
-    host.to_ascii_lowercase()
-}
-
 #[derive(Deserialize)]
 struct HeldList {
     items: Vec<Held>,
@@ -1677,7 +1663,7 @@ impl ProxyView {
             RowAction::ForwardResponse => ("icpt.fwd", self.fwd_args(h.id, true, cx)),
             RowAction::Drop => ("icpt.drop", json!({"id": h.id.to_string()})),
             RowAction::SkipHost => {
-                let host = hostname(&h.url);
+                let host = traffic::hostname(&h.url);
                 if !host.is_empty() && !self.intercept.skip_hosts.contains(&host) {
                     self.intercept.skip_hosts.push(host);
                     self.fill_rules(window, cx);
@@ -3102,9 +3088,6 @@ mod tests {
     fn rule_inputs_and_hosts_parse() {
         assert_eq!(list(" a.com, *.B.com  c "), ["a.com", "*.B.com", "c"]);
         assert!(list(" , ").is_empty());
-        assert_eq!(hostname("https://[::1]:8443/x"), "::1");
-        assert_eq!(hostname("http://A.test:80/"), "a.test");
-        assert_eq!(hostname("https://u:p@Example.org/x?y"), "example.org");
         assert_eq!(rules_summary(&InterceptPrefs::default()), "Rules: none");
         let p = InterceptPrefs {
             in_scope_only: true,

@@ -22,6 +22,8 @@ pub(super) struct GridRow {
     pub key: usize,
     pub cells: Vec<SharedString>,
     pub tone: Option<Hsla>,
+    /// Columns sorted by a number rather than their text (times shown as text, …).
+    pub sort_keys: Vec<(usize, i64)>,
 }
 
 impl GridRow {
@@ -33,12 +35,25 @@ impl GridRow {
             key,
             cells: cells.into_iter().map(Into::into).collect(),
             tone: None,
+            sort_keys: Vec::new(),
         }
     }
 
     pub(super) fn tone(mut self, tone: Option<Hsla>) -> Self {
         self.tone = tone;
         self
+    }
+
+    /// Sorts column `col` by `key` instead of its cell text.
+    pub(super) fn sort_key(mut self, col: usize, key: i64) -> Self {
+        self.sort_keys.push((col, key));
+        self
+    }
+
+    fn key_of(&self, col: usize) -> Option<i64> {
+        self.sort_keys
+            .iter()
+            .find_map(|&(c, k)| (c == col).then_some(k))
     }
 }
 
@@ -87,10 +102,16 @@ impl Grid {
 
     fn apply_sort(&mut self) {
         let Some((col, sort)) = self.sort else { return };
-        let cell = |r: &GridRow| r.cells.get(col).cloned().unwrap_or_default();
+        let compare = |a: &GridRow, b: &GridRow| match (a.key_of(col), b.key_of(col)) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => compare_cells(
+                a.cells.get(col).map_or("", SharedString::as_ref),
+                b.cells.get(col).map_or("", SharedString::as_ref),
+            ),
+        };
         match sort {
-            ColumnSort::Ascending => self.rows.sort_by(|a, b| compare_cells(&cell(a), &cell(b))),
-            ColumnSort::Descending => self.rows.sort_by(|a, b| compare_cells(&cell(b), &cell(a))),
+            ColumnSort::Ascending => self.rows.sort_by(compare),
+            ColumnSort::Descending => self.rows.sort_by(|a, b| compare(b, a)),
             ColumnSort::Default => self.rows.sort_by_key(|r| r.key),
         }
     }
@@ -207,5 +228,11 @@ mod tests {
         assert_eq!(g.index_of(0), Some(1));
         g.set_rows(vec![GridRow::new(5, ["3"]), GridRow::new(6, ["1"])]);
         assert_eq!(g.key(0), Some(6), "sort survives new rows");
+        // Times shown as text sort by their epoch key, across days.
+        g.set_rows(vec![
+            GridRow::new(0, ["09:00"]).sort_key(0, 200),
+            GridRow::new(1, ["23:00"]).sort_key(0, 100),
+        ]);
+        assert_eq!(g.key(0), Some(1));
     }
 }

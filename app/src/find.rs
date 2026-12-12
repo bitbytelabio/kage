@@ -143,6 +143,15 @@ impl FindBar {
         self.refresh(window, cx);
     }
 
+    /// Searches for `q` literally, ignoring case.
+    pub(super) fn set_query(&mut self, q: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.case = false;
+        self.query
+            .update(cx, |input, cx| input.set_value(q.to_owned(), window, cx));
+        // `set_regex` refreshes with the new query.
+        self.set_regex(false, window, cx);
+    }
+
     /// The target's text was replaced without an edit event (`set_value`).
     pub(super) fn target_replaced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.current = None;
