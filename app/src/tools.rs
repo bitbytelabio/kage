@@ -120,6 +120,11 @@ impl Views {
         self.discover.update(cx, |v, cx| v.reset(window, cx));
     }
 
+    /// Proxy's "Open browser".
+    pub(super) fn open_browser(&self, window: &mut Window, cx: &mut App) {
+        self.proxy.update(cx, |v, cx| v.open_browser(window, cx));
+    }
+
     /// A daemon event (`Watch`).
     pub(super) fn event(&self, kind: &str, window: &mut Window, cx: &mut App) {
         match kind {

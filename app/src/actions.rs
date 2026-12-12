@@ -1,4 +1,5 @@
 use super::*;
+use gpui::component::input;
 
 gpui::actions!(
     kage,
@@ -30,16 +31,115 @@ gpui::actions!(
         Palette,
         Health,
         Dismiss,
+        OpenBrowser,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        Zoom,
+        OpenHelp,
+        ReportIssue,
         Quit
     ]
 );
+
+const HELP: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#readme");
+const NEW_ISSUE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new");
+
+/// Runs `f` on the active window (Window menu items work wherever focus is). Global actions
+/// run while the dispatching window is borrowed, so this waits until it is handed back.
+fn on_window(cx: &mut App, f: fn(&Window)) {
+    cx.defer(move |cx| {
+        if let Some(handle) = cx.active_window() {
+            let _ = handle.update(cx, |_, window, _| f(window));
+        }
+    });
+}
+
+/// The macOS menu bar, laid out like Firefox's: app, File, Edit, View, Go, Tools, Window, Help.
+/// Items whose action no focused view handles are disabled by GPUI. AppKit adds Enter Full
+/// Screen to View, Dictation and Emoji to Edit, window tiling to Window and the search field
+/// to Help. Send Request (⌘↩) stays out: GPUI turns `enter` into an "E" key equivalent.
+fn menus() -> Vec<Menu> {
+    vec![
+        Menu::new("Kage").items([
+            MenuItem::action("About Kage", About),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Kage", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit Kage", Quit),
+        ]),
+        Menu::new("File").items([
+            MenuItem::action("Switch Project…", SwitchProject),
+            MenuItem::action("Reconnect", Reconnect),
+            MenuItem::separator(),
+            MenuItem::action("Open Browser", OpenBrowser),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", input::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", input::Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Command Palette…", Palette),
+            MenuItem::separator(),
+            MenuItem::action("Event Log", ToggleLog),
+            MenuItem::action("All Issues", ToggleIssues),
+        ]),
+        Menu::new("Go").items([
+            MenuItem::action("Dashboard", GoDashboard),
+            MenuItem::action("Target", GoTarget),
+            MenuItem::action("Proxy", GoProxy),
+            MenuItem::action("Intruder", GoIntruder),
+            MenuItem::action("Repeater", GoRepeater),
+            MenuItem::action("Collaborator", GoCollaborator),
+            MenuItem::action("Sequencer", GoSequencer),
+            MenuItem::action("Decoder", GoDecoder),
+            MenuItem::action("Comparer", GoComparer),
+            MenuItem::action("Logger", GoLogger),
+            MenuItem::action("Organizer", GoOrganizer),
+            MenuItem::action("Discover", GoDiscover),
+        ]),
+        Menu::new("Tools").items([
+            MenuItem::action("Send to Repeater", SendToRepeater),
+            MenuItem::action("Send to Intruder", SendToIntruder),
+            MenuItem::separator(),
+            MenuItem::submenu(Menu::new("Daemon").items([
+                MenuItem::action("Daemon Details", Health),
+                MenuItem::action("Refresh Live Data", RefreshLive),
+                MenuItem::separator(),
+                MenuItem::action("Restart Daemon", RestartDaemon),
+                MenuItem::action("Stop Daemon", StopDaemon),
+            ])),
+        ]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+        ]),
+        Menu::new("Help").items([
+            MenuItem::action("Kage Help", OpenHelp),
+            MenuItem::action("Report an Issue…", ReportIssue),
+        ]),
+    ]
+}
 
 pub(super) fn bind(cx: &mut App) {
     let shell = Some("KageShell");
     cx.bind_keys([
         KeyBinding::new("cmd-k", Palette, shell),
-        KeyBinding::new("cmd-shift-d", GoDashboard, shell),
+        // The menu bar shows an action's first binding.
         KeyBinding::new("cmd-1", GoDashboard, shell),
+        KeyBinding::new("cmd-shift-d", GoDashboard, shell),
         KeyBinding::new("cmd-2", GoTarget, shell),
         KeyBinding::new("cmd-3", GoProxy, shell),
         KeyBinding::new("cmd-4", GoIntruder, shell),
@@ -54,15 +154,23 @@ pub(super) fn bind(cx: &mut App) {
         KeyBinding::new("cmd-shift-e", ToggleLog, shell),
         KeyBinding::new("cmd-shift-i", ToggleIssues, shell),
         KeyBinding::new("cmd-,", OpenSettings, shell),
+        KeyBinding::new("cmd-o", SwitchProject, shell),
+        KeyBinding::new("cmd-shift-b", OpenBrowser, shell),
         KeyBinding::new("escape", Dismiss, Some("KageDialog")),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.set_menus(vec![Menu {
-        name: "Kage".into(),
-        disabled: false,
-        items: vec![MenuItem::action("Quit Kage", Quit)],
-    }]);
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &Minimize, cx| on_window(cx, Window::minimize_window));
+    cx.on_action(|_: &Zoom, cx| on_window(cx, Window::zoom_window));
+    cx.on_action(|_: &OpenHelp, cx| cx.open_url(HELP));
+    cx.on_action(|_: &ReportIssue, cx| cx.open_url(NEW_ISSUE));
+    cx.set_menus(menus());
 }
 
 pub(super) fn dispatch(action: impl Action) -> impl Fn(&ClickEvent, &mut Window, &mut App) {
@@ -164,6 +272,7 @@ impl Desktop {
                     app.toggle_drawer(Drawer::Issues, w, cx)
                 }),
             )
+            .on_action(cx.listener(|app, _: &OpenBrowser, w, cx| app.views.open_browser(w, cx)))
             .on_action(cx.listener(|app, _: &RefreshLive, _, cx| app.restart_live(cx)))
             .on_action(cx.listener(|app, _: &RestartDaemon, w, cx| {
                 app.daemon_op(HealthOp::Restart, false, w, cx)
@@ -205,6 +314,7 @@ impl Desktop {
             ("Go to Logger", Box::new(GoLogger)),
             ("Go to Organizer", Box::new(GoOrganizer)),
             ("Go to Discover", Box::new(GoDiscover)),
+            ("Open browser", Box::new(OpenBrowser)),
             ("Toggle Event log", Box::new(ToggleLog)),
             ("Toggle All issues", Box::new(ToggleIssues)),
             ("Restart daemon", Box::new(RestartDaemon)),
@@ -258,7 +368,7 @@ impl Desktop {
                     .child(self.lockup())
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .typeset(TITLE2)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("About Kage"),
                     )
@@ -275,7 +385,7 @@ impl Desktop {
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(15.))
+                            .typeset(TITLE)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Daemon details"),
                     )

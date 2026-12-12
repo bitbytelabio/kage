@@ -19,3 +19,6 @@ Cargo.lock
 
 # End of https://www.toptal.com/developers/gitignore/api/rust
 .DS_Store
+
+# Local secrets (never committed)
+.env.local

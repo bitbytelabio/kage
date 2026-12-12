@@ -37,6 +37,8 @@ pub(super) enum ToolEvent {
     SendTo(Tool, Handoff),
     /// An Info line for the Event log.
     Info(String),
+    /// An Error line for the Event log.
+    Error(String),
 }
 
 const OFFLINE: &str = "Not connected to kaged";

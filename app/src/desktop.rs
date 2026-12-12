@@ -98,7 +98,7 @@ use serde_json::{Value, json};
 use settings::Settings;
 use shared::{Handoff, Shared, ToolEvent};
 use shell::{TargetTab, Uptime};
-use theme::Metrics;
+use theme::{CALLOUT, CAPTION, DISPLAY, Metrics, TITLE, TITLE1, TITLE2, Typeset};
 use tools::Views;
 use traffic::Traffic;
 
@@ -137,6 +137,7 @@ pub(super) fn run() -> anyhow::Result<()> {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);
+            theme::load_fonts(cx);
             actions::bind(cx);
             let initial = if matches!(&startup.project, Some((_, Ok(_)))) {
                 size(px(1440.), px(900.))
@@ -568,6 +569,12 @@ impl Desktop {
                 self.connection
                     .events
                     .push(Level::Info, "desktop", line.clone());
+                cx.notify();
+            }
+            ToolEvent::Error(line) => {
+                self.connection
+                    .events
+                    .push(Level::Error, "desktop", line.clone());
                 cx.notify();
             }
         }

@@ -1,5 +1,7 @@
+use std::borrow::Cow;
+
 use gpui_kit::{
-    App, Hsla, Pixels,
+    App, Hsla, Pixels, Styled,
     component::{Theme, ThemeMode},
     px, rgb,
 };
@@ -12,6 +14,78 @@ use super::{
 pub(super) const SWATCHES: [&str; 5] = ["#3871E1", "#DB612F", "#E07A38", "#2AACB8", "#57A866"];
 /// JetBrains Islands blue, the default accent.
 const BLUE: u32 = 0x3871e1;
+
+/// Inter, the default UI font, in the weights the views use. GPUI lays out the system font
+/// without its small-size tracking, so text set in it looks cramped; Inter's text cut is
+/// spaced for 11–15 px.
+const INTER: [&[u8]; 4] = [
+    include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../../assets/fonts/Inter-Bold.ttf"),
+];
+
+/// Registers the bundled fonts; without them the UI falls back to the system font.
+pub(super) fn load_fonts(cx: &App) {
+    if let Err(e) = cx
+        .text_system()
+        .add_fonts(INTER.iter().map(|&font| Cow::Borrowed(font)).collect())
+    {
+        eprintln!("Cannot load the bundled Inter font: {e:#}");
+    }
+}
+
+/// One step of the type scale: font size and line height, in points.
+#[derive(Clone, Copy)]
+pub(super) struct TextStyle {
+    size: f32,
+    line: f32,
+}
+
+/// Secondary metadata: status bar, counters, captions under controls.
+pub(super) const CAPTION: TextStyle = TextStyle {
+    size: 11.,
+    line: 14.,
+};
+/// Dense rows (event log, issue lists).
+pub(super) const CALLOUT: TextStyle = TextStyle {
+    size: 12.,
+    line: 16.,
+};
+/// Section titles inside an island.
+pub(super) const HEADLINE: TextStyle = TextStyle {
+    size: 13.,
+    line: 18.,
+};
+/// Pane and detail titles.
+pub(super) const TITLE: TextStyle = TextStyle {
+    size: 15.,
+    line: 20.,
+};
+/// Dialog titles.
+pub(super) const TITLE2: TextStyle = TextStyle {
+    size: 18.,
+    line: 24.,
+};
+/// The launcher subtitle.
+pub(super) const TITLE1: TextStyle = TextStyle {
+    size: 22.,
+    line: 28.,
+};
+/// The launcher wordmark.
+pub(super) const DISPLAY: TextStyle = TextStyle {
+    size: 39.,
+    line: 44.,
+};
+
+/// Sets text from the type scale, so sizes and line heights stay in step across views.
+pub(super) trait Typeset: Styled + Sized {
+    fn typeset(self, style: TextStyle) -> Self {
+        self.text_size(px(style.size)).line_height(px(style.line))
+    }
+}
+
+impl<E: Styled> Typeset for E {}
 
 #[derive(Clone, Copy)]
 pub(super) struct Metrics {

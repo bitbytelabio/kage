@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable,
+        ActiveTheme, Disableable, IconName,
         button::ButtonVariants,
         checkbox::Checkbox,
         h_flex, h_resizable,
@@ -23,7 +23,7 @@ use super::{
     field, fill,
     grid::{self, Grid, GridRow},
     history_table::{Col, HistoryPane, send_menu, sender},
-    httpx,
+    httpx, live,
     message::{MessageView, Part},
     shared::{self, Debounce, ToolEvent},
     traffic::{self, Traffic, contains_ci},
@@ -37,6 +37,8 @@ const TABS: [&str; 4] = [
     "Match and replace",
 ];
 const INTERCEPT: usize = 0;
+/// The ShardX browser profile "Open browser" starts; created on first use.
+const BROWSER_PROFILE: &str = "desktop";
 const HISTORY: usize = 1;
 const WEBSOCKETS: usize = 2;
 
@@ -175,6 +177,14 @@ struct Rule {
     actions: Value,
 }
 
+/// Whether the "Open browser" profile exists.
+async fn has_profile(api: &mut live::Api) -> Result<bool, String> {
+    let profiles: Value = live::call(api, true, "browser.ls", json!({})).await?;
+    Ok(profiles["items"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|p| p["name"] == BROWSER_PROFILE)))
+}
+
 fn id_text(id: &Value) -> String {
     match id {
         Value::String(s) => s.clone(),
@@ -228,6 +238,8 @@ pub(super) struct ProxyView {
     held_load: Option<Task<()>>,
     icpt_error: Option<String>,
     icpt_debounce: Debounce,
+    browser_task: Option<Task<()>>,
+    browser_error: Option<String>,
     // WebSockets
     sockets: HashMap<String, Socket>,
     ws_rows: Vec<String>,
@@ -379,6 +391,8 @@ impl ProxyView {
             held_load: None,
             icpt_error: None,
             icpt_debounce: Debounce::default(),
+            browser_task: None,
+            browser_error: None,
             sockets: HashMap::new(),
             ws_rows: Vec::new(),
             ws_table,
@@ -436,6 +450,8 @@ impl ProxyView {
         self.held_load = None;
         self.icpt_error = None;
         self.icpt_debounce.cancel();
+        self.browser_task = None;
+        self.browser_error = None;
         self.held_editor
             .update(cx, |e, cx| e.set_text("", window, cx));
         self.update_held_table(cx);
@@ -641,6 +657,54 @@ impl ProxyView {
         cx.notify();
     }
 
+    /// Starts the ShardX browser profile in a window, its traffic through the capture proxy
+    /// (Burp's "Open browser"). The engine and the profile are set up on first use.
+    pub(super) fn open_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browser_task.is_some() {
+            return;
+        }
+        self.browser_error = None;
+        self.browser_task = Some(shared::spawn(
+            window,
+            cx,
+            |mut api| async move {
+                let args = json!({"name": BROWSER_PROFILE, "headed": true});
+                if !has_profile(&mut api).await? {
+                    let created =
+                        live::call::<Value>(&mut api, false, "browser.new", args.clone()).await;
+                    // Someone else (an earlier click, an agent) may have created it meanwhile.
+                    if let Err(e) = created
+                        && !has_profile(&mut api).await?
+                    {
+                        return Err(e);
+                    }
+                }
+                live::call::<Value>(&mut api, false, "browser.start", args).await
+            },
+            |view: &mut Self, result: Result<Value, String>, _, cx| {
+                view.browser_task = None;
+                match result {
+                    Ok(started) => {
+                        let mut line = format!(
+                            "Browser profile {BROWSER_PROFILE} running (pid {}), traffic tagged profile-{BROWSER_PROFILE}",
+                            started["pid"]
+                        );
+                        if let Some(hint) = started["hint"].as_str() {
+                            line.push_str(&format!(" · {hint}"));
+                        }
+                        cx.emit(ToolEvent::Info(line));
+                    }
+                    Err(e) => {
+                        let e = format!("Cannot open the browser: {e}");
+                        cx.emit(ToolEvent::Error(e.clone()));
+                        view.browser_error = Some(e);
+                    }
+                }
+            },
+        ));
+        cx.notify();
+    }
+
     fn intercept(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let busy = self.icpt_task.is_some();
@@ -689,9 +753,27 @@ impl ProxyView {
                             .on_click(cx.listener(|view, _, window, cx| view.drop_held(window, cx))),
                     )
                     .child(div().flex_1())
-                    .child(widgets::label(format!("{} held", self.held.len()), cx)),
+                    .child(widgets::label(format!("{} held", self.held.len()), cx))
+                    .child(
+                        widgets::button(
+                            "open-browser",
+                            if self.browser_task.is_some() {
+                                "Opening browser…"
+                            } else {
+                                "Open browser"
+                            },
+                            cx,
+                        )
+                        .icon(IconName::Globe)
+                        .tooltip("Open a ShardX browser through the proxy  ⌘⇧B")
+                        .disabled(self.browser_task.is_some())
+                        .on_click(cx.listener(|view, _, window, cx| view.open_browser(window, cx))),
+                    ),
             )
             .when_some(self.icpt_error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
+            .when_some(self.browser_error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger))
+            })
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("intercept-split")

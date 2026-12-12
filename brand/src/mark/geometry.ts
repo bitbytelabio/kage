@@ -1,12 +1,18 @@
+import { FIERCE_EYES, HEAD, mapPath } from "../art/geometry";
+
 /**
- * Small monochrome mark on a 64-unit grid: the kasa hat and two eye slits under the brim, as in the app
- * icon. Every path is drawn with `fill-rule="evenodd"`.
+ * Small monochrome mark on a 64-unit grid: the ninja's spiky head with its eyes cut out, so a tinted mark
+ * shows its tile through them. Every path is drawn with `fill-rule="evenodd"`.
  */
 export const MARK_SIZE = 64;
 
+/** The square of the art grid the mark shows: the head, cut at the neck. */
+const CROP = { x: 141, y: 74, size: 232 } as const;
+
+const fit = (d: string) =>
+  mapPath(d, (x, y) => [((x - CROP.x) * MARK_SIZE) / CROP.size, ((y - CROP.y) * MARK_SIZE) / CROP.size]);
+
 export const MARK_PATHS = [
-  /** Hat cone and brim. */
-  "M32 6 L62 38 Q32 46 2 38 Z",
-  /** Eye slits under the brim. */
-  "M14 46 L29 50 L28 54 L15 50.5 Z M50 46 L35 50 L36 54 L49 50.5 Z",
+  /** Head and hair, with the eyes as holes. */
+  [HEAD, ...FIERCE_EYES].map(fit).join(" "),
 ] as const;

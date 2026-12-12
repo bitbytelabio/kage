@@ -15,7 +15,10 @@ use gpui::{
     *,
 };
 
-use super::{shared::Shared, theme::Metrics};
+use super::{
+    shared::Shared,
+    theme::{HEADLINE, Metrics, TITLE, Typeset},
+};
 
 pub(super) fn metrics(cx: &App) -> Metrics {
     cx.global::<Shared>().metrics
@@ -52,17 +55,21 @@ pub(super) fn tabs<V: 'static>(
                 .rounded(px(6.))
                 .accessibility_label(label.clone())
                 .selected(active)
+                // Every tab has the border, so selecting one never shifts its neighbours.
+                .border_1()
                 .when(active, |b| {
                     b.bg(m.tab_active)
-                        .border_1()
                         .border_color(m.tab_active_border)
                         .text_color(t.accent_foreground)
                 })
-                .when(!active, |b| b.text_color(t.muted_foreground))
+                .when(!active, |b| {
+                    b.border_color(transparent_black())
+                        .text_color(t.muted_foreground)
+                })
                 .child(
                     div()
                         .text_size(px(ui_size(cx)))
-                        .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .font_weight(FontWeight::MEDIUM)
                         .child(label.clone()),
                 )
                 .on_click(cx.listener(move |view, _, window, cx| on(view, i, window, cx)))
@@ -96,7 +103,7 @@ pub(super) fn toolbar(cx: &App) -> Div {
 pub(super) fn heading(label: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .flex_none()
-        .text_size(px(13.))
+        .typeset(HEADLINE)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(cx.theme().accent_foreground)
         .child(label.into())
@@ -116,7 +123,7 @@ pub(super) fn sized_button(
         .child(
             div()
                 .text_size(px(text_size))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .child(label),
         )
 }
@@ -161,7 +168,7 @@ pub(super) fn empty(title: &'static str, body: &'static str, cx: &App) -> Div {
         .p_4()
         .child(
             div()
-                .text_size(px(15.))
+                .typeset(TITLE)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(cx.theme().accent_foreground)
                 .child(title),

@@ -27,6 +27,23 @@ export const EYES = [
 ] as const;
 export const EYE_PIVOT = { x: 256, y: 212 } as const;
 
+const round = (v: number) => Math.round(v * 10) / 10;
+
+/** `d` with every point moved by `f`; for paths of absolute M/L/C/Z commands, whose numbers are all x y pairs. */
+export function mapPath(d: string, f: (x: number, y: number) => [number, number]): string {
+  return d.replace(/(-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)/g, (_, x: string, y: string) => {
+    const [nx, ny] = f(Number(x), Number(y));
+    return `${round(nx)} ${round(ny)}`;
+  });
+}
+
+/**
+ * Narrowed, angry eyes for the small marks: a straight brow line sloping down to the nose, so the face reads
+ * fierce at icon and title-bar sizes. Mirrored around `EYE_PIVOT.x`.
+ */
+const FIERCE_EYE = "M206 192 L250 214 C246 232 224 238 212 224 C206 216 204 204 206 192 Z";
+export const FIERCE_EYES = [FIERCE_EYE, mapPath(FIERCE_EYE, (x, y) => [2 * EYE_PIVOT.x - x, y])] as const;
+
 /** Deterministic pseudo-random numbers in [0, 1) (mulberry32). */
 export function rng(seed: number): () => number {
   let a = seed >>> 0;
@@ -81,12 +98,10 @@ export const LOGO_SPLATS = [
 ];
 export const LOGO_DROPS = splatter(13, 6, { x: 150, y: 440, w: 230, h: 60 });
 
-/** App icon on its own 512 grid: red rounded tile, a black kasa hat and face with white eyes. */
+/** App icon on its own 512 grid: the ninja's bust, scaled up on a red rounded tile, under splatter. */
 export const ICON = {
   rx: 112,
-  cone: "M256 92 L470 318 Q256 366 42 318 Z",
-  brim: "M42 318 Q256 366 470 318 L458 338 Q256 388 54 338 Z",
-  face: "M150 330 Q256 360 362 350 L340 430 Q256 468 172 430 Z",
-  eyes: ["M188 382 L240 398 L235 412 L194 398 Z", "M324 382 L272 398 L277 412 L318 398 Z"],
-  splats: splatter(21, 4, { x: 40, y: 60, w: 432, h: 60 }),
+  /** Places the art grid's head and shoulders on the icon grid. */
+  bust: "translate(256 280) scale(1.45) translate(-257 -215)",
+  splats: [...splatter(21, 3, { x: 410, y: 150, w: 70, h: 170 }), ...splatter(22, 2, { x: 36, y: 290, w: 60, h: 110 })],
 } as const;

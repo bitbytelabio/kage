@@ -65,8 +65,7 @@ fn row(label: &'static str) -> Div {
 
 fn heading(label: &'static str, cx: &App) -> Div {
     div()
-        .text_size(px(14.))
-        .line_height(px(20.))
+        .typeset(TITLE)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(cx.theme().accent_foreground)
         .child(label)
@@ -478,7 +477,7 @@ impl Desktop {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .typeset(TITLE2)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Settings"),
                     )

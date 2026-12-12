@@ -94,8 +94,7 @@ pub(super) fn dot(color: Hsla) -> Div {
 
 fn meta(cx: &App) -> Div {
     div()
-        .text_size(px(11.))
-        .line_height(px(14.))
+        .typeset(CAPTION)
         .text_color(cx.theme().muted_foreground)
 }
 
@@ -110,8 +109,7 @@ fn pane(m: Metrics, title: &'static str, action: Button, cx: &App) -> Div {
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(15.))
-                    .line_height(px(20.))
+                    .typeset(TITLE)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.foreground)
                     .child(title),
@@ -150,7 +148,7 @@ impl Desktop {
             .child(self.brand.mark(self.metrics, true))
             .child(
                 div()
-                    .text_size(px(19.))
+                    .typeset(TITLE2)
                     .font_weight(FontWeight::BOLD)
                     .child("KAGE"),
             )
@@ -185,7 +183,7 @@ impl Desktop {
             title = title
                 .child(
                     h_flex()
-                        .gap_1()
+                        .gap_2()
                         .min_w_0()
                         .child(
                             Button::new("about")
@@ -434,6 +432,7 @@ impl Desktop {
                 .xsmall()
                 .ghost()
                 .rounded_full()
+                .px_2()
                 .bg(t.secondary)
                 .tooltip("Proxy listener — click to copy")
                 .accessibility_label("Copy proxy listener address")
@@ -458,6 +457,7 @@ impl Desktop {
                 .xsmall()
                 .ghost()
                 .rounded_full()
+                .px_2()
                 .bg(color.alpha(0.12))
                 .text_color(color)
                 .tooltip(format!(
@@ -618,7 +618,7 @@ impl Desktop {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(15.))
+                                .typeset(TITLE)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!("#{id}. {title}")),
                         )
@@ -753,8 +753,7 @@ impl Desktop {
                             .when(i % 2 == 1, |el| el.bg(t.table_even))
                             .px_3()
                             .gap_3()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
+                            .typeset(CALLOUT)
                             .child(div().w(px(42.)).child(event.seq.to_string()))
                             .child(
                                 div()
@@ -790,7 +789,7 @@ impl Desktop {
                             div()
                                 .mr_2()
                                 .text_color(cx.theme().foreground)
-                                .text_size(px(15.))
+                                .typeset(TITLE)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("Event log"),
                         )
@@ -919,7 +918,7 @@ impl Desktop {
                     .child(
                         div()
                             .min_w_0()
-                            .text_size(px(15.))
+                            .typeset(TITLE)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("#{}. {}", issue.id, issue.title)),
                     ),
@@ -989,8 +988,7 @@ impl Desktop {
                             .cursor_pointer()
                             .px_3()
                             .gap_3()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
+                            .typeset(CALLOUT)
                             .child(
                                 div()
                                     .w(px(64.))
@@ -1094,7 +1092,7 @@ impl Desktop {
                         div()
                             .mr_2()
                             .text_color(t.foreground)
-                            .text_size(px(15.))
+                            .typeset(TITLE)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("All issues"),
                     )
@@ -1171,8 +1169,7 @@ impl Desktop {
             .bg(m.frame)
             .px(m.gutter)
             .gap_2()
-            .text_size(px(11.))
-            .line_height(px(14.))
+            .typeset(CAPTION)
             .child(
                 Button::new("log")
                     .xsmall()

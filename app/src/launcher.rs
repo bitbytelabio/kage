@@ -448,15 +448,13 @@ impl Desktop {
                 v_flex()
                     .child(
                         div()
-                            .text_size(px(39.))
-                            .line_height(px(40.))
+                            .typeset(DISPLAY)
                             .font_weight(FontWeight::MEDIUM)
                             .child("KAGE"),
                     )
                     .child(
                         div()
-                            .text_size(px(22.))
-                            .line_height(px(26.))
+                            .typeset(TITLE1)
                             .font_weight(FontWeight::LIGHT)
                             .child("Desktop"),
                     ),

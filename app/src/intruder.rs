@@ -23,6 +23,7 @@ use super::{
     live::Job,
     message::{Message, MessageView, Part, raw_text},
     shared::{self, Debounce, Handoff, JobRow, JobRows, ToolEvent},
+    theme::{CAPTION, Typeset},
     widgets,
 };
 
@@ -1186,7 +1187,7 @@ impl Render for IntruderView {
                     .flex_none()
                     .h(widgets::metrics(cx).status)
                     .px_3()
-                    .text_size(px(11.))
+                    .typeset(CAPTION)
                     .text_color(t.muted_foreground)
                     .child(format!("{marks} payload positions · Length: {}", text.len())),
             );

@@ -26,6 +26,7 @@ use super::{
     message::{MessageView, Part},
     preferences::Tool,
     shared::{self, Handoff, ToolEvent},
+    theme::{CAPTION, Typeset},
     traffic::contains_ci,
     widgets,
 };
@@ -410,7 +411,7 @@ impl OrganizerView {
                             .px_2()
                             .rounded_full()
                             .bg(t.secondary)
-                            .text_size(px(11.))
+                            .typeset(CAPTION)
                             .text_color(t.muted_foreground)
                             .child(c.count.to_string()),
                     )
