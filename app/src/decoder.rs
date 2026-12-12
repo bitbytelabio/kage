@@ -147,6 +147,8 @@ impl DecoderView {
             {
                 panel.data = editor.read(cx).value().as_bytes().to_vec();
                 view.panels.truncate(ix + 1);
+                // A pending step worked on text that just changed.
+                view.task = None;
                 cx.notify();
             }
         });
@@ -257,6 +259,7 @@ impl DecoderView {
                     Ok((bytes, label, v["binary"].as_bool().unwrap_or(false)))
                 });
                 match out {
+                    Ok(_) if view.panels.len() <= ix => (),
                     Ok((bytes, label, binary)) => {
                         view.panels.truncate(ix + 1);
                         view.push(bytes, Some(label), window, cx);

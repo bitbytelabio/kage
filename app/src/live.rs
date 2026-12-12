@@ -348,7 +348,8 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
                 if known.len() > KNOWN_CAP {
                     known.clear();
                 }
-                let new = history(&mut api, &mut known, 200, 6, true).await?;
+                // Up to 5000 new exchanges a second (a fast Intruder run).
+                let new = history(&mut api, &mut known, 200, 25, true).await?;
                 if !new.is_empty() && !send(LiveUpdate::History(new)).await {
                     return Ok(());
                 }

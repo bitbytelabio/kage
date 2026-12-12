@@ -75,6 +75,8 @@ pub(super) struct SequencerView {
     report: Option<Value>,
     task: Option<Task<()>>,
     cookie_task: Option<Task<()>>,
+    file_task: Option<Task<()>>,
+    job_check: Option<Task<()>>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -124,6 +126,8 @@ impl SequencerView {
             report: None,
             task: None,
             cookie_task: None,
+            file_task: None,
+            job_check: None,
             error: None,
             _subscriptions: subscriptions,
         }
@@ -139,6 +143,8 @@ impl SequencerView {
         self.report = None;
         self.task = None;
         self.cookie_task = None;
+        self.file_task = None;
+        self.job_check = None;
         self.error = None;
         self.tokens.update(cx, |t, cx| t.set_value("", window, cx));
         self.update_table(cx);
@@ -194,12 +200,14 @@ impl SequencerView {
         let Some((id, _)) = self.selected.and_then(|i| self.requests.get(i)).cloned() else {
             return;
         };
+        // Redaction cuts a Set-Cookie value to its first 6 characters, name included: the
+        // names need the revealed head (an audited read).
         self.cookie_task = Some(shared::request(
             window,
             cx,
-            false,
+            true,
             "history.message",
-            json!({"id": id, "part": "resp"}),
+            json!({"id": id, "part": "resp", "reveal": true}),
             |view: &mut Self, result: Result<Message, String>, _, _| {
                 view.cookie_task = None;
                 match result {
@@ -269,13 +277,14 @@ impl SequencerView {
             true,
             "job.start",
             args,
-            |view: &mut Self, result: Result<Value, String>, _, _| {
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
                 view.task = None;
                 match result {
                     Ok(v) => {
                         view.job = v["job"].as_str().and_then(shared::job_number);
                         view.job_state = "running".into();
                         view.job_progress = (0, v["planned"].as_i64().unwrap_or(0));
+                        view.check_job(window, cx);
                     }
                     Err(e) => view.error = Some(e),
                 }
@@ -284,12 +293,30 @@ impl SequencerView {
         cx.notify();
     }
 
+    /// Reads the capture job once: a job that ended before its id was known emits no later
+    /// job list.
+    fn check_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.job else { return };
+        self.job_check = Some(shared::request(
+            window,
+            cx,
+            false,
+            "job.show",
+            json!({"job": job.to_string()}),
+            |view: &mut Self, result: Result<Job, String>, window, cx| {
+                if let Ok(job) = result {
+                    view.jobs(&[job], window, cx);
+                }
+            },
+        ));
+    }
+
     /// The job list changed: analyze the capture once its job ends.
     pub(super) fn jobs(&mut self, jobs: &[Job], window: &mut Window, cx: &mut Context<Self>) {
         let Some(job) = self.job.and_then(|id| jobs.iter().find(|j| j.id == id)) else {
             return;
         };
-        let was_running = self.job_state == "running";
+        let was_running = matches!(self.job_state.as_str(), "running" | "paused");
         self.job_state = job.state.clone();
         self.job_progress = (job.done, job.planned);
         if was_running && job.state != "running" && job.state != "paused" {
@@ -444,7 +471,7 @@ impl SequencerView {
                     .child(
                         widgets::button("seq-load", "Load…", cx).on_click(cx.listener(
                             |view, _, window, cx| {
-                                view.cookie_task = Some(shared::pick_file(
+                                view.file_task = Some(shared::pick_file(
                                     window,
                                     cx,
                                     |view: &mut Self, result, window, cx| match result {

@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable, Selectable,
+        ActiveTheme, Disableable,
         button::ButtonVariants,
         h_flex, h_resizable,
         input::{Editor, EditorState, InputEvent, InputState},
@@ -418,6 +418,9 @@ impl OrganizerView {
                         if view.collection != id {
                             view.collection = id;
                             view.selected = None;
+                            view.request.update(cx, |v, cx| v.load(None, window, cx));
+                            view.response.update(cx, |v, cx| v.load(None, window, cx));
+                            view.note.update(cx, |n, cx| n.set_value("", window, cx));
                             view.reload(window, cx);
                             cx.notify();
                         }
@@ -545,18 +548,21 @@ impl Render for OrganizerView {
             .iter()
             .find(|c| c.id == self.collection)
             .map_or_else(|| "Inbox".to_owned(), |c| c.name.clone());
-        let pills = std::iter::once((None, "All"))
-            .chain(STATUS_LABELS.iter().enumerate().map(|(i, l)| (Some(i), *l)))
-            .enumerate()
-            .map(|(n, (filter, label))| {
-                widgets::button(("status-filter", n), label, cx)
-                    .ghost()
-                    .selected(self.status_filter == filter)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.status_filter = filter;
-                        view.update_table(cx);
-                    }))
-            });
+        let labels: Vec<SharedString> = std::iter::once("All")
+            .chain(STATUS_LABELS.iter().copied())
+            .map(SharedString::from)
+            .collect();
+        let pills = widgets::tabs(
+            "status-filter",
+            &labels,
+            self.status_filter.map_or(0, |i| i + 1),
+            true,
+            cx,
+            |view: &mut Self, n, _, cx| {
+                view.status_filter = n.checked_sub(1);
+                view.update_table(cx);
+            },
+        );
         let table = if self.items.is_empty() {
             widgets::empty(
                 if self.collection == 0 {
@@ -579,7 +585,7 @@ impl Render for OrganizerView {
                 widgets::toolbar(cx)
                     .child(widgets::heading(title, cx))
                     .child(div().w(px(8.)))
-                    .children(pills),
+                    .child(pills),
             )
             .when_some(self.error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))

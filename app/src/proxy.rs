@@ -221,7 +221,10 @@ pub(super) struct ProxyView {
     held_editor: Entity<MessageView>,
     held_item: Option<HeldItem>,
     held_original: String,
+    /// Intercept on/off, Forward and Drop.
     icpt_task: Option<Task<()>>,
+    /// `icpt.ls`; separate so a refresh never cancels an action.
+    held_list_task: Option<Task<()>>,
     held_load: Option<Task<()>>,
     icpt_error: Option<String>,
     icpt_debounce: Debounce,
@@ -372,6 +375,7 @@ impl ProxyView {
             held_item: None,
             held_original: String::new(),
             icpt_task: None,
+            held_list_task: None,
             held_load: None,
             icpt_error: None,
             icpt_debounce: Debounce::default(),
@@ -428,6 +432,7 @@ impl ProxyView {
         self.held_item = None;
         self.held_original.clear();
         self.icpt_task = None;
+        self.held_list_task = None;
         self.held_load = None;
         self.icpt_error = None;
         self.icpt_debounce.cancel();
@@ -460,14 +465,14 @@ impl ProxyView {
 
     fn refresh_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // From the read-write session: `meta.settings` is this session's intercept.
-        self.icpt_task = Some(shared::request(
+        self.held_list_task = Some(shared::request(
             window,
             cx,
             true,
             "icpt.ls",
             json!({}),
             |view: &mut Self, result: Result<HeldList, String>, window, cx| {
-                view.icpt_task = None;
+                view.held_list_task = None;
                 match result {
                     Ok(list) => {
                         view.intercept_on = list.meta.settings.is_some();
@@ -550,7 +555,11 @@ impl ProxyView {
                         view.held_item = Some(item);
                         view.icpt_error = None;
                     }
-                    Err(e) => view.icpt_error = Some(e),
+                    Err(e) => {
+                        // No placeholder: selecting the row again retries.
+                        view.held_item = None;
+                        view.icpt_error = Some(e);
+                    }
                 }
                 view.update_held_table(cx);
             },
@@ -853,13 +862,26 @@ impl ProxyView {
                     )
                     .child(
                         resizable_panel().child(
-                            div().size_full().border_t_1().border_color(t.border).child(
-                                Editor::new(&self.ws_detail)
-                                    .bordered(false)
-                                    .readonly(true)
-                                    .aria_label("WebSocket messages")
-                                    .h(relative(1.)),
-                            ),
+                            v_flex()
+                                .size_full()
+                                .border_t_1()
+                                .border_color(t.border)
+                                .child(
+                                    h_flex()
+                                        .flex_none()
+                                        .px_3()
+                                        .py_1()
+                                        .child(widgets::heading("Handshake", cx)),
+                                )
+                                .child(
+                                    div().flex_1().min_h_0().child(
+                                        Editor::new(&self.ws_detail)
+                                            .bordered(false)
+                                            .readonly(true)
+                                            .aria_label("WebSocket handshake")
+                                            .h(relative(1.)),
+                                    ),
+                                ),
                         ),
                     ),
             ),

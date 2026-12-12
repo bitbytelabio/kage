@@ -41,8 +41,9 @@ pub(super) enum ToolEvent {
 
 const OFFLINE: &str = "Not connected to kaged";
 
-/// Runs `work` with the live `Api` on the tokio runtime, then `done` on the view, unless the
-/// connection changed in between. Dropping the returned task drops the result.
+/// Runs `work` with the live `Api` on the tokio runtime, then `done` on the view. A result
+/// from before a reconnect is replaced by an error, so views never wait on it. Dropping the
+/// returned task drops the result.
 pub(super) fn spawn<V, T, F, Fut>(
     window: &Window,
     cx: &mut Context<V>,
@@ -67,10 +68,13 @@ where
             Some(job) => job.await.map_err(|e| e.to_string()).and_then(|r| r),
         };
         let _ = this.update_in(cx, |view, window, cx| {
-            if cx.global::<Shared>().generation == generation {
-                done(view, result, window, cx);
-                cx.notify();
-            }
+            let result = if cx.global::<Shared>().generation == generation {
+                result
+            } else {
+                Err("The connection to kaged changed; try again.".to_owned())
+            };
+            done(view, result, window, cx);
+            cx.notify();
         });
     })
 }

@@ -1,6 +1,6 @@
 //! Comparer: pick two items, diff them by word or by byte.
 
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use base64::Engine as _;
 use gpui::{
@@ -86,7 +86,11 @@ pub(super) struct ComparerView {
     pick: [Option<usize>; 2],
     result: Option<Comparison>,
     words: Entity<EditorState>,
+    /// Compare and file loads.
     task: Option<Task<()>>,
+    /// Items arriving from other tools, each loading on its own.
+    adds: HashMap<u64, Task<()>>,
+    next_add: u64,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -127,6 +131,8 @@ impl ComparerView {
                     .soft_wrap(true)
             }),
             task: None,
+            adds: HashMap::new(),
+            next_add: 0,
             error: None,
             _subscriptions: subscriptions,
         }
@@ -137,6 +143,7 @@ impl ComparerView {
         self.pick = [None, None];
         self.result = None;
         self.task = None;
+        self.adds.clear();
         self.error = None;
         self.update_tables(cx);
     }
@@ -176,20 +183,23 @@ impl ComparerView {
             Handoff::Text(text) => self.push(text.into_bytes(), "Text".into(), cx),
             Handoff::Exchange { id, .. } => {
                 let label = format!("Response {id}");
-                self.task = Some(shared::request(
+                let key = self.next_add;
+                self.next_add += 1;
+                let task = shared::request(
                     window,
                     cx,
                     false,
                     "history.message",
                     json!({"id": id, "part": "resp"}),
                     move |view: &mut Self, result: Result<Message, String>, _, cx| {
-                        view.task = None;
+                        view.adds.remove(&key);
                         match result {
                             Ok(msg) => view.push(raw_text(&msg).into_bytes(), label, cx),
                             Err(e) => view.error = Some(e),
                         }
                     },
-                ));
+                );
+                self.adds.insert(key, task);
             }
         }
     }
@@ -286,6 +296,7 @@ impl ComparerView {
                             _ => None,
                         };
                         div()
+                            .w_full()
                             .h(m.row)
                             .px_3()
                             .flex()

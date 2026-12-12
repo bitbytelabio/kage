@@ -1,6 +1,6 @@
 //! Target › Site map: hosts, directories and endpoints, and the history under the selection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
     component::{
@@ -94,11 +94,18 @@ fn under_key(key: &str, url: &str) -> bool {
 
 /// The site map as a tree: hosts are roots; a directory or endpoint hangs under the longest
 /// directory before it whose key is a proper prefix of its own, else under its host.
-pub(super) fn build_tree(nodes: &[MapNode]) -> Vec<TreeItem> {
+///
+/// Nodes in `open` are expanded; a host is expanded unless it was shown before (`known`)
+/// and the user collapsed it.
+pub(super) fn build_tree(
+    nodes: &[MapNode],
+    open: &HashSet<String>,
+    known: &HashSet<String>,
+) -> Vec<TreeItem> {
     struct Slot {
         key: String,
         label: String,
-        host: bool,
+        expanded: bool,
         children: Vec<usize>,
     }
     let mut slots: Vec<Slot> = Vec::with_capacity(nodes.len());
@@ -110,7 +117,7 @@ pub(super) fn build_tree(nodes: &[MapNode]) -> Vec<TreeItem> {
         slots.push(Slot {
             key: node.key.clone(),
             label: label(node),
-            host: node.k == "host",
+            expanded: open.contains(&node.key) || (node.k == "host" && !known.contains(&node.key)),
             children: Vec::new(),
         });
         if node.k == "host" {
@@ -139,7 +146,7 @@ pub(super) fn build_tree(nodes: &[MapNode]) -> Vec<TreeItem> {
         let slot = &slots[ix];
         TreeItem::new(slot.key.clone(), slot.label.clone())
             .children(slot.children.iter().map(|&c| build(slots, c)))
-            .expanded(slot.host)
+            .expanded(slot.expanded)
     }
     roots.into_iter().map(|r| build(&slots, r)).collect()
 }
@@ -222,14 +229,23 @@ impl SiteMapView {
                 Ok(map) => {
                     view.error = None;
                     view.nodes = map.nodes;
-                    let items = build_tree(&view.nodes);
                     let selected = view.selected.clone();
+                    let nodes = &view.nodes;
                     view.tree.update(cx, |t, cx| {
-                        t.set_items(items, cx);
-                        if let Some(key) = selected
-                            && let Some(ix) = t.index_of(&key.into())
-                        {
-                            t.set_selected_index(Some(ix), cx);
+                        let (mut open, mut known) = (HashSet::new(), HashSet::new());
+                        let mut ix = 0;
+                        while let Some(entry) = t.entry(ix) {
+                            let id = entry.item().id.to_string();
+                            if entry.is_expanded() {
+                                open.insert(id.clone());
+                            }
+                            known.insert(id);
+                            ix += 1;
+                        }
+                        t.set_items(build_tree(nodes, &open, &known), cx);
+                        if let Some(key) = selected {
+                            // Expands collapsed ancestors when needed.
+                            t.set_selected_item(Some(&TreeItem::new(key, "")), cx);
                         }
                     });
                 }
@@ -372,7 +388,16 @@ mod tests {
             node("host", "b.test:8080"),
             node("endpoint", "b.test:8080/login"),
         ];
-        let tree = build_tree(&nodes);
+        let tree = build_tree(&nodes, &HashSet::new(), &HashSet::new());
+        assert!(tree[0].is_expanded() && !tree[0].children[1].is_expanded());
+        let open = HashSet::from(["a.test/api/".to_owned()]);
+        let known = HashSet::from(["a.test".to_owned(), "b.test:8080".to_owned()]);
+        let again = build_tree(&nodes, &open, &known);
+        assert!(!again[0].is_expanded(), "a collapsed host stays collapsed");
+        assert!(
+            again[0].children[1].is_expanded(),
+            "an opened folder stays open"
+        );
         assert_eq!(tree.len(), 2);
         let a = &tree[0];
         assert_eq!(a.label.as_ref(), "a.test");
@@ -385,11 +410,23 @@ mod tests {
         assert_eq!(api.children[1].children[0].id.as_ref(), "a.test/api/v2/#");
         assert_eq!(tree[1].children[0].label.as_ref(), "login");
         assert!(under_key("127.0.0.1", "http://127.0.0.1:8765/?a=1"));
-        assert!(under_key("127.0.0.1/index.html", "http://127.0.0.1:8765/index.html"));
-        assert!(!under_key("127.0.0.1/index.html", "http://127.0.0.1:8765/?a=1"));
-        assert!(under_key("a.test:8080/api/", "http://a.test:8080/api/users"));
+        assert!(under_key(
+            "127.0.0.1/index.html",
+            "http://127.0.0.1:8765/index.html"
+        ));
+        assert!(!under_key(
+            "127.0.0.1/index.html",
+            "http://127.0.0.1:8765/?a=1"
+        ));
+        assert!(under_key(
+            "a.test:8080/api/",
+            "http://a.test:8080/api/users"
+        ));
         assert!(!under_key("a.test", "http://b.test/"));
         assert!(under_key("127.0.0.1/#", "http://127.0.0.1:8765/?a=1"));
-        assert!(!under_key("127.0.0.1/#", "http://127.0.0.1:8765/index.html"));
+        assert!(!under_key(
+            "127.0.0.1/#",
+            "http://127.0.0.1:8765/index.html"
+        ));
     }
 }

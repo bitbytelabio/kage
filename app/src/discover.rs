@@ -2,7 +2,7 @@
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable, Selectable,
+        ActiveTheme, Disableable,
         button::ButtonVariants,
         checkbox::Checkbox,
         h_flex, h_resizable,
@@ -82,12 +82,16 @@ pub(super) struct DiscoverView {
     max_depth: Entity<InputState>,
     spa: bool,
     submit_forms: bool,
+    /// The browser profile a SPA crawl runs in.
+    browser: Entity<InputState>,
     base_url: Entity<InputState>,
     words: Entity<EditorState>,
     extensions: Entity<InputState>,
     concurrency: Entity<InputState>,
     jobs: Vec<Job>,
     job: Option<i64>,
+    /// The shown job is a crawl (else content discovery).
+    job_crawl: bool,
     rows: Vec<JobRow>,
     hide_404: bool,
     crawl_table: Entity<TableState<Grid>>,
@@ -177,6 +181,7 @@ impl DiscoverView {
             max_depth: filled("5", "5", window, cx),
             spa: false,
             submit_forms: false,
+            browser: field("Browser profile", window, cx),
             base_url: field("https://example.com/", window, cx),
             words: cx.new(|cx| {
                 EditorState::new(window, cx)
@@ -187,6 +192,7 @@ impl DiscoverView {
             concurrency: filled("5", "5", window, cx),
             jobs: Vec::new(),
             job: None,
+            job_crawl: false,
             rows: Vec::new(),
             hide_404: true,
             crawl_table,
@@ -215,9 +221,7 @@ impl DiscoverView {
     }
 
     fn is_crawl(&self) -> bool {
-        self.job
-            .and_then(|id| self.jobs.iter().find(|j| j.id == id))
-            .is_some_and(|j| j.kind == "crawl")
+        self.job_crawl
     }
 
     pub(super) fn jobs(&mut self, jobs: &[Job], window: &mut Window, cx: &mut Context<Self>) {
@@ -241,10 +245,12 @@ impl DiscoverView {
         cx.notify();
     }
 
-    fn select_job(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows job `id`'s rows; `crawl` picks the crawl or the content discovery columns.
+    fn select_job(&mut self, id: i64, crawl: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.job = Some(id);
+        self.job_crawl = crawl;
         self.rows.clear();
-        self.hide_404 = !self.is_crawl();
+        self.hide_404 = !crawl;
         self.update_table(cx);
         self.load_rows(window, cx);
     }
@@ -322,18 +328,19 @@ impl DiscoverView {
 
     fn start(&mut self, args: Value, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
+        let crawl = args["kind"] == "crawl";
         self.task = Some(shared::request(
             window,
             cx,
             true,
             "job.start",
             args,
-            |view: &mut Self, result: Result<Value, String>, window, cx| {
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
                 view.task = None;
                 match result {
                     Ok(v) => {
                         if let Some(id) = v["job"].as_str().and_then(shared::job_number) {
-                            view.select_job(id, window, cx);
+                            view.select_job(id, crawl, window, cx);
                         }
                     }
                     Err(e) => view.error = Some(e),
@@ -349,14 +356,19 @@ impl DiscoverView {
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 return Err("Enter the start URL as http(s)://….".to_owned());
             }
+            let profile = self.browser.read(cx).value().trim().to_owned();
+            if self.spa && profile.is_empty() {
+                return Err("Browser (SPA) crawls in a browser profile: enter its name.".to_owned());
+            }
             Ok((
                 number(&self.max_pages, "Max pages", 1..=100_000, cx)?,
                 number(&self.max_depth, "Max depth", 0..=100, cx)?,
+                profile,
             ))
         })();
         match prepared {
-            Ok((pages, depth)) => self.start(
-                json!({
+            Ok((pages, depth, profile)) => {
+                let mut args = json!({
                     "kind": "crawl",
                     "url": url,
                     "max_pages": pages,
@@ -364,10 +376,12 @@ impl DiscoverView {
                     "spa": self.spa,
                     "submit_forms": self.submit_forms,
                     "label": format!("{PREFIX} crawl {url}"),
-                }),
-                window,
-                cx,
-            ),
+                });
+                if self.spa {
+                    args["browser"] = json!(profile);
+                }
+                self.start(args, window, cx)
+            }
             Err(e) => {
                 self.error = Some(e);
                 cx.notify();
@@ -458,6 +472,13 @@ impl DiscoverView {
                                     cx.notify();
                                 })),
                         )
+                        .when(self.spa, |el| {
+                            el.child(div().w(px(150.)).child(widgets::input(
+                                &self.browser,
+                                "Browser profile",
+                                cx,
+                            )))
+                        })
                         .child(
                             Checkbox::new("crawl-forms")
                                 .label("Submit forms")
@@ -566,6 +587,7 @@ impl Render for DiscoverView {
         let labels: Vec<SharedString> = TABS.map(SharedString::from).into();
         let jobs = self.jobs.iter().map(|job| {
             let id = job.id;
+            let crawl = job.kind == "crawl";
             let active = self.job == Some(id);
             let hover = t.list_hover;
             v_flex()
@@ -586,7 +608,9 @@ impl Render for DiscoverView {
                         .text_color(t.muted_foreground)
                         .child(format!("{} · {} / {}", job.state, job.done, job.planned)),
                 )
-                .on_click(cx.listener(move |view, _, window, cx| view.select_job(id, window, cx)))
+                .on_click(
+                    cx.listener(move |view, _, window, cx| view.select_job(id, crawl, window, cx)),
+                )
         });
         let crawl = self.is_crawl();
         let table = if self.job.is_none() {
@@ -674,14 +698,16 @@ impl Render for DiscoverView {
                                                 .child(widgets::heading("Results", cx))
                                                 .child(div().flex_1())
                                                 .child(
-                                                    widgets::button("hide-404", "Hide 404", cx)
-                                                        .ghost()
-                                                        .selected(self.hide_404)
+                                                    Checkbox::new("hide-404")
+                                                        .label("Hide 404")
+                                                        .checked(self.hide_404)
                                                         .disabled(self.job.is_none())
-                                                        .on_click(cx.listener(|view, _, _, cx| {
-                                                            view.hide_404 = !view.hide_404;
-                                                            view.update_table(cx);
-                                                        })),
+                                                        .on_click(cx.listener(
+                                                            |view, on: &bool, _, cx| {
+                                                                view.hide_404 = *on;
+                                                                view.update_table(cx);
+                                                            },
+                                                        )),
                                                 )
                                                 .child(widgets::label(
                                                     "Double-click a row to open it in Repeater",

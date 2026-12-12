@@ -152,6 +152,9 @@ impl RepeaterView {
         let Some(tab) = self.tabs.get_mut(ix) else {
             return;
         };
+        if tab.sending.is_some() {
+            return;
+        }
         let target = tab.target.read(cx).value().trim().to_owned();
         if !target.starts_with("http://") && !target.starts_with("https://") {
             tab.error = Some("Enter the target as http(s)://host[:port].".into());

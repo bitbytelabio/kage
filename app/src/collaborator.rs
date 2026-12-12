@@ -2,7 +2,7 @@
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable, Selectable,
+        ActiveTheme, Disableable,
         button::ButtonVariants,
         checkbox::Checkbox,
         h_flex,
@@ -345,11 +345,11 @@ impl Render for CollaboratorView {
         let busy = self.task.is_some();
         let height = window.viewport_size().height;
         let pills = KINDS.iter().enumerate().map(|(i, kind)| {
-            widgets::button(("oast-kind", i), *kind, cx)
-                .ghost()
-                .selected(self.kinds[i])
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.kinds[i] = !view.kinds[i];
+            Checkbox::new(("oast-kind", i))
+                .label(*kind)
+                .checked(self.kinds[i])
+                .on_click(cx.listener(move |view, on: &bool, _, cx| {
+                    view.kinds[i] = *on;
                     view.update_table(cx);
                 }))
         });

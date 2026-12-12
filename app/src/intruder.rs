@@ -215,6 +215,7 @@ pub(super) struct IntruderView {
     file_task: Option<Task<()>>,
     /// Coalesces row refreshes of running attacks.
     debounce: Debounce,
+    job_check: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -228,6 +229,7 @@ impl IntruderView {
             next: 1,
             file_task: None,
             debounce: Debounce::default(),
+            job_check: None,
             _subscriptions: Vec::new(),
         }
     }
@@ -238,6 +240,7 @@ impl IntruderView {
         self.next = 1;
         self.file_task = None;
         self.debounce.cancel();
+        self.job_check = None;
         self._subscriptions.clear();
         cx.notify();
     }
@@ -431,6 +434,7 @@ impl IntruderView {
         a.error = None;
         a.rows.clear();
         a.selected = None;
+        a.rows_task = None;
         a.task = Some(shared::request(
             window,
             cx,
@@ -448,6 +452,7 @@ impl IntruderView {
                         a.job_state = v["state"].as_str().unwrap_or("running").to_owned();
                         a.job_progress = (0, v["planned"].as_i64().unwrap_or(0));
                         view.load_rows(ix, window, cx);
+                        view.check_job(ix, window, cx);
                     }
                     Err(e) => a.error = Some(e),
                 }
@@ -498,13 +503,13 @@ impl IntruderView {
             if job.state == a.job_state && progress == a.job_progress {
                 continue;
             }
-            let finished = job.state != "running" && a.job_state == "running";
             a.job_state = job.state.clone();
             a.job_progress = progress;
-            if finished {
-                self.load_rows(ix, window, cx);
-            } else {
+            if job.state == "running" {
                 running = true;
+            } else {
+                // Paused, cancelled or done: rows of requests in flight still land.
+                self.load_rows(ix, window, cx);
             }
         }
         if running {
@@ -518,6 +523,26 @@ impl IntruderView {
                 });
         }
         cx.notify();
+    }
+
+    /// Reads attack `ix`'s job once: a job that ended before its id was known emits no
+    /// later job list.
+    fn check_job(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.attacks.get(ix).and_then(|a| a.job) else {
+            return;
+        };
+        self.job_check = Some(shared::request(
+            window,
+            cx,
+            false,
+            "job.show",
+            json!({"job": job.to_string()}),
+            |view: &mut Self, result: Result<Job, String>, window, cx| {
+                if let Ok(job) = result {
+                    view.jobs(&[job], window, cx);
+                }
+            },
+        ));
     }
 
     fn load_rows(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -803,6 +828,9 @@ impl IntruderView {
                             cx,
                             |view: &mut Self, i, window, cx| {
                                 let ix = view.active;
+                                if ix >= view.attacks.len() {
+                                    return;
+                                }
                                 view.ensure_sets(ix, i + 1, window, cx);
                                 view.attacks[ix].position = i;
                                 cx.notify();
@@ -821,6 +849,9 @@ impl IntruderView {
                         cx,
                         move |view: &mut Self, i, window, cx| {
                             let ix = view.active;
+                            if ix >= view.attacks.len() {
+                                return;
+                            }
                             view.ensure_sets(ix, position + 1, window, cx);
                             view.attacks[ix].sets[position].kind = i;
                             cx.notify();

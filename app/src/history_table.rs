@@ -412,6 +412,8 @@ impl HistoryPane {
             t.delegate_mut().set_rows(ns, cx);
             match selected.and_then(|n| t.delegate().index_of(n)) {
                 Some(ix) => t.set_selected_row(ix, cx),
+                // The selected exchange is filtered out: highlight no other row.
+                None if t.selected_row().is_some() => t.clear_selection(cx),
                 None => cx.notify(),
             }
         });
