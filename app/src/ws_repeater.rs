@@ -17,16 +17,28 @@ use gpui::{
     prelude::*,
     *,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
+    api_client::{self, Edited, header_lines},
+    field, fill,
     grid::{self, Grid, GridRow},
     highlight,
     shared::{self, Debounce, Items},
     websocket::{self, WsHandoff, WsMsg, WsPage},
     widgets,
 };
+
+/// A WebSocket tab as saved with the project: the URL, the handshake headers of a tab that
+/// connects on its own, and the proxied handshake exchange it replays (`""` for none).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct WsForm {
+    pub url: String,
+    pub headers: String,
+    pub from: String,
+}
 
 const DIRS: &[&str] = &["To server", "To client"];
 
@@ -71,6 +83,26 @@ fn ws_send_args(
     Ok(args)
 }
 
+/// `http.ws` arguments sending `text` over a new connection: seeded from the proxied
+/// handshake `form.from`, else to `form.url` with `form.headers`.
+fn replay_args(form: &WsForm, text: String) -> Result<Value, String> {
+    let url = form.url.trim();
+    let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+    if !matches!(scheme.as_deref(), Some("ws" | "wss" | "http" | "https")) || url.ends_with("://") {
+        return Err("Enter the URL as ws(s)://host/path".into());
+    }
+    let mut args = json!({"url": url, "messages": [text], "idle_ms": 2000});
+    if form.from.is_empty() {
+        let headers = header_lines(&form.headers);
+        if !headers.is_empty() {
+            args["set_header"] = json!(headers);
+        }
+    } else {
+        args["from"] = json!(form.from);
+    }
+    Ok(args)
+}
+
 /// A `ws.ls` row.
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -104,9 +136,11 @@ fn short_id(id: &str) -> &str {
 }
 
 pub(super) struct WsRepeater {
-    /// The proxied WebSocket's handshake exchange.
+    /// The proxied WebSocket's handshake exchange; `""` for a tab that connects on its own.
     exchange: String,
     url: String,
+    /// The editable URL and handshake headers of a tab without a proxied socket.
+    target: Option<(Entity<InputState>, Entity<EditorState>)>,
     editor: Entity<EditorState>,
     to_server: bool,
     /// Index into [`FRAMES`]; Binary: the editor holds base64.
@@ -128,12 +162,30 @@ pub(super) struct WsRepeater {
     replay: Option<Task<()>>,
     poll: Option<Task<()>>,
     poll_debounce: Debounce,
+    /// `error` is the last poll's failure (a later successful poll clears it).
+    poll_failed: bool,
+    /// The loaded message is binary: it is sent as Binary once the socket shows live.
+    loaded_binary: bool,
     status: Option<String>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
+impl EventEmitter<Edited> for WsRepeater {}
+
 impl WsRepeater {
+    /// A tab that connects on its own (new connections to `wss://…`).
+    pub(super) fn blank(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let h = WsHandoff {
+            id: String::new(),
+            url: String::new(),
+            seq: None,
+        };
+        Self::new(h, window, cx)
+    }
+
+    /// The tab for `h`'s proxied socket; without an exchange id, a tab that connects on its
+    /// own to `h.url`.
     pub(super) fn new(h: WsHandoff, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
@@ -163,7 +215,7 @@ impl WsRepeater {
             window,
             cx,
         );
-        let subscriptions =
+        let mut subscriptions =
             vec![
                 cx.subscribe_in(&table, window, |view, table, e: &TableEvent, window, cx| {
                     if let TableEvent::SelectRow(ix) = e
@@ -173,15 +225,34 @@ impl WsRepeater {
                     }
                 }),
             ];
+        let own = h.id.is_empty();
+        let target = own.then(|| {
+            let url = field("wss://host/path", window, cx);
+            let start = if h.url.is_empty() {
+                "wss://".to_owned()
+            } else {
+                h.url.clone()
+            };
+            fill(&url, start, window, cx);
+            let headers = cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .soft_wrap(true)
+                    .placeholder("Name: value (one per line)")
+            });
+            subscriptions.push(api_client::watch(&url, cx));
+            subscriptions.push(api_client::watch(&headers, cx));
+            (url, headers)
+        });
         let mut view = Self {
             exchange: h.id,
             url: h.url,
+            target,
             editor,
             to_server: true,
             frame: TEXT,
             close_code: cx.new(|cx| InputState::new(window, cx).default_value("1000")),
             close_reason: cx.new(|cx| InputState::new(window, cx).placeholder("Reason")),
-            new_connection: false,
+            new_connection: own,
             live: false,
             cursor: None,
             entries: Vec::new(),
@@ -193,13 +264,17 @@ impl WsRepeater {
             replay: None,
             poll: None,
             poll_debounce: Debounce::default(),
+            poll_failed: false,
+            loaded_binary: false,
             status: None,
             error: None,
             _subscriptions: subscriptions,
         };
-        view.poll(window, cx);
-        if let Some(seq) = h.seq {
-            view.load_message(seq, window, cx);
+        if !own {
+            view.poll(window, cx);
+            if let Some(seq) = h.seq {
+                view.load_message(seq, window, cx);
+            }
         }
         view
     }
@@ -216,7 +291,13 @@ impl WsRepeater {
                 view.load = None;
                 match result {
                     Ok(m) => {
-                        view.frame = if m.base64 { BINARY } else { TEXT };
+                        view.loaded_binary = m.base64;
+                        // A new connection sends text only.
+                        view.frame = if m.base64 && view.live && !view.new_connection {
+                            BINARY
+                        } else {
+                            TEXT
+                        };
                         view.to_server = m.dir != "s2c";
                         view.editor
                             .update(cx, |e, cx| e.set_value(m.data, window, cx));
@@ -227,9 +308,36 @@ impl WsRepeater {
         ));
     }
 
+    /// The socket is gone: what is sent next goes over a new connection, as text to the
+    /// server.
+    fn closed(&mut self) {
+        self.live = false;
+        self.new_connection = true;
+        self.frame = TEXT;
+        self.to_server = true;
+    }
+
+    /// Shows a failed poll and tries again in 1.5 s.
+    fn poll_error(&mut self, e: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = Some(e);
+        self.poll_failed = true;
+        self.poll_debounce
+            .schedule(window, cx, 1500, |view: &mut Self, window, cx| {
+                view.poll(window, cx)
+            });
+    }
+
+    /// Clears the error a failed poll left.
+    fn poll_succeeded(&mut self) {
+        if self.poll_failed {
+            self.poll_failed = false;
+            self.error = None;
+        }
+    }
+
     /// Whether the socket is still relayed, then its new messages.
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.poll.is_some() {
+        if self.poll.is_some() || self.exchange.is_empty() {
             return;
         }
         let key = format!("kage://ex/{}", self.exchange);
@@ -241,12 +349,20 @@ impl WsRepeater {
             json!({}),
             move |view: &mut Self, result: Result<Items<LiveSocket>, String>, window, cx| {
                 view.poll = None;
-                // A failed check keeps the last state; the next poll retries.
-                let Ok(list) = result else { return };
+                let list = match result {
+                    Ok(list) => list,
+                    Err(e) => return view.poll_error(e, window, cx),
+                };
+                view.poll_succeeded();
                 let was_live = view.live;
-                view.live = list.items.iter().any(|s| s.x == key && s.live);
-                if !view.live {
-                    view.new_connection = true;
+                let live = list.items.iter().any(|s| s.x == key && s.live);
+                if live {
+                    view.live = true;
+                    if !was_live && view.loaded_binary && view.frame == TEXT {
+                        view.frame = BINARY;
+                    }
+                } else {
+                    view.closed();
                 }
                 // Once more after it closed: the last messages (often the final reply).
                 if view.live || (was_live && view.cursor.is_some()) {
@@ -254,6 +370,13 @@ impl WsRepeater {
                 }
             },
         ));
+    }
+
+    /// Polls now (the toolbar's Refresh).
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.poll = None;
+        self.poll(window, cx);
+        cx.notify();
     }
 
     /// The live socket's messages past `cursor`; the first call only finds where to start.
@@ -271,7 +394,11 @@ impl WsRepeater {
             args,
             move |view: &mut Self, result: Result<WsPage, String>, window, cx| {
                 view.poll = None;
-                let Ok(page) = result else { return };
+                let page = match result {
+                    Ok(page) => page,
+                    Err(e) => return view.poll_error(e, window, cx),
+                };
+                view.poll_succeeded();
                 let Some(o) = offset else {
                     view.cursor = Some(page.meta.total);
                     return;
@@ -444,8 +571,7 @@ impl WsRepeater {
                             view.poll(window, cx);
                         }
                         Err(e) if e.contains("no live WebSocket") => {
-                            view.live = false;
-                            view.new_connection = true;
+                            view.closed();
                             view.error =
                                 Some(format!("{e}. Send again to replay it on a new connection."));
                         }
@@ -460,9 +586,18 @@ impl WsRepeater {
                 cx.notify();
                 return;
             }
+            let form = self.form(cx);
+            let args = match replay_args(&form, text) {
+                Ok(args) => args,
+                Err(e) => {
+                    self.status = None;
+                    self.error = Some(e);
+                    cx.notify();
+                    return;
+                }
+            };
             self.error = None;
             self.status = Some("Sending…".into());
-            let args = json!({"url": self.url, "from": self.exchange, "messages": [text], "idle_ms": 2000});
             self.sending = Some(shared::request(
                 window,
                 cx,
@@ -520,12 +655,40 @@ impl WsRepeater {
         ));
     }
 
-    /// What reopens this tab elsewhere (Move to new window).
-    pub(super) fn handoff(&self) -> WsHandoff {
+    /// What reopens this tab elsewhere (Move to new window); a tab that connects on its own
+    /// keeps its URL but not its headers.
+    pub(super) fn handoff(&self, cx: &App) -> WsHandoff {
+        let url = match &self.target {
+            Some((url, _)) => url.read(cx).value().trim().to_owned(),
+            None => self.url.clone(),
+        };
         WsHandoff {
             id: self.exchange.clone(),
-            url: self.url.clone(),
+            url,
             seq: None,
+        }
+    }
+
+    /// The tab as saved with the project.
+    pub(super) fn form(&self, cx: &App) -> WsForm {
+        match &self.target {
+            Some((url, headers)) => WsForm {
+                url: url.read(cx).value().trim().to_owned(),
+                headers: headers.read(cx).value().to_string(),
+                from: String::new(),
+            },
+            None => WsForm {
+                url: self.url.clone(),
+                headers: String::new(),
+                from: self.exchange.clone(),
+            },
+        }
+    }
+
+    /// Fills the handshake headers of a tab that connects on its own.
+    pub(super) fn set_headers(&self, text: String, window: &mut Window, cx: &mut App) {
+        if let Some((_, headers)) = &self.target {
+            headers.update(cx, |e, cx| e.set_value(text, window, cx));
         }
     }
 
@@ -626,20 +789,22 @@ impl Render for WsRepeater {
                         cx,
                         |view: &mut Self, i, _, cx| view.set_direction(i, cx),
                     ))
-                    .child(
-                        Checkbox::new("wsr-new")
-                            .label("New connection")
-                            .checked(fresh)
-                            .disabled(!self.live)
-                            .on_click(cx.listener(|view, on: &bool, _, cx| {
-                                view.new_connection = *on;
-                                if *on {
-                                    view.to_server = true;
-                                    view.frame = TEXT;
-                                }
-                                cx.notify();
-                            })),
-                    )
+                    .when(self.target.is_none(), |el| {
+                        el.child(
+                            Checkbox::new("wsr-new")
+                                .label("New connection")
+                                .checked(fresh)
+                                .disabled(!self.live)
+                                .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                    view.new_connection = *on;
+                                    if *on {
+                                        view.to_server = true;
+                                        view.frame = TEXT;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(widgets::label("Frame", cx))
                     .child(self.frame_menu(fresh, cx))
                     .when(self.frame == CLOSE && !fresh, |el| {
@@ -654,18 +819,35 @@ impl Render for WsRepeater {
                                 .child(widgets::input(&self.close_reason, "Close reason", cx)),
                         )
                     })
-                    .child(
-                        div()
-                            .max_w(px(360.))
-                            .min_w_0()
-                            .truncate()
-                            .text_color(t.muted_foreground)
-                            .child(self.url.clone()),
-                    )
-                    .child(if self.live {
-                        div().flex_none().text_color(t.success).child("● Live")
-                    } else {
-                        div().flex_none().text_color(t.muted_foreground).child("Closed")
+                    .map(|el| match &self.target {
+                        // Read-only while a connection is under way.
+                        Some((url, _)) => el.child(widgets::label("URL", cx)).child(
+                            div()
+                                .w(px(280.))
+                                .child(widgets::input(url, "WebSocket URL", cx).readonly(sending)),
+                        ),
+                        None => el
+                            .child(
+                                div()
+                                    .max_w(px(360.))
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(t.muted_foreground)
+                                    .child(self.url.clone()),
+                            )
+                            .child(if self.live {
+                                div().flex_none().text_color(t.success).child("● Live")
+                            } else {
+                                div().flex_none().text_color(t.muted_foreground).child("Closed")
+                            })
+                            .child(
+                                widgets::button("wsr-refresh", "Refresh", cx)
+                                    .ghost()
+                                    .tooltip("Check whether the socket is live and load new messages")
+                                    .on_click(
+                                        cx.listener(|view, _, window, cx| view.refresh(window, cx)),
+                                    ),
+                            ),
                     })
                     .child(div().flex_1())
                     .when_some(status, |el, (text, color)| {
@@ -679,7 +861,17 @@ impl Render for WsRepeater {
                             resizable_panel().size(width * 0.48).child(
                                 v_flex()
                                     .size_full()
-                                    .child(heading("Message"))
+                                    .when_some(self.target.as_ref(), |el, (_, headers)| {
+                                        el.child(heading("Handshake headers"))
+                                            .child(div().flex_none().h(px(96.)).child(editor_pane(
+                                                headers,
+                                                sending,
+                                                "Handshake headers",
+                                            )))
+                                    })
+                                    .child(heading("Message").when(self.target.is_some(), |h| {
+                                        h.border_t_1().border_color(t.border)
+                                    }))
                                     .child(editor_pane(&self.editor, false, "WebSocket message")),
                             ),
                         )
@@ -759,6 +951,38 @@ mod tests {
             ws_send_args("x", BINARY, "aGk=", false, "", "").expect("binary")["binary"],
             true
         );
+    }
+
+    #[test]
+    fn new_connections_use_the_handshake_or_the_typed_headers() {
+        let own = WsForm {
+            url: " wss://example.com/ws ".into(),
+            headers: "Cookie: a=1\n\n".into(),
+            from: String::new(),
+        };
+        assert_eq!(
+            replay_args(&own, "hi".into()).expect("own"),
+            json!({"url": "wss://example.com/ws", "messages": ["hi"], "idle_ms": 2000,
+                   "set_header": ["Cookie: a=1"]})
+        );
+        let proxied = WsForm {
+            url: "wss://example.com/ws".into(),
+            headers: "Ignored: 1".into(),
+            from: "1765000000-1".into(),
+        };
+        let args = replay_args(&proxied, "hi".into()).expect("proxied");
+        assert_eq!(args["from"], "1765000000-1");
+        assert!(args.get("set_header").is_none(), "{args}");
+        for url in ["wss://", "", "example.com/ws", "ftp://x"] {
+            let form = WsForm {
+                url: url.into(),
+                ..WsForm::default()
+            };
+            assert!(
+                replay_args(&form, "hi".into()).is_err(),
+                "{url:?} was accepted"
+            );
+        }
     }
 
     #[test]

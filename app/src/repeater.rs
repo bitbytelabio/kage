@@ -1,34 +1,59 @@
-//! Repeater: edit a request, send it, read the response; numbered tabs. WebSocket tabs
-//! (`WS n`) send messages into a WebSocket (see `ws_repeater`).
+//! Repeater: edit a request, send it, read the response; tabs renamed, coloured and
+//! reordered from their menu, and saved with the project (main window). WebSocket tabs
+//! (`WS n`) send messages into a WebSocket (see `ws_repeater`); gRPC and GraphQL tabs are API
+//! clients (see `api_client`).
+
+use std::{
+    collections::HashSet,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable, IconName, Sizable,
+        ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         h_flex, h_resizable,
         input::{InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
         resizable_panel, v_flex,
     },
     prelude::*,
     *,
 };
-use serde::Deserialize;
-use serde_json::json;
+use kage_rpc::paths::{create_dir_0700, write_atomic_0600};
+use percent_encoding::percent_decode_str;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use super::{
     actions::SendRequest,
-    api_client::{GraphqlClient, GrpcClient},
-    field, fill,
+    api_client::{Edited, GraphqlClient, GraphqlForm, GrpcClient, GrpcForm},
+    events, field, fill,
     history::table::sender,
-    httpx,
+    httpx, identity, live,
     message::{Message, MessageView, Part, raw_text},
     preferences::Tool,
-    shared::{self, Handoff, ToolEvent},
+    shared::{self, Debounce, Handoff, RepeaterTab, SendOptions, SentSummary, Shared, ToolEvent},
     websocket::WsHandoff,
-    widgets,
-    ws_repeater::WsRepeater,
+    widgets::{self, HIGHLIGHTS},
+    ws_repeater::{WsForm, WsRepeater},
 };
+
+/// The Protocol dropdown, and the `http.send` `http` value of each choice.
+const PROTOCOLS: &[&str] = &["Auto", "HTTP/1.1", "HTTP/2", "HTTP/3"];
+const PROTOCOL_VALUES: [&str; 4] = ["", "1.1", "2", "3"];
+
+/// The saved tabs, under the project's data directory.
+const TABS_FILE: &str = "desktop/repeater.json";
+const TABS_VERSION: u64 = 1;
+
+/// Shortest request value (trimmed, in characters) Reflections looks for.
+const REFLECT_MIN: usize = 3;
+/// Most request values Reflections counts.
+const REFLECT_MAX: usize = 200;
 
 /// `http.send`.
 #[derive(Debug, Default, Deserialize)]
@@ -39,39 +64,397 @@ struct Sent {
     len: i64,
     ms: i64,
     note: String,
+    /// Similarity (0..1) of the response to the `diff` exchange's.
+    sim: Option<f64>,
+    warning: Option<String>,
+    /// The comparison with the `diff` exchange: `status_equal`, `changed`, ….
+    diff: Option<Value>,
+}
+
+/// The tabs file: `{"version":1,"active","next","tabs":[…]}`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct SavedTabs {
+    version: u64,
+    #[serde(default)]
+    active: usize,
+    #[serde(default)]
+    next: u64,
+    #[serde(default)]
+    tabs: Vec<SavedTab>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum SavedTab {
+    Http(RepeaterTab),
+    Ws(Named<WsForm>),
+    Grpc(Named<GrpcForm>),
+    Graphql(Named<GraphqlForm>),
+}
+
+/// A client tab's name and colour beside its form.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Named<T> {
+    name: String,
+    #[serde(default)]
+    color: String,
+    #[serde(flatten)]
+    form: T,
+}
+
+/// Reads a tabs file; another version is an error.
+fn parse_tabs(bytes: &[u8]) -> Result<SavedTabs, String> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    match value.get("version").and_then(Value::as_u64) {
+        Some(TABS_VERSION) => serde_json::from_value(value).map_err(|e| e.to_string()),
+        Some(v) => Err(format!("unknown version {v}")),
+        None => Err("no version".into()),
+    }
+}
+
+/// The tabs saved at `path`; `None` when nothing was saved yet.
+fn read_tabs(path: &Path) -> Result<Option<SavedTabs>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => parse_tabs(&bytes).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Writes snapshot `generation` of the tabs to `path`; `written` holds the last generation
+/// written, so a writer that ran late never replaces a newer snapshot.
+fn write_tabs(
+    path: &Path,
+    tabs: &SavedTabs,
+    generation: u64,
+    written: &Mutex<u64>,
+) -> Result<(), String> {
+    let mut last = written
+        .lock()
+        .map_err(|_| "an earlier save of the tabs failed".to_owned())?;
+    if generation <= *last {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec_pretty(tabs).map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        create_dir_0700(dir).map_err(|e| e.to_string())?;
+    }
+    write_atomic_0600(path, &bytes).map_err(|e| e.to_string())?;
+    *last = generation;
+    Ok(())
+}
+
+/// `wanted`, or `wanted (2)`, `wanted (3)`, … when `taken` has it.
+fn unique_name(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(wanted) {
+        return wanted.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{wanted} ({n})"))
+        .find(|name| !taken(name))
+        .unwrap_or_default()
+}
+
+/// The number a tab name ends with (`"7"`, `"WS 7"`): new tabs are numbered past it.
+fn name_number(name: &str) -> Option<u64> {
+    name.rsplit(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The lowest number new tabs may take next to a tab named `name`.
+fn number_after(name: &str) -> u64 {
+    name_number(name).map_or(0, |n| n.saturating_add(1))
+}
+
+/// `http.send` arguments: the request, its options, and the earlier send whose response the
+/// reply compares with (`sim`, `diff`).
+fn send_args(raw: String, url: String, opts: &SendOptions, previous: Option<&str>) -> Value {
+    let mut args = json!({"raw": raw, "url": url, "timeout": opts.timeout});
+    if !opts.http.is_empty() {
+        args["http"] = json!(opts.http);
+    }
+    if opts.fingerprint {
+        args["mode"] = json!("fingerprint");
+    }
+    if !opts.persona.is_empty() {
+        args["persona"] = json!(opts.persona);
+    }
+    if opts.hooks {
+        args["hooks"] = json!(true);
+    }
+    if let Some(id) = previous {
+        args["diff"] = json!(id);
+    }
+    args
+}
+
+/// A timeout field's seconds, when within 1..=300.
+fn parse_timeout(text: &str) -> Option<u32> {
+    text.trim().parse().ok().filter(|s| (1..=300).contains(s))
+}
+
+fn send_summary(sent: &SentSummary) -> String {
+    format!("{} · {} bytes · {} ms", sent.s, sent.len, sent.ms)
+}
+
+/// The values of `request`'s query parameters and of its URL-encoded or JSON body (strings
+/// and numbers), decoded, each once, at least [`REFLECT_MIN`] characters.
+fn reflection_values(request: &str) -> Vec<String> {
+    let parsed = httpx::parse(request);
+    let mut values = Vec::new();
+    let target = parsed.start.split_whitespace().nth(1).unwrap_or_default();
+    if let Some((_, query)) = target.split_once('?') {
+        form_values(query.split('#').next().unwrap_or_default(), &mut values);
+    }
+    let content_type = parsed
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let body = parsed.body.trim();
+    if content_type.contains("x-www-form-urlencoded") {
+        form_values(body, &mut values);
+    } else if (content_type.contains("json") || body.starts_with(['{', '[']))
+        && let Ok(json) = serde_json::from_str::<Value>(body)
+    {
+        json_values(&json, &mut values);
+    }
+    let mut seen = HashSet::new();
+    values.retain(|v| v.trim().chars().count() >= REFLECT_MIN && seen.insert(v.clone()));
+    values.truncate(REFLECT_MAX);
+    values
+}
+
+/// The decoded values of `a=1&b=2`.
+fn form_values(pairs: &str, out: &mut Vec<String>) {
+    for (_, value) in pairs.split('&').filter_map(|p| p.split_once('=')) {
+        let value = value.replace('+', " ");
+        out.push(percent_decode_str(&value).decode_utf8_lossy().into_owned());
+    }
+}
+
+/// The string and number leaves of `json`.
+fn json_values(json: &Value, out: &mut Vec<String>) {
+    match json {
+        Value::String(s) => out.push(s.clone()),
+        Value::Number(n) => out.push(n.to_string()),
+        Value::Array(items) => {
+            for v in items {
+                json_values(v, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                json_values(v, out);
+            }
+        }
+        Value::Bool(_) | Value::Null => (),
+    }
+}
+
+/// A request value the response contains.
+#[derive(Clone, Debug, PartialEq)]
+struct Reflection {
+    value: String,
+    count: usize,
+}
+
+/// Each value `response` contains and how often, in `values` order.
+fn count_reflections(values: Vec<String>, response: &str) -> Vec<Reflection> {
+    values
+        .into_iter()
+        .filter_map(|v| {
+            let n = response.matches(v.as_str()).count();
+            (n > 0).then_some(Reflection { value: v, count: n })
+        })
+        .collect()
+}
+
+/// A history message as text to search: head and body, the head only when binary.
+fn searchable(msg: &Message) -> String {
+    if msg.binary {
+        msg.head.clone()
+    } else {
+        raw_text(msg)
+    }
+}
+
+/// Fetches the persona keys (`persona.ls`) for a Persona dropdown; `done` gets them, `None`
+/// when the call failed.
+pub(super) fn load_personas<V: 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    done: fn(&mut V, Option<Vec<String>>),
+) -> Task<()> {
+    shared::spawn(
+        window,
+        cx,
+        |mut api| async move { identity::names(&mut api, "persona.ls", "key").await },
+        move |view, result, _, _| done(view, result.ok()),
+    )
+}
+
+/// The Persona dropdown: "No persona" and `names`. Opening it refreshes the names
+/// (`refresh`); picking one calls `pick` with the key, `""` for none.
+pub(super) fn persona_menu<V: 'static>(
+    id: &'static str,
+    names: &[String],
+    current: &str,
+    cx: &Context<V>,
+    refresh: fn(&mut V, &mut Window, &mut Context<V>),
+    pick: fn(&mut V, String, &mut Window, &mut Context<V>),
+) -> impl IntoElement {
+    let view = cx.weak_entity();
+    let opened = view.clone();
+    let mut options = names.to_vec();
+    // A persona deleted since it was picked stays visible as the choice.
+    if !current.is_empty() && !options.iter().any(|n| n == current) {
+        options.insert(0, current.to_owned());
+    }
+    let label = if current.is_empty() {
+        "No persona".to_owned()
+    } else {
+        current.to_owned()
+    };
+    let current = current.to_owned();
+    widgets::button(id, label, cx)
+        .ghost()
+        .bg(widgets::metrics(cx).input_bg)
+        .border_1()
+        .border_color(cx.theme().input)
+        .tooltip("Send as this persona (its headers and cookies)")
+        .child(Icon::new(IconName::ChevronDown).xsmall())
+        .dropdown_menu(move |mut menu, _, _| {
+            if options.len() > 15 {
+                menu = menu.scrollable(true).max_h(px(360.));
+            }
+            let item = |label: &str, key: &str| {
+                let view = view.clone();
+                let key = key.to_owned();
+                PopupMenuItem::new(label.to_owned())
+                    .checked(key == current)
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |v, cx| pick(v, key.clone(), window, cx));
+                    })
+            };
+            menu = menu.item(item("No persona", ""));
+            for name in &options {
+                menu = menu.item(item(name, name));
+            }
+            menu
+        })
+        .on_open_change(move |open, window, cx| {
+            if *open {
+                let _ = opened.update(cx, |v, cx| refresh(v, window, cx));
+            }
+        })
 }
 
 struct Tab {
+    /// Finds the tab in callbacks: indexes shift and names change.
+    key: usize,
     name: String,
+    /// A `widgets::HIGHLIGHTS` name, `""` for none.
+    color: String,
     body: Body,
+    /// Saves the tabs when a client tab's form changes.
+    _edited: Option<Subscription>,
 }
 
 enum Body {
-    Http(HttpTab),
+    Http(Box<HttpTab>),
     Ws(Entity<WsRepeater>),
     Grpc(Entity<GrpcClient>),
     Graphql(Entity<GraphqlClient>),
+}
+
+/// What `http.send` said of one send beyond its status.
+struct Outcome {
+    id: String,
+    url: String,
+    warning: Option<String>,
+    /// The earlier send compared with, and the similarity of the responses.
+    compare: Option<(String, f64)>,
+    /// Status equality and changed JSON entries of the comparison.
+    detail: String,
 }
 
 struct HttpTab {
     target: Entity<InputState>,
     request: Entity<MessageView>,
     response: Entity<MessageView>,
-    /// Exchanges sent from this tab, oldest first.
-    history: Vec<String>,
+    /// Every send from this tab, oldest first.
+    history: Vec<SentSummary>,
     at: usize,
+    opts: SendOptions,
+    /// Seconds; `opts.timeout` follows it while valid.
+    timeout: Entity<InputState>,
+    /// `history[at]`'s response is loaded once the tab shows (restored tabs).
+    pending: bool,
+    /// The latest send's warning and comparison.
+    outcome: Option<Outcome>,
+    /// Request values the shown response contains, and how often.
+    reflections: Vec<Reflection>,
+    reflect: Option<Task<()>>,
     sending: Option<Task<()>>,
     load: Option<Task<()>>,
     summary: Option<String>,
     error: Option<String>,
-    /// Keeps the request editor's origin in step with the target.
-    _target_changed: Subscription,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl HttpTab {
+    /// The tab as moved to another window or saved.
+    fn state(&self, name: &str, color: &str, cx: &App) -> RepeaterTab {
+        let request = self.request.read(cx);
+        RepeaterTab {
+            name: name.to_owned(),
+            color: color.to_owned(),
+            target: self.target.read(cx).value().to_string(),
+            request: request.text(cx),
+            update_length: request.update_length(),
+            sends: self.history.clone(),
+            at: self.at,
+            opts: self.opts.clone(),
+        }
+    }
+}
+
+/// The tab whose name is being edited.
+struct Rename {
+    key: usize,
+    input: Entity<InputState>,
+    _subscription: Subscription,
 }
 
 pub(super) struct RepeaterView {
     tabs: Vec<Tab>,
     active: usize,
-    next: usize,
+    /// New tabs are numbered from here.
+    next: u64,
+    next_key: usize,
+    renaming: Option<Rename>,
+    /// The Persona dropdown's keys (`persona.ls`).
+    personas: Vec<String>,
+    personas_task: Option<Task<()>>,
+    /// Saves the tabs with the project (the main window's Repeater).
+    persist: bool,
+    /// The tabs file the tabs were loaded from and are saved to.
+    file: Option<PathBuf>,
+    /// The tabs changed since they were last saved.
+    dirty: bool,
+    save_debounce: Debounce,
+    load_task: Option<Task<()>>,
+    save_task: Option<Task<()>>,
+    /// Numbers the saved snapshots.
+    generation: u64,
+    /// The snapshot last written.
+    written: Arc<Mutex<u64>>,
+    /// The tabs file could not be read or written.
+    notice: Option<String>,
 }
 
 impl EventEmitter<ToolEvent> for RepeaterView {}
@@ -82,19 +465,184 @@ impl RepeaterView {
             tabs: Vec::new(),
             active: 0,
             next: 1,
+            next_key: 0,
+            renaming: None,
+            personas: Vec::new(),
+            personas_task: None,
+            persist: false,
+            file: None,
+            dirty: false,
+            save_debounce: Debounce::default(),
+            load_task: None,
+            save_task: None,
+            generation: 0,
+            written: Arc::new(Mutex::new(0)),
+            notice: None,
+        }
+    }
+
+    /// Saves the tabs in the project and restores them when it opens (the main window's
+    /// Repeater only: two views must not write one file).
+    pub(super) fn set_persist(&mut self, on: bool) {
+        self.persist = on;
+    }
+
+    /// Once the daemon answers: the persona keys, then the project's saved tabs.
+    pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_personas(window, cx);
+        if self.persist {
+            self.load(window, cx);
         }
     }
 
     pub(super) fn reset(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.flush(cx);
         self.tabs.clear();
         self.active = 0;
         self.next = 1;
+        self.renaming = None;
+        self.personas.clear();
+        self.personas_task = None;
+        self.file = None;
+        self.load_task = None;
+        self.notice = None;
         cx.notify();
     }
 
-    fn new_tab(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) -> usize {
+    fn refresh_personas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.personas_task.is_none() {
+            self.personas_task = Some(load_personas(window, cx, |view: &mut Self, names| {
+                view.personas_task = None;
+                if let Some(names) = names {
+                    view.personas = names;
+                }
+            }));
+        }
+    }
+
+    /// Restores the tabs saved in the project, once per project; tabs opened before stay,
+    /// after them.
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shared = cx.global::<Shared>();
+        let Some(path) = shared.data.as_ref().map(|d| d.join(TABS_FILE)) else {
+            return;
+        };
+        if self.file.as_ref() == Some(&path) || self.load_task.is_some() {
+            return;
+        }
+        let read = path.clone();
+        let job = shared.runtime.spawn_blocking(move || read_tabs(&read));
+        self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.load_task = None;
+                view.file = Some(path);
+                match result {
+                    Ok(Some(saved)) => view.restore(saved, window, cx),
+                    Ok(None) => (),
+                    Err(e) => {
+                        view.notice = Some(format!(
+                            "Couldn't load the saved Repeater tabs: {e}. Changing the tabs here replaces that file."
+                        ))
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn restore(&mut self, saved: SavedTabs, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = self.tabs.len();
+        let active = self.active;
+        for tab in saved.tabs {
+            self.restore_tab(tab, window, cx);
+        }
+        self.next = self.next.max(saved.next);
+        if opened == 0 {
+            self.active = saved.active.min(self.tabs.len().saturating_sub(1));
+            // Restoring is no change to save.
+            self.dirty = false;
+        } else {
+            self.active = active;
+        }
+    }
+
+    fn restore_tab(&mut self, tab: SavedTab, window: &mut Window, cx: &mut Context<Self>) {
+        match tab {
+            SavedTab::Http(state) => {
+                self.restore_http(state, window, cx);
+            }
+            SavedTab::Ws(Named { name, color, form }) => {
+                let h = WsHandoff {
+                    id: form.from,
+                    url: form.url,
+                    seq: None,
+                };
+                let ws = cx.new(|cx| WsRepeater::new(h, window, cx));
+                ws.update(cx, |w, cx| w.set_headers(form.headers, window, cx));
+                self.push_tab(name, color, Body::Ws(ws), window, cx);
+            }
+            SavedTab::Grpc(Named { name, color, form }) => {
+                let client = cx.new(|cx| {
+                    let mut client = GrpcClient::new(window, cx);
+                    client.restore(form, window, cx);
+                    client
+                });
+                self.push_tab(name, color, Body::Grpc(client), window, cx);
+            }
+            SavedTab::Graphql(Named { name, color, form }) => {
+                let client = cx.new(|cx| {
+                    let mut client = GraphqlClient::new(window, cx);
+                    client.restore(form, window, cx);
+                    client
+                });
+                self.push_tab(name, color, Body::Graphql(client), window, cx);
+            }
+        }
+    }
+
+    /// A tab from `state` (a saved tab, or one moved from another window); the response of
+    /// the send it shows loads once the tab shows.
+    fn restore_http(
+        &mut self,
+        state: RepeaterTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let tab = self.http_tab(&state.target, window, cx);
+        let ix = self.push_tab(
+            state.name,
+            state.color,
+            Body::Http(Box::new(tab)),
+            window,
+            cx,
+        );
+        if let Some(Tab {
+            body: Body::Http(tab),
+            ..
+        }) = self.tabs.get_mut(ix)
+        {
+            tab.request.update(cx, |r, cx| {
+                r.set_text(&state.request, window, cx);
+                r.set_update_length(state.update_length);
+            });
+            tab.opts = state.opts;
+            tab.opts.timeout = tab.opts.timeout.clamp(1, 300);
+            fill(&tab.timeout, tab.opts.timeout.to_string(), window, cx);
+            tab.at = state.at.min(state.sends.len().saturating_sub(1));
+            tab.history = state.sends;
+            tab.summary = tab.history.get(tab.at).map(send_summary);
+            tab.pending = !tab.history.is_empty();
+        }
+        ix
+    }
+
+    /// An HTTP tab sending to `target`.
+    fn http_tab(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) -> HttpTab {
         let input = field("https://host:443", window, cx);
         fill(&input, target.to_owned(), window, cx);
+        let timeout = field("30", window, cx);
+        fill(&timeout, "30", window, cx);
         let send = sender(cx);
         let request = cx.new(|cx| {
             let mut v = MessageView::new("Request", Part::Req, true, window, cx);
@@ -109,41 +657,108 @@ impl RepeaterView {
             v
         });
         let editor = request.clone();
-        let target_changed = cx.subscribe(&input, move |_, input, e: &InputEvent, cx| {
-            if matches!(e, InputEvent::Change) {
-                let origin = input.read(cx).value().trim().to_owned();
-                editor.update(cx, |r, _| r.set_origin(Some(origin)));
-            }
-        });
-        let tab = HttpTab {
+        let text = request.read(cx).editor().clone();
+        let subscriptions = vec![
+            // Keeps the request editor's origin in step with the target.
+            cx.subscribe_in(
+                &input,
+                window,
+                move |view, input, e: &InputEvent, window, cx| {
+                    if matches!(e, InputEvent::Change) {
+                        let origin = input.read(cx).value().trim().to_owned();
+                        editor.update(cx, |r, _| r.set_origin(Some(origin)));
+                        view.changed(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(&text, window, |view, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::Change) {
+                    view.changed(window, cx);
+                }
+            }),
+            cx.subscribe_in(
+                &timeout,
+                window,
+                |view, input, e: &InputEvent, window, cx| {
+                    if !matches!(e, InputEvent::Change) {
+                        return;
+                    }
+                    let seconds = parse_timeout(&input.read(cx).value());
+                    let tab = view.tabs.iter_mut().find_map(|t| match &mut t.body {
+                        Body::Http(tab) if tab.timeout == *input => Some(tab),
+                        _ => None,
+                    });
+                    if let (Some(tab), Some(seconds)) = (tab, seconds) {
+                        tab.opts.timeout = seconds;
+                        view.changed(window, cx);
+                    }
+                },
+            ),
+        ];
+        HttpTab {
             target: input,
             request,
             response,
-            _target_changed: target_changed,
             history: Vec::new(),
             at: 0,
+            opts: SendOptions::default(),
+            timeout,
+            pending: false,
+            outcome: None,
+            reflections: Vec::new(),
+            reflect: None,
             sending: None,
             load: None,
             summary: None,
             error: None,
-        };
-        self.push_tab(self.next.to_string(), Body::Http(tab), cx)
+            _subscriptions: subscriptions,
+        }
     }
 
-    /// A WebSocket tab for `h`'s socket.
+    fn new_tab(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let tab = self.http_tab(target, window, cx);
+        self.push_tab(
+            self.next.to_string(),
+            String::new(),
+            Body::Http(Box::new(tab)),
+            window,
+            cx,
+        )
+    }
+
+    /// A WebSocket tab for `h`'s socket (one that connects on its own without an id).
     fn new_ws_tab(&mut self, h: WsHandoff, window: &mut Window, cx: &mut Context<Self>) {
         let ws = cx.new(|cx| WsRepeater::new(h, window, cx));
-        self.push_tab(format!("WS {}", self.next), Body::Ws(ws), cx);
+        self.push_tab(
+            format!("WS {}", self.next),
+            String::new(),
+            Body::Ws(ws),
+            window,
+            cx,
+        );
+    }
+
+    fn new_blank_ws_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = cx.new(|cx| WsRepeater::blank(window, cx));
+        self.push_tab(
+            format!("WS {}", self.next),
+            String::new(),
+            Body::Ws(ws),
+            window,
+            cx,
+        );
     }
 
     fn new_grpc_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let client = cx.new(|cx| GrpcClient::new(window, cx));
-        self.push_tab(format!("gRPC {}", self.next), Body::Grpc(client), cx);
+        let name = format!("gRPC {}", self.next);
+        self.push_tab(name, String::new(), Body::Grpc(client), window, cx);
     }
 
     fn new_graphql_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let client = cx.new(|cx| GraphqlClient::new(window, cx));
-        self.push_tab(format!("GraphQL {}", self.next), Body::Graphql(client), cx);
+        let name = format!("GraphQL {}", self.next);
+        self.push_tab(name, String::new(), Body::Graphql(client), window, cx);
     }
 
     fn new_http_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -168,10 +783,44 @@ impl RepeaterView {
         }
     }
 
-    fn push_tab(&mut self, name: String, body: Body, cx: &mut Context<Self>) -> usize {
-        self.tabs.push(Tab { name, body });
-        self.next += 1;
+    /// Adds a tab named `name` (made unique) and shows it.
+    fn push_tab(
+        &mut self,
+        name: String,
+        color: String,
+        body: Body,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        fn watch<E: EventEmitter<Edited>>(
+            client: &Entity<E>,
+            window: &Window,
+            cx: &mut Context<RepeaterView>,
+        ) -> Option<Subscription> {
+            Some(
+                cx.subscribe_in(client, window, |view, _, _: &Edited, window, cx| {
+                    view.changed(window, cx)
+                }),
+            )
+        }
+        let edited = match &body {
+            Body::Http(_) => None,
+            Body::Ws(e) => watch(e, window, cx),
+            Body::Grpc(e) => watch(e, window, cx),
+            Body::Graphql(e) => watch(e, window, cx),
+        };
+        let name = unique_name(&name, |n| self.tabs.iter().any(|t| t.name == n));
+        self.next = self.next.max(number_after(&name));
+        self.tabs.push(Tab {
+            key: self.next_key,
+            name,
+            color,
+            body,
+            _edited: edited,
+        });
+        self.next_key += 1;
         self.active = self.tabs.len() - 1;
+        self.changed(window, cx);
         cx.notify();
         self.active
     }
@@ -201,26 +850,31 @@ impl RepeaterView {
             }
             Handoff::Exchange { id, url } => {
                 let ix = self.new_tab(httpx::origin(&url), window, cx);
-                self.load_request(ix, id, window, cx);
+                if let Some(key) = self.tabs.get(ix).map(|t| t.key) {
+                    self.load_request(key, id, window, cx);
+                }
             }
             Handoff::WebSocket(h) => self.new_ws_tab(h, window, cx),
-            Handoff::RepeaterTab(_) => {}
+            Handoff::RepeaterTab(state) => {
+                self.restore_http(*state, window, cx);
+            }
         }
     }
 
-    /// Fills tab `ix`'s request with exchange `id`'s (credentials revealed: it is resent).
-    fn load_request(&mut self, ix: usize, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Tab {
-            name,
-            body: Body::Http(tab),
-        }) = self.tabs.get_mut(ix)
-        else {
+    /// Fills tab `key`'s request with exchange `id`'s (credentials revealed: it is resent).
+    fn load_request(
+        &mut self,
+        key: usize,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.http_mut(key) else {
             return;
         };
         let request = tab.request.clone();
-        let name = name.clone();
         request.update(cx, |r, cx| r.set_status(Some("Loading…".into()), cx));
-        tab.load = Some(shared::request(
+        let task = shared::request(
             window,
             cx,
             true,
@@ -231,82 +885,278 @@ impl RepeaterView {
                     Ok(msg) => request.update(cx, |r, cx| r.set_text(&raw_text(&msg), window, cx)),
                     Err(e) => request.update(cx, |r, cx| r.set_status(Some(e), cx)),
                 }
-                if let Some(tab) = view.http_mut(&name) {
+                if let Some(tab) = view.http_mut(key) {
                     tab.load = None;
                 }
             },
-        ));
+        );
+        if let Some(tab) = self.http_mut(key) {
+            tab.load = Some(task);
+        }
     }
 
-    /// Tabs are found by name in callbacks: closing a tab shifts the indexes.
-    fn http_mut(&mut self, name: &str) -> Option<&mut HttpTab> {
+    fn http_mut(&mut self, key: usize) -> Option<&mut HttpTab> {
         self.tabs.iter_mut().find_map(|t| match &mut t.body {
-            Body::Http(tab) if t.name == name => Some(tab),
+            Body::Http(tab) if t.key == key => Some(&mut **tab),
             _ => None,
         })
     }
 
-    fn close_tab(&mut self, cx: &mut Context<Self>) {
-        self.close_tab_at(self.active, cx);
+    fn active_http(&mut self) -> Option<&mut HttpTab> {
+        match self.tabs.get_mut(self.active).map(|t| &mut t.body) {
+            Some(Body::Http(tab)) => Some(&mut **tab),
+            _ => None,
+        }
     }
 
-    fn close_tab_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tab_at(self.active, window, cx);
+    }
+
+    fn close_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
-            self.tabs.remove(ix);
+            let tab = self.tabs.remove(ix);
+            if self.renaming.as_ref().is_some_and(|r| r.key == tab.key) {
+                self.renaming = None;
+            }
             if self.active > ix {
                 self.active -= 1;
             }
             self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            self.changed(window, cx);
             cx.notify();
         }
     }
 
+    /// Moves tab `ix` one place left (`-1`) or right (`1`); the shown tab stays shown.
+    fn move_by(&mut self, ix: usize, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(to) = ix.checked_add_signed(step).filter(|&j| j < self.tabs.len()) else {
+            return;
+        };
+        if ix >= self.tabs.len() {
+            return;
+        }
+        self.tabs.swap(ix, to);
+        if self.active == ix {
+            self.active = to;
+        } else if self.active == to {
+            self.active = ix;
+        }
+        self.changed(window, cx);
+        cx.notify();
+    }
+
+    /// A copy of HTTP tab `ix` beside it: target, request and options, no sends.
+    fn duplicate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Tab {
+            name,
+            color,
+            body: Body::Http(tab),
+            ..
+        }) = self.tabs.get(ix)
+        else {
+            return;
+        };
+        let mut state = tab.state(name, color, cx);
+        state.sends.clear();
+        state.at = 0;
+        let copy = self.restore_http(state, window, cx);
+        let tab = self.tabs.remove(copy);
+        self.tabs.insert(ix + 1, tab);
+        self.active = ix + 1;
+        self.changed(window, cx);
+        cx.notify();
+    }
+
+    fn set_color(&mut self, ix: usize, color: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(ix) {
+            tab.color = color.to_owned();
+            self.changed(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Edits tab `ix`'s name in place of its label.
+    fn start_rename(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let key = tab.key;
+        let input = cx.new(|cx| InputState::new(window, cx));
+        fill(&input, tab.name.clone(), window, cx);
+        input.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        let subscription =
+            cx.subscribe_in(&input, window, |view, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    view.finish_rename(true, window, cx);
+                }
+            });
+        self.renaming = Some(Rename {
+            key,
+            input,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Ends the rename: `commit` takes the typed name (made unique; blank keeps the old).
+    fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rename) = self.renaming.take() else {
+            return;
+        };
+        let wanted = rename.input.read(cx).value().trim().to_owned();
+        let ix = self.tabs.iter().position(|t| t.key == rename.key);
+        if let Some(ix) = ix
+            && commit
+            && !wanted.is_empty()
+            && wanted != self.tabs[ix].name
+        {
+            let name = unique_name(&wanted, |n| {
+                self.tabs.iter().any(|t| t.key != rename.key && t.name == n)
+            });
+            self.next = self.next.max(number_after(&name));
+            self.tabs[ix].name = name;
+            self.changed(window, cx);
+        }
+        cx.notify();
+    }
+
     /// What reopens tab `ix` in another Repeater; `None` for API client tabs.
     fn tab_handoff(&self, ix: usize, cx: &App) -> Option<Handoff> {
-        match &self.tabs.get(ix)?.body {
-            Body::Http(tab) => {
-                let text = tab.request.read(cx).text(cx);
-                let target = tab.target.read(cx).value().trim().to_owned();
-                let url = httpx::target_url(&target, text.lines().next().unwrap_or_default());
-                Some(Handoff::Request { text, url })
-            }
-            Body::Ws(ws) => Some(Handoff::WebSocket(ws.read(cx).handoff())),
+        let tab = self.tabs.get(ix)?;
+        match &tab.body {
+            Body::Http(http) => Some(Handoff::RepeaterTab(Box::new(
+                http.state(&tab.name, &tab.color, cx),
+            ))),
+            Body::Ws(ws) => Some(Handoff::WebSocket(ws.read(cx).handoff(cx))),
             Body::Grpc(_) | Body::Graphql(_) => None,
         }
     }
 
     /// "Move to new window": the tab reopens in a new Repeater window.
-    fn move_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn move_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handoff) = self.tab_handoff(ix, cx) {
             cx.emit(ToolEvent::Detach(Tool::Repeater, Some(handoff)));
-            self.close_tab_at(ix, cx);
+            self.close_tab_at(ix, window, cx);
+        }
+    }
+
+    /// The tabs changed: saved within a second (when saved with the project).
+    fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file.is_some() {
+            self.dirty = true;
+            self.save_debounce.schedule(window, cx, 1000, Self::save);
+        }
+    }
+
+    fn snapshot(&self, cx: &App) -> SavedTabs {
+        fn named<T>(tab: &Tab, form: T) -> Named<T> {
+            Named {
+                name: tab.name.clone(),
+                color: tab.color.clone(),
+                form,
+            }
+        }
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| match &tab.body {
+                Body::Http(http) => SavedTab::Http(http.state(&tab.name, &tab.color, cx)),
+                Body::Ws(ws) => SavedTab::Ws(named(tab, ws.read(cx).form(cx))),
+                Body::Grpc(c) => SavedTab::Grpc(named(tab, c.read(cx).form(cx))),
+                Body::Graphql(c) => SavedTab::Graphql(named(tab, c.read(cx).form(cx))),
+            })
+            .collect();
+        SavedTabs {
+            version: TABS_VERSION,
+            active: self.active,
+            next: self.next,
+            tabs,
+        }
+    }
+
+    /// Writes the tabs off the UI thread.
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dirty {
+            return;
+        }
+        let Some(path) = self.file.clone() else {
+            return;
+        };
+        self.dirty = false;
+        self.generation += 1;
+        let (tabs, generation, written) =
+            (self.snapshot(cx), self.generation, self.written.clone());
+        let job = cx
+            .global::<Shared>()
+            .runtime
+            .spawn_blocking(move || write_tabs(&path, &tabs, generation, &written));
+        self.save_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update(cx, |view, cx| {
+                view.save_task = None;
+                match result {
+                    Ok(()) => view.notice = None,
+                    Err(e) => view.notice = Some(format!("Couldn't save the Repeater tabs: {e}")),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Writes unsaved tabs now (the project is closing).
+    fn flush(&mut self, cx: &mut Context<Self>) {
+        self.save_debounce.cancel();
+        self.save_task = None;
+        if !std::mem::take(&mut self.dirty) {
+            return;
+        }
+        let Some(path) = self.file.clone() else {
+            return;
+        };
+        self.generation += 1;
+        if let Err(e) = write_tabs(&path, &self.snapshot(cx), self.generation, &self.written) {
+            cx.emit(ToolEvent::Error(format!(
+                "Couldn't save the Repeater tabs: {e}"
+            )));
         }
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ix = self.active;
         let Some(Tab {
-            name,
+            key,
             body: Body::Http(tab),
-        }) = self.tabs.get_mut(ix)
+            ..
+        }) = self.tabs.get_mut(self.active)
         else {
             return;
         };
         if tab.sending.is_some() {
             return;
         }
+        let key = *key;
         let target = tab.target.read(cx).value().trim().to_owned();
         if !target.starts_with("http://") && !target.starts_with("https://") {
             tab.error = Some("Enter the target as http(s)://host[:port].".into());
             cx.notify();
             return;
         }
+        let Some(timeout) = parse_timeout(&tab.timeout.read(cx).value()) else {
+            tab.error = Some("Enter a timeout of 1 to 300 seconds.".into());
+            cx.notify();
+            return;
+        };
+        tab.opts.timeout = timeout;
         let origin = target.clone();
         tab.request.update(cx, |r, _| r.set_origin(Some(origin)));
         let text = tab.request.read(cx).text(cx);
         let raw = httpx::to_wire_with(&text, tab.request.read(cx).update_length());
         let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
-        let name = name.clone();
+        let previous = tab.history.last().map(|s| s.id.clone());
+        let args = send_args(raw, url.clone(), &tab.opts, previous.as_deref());
         tab.error = None;
         tab.summary = Some("Sending…".into());
         tab.sending = Some(shared::request(
@@ -314,121 +1164,387 @@ impl RepeaterView {
             cx,
             true,
             "http.send",
-            json!({"raw": raw, "url": url, "timeout": 30}),
+            args,
             move |view: &mut Self, result: Result<Sent, String>, window, cx| {
-                let Some(tab) = view.http_mut(&name) else {
+                let Some(tab) = view.http_mut(key) else {
                     return;
                 };
                 tab.sending = None;
                 tab.summary = None;
-                match result {
+                let sent = match result {
                     Ok(sent) if sent.id.is_empty() => {
                         tab.error = Some(if sent.note.is_empty() {
                             "The daemon recorded no exchange.".into()
                         } else {
                             sent.note
-                        })
+                        });
+                        return;
                     }
-                    Ok(sent) => {
-                        tab.summary =
-                            Some(format!("{} · {} bytes · {} ms", sent.s, sent.len, sent.ms));
-                        tab.history.push(sent.id.clone());
-                        tab.at = tab.history.len() - 1;
-                        tab.response
-                            .update(cx, |r, cx| r.load(Some(sent.id), window, cx));
+                    Ok(sent) => sent,
+                    Err(e) => {
+                        tab.error = Some(e);
+                        return;
                     }
-                    Err(e) => tab.error = Some(e),
-                }
+                };
+                let summary = SentSummary {
+                    id: sent.id.clone(),
+                    s: u16::try_from(sent.s).unwrap_or_default(),
+                    len: u64::try_from(sent.len).unwrap_or_default(),
+                    ms: u64::try_from(sent.ms).unwrap_or_default(),
+                    t: events::now(),
+                };
+                tab.summary = Some(send_summary(&summary));
+                tab.history.push(summary);
+                tab.at = tab.history.len() - 1;
+                tab.pending = false;
+                tab.outcome = Some(Outcome {
+                    id: sent.id.clone(),
+                    url,
+                    warning: sent.warning,
+                    compare: previous.zip(sent.sim),
+                    detail: diff_detail(sent.diff.as_ref()),
+                });
+                let id = sent.id;
+                tab.response
+                    .update(cx, |r, cx| r.load(Some(id.clone()), window, cx));
+                view.reflect(key, id, window, cx);
+                view.changed(window, cx);
             },
         ));
         cx.notify();
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if let Some(Tab {
-            body: Body::Http(tab),
-            ..
-        }) = self.tabs.get_mut(self.active)
-        {
+        if let Some(tab) = self.active_http() {
             tab.sending = None;
             tab.summary = Some("Cancelled".into());
             cx.notify();
         }
     }
 
-    /// Shows the previous (`-1`) or next (`1`) exchange sent from this tab.
-    fn navigate(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let ix = self.active;
+    /// Counts the request values of send `id` in its response, off the UI thread.
+    fn reflect(&mut self, key: usize, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let task = shared::spawn(
+            window,
+            cx,
+            move |mut api| async move {
+                let part = |part: &str| json!({"id": &id, "part": part});
+                let request =
+                    live::call::<Message>(&mut api, true, "history.message", part("req")).await?;
+                let response =
+                    live::call::<Message>(&mut api, true, "history.message", part("resp")).await?;
+                tokio::task::spawn_blocking(move || {
+                    let values = reflection_values(&searchable(&request));
+                    count_reflections(values, &searchable(&response))
+                })
+                .await
+                .map_err(|e| e.to_string())
+            },
+            move |view: &mut Self, result, _, _| {
+                if let Some(tab) = view.http_mut(key) {
+                    tab.reflect = None;
+                    tab.reflections = result.unwrap_or_default();
+                }
+            },
+        );
+        if let Some(tab) = self.http_mut(key) {
+            tab.reflections.clear();
+            tab.reflect = Some(task);
+        }
+    }
+
+    /// Shows send `at` of the shown tab: its response and request.
+    fn go_to(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Tab {
+            key,
             body: Body::Http(tab),
             ..
-        }) = self.tabs.get_mut(ix)
+        }) = self.tabs.get_mut(self.active)
         else {
             return;
         };
-        let Some(at) = tab
-            .at
-            .checked_add_signed(step)
-            .filter(|&a| a < tab.history.len())
-        else {
+        let Some(sent) = tab.history.get(at) else {
             return;
         };
+        let (key, id) = (*key, sent.id.clone());
+        tab.summary = Some(send_summary(sent));
         tab.at = at;
-        let id = tab.history[at].clone();
-        tab.summary = None;
+        tab.error = None;
+        tab.pending = false;
         tab.response
             .update(cx, |r, cx| r.load(Some(id.clone()), window, cx));
-        self.load_request(ix, id, window, cx);
+        self.load_request(key, id.clone(), window, cx);
+        self.reflect(key, id, window, cx);
+        self.changed(window, cx);
         cx.notify();
+    }
+
+    /// Shows the previous (`-1`) or next (`1`) send of this tab.
+    fn navigate(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let at = match self.tabs.get(self.active).map(|t| &t.body) {
+            Some(Body::Http(tab)) => tab.at.checked_add_signed(step),
+            _ => None,
+        };
+        if let Some(at) = at {
+            self.go_to(at, window, cx);
+        }
+    }
+
+    /// Loads the shown restored tab's response.
+    fn load_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Tab {
+            key,
+            body: Body::Http(tab),
+            ..
+        }) = self.tabs.get_mut(self.active)
+        else {
+            return;
+        };
+        if !std::mem::take(&mut tab.pending) {
+            return;
+        }
+        let Some(id) = tab.history.get(tab.at).map(|s| s.id.clone()) else {
+            return;
+        };
+        let key = *key;
+        tab.response
+            .update(cx, |r, cx| r.load(Some(id.clone()), window, cx));
+        self.reflect(key, id, window, cx);
+    }
+
+    /// Opens the latest send's response and the one it was compared with in Comparer.
+    fn compare(&mut self, cx: &mut Context<Self>) {
+        let Some(Body::Http(tab)) = self.tabs.get(self.active).map(|t| &t.body) else {
+            return;
+        };
+        let Some(Outcome {
+            id,
+            url,
+            compare: Some((previous, _)),
+            ..
+        }) = &tab.outcome
+        else {
+            return;
+        };
+        let (earlier, later) = (
+            Handoff::Exchange {
+                id: previous.clone(),
+                url: url.clone(),
+            },
+            Handoff::Exchange {
+                id: id.clone(),
+                url: url.clone(),
+            },
+        );
+        cx.emit(ToolEvent::SendTo(Tool::Comparer, earlier));
+        cx.emit(ToolEvent::SendTo(Tool::Comparer, later));
+    }
+
+    /// The send history menu's lines: `#i  status  length  ms  time`.
+    fn send_lines(&self) -> (Vec<SharedString>, usize) {
+        match self.tabs.get(self.active).map(|t| &t.body) {
+            Some(Body::Http(tab)) => {
+                let lines = tab
+                    .history
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let time = events::local_time(s.t, "%H:%M:%S");
+                        format!("#{}  {}  {} B  {} ms  {time}", i + 1, s.s, s.len, s.ms).into()
+                    })
+                    .collect();
+                (lines, tab.at)
+            }
+            _ => (Vec::new(), 0),
+        }
+    }
+
+    /// The shown tab's reflections and its response view.
+    fn reflections(&self) -> Option<(Vec<Reflection>, Entity<MessageView>)> {
+        match self.tabs.get(self.active).map(|t| &t.body) {
+            Some(Body::Http(tab)) => Some((tab.reflections.clone(), tab.response.clone())),
+            _ => None,
+        }
+    }
+
+    fn set_option(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        set: impl FnOnce(&mut SendOptions),
+    ) {
+        if let Some(tab) = self.active_http() {
+            set(&mut tab.opts);
+            self.changed(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// The tab strip: colour dots, the name being edited, and each tab's menu.
+    fn strip_tabs(&self, cx: &Context<Self>) -> Div {
+        let m = widgets::metrics(cx);
+        let t = cx.theme();
+        let count = self.tabs.len();
+        h_flex()
+            .flex_none()
+            .gap_1()
+            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                if let Some(rename) = self.renaming.as_ref().filter(|r| r.key == tab.key) {
+                    return div()
+                        .id(("repeater-rename", tab.key))
+                        .w(px(160.))
+                        .capture_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| {
+                            if e.keystroke.key == "escape" {
+                                cx.stop_propagation();
+                                view.finish_rename(false, window, cx);
+                            }
+                        }))
+                        .child(widgets::input(&rename.input, "Tab name", cx))
+                        .into_any_element();
+                }
+                let active = i == self.active;
+                let label = SharedString::from(tab.name.clone());
+                let dot = widgets::highlight_color(&tab.color);
+                let button = Button::new(("repeater-tab", tab.key))
+                    .ghost()
+                    .small()
+                    .h(m.control)
+                    .px_3()
+                    .rounded(px(6.))
+                    .accessibility_label(label.clone())
+                    .selected(active)
+                    // Every tab has the border, so selecting one never shifts its neighbours.
+                    .border_1()
+                    .when(active, |b| {
+                        b.bg(m.tab_active)
+                            .border_color(m.tab_active_border)
+                            .text_color(t.accent_foreground)
+                    })
+                    .when(!active, |b| {
+                        b.border_color(transparent_black())
+                            .text_color(t.muted_foreground)
+                    })
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .when_some(dot, |el, color| {
+                                el.child(div().flex_none().size(px(8.)).rounded_full().bg(color))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(widgets::ui_size(cx)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(label),
+                            ),
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.active = i;
+                        cx.notify();
+                    }));
+                let view = cx.weak_entity();
+                let facts = TabFacts {
+                    i,
+                    count,
+                    movable: matches!(tab.body, Body::Http(_) | Body::Ws(_)),
+                    http: matches!(tab.body, Body::Http(_)),
+                    color: tab.color.clone(),
+                };
+                div()
+                    .id(("repeater-tab-menu", tab.key))
+                    .child(button)
+                    .context_menu(move |menu, window, cx| tab_menu(&view, &facts, menu, window, cx))
+                    .into_any_element()
+            }))
+    }
+}
+
+/// What a tab's menu offers: tab `i` of `count`.
+struct TabFacts {
+    i: usize,
+    count: usize,
+    /// It can move to a new window (HTTP and WebSocket tabs).
+    movable: bool,
+    /// It can be duplicated (HTTP tabs).
+    http: bool,
+    color: String,
+}
+
+fn tab_menu(
+    view: &WeakEntity<RepeaterView>,
+    facts: &TabFacts,
+    menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    type TabFn = fn(&mut RepeaterView, usize, &mut Window, &mut Context<RepeaterView>);
+    let (i, count) = (facts.i, facts.count);
+    let item = |label: &'static str, disabled: bool, f: TabFn| {
+        let view = view.clone();
+        PopupMenuItem::new(label)
+            .disabled(disabled)
+            .on_click(move |_, window, cx| {
+                let _ = view.update(cx, |v, cx| f(v, i, window, cx));
+            })
+    };
+    let colors = view.clone();
+    let current = facts.color.clone();
+    menu.item(item("Rename…", false, RepeaterView::start_rename))
+        .submenu("Color", window, cx, move |mut menu, _, _| {
+            let none = std::iter::once(("", "None"));
+            for (name, label) in none.chain(HIGHLIGHTS) {
+                let view = colors.clone();
+                menu = menu.item(PopupMenuItem::new(label).checked(name == current).on_click(
+                    move |_, window, cx| {
+                        let _ = view.update(cx, |v, cx| v.set_color(i, name, window, cx));
+                    },
+                ));
+            }
+            menu
+        })
+        .item(item("Duplicate", !facts.http, RepeaterView::duplicate))
+        .item(item("Move left", i == 0, |v, i, window, cx| {
+            v.move_by(i, -1, window, cx)
+        }))
+        .item(item("Move right", i + 1 >= count, |v, i, window, cx| {
+            v.move_by(i, 1, window, cx)
+        }))
+        .separator()
+        .item(item(
+            "Move to new window",
+            !facts.movable,
+            RepeaterView::move_tab,
+        ))
+        .item(item("Close tab", false, RepeaterView::close_tab_at))
+}
+
+/// The comparison of a send with the one before, in a sentence.
+fn diff_detail(diff: Option<&Value>) -> String {
+    let Some(diff) = diff else {
+        return String::new();
+    };
+    let status = if diff["status_equal"].as_bool() == Some(false) {
+        "The status differs."
+    } else {
+        "Same status."
+    };
+    match diff["changed"].as_array().map_or(0, Vec::len) {
+        0 => status.to_owned(),
+        n => format!("{status} {n} JSON entries differ."),
     }
 }
 
 impl Render for RepeaterView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.load_pending(window, cx);
         let t = cx.theme();
         let width = window.viewport_size().width;
-        let labels: Vec<SharedString> = self
-            .tabs
-            .iter()
-            .map(|tab| SharedString::from(tab.name.clone()))
-            .collect();
         let strip = h_flex()
             .flex_none()
             .px_2()
             .py_1()
             .gap_2()
-            .child({
-                let view = cx.weak_entity();
-                let movable: Vec<bool> = self
-                    .tabs
-                    .iter()
-                    .map(|t| matches!(t.body, Body::Http(_) | Body::Ws(_)))
-                    .collect();
-                widgets::tabs_with_menu(
-                    "repeater-tab",
-                    &labels,
-                    self.active,
-                    true,
-                    cx,
-                    |view: &mut Self, i, _, cx| {
-                        view.active = i;
-                        cx.notify();
-                    },
-                    move |i, menu, _, _| {
-                        let (move_view, close_view) = (view.clone(), view.clone());
-                        menu.item(
-                            PopupMenuItem::new("Move to new window")
-                                .disabled(!movable.get(i).copied().unwrap_or(false))
-                                .on_click(move |_, _, cx| {
-                                    let _ = move_view.update(cx, |v, cx| v.move_tab(i, cx));
-                                }),
-                        )
-                        .item(PopupMenuItem::new("Close tab").on_click(move |_, _, cx| {
-                            let _ = close_view.update(cx, |v, cx| v.close_tab_at(i, cx));
-                        }))
-                    },
-                )
-            })
+            .child(self.strip_tabs(cx))
             .child({
                 let view = cx.weak_entity();
                 Button::new("repeater-new")
@@ -442,15 +1558,17 @@ impl Render for RepeaterView {
                             let view = view.clone();
                             PopupMenuItem::new(label).on_click(move |_, window, cx| {
                                 let _ = view.update(cx, |v, cx| match kind {
-                                    1 => v.new_grpc_tab(window, cx),
-                                    2 => v.new_graphql_tab(window, cx),
+                                    1 => v.new_blank_ws_tab(window, cx),
+                                    2 => v.new_grpc_tab(window, cx),
+                                    3 => v.new_graphql_tab(window, cx),
                                     _ => v.new_http_tab(window, cx),
                                 });
                             })
                         };
                         menu.item(item("HTTP", 0))
-                            .item(item("gRPC", 1))
-                            .item(item("GraphQL", 2))
+                            .item(item("WebSocket", 1))
+                            .item(item("gRPC", 2))
+                            .item(item("GraphQL", 3))
                     })
             })
             .when(!self.tabs.is_empty(), |el| {
@@ -461,12 +1579,18 @@ impl Render for RepeaterView {
                         .icon(IconName::Close)
                         .tooltip("Close this tab")
                         .accessibility_label("Close Repeater tab")
-                        .on_click(cx.listener(|view, _, _, cx| view.close_tab(cx))),
+                        .on_click(cx.listener(|view, _, window, cx| view.close_tab(window, cx))),
                 )
+            });
+        let header = v_flex()
+            .flex_none()
+            .child(strip)
+            .when_some(self.notice.clone(), |el, notice| {
+                el.child(widgets::banner(notice, t.danger))
             });
         let tab = match self.tabs.get(self.active).map(|t| &t.body) {
             None => {
-                return widgets::island(cx).child(strip).child(widgets::empty(
+                return widgets::island(cx).child(header).child(widgets::empty(
                     "No Repeater tabs",
                     "Send a request here from Proxy, Logger or Target (⌘R), or open a new tab with +.",
                     cx,
@@ -479,7 +1603,7 @@ impl Render for RepeaterView {
                     .on_action(move |_: &SendRequest, window, cx| {
                         target.update(cx, |w, cx| w.send(window, cx))
                     })
-                    .child(strip)
+                    .child(header)
                     .child(div().flex_1().min_h_0().child(ws.clone()));
             }
             Some(Body::Grpc(client)) => {
@@ -489,7 +1613,7 @@ impl Render for RepeaterView {
                     .on_action(move |_: &SendRequest, window, cx| {
                         target.update(cx, |c, cx| c.send(window, cx))
                     })
-                    .child(strip)
+                    .child(header)
                     .child(div().flex_1().min_h_0().child(client.clone()));
             }
             Some(Body::Graphql(client)) => {
@@ -499,7 +1623,7 @@ impl Render for RepeaterView {
                     .on_action(move |_: &SendRequest, window, cx| {
                         target.update(cx, |c, cx| c.send(window, cx))
                     })
-                    .child(strip)
+                    .child(header)
                     .child(div().flex_1().min_h_0().child(client.clone()));
             }
             Some(Body::Http(tab)) => tab,
@@ -510,10 +1634,27 @@ impl Render for RepeaterView {
             .clone()
             .map(|e| (e, t.danger))
             .or_else(|| tab.summary.clone().map(|s| (s, t.muted_foreground)));
+        // The warning and comparison belong to the latest send, shown while it is.
+        let shown = tab.history.get(tab.at).map(|s| s.id.as_str());
+        let outcome = tab
+            .outcome
+            .as_ref()
+            .filter(|o| tab.error.is_none() && Some(o.id.as_str()) == shown);
+        let warning = outcome.and_then(|o| o.warning.clone());
+        let similarity = outcome.and_then(|o| {
+            let (_, sim) = o.compare.as_ref()?;
+            Some(((sim * 100.).round(), o.detail.clone()))
+        });
+        let opts = &tab.opts;
+        let protocol = PROTOCOL_VALUES
+            .iter()
+            .position(|&v| v == opts.http)
+            .unwrap_or(0);
+        let reflected = tab.reflections.len();
         widgets::island(cx)
             .key_context("KageRepeater")
             .on_action(cx.listener(|view, _: &SendRequest, window, cx| view.send(window, cx)))
-            .child(strip)
+            .child(header)
             .child(
                 widgets::toolbar(cx)
                     .child(
@@ -541,6 +1682,37 @@ impl Render for RepeaterView {
                                 cx.listener(|view, _, window, cx| view.navigate(-1, window, cx)),
                             ),
                     )
+                    .child({
+                        let view = cx.weak_entity();
+                        Button::new("repeater-sends")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ChevronDown)
+                            .tooltip("Sent requests")
+                            .accessibility_label("Sent requests")
+                            .disabled(tab.history.is_empty())
+                            .dropdown_menu(move |mut menu, _, cx| {
+                                let Some(this) = view.upgrade() else {
+                                    return menu;
+                                };
+                                let (lines, at) = this.read(cx).send_lines();
+                                if lines.len() > 16 {
+                                    menu = menu.scrollable(true).max_h(px(360.));
+                                }
+                                for (i, line) in lines.into_iter().enumerate() {
+                                    let view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(line).checked(i == at).on_click(
+                                            move |_, window, cx| {
+                                                let _ =
+                                                    view.update(cx, |v, cx| v.go_to(i, window, cx));
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            })
+                    })
                     .child(
                         Button::new("repeater-forward")
                             .ghost()
@@ -562,6 +1734,121 @@ impl Render for RepeaterView {
                     .child(div().flex_1())
                     .when_some(status, |el, (text, color)| {
                         el.child(div().min_w_0().truncate().text_color(color).child(text))
+                    })
+                    .when_some(warning, |el, warning| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.warning)
+                                .child(warning),
+                        )
+                    }),
+            )
+            .child(
+                widgets::toolbar(cx)
+                    .flex_wrap()
+                    .py_1()
+                    .child(widgets::label("Protocol", cx))
+                    .child(widgets::choice(
+                        "repeater-http",
+                        PROTOCOLS,
+                        protocol,
+                        cx,
+                        |view: &mut Self, i, window, cx| {
+                            view.set_option(window, cx, |o| o.http = PROTOCOL_VALUES[i].to_owned())
+                        },
+                    ))
+                    .child(
+                        Checkbox::new("repeater-fingerprint")
+                            .label("Browser fingerprint")
+                            .checked(opts.fingerprint)
+                            .tooltip("Send with a browser's TLS and HTTP/2 fingerprint")
+                            .on_click(cx.listener(|view, on: &bool, window, cx| {
+                                let on = *on;
+                                view.set_option(window, cx, |o| o.fingerprint = on)
+                            })),
+                    )
+                    .child(persona_menu(
+                        "repeater-persona",
+                        &self.personas,
+                        &opts.persona,
+                        cx,
+                        Self::refresh_personas,
+                        |view: &mut Self, key, window, cx| {
+                            view.set_option(window, cx, |o| o.persona = key)
+                        },
+                    ))
+                    .child(widgets::label("Timeout (s)", cx))
+                    .child(div().w(px(56.)).child(widgets::input(
+                        &tab.timeout,
+                        "Timeout in seconds",
+                        cx,
+                    )))
+                    .child(
+                        Checkbox::new("repeater-hooks")
+                            .label("Hooks")
+                            .checked(opts.hooks)
+                            .tooltip("Apply rewrite rules and tamper hooks")
+                            .on_click(cx.listener(|view, on: &bool, window, cx| {
+                                let on = *on;
+                                view.set_option(window, cx, |o| o.hooks = on)
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .when_some(similarity, |el, (percent, detail)| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .px_2()
+                                .rounded(px(6.))
+                                .bg(t.muted)
+                                .text_color(t.muted_foreground)
+                                .child(format!("≈{percent}% vs previous")),
+                        )
+                        .child(
+                            widgets::button("repeater-compare", "Compare", cx)
+                                .ghost()
+                                .tooltip(format!("Open both responses in Comparer. {detail}"))
+                                .on_click(cx.listener(|view, _, _, cx| view.compare(cx))),
+                        )
+                    })
+                    .when(reflected > 0, |el| {
+                        let view = cx.weak_entity();
+                        el.child(
+                            widgets::button(
+                                "repeater-reflections",
+                                format!("Reflections ({reflected})"),
+                                cx,
+                            )
+                            .ghost()
+                            .tooltip("Request values the response contains")
+                            .child(Icon::new(IconName::ChevronDown).xsmall())
+                            .dropdown_menu(move |mut menu, _, cx| {
+                                let Some((values, response)) =
+                                    view.upgrade().and_then(|v| v.read(cx).reflections())
+                                else {
+                                    return menu;
+                                };
+                                if values.len() > 16 {
+                                    menu = menu.scrollable(true).max_h(px(360.));
+                                }
+                                for Reflection { value, count } in values {
+                                    let label: String = value.chars().take(60).collect();
+                                    let response = response.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("{label} — {count}")).on_click(
+                                            move |_, window, cx| {
+                                                response.update(cx, |r, cx| {
+                                                    r.find_text(&value, window, cx)
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            }),
+                        )
                     }),
             )
             .child(
@@ -583,5 +1870,196 @@ impl Render for RepeaterView {
                         ),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
+    use std::prelude::v1::test;
+
+    fn http_tab() -> RepeaterTab {
+        RepeaterTab {
+            name: "Login".into(),
+            color: "red".into(),
+            target: "https://example.com".into(),
+            request: "POST /login HTTP/1.1\nHost: example.com\n\na=1\n".into(),
+            update_length: false,
+            sends: vec![SentSummary {
+                id: "1765000000-1".into(),
+                s: 302,
+                len: 12,
+                ms: 40,
+                t: 1_765_000_000,
+            }],
+            at: 0,
+            opts: SendOptions {
+                http: "2".into(),
+                fingerprint: true,
+                persona: "alice".into(),
+                timeout: 90,
+                hooks: true,
+            },
+        }
+    }
+
+    #[test]
+    fn repeater_tab_round_trips() {
+        let tab = http_tab();
+        let text = serde_json::to_string(&tab).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<RepeaterTab>(&text).expect("parse"),
+            tab
+        );
+        // Fields a tab may lack take their defaults.
+        let bare: RepeaterTab =
+            serde_json::from_str(r#"{"name":"1","target":"","request":"GET / HTTP/1.1\n\n"}"#)
+                .expect("bare");
+        assert!(bare.update_length);
+        assert_eq!(bare.opts.timeout, 30);
+        assert!(bare.sends.is_empty());
+    }
+
+    #[test]
+    fn tabs_file_round_trips() {
+        let saved = SavedTabs {
+            version: TABS_VERSION,
+            active: 2,
+            next: 8,
+            tabs: vec![
+                SavedTab::Http(http_tab()),
+                SavedTab::Ws(Named {
+                    name: "WS 3".into(),
+                    color: String::new(),
+                    form: WsForm {
+                        url: "wss://example.com/ws".into(),
+                        headers: "Cookie: a=1".into(),
+                        from: String::new(),
+                    },
+                }),
+                SavedTab::Grpc(Named {
+                    name: "gRPC 4".into(),
+                    color: "blue".into(),
+                    form: GrpcForm {
+                        endpoint: "https://api:443".into(),
+                        method: "pkg.Svc/Get".into(),
+                        wire: "connect".into(),
+                        raw: true,
+                        http3: true,
+                        headers: String::new(),
+                        message: "{}".into(),
+                    },
+                }),
+                SavedTab::Graphql(Named {
+                    name: "GraphQL 5".into(),
+                    color: String::new(),
+                    form: GraphqlForm {
+                        url: "https://api/graphql".into(),
+                        transport: "get".into(),
+                        query: "{ me { id } }".into(),
+                        persona: "bob".into(),
+                        ..GraphqlForm::default()
+                    },
+                }),
+            ],
+        };
+        let bytes = serde_json::to_vec(&saved).expect("serialize");
+        let json: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(json["tabs"][0]["kind"], "http");
+        assert_eq!(json["tabs"][1]["kind"], "ws");
+        assert_eq!(json["tabs"][1]["url"], "wss://example.com/ws");
+        assert_eq!(json["tabs"][3]["kind"], "graphql");
+        assert_eq!(parse_tabs(&bytes).expect("parse"), saved);
+        assert_eq!(
+            parse_tabs(br#"{"version":2,"tabs":[]}"#),
+            Err("unknown version 2".into())
+        );
+        assert!(parse_tabs(b"{").is_err());
+    }
+
+    #[test]
+    fn tabs_are_written_newest_snapshot_last() {
+        let dir = std::env::temp_dir().join(format!("kage-repeater-{}", std::process::id()));
+        let path = dir.join(TABS_FILE);
+        let written = Mutex::new(0);
+        let newer = SavedTabs {
+            version: TABS_VERSION,
+            active: 0,
+            next: 3,
+            tabs: vec![SavedTab::Http(http_tab())],
+        };
+        write_tabs(&path, &newer, 2, &written).expect("write");
+        let older = SavedTabs {
+            tabs: Vec::new(),
+            ..newer
+        };
+        // A writer that ran late does not replace the newer snapshot.
+        write_tabs(&path, &older, 1, &written).expect("skip");
+        let read = read_tabs(&path).expect("read").expect("saved");
+        assert_eq!(read.tabs.len(), 1);
+        assert_eq!(read_tabs(&dir.join("missing.json")), Ok(None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restored_names_stay_unique() {
+        let taken = ["Login", "Login (2)", "3"];
+        let is_taken = |n: &str| taken.contains(&n);
+        assert_eq!(unique_name("Login", is_taken), "Login (3)");
+        assert_eq!(unique_name("3", is_taken), "3 (2)");
+        assert_eq!(unique_name("Search", is_taken), "Search");
+        assert_eq!(name_number("7"), Some(7));
+        assert_eq!(name_number("WS 12"), Some(12));
+        assert_eq!(name_number("Login (2)"), None);
+        assert_eq!(name_number("Login"), None);
+    }
+
+    #[test]
+    fn reflection_values_come_from_query_and_body() {
+        let request = "POST /search?q=hello%20world&x=1&lang=en&dup=alice HTTP/1.1\n\
+                       Host: example.com\nContent-Type: application/json\n\n\
+                       {\"user\":\"alice\",\"id\":12345,\"tags\":[\"admin\"],\"ok\":true,\"n\":7}";
+        let mut values = reflection_values(request);
+        values.sort();
+        assert_eq!(values, ["12345", "admin", "alice", "hello world"]);
+        let form = "POST / HTTP/1.1\nContent-Type: application/x-www-form-urlencoded\n\n\
+                    a=foo+bar&b=%3Cscript%3E&c=&d";
+        assert_eq!(reflection_values(form), ["foo bar", "<script>"]);
+        assert_eq!(
+            count_reflections(
+                vec!["alice".into(), "admin".into(), "<script>".into()],
+                "hi alice, alice is <script>"
+            ),
+            [
+                Reflection {
+                    value: "alice".into(),
+                    count: 2
+                },
+                Reflection {
+                    value: "<script>".into(),
+                    count: 1
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn send_arguments_carry_the_options() {
+        let args = send_args(
+            "GET / HTTP/1.1\r\n\r\n".into(),
+            "https://x/".into(),
+            &http_tab().opts,
+            Some("prev"),
+        );
+        assert_eq!(args["http"], "2");
+        assert_eq!(args["mode"], "fingerprint");
+        assert_eq!(args["persona"], "alice");
+        assert_eq!(args["hooks"], true);
+        assert_eq!(args["timeout"], 90);
+        assert_eq!(args["diff"], "prev");
+        let plain = send_args(String::new(), String::new(), &SendOptions::default(), None);
+        let keys: Vec<&String> = plain.as_object().expect("map").keys().collect();
+        assert_eq!(keys.len(), 3, "{plain}");
     }
 }

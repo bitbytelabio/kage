@@ -7,19 +7,41 @@ use gpui::{
         button::ButtonVariants,
         checkbox::Checkbox,
         h_flex, h_resizable,
-        input::{Editor, EditorState, InputState},
+        input::{Editor, EditorState, InputEvent, InputState},
         resizable_panel, v_flex,
     },
     prelude::*,
     *,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{field, highlight, shared, widgets};
+use super::{field, fill, highlight, repeater, shared, widgets};
 
 const WIRES: &[&str] = &["grpc", "grpc-web", "grpc-web-text", "connect"];
 const TRANSPORTS: &[&str] = &["post-json", "get", "post-form", "batch"];
 const GQL_TABS: [&str; 3] = ["Query", "Variables", "Headers"];
+
+/// A client tab's form changed (the Repeater saves its tabs).
+pub(super) struct Edited;
+
+/// Emits [`Edited`] whenever `state`'s text changes.
+pub(super) fn watch<V, S>(state: &Entity<S>, cx: &mut Context<V>) -> Subscription
+where
+    V: EventEmitter<Edited>,
+    S: EventEmitter<InputEvent>,
+{
+    cx.subscribe(state, |_, _, e: &InputEvent, cx| {
+        if matches!(e, InputEvent::Change) {
+            cx.emit(Edited);
+        }
+    })
+}
+
+/// The index of `name` in `options`, else 0.
+fn index_of(options: &[&str], name: &str) -> usize {
+    options.iter().position(|&o| o == name).unwrap_or(0)
+}
 
 /// The non-empty, trimmed lines of a headers editor (`Name: value` each).
 pub(super) fn header_lines(text: &str) -> Vec<String> {
@@ -68,6 +90,20 @@ fn status_line(error: Option<&str>, summary: Option<&str>, cx: &App) -> Option<(
         .or_else(|| summary.map(|s| (s.to_owned(), t.muted_foreground)))
 }
 
+/// A gRPC tab's form, as saved with the project.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct GrpcForm {
+    pub endpoint: String,
+    pub method: String,
+    /// One of [`WIRES`].
+    pub wire: String,
+    pub raw: bool,
+    pub http3: bool,
+    pub headers: String,
+    pub message: String,
+}
+
 pub(super) struct GrpcClient {
     endpoint: Entity<InputState>,
     method: Entity<InputState>,
@@ -82,26 +118,64 @@ pub(super) struct GrpcClient {
     task: Option<Task<()>>,
     summary: Option<String>,
     error: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
+
+impl EventEmitter<Edited> for GrpcClient {}
 
 impl GrpcClient {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let message = editor("json", "{}", window, cx);
         set_text(&message, "{}".into(), window, cx);
+        let endpoint = field("https://host:443", window, cx);
+        let method = field("pkg.Service/Method", window, cx);
+        let headers = editor("text", "Name: value (one per line)", window, cx);
+        let subscriptions = vec![
+            watch(&endpoint, cx),
+            watch(&method, cx),
+            watch(&headers, cx),
+            watch(&message, cx),
+        ];
         Self {
-            endpoint: field("https://host:443", window, cx),
-            method: field("pkg.Service/Method", window, cx),
+            endpoint,
+            method,
             wire: 0,
             raw: false,
             http3: false,
-            headers: editor("text", "Name: value (one per line)", window, cx),
+            headers,
             message,
             response: editor("json", "", window, cx),
             methods: Vec::new(),
             task: None,
             summary: None,
             error: None,
+            _subscriptions: subscriptions,
         }
+    }
+
+    /// The form as saved with the project.
+    pub(super) fn form(&self, cx: &App) -> GrpcForm {
+        GrpcForm {
+            endpoint: self.endpoint.read(cx).value().to_string(),
+            method: self.method.read(cx).value().to_string(),
+            wire: WIRES[self.wire].to_owned(),
+            raw: self.raw,
+            http3: self.http3,
+            headers: self.headers.read(cx).value().to_string(),
+            message: self.message.read(cx).value().to_string(),
+        }
+    }
+
+    /// Fills the form from a saved one.
+    pub(super) fn restore(&mut self, form: GrpcForm, window: &mut Window, cx: &mut Context<Self>) {
+        fill(&self.endpoint, form.endpoint, window, cx);
+        fill(&self.method, form.method, window, cx);
+        self.wire = index_of(WIRES, &form.wire);
+        self.raw = form.raw;
+        self.http3 = form.http3;
+        set_text(&self.headers, form.headers, window, cx);
+        set_text(&self.message, form.message, window, cx);
+        cx.notify();
     }
 
     fn base_args(&self, cx: &App) -> Value {
@@ -109,6 +183,7 @@ impl GrpcClient {
             "endpoint": self.endpoint.read(cx).value().trim(),
             "wire": WIRES[self.wire],
             "headers": header_lines(&self.headers.read(cx).value()),
+            "http3": self.http3,
         })
     }
 
@@ -163,7 +238,12 @@ impl GrpcClient {
 
     fn describe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let method = self.method.read(cx).value().trim().to_owned();
-        let symbol = method.split('/').next().unwrap_or_default().to_owned();
+        let symbol = method
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
         if symbol.is_empty() {
             self.error = Some("Enter a method (pkg.Service/Method)".into());
             cx.notify();
@@ -207,7 +287,6 @@ impl GrpcClient {
         args["method"] = json!(method);
         args["message"] = message;
         args["raw"] = json!(self.raw);
-        args["http3"] = json!(self.http3);
         args["timeout"] = json!(30);
         self.call("grpc.call", args, window, cx, |view, v, window, cx| {
             view.summary = Some(format!(
@@ -274,6 +353,7 @@ impl Render for GrpcClient {
                             |v: &mut Self, i, window, cx| {
                                 if let Some(m) = v.methods.get(i).cloned() {
                                     v.method.update(cx, |s, cx| s.set_value(m, window, cx));
+                                    cx.emit(Edited);
                                 }
                                 cx.notify();
                             },
@@ -287,6 +367,7 @@ impl Render for GrpcClient {
                         cx,
                         |v: &mut Self, i, _, cx| {
                             v.wire = i;
+                            cx.emit(Edited);
                             cx.notify();
                         },
                     ))
@@ -296,6 +377,7 @@ impl Render for GrpcClient {
                             .checked(self.raw)
                             .on_click(cx.listener(|v, on: &bool, _, cx| {
                                 v.raw = *on;
+                                cx.emit(Edited);
                                 cx.notify();
                             })),
                     )
@@ -305,6 +387,7 @@ impl Render for GrpcClient {
                             .checked(self.http3)
                             .on_click(cx.listener(|v, on: &bool, _, cx| {
                                 v.http3 = *on;
+                                cx.emit(Edited);
                                 cx.notify();
                             })),
                     )
@@ -384,25 +467,110 @@ pub(super) struct GraphqlClient {
     variables: Entity<EditorState>,
     headers: Entity<EditorState>,
     response: Entity<EditorState>,
+    /// The persona key requests are sent as, `""` for none.
+    persona: String,
+    /// The Persona dropdown's keys (`persona.ls`).
+    personas: Vec<String>,
+    personas_task: Option<Task<()>>,
     task: Option<Task<()>>,
     summary: Option<String>,
     error: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<Edited> for GraphqlClient {}
+
+/// A GraphQL tab's form, as saved with the project.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct GraphqlForm {
+    pub url: String,
+    /// One of [`TRANSPORTS`].
+    pub transport: String,
+    pub operation: String,
+    pub query: String,
+    pub variables: String,
+    pub headers: String,
+    pub persona: String,
 }
 
 impl GraphqlClient {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self {
-            url: field("https://host/graphql", window, cx),
+        let url = field("https://host/graphql", window, cx);
+        let operation = field("Operation name", window, cx);
+        let query = editor("text", "{ __typename }", window, cx);
+        let variables = editor("json", "{\"id\": 1}", window, cx);
+        let headers = editor("text", "Name: value (one per line)", window, cx);
+        let subscriptions = vec![
+            watch(&url, cx),
+            watch(&operation, cx),
+            watch(&query, cx),
+            watch(&variables, cx),
+            watch(&headers, cx),
+        ];
+        let mut client = Self {
+            url,
             transport: 0,
-            operation: field("Operation name", window, cx),
+            operation,
             tab: 0,
-            query: editor("text", "{ __typename }", window, cx),
-            variables: editor("json", "{\"id\": 1}", window, cx),
-            headers: editor("text", "Name: value (one per line)", window, cx),
+            query,
+            variables,
+            headers,
             response: editor("json", "", window, cx),
+            persona: String::new(),
+            personas: Vec::new(),
+            personas_task: None,
             task: None,
             summary: None,
             error: None,
+            _subscriptions: subscriptions,
+        };
+        client.refresh_personas(window, cx);
+        client
+    }
+
+    /// The form as saved with the project.
+    pub(super) fn form(&self, cx: &App) -> GraphqlForm {
+        GraphqlForm {
+            url: self.url.read(cx).value().to_string(),
+            transport: TRANSPORTS[self.transport].to_owned(),
+            operation: self.operation.read(cx).value().to_string(),
+            query: self.query.read(cx).value().to_string(),
+            variables: self.variables.read(cx).value().to_string(),
+            headers: self.headers.read(cx).value().to_string(),
+            persona: self.persona.clone(),
+        }
+    }
+
+    /// Fills the form from a saved one.
+    pub(super) fn restore(
+        &mut self,
+        form: GraphqlForm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        fill(&self.url, form.url, window, cx);
+        self.transport = index_of(TRANSPORTS, &form.transport);
+        fill(&self.operation, form.operation, window, cx);
+        set_text(&self.query, form.query, window, cx);
+        set_text(&self.variables, form.variables, window, cx);
+        set_text(&self.headers, form.headers, window, cx);
+        self.persona = form.persona;
+        cx.notify();
+    }
+
+    fn refresh_personas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.personas_task.is_none() {
+            self.personas_task = Some(repeater::load_personas(
+                window,
+                cx,
+                |v: &mut Self, names| {
+                    v.personas_task = None;
+                    if let Some(names) = names {
+                        v.personas = names;
+                    }
+                },
+            ));
         }
     }
 
@@ -422,6 +590,9 @@ impl GraphqlClient {
         }
         args["url"] = json!(url);
         args["headers"] = json!(header_lines(&self.headers.read(cx).value()));
+        if !self.persona.is_empty() {
+            args["persona"] = json!(self.persona);
+        }
         self.error = None;
         self.summary = Some("Sending…".into());
         self.task = Some(shared::request(
@@ -556,6 +727,7 @@ impl Render for GraphqlClient {
                         cx,
                         |v: &mut Self, i, _, cx| {
                             v.transport = i;
+                            cx.emit(Edited);
                             cx.notify();
                         },
                     ))
@@ -565,6 +737,18 @@ impl Render for GraphqlClient {
                         "Operation",
                         cx,
                     )))
+                    .child(repeater::persona_menu(
+                        "gql-persona",
+                        &self.personas,
+                        &self.persona,
+                        cx,
+                        Self::refresh_personas,
+                        |v: &mut Self, key, _, cx| {
+                            v.persona = key;
+                            cx.emit(Edited);
+                            cx.notify();
+                        },
+                    ))
                     .child(
                         widgets::button("gql-introspect", "Introspect", cx)
                             .ghost()
