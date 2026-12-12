@@ -492,7 +492,7 @@ impl Desktop {
         )
     }
 
-    fn scope_pill(&self, cx: &App) -> Option<Button> {
+    fn scope_pill(&self, cx: &Context<Self>) -> Option<Button> {
         let scope = self.scope.as_ref()?;
         let t = cx.theme();
         let (label, color) = if scope.enforce {
@@ -514,7 +514,8 @@ impl Desktop {
                     scope.exclude.len()
                 ))
                 .accessibility_label(label)
-                .child(label),
+                .child(label)
+                .on_click(cx.listener(|app, _, w, cx| app.show_scope(w, cx))),
         )
     }
 

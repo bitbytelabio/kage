@@ -302,7 +302,7 @@ impl Desktop {
         self.settings.theme_error = None;
         self.store.protected = false;
         self.store.prefs = Preferences::default();
-        self.connection.events.set_open(false);
+        self.close_drawer();
         self.previous = Some(self.root.clone());
         self.apply_preferences(cx);
         self.sync_fields(window, cx);
@@ -420,9 +420,13 @@ impl Desktop {
                     .child(
                         self.button("import", "Import Custom Theme…")
                             .on_click(cx.listener(|app, _, w, cx| {
-                                app.pick(false, w, cx, |app, path, w, cx| {
-                                    app.load_theme(path, w, cx)
-                                });
+                                app.pick(
+                                    false,
+                                    w,
+                                    cx,
+                                    |app, e| app.settings.theme_error = Some(e),
+                                    |app, path, w, cx| app.load_theme(path, w, cx),
+                                );
                             })),
                     )
                     .when_some(p.theme_path.clone(), |el, path| {
@@ -480,7 +484,7 @@ impl Desktop {
                 h_flex().child(
                     self.button("reset-layout", "Reset layout")
                         .on_click(cx.listener(|app, _, _, cx| {
-                            app.connection.events.set_open(false);
+                            app.close_drawer();
                             app.previous = Some(app.root.clone());
                             app.store.prefs.drawer_fraction = 0.35;
                             app.store.queue();

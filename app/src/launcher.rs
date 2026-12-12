@@ -119,6 +119,11 @@ fn check_pack(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Where the launcher's file and folder choosers report a failure.
+fn pick_error(app: &mut Desktop, e: String) {
+    app.launcher.error = Some(e);
+}
+
 impl Launcher {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let name = field("kage-project", window, cx);
@@ -514,7 +519,7 @@ impl Desktop {
             .w(px(122.))
             .on_click(cx.listener(|app, _, w, cx| {
                 app.launcher.mode = Mode::New;
-                app.pick(true, w, cx, |app, path, w, cx| {
+                app.pick(true, w, cx, pick_error, |app, path, w, cx| {
                     app.launcher.mode = Mode::New;
                     app.launcher.error = None;
                     fill(&app.launcher.folder, path.display().to_string(), w, cx);
@@ -647,7 +652,7 @@ impl Desktop {
             .w(px(122.))
             .on_click(cx.listener(|app, _, w, cx| {
                 app.launcher.mode = Mode::Existing;
-                app.pick(true, w, cx, |app, path, w, cx| {
+                app.pick(true, w, cx, pick_error, |app, path, w, cx| {
                     app.launcher.set_existing(path, w, cx);
                     app.launcher.selected = None;
                     cx.notify();
@@ -739,7 +744,7 @@ impl Desktop {
             .w(px(122.))
             .on_click(cx.listener(|app, _, w, cx| {
                 app.launcher.import = true;
-                app.pick(false, w, cx, |app, path, w, cx| {
+                app.pick(false, w, cx, pick_error, |app, path, w, cx| {
                     app.launcher.import = true;
                     app.launcher.error = None;
                     fill(&app.launcher.pack, path.display().to_string(), w, cx);

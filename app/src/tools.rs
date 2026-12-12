@@ -24,11 +24,11 @@ use super::{
     traffic::Traffic,
 };
 
-/// Tools that open in a window of their own. Dashboard and Target are drawn by `Desktop`;
-/// Identity's panels subscribe one by one.
-pub(super) const DETACHABLE: [Tool; 11] = [
+/// Tools that open in a window of their own. Dashboard and Target are drawn by `Desktop`.
+pub(super) const DETACHABLE: [Tool; 12] = [
     Tool::Proxy,
     Tool::Browser,
+    Tool::Identity,
     Tool::Intruder,
     Tool::Repeater,
     Tool::Collaborator,
@@ -239,6 +239,13 @@ impl ToolEntity {
     pub(super) fn default_browser(&self, name: &str, cx: &mut App) {
         if let Self::Proxy(v) = self {
             v.update(cx, |v, cx| v.set_default_browser(name, cx));
+        }
+    }
+
+    /// "Toggle intercept": Proxy turns intercept on or off.
+    pub(super) fn set_intercept(&self, on: bool, window: &mut Window, cx: &mut App) {
+        if let Self::Proxy(v) = self {
+            v.update(cx, |v, cx| v.set_intercept(on, window, cx));
         }
     }
 

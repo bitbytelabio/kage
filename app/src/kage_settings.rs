@@ -407,21 +407,49 @@ mod view {
             cx.notify();
         }
 
+        /// Shows `layer`. The field being edited (clicking a button does not blur it) and every
+        /// list editor with unapplied text are saved to the layer they were typed for first;
+        /// a list that does not parse keeps the old layer shown, with its error.
         fn set_layer(&mut self, layer: Layer, window: &mut Window, cx: &mut Context<Self>) {
-            // Clicking a button does not blur the field being edited: save it to its layer first.
-            let focused = self
-                .settings
+            let Some(cfg) = self.settings.config.clone() else {
+                self.settings.layer = layer;
+                return;
+            };
+            let s = &self.settings;
+            let old = s.layer;
+            let mut saves = Vec::new();
+            let focused = s
                 .fields
                 .iter()
                 .find(|(_, input)| input.focus_handle(cx).is_focused(window))
                 .map(|(key, _)| *key);
-            if let Some(key) = focused {
-                self.commit_field(key, window, cx);
+            if let Some(key) = focused
+                && let Some(save) = self.field_save(key, cx)
+            {
+                saves.push((key, save));
+            }
+            let mut errors = Vec::new();
+            for (key, editor) in &s.lists {
+                let text = editor.read(cx).value();
+                if *text == list_text(key, cfg.shown(old, key)) {
+                    continue;
+                }
+                match parse_list(key, &text) {
+                    Ok(value) => saves.push((*key, Some(value))),
+                    Err(e) => errors.push((*key, e)),
+                }
+            }
+            if !errors.is_empty() {
+                self.settings.list_errors.extend(errors);
+                cx.notify();
+                return;
+            }
+            if !saves.is_empty() {
+                // Edits typed in the new layer before the reply stay.
+                self.config_calls(saves, Refill::KeepEdits { saved: "" }, window, cx);
             }
             self.settings.layer = layer;
-            if let Some(cfg) = self.settings.config.clone() {
-                self.set_config(cfg, Refill::All, window, cx);
-            }
+            self.set_config(cfg, Refill::All, window, cx);
         }
 
         /// `config.set` (with `value`) or `config.unset` of `key` in the selected layer; the reply
@@ -433,22 +461,41 @@ mod view {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
-            let layer = self.settings.layer.as_str();
-            let (f, args) = match value {
-                Some(value) => (
-                    "config.set",
-                    json!({"key": key, "value": value, "layer": layer}),
-                ),
-                None => ("config.unset", json!({"key": key, "layer": layer})),
-            };
             let refill = Refill::KeepEdits { saved: key };
+            self.config_calls(vec![(key, value)], refill, window, cx);
+        }
+
+        /// [`Self::config_call`] for each `(key, value)` in turn, so the reply shown, the
+        /// last one, holds every change.
+        fn config_calls(
+            &mut self,
+            saves: Vec<(&'static str, Option<Value>)>,
+            refill: Refill,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            let layer = self.settings.layer.as_str();
+            let calls: Vec<(&'static str, Value)> = saves
+                .into_iter()
+                .map(|(key, value)| match value {
+                    Some(value) => (
+                        "config.set",
+                        json!({"key": key, "value": value, "layer": layer}),
+                    ),
+                    None => ("config.unset", json!({"key": key, "layer": layer})),
+                })
+                .collect();
             self.settings.config_error = None;
-            self.settings.config_task = Some(shared::request(
+            self.settings.config_task = Some(shared::spawn(
                 window,
                 cx,
-                true,
-                f,
-                args,
+                move |mut api| async move {
+                    let mut cfg = KageConfig::default();
+                    for (f, args) in calls {
+                        cfg = live::call(&mut api, false, f, args).await?;
+                    }
+                    Ok(cfg)
+                },
                 move |app: &mut Self, result: Result<KageConfig, String>, window, cx| {
                     app.settings.config_task = None;
                     match result {
@@ -471,21 +518,25 @@ mod view {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
+            if let Some(value) = self.field_save(key, cx) {
+                self.config_call(key, value, window, cx);
+            }
+        }
+
+        /// What saving text field `key` sends ([`Self::config_call`]'s `value`); `None` when
+        /// it shows the layer's value.
+        fn field_save(&self, key: &'static str, cx: &App) -> Option<Option<Value>> {
             let s = &self.settings;
             let (Some(cfg), Some((_, input))) =
                 (&s.config, s.fields.iter().find(|(k, _)| *k == key))
             else {
-                return;
+                return None;
             };
             let text = input.read(cx).value().trim().to_owned();
             if text == scalar_text(cfg.shown(s.layer, key)) {
-                return;
+                return None;
             }
-            if text.is_empty() && cfg.is_set(s.layer, key) {
-                self.config_call(key, None, window, cx);
-            } else {
-                self.config_call(key, Some(json!(text)), window, cx);
-            }
+            Some((!text.is_empty() || !cfg.is_set(s.layer, key)).then(|| json!(text)))
         }
 
         fn commit_list(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {

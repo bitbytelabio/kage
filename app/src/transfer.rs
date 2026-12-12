@@ -126,6 +126,9 @@ struct HarExport {
 pub(super) struct SpecDialog {
     pub file: Option<PathBuf>,
     pub base_url: Entity<InputState>,
+    /// The file chooser, while it is open.
+    pub choosing: Option<Task<()>>,
+    /// The import, while it runs.
     pub task: Option<Task<()>>,
     /// The result lines of the last import.
     pub result: Vec<String>,
@@ -140,6 +143,7 @@ impl SpecDialog {
                 InputState::new(window, cx)
                     .placeholder("https://api.example.com (overrides the document's servers)")
             }),
+            choosing: None,
             task: None,
             result: Vec::new(),
             error: None,
@@ -173,7 +177,7 @@ impl Desktop {
             prompt: Some("Import".into()),
         });
         let runtime = self.runtime.clone();
-        self.transfer_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.har_import_task = Some(cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = choice.await else {
                 return;
             };
@@ -228,8 +232,13 @@ impl Desktop {
         if self.transfer_target(cx).is_none() {
             return;
         }
-        self.import_spec.result.clear();
-        self.import_spec.error = None;
+        // A chooser left behind (its panel gone without an answer) must not keep Choose
+        // disabled; a running import keeps its progress line.
+        self.import_spec.choosing = None;
+        if self.import_spec.task.is_none() {
+            self.import_spec.result.clear();
+            self.import_spec.error = None;
+        }
         self.show(Overlay::ImportSpec, window, cx);
     }
 
@@ -240,16 +249,20 @@ impl Desktop {
             multiple: false,
             prompt: Some("Choose".into()),
         });
-        self.import_spec.task = Some(cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = choice.await else {
-                return;
+        self.import_spec.choosing = Some(cx.spawn_in(window, async move |this, cx| {
+            let file = match choice.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
             };
             let _ = this.update(cx, |app, cx| {
-                app.import_spec.task = None;
-                app.import_spec.file = paths.into_iter().next();
+                app.import_spec.choosing = None;
+                if file.is_some() {
+                    app.import_spec.file = file;
+                }
                 cx.notify();
             });
         }));
+        cx.notify();
     }
 
     fn run_import_spec(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -324,12 +337,13 @@ impl Desktop {
         let mut name = project::display_name(&data);
         if let Some(h) = &host {
             name.push('-');
-            name.push_str(h);
+            // A bare IPv6 host has colons, which Finder shows as slashes.
+            name.push_str(&h.replace(':', "_"));
         }
         name.push_str(".har");
         let choice = cx.prompt_for_new_path(&downloads_dir(), Some(&name));
         let runtime = self.runtime.clone();
-        self.transfer_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.har_export_task = Some(cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(target))) = choice.await else {
                 return;
             };
@@ -391,7 +405,7 @@ impl Desktop {
     pub(super) fn import_spec_view(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let spec = &self.import_spec;
-        let busy = spec.task.is_some();
+        let busy = spec.task.is_some() || spec.choosing.is_some();
         let file = spec
             .file
             .as_ref()

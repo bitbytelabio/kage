@@ -54,6 +54,71 @@ gpui::actions!(
 /// Hosts and issues the palette lists at most.
 const PALETTE_DYNAMIC: usize = 500;
 
+/// ⌘1…⌘9 go to the first nine tools of `Tool::ALL` (the Go menu's order): the keystroke and
+/// the palette's hint.
+const GO_KEYS: [(&str, &str); 9] = [
+    ("cmd-1", "⌘1"),
+    ("cmd-2", "⌘2"),
+    ("cmd-3", "⌘3"),
+    ("cmd-4", "⌘4"),
+    ("cmd-5", "⌘5"),
+    ("cmd-6", "⌘6"),
+    ("cmd-7", "⌘7"),
+    ("cmd-8", "⌘8"),
+    ("cmd-9", "⌘9"),
+];
+
+/// The Go menu's action that shows `tool`.
+fn go_action(tool: Tool) -> Box<dyn Action> {
+    match tool {
+        Tool::Dashboard => Box::new(GoDashboard),
+        Tool::Target => Box::new(GoTarget),
+        Tool::Proxy => Box::new(GoProxy),
+        Tool::Browser => Box::new(GoBrowser),
+        Tool::Identity => Box::new(GoIdentity),
+        Tool::Intruder => Box::new(GoIntruder),
+        Tool::Repeater => Box::new(GoRepeater),
+        Tool::Collaborator => Box::new(GoCollaborator),
+        Tool::Sequencer => Box::new(GoSequencer),
+        Tool::Decoder => Box::new(GoDecoder),
+        Tool::Comparer => Box::new(GoComparer),
+        Tool::Logger => Box::new(GoLogger),
+        Tool::Organizer => Box::new(GoOrganizer),
+        Tool::Discover => Box::new(GoDiscover),
+    }
+}
+
+/// `tool`'s entry in [`GO_KEYS`]; `None` past the ninth tool.
+fn go_keys(tool: Tool) -> Option<(&'static str, &'static str)> {
+    let i = Tool::ALL.iter().position(|&t| t == tool)?;
+    GO_KEYS.get(i).copied()
+}
+
+/// The actions [`Desktop::shell_actions`] handles, except Open Current Tool in New Window: a
+/// tool's own window forwards these to the main window. Keep the two in step.
+pub(super) fn forwarded() -> impl Iterator<Item = Box<dyn Action>> {
+    let shell: [Box<dyn Action>; 17] = [
+        Box::new(Palette),
+        Box::new(SwitchProject),
+        Box::new(OpenSettings),
+        Box::new(About),
+        Box::new(Flare),
+        Box::new(Health),
+        Box::new(Reconnect),
+        Box::new(ToggleLog),
+        Box::new(ToggleIssues),
+        Box::new(OpenBrowser),
+        Box::new(ImportHar),
+        Box::new(ImportSpec),
+        Box::new(ExportHar),
+        Box::new(ToggleIntercept),
+        Box::new(RefreshLive),
+        Box::new(RestartDaemon),
+        Box::new(StopDaemon),
+    ];
+    Tool::ALL.into_iter().map(go_action).chain(shell)
+}
+
 /// What a palette row does.
 pub(super) enum PaletteRun {
     Action(Box<dyn Action>),
@@ -171,19 +236,23 @@ fn menus() -> Vec<Menu> {
 
 pub(super) fn bind(cx: &mut App) {
     let shell = Some("KageShell");
+    let predicate = KeyBindingContextPredicate::parse("KageShell")
+        .ok()
+        .map(Rc::new);
+    let go: Vec<KeyBinding> = Tool::ALL
+        .into_iter()
+        .zip(GO_KEYS)
+        .map(|(tool, (keys, _))| {
+            KeyBinding::load(keys, go_action(tool), predicate.clone(), false, None, cx)
+                .expect("GO_KEYS holds valid keystrokes")
+        })
+        .collect();
+    // The menu bar shows an action's first binding: ⌘1 before ⌘⇧D for Dashboard.
+    cx.bind_keys(go);
     cx.bind_keys([
         KeyBinding::new("cmd-k", Palette, shell),
-        // The menu bar shows an action's first binding.
-        KeyBinding::new("cmd-1", GoDashboard, shell),
         KeyBinding::new("cmd-shift-d", GoDashboard, shell),
-        KeyBinding::new("cmd-2", GoTarget, shell),
-        KeyBinding::new("cmd-3", GoProxy, shell),
-        KeyBinding::new("cmd-4", GoIntruder, shell),
-        KeyBinding::new("cmd-5", GoRepeater, shell),
-        KeyBinding::new("cmd-6", GoCollaborator, shell),
-        KeyBinding::new("cmd-7", GoSequencer, shell),
-        KeyBinding::new("cmd-8", GoDecoder, shell),
-        KeyBinding::new("cmd-9", GoComparer, shell),
+        KeyBinding::new("cmd-alt-i", ToggleIntercept, shell),
         KeyBinding::new("cmd-r", SendToRepeater, Some("KageHistory")),
         KeyBinding::new("cmd-i", SendToIntruder, Some("KageHistory")),
         KeyBinding::new("cmd-r", SendToRepeater, Some("KageIntercept")),
@@ -257,7 +326,14 @@ impl Desktop {
         cx.notify();
     }
 
+    /// The main window's shell actions; a tool's own window forwards [`forwarded`] here.
     pub(super) fn shell_actions(&self, el: Div, cx: &Context<Self>) -> Div {
+        let el = Tool::ALL.into_iter().fold(el, |el, tool| {
+            el.on_boxed_action(
+                &*go_action(tool),
+                cx.listener(move |app, _: &dyn Action, w, cx| app.select_tool(tool, w, cx)),
+            )
+        });
         el.key_context("KageShell")
             .track_focus(&self.root)
             .on_action(cx.listener(|app, _: &Palette, w, cx| app.show(Overlay::Palette, w, cx)))
@@ -279,42 +355,6 @@ impl Desktop {
                     app.connect(path, temporary, w, cx);
                 }
             }))
-            .on_action(
-                cx.listener(|app, _: &GoDashboard, w, cx| app.select_tool(Tool::Dashboard, w, cx)),
-            )
-            .on_action(cx.listener(|app, _: &GoTarget, w, cx| app.select_tool(Tool::Target, w, cx)))
-            .on_action(cx.listener(|app, _: &GoProxy, w, cx| app.select_tool(Tool::Proxy, w, cx)))
-            .on_action(
-                cx.listener(|app, _: &GoBrowser, w, cx| app.select_tool(Tool::Browser, w, cx)),
-            )
-            .on_action(
-                cx.listener(|app, _: &GoIdentity, w, cx| app.select_tool(Tool::Identity, w, cx)),
-            )
-            .on_action(
-                cx.listener(|app, _: &GoIntruder, w, cx| app.select_tool(Tool::Intruder, w, cx)),
-            )
-            .on_action(
-                cx.listener(|app, _: &GoRepeater, w, cx| app.select_tool(Tool::Repeater, w, cx)),
-            )
-            .on_action(cx.listener(|app, _: &GoCollaborator, w, cx| {
-                app.select_tool(Tool::Collaborator, w, cx)
-            }))
-            .on_action(
-                cx.listener(|app, _: &GoSequencer, w, cx| app.select_tool(Tool::Sequencer, w, cx)),
-            )
-            .on_action(
-                cx.listener(|app, _: &GoDecoder, w, cx| app.select_tool(Tool::Decoder, w, cx)),
-            )
-            .on_action(
-                cx.listener(|app, _: &GoComparer, w, cx| app.select_tool(Tool::Comparer, w, cx)),
-            )
-            .on_action(cx.listener(|app, _: &GoLogger, w, cx| app.select_tool(Tool::Logger, w, cx)))
-            .on_action(
-                cx.listener(|app, _: &GoOrganizer, w, cx| app.select_tool(Tool::Organizer, w, cx)),
-            )
-            .on_action(
-                cx.listener(|app, _: &GoDiscover, w, cx| app.select_tool(Tool::Discover, w, cx)),
-            )
             .on_action(
                 cx.listener(|app, _: &ToggleLog, w, cx| app.toggle_drawer(Drawer::Events, w, cx)),
             )
@@ -343,6 +383,12 @@ impl Desktop {
             )
     }
 
+    /// Hides the Event log or All issues drawer (Settings' resets).
+    pub(super) fn close_drawer(&mut self) {
+        self.drawer = None;
+        self.connection.events.set_open(false);
+    }
+
     fn toggle_drawer(&mut self, drawer: Drawer, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.drawer != Some(drawer);
         self.drawer = open.then_some(drawer);
@@ -367,22 +413,17 @@ impl Desktop {
         let mut commands = vec![
             action("Switch project…", Some("⌘O"), Box::new(SwitchProject)),
             action("Reconnect", None, Box::new(Reconnect)),
-            action("Go to Dashboard", Some("⌘1"), Box::new(GoDashboard)),
-            action("Go to Target", Some("⌘2"), Box::new(GoTarget)),
-            action("Go to Proxy", Some("⌘3"), Box::new(GoProxy)),
-            action("Go to Browser", None, Box::new(GoBrowser)),
-            action("Go to Identity", None, Box::new(GoIdentity)),
-            action("Go to Intruder", Some("⌘4"), Box::new(GoIntruder)),
-            action("Go to Repeater", Some("⌘5"), Box::new(GoRepeater)),
-            action("Go to Collaborator", Some("⌘6"), Box::new(GoCollaborator)),
-            action("Go to Sequencer", Some("⌘7"), Box::new(GoSequencer)),
-            action("Go to Decoder", Some("⌘8"), Box::new(GoDecoder)),
-            action("Go to Comparer", Some("⌘9"), Box::new(GoComparer)),
-            action("Go to Logger", None, Box::new(GoLogger)),
-            action("Go to Organizer", None, Box::new(GoOrganizer)),
-            action("Go to Discover", None, Box::new(GoDiscover)),
+        ];
+        commands.extend(Tool::ALL.into_iter().map(|tool| {
+            action(
+                &format!("Go to {}", tool.label()),
+                go_keys(tool).map(|(_, hint)| hint),
+                go_action(tool),
+            )
+        }));
+        commands.extend([
             action("Open browser", Some("⌘⇧B"), Box::new(OpenBrowser)),
-            action("Toggle intercept", None, Box::new(ToggleIntercept)),
+            action("Toggle intercept", Some("⌘⌥I"), Box::new(ToggleIntercept)),
             action("Toggle Event log", Some("⌘⇧E"), Box::new(ToggleLog)),
             action("Toggle All issues", Some("⌘⇧I"), Box::new(ToggleIssues)),
             action("Import HAR…", None, Box::new(ImportHar)),
@@ -393,7 +434,7 @@ impl Desktop {
                 Some("⌘⇧N"),
                 Box::new(DetachTool),
             ),
-        ];
+        ]);
         commands.extend(tools::DETACHABLE.iter().map(|&tool| PaletteEntry {
             label: format!("Open {} in new window", tool.label()),
             keys: None,
@@ -838,4 +879,40 @@ pub(super) fn animate(el: Div, id: &'static str, cx: &App) -> AnyElement {
         |el, p| el.opacity(0.8 + 0.2 * p),
     )
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn go_shortcuts_follow_the_go_menu() {
+        let numbered = [
+            Tool::Dashboard,
+            Tool::Target,
+            Tool::Proxy,
+            Tool::Browser,
+            Tool::Identity,
+            Tool::Intruder,
+            Tool::Repeater,
+            Tool::Collaborator,
+            Tool::Sequencer,
+        ];
+        assert_eq!(Tool::ALL[..9], numbered);
+        for (i, tool) in numbered.into_iter().enumerate() {
+            let n = i + 1;
+            let (keys, hint) = go_keys(tool).expect("numbered tools have a shortcut");
+            assert_eq!(hint, format!("⌘{n}"));
+            let keystroke = Keystroke::parse(keys).expect("valid keystroke");
+            assert!(keystroke.modifiers.platform);
+            assert_eq!(keystroke.key, n.to_string());
+        }
+        for tool in &Tool::ALL[9..] {
+            assert_eq!(go_keys(*tool), None);
+        }
+        for tool in Tool::ALL {
+            assert_eq!(go_action(tool).name(), format!("kage::Go{}", tool.label()));
+        }
+    }
 }

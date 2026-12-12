@@ -9,8 +9,8 @@ use gpui::{
 };
 use live::{Issue, Job};
 use shell::{
-    IssuesPlace, TargetTab, count_badge, dot, duration, island_frame, meta, severity_color,
-    severity_rank, state_color,
+    IssuesPlace, count_badge, dot, duration, island_frame, meta, severity_color, severity_rank,
+    state_color,
 };
 use traffic::{host_of, path_query};
 
@@ -557,10 +557,7 @@ impl Desktop {
         };
         let scope_link = (self.task.job().is_none()).then(|| {
             self.link("dash-scope", "Scope settings", cx)
-                .on_click(cx.listener(|app, _, w, cx| {
-                    app.target_tab = TargetTab::Scope;
-                    app.select_tool(Tool::Target, w, cx);
-                }))
+                .on_click(cx.listener(|app, _, w, cx| app.show_scope(w, cx)))
         });
         h_flex()
             .size_full()

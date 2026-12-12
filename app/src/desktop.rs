@@ -304,8 +304,9 @@ struct Desktop {
     intercept: (bool, usize),
     /// OAST interactions since Collaborator was last shown.
     oast_unseen: usize,
-    /// Import HAR / Export HAR in flight.
-    transfer_task: Option<Task<()>>,
+    /// Import HAR in flight; Export HAR has its own slot so neither drops the other's result.
+    har_import_task: Option<Task<()>>,
+    har_export_task: Option<Task<()>>,
     import_spec: transfer::SpecDialog,
     /// Tools open in windows of their own.
     detached: Vec<Detached>,
@@ -581,7 +582,8 @@ impl Desktop {
             scope_error: None,
             intercept: (false, 0),
             oast_unseen: 0,
-            transfer_task: None,
+            har_import_task: None,
+            har_export_task: None,
             import_spec: transfer::SpecDialog::new(window, cx),
             detached: Vec::new(),
         };
@@ -693,10 +695,18 @@ impl Desktop {
         self.views.show_intercept(window, cx);
     }
 
-    /// "Toggle intercept" (palette).
+    /// Target › Scope (the title bar's scope pill, the Dashboard's Scope settings link).
+    pub(super) fn show_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.target_tab = TargetTab::Scope;
+        self.select_tool(Tool::Target, window, cx);
+    }
+
+    /// "Toggle intercept" (palette, ⌘⌥I). Every Proxy view, detached ones too, shows the new
+    /// state; `icpt.on` and `icpt.off` are idempotent, so repeating them is harmless.
     fn toggle_intercept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = !self.intercept.0;
         self.views.set_intercept(on, window, cx);
+        self.each_detached(cx, |v, w, cx| v.set_intercept(on, w, cx));
     }
 
     fn tool_event(&mut self, event: &ToolEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1089,11 +1099,14 @@ impl Desktop {
         widgets::sized_input(field, name, self.metrics, self.store.prefs.ui_size)
     }
 
+    /// Asks for one file (or one `directory`), then runs `selected` with it; a chooser that
+    /// fails reports through `on_error`, which shows it where the picker was opened.
     fn pick(
         &mut self,
         directory: bool,
         window: &Window,
         cx: &mut Context<Self>,
+        on_error: fn(&mut Self, String),
         selected: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let choice = cx.prompt_for_paths(PathPromptOptions {
@@ -1112,11 +1125,7 @@ impl Desktop {
                 }
                 Ok(None) => (),
                 Err(e) => {
-                    if directory {
-                        app.launcher.error = Some(e.to_string())
-                    } else {
-                        app.settings.error = Some(e.to_string())
-                    }
+                    on_error(app, e.to_string());
                     cx.notify();
                 }
             });
