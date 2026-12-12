@@ -12,8 +12,7 @@ use gpui::{
         button::ButtonVariants,
         h_flex, h_resizable,
         input::{
-            Editor, EditorState, InlayHintProvider, InputEvent, Rope, RopeExt,
-            default_context_menu,
+            Editor, EditorState, InlayHintProvider, InputEvent, Rope, RopeExt, default_context_menu,
         },
         native_menu::NativeMenu,
         resizable_panel,

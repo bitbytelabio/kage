@@ -89,7 +89,14 @@ pub(super) fn line_ends(text: &str) -> Vec<(usize, &'static str)> {
         .map(|(i, _)| {
             let cr = text[..i].ends_with('\r');
             let at = if cr { i - 1 } else { i };
-            (at, if cr || i < body_start { "␍␊" } else { "␊" })
+            (
+                at,
+                if cr || i < body_start {
+                    "␍␊"
+                } else {
+                    "␊"
+                },
+            )
         })
         .collect()
 }

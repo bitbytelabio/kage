@@ -228,6 +228,20 @@ impl IdentityView {
         }
     }
 
+    /// "Send to Authz": shows the Authz tab with the exchange added to its targets.
+    pub(super) fn open_authz(
+        &mut self,
+        handoff: Handoff,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Handoff::Exchange { id, .. } = handoff {
+            self.select(5, window, cx);
+            self.authz
+                .update(cx, |v, cx| v.add_exchange(id, window, cx));
+        }
+    }
+
     /// Shows sub-tab `tab`; its lists reload, since the others may have changed them.
     fn select(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
