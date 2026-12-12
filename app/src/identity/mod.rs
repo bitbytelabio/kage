@@ -11,7 +11,7 @@ pub(super) mod secrets;
 use gpui::{
     component::{
         ActiveTheme, h_flex,
-        input::{Editor, EditorState},
+        input::{Editor, EditorState, InputState},
         v_flex,
     },
     prelude::*,
@@ -40,6 +40,20 @@ pub(super) fn valid_key(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A text field whose value is shown as dots until its reveal toggle is pressed (render it with
+/// `.mask_toggle()`).
+pub(super) fn secret_field(
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .masked(true)
+    })
 }
 
 /// The trimmed, non-empty lines of `text`.
@@ -218,7 +232,12 @@ impl IdentityView {
                 self.accounts.update(cx, |v, cx| v.changed(window, cx));
                 self.authz.update(cx, |v, cx| v.changed(window, cx));
             }
-            "vault-reveal" | "passkey" => self.secrets.update(cx, |v, cx| v.changed(window, cx)),
+            "vault-reveal" => self.secrets.update(cx, |v, cx| v.changed(window, cx)),
+            // Accounts list their passkeys.
+            "passkey" => {
+                self.secrets.update(cx, |v, cx| v.changed(window, cx));
+                self.accounts.update(cx, |v, cx| v.changed(window, cx));
+            }
             "mail" => self.mail.update(cx, |v, cx| v.changed(window, cx)),
             "browser" => {
                 self.recorder.update(cx, |v, cx| v.changed(window, cx));

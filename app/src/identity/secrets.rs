@@ -24,7 +24,7 @@ use super::super::{
     shared::{self, Debounce, Items, ToolEvent},
     widgets,
 };
-use super::{confirm_box, group, side, when};
+use super::{confirm_box, group, secret_field, side, when};
 
 /// A `vault.status` reply.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -128,7 +128,7 @@ impl SecretsPanel {
             cx,
         );
         let filter = field("Account (empty: global secrets)", window, cx);
-        let f_value = field("Value", window, cx);
+        let f_value = secret_field("Value", window, cx);
         let subscriptions = vec![
             cx.subscribe_in(&table, window, |view, table, e: &TableEvent, _, cx| {
                 if let TableEvent::SelectRow(ix) = e
@@ -143,8 +143,19 @@ impl SecretsPanel {
                 }
             }),
             cx.subscribe_in(&filter, window, |view, _, e: &InputEvent, window, cx| {
-                if matches!(e, InputEvent::PressEnter { .. }) {
-                    view.refresh(window, cx);
+                match e {
+                    InputEvent::PressEnter { .. } => {
+                        view.debounce.cancel();
+                        view.refresh(window, cx);
+                    }
+                    // Keeps the listed account, which secrets are saved on, the one typed.
+                    InputEvent::Change => {
+                        view.debounce
+                            .schedule(window, cx, 300, |view: &mut Self, window, cx| {
+                                view.refresh(window, cx)
+                            })
+                    }
+                    _ => (),
                 }
             }),
             cx.subscribe_in(&f_value, window, |view, _, e: &InputEvent, window, cx| {
@@ -372,6 +383,11 @@ impl SecretsPanel {
             cx.notify();
             return;
         }
+        if self.filter.read(cx).value().trim() != self.account {
+            self.error = Some("Press Enter to load this account first".to_owned());
+            cx.notify();
+            return;
+        }
         let mut args = self.account_arg(json!({"label": label, "value": value}));
         if !kind.is_empty() {
             args["kind"] = json!(kind);
@@ -455,7 +471,7 @@ impl SecretsPanel {
             ))
             .child(group(
                 "Value",
-                widgets::input(&self.f_value, "Value", cx),
+                widgets::input(&self.f_value, "Value", cx).mask_toggle(),
                 cx,
             ))
             .child(group("Kind", widgets::input(&self.f_kind, "Kind", cx), cx))

@@ -294,6 +294,7 @@ impl CollaboratorView {
                         h.smtp_from.clone(),
                     ],
                 )
+                .sort_key(1, h.seen)
             })
             .collect();
         let selected = self.selected;

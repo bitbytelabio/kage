@@ -1,5 +1,7 @@
 //! Mail: test mailboxes (fumi or OAST SMTP), their messages, codes and links.
 
+use std::rc::Rc;
+
 use gpui::{
     base::SelectableText,
     component::{
@@ -7,6 +9,7 @@ use gpui::{
         button::ButtonVariants,
         h_flex, h_resizable,
         input::{EditorState, InputState},
+        menu::PopupMenuItem,
         resizable_panel,
         table::{TableEvent, TableState},
         v_flex,
@@ -96,6 +99,7 @@ impl EventEmitter<ToolEvent> for MailPanel {}
 
 impl MailPanel {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let view = cx.weak_entity();
         let box_table = grid::state(
             Grid::new(&[
                 ("Address", 240.),
@@ -103,7 +107,20 @@ impl MailPanel {
                 ("Label", 120.),
                 ("Account", 110.),
                 ("Messages", 80.),
-            ]),
+            ])
+            .menu(Rc::new(move |key, menu, _, cx| {
+                let Some(address) = view
+                    .upgrade()
+                    .and_then(|v| v.read(cx).boxes.get(key).map(|b| b.address.clone()))
+                else {
+                    return menu;
+                };
+                menu.item(
+                    PopupMenuItem::new("Copy address").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+                    }),
+                )
+            })),
             window,
             cx,
         );
@@ -302,6 +319,7 @@ impl MailPanel {
                         m.codes.join(", "),
                     ],
                 )
+                .sort_key(0, m.t)
             })
             .collect();
         // Newest first is the last one stored.
@@ -372,7 +390,7 @@ impl MailPanel {
                 }
                 match result {
                     Ok(m) => {
-                        let text = m.text.clone();
+                        let text = live::unfence(&m.text).to_owned();
                         view.text.update(cx, |s, cx| s.set_value(text, window, cx));
                         view.message = Some(m);
                     }

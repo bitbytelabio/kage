@@ -281,6 +281,7 @@ impl BrowserView {
                         events::local_time(p.created, "%b %-d %H:%M"),
                     ],
                 )
+                .sort_key(9, p.created)
             })
             .collect();
         let key = self
@@ -339,7 +340,8 @@ impl BrowserView {
     }
 
     fn start(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let args = json!({"name": name, "headed": true});
+        // Without `headed` the daemon uses the profile's own headless setting.
+        let args = json!({"name": name});
         self.action(
             "browser.start",
             args,

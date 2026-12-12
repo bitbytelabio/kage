@@ -304,6 +304,7 @@ impl OrganizerView {
                         item.note.lines().next().unwrap_or_default().to_owned(),
                     ],
                 )
+                .sort_key(1, item.t)
             })
             .collect();
         let selected = self

@@ -163,7 +163,7 @@ impl RecorderPanel {
                     names(&mut api, "account.ls", "name").await?,
                 ))
             },
-            |view: &mut Self, result: Result<(Vec<String>, Vec<String>), String>, _, cx| {
+            |view: &mut Self, result: Result<(Vec<String>, Vec<String>), String>, window, cx| {
                 view.list_task = None;
                 match result {
                     Ok((profiles, accounts)) => {
@@ -183,10 +183,42 @@ impl RecorderPanel {
                             .map_or(0, |i| i + 1);
                         view.profiles = profiles;
                         view.accounts = accounts;
+                        view.probe(window, cx);
                     }
                     Err(e) => view.list_error = Some(e),
                 }
                 cx.notify();
+            },
+        ));
+    }
+
+    /// Adopts a recording the daemon already runs in the selected profile (started from
+    /// another window or the CLI), so it can be stopped or discarded here.
+    fn probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recording.is_some() {
+            return;
+        }
+        let Some(name) = self.profiles.get(self.profile_ix).cloned() else {
+            return;
+        };
+        self.show_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "browser.record_show",
+            json!({"name": name}),
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.show_task = None;
+                // "Not recording" is the usual answer: nothing to adopt.
+                let Ok(v) = result else { return };
+                if view.recording.is_some() || view.profiles.get(view.profile_ix) != Some(&name) {
+                    return;
+                }
+                view.recording = Some(name);
+                view.steps = v["steps"].as_array().cloned().unwrap_or_default();
+                view.unsaved = false;
+                view.rebuild_table(cx);
+                view.poll.schedule(window, cx, POLL_MS, Self::show);
             },
         ));
     }
@@ -246,6 +278,16 @@ impl RecorderPanel {
                         view.rebuild_table(cx);
                         cx.emit(ToolEvent::Info(format!("Recording login in {name}")));
                         view.poll.schedule(window, cx, POLL_MS, Self::show);
+                    }
+                    Err(e) if e.contains("already recording") => {
+                        view.recording = Some(name.clone());
+                        view.steps.clear();
+                        view.unsaved = false;
+                        view.rebuild_table(cx);
+                        cx.emit(ToolEvent::Info(format!(
+                            "{name} is already recording a login: showing it"
+                        )));
+                        view.show(window, cx);
                     }
                     Err(e) => {
                         view.error = Some(e.clone());
@@ -340,7 +382,13 @@ impl RecorderPanel {
                 match result {
                     Ok(reply) => {
                         view.end_recording();
-                        let n = reply["login"]["steps"].as_array().map_or(0, Vec::len);
+                        // The last poll may predate the final steps.
+                        view.steps = reply["login"]["steps"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        view.rebuild_table(cx);
+                        let n = view.steps.len();
                         if persona.is_empty() {
                             let json = format!("{:#}", reply["login"]);
                             view.result
@@ -428,8 +476,9 @@ impl RecorderPanel {
                             profiles,
                             self.profile_ix,
                             cx,
-                            |view: &mut Self, i, _, cx| {
+                            |view: &mut Self, i, window, cx| {
                                 view.profile_ix = i;
+                                view.probe(window, cx);
                                 cx.notify();
                             },
                         )),

@@ -84,6 +84,9 @@ pub(in crate::desktop) struct AuthzPanel {
     rows_task: Option<Task<()>>,
     job_check: Option<Task<()>>,
     control_task: Option<Task<()>>,
+    /// Reads an exchange for "Open in Repeater"; apart from `control_task` so Cancel stays
+    /// usable.
+    open_task: Option<Task<()>>,
     error: Option<String>,
     list_error: Option<String>,
     /// Reloads the rows while the job runs.
@@ -141,6 +144,7 @@ impl AuthzPanel {
             rows_task: None,
             job_check: None,
             control_task: None,
+            open_task: None,
             error: None,
             list_error: None,
             debounce: Debounce::default(),
@@ -186,6 +190,7 @@ impl AuthzPanel {
         self.rows_task = None;
         self.job_check = None;
         self.control_task = None;
+        self.open_task = None;
         self.error = None;
         self.list_error = None;
         self.debounce.cancel();
@@ -237,6 +242,12 @@ impl AuthzPanel {
                 .schedule(window, cx, 1000, |view: &mut Self, window, cx| {
                     view.load_rows(window, cx)
                 });
+        }
+        // Shows the newest matrix rather than an empty state.
+        if self.job.is_none()
+            && let Some(id) = self.jobs.first().map(|j| j.id)
+        {
+            self.select_job(id, window, cx);
         }
         cx.notify();
     }
@@ -456,14 +467,14 @@ impl AuthzPanel {
         if id.is_empty() {
             return;
         }
-        self.control_task = Some(shared::request(
+        self.open_task = Some(shared::request(
             window,
             cx,
             false,
             "history.get",
             json!({"id": id}),
             |view: &mut Self, result: Result<Value, String>, _, cx| {
-                view.control_task = None;
+                view.open_task = None;
                 match result {
                     Ok(ex) => {
                         let id = ex["id"].as_str().unwrap_or_default().to_owned();
@@ -623,7 +634,7 @@ impl AuthzPanel {
     }
 
     fn row_detail(&self, row: &JobRow, cx: &Context<Self>) -> Div {
-        let busy = self.control_task.is_some();
+        let busy = self.open_task.is_some();
         let similarity = row.extra["similarity"]
             .as_f64()
             .map(|s| format!("{s:.3}"))

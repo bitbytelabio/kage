@@ -6,7 +6,7 @@ use gpui::{
         button::ButtonVariants,
         checkbox::Checkbox,
         h_flex, h_resizable,
-        input::{EditorState, InputEvent, InputState},
+        input::{EditorState, Input, InputEvent, InputState},
         resizable_panel,
         table::{TableEvent, TableState},
         v_flex,
@@ -24,7 +24,7 @@ use super::super::{
     theme::{TITLE, Typeset},
     widgets,
 };
-use super::{confirm_box, csv, editor_box, group, side, when};
+use super::{confirm_box, csv, editor_box, group, secret_field, side, when};
 
 /// An `account.ls` item.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -217,7 +217,7 @@ impl AccountsPanel {
             window,
             cx,
         );
-        let otp = field("otpauth://… URI or base32 secret", window, cx);
+        let otp = secret_field("otpauth://… URI or base32 secret", window, cx);
         let recovery = field("Codes, separated by spaces or commas", window, cx);
         let subscriptions = vec![
             cx.subscribe_in(&table, window, |view, table, e: &TableEvent, window, cx| {
@@ -266,7 +266,7 @@ impl AccountsPanel {
             f_tenant: field("Tenant", window, cx),
             f_status: field("active, locked, …", window, cx),
             f_tags: field("tag1, tag2", window, cx),
-            f_password: field("Password", window, cx),
+            f_password: secret_field("Password", window, cx),
             f_length: field("24", window, cx),
             f_notes: cx.new(|cx| {
                 EditorState::new(window, cx)
@@ -900,19 +900,14 @@ impl AccountsPanel {
         });
         let row =
             |label: &'static str,
-             input: &Entity<InputState>,
+             input: Input,
              id: &'static str,
              on: fn(&mut Self, &mut Window, &mut Context<Self>)| {
                 group(
                     label,
                     h_flex()
                         .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(widgets::input(input, label, cx)),
-                        )
+                        .child(div().flex_1().min_w_0().child(input))
                         .child(widgets::button(id, "Add", cx).disabled(busy).on_click(
                             cx.listener(move |view, _, window, cx| on(view, window, cx)),
                         )),
@@ -933,10 +928,15 @@ impl AccountsPanel {
             .child(secrets)
             .child(actions)
             .children(confirm)
-            .child(row("Add OTP", &self.otp, "account-otp-add", Self::add_otp))
+            .child(row(
+                "Add OTP",
+                widgets::input(&self.otp, "Add OTP", cx).mask_toggle(),
+                "account-otp-add",
+                Self::add_otp,
+            ))
             .child(row(
                 "Add recovery codes",
-                &self.recovery,
+                widgets::input(&self.recovery, "Add recovery codes", cx),
                 "account-recovery-add",
                 Self::add_recovery,
             ))
@@ -992,7 +992,11 @@ impl AccountsPanel {
                             }),
                     )
                     .when(!*generate, |el| {
-                        el.child(input("Password", &self.f_password))
+                        el.child(group(
+                            "Password",
+                            widgets::input(&self.f_password, "Password", cx).mask_toggle(),
+                            cx,
+                        ))
                     })
                     .child(
                         Checkbox::new("account-mailbox")
@@ -1018,7 +1022,7 @@ impl AccountsPanel {
                     .child(input("Tags", &self.f_tags))
                     .child(group(
                         "Password",
-                        widgets::input(&self.f_password, "Password", cx),
+                        widgets::input(&self.f_password, "Password", cx).mask_toggle(),
                         cx,
                     ))
                     .child(widgets::label(
