@@ -4,11 +4,11 @@ use std::rc::Rc;
 
 use gpui::{
     component::{
-        ActiveTheme, Icon, IconName, Selectable, Sizable,
+        ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
         button::{Button, ButtonVariants, Toggle},
         h_flex,
         input::{Input, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         v_flex,
     },
     prelude::*,
@@ -82,6 +82,8 @@ pub(super) fn toggle(id: &'static str, on: bool, cx: &App) -> Toggle {
     let m = metrics(cx);
     Toggle::new(id)
         .small()
+        .h(m.control)
+        .min_w(m.control)
         .checked(on)
         .border_1()
         .when(on, |t| {
@@ -148,6 +150,40 @@ pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, c
     sized_button(id, label, metrics(cx).control, ui_size(cx))
 }
 
+/// An action button joined to a caret that opens `menu`; both halves are `metrics.control`
+/// tall (gpui-component's `DropdownButton` draws a shorter caret).
+pub(super) fn split_button(
+    id: &'static str,
+    main: Button,
+    primary: bool,
+    menu_label: &'static str,
+    disabled: bool,
+    menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    cx: &App,
+) -> Div {
+    let m = metrics(cx);
+    let caret = Button::new((id, 1usize))
+        .small()
+        .h(m.control)
+        .w(px(22.))
+        .px_0()
+        .accessibility_label(menu_label)
+        .child(Icon::new(IconName::ChevronDown).xsmall())
+        .rounded_tl(px(0.))
+        .rounded_bl(px(0.))
+        .disabled(disabled)
+        .when(primary, |b| {
+            b.primary()
+                .border_l_1()
+                .border_color(cx.theme().background.opacity(0.35))
+        })
+        .when(!primary, |b| b.border_l_0());
+    h_flex()
+        .flex_none()
+        .child(main.rounded_tr(px(0.)).rounded_br(px(0.)))
+        .child(caret.dropdown_menu(menu))
+}
+
 pub(super) fn sized_input(
     field: &Entity<InputState>,
     name: &'static str,
@@ -172,6 +208,24 @@ pub(super) fn label(text: impl Into<SharedString>, cx: &App) -> Div {
         .flex_none()
         .text_color(cx.theme().muted_foreground)
         .child(text.into())
+}
+
+/// The muted label of a property row or form field.
+pub(super) fn prop_label(label: &'static str, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .w(px(112.))
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
+}
+
+/// A label and a value on one line; the value truncates.
+pub(super) fn prop(label: &'static str, value: String, cx: &App) -> Div {
+    h_flex()
+        .gap_2()
+        .min_w_0()
+        .child(prop_label(label, cx))
+        .child(div().flex_1().min_w_0().truncate().child(value))
 }
 
 /// A centered empty state: bold title over a muted explanation.

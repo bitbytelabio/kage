@@ -84,14 +84,6 @@ struct Form {
     headed: bool,
 }
 
-/// Whether `name` is a valid profile name (`[A-Za-z0-9._-]{1,64}`, as the daemon checks).
-fn valid_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 fn type_label(fp: Option<&Fp>) -> &'static str {
     match fp {
         Some(f) if f.mobile => "Mobile",
@@ -457,7 +449,7 @@ impl BrowserView {
             return;
         }
         let name = self.form_name.read(cx).value().trim().to_owned();
-        if !valid_name(&name) {
+        if !super::identity::valid_key(&name) {
             self.error = Some("Profile names use letters, digits, - _ . (≤ 64).".into());
             cx.notify();
             return;
@@ -666,8 +658,8 @@ impl BrowserView {
         let created = events::local_time(p.created, "%b %-d %Y %H:%M");
         let props = v_flex()
             .gap_1()
-            .child(prop("Tag", p.tag.clone(), cx))
-            .child(prop(
+            .child(widgets::prop("Tag", p.tag.clone(), cx))
+            .child(widgets::prop(
                 "Device",
                 if p.template.is_empty() {
                     "random (legacy)".to_owned()
@@ -676,13 +668,13 @@ impl BrowserView {
                 },
                 cx,
             ))
-            .child(prop(
+            .child(widgets::prop(
                 "OS",
                 fp.map_or("—", |f| f.platform.as_str()).to_owned(),
                 cx,
             ))
-            .child(prop("Type", type_label(fp).to_owned(), cx))
-            .child(prop(
+            .child(widgets::prop("Type", type_label(fp).to_owned(), cx))
+            .child(widgets::prop(
                 "Screen",
                 fp.map(|f| f.screen.clone()).unwrap_or_default(),
                 cx,
@@ -691,7 +683,7 @@ impl BrowserView {
                 h_flex()
                     .gap_2()
                     .items_start()
-                    .child(prop_label("User agent", cx))
+                    .child(widgets::prop_label("User agent", cx))
                     .child(
                         div()
                             .flex_1()
@@ -703,14 +695,14 @@ impl BrowserView {
                             )),
                     ),
             )
-            .child(prop(
+            .child(widgets::prop(
                 "Window",
                 if p.headless { "Headless" } else { "Headed" }.to_owned(),
                 cx,
             ))
-            .child(prop("Account", p.account.clone(), cx))
-            .child(prop("Created", created, cx))
-            .child(prop(
+            .child(widgets::prop("Account", p.account.clone(), cx))
+            .child(widgets::prop("Created", created, cx))
+            .child(widgets::prop(
                 "PID",
                 p.pid.map(|p| p.to_string()).unwrap_or_default(),
                 cx,
@@ -795,21 +787,24 @@ impl BrowserView {
                         ),
                 )
         });
-        let open = v_flex().gap_1().child(prop_label("Open a URL", cx)).child(
-            h_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(widgets::input(&self.url, "URL", cx)),
-                )
-                .child(
-                    widgets::button("browser-open", "Open", cx)
-                        .disabled(busy)
-                        .on_click(cx.listener(|view, _, window, cx| view.open_url(window, cx))),
-                ),
-        );
+        let open = v_flex()
+            .gap_1()
+            .child(widgets::prop_label("Open a URL", cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(widgets::input(&self.url, "URL", cx)),
+                    )
+                    .child(
+                        widgets::button("browser-open", "Open", cx)
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, window, cx| view.open_url(window, cx))),
+                    ),
+            );
         v_flex()
             .gap_4()
             .child(header)
@@ -830,7 +825,10 @@ impl BrowserView {
         );
         let loading = self.templates_task.is_some();
         let group = |label: &'static str, control: AnyElement| {
-            v_flex().gap_1().child(prop_label(label, cx)).child(control)
+            v_flex()
+                .gap_1()
+                .child(widgets::prop_label(label, cx))
+                .child(control)
         };
         v_flex()
             .gap_4()
@@ -918,24 +916,6 @@ impl BrowserView {
     }
 }
 
-/// The muted label of a property row or form field.
-fn prop_label(label: &'static str, cx: &App) -> Div {
-    div()
-        .flex_none()
-        .w_24()
-        .text_color(cx.theme().muted_foreground)
-        .child(label)
-}
-
-/// A label and a value on one line; the value truncates.
-fn prop(label: &'static str, value: String, cx: &App) -> Div {
-    h_flex()
-        .gap_2()
-        .min_w_0()
-        .child(prop_label(label, cx))
-        .child(div().flex_1().min_w_0().truncate().child(value))
-}
-
 impl Render for BrowserView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
@@ -984,21 +964,5 @@ impl Render for BrowserView {
                         ),
                 ),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
-    use std::prelude::v1::test;
-
-    #[test]
-    fn profile_names_follow_the_daemon_rule() {
-        assert!(valid_name("desktop"));
-        assert!(valid_name("a.b_c-1"));
-        assert!(!valid_name(""));
-        assert!(!valid_name("a b"));
-        assert!(!valid_name(&"x".repeat(65)));
     }
 }

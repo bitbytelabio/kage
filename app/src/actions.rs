@@ -10,6 +10,7 @@ gpui::actions!(
         GoTarget,
         GoProxy,
         GoBrowser,
+        GoIdentity,
         GoIntruder,
         GoRepeater,
         GoCollaborator,
@@ -103,6 +104,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("Target", GoTarget),
             MenuItem::action("Proxy", GoProxy),
             MenuItem::action("Browser", GoBrowser),
+            MenuItem::action("Identity", GoIdentity),
             MenuItem::action("Intruder", GoIntruder),
             MenuItem::action("Repeater", GoRepeater),
             MenuItem::action("Collaborator", GoCollaborator),
@@ -250,6 +252,9 @@ impl Desktop {
                 cx.listener(|app, _: &GoBrowser, w, cx| app.select_tool(Tool::Browser, w, cx)),
             )
             .on_action(
+                cx.listener(|app, _: &GoIdentity, w, cx| app.select_tool(Tool::Identity, w, cx)),
+            )
+            .on_action(
                 cx.listener(|app, _: &GoIntruder, w, cx| app.select_tool(Tool::Intruder, w, cx)),
             )
             .on_action(
@@ -316,6 +321,7 @@ impl Desktop {
             ("Go to Target", Box::new(GoTarget)),
             ("Go to Proxy", Box::new(GoProxy)),
             ("Go to Browser", Box::new(GoBrowser)),
+            ("Go to Identity", Box::new(GoIdentity)),
             ("Go to Intruder", Box::new(GoIntruder)),
             ("Go to Repeater", Box::new(GoRepeater)),
             ("Go to Collaborator", Box::new(GoCollaborator)),

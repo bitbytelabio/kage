@@ -28,6 +28,8 @@ mod highlight;
 mod history;
 #[path = "httpx.rs"]
 mod httpx;
+#[path = "identity/mod.rs"]
+mod identity;
 #[path = "intruder.rs"]
 mod intruder;
 #[path = "kage_settings.rs"]

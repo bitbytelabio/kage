@@ -9,6 +9,7 @@ use super::{
     comparer::ComparerView,
     decoder::DecoderView,
     discover::DiscoverView,
+    identity::IdentityView,
     intruder::IntruderView,
     live::{Job, ScopeInfo},
     logger::LoggerView,
@@ -26,6 +27,7 @@ pub(super) struct Views {
     pub sitemap: Entity<SiteMapView>,
     proxy: Entity<ProxyView>,
     browser: Entity<BrowserView>,
+    identity: Entity<IdentityView>,
     intruder: Entity<IntruderView>,
     repeater: Entity<RepeaterView>,
     collaborator: Entity<CollaboratorView>,
@@ -67,6 +69,7 @@ impl Views {
                 )
             }),
             browser: cx.new(|cx| BrowserView::new(prefs.default_browser.clone(), window, cx)),
+            identity: cx.new(|cx| IdentityView::new(window, cx)),
             intruder: cx.new(|cx| IntruderView::new(window, cx)),
             repeater: cx.new(|cx| RepeaterView::new(window, cx)),
             collaborator: cx.new(|cx| CollaboratorView::new(window, cx)),
@@ -77,10 +80,27 @@ impl Views {
             organizer: cx.new(|cx| OrganizerView::new(window, cx)),
             discover: cx.new(|cx| DiscoverView::new(window, cx)),
         };
+        // `ToolEvent` is not `Clone`: the Identity panels' events reach `Desktop` directly.
+        let identity = views.identity.read(cx);
+        let (personas, recorder, accounts, secrets, mail, authz) = (
+            identity.personas.clone(),
+            identity.recorder.clone(),
+            identity.accounts.clone(),
+            identity.secrets.clone(),
+            identity.mail.clone(),
+            identity.authz.clone(),
+        );
         let subscriptions = vec![
             listen(&views.sitemap, window, cx),
             listen(&views.proxy, window, cx),
             listen(&views.browser, window, cx),
+            listen(&views.identity, window, cx),
+            listen(&personas, window, cx),
+            listen(&recorder, window, cx),
+            listen(&accounts, window, cx),
+            listen(&secrets, window, cx),
+            listen(&mail, window, cx),
+            listen(&authz, window, cx),
             listen(&views.intruder, window, cx),
             listen(&views.repeater, window, cx),
             listen(&views.collaborator, window, cx),
@@ -100,6 +120,7 @@ impl Views {
             Tool::Dashboard | Tool::Target => return None,
             Tool::Proxy => self.proxy.clone().into_any_element(),
             Tool::Browser => self.browser.clone().into_any_element(),
+            Tool::Identity => self.identity.clone().into_any_element(),
             Tool::Intruder => self.intruder.clone().into_any_element(),
             Tool::Repeater => self.repeater.clone().into_any_element(),
             Tool::Collaborator => self.collaborator.clone().into_any_element(),
@@ -117,6 +138,7 @@ impl Views {
         self.sitemap.update(cx, |v, cx| v.ready(window, cx));
         self.proxy.update(cx, |v, cx| v.ready(window, cx));
         self.browser.update(cx, |v, cx| v.ready(window, cx));
+        self.identity.update(cx, |v, cx| v.ready(window, cx));
         self.collaborator.update(cx, |v, cx| v.ready(window, cx));
         self.organizer.update(cx, |v, cx| v.ready(window, cx));
     }
@@ -126,6 +148,7 @@ impl Views {
         self.sitemap.update(cx, |v, cx| v.reset(window, cx));
         self.proxy.update(cx, |v, cx| v.reset(window, cx));
         self.browser.update(cx, |v, cx| v.reset(window, cx));
+        self.identity.update(cx, |v, cx| v.reset(window, cx));
         self.intruder.update(cx, |v, cx| v.reset(window, cx));
         self.repeater.update(cx, |v, cx| v.reset(window, cx));
         self.collaborator.update(cx, |v, cx| v.reset(window, cx));
@@ -164,6 +187,10 @@ impl Views {
                 self.browser.update(cx, |v, cx| v.changed(window, cx));
                 self.proxy
                     .update(cx, |v, cx| v.profiles_changed(window, cx));
+                self.identity.update(cx, |v, cx| v.event(kind, window, cx));
+            }
+            "browser-record" | "vault-reveal" | "passkey" | "mail" => {
+                self.identity.update(cx, |v, cx| v.event(kind, window, cx))
             }
             _ => (),
         }
@@ -174,6 +201,7 @@ impl Views {
         self.intruder.update(cx, |v, cx| v.jobs(jobs, window, cx));
         self.sequencer.update(cx, |v, cx| v.jobs(jobs, window, cx));
         self.discover.update(cx, |v, cx| v.jobs(jobs, window, cx));
+        self.identity.update(cx, |v, cx| v.jobs(jobs, window, cx));
     }
 
     pub(super) fn deliver(&self, tool: Tool, handoff: Handoff, window: &mut Window, cx: &mut App) {

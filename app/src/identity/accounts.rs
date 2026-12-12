@@ -1,0 +1,1181 @@
+//! Accounts: the vault's test accounts, their passwords, OTP seeds and recovery codes.
+
+use gpui::{
+    component::{
+        ActiveTheme, Disableable, IconName,
+        button::ButtonVariants,
+        checkbox::Checkbox,
+        h_flex, h_resizable,
+        input::{EditorState, InputEvent, InputState},
+        resizable_panel,
+        table::{TableEvent, TableState},
+        v_flex,
+    },
+    prelude::*,
+    *,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::super::{
+    field, fill,
+    grid::{self, Grid, GridRow},
+    shared::{self, Debounce, Items, ToolEvent},
+    theme::{TITLE, Typeset},
+    widgets,
+};
+use super::{confirm_box, csv, editor_box, group, side, when};
+
+/// An `account.ls` item.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct AccountRow {
+    name: String,
+    target: String,
+    user: String,
+    email: String,
+    role: String,
+    tenant: String,
+    mailbox: String,
+    profile: String,
+    persona: String,
+}
+
+/// An `account.get` reply (secrets masked).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct Account {
+    name: String,
+    target: String,
+    username: String,
+    email: String,
+    display_name: String,
+    role: String,
+    tenant: String,
+    status: String,
+    mailbox: String,
+    browser_profile: String,
+    persona: String,
+    source: String,
+    notes: String,
+    tags: Vec<String>,
+    created: Value,
+    updated: Value,
+    secrets: Vec<SecretRef>,
+    otp: Option<Otp>,
+    passkeys: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct SecretRef {
+    kind: String,
+    label: String,
+    value: String,
+    /// Recovery codes only.
+    used: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct Otp {
+    kind: String,
+    algorithm: String,
+    digits: i64,
+    period: i64,
+    counter: i64,
+    issuer: String,
+}
+
+impl Account {
+    fn has_password(&self) -> bool {
+        self.secrets.iter().any(|s| s.label == "password")
+    }
+
+    fn has_recovery_code(&self) -> bool {
+        self.secrets
+            .iter()
+            .any(|s| s.kind == "recovery_code" && s.used != Some(true))
+    }
+}
+
+/// The side panel's form.
+enum Form {
+    New {
+        generate: bool,
+        mailbox: bool,
+    },
+    /// Editing the named account.
+    Edit(String),
+}
+
+/// The New account form's values.
+struct NewAccount<'form> {
+    name: &'form str,
+    target: &'form str,
+    user: &'form str,
+    email: &'form str,
+    role: &'form str,
+    tenant: &'form str,
+    password: &'form str,
+    /// The length of a generated password; `None` sends `password`.
+    generate: Option<u32>,
+    mailbox: bool,
+    notes: &'form str,
+}
+
+/// The `account.new` arguments; empty values are left out.
+fn new_args(a: &NewAccount<'_>) -> Value {
+    let mut args = json!({"name": a.name});
+    for (k, v) in [
+        ("target", a.target),
+        ("user", a.user),
+        ("email", a.email),
+        ("role", a.role),
+        ("tenant", a.tenant),
+        ("notes", a.notes),
+    ] {
+        let v = v.trim();
+        if !v.is_empty() {
+            args[k] = json!(v);
+        }
+    }
+    match a.generate {
+        Some(n) => args["gen_password"] = json!(n),
+        None if !a.password.is_empty() => args["password"] = json!(a.password),
+        None => (),
+    }
+    if a.mailbox {
+        args["mailbox"] = json!("new");
+    }
+    args
+}
+
+/// Whether `name` is a valid account name (letters, digits, - _ . @, as the vault checks).
+fn valid_account(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+/// Recovery codes typed whitespace- or comma-separated.
+fn codes(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(in crate::desktop) struct AccountsPanel {
+    accounts: Vec<AccountRow>,
+    table: Entity<TableState<Grid>>,
+    /// The selected account's name.
+    selected: Option<String>,
+    detail: Option<Account>,
+    list_task: Option<Task<()>>,
+    detail_task: Option<Task<()>>,
+    action_task: Option<Task<()>>,
+    error: Option<String>,
+    list_error: Option<String>,
+    confirm_delete: Option<String>,
+    form: Option<Form>,
+    f_name: Entity<InputState>,
+    f_target: Entity<InputState>,
+    f_user: Entity<InputState>,
+    f_email: Entity<InputState>,
+    f_display: Entity<InputState>,
+    f_role: Entity<InputState>,
+    f_tenant: Entity<InputState>,
+    f_status: Entity<InputState>,
+    f_tags: Entity<InputState>,
+    f_password: Entity<InputState>,
+    f_length: Entity<InputState>,
+    f_notes: Entity<EditorState>,
+    otp: Entity<InputState>,
+    recovery: Entity<InputState>,
+    debounce: Debounce,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<ToolEvent> for AccountsPanel {}
+
+impl AccountsPanel {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let table = grid::state(
+            Grid::new(&[
+                ("Name", 140.),
+                ("Target", 160.),
+                ("User", 140.),
+                ("Email", 200.),
+                ("Role", 90.),
+                ("Tenant", 90.),
+                ("Persona", 110.),
+                ("Profile", 110.),
+                ("Mailbox", 90.),
+            ]),
+            window,
+            cx,
+        );
+        let otp = field("otpauth://… URI or base32 secret", window, cx);
+        let recovery = field("Codes, separated by spaces or commas", window, cx);
+        let subscriptions = vec![
+            cx.subscribe_in(&table, window, |view, table, e: &TableEvent, window, cx| {
+                if let TableEvent::SelectRow(ix) = e
+                    && let Some(key) = table.read(cx).delegate().key(*ix)
+                    && let Some(a) = view.accounts.get(key)
+                    && view.selected.as_ref() != Some(&a.name)
+                {
+                    view.selected = Some(a.name.clone());
+                    view.detail = None;
+                    view.form = None;
+                    view.confirm_delete = None;
+                    view.load_detail(window, cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&otp, window, |view, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    view.add_otp(window, cx);
+                }
+            }),
+            cx.subscribe_in(&recovery, window, |view, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    view.add_recovery(window, cx);
+                }
+            }),
+        ];
+        Self {
+            accounts: Vec::new(),
+            table,
+            selected: None,
+            detail: None,
+            list_task: None,
+            detail_task: None,
+            action_task: None,
+            error: None,
+            list_error: None,
+            confirm_delete: None,
+            form: None,
+            f_name: field("Account name", window, cx),
+            f_target: field("https://t.com", window, cx),
+            f_user: field("Username", window, cx),
+            f_email: field("Email", window, cx),
+            f_display: field("Display name", window, cx),
+            f_role: field("admin, user, …", window, cx),
+            f_tenant: field("Tenant", window, cx),
+            f_status: field("active, locked, …", window, cx),
+            f_tags: field("tag1, tag2", window, cx),
+            f_password: field("Password", window, cx),
+            f_length: field("24", window, cx),
+            f_notes: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .soft_wrap(true)
+                    .placeholder("Notes")
+            }),
+            otp,
+            recovery,
+            debounce: Debounce::default(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh(window, cx);
+    }
+
+    pub(super) fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.debounce
+            .schedule(window, cx, 300, |view: &mut Self, window, cx| {
+                view.refresh(window, cx)
+            });
+    }
+
+    pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.accounts.clear();
+        self.selected = None;
+        self.detail = None;
+        self.list_task = None;
+        self.detail_task = None;
+        self.action_task = None;
+        self.error = None;
+        self.list_error = None;
+        self.confirm_delete = None;
+        self.form = None;
+        self.debounce.cancel();
+        for f in self.inputs() {
+            fill(&f, "", window, cx);
+        }
+        self.f_notes.update(cx, |s, cx| s.set_value("", window, cx));
+        self.rebuild_table(cx);
+    }
+
+    fn inputs(&self) -> [Entity<InputState>; 13] {
+        [
+            self.f_name.clone(),
+            self.f_target.clone(),
+            self.f_user.clone(),
+            self.f_email.clone(),
+            self.f_display.clone(),
+            self.f_role.clone(),
+            self.f_tenant.clone(),
+            self.f_status.clone(),
+            self.f_tags.clone(),
+            self.f_password.clone(),
+            self.f_length.clone(),
+            self.otp.clone(),
+            self.recovery.clone(),
+        ]
+    }
+
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "account.ls",
+            json!({}),
+            |view: &mut Self, result: Result<Items<AccountRow>, String>, window, cx| {
+                view.list_task = None;
+                match result {
+                    Ok(list) => {
+                        view.list_error = None;
+                        view.accounts = list.items;
+                        view.rebuild_table(cx);
+                        view.load_detail(window, cx);
+                    }
+                    Err(e) => view.list_error = Some(e),
+                }
+            },
+        ));
+    }
+
+    fn rebuild_table(&mut self, cx: &mut Context<Self>) {
+        let rows: Vec<GridRow> = self
+            .accounts
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                GridRow::new(
+                    i,
+                    [
+                        &a.name, &a.target, &a.user, &a.email, &a.role, &a.tenant, &a.persona,
+                        &a.profile, &a.mailbox,
+                    ]
+                    .map(Clone::clone),
+                )
+            })
+            .collect();
+        let key = self
+            .selected
+            .as_ref()
+            .and_then(|n| self.accounts.iter().position(|a| &a.name == n))
+            .or_else(|| (!self.accounts.is_empty()).then_some(0));
+        // Set before the table selects, so its SelectRow event is a no-op.
+        self.selected = key.map(|k| self.accounts[k].name.clone());
+        if self.detail.as_ref().map(|d| &d.name) != self.selected.as_ref() {
+            self.detail = None;
+        }
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(rows);
+            match key.and_then(|key| t.delegate().index_of(key)) {
+                Some(ix) => t.set_selected_row(ix, cx),
+                None => cx.notify(),
+            }
+        });
+        cx.notify();
+    }
+
+    fn load_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.selected.clone() else {
+            self.detail = None;
+            return;
+        };
+        self.detail_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "account.get",
+            json!({"name": name}),
+            move |view: &mut Self, result: Result<Account, String>, _, _| {
+                view.detail_task = None;
+                if view.selected.as_ref() != Some(&name) {
+                    return;
+                }
+                match result {
+                    Ok(a) => view.detail = Some(a),
+                    Err(e) => view.error = Some(e),
+                }
+            },
+        ));
+    }
+
+    /// Runs `f` in the read-write session; `ok` runs on success, then the list and the
+    /// detail reload.
+    fn action(
+        &mut self,
+        f: &'static str,
+        args: Value,
+        ok: impl FnOnce(&mut Self, Value, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        self.action_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            f,
+            args,
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.action_task = None;
+                match result {
+                    Ok(v) => {
+                        ok(view, v, window, cx);
+                        view.refresh(window, cx);
+                    }
+                    Err(e) => {
+                        view.error = Some(e.clone());
+                        cx.emit(ToolEvent::Error(e));
+                    }
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Runs `f` and copies what `pick` takes from the reply: the copied text and the Event
+    /// log line. The value never shows in the window.
+    fn copy(
+        &mut self,
+        f: &'static str,
+        args: Value,
+        pick: impl FnOnce(&Value) -> Option<(String, String)> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.action(
+            f,
+            args,
+            move |view, reply, _, cx| match pick(&reply) {
+                Some((text, info)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    cx.emit(ToolEvent::Info(info));
+                }
+                None => view.error = Some(format!("{f} returned no value.")),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.error = Some(message.into());
+        cx.notify();
+    }
+
+    fn copy_password(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy(
+            "account.reveal",
+            json!({"name": name, "field": "password"}),
+            move |r| {
+                let value = r["value"].as_str()?.to_owned();
+                Some((value, format!("Copied the password of {name}")))
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn copy_otp(
+        &mut self,
+        name: String,
+        kind: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hotp = kind == "hotp";
+        self.copy(
+            if hotp { "account.hotp" } else { "account.totp" },
+            json!({"name": name}),
+            move |r| {
+                let code = r["code"].as_str()?.to_owned();
+                let mut info = format!("Copied the {} code of {name}", kind.to_uppercase());
+                if !hotp {
+                    info.push_str(&format!(" (valid {}s)", r["valid_for"]));
+                }
+                Some((code, info))
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn copy_recovery(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy(
+            "account.recovery_next",
+            json!({"name": name, "reveal": true}),
+            move |r| {
+                let code = r.as_str()?.to_owned();
+                Some((code, format!("Copied a recovery code of {name}")))
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn delete(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
+        self.action(
+            "account.rm",
+            json!({"name": name}),
+            move |_, _, _, cx| cx.emit(ToolEvent::Info(format!("Deleted account {name}"))),
+            window,
+            cx,
+        );
+    }
+
+    fn add_otp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.selected.clone() else {
+            return;
+        };
+        if self.action_task.is_some() {
+            return;
+        }
+        let text = self.otp.read(cx).value().trim().to_owned();
+        if text.is_empty() {
+            return self.fail("Paste an otpauth:// URI or a base32 secret.", cx);
+        }
+        let args = if text.starts_with("otpauth://") {
+            json!({"name": name, "uri": text})
+        } else {
+            json!({"name": name, "secret": text})
+        };
+        self.action(
+            "account.otp_add",
+            args,
+            move |view, _, window, cx| {
+                fill(&view.otp, "", window, cx);
+                cx.emit(ToolEvent::Info(format!("Added OTP to {name}")));
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn add_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.selected.clone() else {
+            return;
+        };
+        if self.action_task.is_some() {
+            return;
+        }
+        let codes = codes(&self.recovery.read(cx).value());
+        if codes.is_empty() {
+            return self.fail("Enter recovery codes, separated by spaces or commas.", cx);
+        }
+        self.action(
+            "account.recovery_add",
+            json!({"name": name, "codes": codes}),
+            move |view, reply, window, cx| {
+                fill(&view.recovery, "", window, cx);
+                cx.emit(ToolEvent::Info(format!(
+                    "Added {} recovery codes to {name}",
+                    reply["added"]
+                )));
+            },
+            window,
+            cx,
+        );
+    }
+
+    // MARK: Forms
+
+    fn new_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = Some(Form::New {
+            generate: true,
+            mailbox: false,
+        });
+        self.confirm_delete = None;
+        for f in self.inputs() {
+            fill(&f, "", window, cx);
+        }
+        fill(&self.f_length, "24", window, cx);
+        self.f_notes.update(cx, |s, cx| s.set_value("", window, cx));
+        self.f_name.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.detail.clone() else { return };
+        self.confirm_delete = None;
+        let values = [
+            (&self.f_target, a.target),
+            (&self.f_user, a.username),
+            (&self.f_email, a.email),
+            (&self.f_display, a.display_name),
+            (&self.f_role, a.role),
+            (&self.f_tenant, a.tenant),
+            (&self.f_status, a.status),
+            (&self.f_tags, a.tags.join(", ")),
+            (&self.f_password, String::new()),
+        ];
+        for (f, v) in values {
+            fill(f, v, window, cx);
+        }
+        self.f_notes
+            .update(cx, |s, cx| s.set_value(a.notes, window, cx));
+        self.form = Some(Form::Edit(a.name));
+        cx.notify();
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.action_task.is_some() {
+            return;
+        }
+        match &self.form {
+            Some(Form::New { generate, mailbox }) => {
+                let (generate, mailbox) = (*generate, *mailbox);
+                self.create(generate, mailbox, window, cx);
+            }
+            Some(Form::Edit(name)) => {
+                let name = name.clone();
+                self.save(name, window, cx);
+            }
+            None => (),
+        }
+    }
+
+    fn create(
+        &mut self,
+        generate: bool,
+        mailbox: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = |f: &Entity<InputState>| f.read(cx).value().to_string();
+        let name = value(&self.f_name).trim().to_owned();
+        if !valid_account(&name) {
+            return self.fail("Account names use letters, digits, - _ . @.", cx);
+        }
+        if self.accounts.iter().any(|a| a.name == name) {
+            return self.fail(format!("An account named {name} exists."), cx);
+        }
+        let length = if generate {
+            match value(&self.f_length).trim().parse::<u32>() {
+                Ok(n) if (8..=128).contains(&n) => Some(n),
+                _ => return self.fail("Password length is a number from 8 to 128.", cx),
+            }
+        } else {
+            None
+        };
+        let (target, user, email, role, tenant, password) = (
+            value(&self.f_target),
+            value(&self.f_user),
+            value(&self.f_email),
+            value(&self.f_role),
+            value(&self.f_tenant),
+            value(&self.f_password),
+        );
+        let notes = self.f_notes.read(cx).value().to_string();
+        let args = new_args(&NewAccount {
+            name: &name,
+            target: &target,
+            user: &user,
+            email: &email,
+            role: &role,
+            tenant: &tenant,
+            password: &password,
+            generate: length,
+            mailbox,
+            notes: &notes,
+        });
+        self.action(
+            "account.new",
+            args,
+            move |view, _, _, cx| {
+                view.form = None;
+                view.selected = Some(name.clone());
+                cx.emit(ToolEvent::Info(format!("Created account {name}")));
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Sends every field, so a cleared field is cleared; an empty password keeps the old one.
+    fn save(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let value = |f: &Entity<InputState>| f.read(cx).value().trim().to_owned();
+        let mut args = json!({
+            "name": name,
+            "target": value(&self.f_target),
+            "user": value(&self.f_user),
+            "email": value(&self.f_email),
+            "display_name": value(&self.f_display),
+            "role": value(&self.f_role),
+            "tenant": value(&self.f_tenant),
+            "status": value(&self.f_status),
+            "tags": csv(&value(&self.f_tags)),
+            "notes": self.f_notes.read(cx).value().trim(),
+        });
+        let password = self.f_password.read(cx).value().to_string();
+        if !password.is_empty() {
+            args["password"] = json!(password);
+        }
+        self.action(
+            "account.set",
+            args,
+            move |view, _, _, cx| {
+                view.form = None;
+                cx.emit(ToolEvent::Info(format!("Saved account {name}")));
+            },
+            window,
+            cx,
+        );
+    }
+
+    // MARK: Rendering
+
+    fn toolbar(&self, cx: &Context<Self>) -> Div {
+        let summary = match self.accounts.len() {
+            1 => "1 account".to_owned(),
+            n => format!("{n} accounts"),
+        };
+        widgets::toolbar(cx)
+            .child(
+                widgets::button("account-new", "New account…", cx)
+                    .primary()
+                    .icon(IconName::Plus)
+                    .disabled(self.form.is_some())
+                    .on_click(cx.listener(|view, _, window, cx| view.new_account(window, cx))),
+            )
+            .child(
+                widgets::button("account-refresh", "Refresh", cx)
+                    .ghost()
+                    .icon(IconName::RefreshCw)
+                    .disabled(self.list_task.is_some())
+                    .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
+            )
+            .child(div().flex_1())
+            .child(widgets::label(summary, cx))
+    }
+
+    fn detail(&self, a: &Account, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let busy = self.action_task.is_some();
+        let otp = a.otp.as_ref().map_or_else(
+            || "—".to_owned(),
+            |o| {
+                let mut s = format!(
+                    "{} · {} · {} digits",
+                    o.kind.to_uppercase(),
+                    o.algorithm,
+                    o.digits
+                );
+                if o.kind == "hotp" {
+                    s.push_str(&format!(" · counter {}", o.counter));
+                } else {
+                    s.push_str(&format!(" · {}s", o.period));
+                }
+                if !o.issuer.is_empty() {
+                    s.push_str(&format!(" · {}", o.issuer));
+                }
+                s
+            },
+        );
+        let props = v_flex()
+            .gap_1()
+            .child(widgets::prop("Name", a.name.clone(), cx))
+            .child(widgets::prop("Target", a.target.clone(), cx))
+            .child(widgets::prop("Username", a.username.clone(), cx))
+            .child(widgets::prop("Email", a.email.clone(), cx))
+            .child(widgets::prop("Display name", a.display_name.clone(), cx))
+            .child(widgets::prop("Role", a.role.clone(), cx))
+            .child(widgets::prop("Tenant", a.tenant.clone(), cx))
+            .child(widgets::prop("Status", a.status.clone(), cx))
+            .child(widgets::prop("Persona", a.persona.clone(), cx))
+            .child(widgets::prop(
+                "Browser profile",
+                a.browser_profile.clone(),
+                cx,
+            ))
+            .child(widgets::prop("Mailbox", a.mailbox.clone(), cx))
+            .child(widgets::prop("Source", a.source.clone(), cx))
+            .child(widgets::prop("Tags", a.tags.join(", "), cx))
+            .child(widgets::prop("Notes", a.notes.clone(), cx))
+            .child(widgets::prop("Created", when(&a.created), cx))
+            .child(widgets::prop("Updated", when(&a.updated), cx))
+            .child(widgets::prop("OTP", otp, cx))
+            .child(widgets::prop(
+                "Passkeys",
+                format!("{} passkeys", a.passkeys.len()),
+                cx,
+            ));
+        let secrets = v_flex()
+            .gap_1()
+            .child(widgets::prop_label("Secrets", cx))
+            .when(a.secrets.is_empty(), |el| {
+                el.child(div().text_color(t.muted_foreground).child("—"))
+            })
+            .children(a.secrets.iter().map(|s| {
+                let mut line = format!("{} · {} · {}", s.kind, s.label, s.value);
+                if s.used == Some(true) {
+                    line.push_str(" · used");
+                }
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(t.mono_font_family.clone())
+                    .child(line)
+            }));
+        let name = a.name.clone();
+        let (pw, otp_name, rc, rm) = (name.clone(), name.clone(), name.clone(), name.clone());
+        let actions = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                widgets::button("account-copy-password", "Copy password", cx)
+                    .icon(IconName::Copy)
+                    .disabled(busy || !a.has_password())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.copy_password(pw.clone(), window, cx)
+                    })),
+            )
+            .when_some(a.otp.as_ref(), |el, o| {
+                let kind = o.kind.clone();
+                el.child(
+                    widgets::button("account-copy-otp", "Copy OTP code", cx)
+                        .icon(IconName::Copy)
+                        .disabled(busy)
+                        .when(kind == "hotp", |b| b.tooltip("Advances the counter"))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.copy_otp(otp_name.clone(), kind.clone(), window, cx)
+                        })),
+                )
+            })
+            .child(
+                widgets::button("account-copy-recovery", "Copy next recovery code", cx)
+                    .icon(IconName::Copy)
+                    .disabled(busy || !a.has_recovery_code())
+                    .tooltip("Marks the code used")
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.copy_recovery(rc.clone(), window, cx)
+                    })),
+            )
+            .child(
+                widgets::button("account-edit", "Edit…", cx)
+                    .icon(IconName::Settings2)
+                    .disabled(busy)
+                    .on_click(cx.listener(|view, _, window, cx| view.edit(window, cx))),
+            )
+            .child(
+                widgets::button("account-delete", "Delete…", cx)
+                    .danger()
+                    .icon(IconName::Delete)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.confirm_delete = Some(rm.clone());
+                        cx.notify();
+                    })),
+            );
+        let confirm = (self.confirm_delete.as_ref() == Some(&a.name)).then(|| {
+            let rm = name.clone();
+            confirm_box(
+                format!("Delete account \u{201c}{}\u{201d}?", a.name),
+                "Its password, secrets, OTP seeds and passkeys are deleted too.",
+                widgets::button("account-delete-cancel", "Cancel", cx).on_click(cx.listener(
+                    |view, _, _, cx| {
+                        view.confirm_delete = None;
+                        cx.notify();
+                    },
+                )),
+                widgets::button("account-delete-confirm", "Delete", cx)
+                    .danger()
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(move |view, _, window, cx| view.delete(rm.clone(), window, cx)),
+                    ),
+                cx,
+            )
+        });
+        let row =
+            |label: &'static str,
+             input: &Entity<InputState>,
+             id: &'static str,
+             on: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                group(
+                    label,
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(widgets::input(input, label, cx)),
+                        )
+                        .child(widgets::button(id, "Add", cx).disabled(busy).on_click(
+                            cx.listener(move |view, _, window, cx| on(view, window, cx)),
+                        )),
+                    cx,
+                )
+            };
+        v_flex()
+            .gap_4()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .typeset(TITLE)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(a.name.clone()),
+            )
+            .child(props)
+            .child(secrets)
+            .child(actions)
+            .children(confirm)
+            .child(row("Add OTP", &self.otp, "account-otp-add", Self::add_otp))
+            .child(row(
+                "Add recovery codes",
+                &self.recovery,
+                "account-recovery-add",
+                Self::add_recovery,
+            ))
+    }
+
+    fn form(&self, form: &Form, cx: &Context<Self>) -> Div {
+        let busy = self.action_task.is_some();
+        let input = |label: &'static str, state: &Entity<InputState>| {
+            group(label, widgets::input(state, label, cx), cx)
+        };
+        let (title, submit) = match form {
+            Form::New { .. } => (
+                "New account".to_owned(),
+                if busy { "Creating…" } else { "Create" },
+            ),
+            Form::Edit(name) => (
+                format!("Edit {name}"),
+                if busy { "Saving…" } else { "Save" },
+            ),
+        };
+        let mut body = v_flex().gap_4().child(widgets::heading(title, cx));
+        match form {
+            Form::New { generate, mailbox } => {
+                body = body
+                    .child(input("Name", &self.f_name))
+                    .child(input("Target", &self.f_target))
+                    .child(input("Username", &self.f_user))
+                    .child(input("Email", &self.f_email))
+                    .child(input("Role", &self.f_role))
+                    .child(input("Tenant", &self.f_tenant))
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                Checkbox::new("account-generate")
+                                    .label("Generate password")
+                                    .checked(*generate)
+                                    .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                        if let Some(Form::New { generate, .. }) = &mut view.form {
+                                            *generate = *on;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(*generate, |el| {
+                                el.child(widgets::label("Length", cx)).child(
+                                    div().w(px(64.)).child(widgets::input(
+                                        &self.f_length,
+                                        "Length",
+                                        cx,
+                                    )),
+                                )
+                            }),
+                    )
+                    .when(!*generate, |el| {
+                        el.child(input("Password", &self.f_password))
+                    })
+                    .child(
+                        Checkbox::new("account-mailbox")
+                            .label("Create mailbox")
+                            .checked(*mailbox)
+                            .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                if let Some(Form::New { mailbox, .. }) = &mut view.form {
+                                    *mailbox = *on;
+                                }
+                                cx.notify();
+                            })),
+                    );
+            }
+            Form::Edit(_) => {
+                body = body
+                    .child(input("Target", &self.f_target))
+                    .child(input("Username", &self.f_user))
+                    .child(input("Email", &self.f_email))
+                    .child(input("Display name", &self.f_display))
+                    .child(input("Role", &self.f_role))
+                    .child(input("Tenant", &self.f_tenant))
+                    .child(input("Status", &self.f_status))
+                    .child(input("Tags", &self.f_tags))
+                    .child(group(
+                        "Password",
+                        widgets::input(&self.f_password, "Password", cx),
+                        cx,
+                    ))
+                    .child(widgets::label(
+                        "An empty password keeps the stored one.",
+                        cx,
+                    ));
+            }
+        }
+        body.child(group(
+            "Notes",
+            editor_box(&self.f_notes, "Notes", 80., false, cx),
+            cx,
+        ))
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    widgets::button("account-submit", submit, cx)
+                        .primary()
+                        .loading(busy)
+                        .disabled(busy)
+                        .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx))),
+                )
+                .child(
+                    widgets::button("account-cancel", "Cancel", cx)
+                        .disabled(busy)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.form = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+}
+
+impl Render for AccountsPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let detail = self
+            .detail
+            .as_ref()
+            .filter(|d| self.selected.as_ref() == Some(&d.name));
+        let side_content = match (&self.form, detail) {
+            (Some(form), _) => self.form(form, cx),
+            (None, Some(a)) => self.detail(a, cx),
+            (None, None) => {
+                div()
+                    .text_color(t.muted_foreground)
+                    .child(if self.selected.is_some() {
+                        "Loading…"
+                    } else {
+                        "Select an account."
+                    })
+            }
+        };
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(self.toolbar(cx))
+            .when_some(self.list_error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger))
+            })
+            .when_some(self.error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("accounts-split")
+                        .child(resizable_panel().child(if self.accounts.is_empty() {
+                            widgets::empty(
+                                "No accounts",
+                                "Create a test account with New account…; its password, OTP seed and recovery codes stay in the project's vault.",
+                                cx,
+                            )
+                            .into_any_element()
+                        } else {
+                            grid::table(&self.table, cx)
+                                .accessibility_label("Accounts")
+                                .into_any_element()
+                        }))
+                        .child(
+                            resizable_panel()
+                                .size(px(380.))
+                                .size_range(px(300.)..px(600.))
+                                .child(side("accounts-side", side_content, cx)),
+                        ),
+                ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
+    use std::prelude::v1::test;
+
+    fn form<'form>(
+        password: &'form str,
+        generate: Option<u32>,
+        mailbox: bool,
+    ) -> NewAccount<'form> {
+        NewAccount {
+            name: "alice",
+            target: "t.com",
+            user: "",
+            email: " ",
+            role: "admin",
+            tenant: "",
+            password,
+            generate,
+            mailbox,
+            notes: "",
+        }
+    }
+
+    #[test]
+    fn new_args_leave_out_empty_fields() {
+        assert_eq!(
+            new_args(&form("secret", Some(24), false)),
+            json!({"name": "alice", "target": "t.com", "role": "admin", "gen_password": 24})
+        );
+        assert_eq!(
+            new_args(&form("secret", None, true)),
+            json!({"name": "alice", "target": "t.com", "role": "admin", "password": "secret", "mailbox": "new"})
+        );
+        assert_eq!(
+            new_args(&form("", None, false)),
+            json!({"name": "alice", "target": "t.com", "role": "admin"})
+        );
+    }
+
+    #[test]
+    fn account_names_follow_the_vault_rule() {
+        assert!(valid_account("alice@t.com"));
+        assert!(!valid_account(""));
+        assert!(!valid_account("a b"));
+    }
+
+    #[test]
+    fn recovery_codes_split_on_spaces_and_commas() {
+        assert_eq!(codes("a1 b2,c3\n, d4"), ["a1", "b2", "c3", "d4"]);
+    }
+
+    #[test]
+    fn accounts_deserialize_from_account_get() {
+        let a: Account = serde_json::from_value(json!({
+            "name": "alice", "target": "t.com", "username": "", "email": "a@t.com",
+            "display_name": "", "role": "admin", "tenant": "", "status": "", "mailbox": "",
+            "browser_profile": "", "persona": "", "source": "user", "notes": "", "tags": ["x"],
+            "created": 1_700_000_000, "updated": 1_700_000_000, "handle": "kage://acct/alice",
+            "secrets": [{"kind": "password", "label": "password", "value": "‹password len=24›"},
+                        {"kind": "recovery_code", "label": "rc1", "value": "‹…›", "used": false}],
+            "otp": {"kind": "totp", "algorithm": "SHA1", "digits": 6, "period": 30, "counter": 0, "issuer": ""},
+            "passkeys": []
+        }))
+        .unwrap();
+        assert!(a.has_password());
+        assert!(a.has_recovery_code());
+        assert_eq!(a.otp.map(|o| o.digits), Some(6));
+    }
+}

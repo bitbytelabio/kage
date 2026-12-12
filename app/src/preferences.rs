@@ -32,6 +32,7 @@ pub(super) enum Tool {
     Target,
     Proxy,
     Browser,
+    Identity,
     Intruder,
     Repeater,
     Collaborator,
@@ -44,11 +45,12 @@ pub(super) enum Tool {
 }
 
 impl Tool {
-    pub(super) const ALL: [Tool; 13] = [
+    pub(super) const ALL: [Tool; 14] = [
         Tool::Dashboard,
         Tool::Target,
         Tool::Proxy,
         Tool::Browser,
+        Tool::Identity,
         Tool::Intruder,
         Tool::Repeater,
         Tool::Collaborator,
@@ -66,6 +68,7 @@ impl Tool {
             Tool::Target => "Target",
             Tool::Proxy => "Proxy",
             Tool::Browser => "Browser",
+            Tool::Identity => "Identity",
             Tool::Intruder => "Intruder",
             Tool::Repeater => "Repeater",
             Tool::Collaborator => "Collaborator",

@@ -199,6 +199,8 @@ pub(super) struct JobRow {
     pub label: String,
     pub error: String,
     pub x: String,
+    /// Kind-specific data (authz: identity, owner, similarity, verdict).
+    pub extra: Value,
 }
 
 impl JobRow {

@@ -1,0 +1,646 @@
+//! Login recorder: records a login in a browser profile and saves it as a persona's login.
+
+use gpui::{
+    component::{
+        ActiveTheme, Disableable, IconName,
+        button::ButtonVariants,
+        checkbox::Checkbox,
+        h_flex,
+        input::{EditorState, InputState},
+        table::TableState,
+        v_flex,
+    },
+    prelude::*,
+    *,
+};
+use serde_json::{Value, json};
+
+use super::super::{
+    field, fill,
+    grid::{self, Grid, GridRow},
+    shared::{self, Debounce, ToolEvent},
+    widgets,
+};
+use super::{editor_box, group, names, valid_key};
+
+/// How often a recording's steps are read.
+const POLL_MS: u64 = 1000;
+
+/// The #, Action, Target and Value cells of recorded step `i`.
+fn step_cells(i: usize, step: &Value) -> [String; 4] {
+    let target = ["selector", "url", "contains", "key"]
+        .iter()
+        .filter_map(|k| step[*k].as_str())
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let value = ["value", "checked", "ms", "timeout_ms"]
+        .iter()
+        .map(|k| &step[*k])
+        .find(|v| !v.is_null())
+        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+        .unwrap_or_default();
+    [
+        (i + 1).to_string(),
+        step["action"].as_str().unwrap_or_default().to_owned(),
+        target.to_owned(),
+        value,
+    ]
+}
+
+pub(in crate::desktop) struct RecorderPanel {
+    profiles: Vec<String>,
+    accounts: Vec<String>,
+    profile_ix: usize,
+    /// 0 = no account, else the index into `accounts` plus one.
+    account_ix: usize,
+    url: Entity<InputState>,
+    persona: Entity<InputState>,
+    success_url: Entity<InputState>,
+    success_selector: Entity<InputState>,
+    headed: bool,
+    /// The profile recording a login.
+    recording: Option<String>,
+    steps: Vec<Value>,
+    table: Entity<TableState<Grid>>,
+    /// The last recording, when it was stopped without a persona.
+    result: Entity<EditorState>,
+    unsaved: bool,
+    list_task: Option<Task<()>>,
+    action_task: Option<Task<()>>,
+    show_task: Option<Task<()>>,
+    error: Option<String>,
+    list_error: Option<String>,
+    poll: Debounce,
+    debounce: Debounce,
+}
+
+impl EventEmitter<ToolEvent> for RecorderPanel {}
+
+impl RecorderPanel {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            profiles: Vec::new(),
+            accounts: Vec::new(),
+            profile_ix: 0,
+            account_ix: 0,
+            url: field("https://example.com/login", window, cx),
+            persona: field("Persona name (optional)", window, cx),
+            success_url: field("Default: the final page's path", window, cx),
+            success_selector: field("Optional", window, cx),
+            headed: true,
+            recording: None,
+            steps: Vec::new(),
+            table: grid::state(
+                Grid::new(&[
+                    ("#", 50.),
+                    ("Action", 110.),
+                    ("Target", 320.),
+                    ("Value", 260.),
+                ]),
+                window,
+                cx,
+            ),
+            result: cx.new(|cx| EditorState::new(window, cx).line_number(true)),
+            unsaved: false,
+            list_task: None,
+            action_task: None,
+            show_task: None,
+            error: None,
+            list_error: None,
+            poll: Debounce::default(),
+            debounce: Debounce::default(),
+        }
+    }
+
+    pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_lists(window, cx);
+    }
+
+    /// Browser profiles or accounts may have changed, or a recording ended.
+    pub(super) fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.debounce
+            .schedule(window, cx, 300, |view: &mut Self, window, cx| {
+                view.load_lists(window, cx)
+            });
+    }
+
+    /// Forgets the project's state. A recording keeps running in the daemon: its session may
+    /// not be this one.
+    pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.profiles.clear();
+        self.accounts.clear();
+        self.profile_ix = 0;
+        self.account_ix = 0;
+        self.recording = None;
+        self.steps.clear();
+        self.unsaved = false;
+        self.list_task = None;
+        self.action_task = None;
+        self.show_task = None;
+        self.error = None;
+        self.list_error = None;
+        self.poll.cancel();
+        self.debounce.cancel();
+        for f in [
+            &self.url,
+            &self.persona,
+            &self.success_url,
+            &self.success_selector,
+        ] {
+            fill(f, "", window, cx);
+        }
+        self.result.update(cx, |s, cx| s.set_value("", window, cx));
+        self.rebuild_table(cx);
+    }
+
+    fn load_lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_task = Some(shared::spawn(
+            window,
+            cx,
+            |mut api| async move {
+                Ok((
+                    names(&mut api, "browser.ls", "name").await?,
+                    names(&mut api, "account.ls", "name").await?,
+                ))
+            },
+            |view: &mut Self, result: Result<(Vec<String>, Vec<String>), String>, _, cx| {
+                view.list_task = None;
+                match result {
+                    Ok((profiles, accounts)) => {
+                        view.list_error = None;
+                        // Keep the picked profile and account when they still exist.
+                        let profile = view.profiles.get(view.profile_ix).cloned();
+                        let account = view
+                            .account_ix
+                            .checked_sub(1)
+                            .and_then(|i| view.accounts.get(i))
+                            .cloned();
+                        view.profile_ix = profile
+                            .and_then(|p| profiles.iter().position(|x| *x == p))
+                            .unwrap_or(0);
+                        view.account_ix = account
+                            .and_then(|a| accounts.iter().position(|x| *x == a))
+                            .map_or(0, |i| i + 1);
+                        view.profiles = profiles;
+                        view.accounts = accounts;
+                    }
+                    Err(e) => view.list_error = Some(e),
+                }
+                cx.notify();
+            },
+        ));
+    }
+
+    fn rebuild_table(&mut self, cx: &mut Context<Self>) {
+        let rows: Vec<GridRow> = self
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| GridRow::new(i, step_cells(i, s)))
+            .collect();
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(rows);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.error = Some(message.into());
+        cx.notify();
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.action_task.is_some() || self.recording.is_some() {
+            return;
+        }
+        let Some(name) = self.profiles.get(self.profile_ix).cloned() else {
+            return self.fail("Create a browser profile in Browser first.", cx);
+        };
+        let url = self.url.read(cx).value().trim().to_owned();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return self.fail("Enter the login page as an http(s) URL.", cx);
+        }
+        let mut args = json!({"name": name, "url": url, "headed": self.headed});
+        if let Some(account) = self
+            .account_ix
+            .checked_sub(1)
+            .and_then(|i| self.accounts.get(i))
+        {
+            args["account"] = json!(account);
+        }
+        self.error = None;
+        self.action_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "browser.record_start",
+            args,
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.action_task = None;
+                match result {
+                    Ok(_) => {
+                        view.recording = Some(name.clone());
+                        view.steps.clear();
+                        view.unsaved = false;
+                        view.rebuild_table(cx);
+                        cx.emit(ToolEvent::Info(format!("Recording login in {name}")));
+                        view.poll.schedule(window, cx, POLL_MS, Self::show);
+                    }
+                    Err(e) => {
+                        view.error = Some(e.clone());
+                        cx.emit(ToolEvent::Error(e));
+                    }
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Reads the recording's steps, then polls again while it runs.
+    fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.recording.clone() else {
+            return;
+        };
+        self.show_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "browser.record_show",
+            json!({"name": name}),
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.show_task = None;
+                if view.recording.as_ref() != Some(&name) {
+                    return;
+                }
+                match result {
+                    Ok(v) => {
+                        view.steps = v["steps"].as_array().cloned().unwrap_or_default();
+                        view.rebuild_table(cx);
+                    }
+                    Err(e) if e.contains("not recording") => {
+                        view.end_recording();
+                        view.error = Some("The recording ended outside this window.".to_owned());
+                        return;
+                    }
+                    Err(e) => view.error = Some(e),
+                }
+                view.poll.schedule(window, cx, POLL_MS, Self::show);
+            },
+        ));
+    }
+
+    fn end_recording(&mut self) {
+        self.recording = None;
+        self.pause_poll();
+    }
+
+    fn pause_poll(&mut self) {
+        self.poll.cancel();
+        self.show_task = None;
+    }
+
+    /// "Stop and save": the recording becomes a persona's login, or is shown as JSON.
+    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.recording.clone() else {
+            return;
+        };
+        if self.action_task.is_some() {
+            return;
+        }
+        let persona = self.persona.read(cx).value().trim().to_owned();
+        if !persona.is_empty() && !valid_key(&persona) {
+            return self.fail("Persona names use letters, digits, - _ . (≤ 64).", cx);
+        }
+        let mut args = json!({"name": name});
+        for (k, f) in [
+            ("success_url", &self.success_url),
+            ("success_selector", &self.success_selector),
+        ] {
+            let v = f.read(cx).value().trim().to_owned();
+            if !v.is_empty() {
+                args[k] = json!(v);
+            }
+        }
+        if !persona.is_empty() {
+            args["persona"] = json!(persona);
+        }
+        self.error = None;
+        // The daemon drops the recording before its browser closes: a poll in between would
+        // report it ended elsewhere.
+        self.pause_poll();
+        self.action_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "browser.record_stop",
+            args,
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.action_task = None;
+                match result {
+                    Ok(reply) => {
+                        view.end_recording();
+                        let n = reply["login"]["steps"].as_array().map_or(0, Vec::len);
+                        if persona.is_empty() {
+                            let json = format!("{:#}", reply["login"]);
+                            view.result
+                                .update(cx, |s, cx| s.set_value(json, window, cx));
+                            view.unsaved = true;
+                            cx.emit(ToolEvent::Info(format!(
+                                "Recorded {n} login steps in {name}"
+                            )));
+                        } else {
+                            cx.emit(ToolEvent::Info(format!(
+                                "Saved {n} recorded steps as the login of persona {persona}"
+                            )));
+                        }
+                    }
+                    Err(e) => {
+                        view.error = Some(e.clone());
+                        cx.emit(ToolEvent::Error(e));
+                        view.poll.schedule(window, cx, POLL_MS, Self::show);
+                    }
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Ends the recording without keeping it.
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.recording.clone() else {
+            return;
+        };
+        if self.action_task.is_some() {
+            return;
+        }
+        self.error = None;
+        self.pause_poll();
+        self.action_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "browser.record_stop",
+            json!({"name": name}),
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.action_task = None;
+                match result {
+                    Ok(_) => view.end_recording(),
+                    // The daemon keeps a recording it cannot end (e.g. one that fails validation).
+                    Err(e) => {
+                        view.error = Some(e.clone());
+                        cx.emit(ToolEvent::Error(e));
+                        view.poll.schedule(window, cx, POLL_MS, Self::show);
+                    }
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    fn copy_result(&mut self, cx: &mut Context<Self>) {
+        let json = self.result.read(cx).value().to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(json));
+        cx.emit(ToolEvent::Info("Copied the recorded login".to_owned()));
+    }
+
+    // MARK: Rendering
+
+    fn start_form(&self, cx: &Context<Self>) -> Div {
+        let busy = self.action_task.is_some();
+        let recording = self.recording.is_some();
+        let profiles: Vec<SharedString> = self.profiles.iter().map(|p| p.clone().into()).collect();
+        let mut accounts: Vec<SharedString> = vec!["None".into()];
+        accounts.extend(self.accounts.iter().map(|a| SharedString::from(a.clone())));
+        v_flex()
+            .flex_none()
+            .gap_3()
+            .p_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_end()
+                    .gap_4()
+                    .child(group(
+                        "Profile",
+                        h_flex().child(widgets::choice_list(
+                            "record-profile",
+                            profiles,
+                            self.profile_ix,
+                            cx,
+                            |view: &mut Self, i, _, cx| {
+                                view.profile_ix = i;
+                                cx.notify();
+                            },
+                        )),
+                        cx,
+                    ))
+                    .child(group(
+                        "Login URL",
+                        div()
+                            .w(px(360.))
+                            .child(widgets::input(&self.url, "Login URL", cx)),
+                        cx,
+                    ))
+                    .child(group(
+                        "Account",
+                        h_flex().child(widgets::choice_list(
+                            "record-account",
+                            accounts,
+                            self.account_ix,
+                            cx,
+                            |view: &mut Self, i, _, cx| {
+                                view.account_ix = i;
+                                cx.notify();
+                            },
+                        )),
+                        cx,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_4()
+                    .child(
+                        Checkbox::new("record-headed")
+                            .label("Show a window")
+                            .checked(self.headed)
+                            .disabled(recording)
+                            .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                                view.headed = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        widgets::button("record-start", "Start recording", cx)
+                            .primary()
+                            .icon(IconName::Play)
+                            .loading(busy && !recording)
+                            .disabled(busy || recording)
+                            .on_click(cx.listener(|view, _, window, cx| view.start(window, cx))),
+                    )
+                    .when_some(self.recording.clone(), |el, name| {
+                        el.child(widgets::label(
+                            format!(
+                                "Recording in {name}: log in in the browser window, then stop below."
+                            ),
+                            cx,
+                        ))
+                    }),
+            )
+    }
+
+    fn stop_form(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let busy = self.action_task.is_some();
+        let input = |state: &Entity<InputState>, name: &'static str| {
+            div().w(px(260.)).child(widgets::input(state, name, cx))
+        };
+        v_flex()
+            .flex_none()
+            .gap_3()
+            .p_3()
+            .border_t_1()
+            .border_color(t.border)
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_end()
+                    .gap_4()
+                    .child(group(
+                        "Save to persona",
+                        input(&self.persona, "Save to persona"),
+                        cx,
+                    ))
+                    .child(group(
+                        "Success URL",
+                        input(&self.success_url, "Success URL contains"),
+                        cx,
+                    ))
+                    .child(group(
+                        "Success selector",
+                        input(&self.success_selector, "Success selector"),
+                        cx,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        widgets::button("record-stop", "Stop and save", cx)
+                            .primary()
+                            .icon(IconName::Check)
+                            .loading(busy)
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, window, cx| view.stop(window, cx))),
+                    )
+                    .child(
+                        widgets::button("record-discard", "Discard", cx)
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, window, cx| view.discard(window, cx))),
+                    ),
+            )
+    }
+
+    fn result_view(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        v_flex()
+            .flex_none()
+            .gap_2()
+            .p_3()
+            .border_t_1()
+            .border_color(t.border)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(widgets::heading("Recorded login (not saved)", cx))
+                    .child(
+                        widgets::button("record-copy", "Copy JSON", cx)
+                            .icon(IconName::Copy)
+                            .on_click(cx.listener(|view, _, _, cx| view.copy_result(cx))),
+                    ),
+            )
+            .child(editor_box(&self.result, "Recorded login", 180., true, cx))
+    }
+}
+
+impl Render for RecorderPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let root = v_flex()
+            .size_full()
+            .min_h_0()
+            .when_some(self.list_error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger))
+            })
+            .when_some(self.error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger))
+            });
+        if self.profiles.is_empty() && self.recording.is_none() {
+            return root.child(widgets::empty(
+                "No browser profiles",
+                "Create one in Browser first.",
+                cx,
+            ));
+        }
+        root.child(self.start_form(cx))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_3()
+                    .pb_1()
+                    .gap_2()
+                    .child(widgets::prop_label("Steps", cx))
+                    .child(widgets::label(self.steps.len().to_string(), cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(120.))
+                    .border_t_1()
+                    .border_color(t.border)
+                    .child(grid::table(&self.table, cx).accessibility_label("Recorded steps")),
+            )
+            .map(|el| {
+                if self.recording.is_some() {
+                    el.child(self.stop_form(cx))
+                } else if self.unsaved {
+                    el.child(self.result_view(cx))
+                } else {
+                    el
+                }
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
+    use std::prelude::v1::test;
+
+    #[test]
+    fn step_cells_show_target_and_value() {
+        assert_eq!(
+            step_cells(
+                0,
+                &json!({"action":"fill","selector":"#u","value":"{{acct:a.user}}"})
+            ),
+            ["1", "fill", "#u", "{{acct:a.user}}"]
+        );
+        assert_eq!(
+            step_cells(1, &json!({"action":"goto","url":"https://t.com/login"}))[2],
+            "https://t.com/login"
+        );
+        assert_eq!(
+            step_cells(
+                2,
+                &json!({"action":"wait_for","selector":"#home","timeout_ms":5000})
+            )[3],
+            "5000"
+        );
+        assert_eq!(
+            step_cells(3, &json!({"action":"check","selector":"#r","checked":true}))[3],
+            "true"
+        );
+    }
+}

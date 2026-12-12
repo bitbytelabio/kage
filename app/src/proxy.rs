@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui::{
     component::{
         ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
-        button::{Button, ButtonVariants, DropdownButton},
+        button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants},
         checkbox::Checkbox,
         h_flex, h_resizable,
         input::{Editor, EditorState, InputEvent, InputState},
@@ -1507,18 +1507,19 @@ impl ProxyView {
     }
 
     /// The Forward ▾ split button; a menu entry switches what a click does.
-    fn forward_button(&self, busy: bool, cx: &Context<Self>) -> DropdownButton {
+    fn forward_button(&self, busy: bool, cx: &Context<Self>) -> Div {
         let current = self.forward_mode;
         let view = cx.weak_entity();
-        DropdownButton::new("intercept-forward")
-            .button(
-                widgets::button("intercept-forward-run", current.button_label(), cx)
-                    .primary()
-                    .disabled(busy || !self.can_forward())
-                    .on_click(cx.listener(|view, _, window, cx| view.forward(window, cx))),
-            )
-            .menu_accessibility_label("Forward mode")
-            .dropdown_menu(move |mut menu, _, _| {
+        widgets::split_button(
+            "intercept-forward",
+            widgets::button("intercept-forward-run", current.button_label(), cx)
+                .primary()
+                .disabled(busy || !self.can_forward())
+                .on_click(cx.listener(|view, _, window, cx| view.forward(window, cx))),
+            true,
+            "Forward mode",
+            busy,
+            move |mut menu, _, _| {
                 for mode in ForwardMode::ALL {
                     let view = view.clone();
                     menu = menu.item(
@@ -1533,21 +1534,24 @@ impl ProxyView {
                     );
                 }
                 menu
-            })
+            },
+            cx,
+        )
     }
 
     /// The Drop ▾ split button.
-    fn drop_button(&self, busy: bool, cx: &Context<Self>) -> DropdownButton {
+    fn drop_button(&self, busy: bool, cx: &Context<Self>) -> Div {
         let current = self.drop_mode;
         let view = cx.weak_entity();
-        DropdownButton::new("intercept-drop")
-            .button(
-                widgets::button("intercept-drop-run", current.label(), cx)
-                    .disabled(busy || !self.can_drop())
-                    .on_click(cx.listener(|view, _, window, cx| view.drop_held(window, cx))),
-            )
-            .menu_accessibility_label("Drop mode")
-            .dropdown_menu(move |mut menu, _, _| {
+        widgets::split_button(
+            "intercept-drop",
+            widgets::button("intercept-drop-run", current.label(), cx)
+                .disabled(busy || !self.can_drop())
+                .on_click(cx.listener(|view, _, window, cx| view.drop_held(window, cx))),
+            false,
+            "Drop mode",
+            false,
+            move |mut menu, _, _| {
                 for mode in DropMode::ALL {
                     let view = view.clone();
                     menu = menu.item(
@@ -1562,7 +1566,9 @@ impl ProxyView {
                     );
                 }
                 menu
-            })
+            },
+            cx,
+        )
     }
 
     /// Intercept's rules: scope, hosts, methods, URL regex, Rhai filter, timeout.
@@ -1654,14 +1660,37 @@ impl ProxyView {
         let busy = self.icpt_task.is_some();
         let on = self.intercept_on;
         let p = &self.intercept;
-        let phase = |id: &'static str, label: &'static str, checked: bool, i: usize| {
-            widgets::toggle(id, checked, cx)
+        let phase = |id: &'static str, label: &'static str, checked: bool| {
+            Toggle::new(id)
                 .label(label)
+                .checked(checked)
+                .h(m.control)
+                .px_2()
+                .text_size(px(widgets::ui_size(cx)))
                 .tooltip(format!("Hold {}", label.to_lowercase()))
-                .on_click(cx.listener(move |view, on: &bool, window, cx| {
-                    view.set_phase(i, *on, window, cx)
-                }))
+                .when(checked, |el| {
+                    el.bg(m.tab_active).text_color(t.accent_foreground)
+                })
         };
+        let phases = ToggleGroup::new("icpt-phases")
+            .segmented()
+            .outline()
+            .small()
+            .child(phase("icpt-requests", "Requests", p.requests))
+            .child(phase("icpt-responses", "Responses", p.responses))
+            .child(phase("icpt-ws", "WebSockets", p.websocket))
+            .on_click(cx.listener(|view, next: &Vec<bool>, window, cx| {
+                let cur = [
+                    view.intercept.requests,
+                    view.intercept.responses,
+                    view.intercept.websocket,
+                ];
+                for (i, (&want, have)) in next.iter().zip(cur).enumerate() {
+                    if want != have {
+                        view.set_phase(i, want, window, cx);
+                    }
+                }
+            }));
         v_flex()
             .size_full()
             .child(
@@ -1687,9 +1716,7 @@ impl ProxyView {
                     .child(self.forward_button(busy, cx))
                     .child(self.drop_button(busy, cx))
                     .child(self.sources_menu(busy, cx))
-                    .child(phase("icpt-requests", "Requests", p.requests, 0))
-                    .child(phase("icpt-responses", "Responses", p.responses, 1))
-                    .child(phase("icpt-ws", "WebSockets", p.websocket, 2))
+                    .child(phases)
                     .child(
                         Button::new("icpt-rules")
                             .ghost()
