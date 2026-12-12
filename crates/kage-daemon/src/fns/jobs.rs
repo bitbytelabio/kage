@@ -3,6 +3,7 @@
 //! `state.sqlite` and `job.wait` blocks ≤ 55 s (then `{pending: true}`, CLI exit 5).
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
@@ -244,28 +245,11 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             .map_err(CallError::usage)?
             .to_owned(),
         (None, None) => {
-            let mut markers: Vec<String> = a.str("marker").into_iter().collect();
-            markers.extend(a.strings("markers"));
-            if markers.is_empty() {
-                return Err(CallError::usage(
-                    "pass --marker TEXT (the value in the request to replace with each payload; --markers for several positions), --script or --example",
-                ));
-            }
-            let at = marker_positions(&request, &markers)?;
-            for &(off, i) in at.iter().rev() {
-                request.replace_range(off..off + markers[i].len(), "%s");
-            }
+            let at = positions(&request, a)?;
+            // Tuples follow the request order.
+            let originals = at.template(&mut request);
             let mut sets: Vec<Vec<String>> = match a.get("sets") {
                 Some(Value::Array(s)) => {
-                    // Checked before any set is built: each may be large.
-                    if s.len() > 1 && s.len() != markers.len() {
-                        return Err(CallError::usage(format!(
-                            "{} markers need 1 or {} payload sets, got {}",
-                            markers.len(),
-                            markers.len(),
-                            s.len()
-                        )));
-                    }
                     let read = super::payloads::file_reader(&cx.d);
                     s.iter()
                         .map(|spec| super::payloads::set_of(spec, &read))
@@ -287,20 +271,15 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                     }
                 }
             }
-            // Sets follow the markers as given; tuples follow the request order.
-            let originals: Vec<String> = at.iter().map(|&(_, i)| markers[i].clone()).collect();
             attack = a.str_or("attack", "sniper").to_ascii_lowercase();
+            // Sets follow the positions as given (`positions` checked their count).
             if sets.len() > 1 {
-                if sets.len() != markers.len() {
-                    return Err(CallError::usage(format!(
-                        "{} markers need 1 or {} payload sets, got {}",
-                        markers.len(),
-                        markers.len(),
-                        sets.len()
-                    )));
-                }
-                let by_marker = std::mem::take(&mut sets);
-                sets = at.iter().map(|&(_, i)| by_marker[i].clone()).collect();
+                let mut by_position = std::mem::take(&mut sets);
+                sets = at
+                    .given
+                    .iter()
+                    .map(|&i| std::mem::take(&mut by_position[i]))
+                    .collect();
             }
             let tuples = super::payloads::combos(
                 &attack,
@@ -1400,8 +1379,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("marker", "string", "intruder: request text replaced by each payload"),
                 ("payloads", "array", "intruder: payloads (@file: one per line)"),
                 ("markers", "array", "intruder: several positions (texts in the request, each replaced at its first occurrence)"),
+                ("offsets", "array", "intruder: positions as byte ranges [[start, end], …] into raw, sorted and not overlapping (start = end: an insertion point); instead of marker/markers"),
                 ("attack", "string", "intruder: sniper (default; each position in turn), battering_ram (same payload everywhere), pitchfork (set i at position i, in step), cluster_bomb (every combination)"),
-                ("sets", "array", "intruder: one payload set per marker (in --markers order): an array, or a generator num:FROM..TO[:STEP[:WIDTH]], date:FROM..TO[:FORMAT][/STEPd], null:N, chars:SET:LEN, list:a,b, file:PATH"),
+                ("sets", "array", "intruder: one payload set per position (in --markers or --offsets order): an array, or a generator num:FROM..TO[:STEP[:WIDTH]], date:FROM..TO[:FORMAT][/STEPd], null:N, chars:SET:LEN, list:a,b, file:PATH"),
                 ("process", "array", "intruder: payload processing in order: prefix:X, suffix:X, replace:A=>B, encode:url|urlall|base64|base64url|hex|html, hash:md5|sha1|sha256, upper, lower, reverse"),
                 ("grep", "array", "intruder: regexes flagged per row (extra.grep)"),
                 ("extract", "array", "intruder: regexes captured per row (extra.extract, group 1)"),
@@ -1429,7 +1409,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("header", "string", "sequencer: token = this response header"),
                 ("pointer", "string", "sequencer: token = this JSON pointer in the body"),
                 ("regex", "string", "sequencer: token = group 1 of this regex"),
-                ("persona", "string", "scan/sequencer/crawl: send as this persona"),
+                ("persona", "string", "intruder/scan/sequencer/crawl: send as this persona"),
                 ("max_ops", "int", "script: Rhai operation budget (default and cap 50000000)"),
                 ("timeout", "int", "script: seconds (default 3600, max 86400); intruder: seconds (default and max 86400)"),
                 ("base_input", "string", "intruder: target.base_input of the script"),
@@ -1887,6 +1867,134 @@ fn start_authz_resolved(cx: &Cx, v: &Value, resume: Option<Resume>) -> Result<Va
     start_authz(cx, &Args::new("job.start", v), resume)
 }
 
+/// Where an intruder job puts its payloads.
+#[derive(Debug, PartialEq, Eq)]
+struct Positions {
+    /// Byte ranges of the request, in request order, each replaced by a payload.
+    spans: Vec<Range<usize>>,
+    /// Each span's index in the caller's list (`markers` or `offsets`), which `sets` follow.
+    given: Vec<usize>,
+}
+
+impl Positions {
+    /// Replaces each span of `request` with `%s`, the last first so the earlier offsets still
+    /// hold (two insertion points at one offset give `%s%s`), and returns the replaced texts in
+    /// request order.
+    fn template(&self, request: &mut String) -> Vec<String> {
+        let originals: Vec<String> = self
+            .spans
+            .iter()
+            .map(|r| request[r.clone()].to_owned())
+            .collect();
+        for r in self.spans.iter().rev() {
+            request.replace_range(r.clone(), "%s");
+        }
+        originals
+    }
+}
+
+/// The payload positions of an intruder job from `marker`/`markers` (texts found in
+/// `request`) or `offsets` (byte ranges into `raw`, which must be `request` as sent), with
+/// the count of `sets` checked against them before any set is built: each may be large.
+fn positions(request: &str, a: &Args<'_>) -> Result<Positions, CallError> {
+    let mut markers: Vec<String> = a.str("marker").into_iter().collect();
+    markers.extend(a.strings("markers"));
+    let (p, what) = match a.get("offsets") {
+        Some(_) if !markers.is_empty() => {
+            return Err(CallError::usage("pass offsets or marker/markers, not both"));
+        }
+        Some(v) => {
+            if a.str("raw").as_deref() != Some(request) {
+                return Err(CallError::usage(
+                    "offsets are byte ranges into raw: pass raw, without vault placeholders when it edits a recorded exchange",
+                ));
+            }
+            let spans = offsets(request, v)?;
+            let given = (0..spans.len()).collect();
+            (Positions { spans, given }, "offsets")
+        }
+        None if markers.is_empty() => {
+            return Err(CallError::usage(
+                "pass --marker TEXT (the value in the request to replace with each payload; --markers for several positions), --offsets, --script or --example",
+            ));
+        }
+        None => {
+            let at = marker_positions(request, &markers)?;
+            let p = Positions {
+                spans: at
+                    .iter()
+                    .map(|&(off, i)| off..off + markers[i].len())
+                    .collect(),
+                given: at.iter().map(|&(_, i)| i).collect(),
+            };
+            (p, "markers")
+        }
+    };
+    let n = p.spans.len();
+    if let Some(Value::Array(s)) = a.get("sets")
+        && s.len() > 1
+        && s.len() != n
+    {
+        return Err(CallError::usage(format!(
+            "{n} {what} need 1 or {n} payload sets, got {}",
+            s.len()
+        )));
+    }
+    Ok(p)
+}
+
+/// The `offsets` value (`[[start, end], …]`, or that JSON as text) as byte ranges of
+/// `request`: sorted, not overlapping, in bounds and on character boundaries. An empty
+/// range is an insertion point; a range may start where the one before it ends, so insertion
+/// points may share an offset.
+fn offsets(request: &str, v: &Value) -> Result<Vec<Range<usize>>, CallError> {
+    let parsed: Value;
+    let v = match v {
+        Value::String(s) => {
+            parsed =
+                serde_json::from_str(s).map_err(|e| CallError::usage(format!("offsets: {e}")))?;
+            &parsed
+        }
+        v => v,
+    };
+    let Some(pairs) = v.as_array().filter(|p| !p.is_empty()) else {
+        return Err(CallError::usage(
+            "offsets is a non-empty array of [start, end] byte ranges",
+        ));
+    };
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let bad = |why: &str| CallError::usage(format!("offsets: {pair} {why}"));
+        let (start, end) = match pair.as_array().map(Vec::as_slice) {
+            Some([s, e]) => match (s.as_u64(), e.as_u64()) {
+                (Some(s), Some(e)) => (
+                    usize::try_from(s).unwrap_or(usize::MAX),
+                    usize::try_from(e).unwrap_or(usize::MAX),
+                ),
+                _ => return Err(bad("is not two non-negative integers")),
+            },
+            _ => return Err(bad("is not a [start, end] pair")),
+        };
+        if start > end {
+            return Err(bad("ends before it starts"));
+        }
+        if end > request.len() {
+            return Err(bad(&format!(
+                "is past the end of raw ({} bytes)",
+                request.len()
+            )));
+        }
+        if !request.is_char_boundary(start) || !request.is_char_boundary(end) {
+            return Err(bad("splits a UTF-8 character"));
+        }
+        if out.last().is_some_and(|p| start < p.end) {
+            return Err(bad("overlaps or precedes the range before it"));
+        }
+        out.push(start..end);
+    }
+    Ok(out)
+}
+
 /// Each marker's offset in request order, as `(offset, marker index)`; a repeated marker
 /// text takes its next occurrence.
 fn marker_positions(request: &str, markers: &[String]) -> Result<Vec<(usize, usize)>, CallError> {
@@ -1930,6 +2038,114 @@ mod tests {
             [(8, 0), (12, 1)]
         );
         assert!(marker_positions("GET /?a=1&b=1", &ones(3)).is_err());
+    }
+
+    fn pos(request: &str, v: Value) -> Result<Positions, CallError> {
+        positions(request, &Args::new("job.start", &v))
+    }
+
+    fn usage(r: Result<Positions, CallError>) -> String {
+        let e = r.expect_err("a usage error");
+        assert_eq!(e.code, "usage", "{e:?}");
+        e.message
+    }
+
+    const RAW: &str = "GET /?a=1&b=é HTTP/1.1\r\n\r\n";
+
+    #[test]
+    fn intruder_offsets_mark_ranges_and_insertion_points() {
+        let p = pos(
+            RAW,
+            json!({"raw": RAW, "offsets": [[8, 9], [12, 14], [14, 14]]}),
+        )
+        .expect("valid offsets");
+        assert_eq!(
+            p,
+            Positions {
+                spans: vec![8..9, 12..14, 14..14],
+                given: vec![0, 1, 2]
+            }
+        );
+        assert_eq!(&RAW[12..14], "é");
+        let text = pos(RAW, json!({"raw": RAW, "offsets": "[[8, 9]]"})).expect("JSON text");
+        let array = pos(RAW, json!({"raw": RAW, "offsets": [[8, 9]]})).expect("array");
+        assert_eq!(text, array, "offsets as JSON text");
+    }
+
+    #[test]
+    fn intruder_offsets_may_touch_or_share_an_insertion_point() {
+        // `§§§§` in the app: two insertion points at one offset; ranges may also touch.
+        let raw = "GET /?a=1 HTTP/1.1\r\n\r\n";
+        let p = pos(
+            raw,
+            json!({"raw": raw, "offsets": [[5, 5], [5, 5], [5, 8], [8, 9]]}),
+        )
+        .expect("touching offsets");
+        let mut request = raw.to_owned();
+        let originals = p.template(&mut request);
+        assert_eq!(originals, ["", "", "?a=", "1"]);
+        assert_eq!(request, "GET /%s%s%s%s HTTP/1.1\r\n\r\n");
+    }
+
+    #[test]
+    fn intruder_offsets_refuse_bad_ranges() {
+        for (offsets, why) in [
+            (json!([[6, 9], [8, 10]]), "overlaps"),
+            (json!([[8, 9], [6, 7]]), "precedes"),
+            (json!([[8, 99]]), "past the end"),
+            (json!([[13, 14]]), "splits a UTF-8"),
+            (json!([[9, 8]]), "ends before"),
+            (json!([[8]]), "[start, end] pair"),
+            (json!([[-1, 2]]), "non-negative"),
+            (json!([]), "non-empty"),
+            (json!("[[8,"), "offsets:"),
+        ] {
+            let msg = usage(pos(RAW, json!({"raw": RAW, "offsets": offsets})));
+            assert!(msg.contains(why), "{offsets}: {msg}");
+        }
+        // The bad pair is named.
+        let msg = usage(pos(RAW, json!({"raw": RAW, "offsets": [[1, 2], [8, 99]]})));
+        assert!(msg.contains("[8,99]"), "{msg}");
+    }
+
+    #[test]
+    fn intruder_offsets_exclude_markers_and_index_raw() {
+        for v in [
+            json!({"raw": RAW, "offsets": [[8, 9]], "marker": "1"}),
+            json!({"raw": RAW, "offsets": [[8, 9]], "markers": ["1"]}),
+        ] {
+            assert!(usage(pos(RAW, v)).contains("not both"));
+        }
+        // Without raw (or when the request sent is not raw as given) they index nothing.
+        assert!(usage(pos(RAW, json!({"offsets": [[8, 9]]}))).contains("pass raw"));
+        assert!(
+            usage(pos(
+                RAW,
+                json!({"raw": "GET / HTTP/1.1\r\n\r\n", "offsets": [[8, 9]]})
+            ))
+            .contains("pass raw")
+        );
+        assert!(usage(pos(RAW, json!({"raw": RAW}))).contains("--offsets"));
+    }
+
+    #[test]
+    fn intruder_sets_count_follows_the_positions() {
+        let two = json!([[8, 9], [12, 14]]);
+        let msg = usage(pos(
+            RAW,
+            json!({"raw": RAW, "offsets": two, "sets": [[], [], []]}),
+        ));
+        assert_eq!(msg, "2 offsets need 1 or 2 payload sets, got 3");
+        for sets in [json!([[]]), json!([[], []])] {
+            pos(RAW, json!({"raw": RAW, "offsets": two, "sets": sets})).expect("1 or 2 sets");
+        }
+        let msg = usage(pos(
+            RAW,
+            json!({"markers": ["b", "a"], "sets": [[], [], []]}),
+        ));
+        assert_eq!(msg, "2 markers need 1 or 2 payload sets, got 3");
+        let p = pos(RAW, json!({"markers": ["b", "a"], "sets": [[], []]})).expect("markers");
+        assert_eq!(p.given, [1, 0], "sets follow the markers as given");
     }
 
     fn row(n: i64, status: i64) -> jobs::Ranked {

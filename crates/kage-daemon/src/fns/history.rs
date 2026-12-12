@@ -1,20 +1,24 @@
-//! `history.*`: the read path over recorded traffic.
+//! `history.*`: the read path over recorded traffic, the operator's annotations on it
+//! (highlight colour, note) and deleting it.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kage_api::grpc::schema::DescriptorPool;
 use kage_hook::{Filter, FilterInput};
-use kage_proxy::{BodySide, ExchangeMeta, PageQuery, ScopeFilter, SiteMapQuery};
+use kage_proxy::{BodySide, ExchangeMeta, PageQuery, ScopeFilter, SiteMapQuery, Traffic};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{
     ExchangeView, Handle, HeadersMode, Kind, PartView, ViewOptions, parse_range, render_exchange,
 };
+use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
 
 use super::blocking;
 use crate::daemon::Cx;
-use crate::util::{parse_since, proxy_err};
+use crate::state::{StateDb, db_err};
+use crate::util::{now, parse_since, proxy_err};
 
 /// Body bytes a script message carries.
 const MESSAGE_BODY: u64 = 1 << 20;
@@ -59,6 +63,182 @@ pub(crate) fn ex_id(a: &Args<'_>, key: &str) -> Result<Handle, CallError> {
         ));
     }
     Ok(h)
+}
+
+/// The highlight colours `history.annotate` takes (the desktop's row tints).
+const HIGHLIGHTS: &[&str] = &[
+    "red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink", "gray",
+];
+/// Exchanges one `history.annotate` call marks.
+const ANNOTATE_IDS: usize = 10_000;
+/// Characters in an exchange note.
+const NOTE_CHARS: usize = 4096;
+
+/// A checked `history.annotate` call: distinct exchange ids and the fields to write (`""`
+/// clears one, `None` leaves it as it is).
+#[derive(Debug, PartialEq, Eq)]
+struct Annotate {
+    ids: Vec<String>,
+    hl: Option<String>,
+    note: Option<String>,
+}
+
+impl Annotate {
+    fn parse(a: &Args<'_>) -> Result<Self, CallError> {
+        let raw = a.strings("ids");
+        if !(1..=ANNOTATE_IDS).contains(&raw.len()) {
+            return Err(CallError::usage(format!(
+                "ids: 1 to {ANNOTATE_IDS} exchange ids, got {}",
+                raw.len()
+            )));
+        }
+        let mut seen = HashSet::with_capacity(raw.len());
+        let mut ids = Vec::with_capacity(raw.len());
+        for r in &raw {
+            let id = Handle::id_of(r, Kind::Exchange)
+                .map_err(|e| CallError::usage(e.to_string()))?
+                .id;
+            if seen.insert(id.clone()) {
+                ids.push(id);
+            }
+        }
+        // `str` reads an empty string as absent: an empty value clears the field.
+        let hl = a.get("hl").map(|_| a.str_or("hl", ""));
+        if let Some(h) = &hl
+            && !h.is_empty()
+            && !HIGHLIGHTS.contains(&h.as_str())
+        {
+            return Err(CallError::usage(format!(
+                "hl must be one of {} or \"\", got {h:?}",
+                HIGHLIGHTS.join(", ")
+            )));
+        }
+        let note = a.get("note").map(|_| a.str_or("note", ""));
+        if let Some(n) = &note
+            && n.chars().count() > NOTE_CHARS
+        {
+            return Err(CallError::usage(format!(
+                "note is longer than {NOTE_CHARS} characters"
+            )));
+        }
+        if hl.is_none() && note.is_none() {
+            return Err(CallError::usage("pass hl or note"));
+        }
+        Ok(Self { ids, hl, note })
+    }
+
+    /// Writes the given fields of every id; an id left with neither loses its row. Returns
+    /// how many ids were written.
+    fn write(&self, c: &Connection, ts: i64) -> Result<usize, CallError> {
+        let tx = c.unchecked_transaction().map_err(db_err)?;
+        {
+            let mut up = tx
+                .prepare(
+                    "INSERT INTO annotations(id,hl,note,updated) VALUES(?1,COALESCE(?2,''),COALESCE(?3,''),?4) \
+                     ON CONFLICT(id) DO UPDATE SET hl=COALESCE(?2,hl), note=COALESCE(?3,note), updated=?4",
+                )
+                .map_err(db_err)?;
+            for id in &self.ids {
+                up.execute(params![id, self.hl, self.note, ts])
+                    .map_err(db_err)?;
+            }
+        }
+        if self.hl.as_deref() == Some("") || self.note.as_deref() == Some("") {
+            let mut rm = tx
+                .prepare("DELETE FROM annotations WHERE id=? AND hl='' AND note=''")
+                .map_err(db_err)?;
+            for id in &self.ids {
+                rm.execute([id]).map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(self.ids.len())
+    }
+}
+
+/// Adds each agent row's `hl` and `note` (only when set) from the annotations table, in one
+/// query for the page.
+fn with_annotations(c: &Connection, rows: &mut [Value]) -> Result<(), CallError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut found: HashMap<String, (String, String)> = {
+        let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        let sql = format!(
+            "SELECT id,hl,note FROM annotations WHERE id IN ({})",
+            vec!["?"; ids.len()].join(",")
+        );
+        let mut stmt = c.prepare(&sql).map_err(db_err)?;
+        stmt.query_map(rusqlite::params_from_iter(ids), |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+        })
+        .map_err(db_err)?
+        .collect::<Result<_, _>>()
+        .map_err(db_err)?
+    };
+    if found.is_empty() {
+        return Ok(());
+    }
+    for r in rows {
+        let Some((hl, note)) = r["id"].as_str().and_then(|id| found.remove(id)) else {
+            continue;
+        };
+        if !hl.is_empty() {
+            r["hl"] = json!(hl);
+        }
+        if !note.is_empty() {
+            r["note"] = json!(note);
+        }
+    }
+    Ok(())
+}
+
+/// What `history.rm` deletes.
+#[derive(Debug, PartialEq, Eq)]
+enum Remove {
+    /// Exact hostnames, lowercase.
+    Hosts(Vec<String>),
+    All,
+}
+
+impl Remove {
+    fn parse(a: &Args<'_>) -> Result<Self, CallError> {
+        let hosts: Vec<String> = a
+            .strings("hosts")
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        match (hosts.is_empty(), a.bool("all")?) {
+            (false, false) => Ok(Self::Hosts(hosts)),
+            (true, true) => Ok(Self::All),
+            _ => Err(CallError::usage("pass hosts or all")),
+        }
+    }
+
+    /// Deletes the exchanges (and, for all, every annotation: one left by a host delete is
+    /// harmless); returns how many exchanges went.
+    fn run(&self, traffic: &Traffic, state: &StateDb) -> Result<i64, CallError> {
+        match self {
+            Self::Hosts(h) => traffic.delete_hosts_exact(h).map_err(proxy_err),
+            Self::All => {
+                let (n, _) = traffic.delete_all().map_err(proxy_err)?;
+                state
+                    .conn()
+                    .execute("DELETE FROM annotations", [])
+                    .map_err(db_err)?;
+                Ok(n)
+            }
+        }
+    }
+
+    /// The `history-rm` event text.
+    fn line(&self, n: i64) -> String {
+        match self {
+            Self::Hosts(h) => format!("hosts={} n={n}", h.join(",")),
+            Self::All => format!("all n={n}"),
+        }
+    }
 }
 
 fn scope_of(cx: &Cx, a: &Args<'_>) -> Result<ScopeFilter, CallError> {
@@ -551,7 +731,7 @@ fn regex_page(
         super::vault::audit_reveal(cx, a.func);
     }
     let (found, next, scanned) = regex_scan(cx, q, re, side, reveal, a.str("cursor"), limit)?;
-    let items: Vec<Value> = found
+    let mut items: Vec<Value> = found
         .iter()
         .map(|(m, s)| {
             let mut r = row(m);
@@ -564,13 +744,14 @@ fn regex_page(
             r
         })
         .collect();
+    with_annotations(&cx.d.state.conn(), &mut items)?;
     Ok(json!({"items": items, "meta": {"scanned": scanned, "matched": found.len(), "next": next}}))
 }
 
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("history.ls", Effect::Reads)
-            .doc("List recorded exchanges, newest first, as compact rows (id, t, m, url, s, ct, len, o, tag) plus meta {total, hidden, hidden_hosts, next, scope}. Out-of-scope traffic is hidden by default (the session's scope view); meta.hidden says how much. Pass meta.next as `cursor` for the next page: new traffic never shifts later pages.")
+            .doc("List recorded exchanges, newest first, as compact rows (id, t, m, url, s, ct, len, o, tag; hl and note when annotated with history.annotate) plus meta {total, hidden, hidden_hosts, next, scope}. Out-of-scope traffic is hidden by default (the session's scope view); meta.hidden says how much. Pass meta.next as `cursor` for the next page: new traffic never shifts later pages.")
             .returns("Page")
             .example(r#"history.ls(#{host: "app.t.com", status: "2xx", since: "10m", limit: 20})"#)
             .opts(&[
@@ -622,7 +803,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .traffic
                     .list(&q, a.str("cursor").as_deref(), limit)
                     .map_err(proxy_err)?;
-                Ok(json!({"items": page.rows.iter().map(row).collect::<Vec<_>>(), "meta": meta_json(&page)}))
+                let mut items: Vec<Value> = page.rows.iter().map(row).collect();
+                with_annotations(&cx.d.state.conn(), &mut items)?;
+                Ok(json!({"items": items, "meta": meta_json(&page)}))
             })
         },
     );
@@ -642,7 +825,59 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if let Some(inside) = cx.d.traffic.exchange_in_scope(&h.id).map_err(proxy_err)? {
                     out["scope"] = json!(if inside { "in" } else { "out" });
                 }
+                with_annotations(&cx.d.state.conn(), std::slice::from_mut(&mut out))?;
                 Ok(out)
+            })
+        },
+    );
+
+    r.register(
+        FnDesc::new("history.annotate", Effect::Mutates)
+            .idempotent()
+            .doc("Marks exchanges for triage: a highlight colour and/or a note, shown as `hl` and `note` on history.ls, history.get and search rows. Only the fields passed change; \"\" clears one. Returns {n: ids written}.")
+            .arg("ids", "array", "exchange ids or handles (1 to 10000)")
+            .returns("map")
+            .example(r#"history.annotate(["1765000000-12"], #{hl: "red", note: "IDOR candidate"})"#)
+            .opts(&[
+                ("hl", "string", "red, orange, yellow, green, cyan, blue, purple, pink, gray, or \"\" to clear"),
+                ("note", "string", "up to 4096 characters, or \"\" to clear"),
+            ])
+            .enum_values("hl", HIGHLIGHTS),
+        |cx: Cx, v| {
+            blocking(cx, move |cx| {
+                let x = Annotate::parse(&Args::new("history.annotate", &v))?;
+                let n = x.write(&cx.d.state.conn(), now())?;
+                Ok(json!({"n": n}))
+            })
+        },
+    );
+
+    r.register(
+        FnDesc::new("history.rm", Effect::Mutates)
+            .destructive()
+            .idempotent()
+            .doc("Deletes recorded exchanges: every exchange of the given exact hosts, or all of them (and every annotation). Returns {deleted} and emits a history-rm event.")
+            .returns("map")
+            .example(r#"history.rm(#{hosts: ["ads.example.com"]})"#)
+            .opts(&[
+                ("hosts", "array", "exact hostnames (no port or userinfo)"),
+                ("all", "bool", "delete every recorded exchange"),
+            ]),
+        |cx: Cx, v| {
+            blocking(cx, move |cx| {
+                let what = Remove::parse(&Args::new("history.rm", &v))?;
+                let n = what.run(&cx.d.traffic, &cx.d.state)?;
+                let hosts = match &what {
+                    Remove::Hosts(h) => json!(h),
+                    Remove::All => Value::Null,
+                };
+                cx.d.events.emit(
+                    "history-rm",
+                    &cx.s.id,
+                    &what.line(n),
+                    json!({"hosts": hosts, "all": what == Remove::All, "deleted": n}),
+                );
+                Ok(json!({"deleted": n}))
             })
         },
     );
@@ -991,6 +1226,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     }
                     items.push(r);
                 }
+                with_annotations(&cx.d.state.conn(), &mut items)?;
                 Ok(json!({"items": items, "meta": meta_json(&page)}))
             })
         },
@@ -1281,6 +1517,198 @@ fn view_window(mut text: Vec<u8>, range: Option<(u64, u64)>) -> (u64, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kage_proxy::{RawExchange, TrafficOptions};
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("kage-history-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("mkdir");
+        d
+    }
+
+    fn state(name: &str) -> StateDb {
+        StateDb::open(&tmp(name).join("state.sqlite")).expect("open state")
+    }
+
+    fn annotate(v: Value) -> Result<Annotate, CallError> {
+        Annotate::parse(&Args::new("history.annotate", &v))
+    }
+
+    fn usage_of<T: std::fmt::Debug>(r: Result<T, CallError>) -> String {
+        let e = r.expect_err("a usage error");
+        assert_eq!(e.code, "usage", "{e:?}");
+        e.message
+    }
+
+    fn rows(c: &Connection, ids: &[&str]) -> Vec<Value> {
+        let mut r: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
+        with_annotations(c, &mut r).expect("annotations");
+        r
+    }
+
+    #[test]
+    fn history_annotate_takes_ids_and_a_field() {
+        let x =
+            annotate(json!({"ids": ["1-1", "kage://ex/1-2", "1-1"], "hl": "red"})).expect("valid");
+        assert_eq!(
+            x,
+            Annotate {
+                ids: vec!["1-1".to_owned(), "1-2".to_owned()],
+                hl: Some("red".to_owned()),
+                note: None
+            },
+            "handles resolve and duplicates collapse"
+        );
+        let x = annotate(json!({"ids": "1-1", "hl": "", "note": ""})).expect("clears");
+        assert_eq!((x.hl.as_deref(), x.note.as_deref()), (Some(""), Some("")));
+        let max = vec!["1-1"; ANNOTATE_IDS];
+        annotate(json!({"ids": max, "note": "x".repeat(NOTE_CHARS)})).expect("at the caps");
+    }
+
+    #[test]
+    fn history_annotate_refuses_bad_calls() {
+        let over = vec!["1-1"; ANNOTATE_IDS + 1];
+        for (v, why) in [
+            (json!({"ids": [], "hl": "red"}), "1 to 10000"),
+            (json!({"ids": over, "hl": "red"}), "1 to 10000"),
+            (json!({"ids": ["1-1"]}), "pass hl or note"),
+            (json!({"ids": ["1-1"], "hl": null}), "pass hl or note"),
+            (
+                json!({"ids": ["1-1"], "hl": "magenta"}),
+                "hl must be one of",
+            ),
+            (
+                json!({"ids": ["1-1"], "note": "é".repeat(NOTE_CHARS + 1)}),
+                "longer than 4096",
+            ),
+            (json!({"ids": ["kage://job/1"], "hl": "red"}), ""),
+        ] {
+            let msg = usage_of(annotate(v.clone()));
+            assert!(msg.contains(why), "{v}: {msg}");
+        }
+    }
+
+    #[test]
+    fn history_annotations_round_trip_and_clear() {
+        let s = state("annotate");
+        let c = s.conn();
+        let both =
+            annotate(json!({"ids": ["a", "b"], "hl": "red", "note": "idor?"})).expect("valid call");
+        assert_eq!(both.write(&c, 1).expect("write"), 2);
+        assert_eq!(
+            rows(&c, &["a", "b", "c"]),
+            [
+                json!({"id": "a", "hl": "red", "note": "idor?"}),
+                json!({"id": "b", "hl": "red", "note": "idor?"}),
+                json!({"id": "c"}),
+            ]
+        );
+        // Only the fields passed change.
+        annotate(json!({"ids": ["a"], "hl": ""}))
+            .expect("valid call")
+            .write(&c, 2)
+            .expect("clear hl");
+        annotate(json!({"ids": ["b"], "note": "checked"}))
+            .expect("valid call")
+            .write(&c, 2)
+            .expect("note");
+        assert_eq!(
+            rows(&c, &["a", "b"]),
+            [
+                json!({"id": "a", "note": "idor?"}),
+                json!({"id": "b", "hl": "red", "note": "checked"}),
+            ]
+        );
+        annotate(json!({"ids": ["a"], "note": ""}))
+            .expect("valid call")
+            .write(&c, 3)
+            .expect("clear note");
+        assert_eq!(rows(&c, &["a"]), [json!({"id": "a"})]);
+        let left: i64 = c
+            .query_row("SELECT COUNT(*) FROM annotations", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(left, 1, "a row with neither field is deleted");
+        // Clearing an id never annotated leaves no row either.
+        annotate(json!({"ids": ["z"], "hl": ""}))
+            .expect("valid call")
+            .write(&c, 4)
+            .expect("clear z");
+        assert_eq!(rows(&c, &["z"]), [json!({"id": "z"})]);
+    }
+
+    fn remove(v: Value) -> Result<Remove, CallError> {
+        Remove::parse(&Args::new("history.rm", &v))
+    }
+
+    #[test]
+    fn history_rm_takes_hosts_or_all() {
+        assert_eq!(
+            remove(json!({"hosts": [" A.test ", "b.test"]})).expect("hosts"),
+            Remove::Hosts(vec!["a.test".to_owned(), "b.test".to_owned()])
+        );
+        assert_eq!(remove(json!({"all": true})).expect("all"), Remove::All);
+        assert_eq!(
+            remove(json!({"hosts": [], "all": "yes"})).expect("all"),
+            Remove::All
+        );
+        for v in [
+            json!({}),
+            json!({"hosts": []}),
+            json!({"hosts": [" "]}),
+            json!({"all": false}),
+            json!({"hosts": ["a.test"], "all": true}),
+        ] {
+            assert_eq!(usage_of(remove(v.clone())), "pass hosts or all", "{v}");
+        }
+        assert_eq!(Remove::All.line(3), "all n=3");
+        assert_eq!(
+            Remove::Hosts(vec!["a.test".to_owned(), "b.test".to_owned()]).line(2),
+            "hosts=a.test,b.test n=2"
+        );
+    }
+
+    #[test]
+    fn history_rm_deletes_hosts_then_everything() {
+        let dir = tmp("rm");
+        let tr = Traffic::open(dir.join("traffic"), TrafficOptions::new("")).expect("open traffic");
+        let rec = |url: &str| {
+            tr.record_raw(RawExchange {
+                method: "GET".into(),
+                url: url.into(),
+                status: 200,
+                response_body: b"ok".to_vec(),
+                ..RawExchange::default()
+            })
+            .expect("record")
+        };
+        let a = rec("https://a.test/1");
+        rec("https://a.test:8443/2");
+        rec("https://sub.a.test/3");
+        rec("https://b.test/4");
+        let s = StateDb::open(&dir.join("state.sqlite")).expect("open state");
+        annotate(json!({"ids": [a], "hl": "red"}))
+            .expect("valid call")
+            .write(&s.conn(), 1)
+            .expect("annotate");
+
+        let hosts = remove(json!({"hosts": ["A.TEST"]})).expect("hosts");
+        assert_eq!(
+            hosts.run(&tr, &s).expect("rm hosts"),
+            2,
+            "exact host, any port"
+        );
+        assert_eq!(tr.count().expect("count"), 2, "sub.a.test and b.test stay");
+        assert_eq!(hosts.run(&tr, &s).expect("again"), 0);
+
+        assert_eq!(Remove::All.run(&tr, &s).expect("rm all"), 2);
+        assert_eq!(tr.count().expect("count"), 0);
+        assert_eq!(
+            rows(&s.conn(), &[a.as_str()]),
+            [json!({"id": a})],
+            "annotations go with all"
+        );
+        tr.close().expect("close");
+    }
 
     #[test]
     fn view_window_pages_decoded_text() {

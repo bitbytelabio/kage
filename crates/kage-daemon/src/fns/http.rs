@@ -535,12 +535,7 @@ pub(crate) async fn send_draft(
         };
         let raw = match &d.raw {
             Some(r) if raw_verbatim => Some(r.clone().into_bytes()),
-            Some(r) => Some(
-                ex(r)?
-                    .replace("\r\n", "\n")
-                    .replace('\n', "\r\n")
-                    .into_bytes(),
-            ),
+            Some(r) => Some(wire_raw(r, &ex(r)?)),
             None => None,
         };
         let mode = if raw.is_some() && mode == ReplayMode::Proxy {
@@ -672,6 +667,75 @@ pub(crate) async fn send_draft(
         );
     }
     Ok((res, probes, url))
+}
+
+/// `raw` split at its first empty line: the head (with its last line break) and the body after
+/// the empty line; no body when there is no empty line. Line breaks may be CRLF or bare LF.
+fn split_head(raw: &str) -> (&str, Option<&str>) {
+    for (i, _) in raw.match_indices('\n') {
+        let rest = &raw[i + 1..];
+        let blank = if rest.starts_with('\n') {
+            1
+        } else if rest.starts_with("\r\n") {
+            2
+        } else {
+            continue;
+        };
+        return (&raw[..=i], Some(&rest[blank..]));
+    }
+    (raw, None)
+}
+
+/// A raw request as sent, from its text as written and after placeholder expansion: the head's
+/// line breaks become CRLF, the body's bytes stay as they are. When expansion changed the
+/// body's length, a sole numeric `Content-Length` that measured the written body (and no
+/// `Transfer-Encoding`) is updated; any other stated length is the caller's to keep.
+fn wire_raw(written: &str, expanded: &str) -> Vec<u8> {
+    let (head, body) = split_head(expanded);
+    let mut out = head.replace("\r\n", "\n").replace('\n', "\r\n");
+    let Some(body) = body else {
+        return out.into_bytes();
+    };
+    let before = split_head(written).1.map_or(0, str::len);
+    if body.len() != before
+        && let Some(fixed) = with_length(&out, before, body.len())
+    {
+        out = fixed;
+    }
+    out.push_str("\r\n");
+    out.push_str(body);
+    out.into_bytes()
+}
+
+/// `head` (CRLF lines, request line first) with its `Content-Length` set to `to`, when it has
+/// exactly one, stating `from`, and no `Transfer-Encoding`.
+fn with_length(head: &str, from: usize, to: usize) -> Option<String> {
+    let mut at = None;
+    for (i, line) in head.split("\r\n").enumerate().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if at.is_some() || value.trim().parse::<usize>().ok() != Some(from) {
+                return None;
+            }
+            at = Some(i);
+        }
+    }
+    let at = at?;
+    let lines: Vec<String> = head
+        .split("\r\n")
+        .enumerate()
+        .map(|(i, line)| match line.split_once(':') {
+            Some((name, _)) if i == at => format!("{name}: {to}"),
+            _ => line.to_owned(),
+        })
+        .collect();
+    Some(lines.join("\r\n"))
 }
 
 fn mode_of(a: &Args<'_>) -> Result<ReplayMode, CallError> {
@@ -925,4 +989,80 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
 fn id_empty(v: &Value) -> bool {
     v["id"].as_str().is_none_or(str::is_empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wire(written: &str, expanded: &str) -> String {
+        String::from_utf8(wire_raw(written, expanded)).expect("utf-8")
+    }
+
+    #[test]
+    fn http_lf_body_keeps_its_bytes_and_length() {
+        let raw = "POST /p HTTP/1.1\nHost: a\nContent-Length: 4\n\na\nb\n";
+        assert_eq!(
+            wire(raw, raw),
+            "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\na\nb\n"
+        );
+    }
+
+    #[test]
+    fn http_body_expansion_updates_the_length() {
+        let written = "POST / HTTP/1.1\r\nHost: a\r\ncontent-length:  14\r\n\r\nk={{secret:x}}";
+        let expanded = "POST / HTTP/1.1\r\nHost: a\r\ncontent-length:  14\r\n\r\nk=hunter2";
+        assert_eq!(
+            wire(written, expanded),
+            "POST / HTTP/1.1\r\nHost: a\r\ncontent-length: 9\r\n\r\nk=hunter2"
+        );
+    }
+
+    #[test]
+    fn http_bare_lf_body_is_sent_as_written() {
+        // The first empty line ends the head even when its break mixes LF and CRLF.
+        let raw = "POST / HTTP/1.1\nContent-Length: 5\n\r\na\n\nb\r";
+        assert_eq!(
+            wire(raw, raw),
+            "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\na\n\nb\r"
+        );
+    }
+
+    #[test]
+    fn http_chunked_or_deliberate_lengths_are_kept() {
+        let chunked = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 12\r\n\r\n{{secret:x}}";
+        let sent = chunked.replace("{{secret:x}}", "hunter2");
+        assert_eq!(
+            wire(chunked, &sent),
+            sent,
+            "Transfer-Encoding frames the body"
+        );
+        let wrong = "POST / HTTP/1.1\r\nContent-Length: 99\r\n\r\n{{secret:x}}";
+        let sent = wrong.replace("{{secret:x}}", "hunter2");
+        assert_eq!(
+            wire(wrong, &sent),
+            sent,
+            "a length that never measured the body"
+        );
+        let twice =
+            "POST / HTTP/1.1\r\nContent-Length: 12\r\nContent-Length: 12\r\n\r\n{{secret:x}}";
+        let sent = twice.replace("{{secret:x}}", "hunter2");
+        assert_eq!(
+            wire(twice, &sent),
+            sent,
+            "duplicate lengths are a deliberate test"
+        );
+    }
+
+    #[test]
+    fn http_head_without_body_is_normalised() {
+        assert_eq!(
+            wire("GET / HTTP/1.1\nHost: a\n", "GET / HTTP/1.1\nHost: a\n"),
+            "GET / HTTP/1.1\r\nHost: a\r\n"
+        );
+        assert_eq!(
+            wire("GET / HTTP/1.1\nHost: a\n\n", "GET / HTTP/1.1\nHost: a\n\n"),
+            "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+        );
+    }
 }

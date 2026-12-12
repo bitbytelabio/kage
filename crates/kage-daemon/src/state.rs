@@ -1,5 +1,6 @@
 //! `<data>/_kaged/state.sqlite`: daemon-owned records that are not traffic: OAST probes and
-//! hits, mailboxes and messages, browser profiles, captcha usage and small key/value state.
+//! hits, mailboxes and messages, browser profiles, captcha usage, exchange annotations and small
+//! key/value state.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -171,6 +172,13 @@ CREATE TABLE IF NOT EXISTS organizer_items (
   updated    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_organizer_items_collection ON organizer_items(collection, id);
+-- history.annotate: an exchange's highlight colour and note; a row never has both empty.
+CREATE TABLE IF NOT EXISTS annotations (
+  id      TEXT PRIMARY KEY,               -- exchange id
+  hl      TEXT NOT NULL DEFAULT '',
+  note    TEXT NOT NULL DEFAULT '',
+  updated INTEGER NOT NULL
+);
 ";
 
 pub(crate) struct StateDb {

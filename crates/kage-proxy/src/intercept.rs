@@ -260,7 +260,11 @@ impl Edit {
                 {
                     r.header.set("Host", auth);
                 }
-                if let Some(b) = self.body {
+                // The app sends the body back with every edit: an unchanged one keeps the
+                // headers that describe it (a typed `Content-Length`, digests).
+                if let Some(b) = self.body
+                    && b != r.body
+                {
                     r.body = b;
                     for h in STALE_ON_BODY {
                         r.header.del(h);
@@ -284,7 +288,9 @@ impl Edit {
                 if let Some(hs) = self.headers {
                     r.header = build_headers(hs).0;
                 }
-                if let Some(b) = self.body {
+                if let Some(b) = self.body
+                    && Some(&b) != r.body.as_ref()
+                {
                     r.body = Some(b);
                     for h in STALE_ON_BODY {
                         r.header.del(h);
@@ -1131,5 +1137,66 @@ mod tests {
         let all: BTreeSet<String> = ["*".to_owned()].into_iter().collect();
         assert!(source_selected(&all, "x"));
         assert!(source_selected(&all, ""));
+    }
+
+    fn held_flow() -> Flow {
+        let mut h = Headers::new();
+        h.set("Host", "a.test");
+        h.set("Content-Length", "99");
+        h.set("Digest", "sha-256=x");
+        let mut req = kage_engine::FlowRequest::new(
+            "POST".to_owned(),
+            "http://a.test/x".parse().expect("uri"),
+            "HTTP/1.1".to_owned(),
+            h.clone(),
+            "a.test".to_owned(),
+        );
+        req.body = b"abc".to_vec();
+        let mut flow = Flow::new(
+            Arc::new(kage_engine::ConnContext::new(Arc::new(
+                kage_engine::ClientConn::new(None),
+            ))),
+            req,
+        );
+        h.set("ETag", "\"1\"");
+        flow.response = Some(kage_engine::FlowResponse::with_body(
+            200,
+            h,
+            b"abc".to_vec(),
+        ));
+        flow
+    }
+
+    fn body_edit(b: &str) -> Edit {
+        Edit::parse(InterceptEdit {
+            body: Some(b.to_owned()),
+            ..InterceptEdit::default()
+        })
+        .expect("edit")
+    }
+
+    #[test]
+    fn intercept_unchanged_body_keeps_its_framing_headers() {
+        let mut flow = held_flow();
+        body_edit("abc").apply(&mut flow, InterceptPhase::Request);
+        body_edit("abc").apply(&mut flow, InterceptPhase::Response);
+        assert_eq!(flow.request.header.get("Content-Length"), "99");
+        assert_eq!(flow.request.header.get("Digest"), "sha-256=x");
+        let resp = flow.response.as_ref().expect("response");
+        assert_eq!(resp.header.get("Content-Length"), "99");
+        assert_eq!(resp.header.get("ETag"), "\"1\"");
+    }
+
+    #[test]
+    fn intercept_changed_body_drops_its_stale_headers() {
+        let mut flow = held_flow();
+        body_edit("abcd").apply(&mut flow, InterceptPhase::Request);
+        body_edit("abcd").apply(&mut flow, InterceptPhase::Response);
+        assert_eq!(flow.request.body, b"abcd");
+        let stale = |h: &Headers| ["Content-Length", "Digest", "ETag"].map(|k| h.has(k));
+        assert_eq!(stale(&flow.request.header), [false; 3], "request");
+        let resp = flow.response.as_ref().expect("response");
+        assert_eq!(resp.body.as_deref(), Some(&b"abcd"[..]));
+        assert_eq!(stale(&resp.header), [false; 3], "response");
     }
 }
