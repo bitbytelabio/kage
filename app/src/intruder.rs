@@ -1,12 +1,15 @@
 //! Intruder: `§`-marked request positions, payload sets and processing, attack results.
 
+use std::rc::Rc;
+
 use gpui::{
     component::{
-        ActiveTheme, Disableable, IconName, Sizable,
+        ActiveTheme, Disableable, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         h_flex, h_resizable,
         input::{Editor, EditorState, InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
         resizable_panel,
         table::{TableEvent, TableState},
         v_flex, v_resizable,
@@ -22,7 +25,7 @@ use super::{
     grid::{self, Grid, GridRow},
     highlight,
     history::table::sender,
-    httpx,
+    httpx, identity,
     live::Job,
     message::{Message, MessageView, Part, raw_text},
     shared::{self, Debounce, Handoff, Items, JobRow, JobRows, ToolEvent},
@@ -135,6 +138,113 @@ fn positions(text: &str) -> usize {
     text.matches('§').count() / 2
 }
 
+/// The persona keys a "Persona" dropdown offers (Intruder, Discover, Sequencer); the view loads
+/// them when the daemon answers, and the dropdown reloads them each time it opens.
+#[derive(Default)]
+pub(super) struct Personas {
+    keys: Vec<String>,
+    error: Option<String>,
+    task: Option<Task<()>>,
+}
+
+impl Personas {
+    /// Reloads the keys; `of` finds this list in the view when `persona.ls` answers.
+    pub(super) fn load<V: 'static>(
+        &mut self,
+        of: fn(&mut V) -> &mut Self,
+        window: &Window,
+        cx: &mut Context<V>,
+    ) {
+        self.task = Some(shared::spawn(
+            window,
+            cx,
+            |mut api| async move { identity::names(&mut api, "persona.ls", "key").await },
+            move |view: &mut V, result: Result<Vec<String>, String>, _, _| {
+                let list = of(view);
+                list.task = None;
+                match result {
+                    Ok(keys) => {
+                        list.keys = keys;
+                        list.error = None;
+                    }
+                    Err(e) => list.error = Some(e),
+                }
+            },
+        ));
+    }
+
+    /// Adds `persona` to `job.start` args; "" (No persona) adds nothing.
+    pub(super) fn arg(args: &mut Value, persona: &str) {
+        if !persona.is_empty() {
+            args["persona"] = json!(persona);
+        }
+    }
+
+    /// A dropdown showing `chosen` ("" = No persona) that offers No persona and every key;
+    /// picking one calls `on` with its key, "" for none. Opening it reloads the keys (`of` as
+    /// in [`Self::load`]), which the next opening shows.
+    pub(super) fn dropdown<V: 'static>(
+        &self,
+        id: &'static str,
+        chosen: &str,
+        of: fn(&mut V) -> &mut Self,
+        cx: &Context<V>,
+        on: impl Fn(&mut V, String, &mut Window, &mut Context<V>) + 'static,
+    ) -> impl IntoElement {
+        let on = Rc::new(on);
+        let view = cx.weak_entity();
+        let reload = view.clone();
+        let label = if chosen.is_empty() {
+            SharedString::from("No persona")
+        } else {
+            SharedString::from(chosen.to_owned())
+        };
+        let chosen = chosen.to_owned();
+        let keys = self.keys.clone();
+        let error = self.error.clone();
+        widgets::button(id, label, cx)
+            .ghost()
+            .bg(widgets::metrics(cx).input_bg)
+            .border_1()
+            .border_color(cx.theme().input)
+            .tooltip("Send the requests as this persona (Identity › Personas)")
+            .child(Icon::new(IconName::ChevronDown).xsmall())
+            .dropdown_menu(move |mut menu, _, _| {
+                if keys.len() > 15 {
+                    menu = menu.scrollable(true).max_h(px(360.));
+                }
+                let options = std::iter::once(String::new()).chain(keys.iter().cloned());
+                for key in options {
+                    let (on, view) = (on.clone(), view.clone());
+                    let label = if key.is_empty() {
+                        SharedString::from("No persona")
+                    } else {
+                        SharedString::from(key.clone())
+                    };
+                    menu = menu.item(PopupMenuItem::new(label).checked(key == chosen).on_click(
+                        move |_, window, cx| {
+                            let key = key.clone();
+                            let _ = view.update(cx, |v, cx| on(v, key, window, cx));
+                        },
+                    ));
+                }
+                match &error {
+                    Some(e) => menu.item(PopupMenuItem::new(e.clone()).disabled(true)),
+                    None if keys.is_empty() => menu.item(
+                        PopupMenuItem::new("No personas yet: add them in Identity › Personas")
+                            .disabled(true),
+                    ),
+                    None => menu,
+                }
+            })
+            .on_open_change(move |open, window, cx| {
+                if *open {
+                    let _ = reload.update(cx, |v, cx| of(v).load(of, window, cx));
+                }
+            })
+    }
+}
+
 struct PayloadSet {
     kind: usize,
     list: Entity<EditorState>,
@@ -220,6 +330,8 @@ struct Attack {
     checked: Option<(String, Result<(), String>)>,
     check_task: Option<Task<()>>,
     target: Entity<InputState>,
+    /// The persona key the attack sends as; "" = none.
+    persona: String,
     attack: usize,
     editor: Entity<MessageView>,
     sets: Vec<PayloadSet>,
@@ -254,6 +366,7 @@ pub(super) struct IntruderView {
     examples: Vec<Example>,
     examples_task: Option<Task<()>>,
     examples_error: Option<String>,
+    personas: Personas,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -271,8 +384,15 @@ impl IntruderView {
             examples: Vec::new(),
             examples_task: None,
             examples_error: None,
+            personas: Personas::default(),
             _subscriptions: Vec::new(),
         }
+    }
+
+    /// Initial loads once the daemon answers.
+    pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.personas
+            .load(|v: &mut Self| &mut v.personas, window, cx);
     }
 
     pub(super) fn reset(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -285,6 +405,7 @@ impl IntruderView {
         self.examples.clear();
         self.examples_task = None;
         self.examples_error = None;
+        self.personas = Personas::default();
         self._subscriptions.clear();
         cx.notify();
     }
@@ -356,6 +477,7 @@ impl IntruderView {
             checked: None,
             check_task: None,
             target: input,
+            persona: String::new(),
             attack: 0,
             editor: editor.clone(),
             sets: vec![PayloadSet::new(window, cx)],
@@ -478,16 +600,16 @@ impl IntruderView {
             if !target.starts_with("http://") && !target.starts_with("https://") {
                 return Err("Enter the target as http(s)://host[:port].".to_owned());
             }
-            let (raw, markers) = httpx::intruder_request(&text, update_length)?;
-            if markers.is_empty() {
+            let (raw, offsets) = httpx::wire_positions(&text, update_length)?;
+            if offsets.is_empty() {
                 return Err(
                     "Mark the values to attack with § (select a value, then Add §, or Auto §)."
                         .to_owned(),
                 );
             }
-            Ok((raw, markers))
+            Ok((raw, offsets))
         })();
-        let (raw, markers) = match prepared {
+        let (raw, offsets) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 self.attacks[ix].error = Some(e);
@@ -496,7 +618,7 @@ impl IntruderView {
             }
         };
         let n_sets = if Self::multi(a.attack) {
-            markers.len()
+            offsets.len()
         } else {
             1
         };
@@ -517,11 +639,12 @@ impl IntruderView {
             process.push("encode:url".into());
         }
         let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
+        let offsets: Vec<[usize; 2]> = offsets.iter().map(|r| [r.start, r.end]).collect();
         let args = json!({
             "kind": "intruder",
             "raw": raw,
             "url": url,
-            "markers": markers,
+            "offsets": offsets,
             "sets": sets,
             "attack": ATTACK_KEYS[a.attack],
             "process": process,
@@ -569,9 +692,10 @@ impl IntruderView {
         self.launch(ix, args, window, cx);
     }
 
-    /// Starts attack `ix` as a `job.start` with `args`.
-    fn launch(&mut self, ix: usize, args: Value, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts attack `ix` as a `job.start` with `args` and the attack's persona.
+    fn launch(&mut self, ix: usize, mut args: Value, window: &mut Window, cx: &mut Context<Self>) {
         let a = &mut self.attacks[ix];
+        Personas::arg(&mut args, &a.persona);
         a.error = None;
         a.rows.clear();
         a.selected = None;
@@ -1461,7 +1585,7 @@ impl Render for IntruderView {
                         .child(
                             widgets::button("marker-auto", "Auto §", cx)
                                 .ghost()
-                                .tooltip("Mark query, form and cookie values")
+                                .tooltip("Mark query, form, JSON and cookie values")
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.edit_text(|t, _| httpx::auto_markers(t), window, cx)
                                 })),
@@ -1499,6 +1623,18 @@ impl Render for IntruderView {
                     })
                     .child(widgets::label("Target:", cx))
                     .child(div().w(px(220.)).child(widgets::input(&a.target, "Target", cx)))
+                    .child(self.personas.dropdown(
+                        "intruder-persona",
+                        &a.persona,
+                        |v: &mut Self| &mut v.personas,
+                        cx,
+                        |view: &mut Self, key, _, cx| {
+                            if let Some(a) = view.attacks.get_mut(view.active) {
+                                a.persona = key;
+                            }
+                            cx.notify();
+                        },
+                    ))
                     .child(div().flex_1())
                     .child(
                         widgets::button("attack-start", "Start attack", cx)

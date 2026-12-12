@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::{
     field, fill,
     grid::{self, Grid, GridRow},
+    intruder::Personas,
     live::Job,
     preferences::Tool,
     shared::{self, Debounce, Handoff, JobRow, JobRows, ToolEvent},
@@ -89,6 +90,9 @@ pub(super) struct DiscoverView {
     words: Entity<EditorState>,
     extensions: Entity<InputState>,
     concurrency: Entity<InputState>,
+    personas: Personas,
+    /// The persona key crawls and content discovery send as; "" = none.
+    persona: String,
     jobs: Vec<Job>,
     job: Option<i64>,
     /// The shown job is a crawl (else content discovery).
@@ -191,6 +195,8 @@ impl DiscoverView {
             }),
             extensions: field("php,bak", window, cx),
             concurrency: filled("5", "5", window, cx),
+            personas: Personas::default(),
+            persona: String::new(),
             jobs: Vec::new(),
             job: None,
             job_crawl: false,
@@ -207,7 +213,15 @@ impl DiscoverView {
         }
     }
 
+    /// Initial loads once the daemon answers.
+    pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.personas
+            .load(|v: &mut Self| &mut v.personas, window, cx);
+    }
+
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.personas = Personas::default();
+        self.persona.clear();
         self.jobs.clear();
         self.job = None;
         self.rows.clear();
@@ -327,8 +341,10 @@ impl DiscoverView {
         cx.notify();
     }
 
-    fn start(&mut self, args: Value, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts a `job.start` with `args` and the chosen persona.
+    fn start(&mut self, mut args: Value, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
+        Personas::arg(&mut args, &self.persona);
         let crawl = args["kind"] == "crawl";
         self.task = Some(shared::request(
             window,
@@ -433,6 +449,19 @@ impl DiscoverView {
         }
     }
 
+    fn persona_choice(&self, id: &'static str, cx: &Context<Self>) -> impl IntoElement {
+        self.personas.dropdown(
+            id,
+            &self.persona,
+            |v: &mut Self| &mut v.personas,
+            cx,
+            |view: &mut Self, key, _, cx| {
+                view.persona = key;
+                cx.notify();
+            },
+        )
+    }
+
     fn form(&self, cx: &Context<Self>) -> Div {
         let busy = self.task.is_some();
         if self.tab == 0 {
@@ -489,6 +518,7 @@ impl DiscoverView {
                                     cx.notify();
                                 })),
                         )
+                        .child(self.persona_choice("crawl-persona", cx))
                         .child(div().flex_1())
                         .child(
                             widgets::button("crawl-start", "Start crawl", cx)
@@ -567,6 +597,7 @@ impl DiscoverView {
                                         cx,
                                     ))),
                             )
+                            .child(self.persona_choice("content-persona", cx))
                             .child(
                                 widgets::button("content-start", "Start discovery", cx)
                                     .primary()

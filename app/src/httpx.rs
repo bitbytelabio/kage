@@ -1,6 +1,6 @@
 //! Editable HTTP message text: parsing, wire form, and Intruder `§` markers.
 
-use std::{collections::HashMap, ops::Range};
+use std::ops::Range;
 
 const MARK: char = '§';
 
@@ -53,31 +53,101 @@ fn is_header(line: &str, name: &str) -> bool {
         .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
 }
 
-/// `text` as an HTTP/1 message with CRLF line ends. With `update_length`, `Content-Length`
-/// matches the body (bytes, not counting `§` when `marked`); without, the headers stay as
-/// typed.
-fn wire(text: &str, marked: bool, update_length: bool) -> String {
+/// Where `src_len` bytes of the text at `src` went in the wire form: `len` bytes at `at`, the
+/// same bytes when `copied`, else a rewritten `Content-Length` line.
+struct Span {
+    src: usize,
+    src_len: usize,
+    at: usize,
+    len: usize,
+    copied: bool,
+}
+
+/// `text` as an HTTP/1 message with CRLF line ends, and where each head line and the body
+/// went. With `update_length`, `Content-Length` matches the body; without, the headers stay
+/// as typed. Line ends and blank head lines have no span.
+fn wire(text: &str, update_length: bool) -> (String, Vec<Span>) {
     let (head, body) = split(text);
-    let mut lines: Vec<String> = head_lines(head)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if update_length {
-        let mut len = body.len();
-        if marked {
-            len -= body.matches(MARK).count() * MARK.len_utf8();
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut src = 0;
+    for line in head.split('\n') {
+        let bare = line.strip_suffix('\r').unwrap_or(line);
+        if !bare.is_empty() {
+            lines.push((src, bare));
         }
-        let at = lines.iter().position(|l| is_header(l, "content-length"));
-        match at {
-            Some(i) => lines[i] = format!("Content-Length: {len}"),
-            None if !body.is_empty() => lines.push(format!("Content-Length: {len}")),
-            None => (),
-        }
+        src += line.len() + 1;
     }
-    let mut out = lines.join("\r\n");
+    let length = update_length.then(|| format!("Content-Length: {}", body.len()));
+    let rewrite = length.as_ref().and_then(|_| {
+        lines
+            .iter()
+            .position(|(_, l)| is_header(l, "content-length"))
+    });
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut spans = Vec::with_capacity(lines.len() + 1);
+    for (i, &(src, line)) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\r\n");
+        }
+        let copied = rewrite != Some(i);
+        let emitted = match &length {
+            Some(l) if !copied => l.as_str(),
+            _ => line,
+        };
+        spans.push(Span {
+            src,
+            src_len: line.len(),
+            at: out.len(),
+            len: emitted.len(),
+            copied,
+        });
+        out.push_str(emitted);
+    }
+    if let Some(l) = &length
+        && rewrite.is_none()
+        && !body.is_empty()
+    {
+        if !lines.is_empty() {
+            out.push_str("\r\n");
+        }
+        out.push_str(l);
+    }
     out.push_str("\r\n\r\n");
+    spans.push(Span {
+        src: text.len() - body.len(),
+        src_len: body.len(),
+        at: out.len(),
+        len: body.len(),
+        copied: true,
+    });
     out.push_str(body);
-    out
+    (out, spans)
+}
+
+/// Where offset `p` of the text lands in the wire form (see [`wire`]). An offset in a dropped
+/// line end goes to the end of the span before it, or with `up` to the start of the span after
+/// it; one inside a rewritten span has no place (`None`).
+fn wire_offset(spans: &[Span], p: usize, up: bool) -> Option<usize> {
+    let mut before = 0;
+    for s in spans {
+        if p < s.src {
+            return Some(if up { s.at } else { before });
+        }
+        let off = p - s.src;
+        if off <= s.src_len {
+            return if s.copied {
+                Some(s.at + off)
+            } else if off == 0 {
+                Some(s.at)
+            } else if off == s.src_len {
+                Some(s.at + s.len)
+            } else {
+                None
+            };
+        }
+        before = s.at + s.len;
+    }
+    Some(before)
 }
 
 /// Where each line of `text` ends and how it goes on the wire: `␍␊` for the head and the
@@ -104,7 +174,7 @@ pub(super) fn line_ends(text: &str) -> Vec<(usize, &'static str)> {
 /// `text` as an HTTP/1 message with CRLF line ends; `Content-Length` matches the body when
 /// `update_length`, else stays as typed.
 pub(super) fn to_wire_with(text: &str, update_length: bool) -> String {
-    wire(text, false, update_length)
+    wire(text, update_length).0
 }
 
 /// What "Copy as" writes.
@@ -231,49 +301,54 @@ pub(super) fn target_url(origin: &str, start_line: &str) -> String {
     }
 }
 
-/// The text without `§` pairs, and the marked texts in order.
+/// The wire form of a `§`-marked request (that of the text without the `§`s, see
+/// [`to_wire_with`]) and the byte range of each marked value in it, in order: `wire[r]` is the
+/// value, or the value with CRLF head line ends when it spans head lines. `§§` is an empty
+/// range, an insertion point.
 ///
-/// Each marked text must be the next occurrence of that text in the request (the daemon
-/// replaces occurrences in that order), else the error names the marker to fix.
-pub(super) fn markers(text: &str) -> Result<(String, Vec<String>), String> {
-    let mut clean = String::with_capacity(text.len());
-    let mut spans: Vec<(usize, String)> = Vec::new();
-    let mut open: Option<usize> = None;
-    for ch in text.chars() {
-        if ch != MARK {
-            clean.push(ch);
-            continue;
-        }
-        match open.take() {
-            None => open = Some(clean.len()),
-            Some(start) if start == clean.len() => return Err("Empty § marker".into()),
-            Some(start) => spans.push((start, clean[start..].to_owned())),
-        }
-    }
-    if open.is_some() {
-        return Err("Unbalanced § markers".into());
-    }
-    let mut next: HashMap<&str, usize> = HashMap::new();
-    for (n, (offset, marked)) in spans.iter().enumerate() {
-        let from = next.get(marked.as_str()).copied().unwrap_or(0);
-        let found = clean[from..].find(marked.as_str()).map(|i| i + from);
-        if found != Some(*offset) {
-            return Err(format!(
-                "Marker {} ({marked:?}) also appears earlier in the request; mark that occurrence or widen the selection",
-                n + 1
-            ));
-        }
-        next.insert(marked, offset + marked.len());
-    }
-    Ok((clean, spans.into_iter().map(|(_, m)| m).collect()))
-}
-
-/// The wire form of a `§`-marked request: clean text and marker texts (see [`markers`]).
-pub(super) fn intruder_request(
+/// Fails on an odd number of `§`, and on a marker edge inside `Content-Length` when
+/// `update_length` rewrites that header.
+pub(super) fn wire_positions(
     text: &str,
     update_length: bool,
-) -> Result<(String, Vec<String>), String> {
-    markers(&wire(text, true, update_length))
+) -> Result<(String, Vec<Range<usize>>), String> {
+    let mut clean = String::with_capacity(text.len());
+    let mut marked: Vec<Range<usize>> = Vec::new();
+    let mut parts = text.split(MARK);
+    clean.push_str(parts.next().unwrap_or_default());
+    while let Some(value) = parts.next() {
+        let Some(after) = parts.next() else {
+            return Err("Unbalanced § markers".into());
+        };
+        let start = clean.len();
+        clean.push_str(value);
+        marked.push(start..clean.len());
+        clean.push_str(after);
+    }
+    let (wire, spans) = wire(&clean, update_length);
+    let ranges: Vec<Range<usize>> = marked
+        .into_iter()
+        .enumerate()
+        .map(|(n, r)| {
+            let (start, end) = if r.is_empty() {
+                let at = wire_offset(&spans, r.start, /* up= */ false);
+                (at, at)
+            } else {
+                (
+                    wire_offset(&spans, r.start, /* up= */ false),
+                    wire_offset(&spans, r.end, /* up= */ true),
+                )
+            };
+            start.zip(end).map(|(s, e)| s..e).ok_or_else(|| {
+                format!(
+                    "Marker {} is inside Content-Length, which Update Content-Length rewrites: \
+                     move the marker or turn that off",
+                    n + 1
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((wire, ranges))
 }
 
 /// Marks every non-empty value of `k=v` pairs separated by `sep`.
@@ -288,14 +363,61 @@ fn mark_pairs(pairs: &str, sep: char) -> String {
         .join(&sep.to_string())
 }
 
-/// Marks the values of query parameters, url-encoded form fields and cookies; text that
-/// already holds markers is returned as is.
+/// Marks the string (inside the quotes) and number values of a JSON text, not its keys; the
+/// text is scanned as written, so malformed JSON is marked as far as it goes.
+fn mark_json(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len() + 16);
+    let mut copied = 0;
+    let mark = |out: &mut String, copied: &mut usize, value: Range<usize>| {
+        out.push_str(&body[*copied..value.start]);
+        out.push(MARK);
+        out.push_str(&body[value.clone()]);
+        out.push(MARK);
+        *copied = value.end;
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'"' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                if end >= bytes.len() {
+                    break;
+                }
+                let key = body[end + 1..].trim_start().starts_with(':');
+                if !key && end > start {
+                    mark(&mut out, &mut copied, start..end);
+                }
+                i = end + 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let end = bytes[i..]
+                    .iter()
+                    .position(|b| !matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'))
+                    .map_or(bytes.len(), |n| i + n);
+                mark(&mut out, &mut copied, i..end);
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&body[copied..]);
+    out
+}
+
+/// Marks the values of query parameters, url-encoded form fields, JSON bodies (a JSON
+/// `Content-Type`, or none and a body starting with `{` or `[`) and cookies; text that already
+/// holds markers is returned as is.
 pub(super) fn auto_markers(text: &str) -> String {
     if text.contains(MARK) {
         return text.to_owned();
     }
     let (head, body) = split(text);
-    let mut form = false;
+    let mut content_type: Option<String> = None;
     let mut lines: Vec<String> = Vec::new();
     for (i, line) in head_lines(head).enumerate() {
         if i == 0 {
@@ -315,17 +437,17 @@ pub(super) fn auto_markers(text: &str) -> String {
             let (k, v) = line.split_once(':').unwrap_or((line, ""));
             lines.push(format!("{k}:{}", mark_pairs(v, ';')));
         } else {
-            form |= is_header(line, "content-type")
-                && line
-                    .to_ascii_lowercase()
-                    .contains("application/x-www-form-urlencoded");
+            if is_header(line, "content-type") {
+                content_type = Some(line.to_ascii_lowercase());
+            }
             lines.push(line.to_owned());
         }
     }
-    let body = if form {
-        mark_pairs(body, '&')
-    } else {
-        body.to_owned()
+    let body = match content_type.as_deref() {
+        Some(ct) if ct.contains("application/x-www-form-urlencoded") => mark_pairs(body, '&'),
+        Some(ct) if ct.contains("json") => mark_json(body),
+        None if body.trim_start().starts_with(['{', '[']) => mark_json(body),
+        _ => body.to_owned(),
     };
     format!("{}\n\n{body}", lines.join("\n"))
 }
@@ -438,20 +560,77 @@ mod tests {
         );
     }
 
+    /// The wire text and the text at each range, checking the wire is the unmarked text's.
+    fn positions(text: &str, update_length: bool) -> (String, Vec<String>) {
+        let (wire, ranges) = wire_positions(text, update_length).unwrap();
+        assert_eq!(wire, to_wire_with(&clear_markers(text), update_length));
+        let values = ranges.into_iter().map(|r| wire[r].to_owned()).collect();
+        (wire, values)
+    }
+
     #[test]
-    fn markers_follow_daemon_order() {
-        let (clean, marks) = markers("GET /?a=§1§&b=§1§ HTTP/1.1").unwrap();
-        assert_eq!(clean, "GET /?a=1&b=1 HTTP/1.1");
-        assert_eq!(marks, ["1", "1"]);
-        let err = markers("GET /1?a=§1§ HTTP/1.1").unwrap_err();
-        assert!(err.contains("also appears earlier"), "{err}");
-        assert_eq!(markers("a§b").unwrap_err(), "Unbalanced § markers");
-        assert_eq!(markers("a§§b").unwrap_err(), "Empty § marker");
-        let (wire, marks) = intruder_request("POST / HTTP/1.1\n\nx=§ab§", true).unwrap();
-        assert_eq!(wire, "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nx=ab");
-        assert_eq!(marks, ["ab"]);
-        let (wire, _) = intruder_request("POST / HTTP/1.1\n\nx=§ab§", false).unwrap();
-        assert_eq!(wire, "POST / HTTP/1.1\r\n\r\nx=ab");
+    fn empty_marker_is_an_insertion_point() {
+        let (wire, ranges) = wire_positions("GET /?q=§§ HTTP/1.1\nHost: x\n\n", true).unwrap();
+        assert_eq!(wire, "GET /?q= HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(ranges, [Range { start: 8, end: 8 }]);
+        let (wire, ranges) = wire_positions("POST / HTTP/1.1\n\n§§", true).unwrap();
+        assert_eq!(wire, "POST / HTTP/1.1\r\n\r\n");
+        let end = wire.len();
+        assert_eq!(ranges, [Range { start: end, end }]);
+    }
+
+    #[test]
+    fn repeated_values_keep_their_own_position() {
+        let (wire, ranges) = wire_positions("GET /1?a=§1§&b=§1§ HTTP/1.1\n\n", true).unwrap();
+        assert_eq!(ranges, [9..10, 13..14]);
+        assert_eq!(&wire[..14], "GET /1?a=1&b=1");
+        assert_eq!(
+            wire_positions("a§b", true).unwrap_err(),
+            "Unbalanced § markers"
+        );
+        assert_eq!(
+            wire_positions("a§b§c§", true).unwrap_err(),
+            "Unbalanced § markers"
+        );
+    }
+
+    #[test]
+    fn positions_follow_line_ends_and_a_rewritten_length() {
+        // Content-Length grows from one digit to two before the marked body value.
+        let text = "POST / HTTP/1.1\r\nX-A: §h§\nContent-Length: 1\n\nb=§vv§\nline2";
+        let (wire, values) = positions(text, true);
+        assert!(wire.contains("\r\nContent-Length: 10\r\n\r\n"), "{wire}");
+        assert_eq!(values, ["h", "vv"]);
+        // The header is appended after the marked last head line.
+        let (_, values) = positions("POST / HTTP/1.1\nX-A: §a§\n\n§x§", true);
+        assert_eq!(values, ["a", "x"]);
+        // A value spanning head lines goes out with CRLF.
+        let (_, values) = positions("GET / HTTP/1.1\nA: §1\nB: 2§\n\n", false);
+        assert_eq!(values, ["1\r\nB: 2"]);
+        // A rewritten Content-Length cannot hold a marker; one typed as is can.
+        let marked_length = "POST / HTTP/1.1\nContent-Length: §5§\n\nhello";
+        assert!(
+            wire_positions(marked_length, true)
+                .unwrap_err()
+                .starts_with("Marker 1 is inside Content-Length")
+        );
+        assert_eq!(positions(marked_length, false).1, ["5"]);
+    }
+
+    #[test]
+    fn auto_marks_json_values() {
+        let text = "POST / HTTP/1.1\nContent-Type: application/json\n\n\
+                    {\"a\": \"x\", \"n\": -1.5e3, \"l\": [1, \"y\\\"z\"], \"b\": true, \"e\": \"\"}";
+        assert!(
+            auto_markers(text).ends_with(
+                "\n\n{\"a\": \"§x§\", \"n\": §-1.5e3§, \"l\": [§1§, \"§y\\\"z§\"], \"b\": true, \"e\": \"\"}"
+            ),
+            "{}",
+            auto_markers(text)
+        );
+        assert!(auto_markers("POST / HTTP/1.1\n\n[2]").ends_with("\n\n[§2§]"));
+        let plain = "POST / HTTP/1.1\nContent-Type: text/plain\n\n{\"a\": 1}";
+        assert!(auto_markers(plain).ends_with("\n\n{\"a\": 1}"));
     }
 
     #[test]

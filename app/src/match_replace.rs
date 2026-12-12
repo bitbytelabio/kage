@@ -1057,6 +1057,14 @@ impl Render for MatchReplaceView {
                                 .ghost()
                                 .disabled(busy)
                                 .on_click(cx.listener(move |view, _, window, cx| {
+                                    // The form and the JSON editor stop pointing at the
+                                    // removed rule, else Save would set a deleted id.
+                                    if view.editing.as_ref() == Some(&rm_id) {
+                                        view.clear_form(window, cx);
+                                    }
+                                    if view.json.as_ref().is_some_and(|(id, _)| *id == rm_id) {
+                                        view.json = None;
+                                    }
                                     view.run([("rewrite.rm", json!({"id": rm_id}))], window, cx)
                                 })),
                         )

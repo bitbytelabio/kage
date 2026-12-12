@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::{
     field, fill,
     grid::{self, Grid, GridRow},
+    intruder::Personas,
     live::Job,
     message::Message,
     shared::{self, Handoff, ToolEvent},
@@ -68,6 +69,9 @@ pub(super) struct SequencerView {
     form_field: Entity<InputState>,
     custom: Entity<InputState>,
     count: Entity<InputState>,
+    personas: Personas,
+    /// The persona key the live capture sends as; "" = none.
+    persona: String,
     tokens: Entity<EditorState>,
     job: Option<i64>,
     job_state: String,
@@ -115,6 +119,8 @@ impl SequencerView {
             form_field: field("Field name", window, cx),
             custom: field("Regex with one capture group", window, cx),
             count,
+            personas: Personas::default(),
+            persona: String::new(),
             tokens: cx.new(|cx| {
                 EditorState::new(window, cx)
                     .line_number(true)
@@ -133,7 +139,15 @@ impl SequencerView {
         }
     }
 
+    /// Initial loads once the daemon answers.
+    pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.personas
+            .load(|v: &mut Self| &mut v.personas, window, cx);
+    }
+
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.personas = Personas::default();
+        self.persona.clear();
         self.requests.clear();
         self.selected = None;
         self.cookies.clear();
@@ -241,6 +255,7 @@ impl SequencerView {
         };
         let mut args =
             json!({"kind": "sequencer", "from": id, "count": count, "label": "Sequencer"});
+        Personas::arg(&mut args, &self.persona);
         match self.location {
             0 => match self.cookies.get(self.cookie) {
                 Some(name) => args["cookie"] = json!(name),
@@ -442,6 +457,16 @@ impl SequencerView {
                             .gap_2()
                             .child(widgets::label("Tokens to capture", cx))
                             .child(div().w(px(80.)).child(widgets::input(&self.count, "Tokens to capture", cx)))
+                            .child(self.personas.dropdown(
+                                "seq-persona",
+                                &self.persona,
+                                |v: &mut Self| &mut v.personas,
+                                cx,
+                                |view: &mut Self, key, _, cx| {
+                                    view.persona = key;
+                                    cx.notify();
+                                },
+                            ))
                             .child(
                                 widgets::button("seq-start", "Start live capture", cx)
                                     .primary()
