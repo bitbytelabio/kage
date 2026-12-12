@@ -1,0 +1,554 @@
+use super::*;
+use preferences::{Density, Preferences, Preset, Tile};
+
+const PAGES: [&str; 2] = ["Appearance & Brand Logo", "Layout & Startup"];
+
+pub(super) struct Settings {
+    page: usize,
+    search: Entity<InputState>,
+    accent: Entity<InputState>,
+    ui: Entity<InputState>,
+    mono: Entity<InputState>,
+    pub error: Option<String>,
+    pub theme_error: Option<String>,
+    pub logo_error: Option<String>,
+}
+
+impl Settings {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        let search = field("Search settings…", window, cx);
+        cx.subscribe(&search, |app, input, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                let query = input.read(cx).value().to_lowercase();
+                if !PAGES[app.settings.page].to_lowercase().contains(&query)
+                    && let Some(page) = PAGES
+                        .iter()
+                        .position(|name| name.to_lowercase().contains(&query))
+                {
+                    app.settings.page = page;
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        let accent = field("#RRGGBB", window, cx);
+        let ui = field("Inter", window, cx);
+        let mono = field("JetBrains Mono", window, cx);
+        for (i, input) in [&accent, &ui, &mono].into_iter().enumerate() {
+            cx.subscribe(input, move |app, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    app.apply_field(i, cx);
+                }
+            })
+            .detach();
+        }
+        Self {
+            page: 0,
+            search,
+            accent,
+            ui,
+            mono,
+            error: None,
+            theme_error: None,
+            logo_error: None,
+        }
+    }
+}
+
+fn row(label: &'static str) -> Div {
+    h_flex()
+        .flex_none()
+        .min_h(px(34.))
+        .gap_2()
+        .child(div().w(px(108.)).flex_none().child(label))
+}
+
+fn heading(label: &'static str, cx: &App) -> Div {
+    div()
+        .text_size(px(14.))
+        .line_height(px(20.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().accent_foreground)
+        .child(label)
+}
+
+impl Desktop {
+    pub(super) fn start_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = &mut self.settings;
+        s.page = 0;
+        s.error = None;
+        fill(&s.search, "", window, cx);
+        s.search.focus_handle(cx).focus(window, cx);
+        self.sync_fields(window, cx);
+    }
+
+    fn sync_fields(&self, window: &mut Window, cx: &mut App) {
+        let p = &self.store.prefs;
+        let c = cx.theme().primary.to_rgb();
+        fill(
+            &self.settings.accent,
+            format!(
+                "#{:02X}{:02X}{:02X}",
+                (c.r * 255.).round() as u8,
+                (c.g * 255.).round() as u8,
+                (c.b * 255.).round() as u8
+            ),
+            window,
+            cx,
+        );
+        fill(&self.settings.ui, p.ui_font.clone(), window, cx);
+        fill(&self.settings.mono, p.mono_font.clone(), window, cx);
+    }
+
+    fn apply_field(&mut self, i: usize, cx: &mut Context<Self>) {
+        let s = &self.settings;
+        let value = [&s.accent, &s.ui, &s.mono][i].read(cx).value();
+        let text = value.trim();
+        let p = &mut self.store.prefs;
+        let result = if i == 0 {
+            p.set_accent(text)
+        } else if !self.fonts.iter().any(|f| f == text)
+            && !matches!(
+                text,
+                "Inter" | "JetBrains Mono" | "SF Mono" | ".SystemUIFont"
+            )
+        {
+            Err("Enter an installed font family.")
+        } else {
+            if i == 1 {
+                p.ui_font = text.to_owned();
+            } else {
+                p.mono_font = text.to_owned();
+            }
+            Ok(())
+        };
+        match result {
+            Ok(()) => self.apply_preferences(cx),
+            Err(e) => {
+                self.settings.error = Some(e.into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_preferences(&mut self, cx: &mut Context<Self>) {
+        self.settings.error = None;
+        self.metrics = theme::apply(&self.store.prefs, self.custom.as_deref(), &self.fonts, cx);
+        self.brand
+            .tint(self.store.prefs.auto_tint.then_some(self.metrics.ink));
+        self.store.queue();
+        cx.notify();
+    }
+
+    fn load_theme(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
+        let job = self
+            .runtime
+            .spawn_blocking(move || (std::fs::read_to_string(&path), path));
+        self.theme_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                let load = || -> anyhow::Result<_> {
+                    let (content, path) = result?;
+                    let text = content?;
+                    theme::validate_custom(&text, cx.theme())?;
+                    Ok((text, path))
+                };
+                match load() {
+                    Ok((text, path)) => {
+                        app.settings.theme_error = None;
+                        app.custom = Some(text);
+                        app.store.prefs.theme_path = Some(path);
+                        app.apply_preferences(cx);
+                        app.sync_fields(window, cx);
+                    }
+                    Err(e) => {
+                        app.settings.theme_error = Some(format!("Theme not applied: {e}"));
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    pub(super) fn load_logo(
+        &mut self,
+        path: Option<PathBuf>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let renderer = cx.svg_renderer();
+        let scale = window.scale_factor();
+        let job = self
+            .runtime
+            .spawn_blocking(move || (Brand::load(path.as_deref(), &renderer, scale), path));
+        self.logo_task = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |app, cx| {
+                match result
+                    .map_err(anyhow::Error::from)
+                    .and_then(|(r, path)| r.map(|b| (b, path)))
+                {
+                    Ok((mut brand, path)) => {
+                        app.settings.logo_error = None;
+                        brand.tint(app.store.prefs.auto_tint.then_some(app.metrics.ink));
+                        app.brand = brand;
+                        if app.store.prefs.logo_path != path {
+                            app.store.prefs.logo_path = path;
+                            app.store.queue();
+                        }
+                    }
+                    Err(e) => app.settings.logo_error = Some(format!("Logo not applied: {e}")),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_task = None;
+        self.custom = None;
+        self.settings.theme_error = None;
+        self.store.protected = false;
+        self.store.prefs = Preferences::default();
+        self.connection.events.set_open(false);
+        self.previous = Some(self.root.clone());
+        self.apply_preferences(cx);
+        self.sync_fields(window, cx);
+        self.load_logo(None, window, cx);
+    }
+
+    fn choice(
+        &self,
+        label: &'static str,
+        active: bool,
+        cx: &Context<Self>,
+        edit: impl Fn(&mut Preferences) + 'static,
+    ) -> Button {
+        self.button(label, label)
+            .selected(active)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                edit(&mut app.store.prefs);
+                app.apply_preferences(cx);
+            }))
+    }
+
+    fn font_row(&self, mono: bool, cx: &Context<Self>) -> Div {
+        let p = &self.store.prefs;
+        let (label, field, size, i) = if mono {
+            ("Monospace", &self.settings.mono, p.mono_size, 2usize)
+        } else {
+            ("UI font", &self.settings.ui, p.ui_size, 1usize)
+        };
+        let step = |amount: f32, icon: IconName, label: &'static str| {
+            Button::new((label, i))
+                .small()
+                .icon(icon)
+                .accessibility_label(label)
+                .tooltip(label)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let p = &mut app.store.prefs;
+                    let size = if mono {
+                        &mut p.mono_size
+                    } else {
+                        &mut p.ui_size
+                    };
+                    *size = (*size + amount).clamp(10., 20.);
+                    app.apply_preferences(cx);
+                }))
+        };
+        row(label)
+            .child(
+                div()
+                    .flex_1()
+                    .max_w(px(242.))
+                    .min_w_0()
+                    .child(self.input(field, label)),
+            )
+            .child(
+                self.button(("apply-font", i), "Apply")
+                    .on_click(cx.listener(move |app, _, _, cx| app.apply_field(i, cx))),
+            )
+            .child(step(-0.5, IconName::Minus, "Decrease size"))
+            .child(div().w(px(54.)).text_center().child(format!("{size} px")))
+            .child(step(0.5, IconName::Plus, "Increase size"))
+    }
+
+    fn appearance(&self, cx: &Context<Self>) -> Div {
+        let p = &self.store.prefs;
+        let t = cx.theme();
+        let presets = [("Dark", Preset::Dark), ("Light", Preset::Light)].map(|(label, preset)| {
+            self.button(label, label)
+                .selected(p.preset == preset && self.custom.is_none())
+                .on_click(cx.listener(move |app, _, w, cx| {
+                    app.theme_task = None;
+                    app.custom = None;
+                    app.settings.theme_error = None;
+                    app.store.prefs.preset = preset;
+                    app.store.prefs.theme_path = None;
+                    app.apply_preferences(cx);
+                    app.sync_fields(w, cx);
+                }))
+        });
+        let swatches = theme::SWATCHES.map(|hex| {
+            let color = Hsla::from(rgb(preferences::hex(hex).unwrap()));
+            Button::new(hex)
+                .ghost()
+                .small()
+                .tooltip(hex)
+                .accessibility_label(hex)
+                .child(
+                    div()
+                        .size(px(19.))
+                        .rounded_full()
+                        .bg(color)
+                        .border_2()
+                        .border_color(if t.primary == color {
+                            t.foreground
+                        } else {
+                            color
+                        }),
+                )
+                .on_click(cx.listener(move |app, _, w, cx| {
+                    app.store.prefs.accent = Some(hex.into());
+                    fill(&app.settings.accent, hex, w, cx);
+                    app.apply_preferences(cx);
+                }))
+        });
+        let densities = [
+            ("Compact", Density::Compact),
+            ("Default", Density::Default),
+            ("Comfortable", Density::Comfortable),
+        ]
+        .map(|(label, d)| self.choice(label, p.density == d, cx, move |p| p.density = d));
+        let tiles = [
+            ("Neutral", Tile::Neutral),
+            ("Accent", Tile::Accent),
+            ("Transparent", Tile::Transparent),
+        ]
+        .map(|(label, tile)| self.choice(label, p.tile == tile, cx, move |p| p.tile = tile));
+        v_flex()
+            .gap(px(3.))
+            .child(heading("Appearance", cx))
+            .child(
+                row("Theme")
+                    .children(presets)
+                    .child(
+                        self.button("import", "Import Custom Theme…")
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.pick(false, w, cx, |app, path, w, cx| {
+                                    app.load_theme(path, w, cx)
+                                });
+                            })),
+                    )
+                    .when_some(p.theme_path.clone(), |el, path| {
+                        el.child(
+                            self.button("reload", "Reload")
+                                .tooltip(path.display().to_string())
+                                .on_click(cx.listener(move |app, _, w, cx| {
+                                    app.load_theme(path.clone(), w, cx)
+                                })),
+                        )
+                    }),
+            )
+            .when_some(self.settings.theme_error.clone(), |el, e| {
+                el.child(div().text_color(t.warning).child(e))
+            })
+            .child(
+                row("Accent")
+                    .children(swatches)
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .child(self.input(&self.settings.accent, "Custom hex")),
+                    )
+                    .child(
+                        self.button("hex", "Apply")
+                            .on_click(cx.listener(|app, _, _, cx| app.apply_field(0, cx))),
+                    )
+                    .when(p.accent.is_some(), |el| {
+                        el.child(self.button("accent-reset", "Reset").ghost().on_click(
+                            cx.listener(|app, _, w, cx| {
+                                app.store.prefs.accent = None;
+                                app.apply_preferences(cx);
+                                app.sync_fields(w, cx);
+                            }),
+                        ))
+                    }),
+            )
+            .child(row("Density").children(densities))
+            .child(self.font_row(false, cx))
+            .child(self.font_row(true, cx))
+            .when_some(self.settings.error.clone(), |el, e| {
+                el.child(div().text_color(t.danger).child(e))
+            })
+            .child(div().my_1().h(px(1.)).bg(t.border))
+            .child(heading("Brand logo", cx))
+            .child(
+                row("Preview")
+                    .gap_4()
+                    .child(self.brand.mark(self.metrics, false))
+                    .child(self.lockup()),
+            )
+            .child(
+                row("File")
+                    .child(
+                        self.button("choose-logo", "Choose Custom SVG / PNG…")
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.pick(false, w, cx, |app, path, w, cx| {
+                                    app.load_logo(Some(path), w, cx)
+                                })
+                            })),
+                    )
+                    .child(
+                        self.button("default-logo", "Reset to Default")
+                            .ghost()
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.store.prefs.tile = Tile::Neutral;
+                                app.store.prefs.auto_tint = true;
+                                app.apply_preferences(cx);
+                                app.load_logo(None, w, cx);
+                            })),
+                    ),
+            )
+            .when_some(self.settings.logo_error.clone(), |el, e| {
+                el.child(div().text_color(t.warning).child(e))
+            })
+            .child(row("Tile style").children(tiles))
+            .child(
+                row("Tint").child(
+                    self.choice("Auto-Tint Monochrome", p.auto_tint, cx, |p| {
+                        p.auto_tint = !p.auto_tint
+                    })
+                    .when(p.auto_tint, |b| b.icon(IconName::Check)),
+                ),
+            )
+    }
+
+    pub(super) fn settings(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let s = &self.settings;
+        let query = s.search.read(cx).value().to_lowercase();
+        let pages = PAGES
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| name.to_lowercase().contains(&query))
+            .map(|(i, &name)| {
+                self.button(("page", i), name)
+                    .ghost()
+                    .selected(i == s.page)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.settings.page = i;
+                        cx.notify();
+                    }))
+            });
+        let body = if !PAGES[s.page].to_lowercase().contains(&query) {
+            div().child("No matching settings")
+        } else if s.page == 0 {
+            self.appearance(cx)
+        } else {
+            v_flex()
+                .gap_4()
+                .child(heading(PAGES[1], cx))
+                .child(format!(
+                    "Event log height: {:.0}%",
+                    self.store.prefs.drawer_fraction * 100.
+                ))
+                .child(
+                    h_flex().child(self.button("reset-layout", "Reset layout").on_click(
+                        cx.listener(|app, _, _, cx| {
+                            app.connection.events.set_open(false);
+                            app.previous = Some(app.root.clone());
+                            app.store.prefs.drawer_fraction = 0.35;
+                            app.store.queue();
+                            cx.notify();
+                        }),
+                    )),
+                )
+        };
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .h(px(44.))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex_none()
+                    .px_5()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
+                    .child(
+                        Button::new("settings-close")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .accessibility_label("Close settings")
+                            .on_click(cx.listener(|app, _, w, cx| app.dismiss(w, cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_stretch()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        v_flex()
+                            .w(px(260.))
+                            .flex_none()
+                            .border_r_1()
+                            .border_color(t.border)
+                            .bg(t.secondary)
+                            .p_4()
+                            .gap_2()
+                            .child(self.input(&s.search, "Search settings").cleanable(true))
+                            .child(
+                                div()
+                                    .mt_3()
+                                    .mb_1()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("User interface"),
+                            )
+                            .children(pages),
+                    )
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .bg(t.popover)
+                            .overflow_y_scroll()
+                            .px_5()
+                            .py_3()
+                            .child(body),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_4()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .flex_none()
+                    .child(
+                        self.button("reset-all", "Reset preferences")
+                            .on_click(cx.listener(|app, _, w, cx| app.reset(w, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(if self.store.status.starts_with("Not saved") {
+                                t.warning
+                            } else {
+                                t.muted_foreground
+                            })
+                            .child(self.store.status.clone()),
+                    )
+                    .child(self.close_button(cx).primary().min_w(px(84.))),
+            )
+    }
+}

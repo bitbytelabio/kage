@@ -1,0 +1,243 @@
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use kage_rpc::paths::{create_dir_0700, user_kage_dir, write_atomic_0600};
+use serde::{Deserialize, Serialize};
+use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) enum Preset {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) enum Density {
+    #[default]
+    Compact,
+    Default,
+    Comfortable,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) enum Tile {
+    #[default]
+    Neutral,
+    Accent,
+    Transparent,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Preferences {
+    pub preset: Preset,
+    pub theme_path: Option<PathBuf>,
+    pub accent: Option<String>,
+    pub density: Density,
+    pub ui_font: String,
+    pub ui_size: f32,
+    pub mono_font: String,
+    pub mono_size: f32,
+    pub logo_path: Option<PathBuf>,
+    pub tile: Tile,
+    pub auto_tint: bool,
+    pub drawer_fraction: f32,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            preset: Preset::Dark,
+            theme_path: None,
+            accent: None,
+            density: Density::Compact,
+            ui_font: "Inter".into(),
+            ui_size: 12.5,
+            mono_font: "JetBrains Mono".into(),
+            mono_size: 12.5,
+            logo_path: None,
+            tile: Tile::Neutral,
+            auto_tint: true,
+            drawer_fraction: 0.35,
+        }
+    }
+}
+
+pub(super) fn hex(value: &str) -> Option<u32> {
+    let digits = value.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+impl Preferences {
+    pub(super) fn set_accent(&mut self, value: &str) -> Result<(), &'static str> {
+        hex(value).ok_or("Use #RRGGBB, for example #3574F0.")?;
+        self.accent = Some(value.to_ascii_uppercase());
+        Ok(())
+    }
+
+    fn load(dir: &Path) -> io::Result<Self> {
+        let bytes = match fs::read(dir.join("preferences.json")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            result => result?,
+        };
+        let p: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if p.accent.as_deref().is_some_and(|v| hex(v).is_none())
+            || !(0.2..=0.7).contains(&p.drawer_fraction)
+            || [p.ui_size, p.mono_size]
+                .iter()
+                .any(|s| !(10.0..=20.0).contains(s))
+            || p.ui_font.trim().is_empty()
+            || p.mono_font.trim().is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid appearance settings",
+            ));
+        }
+        Ok(p)
+    }
+
+    fn save(&self, dir: &Path) -> io::Result<()> {
+        create_dir_0700(dir)?;
+        write_atomic_0600(
+            &dir.join("preferences.json"),
+            &serde_json::to_vec_pretty(self)?,
+        )
+    }
+}
+
+pub(super) fn directory() -> Option<PathBuf> {
+    user_kage_dir().map(|root| root.join("desktop"))
+}
+
+pub(super) type Receipt = (u64, Result<(), String>);
+
+pub(super) struct Store {
+    pub prefs: Preferences,
+    pub status: String,
+    pub protected: bool,
+    revision: u64,
+    sender: Option<watch::Sender<(u64, Preferences)>>,
+}
+
+impl Store {
+    pub(super) fn load(dir: Option<&Path>) -> Self {
+        let (prefs, status, protected) = match dir.map(Preferences::load) {
+            None => (
+                Preferences::default(),
+                "Not saved: no user directory.".into(),
+                false,
+            ),
+            Some(Err(e)) => (
+                Preferences::default(),
+                format!("Not saved: {e}. Reset preferences to replace the file."),
+                true,
+            ),
+            Some(Ok(p)) => (p, String::new(), false),
+        };
+        Self {
+            prefs,
+            status,
+            protected,
+            revision: 0,
+            sender: None,
+        }
+    }
+
+    pub(super) fn start(
+        &mut self,
+        runtime: &Handle,
+        dir: PathBuf,
+    ) -> (watch::Receiver<Receipt>, JoinHandle<()>) {
+        let (tx, mut rx) = watch::channel((0, self.prefs.clone()));
+        self.sender = Some(tx);
+        let (notify, receipts) = watch::channel((0, Ok(())));
+        let writer = runtime.spawn(async move {
+            // Each change replaces the pending snapshot, never the write in progress.
+            while rx.changed().await.is_ok() {
+                let (rev, prefs) = rx.borrow_and_update().clone();
+                let dir = dir.clone();
+                let result = tokio::task::spawn_blocking(move || prefs.save(&dir))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+                let _ = notify.send_replace((rev, result));
+            }
+        });
+        (receipts, writer)
+    }
+
+    pub(super) fn queue(&mut self) {
+        if self.protected {
+            return;
+        }
+        if let Some(sender) = &self.sender {
+            self.revision += 1;
+            self.status = "Saving…".into();
+            if sender.send((self.revision, self.prefs.clone())).is_err() {
+                self.status = "Not saved: writer stopped.".into();
+            }
+        }
+    }
+
+    pub(super) fn receipt(&mut self, (rev, result): Receipt) {
+        if self.revision == rev {
+            self.status = match result {
+                Ok(()) => "Saved".into(),
+                Err(e) => format!("Not saved: {e}"),
+            };
+        }
+    }
+
+    pub(super) fn close(&mut self) {
+        self.sender.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::project::Fixture;
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn writes_latest_and_protects_corrupt_file() {
+        let tmp = Fixture::new("prefs");
+        let dir = tmp.0.join("desktop");
+        let mut store = Store::load(Some(&dir));
+        let (receipts, writer) = store.start(&Handle::current(), dir.clone());
+        store.prefs.preset = Preset::Light;
+        store.queue();
+        store.prefs.drawer_fraction = 0.61;
+        store.prefs.set_accent("#fedcba").unwrap();
+        assert!(store.prefs.set_accent("#+12345").is_err());
+        assert_eq!(store.prefs.accent.as_deref(), Some("#FEDCBA"));
+        store.queue();
+        store.close();
+        writer.await.unwrap();
+        store.receipt(receipts.borrow().clone());
+        assert_eq!(store.status, "Saved");
+        assert_eq!(Preferences::load(&dir).unwrap(), store.prefs);
+        let path = dir.join("preferences.json");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::write(&path, "{").unwrap();
+        let mut store = Store::load(Some(&dir));
+        assert!(store.protected);
+        assert_eq!(store.prefs, Preferences::default());
+        let (_, writer) = store.start(&Handle::current(), dir);
+        store.queue();
+        store.close();
+        writer.await.unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"{");
+        assert!(Store::load(None).status.contains("Not saved"));
+    }
+}

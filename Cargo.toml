@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "app"]
+default-members = ["crates/*"]
 exclude = ["crates/kage-rewrite/fuzz"]
 
 [workspace.package]
@@ -38,6 +39,7 @@ kage-sys = { path = "crates/kage-sys" }
 kage-vault = { path = "crates/kage-vault", default-features = false }
 
 # third-party
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 aes = "0.9"
 arc-swap = "1"
 cookie = "0.18"
