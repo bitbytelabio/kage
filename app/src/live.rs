@@ -1,9 +1,10 @@
 //! The live Dashboard feed: jobs, issues and scope from `Call`, events from `Watch`.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -270,12 +271,46 @@ async fn fetch(api: &mut Api, dirty: &Dirty) -> Result<Vec<LiveUpdate>, String> 
     Ok(out)
 }
 
+/// The exchange ids the feed sent, at most `cap`: past it the earliest remembered is
+/// forgotten first, so the newest rows (where `until_known` stops) stay known.
+struct Known {
+    ids: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
+    cap: usize,
+}
+
+impl Known {
+    fn new(cap: usize) -> Self {
+        Self {
+            ids: HashSet::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+
+    /// Remembers `id`; false when it was known.
+    fn insert(&mut self, id: &str) -> bool {
+        if self.ids.contains(id) {
+            return false;
+        }
+        let id: Arc<str> = id.into();
+        self.ids.insert(id.clone());
+        self.order.push_back(id);
+        if self.order.len() > self.cap
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+        true
+    }
+}
+
 /// The rows of `items` whose id is not in `known` (now remembered), and whether any was.
-fn fresh(items: Vec<Row>, known: &mut HashSet<String>) -> (Vec<Row>, bool) {
+fn fresh(items: Vec<Row>, known: &mut Known) -> (Vec<Row>, bool) {
     let mut overlap = false;
     let mut new = Vec::with_capacity(items.len());
     for row in items {
-        if known.insert(row.id.clone()) {
+        if known.insert(&row.id) {
             new.push(row);
         } else {
             overlap = true;
@@ -289,7 +324,7 @@ fn fresh(items: Vec<Row>, known: &mut HashSet<String>) -> (Vec<Row>, bool) {
 /// the cursor after the last page read and the exchange count of the first page.
 async fn history(
     api: &mut Api,
-    known: &mut HashSet<String>,
+    known: &mut Known,
     limit: u32,
     pages: usize,
     until_known: bool,
@@ -348,7 +383,7 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
             return Ok(());
         }
     }
-    let mut known = HashSet::new();
+    let mut known = Known::new(KNOWN_CAP);
     let (rows, older, total) = history(&mut api, &mut known, 500, 10, false).await?;
     let mut last_total = total;
     if !send(LiveUpdate::Backlog { rows, older, total }).await {
@@ -376,9 +411,6 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
     loop {
         tokio::select! {
             _ = history_tick.tick() => {
-                if known.len() > KNOWN_CAP {
-                    known.clear();
-                }
                 // Up to 5000 new exchanges a second (a fast Intruder run).
                 let (rows, _, total) = history(&mut api, &mut known, 200, 25, true).await?;
                 if (!rows.is_empty() || total != last_total)
@@ -583,14 +615,32 @@ mod tests {
         assert_eq!(page.meta.next.as_deref(), Some("1:a"));
         assert_eq!(page.items[1].ct, "text/html");
         assert_eq!(page.items[1].parent, "z");
-        let mut known = HashSet::from(["a".to_owned()]);
+        let mut known = Known::new(10);
+        known.insert("a");
         let (new, overlap) = fresh(page.items, &mut known);
         assert!(overlap, "a was known");
         assert_eq!(new.len(), 1);
         assert_eq!(new[0].id, "b");
-        assert!(known.contains("b"));
-        let (new, overlap) = fresh(vec![Row::default()], &mut HashSet::new());
+        assert!(!known.insert("b"), "b is remembered");
+        let (new, overlap) = fresh(vec![Row::default()], &mut Known::new(10));
         assert!(!overlap && new.len() == 1);
+    }
+
+    #[test]
+    fn known_ids_forget_the_earliest_past_the_cap() {
+        let mut known = Known::new(3);
+        for id in ["a", "b", "c"] {
+            assert!(known.insert(id));
+        }
+        assert!(!known.insert("a"), "a repeat changes nothing");
+        assert!(known.insert("d"), "d is new; a, the earliest, is forgotten");
+        assert_eq!(known.ids.len(), 3);
+        assert!(!known.insert("b") && !known.insert("c") && !known.insert("d"));
+        assert!(known.insert("a"), "a was forgotten");
+        assert!(known.insert("e"));
+        // b and c went next, in the order they came; the newest stay.
+        assert!(!known.insert("d") && !known.insert("a") && !known.insert("e"));
+        assert_eq!(known.order, ["d", "a", "e"].map(Arc::<str>::from));
     }
 
     #[test]

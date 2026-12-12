@@ -30,6 +30,7 @@ const COLS: &[Col] = &[
     Col::Status,
     Col::Length,
     Col::Mime,
+    Col::Note,
 ];
 
 pub(super) struct LoggerView {
