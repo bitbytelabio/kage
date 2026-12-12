@@ -15,7 +15,9 @@ gpui-kit.workspace = true
 image = { workspace = true, features = ["png"] }
 jiff.workspace = true
 kage-rpc.workspace = true
+kage-scope.workspace = true
 nix = { workspace = true, features = ["signal", "process"] }
+regex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }

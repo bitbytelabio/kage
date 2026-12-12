@@ -39,6 +39,8 @@ pub(super) enum ToolEvent {
     Info(String),
     /// An Error line for the Event log.
     Error(String),
+    /// The browser profile "Open browser" starts changed.
+    DefaultBrowser(String),
 }
 
 const OFFLINE: &str = "Not connected to kaged";
@@ -164,6 +166,12 @@ pub(super) fn pick_file<V: 'static>(
             cx.notify();
         });
     })
+}
+
+/// A list reply: `{"items": [...]}`.
+#[derive(Deserialize)]
+pub(super) struct Items<T> {
+    pub items: Vec<T>,
 }
 
 /// A `job.rows` row.

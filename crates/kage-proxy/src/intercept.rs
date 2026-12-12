@@ -32,7 +32,8 @@ const MAX_DECODED_BODY: usize = 16 << 20;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InterceptConfig {
-    /// Source tags to hold; `""` is every connection without a tag.
+    /// Source tags to hold; `""` is every connection without a tag. An entry ending in `*`
+    /// selects every tag starting with what precedes it; only a trailing `*` is a wildcard.
     pub sources: BTreeSet<String>,
     /// Also hold responses of the selected sources.
     pub responses: bool,
@@ -352,9 +353,18 @@ struct State {
     seen: HashMap<String, Timestamp>,
 }
 
+/// Whether `sources` selects `tag`: an exact entry, or an entry ending in `*` whose prefix
+/// starts `tag` (`profile-*` = every browser profile, `*` = everything). `""` is untagged traffic.
+pub fn source_selected(sources: &BTreeSet<String>, tag: &str) -> bool {
+    sources.contains(tag)
+        || sources
+            .iter()
+            .any(|s| s.strip_suffix('*').is_some_and(|p| tag.starts_with(p)))
+}
+
 impl State {
     fn selects(&self, tag: &str, phase: InterceptPhase) -> bool {
-        self.cfg.sources.contains(tag)
+        source_selected(&self.cfg.sources, tag)
             && match phase {
                 InterceptPhase::Request => true,
                 InterceptPhase::Response => self.cfg.responses,
@@ -490,7 +500,10 @@ impl Intercept {
         let mut st = self.lock();
         st.prune_seen();
         let mut out: BTreeMap<&str, InterceptSource> = BTreeMap::new();
-        let tags = st.seen.keys().chain(st.cfg.sources.iter());
+        let tags = st
+            .seen
+            .keys()
+            .chain(st.cfg.sources.iter().filter(|s| !s.ends_with('*')));
         for tag in tags {
             out.entry(tag.as_str()).or_insert_with(|| InterceptSource {
                 tag: tag.clone(),
@@ -1008,4 +1021,22 @@ pub fn item_url(flow: &Flow, phase: InterceptPhase) -> String {
     let authority = u.authority().map_or("", |a| a.as_str());
     let pq = u.path_and_query().map_or("/", |p| p.as_str());
     format!("{scheme}://{authority}{pq}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_selected_matches_exact_and_prefix() {
+        let set: BTreeSet<String> = ["", "profile-*"].into_iter().map(String::from).collect();
+        assert!(source_selected(&set, ""));
+        assert!(source_selected(&set, "profile-desktop"));
+        assert!(!source_selected(&set, "profile"));
+        assert!(!source_selected(&set, "t1-i2"));
+
+        let all: BTreeSet<String> = ["*".to_owned()].into_iter().collect();
+        assert!(source_selected(&all, "x"));
+        assert!(source_selected(&all, ""));
+    }
 }

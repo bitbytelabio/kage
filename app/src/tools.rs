@@ -4,12 +4,13 @@ use gpui::{prelude::*, *};
 
 use super::{
     Desktop,
+    browser::BrowserView,
     collaborator::CollaboratorView,
     comparer::ComparerView,
     decoder::DecoderView,
     discover::DiscoverView,
     intruder::IntruderView,
-    live::Job,
+    live::{Job, ScopeInfo},
     logger::LoggerView,
     organizer::OrganizerView,
     preferences::Tool,
@@ -24,6 +25,7 @@ use super::{
 pub(super) struct Views {
     pub sitemap: Entity<SiteMapView>,
     proxy: Entity<ProxyView>,
+    browser: Entity<BrowserView>,
     intruder: Entity<IntruderView>,
     repeater: Entity<RepeaterView>,
     collaborator: Entity<CollaboratorView>,
@@ -48,12 +50,14 @@ fn listen<V: EventEmitter<ToolEvent>>(
 impl Views {
     pub(super) fn new(
         traffic: &Entity<Traffic>,
+        default_browser: String,
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) -> (Self, Vec<Subscription>) {
         let views = Self {
             sitemap: cx.new(|cx| SiteMapView::new(traffic.clone(), window, cx)),
             proxy: cx.new(|cx| ProxyView::new(traffic.clone(), window, cx)),
+            browser: cx.new(|cx| BrowserView::new(default_browser, window, cx)),
             intruder: cx.new(|cx| IntruderView::new(window, cx)),
             repeater: cx.new(|cx| RepeaterView::new(window, cx)),
             collaborator: cx.new(|cx| CollaboratorView::new(window, cx)),
@@ -67,6 +71,7 @@ impl Views {
         let subscriptions = vec![
             listen(&views.sitemap, window, cx),
             listen(&views.proxy, window, cx),
+            listen(&views.browser, window, cx),
             listen(&views.intruder, window, cx),
             listen(&views.repeater, window, cx),
             listen(&views.collaborator, window, cx),
@@ -85,6 +90,7 @@ impl Views {
         Some(match tool {
             Tool::Dashboard | Tool::Target => return None,
             Tool::Proxy => self.proxy.clone().into_any_element(),
+            Tool::Browser => self.browser.clone().into_any_element(),
             Tool::Intruder => self.intruder.clone().into_any_element(),
             Tool::Repeater => self.repeater.clone().into_any_element(),
             Tool::Collaborator => self.collaborator.clone().into_any_element(),
@@ -101,6 +107,7 @@ impl Views {
     pub(super) fn ready(&self, window: &mut Window, cx: &mut App) {
         self.sitemap.update(cx, |v, cx| v.ready(window, cx));
         self.proxy.update(cx, |v, cx| v.ready(window, cx));
+        self.browser.update(cx, |v, cx| v.ready(window, cx));
         self.collaborator.update(cx, |v, cx| v.ready(window, cx));
         self.organizer.update(cx, |v, cx| v.ready(window, cx));
     }
@@ -109,6 +116,7 @@ impl Views {
     pub(super) fn reset(&self, window: &mut Window, cx: &mut App) {
         self.sitemap.update(cx, |v, cx| v.reset(window, cx));
         self.proxy.update(cx, |v, cx| v.reset(window, cx));
+        self.browser.update(cx, |v, cx| v.reset(window, cx));
         self.intruder.update(cx, |v, cx| v.reset(window, cx));
         self.repeater.update(cx, |v, cx| v.reset(window, cx));
         self.collaborator.update(cx, |v, cx| v.reset(window, cx));
@@ -120,9 +128,14 @@ impl Views {
         self.discover.update(cx, |v, cx| v.reset(window, cx));
     }
 
-    /// Proxy's "Open browser".
+    /// "Open browser": starts the default browser profile.
     pub(super) fn open_browser(&self, window: &mut Window, cx: &mut App) {
-        self.proxy.update(cx, |v, cx| v.open_browser(window, cx));
+        self.browser.update(cx, |v, cx| v.open_default(window, cx));
+    }
+
+    /// The project scope changed (Proxy's in-scope history filter).
+    pub(super) fn scope(&self, scope: &ScopeInfo, cx: &mut App) {
+        self.proxy.update(cx, |v, cx| v.set_scope(scope, cx));
     }
 
     /// A daemon event (`Watch`).
@@ -132,6 +145,7 @@ impl Views {
                 .proxy
                 .update(cx, |v, cx| v.intercept_changed(window, cx)),
             "oast" => self.collaborator.update(cx, |v, cx| v.changed(window, cx)),
+            "browser" => self.browser.update(cx, |v, cx| v.changed(window, cx)),
             _ => (),
         }
     }

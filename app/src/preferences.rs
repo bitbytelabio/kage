@@ -37,6 +37,7 @@ pub(super) enum Tool {
     Dashboard,
     Target,
     Proxy,
+    Browser,
     Intruder,
     Repeater,
     Collaborator,
@@ -49,10 +50,11 @@ pub(super) enum Tool {
 }
 
 impl Tool {
-    pub(super) const ALL: [Tool; 12] = [
+    pub(super) const ALL: [Tool; 13] = [
         Tool::Dashboard,
         Tool::Target,
         Tool::Proxy,
+        Tool::Browser,
         Tool::Intruder,
         Tool::Repeater,
         Tool::Collaborator,
@@ -69,6 +71,7 @@ impl Tool {
             Tool::Dashboard => "Dashboard",
             Tool::Target => "Target",
             Tool::Proxy => "Proxy",
+            Tool::Browser => "Browser",
             Tool::Intruder => "Intruder",
             Tool::Repeater => "Repeater",
             Tool::Collaborator => "Collaborator",
@@ -113,6 +116,8 @@ pub(super) struct Preferences {
     /// Projects opened from disk, newest first (never temporary ones).
     pub recent: Vec<Recent>,
     pub startup: Option<StartupChoice>,
+    /// The browser profile "Open browser" starts.
+    pub default_browser: String,
 }
 
 impl Default for Preferences {
@@ -133,6 +138,7 @@ impl Default for Preferences {
             tool: Tool::Dashboard,
             recent: Vec::new(),
             startup: None,
+            default_browser: super::browser::BROWSER_PROFILE.into(),
         }
     }
 }

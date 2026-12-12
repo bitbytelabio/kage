@@ -14,6 +14,7 @@ use gpui::{
     prelude::*,
     *,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
@@ -22,10 +23,29 @@ use super::{
     httpx,
     live::Job,
     message::{Message, MessageView, Part, raw_text},
-    shared::{self, Debounce, Handoff, JobRow, JobRows, ToolEvent},
+    shared::{self, Debounce, Handoff, Items, JobRow, JobRows, ToolEvent},
     theme::{CAPTION, Typeset},
     widgets,
 };
+
+const MODES: [&str; 2] = ["Classic", "Turbo Script (Rhai)"];
+/// The script a new Turbo Script attack starts with.
+const SCRIPT_TEMPLATE: &str = r#"// Every line of the Payloads list into the %s of the base request.
+fn queue_requests(target, wordlists) {
+    let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 5 });
+    for word in wordlists.payloads { engine.queue(target.req, word); }
+}
+fn handle_response(req, interesting) { table.add(req); }
+"#;
+
+/// An `intruder.examples` script.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct Example {
+    name: String,
+    doc: String,
+    source: String,
+}
 
 const ATTACKS: &[&str] = &[
     "Sniper attack",
@@ -185,6 +205,16 @@ impl PayloadSet {
 
 struct Attack {
     name: String,
+    /// Index into [`MODES`].
+    mode: usize,
+    script: Entity<EditorState>,
+    /// Bound to `wordlists.payloads` in Turbo Script mode.
+    script_payloads: Entity<EditorState>,
+    /// The picked example, plus one; 0 = none.
+    example: usize,
+    /// The script text last validated and its result.
+    checked: Option<(String, Result<(), String>)>,
+    check_task: Option<Task<()>>,
     target: Entity<InputState>,
     attack: usize,
     editor: Entity<MessageView>,
@@ -217,6 +247,9 @@ pub(super) struct IntruderView {
     /// Coalesces row refreshes of running attacks.
     debounce: Debounce,
     job_check: Option<Task<()>>,
+    examples: Vec<Example>,
+    examples_task: Option<Task<()>>,
+    examples_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -231,6 +264,9 @@ impl IntruderView {
             file_task: None,
             debounce: Debounce::default(),
             job_check: None,
+            examples: Vec::new(),
+            examples_task: None,
+            examples_error: None,
             _subscriptions: Vec::new(),
         }
     }
@@ -242,6 +278,9 @@ impl IntruderView {
         self.file_task = None;
         self.debounce.cancel();
         self.job_check = None;
+        self.examples.clear();
+        self.examples_task = None;
+        self.examples_error = None;
         self._subscriptions.clear();
         cx.notify();
     }
@@ -277,6 +316,21 @@ impl IntruderView {
         ));
         self.attacks.push(Attack {
             name: self.next.to_string(),
+            mode: 0,
+            script: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("rust")
+                    .line_number(true)
+                    .searchable(true)
+            }),
+            script_payloads: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .line_number(true)
+                    .placeholder("One payload per line (optional)")
+            }),
+            example: 0,
+            checked: None,
+            check_task: None,
             target: input,
             attack: 0,
             editor: cx.new(|cx| MessageView::new("Payload positions", Part::Req, true, window, cx)),
@@ -376,6 +430,9 @@ impl IntruderView {
         let Some(a) = self.attacks.get(ix) else {
             return;
         };
+        if a.mode == 1 {
+            return self.start_script(window, cx);
+        }
         let text = a.editor.read(cx).text(cx);
         let target = a.target.read(cx).value().trim().to_owned();
         let prepared = (|| {
@@ -431,6 +488,50 @@ impl IntruderView {
             "process": process,
             "label": format!("Intruder {}", a.name),
         });
+        self.launch(ix, args, window, cx);
+    }
+
+    /// Turbo Script mode: the base request with `%s` slots, run by the Rhai script.
+    fn start_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.active;
+        let Some(a) = self.attacks.get(ix) else {
+            return;
+        };
+        let text = a.editor.read(cx).text(cx);
+        let target = a.target.read(cx).value().trim().to_owned();
+        let src = a.script.read(cx).value().to_string();
+        let payloads = list_items(&a.script_payloads.read(cx).value());
+        let error = if !target.starts_with("http://") && !target.starts_with("https://") {
+            Some("Enter the target as http(s)://host[:port].")
+        } else if text.contains('§') {
+            Some("Turbo Script mode uses %s, not § markers: click § → %s.")
+        } else if src.trim().is_empty() {
+            Some("Write a script or pick an example.")
+        } else {
+            None
+        };
+        if let Some(e) = error {
+            self.attacks[ix].error = Some(e.to_owned());
+            cx.notify();
+            return;
+        }
+        let raw = httpx::to_wire(&text);
+        let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
+        let mut args = json!({
+            "kind": "intruder",
+            "raw": raw,
+            "url": url,
+            "script": src,
+            "label": format!("Intruder {}", a.name),
+        });
+        if !payloads.is_empty() {
+            args["payloads"] = json!(payloads);
+        }
+        self.launch(ix, args, window, cx);
+    }
+
+    /// Starts attack `ix` as a `job.start` with `args`.
+    fn launch(&mut self, ix: usize, args: Value, window: &mut Window, cx: &mut Context<Self>) {
         let a = &mut self.attacks[ix];
         a.error = None;
         a.rows.clear();
@@ -981,6 +1082,192 @@ impl IntruderView {
         list.update(cx, |l, cx| l.set_value(new, window, cx));
         cx.notify();
     }
+
+    // MARK: Turbo Script
+
+    fn set_mode(&mut self, mode: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.attacks.get_mut(self.active) else {
+            return;
+        };
+        a.mode = mode;
+        a.error = None;
+        if mode == 1 {
+            let script = a.script.clone();
+            if script.read(cx).value().is_empty() {
+                script.update(cx, |s, cx| s.set_value(SCRIPT_TEMPLATE, window, cx));
+            }
+            if self.examples.is_empty() && self.examples_task.is_none() {
+                self.examples_error = None;
+                self.examples_task = Some(shared::request(
+                    window,
+                    cx,
+                    false,
+                    "intruder.examples",
+                    json!({}),
+                    |view: &mut Self, result: Result<Items<Example>, String>, _, _| {
+                        view.examples_task = None;
+                        match result {
+                            Ok(list) => view.examples = list.items,
+                            Err(e) => view.examples_error = Some(e),
+                        }
+                    },
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Turns the base request's `§…§` pairs into `%s`.
+    fn markers_to_slots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.attacks.get_mut(self.active) else {
+            return;
+        };
+        let editor = a.editor.clone();
+        match httpx::markers_to_placeholders(&editor.read(cx).text(cx)) {
+            Ok(text) => {
+                a.error = None;
+                editor.update(cx, |e, cx| e.set_text(&text, window, cx));
+            }
+            Err(e) => a.error = Some(e),
+        }
+        cx.notify();
+    }
+
+    /// Puts example `i` (plus one) into the script editor.
+    fn pick_example(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(example) = i.checked_sub(1).and_then(|i| self.examples.get(i)) else {
+            return;
+        };
+        let source = example.source.clone();
+        let Some(a) = self.attacks.get_mut(self.active) else {
+            return;
+        };
+        a.example = i;
+        a.checked = None;
+        a.script.update(cx, |s, cx| s.set_value(source, window, cx));
+        cx.notify();
+    }
+
+    fn validate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.active;
+        let Some(a) = self.attacks.get_mut(ix) else {
+            return;
+        };
+        let src = a.script.read(cx).value().to_string();
+        a.check_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "intruder.check",
+            json!({"script": src}),
+            move |view: &mut Self, result: Result<Value, String>, _, _| {
+                if let Some(a) = view.attacks.get_mut(ix) {
+                    a.check_task = None;
+                    a.checked = Some((src, result.map(|_| ())));
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    /// The right panel in Turbo Script mode: example, script, payloads.
+    fn script_panel(&self, a: &Attack, cx: &Context<Self>) -> Stateful<Div> {
+        let t = cx.theme();
+        let src = a.script.read(cx).value();
+        let mut names: Vec<SharedString> = vec!["Choose an example…".into()];
+        names.extend(
+            self.examples
+                .iter()
+                .map(|e| SharedString::from(e.name.clone())),
+        );
+        let doc = a
+            .example
+            .checked_sub(1)
+            .and_then(|i| self.examples.get(i))
+            .map(|e| e.doc.clone());
+        let status = a
+            .checked
+            .as_ref()
+            .filter(|(checked, _)| checked.as_str() == src.as_ref())
+            .map(|(_, result)| match result {
+                Ok(()) => div()
+                    .text_color(t.success)
+                    .child("✓ Compiles")
+                    .into_any_element(),
+                Err(e) => widgets::banner(e.clone(), t.danger)
+                    .mx_0()
+                    .into_any_element(),
+            });
+        let boxed = |editor: &Entity<EditorState>, name: &'static str| {
+            div()
+                .size_full()
+                .border_1()
+                .border_color(t.border)
+                .rounded(t.radius)
+                .overflow_hidden()
+                .child(
+                    Editor::new(editor)
+                        .bordered(false)
+                        .aria_label(name)
+                        .h(relative(1.)),
+                )
+        };
+        v_flex()
+            .id("intruder-script")
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_2()
+            .child(widgets::heading("Turbo Script (Rhai)", cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(widgets::label("Example", cx))
+                    .child(widgets::choice_list(
+                        "script-example",
+                        names,
+                        a.example,
+                        cx,
+                        |view: &mut Self, i, window, cx| view.pick_example(i, window, cx),
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        widgets::button("script-validate", "Validate", cx)
+                            .disabled(a.check_task.is_some())
+                            .tooltip("Compile the script without sending anything")
+                            .on_click(cx.listener(|view, _, window, cx| view.validate(window, cx))),
+                    ),
+            )
+            .when_some(doc, |el, doc| {
+                el.child(div().text_color(t.muted_foreground).child(doc))
+            })
+            .when_some(self.examples_error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger).mx_0())
+            })
+            .children(status)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(220.))
+                    .child(boxed(&a.script, "Rhai script")),
+            )
+            .child(widgets::heading("Payloads", cx))
+            .child(div().text_color(t.muted_foreground).child(
+                "Bound to wordlists.payloads; bundled lists such as wordlists.common and wordlists.params are always there.",
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(140.))
+                    .child(boxed(&a.script_payloads, "Script payloads")),
+            )
+            .child(
+                div()
+                    .typeset(CAPTION)
+                    .text_color(t.muted_foreground)
+                    .child("Required: fn queue_requests(target, wordlists) and fn handle_response(req, interesting). Each %s in the base request takes a payload."),
+            )
+    }
 }
 
 fn with_newline(text: &str) -> String {
@@ -1043,45 +1330,74 @@ impl Render for IntruderView {
         let paused = a.job_state == "paused";
         let height = window.viewport_size().height;
         let width = window.viewport_size().width;
+        let script_mode = a.mode == 1;
+        let modes: Vec<SharedString> = MODES.map(SharedString::from).into();
         let left = v_flex()
             .size_full()
             .child(
                 widgets::toolbar(cx)
-                    .child(
-                        widgets::button("marker-add", "Add §", cx)
-                            .tooltip("Mark the selection as a payload position")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.edit_text(httpx::add_marker, window, cx)
-                            })),
-                    )
-                    .child(
-                        widgets::button("marker-clear", "Clear §", cx)
-                            .ghost()
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.edit_text(|t, _| httpx::clear_markers(t), window, cx)
-                            })),
-                    )
-                    .child(
-                        widgets::button("marker-auto", "Auto §", cx)
-                            .ghost()
-                            .tooltip("Mark query, form and cookie values")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.edit_text(|t, _| httpx::auto_markers(t), window, cx)
-                            })),
-                    )
-                    .child(widgets::choice(
-                        "attack-type",
-                        ATTACKS,
-                        a.attack,
+                    .child(widgets::tabs(
+                        "intruder-mode",
+                        &modes,
+                        a.mode,
+                        true,
                         cx,
-                        |view: &mut Self, i, _, cx| {
-                            if let Some(a) = view.attacks.get_mut(view.active) {
-                                a.attack = i;
-                                a.position = 0;
-                            }
-                            cx.notify();
-                        },
+                        |view: &mut Self, i, window, cx| view.set_mode(i, window, cx),
                     ))
+                    .when(!script_mode, |el| {
+                        el.child(
+                            widgets::button("marker-add", "Add §", cx)
+                                .tooltip("Mark the selection as a payload position")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.edit_text(httpx::add_marker, window, cx)
+                                })),
+                        )
+                        .child(
+                            widgets::button("marker-clear", "Clear §", cx)
+                                .ghost()
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.edit_text(|t, _| httpx::clear_markers(t), window, cx)
+                                })),
+                        )
+                        .child(
+                            widgets::button("marker-auto", "Auto §", cx)
+                                .ghost()
+                                .tooltip("Mark query, form and cookie values")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.edit_text(|t, _| httpx::auto_markers(t), window, cx)
+                                })),
+                        )
+                        .child(widgets::choice(
+                            "attack-type",
+                            ATTACKS,
+                            a.attack,
+                            cx,
+                            |view: &mut Self, i, _, cx| {
+                                if let Some(a) = view.attacks.get_mut(view.active) {
+                                    a.attack = i;
+                                    a.position = 0;
+                                }
+                                cx.notify();
+                            },
+                        ))
+                    })
+                    .when(script_mode, |el| {
+                        el.child(
+                            widgets::button("placeholder-insert", "Insert %s", cx)
+                                .tooltip("Replace the selection with a payload slot")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.edit_text(httpx::insert_placeholder, window, cx)
+                                })),
+                        )
+                        .child(
+                            widgets::button("placeholder-convert", "§ → %s", cx)
+                                .ghost()
+                                .tooltip("Turn § markers into %s payload slots")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.markers_to_slots(window, cx)
+                                })),
+                        )
+                    })
                     .child(widgets::label("Target:", cx))
                     .child(div().w(px(220.)).child(widgets::input(&a.target, "Target", cx)))
                     .child(div().flex_1())
@@ -1189,21 +1505,29 @@ impl Render for IntruderView {
                     .px_3()
                     .typeset(CAPTION)
                     .text_color(t.muted_foreground)
-                    .child(format!("{marks} payload positions · Length: {}", text.len())),
+                    .child(if script_mode {
+                        format!(
+                            "{} %s positions · Length: {}",
+                            text.matches("%s").count(),
+                            text.len()
+                        )
+                    } else {
+                        format!("{marks} payload positions · Length: {}", text.len())
+                    }),
             );
         widgets::island(cx).child(strip).child(
             div().flex_1().min_h_0().child(
                 h_resizable("intruder-split")
                     .child(resizable_panel().size(width * 0.66).child(left))
-                    .child(
-                        resizable_panel().size_range(px(280.)..width * 0.5).child(
-                            div()
-                                .size_full()
-                                .border_l_1()
-                                .border_color(t.border)
-                                .child(self.payloads(a, cx)),
+                    .child(resizable_panel().size_range(px(280.)..width * 0.5).child(
+                        div().size_full().border_l_1().border_color(t.border).child(
+                            if script_mode {
+                                self.script_panel(a, cx)
+                            } else {
+                                self.payloads(a, cx)
+                            },
                         ),
-                    ),
+                    )),
             ),
         )
     }

@@ -189,7 +189,9 @@ pub(crate) fn install_hooks(d: &Arc<Daemon>) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .filter(|(_, o)| o.sources.contains(ctx.tag) && o.wants_phase(ctx.phase))
+                .filter(|(_, o)| {
+                    kage_proxy::source_selected(&o.sources, ctx.tag) && o.wants_phase(ctx.phase)
+                })
                 .map(|(id, o)| (id.clone(), o.clone()))
                 .collect();
             if candidates.is_empty() {
@@ -347,11 +349,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("icpt.on", Effect::Mutates)
             .idempotent()
-            .doc("Starts holding this session's traffic (its agent tag) for review: only in-scope URLs unless scope=all. `sources` adds other tags (\"\" = untagged human traffic, only on request). Narrow with host, methods, url_regex and a Rhai `filter` over `f` (f.method, f.host, f.path, f.query, f.url, f.req_headers, f.req_body, f.status, f.resp_headers, f.resp_body, f.phase, f.ws_text, f.ws_from_client…; e.g. `f.method == \"POST\" && f.path.starts_with(\"/api/\")`). Holds requests by default; responses=true and websocket=true (or phases) add responses and WebSocket messages. Held items emit `held` events and are forwarded unchanged after `timeout` seconds (0 = until released).")
+            .doc("Starts holding this session's traffic (its agent tag) for review: only in-scope URLs unless scope=all. `sources` adds other tags (\"\" = untagged human traffic, a trailing * matches a prefix: profile-* = every browser profile). Narrow with host, methods, url_regex and a Rhai `filter` over `f` (f.method, f.host, f.path, f.query, f.url, f.req_headers, f.req_body, f.status, f.resp_headers, f.resp_body, f.phase, f.ws_text, f.ws_from_client…; e.g. `f.method == \"POST\" && f.path.starts_with(\"/api/\")`). Holds requests by default; responses=true and websocket=true (or phases) add responses and WebSocket messages. Held items emit `held` events and are forwarded unchanged after `timeout` seconds (0 = until released).")
             .example("icpt.on(#{methods: [\"POST\"], filter: \"f.path.starts_with(\\\"/api/\\\")\", websocket: true})")
             .returns("map")
             .opts(&[
-                ("sources", "array", "tags to hold (default: this session's tag)"),
+                ("sources", "array", "tags to hold (default: this session's tag); \"\" = untagged, trailing * = prefix"),
                 ("responses", "bool", "hold responses too"),
                 ("websocket", "bool", "hold WebSocket messages too"),
                 ("phases", "array", "instead of the flags: any of request, response, ws"),

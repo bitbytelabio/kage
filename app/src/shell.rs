@@ -25,6 +25,34 @@ fn severity_color(severity: &str, cx: &App) -> Hsla {
     }
 }
 
+/// Critical/high 3, medium 2, low 1, anything else 0.
+fn severity_rank(severity: &str) -> u8 {
+    match severity.to_ascii_lowercase().as_str() {
+        "critical" | "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+/// A pill holding a count, for status bar buttons.
+fn count_badge(n: usize, fg: Hsla, bg: Hsla) -> Div {
+    div()
+        .flex_none()
+        .h(px(16.))
+        .min_w(px(18.))
+        .px(px(5.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(n.to_string())
+}
+
 fn title_case(word: &str) -> String {
     let mut chars = word.chars();
     chars
@@ -1149,6 +1177,7 @@ impl Desktop {
 
     fn status(&self, cx: &Context<Self>) -> Div {
         let events = &self.connection.events;
+        let t = cx.theme();
         let (label, color) = self.state(cx);
         let m = self.metrics;
         let warning = self
@@ -1170,25 +1199,52 @@ impl Desktop {
             .px(m.gutter)
             .gap_2()
             .typeset(CAPTION)
-            .child(
+            .child({
+                let rows = events.rows.len();
+                let (fg, bg) = if events.unread {
+                    (t.primary_foreground, t.primary)
+                } else {
+                    (t.muted_foreground, t.muted)
+                };
                 Button::new("log")
                     .xsmall()
                     .ghost()
+                    .selected(self.drawer == Some(Drawer::Events))
                     .icon(IconName::PanelBottom)
-                    .label(format!("Event log ({})", events.rows.len()))
-                    .when(events.unread, |b| b.child(dot(cx.theme().primary)))
+                    .label("Event log")
+                    .accessibility_label(if events.unread {
+                        format!("Event log, {rows} events, unread")
+                    } else {
+                        format!("Event log, {rows} events")
+                    })
+                    .child(count_badge(rows, fg, bg))
                     .tooltip("Toggle Event log  ⌘⇧E")
-                    .on_click(dispatch(ToggleLog)),
-            )
-            .child(
+                    .on_click(dispatch(ToggleLog))
+            })
+            .child({
+                let issues = self.issues.len();
+                let worst = self.issues.iter().map(|i| severity_rank(&i.sev)).max();
+                let color = match worst {
+                    Some(3) => severity_color("high", cx),
+                    Some(2) => severity_color("medium", cx),
+                    Some(1) => severity_color("low", cx),
+                    _ => t.muted_foreground,
+                };
                 Button::new("issues")
                     .xsmall()
                     .ghost()
-                    .icon(IconName::TriangleAlert)
-                    .label(format!("All issues ({})", self.issues.len()))
+                    .selected(self.drawer == Some(Drawer::Issues))
+                    .accessibility_label(format!("All issues, {issues}"))
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .xsmall()
+                            .text_color(color),
+                    )
+                    .child("Issues")
+                    .child(count_badge(issues, color, color.alpha(0.15)))
                     .tooltip("Toggle All issues  ⌘⇧I")
-                    .on_click(dispatch(ToggleIssues)),
-            )
+                    .on_click(dispatch(ToggleIssues))
+            })
             .child(
                 div()
                     .flex_1()

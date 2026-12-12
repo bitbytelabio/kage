@@ -29,6 +29,7 @@ Fork of `noruma-shardx` (MIT, see `LICENSE`), itself a fork of ProxyShard's Shar
    orphaned engine still holds fails fast instead of waiting for a CDP port.
 8. Workspace lints with `unsafe_code = "allow"` (libc/Win32 FFI); `pub` items reachable only in
    the crate became `pub(crate)`; SAFETY comments on test `geteuid` calls.
+9. `ShardX::template(id)` exposes a library template's config (Kage listings).
 
 ## Sync policy
 

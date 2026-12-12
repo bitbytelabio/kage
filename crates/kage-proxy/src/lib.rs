@@ -44,7 +44,7 @@ pub use export::spec::{
 };
 pub use intercept::{
     Hold, HoldCtx, HoldFilter, HoldHook, Intercept, InterceptConfig, InterceptEdit, InterceptError,
-    InterceptItem, InterceptPhase, InterceptSource, item_url,
+    InterceptItem, InterceptPhase, InterceptSource, item_url, source_selected,
 };
 pub use kage_engine::{
     ClientCertRule, Pkcs11Spec, UpstreamH3, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,

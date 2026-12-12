@@ -2,17 +2,20 @@ use std::{fs, path::Path, sync::Arc};
 
 use gpui_kit::{
     DevicePixels, Div, Hsla, ParentElement, RenderImage, Styled, SvgRenderer, SvgSize, div, img,
-    px, size,
+    prelude::FluentBuilder as _, px, size,
 };
 use image::{Frame, ImageFormat, RgbaImage, imageops};
 
 use super::theme::Metrics;
 
-const MARK: &[u8] = include_bytes!("../../assets/brand/kage-mark.svg");
+/// The default logo: the whole head on no ground, always tinted with the theme ink.
+const HEAD: &[u8] = include_bytes!("../../assets/brand/kage-head.svg");
 
 pub(super) struct Brand {
     source: [Arc<RenderImage>; 2],
     tinted: Option<(Hsla, [Arc<RenderImage>; 2])>,
+    /// The default head: no tile, always tinted.
+    default: bool,
     pub scale: f32,
 }
 
@@ -42,9 +45,12 @@ impl Brand {
         scale: f32,
     ) -> anyhow::Result<Self> {
         let bytes = path.map(fs::read).transpose()?;
-        let bytes = bytes.as_deref().unwrap_or(MARK);
-        let small = (18. * scale).round() as u32;
-        let large = (36. * scale).round() as u32;
+        let bytes = bytes.as_deref().unwrap_or(HEAD);
+        let default = path.is_none();
+        // The head fills the whole tile slot (side + 4); other logos sit on a tile.
+        let (small, large) = if default { (22., 40.) } else { (18., 36.) };
+        let small = (small * scale).round() as u32;
+        let large = (large * scale).round() as u32;
         let source = if bytes.starts_with(b"\x89PNG") {
             let png = image::load_from_memory_with_format(bytes, ImageFormat::Png)?.into_rgba8();
             [small, large].map(|side| {
@@ -99,11 +105,14 @@ impl Brand {
         Ok(Self {
             source,
             tinted: None,
+            default,
             scale,
         })
     }
 
-    pub(super) fn tint(&mut self, ink: Option<Hsla>) {
+    /// Recolours the logo with `ink`: the default head always, other logos when `auto`.
+    pub(super) fn tint(&mut self, ink: Hsla, auto: bool) {
+        let ink = (self.default || auto).then_some(ink);
         if self.tinted.as_ref().map(|(color, _)| *color) == ink {
             return;
         }
@@ -139,8 +148,19 @@ impl Brand {
             .justify_center()
             .size(px(side + 4.))
             .rounded(px(if large { 8. } else { 5. }))
-            .bg(m.tile)
-            .child(img(images[usize::from(large)].clone()).size(px(side)))
+            .when(!self.default, |d| d.bg(m.tile))
+            .child(
+                img(images[usize::from(large)].clone()).size(px(if self.default {
+                    side + 4.
+                } else {
+                    side
+                })),
+            )
+    }
+
+    /// Whether the default head shows (tile style and tint apply to custom logos only).
+    pub(super) fn is_default(&self) -> bool {
+        self.default
     }
 }
 
@@ -184,17 +204,42 @@ mod tests {
             mark = replacement;
         }
         assert!(mark.source == old);
-        assert_eq!(mark.source[1].size(0).width.0, 72);
+        assert_eq!(mark.source[1].size(0).width.0, 80);
         let png = RgbaImage::from_pixel(4, 2, image::Rgba([10, 20, 30, 255]));
         png.save(&path).unwrap();
         let mut logo = Brand::load(Some(&path), &renderer, 1.).unwrap();
         let bytes = logo.source[0].as_bytes(0).unwrap();
         assert_eq!(bytes[3], 0);
         assert_eq!(&bytes[648..652], &[30, 20, 10, 255]);
-        logo.tint(Some(gpui_kit::rgb(0xff0000).into()));
+        let red = gpui_kit::rgb(0xff0000).into();
+        logo.tint(red, false);
+        assert!(
+            logo.tinted.is_none(),
+            "custom logos keep their colours without auto-tint"
+        );
+        logo.tint(red, true);
         assert_eq!(
             &logo.tinted.unwrap().1[0].as_bytes(0).unwrap()[648..652],
             &[0, 0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn default_head_is_always_tinted_with_clear_ground() {
+        let renderer = SvgRenderer::new(Arc::new(gpui_kit::assets::Assets));
+        let mut head = Brand::load(None, &renderer, 1.).unwrap();
+        assert_eq!(head.source[0].size(0).width.0, 22);
+        head.tint(gpui_kit::rgb(0xff0000).into(), false);
+        let (_, images) = head.tinted.expect("the head follows the theme ink");
+        let pixels = images[1].as_bytes(0).unwrap();
+        assert_eq!(pixels[3], 0, "no ground behind the head");
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] == 255 && p[2] == 255),
+            "the head is painted in the ink"
         );
     }
 }

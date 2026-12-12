@@ -259,6 +259,36 @@ fn has_fn(ast: &AST, name: &str, params: usize) -> bool {
         .any(|f| f.name == name && f.params.len() == params)
 }
 
+/// The two entry points every script defines.
+fn required(ast: &AST) -> Result<(), Error> {
+    if !has_fn(ast, "queue_requests", 2) {
+        return Err(Error::MissingFunction(
+            "script must define fn queue_requests(target, wordlists)",
+        ));
+    }
+    if !has_fn(ast, "handle_response", 2) {
+        return Err(Error::MissingFunction(
+            "script must define fn handle_response(req, interesting)",
+        ));
+    }
+    Ok(())
+}
+
+/// Compiles `script` without running it: syntax plus `queue_requests(target, wordlists)` and
+/// `handle_response(req, interesting)`.
+///
+/// # Errors
+///
+/// [`Error::Compile`] on a syntax error, [`Error::MissingFunction`] when an entry point is
+/// missing.
+pub fn check(script: &str) -> Result<(), Error> {
+    let mut engine = Engine::new_raw();
+    engine.set_max_expr_depths(128, 64);
+    engine.disable_symbol("eval");
+    let ast = engine.compile(script)?;
+    required(&ast)
+}
+
 /// Runs a script to the end on the calling thread; network tasks run on `rt`. Blocks, so call
 /// it through `spawn_blocking` from async code.
 pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
@@ -310,16 +340,7 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
     let engine = api::build(&shared, target.clone(), &config.extra_wordlists);
 
     let ast = engine.compile(&config.script)?;
-    if !has_fn(&ast, "queue_requests", 2) {
-        return Err(Error::MissingFunction(
-            "script must define fn queue_requests(target, wordlists)",
-        ));
-    }
-    if !has_fn(&ast, "handle_response", 2) {
-        return Err(Error::MissingFunction(
-            "script must define fn handle_response(req, interesting)",
-        ));
-    }
+    required(&ast)?;
     let ast = Arc::new(ast);
     let _ = shared.ast.set(Arc::clone(&ast));
     // A deadline cancels like `job.cancel`: every wait (sleep, queue, gates) already ends on it.
@@ -463,4 +484,24 @@ fn run_compiled(
         callback_errors: shared.callback_errors.load(Ordering::Relaxed),
         timed_out: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_reports_syntax_and_missing_fns() {
+        for (name, source) in crate::EXAMPLES {
+            assert_eq!(check(source), Ok(()), "example {name}");
+        }
+        assert!(matches!(
+            check("fn queue_requests(t, w) {}"),
+            Err(Error::MissingFunction(_))
+        ));
+        assert!(matches!(
+            check("fn queue_requests(t, w) {"),
+            Err(Error::Compile { .. })
+        ));
+    }
 }

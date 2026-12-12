@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gpui::{
     component::{
         ActiveTheme, Icon, IconName, Selectable, Sizable,
-        button::{Button, ButtonVariants},
+        button::{Button, ButtonVariants, Toggle},
         h_flex,
         input::{Input, InputState},
         menu::{DropdownMenu, PopupMenuItem},
@@ -24,7 +24,7 @@ pub(super) fn metrics(cx: &App) -> Metrics {
     cx.global::<Shared>().metrics
 }
 
-fn ui_size(cx: &App) -> f32 {
+pub(super) fn ui_size(cx: &App) -> f32 {
     cx.global::<Shared>().ui_size
 }
 
@@ -74,6 +74,22 @@ pub(super) fn tabs<V: 'static>(
                 )
                 .on_click(cx.listener(move |view, _, window, cx| on(view, i, window, cx)))
         }))
+}
+
+/// A small on/off toggle whose on state uses the selected-tab treatment (the theme's pressed
+/// fill is too faint on the Islands frame).
+pub(super) fn toggle(id: &'static str, on: bool, cx: &App) -> Toggle {
+    let m = metrics(cx);
+    Toggle::new(id)
+        .small()
+        .checked(on)
+        .border_1()
+        .when(on, |t| {
+            t.bg(m.tab_active)
+                .border_color(m.tab_active_border)
+                .text_color(cx.theme().accent_foreground)
+        })
+        .when(!on, |t| t.border_color(transparent_black()))
 }
 
 /// A rounded panel on the window frame.
@@ -226,6 +242,9 @@ pub(super) fn choice_list<V: 'static>(
         .border_color(cx.theme().input)
         .child(Icon::new(IconName::ChevronDown).xsmall())
         .dropdown_menu(move |mut menu, _, _| {
+            if options.len() > 16 {
+                menu = menu.scrollable(true).max_h(px(360.));
+            }
             for (i, option) in options.iter().enumerate() {
                 let on = on.clone();
                 let view = view.clone();

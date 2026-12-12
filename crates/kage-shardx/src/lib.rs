@@ -140,6 +140,11 @@ impl ShardX {
         self.library.load(id)
     }
 
+    /// A library template by id (its config, for listings).
+    pub fn template(&self, id: &str) -> Result<Profile> {
+        self.library.load(id)
+    }
+
     // ---- persistent profiles -------------------------------------------
     //
     // A *saved profile* is a frozen, uniquely-id'd copy of a library template

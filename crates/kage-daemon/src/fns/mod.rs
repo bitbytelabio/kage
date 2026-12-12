@@ -15,6 +15,7 @@ pub(crate) mod expand;
 pub(crate) mod history;
 pub(crate) mod http;
 pub(crate) mod icpt;
+mod intruder;
 pub(crate) mod issues;
 pub(crate) mod jobs;
 pub(crate) mod mail;
@@ -131,6 +132,7 @@ pub(crate) fn build() -> Registry<Cx> {
     oast::register(&mut r);
     mail::register(&mut r);
     jobs::register(&mut r);
+    intruder::register(&mut r);
     issues::register(&mut r);
     browser::register(&mut r);
     browser_login::register(&mut r);

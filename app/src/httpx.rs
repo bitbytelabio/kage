@@ -197,8 +197,8 @@ pub(super) fn auto_markers(text: &str) -> String {
     format!("{}\n\n{body}", lines.join("\n"))
 }
 
-/// Wraps `range` (byte offsets) in `§`; an empty range inserts one pair at the cursor.
-pub(super) fn add_marker(text: &str, range: Range<usize>) -> String {
+/// `range` (byte offsets, either order) clamped to `text` and to char boundaries.
+fn clamp(text: &str, range: Range<usize>) -> (usize, usize) {
     let fit = |mut i: usize| {
         i = i.min(text.len());
         while !text.is_char_boundary(i) {
@@ -207,7 +207,12 @@ pub(super) fn add_marker(text: &str, range: Range<usize>) -> String {
         i
     };
     let (start, end) = (fit(range.start), fit(range.end));
-    let (start, end) = (start.min(end), start.max(end));
+    (start.min(end), start.max(end))
+}
+
+/// Wraps `range` (byte offsets) in `§`; an empty range inserts one pair at the cursor.
+pub(super) fn add_marker(text: &str, range: Range<usize>) -> String {
+    let (start, end) = clamp(text, range);
     format!(
         "{}{MARK}{}{MARK}{}",
         &text[..start],
@@ -218,6 +223,29 @@ pub(super) fn add_marker(text: &str, range: Range<usize>) -> String {
 
 pub(super) fn clear_markers(text: &str) -> String {
     text.replace(MARK, "")
+}
+
+/// Replaces `range` (byte offsets) with `%s`, the Turbo Intruder payload slot; an empty range
+/// inserts one at the cursor.
+pub(super) fn insert_placeholder(text: &str, range: Range<usize>) -> String {
+    let (start, end) = clamp(text, range);
+    format!("{}%s{}", &text[..start], &text[end..])
+}
+
+/// Each `§…§` pair becomes `%s`.
+pub(super) fn markers_to_placeholders(text: &str) -> Result<String, String> {
+    if text.matches(MARK).count() % 2 == 1 {
+        return Err("Unbalanced § markers".into());
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, part) in text.split(MARK).enumerate() {
+        if i % 2 == 0 {
+            out.push_str(part);
+        } else {
+            out.push_str("%s");
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -285,5 +313,16 @@ mod tests {
         assert_eq!(add_marker("abcd", 1..3), "a§bc§d");
         assert_eq!(add_marker("abcd", 2..2), "ab§§cd");
         assert_eq!(clear_markers("a§bc§d"), "abcd");
+    }
+
+    #[test]
+    fn placeholders() {
+        assert_eq!(insert_placeholder("a=1", 2..3), "a=%s");
+        assert_eq!(insert_placeholder("ab", 1..1), "a%sb");
+        assert_eq!(
+            markers_to_placeholders("q=§x§&r=§yy§"),
+            Ok("q=%s&r=%s".to_owned())
+        );
+        assert!(markers_to_placeholders("§x").is_err());
     }
 }

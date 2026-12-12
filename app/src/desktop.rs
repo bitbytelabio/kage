@@ -2,6 +2,8 @@
 mod actions;
 #[path = "brand.rs"]
 mod brand;
+#[path = "browser.rs"]
+mod browser;
 #[path = "collaborator.rs"]
 mod collaborator;
 #[path = "comparer.rs"]
@@ -18,8 +20,8 @@ mod discover;
 mod events;
 #[path = "grid.rs"]
 mod grid;
-#[path = "history_table.rs"]
-mod history_table;
+#[path = "history/mod.rs"]
+mod history;
 #[path = "httpx.rs"]
 mod httpx;
 #[path = "intruder.rs"]
@@ -316,7 +318,7 @@ impl Desktop {
             store.prefs.logo_path = None;
         }
         settings.logo_error = warning;
-        brand.tint(store.prefs.auto_tint.then_some(metrics.ink));
+        brand.tint(metrics.ink, store.prefs.auto_tint);
 
         let (tx, mut rx) = mpsc::channel(16);
         let updates = cx.spawn(async move |this, cx| {
@@ -377,6 +379,11 @@ impl Desktop {
         })
         .detach();
         cx.on_release(|app, cx| app.shutdown(cx)).detach();
+        // A focused element that leaves the tree (a tab switch, a closed panel) leaves nothing
+        // focused, and actions then dispatch from the window root, outside the KageShell key
+        // context: shortcuts and `dispatch` buttons stop working. Give focus back to the shell.
+        cx.on_focus_lost(window, |app, window, cx| app.root.focus(window, cx))
+            .detach();
         cx.observe_window_bounds(window, |app, window, cx| {
             if window.scale_factor() != app.brand.scale {
                 app.load_logo(app.store.prefs.logo_path.clone(), window, cx);
@@ -398,7 +405,8 @@ impl Desktop {
         })
         .detach();
         let traffic = cx.new(|_| Traffic::default());
-        let (views, tool_events) = Views::new(&traffic, window, cx);
+        let (views, tool_events) =
+            Views::new(&traffic, store.prefs.default_browser.clone(), window, cx);
         let scope_rule = field("Rule: host, *.suffix, CIDR or URL prefix", window, cx);
         cx.subscribe_in(&scope_rule, window, |app, _, e: &InputEvent, window, cx| {
             if matches!(e, InputEvent::PressEnter { .. }) {
@@ -576,6 +584,10 @@ impl Desktop {
                     .events
                     .push(Level::Error, "desktop", line.clone());
                 cx.notify();
+            }
+            ToolEvent::DefaultBrowser(name) => {
+                self.store.prefs.default_browser = name.clone();
+                self.store.queue();
             }
         }
     }
@@ -759,7 +771,10 @@ impl Desktop {
             }
             LiveUpdate::History(rows) => self.traffic.update(cx, |t, cx| t.push(rows, cx)),
             LiveUpdate::Issues(issues) => self.issues = issues,
-            LiveUpdate::Scope(scope) => self.scope = Some(scope),
+            LiveUpdate::Scope(scope) => {
+                self.views.scope(&scope, cx);
+                self.scope = Some(scope);
+            }
             LiveUpdate::Event {
                 seq,
                 kind,

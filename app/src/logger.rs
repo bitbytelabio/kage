@@ -11,7 +11,7 @@ use gpui::{
 
 use super::{
     field, fill,
-    history_table::{Col, HistoryPane, sender},
+    history::table::{Col, HistoryPane, sender},
     shared::ToolEvent,
     traffic::{Traffic, contains_ci},
     widgets,

@@ -134,7 +134,7 @@ impl Desktop {
         self.settings.error = None;
         self.metrics = theme::apply(&self.store.prefs, self.custom.as_deref(), &self.fonts, cx);
         self.brand
-            .tint(self.store.prefs.auto_tint.then_some(self.metrics.ink));
+            .tint(self.metrics.ink, self.store.prefs.auto_tint);
         self.store.queue();
         cx.notify();
     }
@@ -189,7 +189,7 @@ impl Desktop {
                 {
                     Ok((mut brand, path)) => {
                         app.settings.logo_error = None;
-                        brand.tint(app.store.prefs.auto_tint.then_some(app.metrics.ink));
+                        brand.tint(app.metrics.ink, app.store.prefs.auto_tint);
                         app.brand = brand;
                         if app.store.prefs.logo_path != path {
                             app.store.prefs.logo_path = path;
@@ -413,15 +413,17 @@ impl Desktop {
             .when_some(self.settings.logo_error.clone(), |el, e| {
                 el.child(div().text_color(t.warning).child(e))
             })
-            .child(row("Tile style").children(tiles))
-            .child(
-                row("Tint").child(
-                    self.choice("Auto-Tint Monochrome", p.auto_tint, cx, |p| {
-                        p.auto_tint = !p.auto_tint
-                    })
-                    .when(p.auto_tint, |b| b.icon(IconName::Check)),
-                ),
-            )
+            // The default head has no tile and always follows the theme ink.
+            .when(!self.brand.is_default(), |el| {
+                el.child(row("Tile style").children(tiles)).child(
+                    row("Tint").child(
+                        self.choice("Auto-Tint Monochrome", p.auto_tint, cx, |p| {
+                            p.auto_tint = !p.auto_tint
+                        })
+                        .when(p.auto_tint, |b| b.icon(IconName::Check)),
+                    ),
+                )
+            })
     }
 
     pub(super) fn settings(&self, cx: &Context<Self>) -> Div {

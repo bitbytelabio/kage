@@ -46,6 +46,49 @@ fn engine_err(e: anyhow::Error) -> Error {
 /// Default CDP call timeout.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What a fingerprint claims, for listings.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Fingerprint {
+    /// `navigator.platform`: macOS, Windows, Linux, Android…
+    pub platform: String,
+    /// Claims a phone or tablet (`Profile::claims_mobile`).
+    pub mobile: bool,
+    /// `navigator.user_agent`.
+    pub ua: String,
+    /// `<screen.width>x<screen.height>`; empty when either is missing.
+    pub screen: String,
+}
+
+impl Fingerprint {
+    /// Reads the claims from a template or saved profile config.
+    pub fn of(p: &kage_shardx::Profile) -> Self {
+        let c = &p.config;
+        let dim = |k: &str| c.pointer(&format!("/screen/{k}")).and_then(Value::as_u64);
+        Self {
+            platform: p.platform(),
+            mobile: p.claims_mobile(),
+            ua: c
+                .pointer("/navigator/user_agent")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            screen: match (dim("width"), dim("height")) {
+                (Some(w), Some(h)) => format!("{w}x{h}"),
+                _ => String::new(),
+            },
+        }
+    }
+}
+
+/// A profile [`Engine::create`] saved.
+#[derive(Debug, Clone)]
+pub struct Created {
+    /// Its ShardX id.
+    pub id: String,
+    /// The library template it was copied from.
+    pub template: String,
+}
+
 /// The engine and the profiles of one project.
 pub struct Engine {
     sdk: ShardX,
@@ -107,19 +150,47 @@ impl Engine {
         self.info(false).await
     }
 
-    /// Fingerprint templates, optionally by `navigator.platform` substring.
-    pub async fn templates(&self, platform: Option<&str>) -> Result<Vec<String>> {
-        self.sdk.list_profiles(platform).await.map_err(engine_err)
+    /// Fingerprint templates with what each claims, optionally by `navigator.platform`
+    /// substring. Templates that fail to load are skipped.
+    pub async fn templates(&self, platform: Option<&str>) -> Result<Vec<(String, Fingerprint)>> {
+        let ids = self.sdk.list_profiles(platform).await.map_err(engine_err)?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| {
+                let fp = Fingerprint::of(&self.sdk.template(&id).ok()?);
+                Some((id, fp))
+            })
+            .collect())
     }
 
-    /// A new saved profile from `template` (random when None); returns its ShardX id.
-    pub async fn create(&self, template: Option<&str>) -> Result<String> {
-        Ok(self
+    /// What the saved profile `id` claims.
+    pub fn fingerprint(&self, id: &str) -> Result<Fingerprint> {
+        self.sdk
+            .open_profile(id)
+            .map(|p| Fingerprint::of(&p))
+            .map_err(engine_err)
+    }
+
+    /// A new saved profile from `template`, else from a random template of `platform`, else of
+    /// the whole library.
+    pub async fn create(&self, template: Option<&str>, platform: Option<&str>) -> Result<Created> {
+        let template = match template {
+            Some(t) => t.to_owned(),
+            None => {
+                self.sdk
+                    .random_profile(platform)
+                    .await
+                    .map_err(engine_err)?
+                    .id
+            }
+        };
+        let id = self
             .sdk
-            .create_profile(template)
+            .create_profile(Some(&template))
             .await
             .map_err(engine_err)?
-            .id)
+            .id;
+        Ok(Created { id, template })
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
@@ -580,5 +651,25 @@ mod tests {
             .await
             .expect("goto");
         assert_eq!(out["loaded"], true, "{out}");
+    }
+
+    #[test]
+    fn fingerprint_of_reads_claims() {
+        let p = kage_shardx::Profile::new(
+            json!({"navigator":{"platform":"macOS","user_agent":"UA"},"screen":{"width":1280,"height":800},"client_hints":{"mobile":false}}),
+            Some("t".into()),
+        );
+        let fp = Fingerprint::of(&p);
+        assert_eq!(fp.platform, "macOS");
+        assert!(!fp.mobile, "client_hints.mobile is false");
+        assert_eq!(fp.screen, "1280x800");
+        assert_eq!(fp.ua, "UA");
+
+        let phone =
+            kage_shardx::Profile::new(json!({"client_hints":{"mobile":true}}), Some("m".into()));
+        assert!(
+            Fingerprint::of(&phone).mobile,
+            "client_hints.mobile is true"
+        );
     }
 }

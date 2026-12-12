@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::{
     events, field, fill,
     grid::{self, Grid, GridRow},
-    history_table::sender,
+    history::table::sender,
     message::{MessageView, Part},
     preferences::Tool,
     shared::{self, Handoff, ToolEvent},

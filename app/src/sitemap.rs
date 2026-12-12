@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    history_table::{Col, HistoryPane, sender},
+    history::table::{Col, HistoryPane, sender},
     shared::{self, Debounce, ToolEvent},
     traffic::{self, Traffic},
     widgets,

@@ -1,11 +1,12 @@
 //! Proxy: Intercept, HTTP history, WebSockets history, Match and replace.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable, IconName,
-        button::ButtonVariants,
+        ActiveTheme, Disableable, IconName, Selectable, Sizable,
+        button::{Button, ButtonVariants},
         checkbox::Checkbox,
         h_flex, h_resizable,
         input::{Editor, EditorState, InputEvent, InputState},
@@ -16,17 +17,23 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_scope::{ScopeFile, ScopeRules};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
+    actions::{OpenBrowser, dispatch},
     field, fill,
     grid::{self, Grid, GridRow},
-    history_table::{Col, HistoryPane, send_menu, sender},
-    httpx, live,
+    history::{
+        filter::{self, FilterSettings, MIMES, STATUSES},
+        table::{Col, HistoryPane, send_menu, sender},
+    },
+    httpx,
+    live::ScopeInfo,
     message::{MessageView, Part},
-    shared::{self, Debounce, ToolEvent},
-    traffic::{self, Traffic, contains_ci},
+    shared::{self, Debounce, Items, ToolEvent},
+    traffic::{self, Traffic},
     widgets,
 };
 
@@ -37,8 +44,6 @@ const TABS: [&str; 4] = [
     "Match and replace",
 ];
 const INTERCEPT: usize = 0;
-/// The ShardX browser profile "Open browser" starts; created on first use.
-const BROWSER_PROFILE: &str = "desktop";
 const HISTORY: usize = 1;
 const WEBSOCKETS: usize = 2;
 
@@ -55,20 +60,6 @@ const COLS: &[Col] = &[
     Col::Time,
     Col::Tag,
 ];
-
-/// Hidden by "Hide CSS and images".
-const ASSET_EXTENSIONS: [&str; 10] = [
-    "css", "png", "jpg", "jpeg", "gif", "svg", "ico", "woff", "woff2", "ttf",
-];
-
-fn is_asset(ct: &str, url: &str) -> bool {
-    let ct = ct.trim_start();
-    ct.starts_with("image/")
-        || ct.starts_with("text/css")
-        || ASSET_EXTENSIONS
-            .iter()
-            .any(|e| traffic::extension(traffic::path_query(url).0).eq_ignore_ascii_case(e))
-}
 
 /// An `icpt.ls` row.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -177,14 +168,6 @@ struct Rule {
     actions: Value,
 }
 
-/// Whether the "Open browser" profile exists.
-async fn has_profile(api: &mut live::Api) -> Result<bool, String> {
-    let profiles: Value = live::call(api, true, "browser.ls", json!({})).await?;
-    Ok(profiles["items"]
-        .as_array()
-        .is_some_and(|items| items.iter().any(|p| p["name"] == BROWSER_PROFILE)))
-}
-
 fn id_text(id: &Value) -> String {
     match id {
         Value::String(s) => s.clone(),
@@ -197,11 +180,6 @@ fn compact(v: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
-}
-
-#[derive(Deserialize)]
-struct Items<T> {
-    items: Vec<T>,
 }
 
 /// A `ws.ls` socket.
@@ -222,7 +200,14 @@ pub(super) struct ProxyView {
     // HTTP history
     pane: Entity<HistoryPane>,
     filter: Entity<InputState>,
-    hide_assets: bool,
+    settings: FilterSettings,
+    filter_open: bool,
+    /// Why the current search does not compile; the previous filter stays applied.
+    filter_error: Option<String>,
+    show_only_ext: Entity<InputState>,
+    hide_ext: Entity<InputState>,
+    /// The project scope, for "Show only in-scope items".
+    scope: Option<Rc<ScopeRules>>,
     // Intercept
     intercept_on: bool,
     responses: bool,
@@ -238,8 +223,6 @@ pub(super) struct ProxyView {
     held_load: Option<Task<()>>,
     icpt_error: Option<String>,
     icpt_debounce: Debounce,
-    browser_task: Option<Task<()>>,
-    browser_error: Option<String>,
     // WebSockets
     sockets: HashMap<String, Socket>,
     ws_rows: Vec<String>,
@@ -282,7 +265,16 @@ impl ProxyView {
                 cx,
             )
         });
-        let filter = field("Filter by URL, host or MIME type…", window, cx);
+        let filter = field(
+            "Filter: text, or host: method: status:4xx ext: mime: tag: path: len:>1000 (-key: excludes)",
+            window,
+            cx,
+        );
+        let settings = FilterSettings::default();
+        let show_only_ext = field("asp,aspx,jsp,php", window, cx);
+        fill(&show_only_ext, settings.show_only_ext.clone(), window, cx);
+        let hide_ext = field("js,gif,jpg,png,css", window, cx);
+        fill(&hide_ext, settings.hide_ext.clone(), window, cx);
         let view = cx.weak_entity();
         let held_table = grid::state(
             Grid::new(&[
@@ -338,6 +330,16 @@ impl ProxyView {
                     view.apply_filter(cx);
                 }
             }),
+            cx.subscribe(&show_only_ext, |view, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    view.apply_filter(cx);
+                }
+            }),
+            cx.subscribe(&hide_ext, |view, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    view.apply_filter(cx);
+                }
+            }),
             cx.subscribe_in(
                 &held_table,
                 window,
@@ -378,7 +380,12 @@ impl ProxyView {
             traffic,
             pane,
             filter,
-            hide_assets: true,
+            settings,
+            filter_open: false,
+            filter_error: None,
+            show_only_ext,
+            hide_ext,
+            scope: None,
             intercept_on: false,
             responses: false,
             held: Vec::new(),
@@ -391,8 +398,6 @@ impl ProxyView {
             held_load: None,
             icpt_error: None,
             icpt_debounce: Debounce::default(),
-            browser_task: None,
-            browser_error: None,
             sockets: HashMap::new(),
             ws_rows: Vec::new(),
             ws_table,
@@ -418,18 +423,49 @@ impl ProxyView {
     }
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        self.settings.show_only_ext = self.show_only_ext.read(cx).value().to_string();
+        self.settings.hide_ext = self.hide_ext.read(cx).value().to_string();
         let needle = self.filter.read(cx).value().trim().to_owned();
-        let hide = self.hide_assets;
-        self.pane.update(cx, |p, cx| {
-            p.set_filter(
-                Box::new(move |r| {
-                    r.o == "proxy"
-                        && !(hide && is_asset(&r.ct, &r.url))
-                        && (contains_ci(&r.url, &needle) || contains_ci(&r.ct, &needle))
-                }),
-                cx,
-            )
-        });
+        match filter::build(&self.settings, &needle, self.scope.clone()) {
+            Ok(f) => {
+                self.filter_error = None;
+                self.pane.update(cx, |p, cx| {
+                    p.set_filter(Box::new(move |r| r.o == "proxy" && f(r)), cx)
+                });
+            }
+            Err(e) => self.filter_error = Some(e),
+        }
+        cx.notify();
+    }
+
+    /// The project scope changed.
+    pub(super) fn set_scope(&mut self, scope: &ScopeInfo, cx: &mut Context<Self>) {
+        self.scope = ScopeRules::parse(&ScopeFile {
+            include: scope.include.clone(),
+            exclude: scope.exclude.clone(),
+            ..ScopeFile::default()
+        })
+        .ok()
+        .map(Rc::new);
+        self.apply_filter(cx);
+    }
+
+    /// Flips one filter setting and re-applies.
+    fn set_filter(&mut self, f: impl FnOnce(&mut FilterSettings), cx: &mut Context<Self>) {
+        f(&mut self.settings);
+        self.apply_filter(cx);
+    }
+
+    fn reset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings = FilterSettings::default();
+        fill(
+            &self.show_only_ext,
+            self.settings.show_only_ext.clone(),
+            window,
+            cx,
+        );
+        fill(&self.hide_ext, self.settings.hide_ext.clone(), window, cx);
+        self.apply_filter(cx);
     }
 
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -440,6 +476,9 @@ impl ProxyView {
 
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         fill(&self.filter, "", window, cx);
+        self.filter_open = false;
+        self.scope = None;
+        self.reset_filter(window, cx);
         self.pane.update(cx, |p, cx| p.clear(window, cx));
         self.intercept_on = false;
         self.held.clear();
@@ -450,8 +489,6 @@ impl ProxyView {
         self.held_load = None;
         self.icpt_error = None;
         self.icpt_debounce.cancel();
-        self.browser_task = None;
-        self.browser_error = None;
         self.held_editor
             .update(cx, |e, cx| e.set_text("", window, cx));
         self.update_held_table(cx);
@@ -492,6 +529,11 @@ impl ProxyView {
                 match result {
                     Ok(list) => {
                         view.intercept_on = list.meta.settings.is_some();
+                        if let Some(s) = &list.meta.settings {
+                            view.responses = s["phases"]
+                                .as_array()
+                                .is_some_and(|p| p.iter().any(|x| x == "response"));
+                        }
                         view.held = list.items;
                         view.update_held_table(cx);
                         let current = view.held_item.as_ref().map(|i| i.id);
@@ -586,7 +628,7 @@ impl ProxyView {
         let (f, args) = if on {
             (
                 "icpt.on",
-                json!({"sources": [""], "responses": self.responses, "websocket": false, "timeout": 0, "scope": "all"}),
+                json!({"sources": ["", "profile-*"], "responses": self.responses, "websocket": false, "timeout": 0, "scope": "all"}),
             )
         } else {
             ("icpt.off", json!({}))
@@ -657,54 +699,6 @@ impl ProxyView {
         cx.notify();
     }
 
-    /// Starts the ShardX browser profile in a window, its traffic through the capture proxy
-    /// (Burp's "Open browser"). The engine and the profile are set up on first use.
-    pub(super) fn open_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.browser_task.is_some() {
-            return;
-        }
-        self.browser_error = None;
-        self.browser_task = Some(shared::spawn(
-            window,
-            cx,
-            |mut api| async move {
-                let args = json!({"name": BROWSER_PROFILE, "headed": true});
-                if !has_profile(&mut api).await? {
-                    let created =
-                        live::call::<Value>(&mut api, false, "browser.new", args.clone()).await;
-                    // Someone else (an earlier click, an agent) may have created it meanwhile.
-                    if let Err(e) = created
-                        && !has_profile(&mut api).await?
-                    {
-                        return Err(e);
-                    }
-                }
-                live::call::<Value>(&mut api, false, "browser.start", args).await
-            },
-            |view: &mut Self, result: Result<Value, String>, _, cx| {
-                view.browser_task = None;
-                match result {
-                    Ok(started) => {
-                        let mut line = format!(
-                            "Browser profile {BROWSER_PROFILE} running (pid {}), traffic tagged profile-{BROWSER_PROFILE}",
-                            started["pid"]
-                        );
-                        if let Some(hint) = started["hint"].as_str() {
-                            line.push_str(&format!(" · {hint}"));
-                        }
-                        cx.emit(ToolEvent::Info(line));
-                    }
-                    Err(e) => {
-                        let e = format!("Cannot open the browser: {e}");
-                        cx.emit(ToolEvent::Error(e.clone()));
-                        view.browser_error = Some(e);
-                    }
-                }
-            },
-        ));
-        cx.notify();
-    }
-
     fn intercept(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let busy = self.icpt_task.is_some();
@@ -755,25 +749,13 @@ impl ProxyView {
                     .child(div().flex_1())
                     .child(widgets::label(format!("{} held", self.held.len()), cx))
                     .child(
-                        widgets::button(
-                            "open-browser",
-                            if self.browser_task.is_some() {
-                                "Opening browser…"
-                            } else {
-                                "Open browser"
-                            },
-                            cx,
-                        )
-                        .icon(IconName::Globe)
-                        .tooltip("Open a ShardX browser through the proxy  ⌘⇧B")
-                        .disabled(self.browser_task.is_some())
-                        .on_click(cx.listener(|view, _, window, cx| view.open_browser(window, cx))),
+                        widgets::button("open-browser", "Open browser", cx)
+                            .icon(IconName::Globe)
+                            .tooltip("Open the default browser profile through the proxy  ⌘⇧B")
+                            .on_click(dispatch(OpenBrowser)),
                     ),
             )
             .when_some(self.icpt_error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
-            .when_some(self.browser_error.clone(), |el, e| {
-                el.child(widgets::banner(e, t.danger))
-            })
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("intercept-split")
@@ -814,27 +796,213 @@ impl ProxyView {
     // MARK: HTTP history
 
     fn history(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
         let count = self.pane.read(cx).count(cx);
+        let s = &self.settings;
         v_flex()
             .size_full()
             .child(
                 widgets::toolbar(cx)
+                    .child(
+                        Button::new("filter-toggle")
+                            .ghost()
+                            .small()
+                            .h(widgets::metrics(cx).control)
+                            .icon(IconName::Settings2)
+                            .selected(self.filter_open)
+                            .when(self.filter_open, |b| {
+                                let m = widgets::metrics(cx);
+                                b.bg(m.tab_active)
+                                    .border_1()
+                                    .border_color(m.tab_active_border)
+                                    .text_color(t.accent_foreground)
+                            })
+                            .accessibility_label("Filter settings")
+                            .tooltip("Filter settings")
+                            .child(
+                                div()
+                                    .max_w(px(360.))
+                                    .truncate()
+                                    .text_size(px(widgets::ui_size(cx)))
+                                    .child(s.summary()),
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.filter_open = !view.filter_open;
+                                cx.notify();
+                            })),
+                    )
                     .child(div().flex_1().min_w_0().child(
                         widgets::input(&self.filter, "Filter HTTP history", cx).cleanable(true),
                     ))
                     .child(
-                        Checkbox::new("hide-assets")
-                            .label("Hide CSS and images")
-                            .checked(self.hide_assets)
-                            .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                                view.hide_assets = *checked;
-                                view.apply_filter(cx);
-                                cx.notify();
+                        widgets::toggle("filter-regex", s.regex, cx)
+                            .label(".*")
+                            .tooltip("Regex")
+                            .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                view.set_filter(|s| s.regex = *on, cx)
                             })),
                     )
-                    .child(widgets::label(format!("{count} items"), cx)),
+                    .child(
+                        widgets::toggle("filter-case", s.case, cx)
+                            .icon(IconName::CaseSensitive)
+                            .tooltip("Case sensitive")
+                            .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                view.set_filter(|s| s.case = *on, cx)
+                            })),
+                    )
+                    .child(
+                        widgets::toggle("filter-negative", s.negative, cx)
+                            .label("Not")
+                            .tooltip("Negative search: hide matches")
+                            .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                view.set_filter(|s| s.negative = *on, cx)
+                            })),
+                    )
+                    .child(widgets::label(
+                        if count == 1 {
+                            "1 item".to_owned()
+                        } else {
+                            format!("{count} items")
+                        },
+                        cx,
+                    )),
             )
+            .when_some(self.filter_error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger))
+            })
+            .when(self.filter_open, |el| el.child(self.filter_panel(cx)))
             .child(div().flex_1().min_h_0().child(self.pane.clone()))
+    }
+
+    /// Burp's filter settings: request type, MIME type, status code, file extension.
+    fn filter_panel(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let s = &self.settings;
+        let section = |title: &'static str| {
+            v_flex()
+                .gap_1()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        };
+        let flag = |id: &'static str,
+                    label: &'static str,
+                    on: bool,
+                    set: fn(&mut FilterSettings, bool)| {
+            Checkbox::new(id).label(label).checked(on).on_click(
+                cx.listener(move |view, on: &bool, _, cx| view.set_filter(|s| set(s, *on), cx)),
+            )
+        };
+        h_flex()
+            .flex_none()
+            .flex_wrap()
+            .items_start()
+            .gap_6()
+            .p_3()
+            .bg(t.secondary)
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                section("Request type")
+                    .child(flag(
+                        "filter-scope",
+                        "Show only in-scope items",
+                        s.in_scope,
+                        |s, on| s.in_scope = on,
+                    ))
+                    .child(flag(
+                        "filter-empty",
+                        "Hide items without responses",
+                        s.hide_empty,
+                        |s, on| s.hide_empty = on,
+                    ))
+                    .child(flag(
+                        "filter-params",
+                        "Show only parameterized requests",
+                        s.params_only,
+                        |s, on| s.params_only = on,
+                    )),
+            )
+            .child(section("MIME type").children(MIMES.iter().enumerate().map(
+                |(i, (_, label))| {
+                    Checkbox::new(("mime", i))
+                        .label(*label)
+                        .checked(s.mime[i])
+                        .on_click(cx.listener(move |view, on: &bool, _, cx| {
+                            view.set_filter(|s| s.mime[i] = *on, cx)
+                        }))
+                },
+            )))
+            .child(
+                section("Status code").children(STATUSES.iter().enumerate().map(
+                    |(i, (label, _))| {
+                        let meaning =
+                            ["success", "redirection", "request error", "server error"][i];
+                        Checkbox::new(("status", i))
+                            .label(format!("{label} [{meaning}]"))
+                            .checked(s.status[i])
+                            .on_click(cx.listener(move |view, on: &bool, _, cx| {
+                                view.set_filter(|s| s.status[i] = *on, cx)
+                            }))
+                    },
+                )),
+            )
+            .child(
+                section("File extension")
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().w_32().child(flag(
+                                "filter-show-only",
+                                "Show only:",
+                                s.show_only,
+                                |s, on| s.show_only = on,
+                            )))
+                            .child(div().w(px(160.)).child(widgets::input(
+                                &self.show_only_ext,
+                                "Extensions to show",
+                                cx,
+                            ))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().w_32().child(flag(
+                                "filter-hide",
+                                "Hide:",
+                                s.hide,
+                                |s, on| s.hide = on,
+                            )))
+                            .child(div().w(px(160.)).child(widgets::input(
+                                &self.hide_ext,
+                                "Extensions to hide",
+                                cx,
+                            ))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(widgets::button("filter-show-all", "Show all", cx).on_click(
+                        cx.listener(|view, _, _, cx| {
+                            view.set_filter(
+                                |s| {
+                                    s.mime = [true; 9];
+                                    s.status = [true; 4];
+                                    s.in_scope = false;
+                                    s.hide_empty = false;
+                                    s.params_only = false;
+                                    s.show_only = false;
+                                    s.hide = false;
+                                },
+                                cx,
+                            )
+                        }),
+                    ))
+                    .child(
+                        widgets::button("filter-defaults", "Reset defaults", cx).on_click(
+                            cx.listener(|view, _, window, cx| view.reset_filter(window, cx)),
+                        ),
+                    ),
+            )
     }
 
     // MARK: WebSockets history
@@ -1285,9 +1453,6 @@ mod tests {
         };
         assert_eq!(held_text(&resp), "HTTP/1.1 200\n\nhi");
         assert_eq!(forward_args(&resp, "HTTP/1.1 404\n\nno")["status"], 404);
-        assert!(is_asset("image/png", "http://a/x"));
-        assert!(is_asset("", "http://a/x.CSS?v=1"));
-        assert!(!is_asset("text/html", "http://a/x.php"));
         assert_eq!(
             strip_fences("<<<kage:untrusted req 1>>>\nGET /\n<<<end>>>"),
             "GET /"

@@ -2596,6 +2596,37 @@ async fn intercept_tag_survives_connect_and_untagged_is_other() {
     tr.close().expect("close");
 }
 
+#[tokio::test]
+async fn intercept_prefix_source_selects_every_profile() {
+    let tmp = TempDir::new("intercept-prefix");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = spawn_echo_origin(false).await;
+    let url = format!("http://{origin}/p");
+    let ic = Arc::clone(tr.intercept());
+
+    ic.set_config(intercept_cfg(&["", "profile-*"], false, 0));
+    let req = tokio::spawn(tagged(&tr, "profile-desktop").get(&url).send());
+    let items = wait_held(&tr, 1).await;
+    assert_eq!(items[0].tag, "profile-desktop");
+    ic.forward_all();
+    assert_eq!(body_of(req).await.0, 200);
+
+    let resp = tagged(&tr, "t1-i2").get(&url).send().await.expect("send");
+    assert_eq!(resp.status().as_u16(), 200);
+    assert!(
+        tr.intercept().items().is_empty(),
+        "t1-i2 is not selected by profile-*, so nothing may be held"
+    );
+    assert!(
+        ic.sources().iter().all(|s| s.tag != "profile-*"),
+        "a pattern must not be listed as a seen tag"
+    );
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
 #[test]
 fn record_raw_sets_origin_tag_parent() {
     let tmp = TempDir::new("raw-meta");

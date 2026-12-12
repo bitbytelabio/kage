@@ -15,7 +15,7 @@ use gpui::{
     *,
 };
 
-use super::{
+use super::super::{
     actions::{SendToIntruder, SendToRepeater},
     events, grid,
     grid::compare_cells,
@@ -26,10 +26,10 @@ use super::{
     traffic::{self, Traffic},
 };
 
-pub(super) type SendFn = Rc<dyn Fn(Tool, Handoff, &mut Window, &mut App)>;
+pub(in crate::desktop) type SendFn = Rc<dyn Fn(Tool, Handoff, &mut Window, &mut App)>;
 
 /// A `SendFn` that emits `ToolEvent::SendTo` from view `V`.
-pub(super) fn sender<V: EventEmitter<ToolEvent>>(cx: &Context<V>) -> SendFn {
+pub(in crate::desktop) fn sender<V: EventEmitter<ToolEvent>>(cx: &Context<V>) -> SendFn {
     let view = cx.weak_entity();
     Rc::new(move |tool, handoff, _, cx| {
         let _ = view.update(cx, |_, cx| cx.emit(ToolEvent::SendTo(tool, handoff)));
@@ -37,7 +37,12 @@ pub(super) fn sender<V: EventEmitter<ToolEvent>>(cx: &Context<V>) -> SendFn {
 }
 
 /// The "Send to …" items and "Copy URL" for exchange `id`.
-pub(super) fn send_menu(menu: PopupMenu, id: &str, url: &str, send: &SendFn) -> PopupMenu {
+pub(in crate::desktop) fn send_menu(
+    menu: PopupMenu,
+    id: &str,
+    url: &str,
+    send: &SendFn,
+) -> PopupMenu {
     let targets = [
         Tool::Repeater,
         Tool::Intruder,
@@ -67,7 +72,7 @@ pub(super) fn send_menu(menu: PopupMenu, id: &str, url: &str, send: &SendFn) -> 
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Col {
+pub(in crate::desktop) enum Col {
     N,
     Host,
     Method,
@@ -123,7 +128,7 @@ impl Col {
         }
     }
 
-    pub(super) fn text(self, row: &Row) -> String {
+    pub(in crate::desktop) fn text(self, row: &Row) -> String {
         match self {
             Col::N => row.n.to_string(),
             Col::Host => traffic::host_of(&row.url).to_owned(),
@@ -166,7 +171,7 @@ impl Col {
     }
 }
 
-pub(super) struct HistoryTable {
+pub(in crate::desktop) struct HistoryTable {
     traffic: Entity<Traffic>,
     /// Row numbers (`Row::n`) in display order.
     rows: Vec<u64>,
@@ -176,7 +181,11 @@ pub(super) struct HistoryTable {
 }
 
 impl HistoryTable {
-    pub(super) fn new(traffic: Entity<Traffic>, cols: &'static [Col], send: SendFn) -> Self {
+    pub(in crate::desktop) fn new(
+        traffic: Entity<Traffic>,
+        cols: &'static [Col],
+        send: SendFn,
+    ) -> Self {
         Self {
             traffic,
             rows: Vec::new(),
@@ -187,21 +196,21 @@ impl HistoryTable {
     }
 
     /// Shows rows `ns` (any order), sorted by the current column or newest first.
-    pub(super) fn set_rows(&mut self, ns: Vec<u64>, cx: &App) {
+    pub(in crate::desktop) fn set_rows(&mut self, ns: Vec<u64>, cx: &App) {
         self.rows = ns;
         self.apply_sort(cx);
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::desktop) fn len(&self) -> usize {
         self.rows.len()
     }
 
     /// The row number shown at `row_ix`.
-    pub(super) fn n(&self, row_ix: usize) -> Option<u64> {
+    pub(in crate::desktop) fn n(&self, row_ix: usize) -> Option<u64> {
         self.rows.get(row_ix).copied()
     }
 
-    pub(super) fn index_of(&self, n: u64) -> Option<usize> {
+    pub(in crate::desktop) fn index_of(&self, n: u64) -> Option<usize> {
         self.rows.iter().position(|&x| x == n)
     }
 
@@ -322,11 +331,11 @@ impl TableDelegate for HistoryTable {
     }
 }
 
-pub(super) type Filter = Box<dyn Fn(&Row) -> bool>;
+pub(in crate::desktop) type Filter = Box<dyn Fn(&Row) -> bool>;
 
 /// A history table over the `Traffic` rows a filter keeps, with Request and Response
 /// viewers below it. Keeps the selection (by exchange) while rows arrive.
-pub(super) struct HistoryPane {
+pub(in crate::desktop) struct HistoryPane {
     id: &'static str,
     traffic: Entity<Traffic>,
     table: Entity<TableState<HistoryTable>>,
@@ -341,7 +350,7 @@ pub(super) struct HistoryPane {
 }
 
 impl HistoryPane {
-    pub(super) fn new(
+    pub(in crate::desktop) fn new(
         id: &'static str,
         traffic: Entity<Traffic>,
         cols: &'static [Col],
@@ -376,19 +385,19 @@ impl HistoryPane {
         }
     }
 
-    pub(super) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filter = filter;
         self.recompute(cx);
     }
 
-    pub(super) fn set_frozen(&mut self, frozen: bool, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn set_frozen(&mut self, frozen: bool, cx: &mut Context<Self>) {
         self.frozen = frozen;
         if !frozen {
             self.recompute(cx);
         }
     }
 
-    pub(super) fn count(&self, cx: &App) -> usize {
+    pub(in crate::desktop) fn count(&self, cx: &App) -> usize {
         self.table.read(cx).delegate().len()
     }
 
@@ -421,7 +430,7 @@ impl HistoryPane {
     }
 
     /// The selected exchange `(id, url)`.
-    pub(super) fn selection(&self, cx: &App) -> Option<(String, String)> {
+    pub(in crate::desktop) fn selection(&self, cx: &App) -> Option<(String, String)> {
         let id = self.selected.as_deref()?;
         let row = self.traffic.read(cx).find(id)?;
         Some((row.id.clone(), row.url.clone()))
@@ -444,7 +453,7 @@ impl HistoryPane {
         cx.notify();
     }
 
-    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = None;
         self.table.update(cx, |t, cx| t.clear_selection(cx));
         self.request.update(cx, |v, cx| v.load(None, window, cx));

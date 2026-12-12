@@ -616,10 +616,10 @@ pub(crate) async fn page_html(cx: &Cx, name: &str) -> Result<(String, String), C
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("browser.new", Effect::Mutates)
-            .doc("Creates a browser profile (a ShardX fingerprint from `template`, random when unset). Its traffic goes through the capture proxy tagged `profile-<name>` (kage ls --tag profile-<name>); linked to an account, its virtual authenticator carries the account's passkeys.")
+            .doc("Creates a browser profile (a ShardX fingerprint from `template`, else a random one of `platform`, else of the whole library). Its traffic goes through the capture proxy tagged `profile-<name>` (kage ls --tag profile-<name>); linked to an account, its virtual authenticator carries the account's passkeys.")
             .arg("name", "string", "profile name")
             .returns("map")
-            .opts(&[("account", "string", "account to link"), ("template", "string", "fingerprint template id (kage browser templates)"), ("headed", "bool", "show a window by default")]),
+            .opts(&[("account", "string", "account to link"), ("template", "string", "fingerprint template id (kage browser templates)"), ("platform", "string", "random template of this navigator.platform (macOS, Windows, Linux, Android) when template is unset"), ("headed", "bool", "show a window by default")]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.new", &v);
             let name = a.req_str("name")?;
@@ -628,14 +628,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 return Err(CallError::new("exists", format!("profile {name} exists"), 2));
             }
             let template = a.str("template");
-            let id = engine_for(&cx).await?.create(template.as_deref()).await.map_err(browser_err)?;
+            let created = engine_for(&cx)
+                .await?
+                .create(template.as_deref(), a.str("platform").as_deref())
+                .await
+                .map_err(browser_err)?;
             let account = a.str_or("account", "");
             let tag = format!("profile-{name}");
             cx.d.state
                 .conn()
                 .execute(
                     "INSERT INTO profiles(name,shardx_id,account,tag,headless,template,created) VALUES(?,?,?,?,?,?,?)",
-                    params![name, id, account, tag, i64::from(!a.bool("headed")?), template.unwrap_or_default(), now()],
+                    params![name, created.id, account, tag, i64::from(!a.bool("headed")?), created.template, now()],
                 )
                 .map_err(db_err)?;
             if !account.is_empty() {
@@ -646,7 +650,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .map_err(|e| CallError::runtime(e.to_string()))?
                     .map_err(super::vault::vault_err)?;
             }
-            Ok(json!({"name": name, "h": format!("kage://profile/{name}"), "tag": tag, "account": account, "shardx_id": id}))
+            Ok(json!({"name": name, "h": format!("kage://profile/{name}"), "tag": tag, "account": account, "shardx_id": created.id, "template": created.template}))
         },
     );
     r.register(
@@ -682,11 +686,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .collect::<rusqlite::Result<_>>()
                 .map_err(db_err)?
             };
+            let eng = engine(&cx.d).await.ok();
             let items: Vec<Value> = rows
                 .iter()
                 .map(|p| {
                     let run = running(&cx.d, &p.name);
-                    json!({"name": p.name, "state": if run.is_some() { "running" } else { "stopped" }, "pid": run.map(|r| r.pid), "account": p.account, "tag": p.tag, "headless": p.headless, "template": p.template, "created": p.created})
+                    let fp = eng.and_then(|e| e.fingerprint(&p.shardx_id).ok());
+                    json!({"name": p.name, "state": if run.is_some() { "running" } else { "stopped" }, "pid": run.map(|r| r.pid), "account": p.account, "tag": p.tag, "headless": p.headless, "template": p.template, "created": p.created, "fp": fp})
                 })
                 .collect();
             Ok(json!({"items": items}))
@@ -965,13 +971,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.templates", Effect::Reads)
-            .doc("Fingerprint templates of the engine's library, optionally by navigator.platform substring (Win32, MacIntel, Linux, iPhone…).")
+            .doc("Fingerprint templates of the engine's library, optionally by navigator.platform substring (macOS, Windows, Linux, Android): template id, platform, mobile, user agent and screen.")
             .returns("map")
             .opts(&[("platform", "string", "platform substring")]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.templates", &v);
             let t = engine_for(&cx).await?.templates(a.str("platform").as_deref()).await.map_err(browser_err)?;
-            Ok(json!({"items": t.iter().map(|t| json!({"template": t})).collect::<Vec<_>>(), "meta": {"total": t.len()}}))
+            let items = t
+                .iter()
+                .map(|(id, fp)| {
+                    let mut v = serde_json::to_value(fp).map_err(|e| CallError::runtime(e.to_string()))?;
+                    v["template"] = json!(id);
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>, CallError>>()?;
+            Ok(json!({"items": items, "meta": {"total": t.len()}}))
         },
     );
     r.register(
