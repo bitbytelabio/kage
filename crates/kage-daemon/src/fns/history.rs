@@ -193,6 +193,18 @@ fn with_annotations(c: &Connection, rows: &mut [Value]) -> Result<(), CallError>
     Ok(())
 }
 
+/// The most hosts one `history.rm` takes.
+const MAX_RM_HOSTS: usize = 10_000;
+
+/// Whether `h` (lowercase) is a host name or IP address as `history.ls` shows hosts: never a
+/// path, nor a name the project's own files use (`_…`, `.…`).
+fn is_hostname(h: &str) -> bool {
+    !h.starts_with(['_', '.'])
+        && h.len() <= 253
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+}
+
 /// What `history.rm` deletes.
 #[derive(Debug, PartialEq, Eq)]
 enum Remove {
@@ -209,6 +221,16 @@ impl Remove {
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| !h.is_empty())
             .collect();
+        if hosts.len() > MAX_RM_HOSTS {
+            return Err(CallError::usage(format!(
+                "hosts: at most {MAX_RM_HOSTS} at once"
+            )));
+        }
+        if let Some(bad) = hosts.iter().find(|h| !is_hostname(h)) {
+            return Err(CallError::usage(format!(
+                "hosts: {bad:?} is not a host name"
+            )));
+        }
         match (hosts.is_empty(), a.bool("all")?) {
             (false, false) => Ok(Self::Hosts(hosts)),
             (true, true) => Ok(Self::All),
@@ -1660,6 +1682,20 @@ mod tests {
         ] {
             assert_eq!(usage_of(remove(v.clone())), "pass hosts or all", "{v}");
         }
+        assert_eq!(
+            remove(json!({"hosts": ["::1", "10.0.0.1", "x_y.test"]}))
+                .expect("ip hosts")
+                .line(0),
+            "hosts=::1,10.0.0.1,x_y.test n=0"
+        );
+        for bad in ["_vault", "_KAGED", ".git", "a/b", "..\\x", "a b"] {
+            assert!(
+                usage_of(remove(json!({"hosts": ["a.test", bad]}))).contains("not a host name"),
+                "{bad}"
+            );
+        }
+        let many: Vec<String> = (0..=MAX_RM_HOSTS).map(|i| format!("h{i}.test")).collect();
+        assert!(usage_of(remove(json!({ "hosts": many }))).contains("at most"));
         assert_eq!(Remove::All.line(3), "all n=3");
         assert_eq!(
             Remove::Hosts(vec!["a.test".to_owned(), "b.test".to_owned()]).line(2),

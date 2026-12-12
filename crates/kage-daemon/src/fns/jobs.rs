@@ -26,6 +26,9 @@ pub(crate) const BYPASS_FROM: f64 = 0.85;
 const DEFAULT_MAX_REQUESTS: i64 = 10_000;
 /// Longest an intruder run may take (and its default): `job.start intruder --timeout`.
 const MAX_INTRUDER_SECS: u64 = 86_400;
+/// Most Intruder positions one `offsets` list may name (templating and payload rows grow with
+/// the count).
+const MAX_OFFSETS: usize = 1024;
 
 pub(super) fn job_id(raw: &str) -> Result<i64, CallError> {
     let h = Handle::id_of(raw, Kind::Job).map_err(|e| CallError::usage(e.to_string()))?;
@@ -1962,6 +1965,11 @@ fn offsets(request: &str, v: &Value) -> Result<Vec<Range<usize>>, CallError> {
             "offsets is a non-empty array of [start, end] byte ranges",
         ));
     };
+    if pairs.len() > MAX_OFFSETS {
+        return Err(CallError::usage(format!(
+            "offsets: at most {MAX_OFFSETS} positions"
+        )));
+    }
     let mut out: Vec<Range<usize>> = Vec::with_capacity(pairs.len());
     for pair in pairs {
         let bad = |why: &str| CallError::usage(format!("offsets: {pair} {why}"));
@@ -2106,6 +2114,9 @@ mod tests {
         // The bad pair is named.
         let msg = usage(pos(RAW, json!({"raw": RAW, "offsets": [[1, 2], [8, 99]]})));
         assert!(msg.contains("[8,99]"), "{msg}");
+        let many = vec![json!([8, 8]); MAX_OFFSETS + 1];
+        let msg = usage(pos(RAW, json!({"raw": RAW, "offsets": many})));
+        assert!(msg.contains("at most"), "{msg}");
     }
 
     #[test]

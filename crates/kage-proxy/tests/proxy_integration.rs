@@ -2066,6 +2066,49 @@ async fn replay_nonce_stripped_on_large_body_and_wss() {
 }
 
 #[test]
+fn host_deletes_leave_project_files_beside_the_store() {
+    // The daemon opens the store at the project data dir itself: deletes must only touch
+    // trees of recorded hosts, whatever names a caller passes.
+    let tmp = TempDir::new("rm-project-files");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let kept = ["_vault", "_kaged", "scan", "desktop", "notes"];
+    for d in kept {
+        fs::create_dir_all(tmp.path().join(d)).expect("project dir");
+        fs::write(tmp.path().join(d).join("f"), "x").expect("project file");
+    }
+    fs::write(tmp.path().join("kage.toml"), "x").expect("kage.toml");
+    tr.record_external(ExternalExchange {
+        method: "GET".to_owned(),
+        url: "https://gone.test/x".to_owned(),
+        status: 200,
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        response_headers: BTreeMap::new(),
+        response_body: "x".to_owned(),
+    })
+    .expect("record");
+
+    let hosts: Vec<String> = ["_vault", "_KAGED", "scan", "desktop", "notes", "kage.toml"]
+        .map(str::to_owned)
+        .to_vec();
+    assert_eq!(tr.delete_hosts_exact(&hosts).expect("delete hosts"), 0);
+    assert_eq!(
+        tr.delete_hosts_exact(&["gone.test".to_owned()])
+            .expect("delete recorded host"),
+        1
+    );
+    tr.delete_all().expect("delete all");
+    tr.close().expect("close");
+    for d in kept {
+        assert!(
+            tmp.path().join(d).join("f").exists(),
+            "{d} must survive host deletes"
+        );
+    }
+    assert!(tmp.path().join("kage.toml").exists());
+}
+
+#[test]
 fn reclaim_incremental_vacuum_frees_multiple_pages_per_step() {
     // P1-4: Verify `PRAGMA incremental_vacuum(8192)` via `exec` (exec_drain) frees >1 page
     // per chunk when deleting a host with many inline pages.

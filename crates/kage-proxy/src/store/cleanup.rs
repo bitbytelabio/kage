@@ -228,24 +228,17 @@ impl Traffic {
         let wmu_guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let mut unique = Vec::with_capacity(hosts.len());
         let mut seen = HashSet::with_capacity(hosts.len());
-        let mut legacy = Vec::with_capacity(hosts.len());
         for h in hosts {
-            let trimmed = h.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(dir) = host_dir(&self.dir, trimmed) {
-                legacy.push(dir);
-            }
-            let norm = trimmed.to_ascii_lowercase();
-            if norm != trimmed
-                && let Some(dir) = host_dir(&self.dir, &norm)
-            {
-                legacy.push(dir);
-            }
-            if seen.insert(norm.clone()) {
+            let norm = h.trim().to_ascii_lowercase();
+            if !norm.is_empty() && seen.insert(norm.clone()) {
                 unique.push(norm);
             }
+        }
+        // Only the trees of hosts the index records: a caller's name never maps to a
+        // directory by itself (the store may share its root with the project's files).
+        let mut legacy = Vec::new();
+        for h in &unique {
+            legacy.extend(self.host_trees("lower(host)=?", &[h as &dyn ToSql])?);
         }
 
         let mut tx = self.db.begin()?;
@@ -525,19 +518,10 @@ impl Traffic {
         })
     }
 
-    fn all_host_trees(&self) -> io::Result<Vec<PathBuf>> {
-        let mut dirs = Vec::new();
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
-                && let Some(name) = entry.file_name().to_str()
-                && !name.starts_with('_')
-            {
-                dirs.push(path);
-            }
-        }
-        Ok(dirs)
+    /// The legacy trees of every recorded host. Taken from the index, never from a directory
+    /// listing: the store may live in the project data dir, beside the project's own files.
+    fn all_host_trees(&self) -> Result<Vec<PathBuf>, DbError> {
+        self.host_trees("1=1", &[])
     }
 
     fn stage_trees(&self, dirs: &[PathBuf]) -> StagePathsResult {
@@ -906,16 +890,19 @@ fn sanitize(s: &str) -> String {
     out
 }
 
-fn store_dir(name: &str) -> bool {
-    matches!(
-        name.to_lowercase().as_str(),
-        "_index" | "_blobs" | "_ca" | "_delete_staging" | "_wireguard"
-    )
-}
+/// Data-dir entries without a `_` prefix that belong to the project, not to a legacy host
+/// tree (kept in step with the daemon's confinement list).
+const PROJECT_NAMES: [&str; 4] = ["kage.toml", "scope.toml", "links.toml", "scan"];
 
 fn host_dir(root: &Path, host: &str) -> Option<PathBuf> {
     let name = sanitize(host);
-    if name == "." || name == ".." || store_dir(&name) {
+    let lower = name.to_lowercase();
+    // Every `_` name is internal (store, vault, daemon state), never a host tree.
+    if name == "."
+        || name == ".."
+        || lower.starts_with('_')
+        || PROJECT_NAMES.contains(&lower.as_str())
+    {
         return None;
     }
     let dir = root.join(&name);
