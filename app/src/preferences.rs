@@ -31,6 +31,18 @@ pub(super) enum Tile {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Recent {
+    pub path: PathBuf,
+    pub opened_at: i64,
+}
+
+/// The remembered Session Configuration of the launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct StartupChoice {
+    pub enforce_scope: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     pub preset: Preset,
@@ -45,6 +57,9 @@ pub(super) struct Preferences {
     pub tile: Tile,
     pub auto_tint: bool,
     pub drawer_fraction: f32,
+    /// Projects opened from disk, newest first (never temporary ones).
+    pub recent: Vec<Recent>,
+    pub startup: Option<StartupChoice>,
 }
 
 impl Default for Preferences {
@@ -62,6 +77,8 @@ impl Default for Preferences {
             tile: Tile::Neutral,
             auto_tint: true,
             drawer_fraction: 0.35,
+            recent: Vec::new(),
+            startup: None,
         }
     }
 }
@@ -81,12 +98,25 @@ impl Preferences {
         Ok(())
     }
 
+    pub(super) fn remember(&mut self, path: &Path) {
+        self.recent.retain(|r| r.path != path);
+        self.recent.insert(
+            0,
+            Recent {
+                path: path.to_owned(),
+                opened_at: super::events::now(),
+            },
+        );
+        self.recent.truncate(20);
+    }
+
     fn load(dir: &Path) -> io::Result<Self> {
         let bytes = match fs::read(dir.join("preferences.json")) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             result => result?,
         };
-        let p: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let mut p: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        p.recent.retain(|r| r.path.is_absolute());
         if p.accent.as_deref().is_some_and(|v| hex(v).is_none())
             || !(0.2..=0.7).contains(&p.drawer_fraction)
             || [p.ui_size, p.mono_size]
@@ -239,5 +269,39 @@ mod tests {
         writer.await.unwrap();
         assert_eq!(fs::read(path).unwrap(), b"{");
         assert!(Store::load(None).status.contains("Not saved"));
+    }
+
+    #[test]
+    fn recent_projects_dedupe_newest_first_capped() {
+        let mut p = Preferences::default();
+        for i in 0..25 {
+            p.remember(Path::new(&format!("/p{i}")));
+        }
+        p.remember(Path::new("/p10"));
+        let paths: Vec<_> = p.recent.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(paths.len(), 20);
+        assert_eq!(paths[0], Path::new("/p10"));
+        assert_eq!(paths[1], Path::new("/p24"));
+        assert_eq!(paths.iter().filter(|x| *x == Path::new("/p10")).count(), 1);
+        assert!(!paths.contains(&PathBuf::from("/p4")), "oldest dropped");
+    }
+
+    #[test]
+    fn old_file_loads_with_defaults_and_drops_relative_recent() {
+        let tmp = Fixture::new("prefs-old");
+        fs::write(
+            tmp.0.join("preferences.json"),
+            r#"{"preset":"Light","recent":[{"path":"rel","opened_at":1},{"path":"/abs","opened_at":2}]}"#,
+        )
+        .unwrap();
+        let p = Preferences::load(&tmp.0).unwrap();
+        assert_eq!(p.preset, Preset::Light);
+        assert_eq!(p.startup, None);
+        assert_eq!(p.recent.len(), 1);
+        assert_eq!(p.recent[0].path, Path::new("/abs"));
+        fs::write(tmp.0.join("preferences.json"), r#"{"preset":"Dark"}"#).unwrap();
+        let p = Preferences::load(&tmp.0).unwrap();
+        assert!(p.recent.is_empty());
+        assert_eq!(p.startup, None);
     }
 }

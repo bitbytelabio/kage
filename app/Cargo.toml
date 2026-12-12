@@ -1,5 +1,5 @@
 [package]
-name = "app"
+name = "kage-desktop"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,10 +9,13 @@ description = "Kage Desktop — local project and daemon status for macOS"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
 gpui-kit.workspace = true
 image = { workspace = true, features = ["png"] }
+jiff.workspace = true
 kage-rpc.workspace = true
+nix = { workspace = true, features = ["signal", "process"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }

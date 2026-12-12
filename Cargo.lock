@@ -355,21 +355,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
-name = "app"
-version = "3.2.0"
-dependencies = [
- "anyhow",
- "clap",
- "gpui-kit",
- "image",
- "kage-rpc",
- "serde",
- "serde_json",
- "tokio",
- "tonic",
-]
-
-[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5285,6 +5270,24 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zip",
+]
+
+[[package]]
+name = "kage-desktop"
+version = "3.3.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "gpui-kit",
+ "image",
+ "jiff 1.1.1",
+ "kage-rpc",
+ "nix 0.32.0",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tonic",
 ]
 
 [[package]]

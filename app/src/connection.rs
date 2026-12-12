@@ -30,6 +30,7 @@ pub(super) struct DaemonInfo {
     pub protocol: u32,
     pub mode: String,
     pub started_at: i64,
+    pub proxy_addr: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,6 +77,7 @@ fn validate(data: &Path, socket: PathBuf, hello: HelloResp) -> Result<DaemonInfo
         protocol: hello.protocol,
         mode: hello.mode,
         started_at: hello.started_at,
+        proxy_addr: hello.proxy_addr,
     })
 }
 
@@ -176,6 +178,8 @@ pub(super) struct Connection {
     pub info: Option<DaemonInfo>,
     pub events: Events,
     pub frozen_at: i64,
+    /// The last daemon event sequence shown, so a restarted feed resumes after it.
+    pub seen: i64,
 }
 
 impl Connection {
@@ -185,13 +189,15 @@ impl Connection {
         if changed {
             self.project = Some(path);
             self.info = None;
+            self.seen = 0;
             self.events.clear();
         }
         if self.state == ConnectionState::Connected {
             self.frozen_at = now();
         }
         if changed || self.state != ConnectionState::Connecting {
-            self.events.push(Level::Info, "Connecting to kaged");
+            self.events
+                .push(Level::Info, "connection", "Connecting to kaged");
         }
         self.state = ConnectionState::Connecting;
     }
@@ -211,6 +217,7 @@ impl Connection {
                 {
                     self.events.push(
                         Level::Info,
+                        "connection",
                         format!("Connected to kaged · PID {}", info.pid),
                     );
                 }
@@ -235,6 +242,7 @@ impl Connection {
                     } else {
                         Level::Error
                     },
+                    "connection",
                     e.message(),
                 );
                 self.state = next;

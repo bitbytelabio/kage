@@ -8,6 +8,17 @@ pub(super) fn now() -> i64 {
         .as_secs() as i64
 }
 
+/// `unix` seconds in the system time zone as `format` (strftime), `—` when unset.
+pub(super) fn local_time(unix: i64, format: &str) -> String {
+    match jiff::Timestamp::from_second(unix) {
+        Ok(t) if unix > 0 => t
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime(format)
+            .to_string(),
+        _ => "—".into(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Level {
     Info,
@@ -19,6 +30,8 @@ pub(super) struct Event {
     pub seq: u64,
     pub at: i64,
     pub level: Level,
+    /// `connection` for the app's own lines, else the daemon event kind.
+    pub kind: String,
     pub message: String,
 }
 
@@ -31,15 +44,26 @@ pub(super) struct Events {
 }
 
 impl Events {
-    pub(super) fn push(&mut self, level: Level, message: impl Into<String>) {
+    pub(super) fn push(&mut self, level: Level, kind: &str, message: impl Into<String>) {
+        self.push_at(level, kind, now(), message);
+    }
+
+    pub(super) fn push_at(
+        &mut self,
+        level: Level,
+        kind: &str,
+        at: i64,
+        message: impl Into<String>,
+    ) {
         if self.rows.len() == 500 {
             self.rows.pop_front();
         }
         self.sequence += 1;
         self.rows.push_back(Event {
             seq: self.sequence,
-            at: now(),
+            at,
             level,
+            kind: kind.to_owned(),
             message: message.into(),
         });
         self.unread = !self.open;
@@ -64,7 +88,9 @@ impl Events {
             .enumerate()
             .filter_map(|(i, e)| {
                 (level.is_none_or(|l| l == e.level)
-                    && (needle.is_empty() || e.message.to_lowercase().contains(&needle)))
+                    && (needle.is_empty()
+                        || e.message.to_lowercase().contains(&needle)
+                        || e.kind.contains(&needle)))
                 .then_some(i)
             })
             .collect()
@@ -79,9 +105,9 @@ mod tests {
     fn retention_filter_and_read_marker() {
         let mut log = Events::default();
         for _ in 0..500 {
-            log.push(Level::Info, "Connecting");
+            log.push(Level::Info, "connection", "Connecting");
         }
-        log.push(Level::Warning, "Connection lost");
+        log.push(Level::Warning, "connection", "Connection lost");
         assert_eq!(log.rows.len(), 500);
         assert_eq!(log.rows[0].seq, 2);
         assert!(log.unread);
@@ -90,7 +116,7 @@ mod tests {
         assert_eq!(log.filtered(Some(Level::Warning), "CONN"), [499]);
         assert!(log.filtered(Some(Level::Info), "lost").is_empty());
         log.clear();
-        log.push(Level::Error, "Blocked");
+        log.push(Level::Error, "connection", "Blocked");
         assert_eq!(log.rows[0].seq, 502);
         assert!(!log.unread);
     }

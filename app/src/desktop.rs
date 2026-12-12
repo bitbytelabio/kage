@@ -4,10 +4,14 @@ mod actions;
 mod brand;
 #[path = "connection.rs"]
 mod connection;
+#[path = "daemon.rs"]
+mod daemon;
 #[path = "events.rs"]
 mod events;
 #[path = "launcher.rs"]
 mod launcher;
+#[path = "live.rs"]
+mod live;
 #[path = "preferences.rs"]
 mod preferences;
 #[path = "project.rs"]
@@ -21,13 +25,14 @@ mod theme;
 
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use clap::Parser;
 use gpui::{
     component::{
-        ActiveTheme, FocusTrapElement, Icon, IconName, Selectable, Sizable, TitleBar,
+        ActiveTheme, Disableable, FocusTrapElement, Icon, IconName, Selectable, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         command::{Command, CommandItem, CommandState},
         h_flex,
@@ -48,8 +53,10 @@ use actions::*;
 use brand::Brand;
 use connection::{Connection, ConnectionState};
 use events::{Level, now};
-use launcher::Launcher;
+use launcher::{Launcher, StartupPlan};
+use live::{Api, Issue, IssueDetail, Job, LiveUpdate, ScopeInfo};
 use preferences::Store;
+use serde_json::{Value, json};
 use settings::Settings;
 use shell::Uptime;
 use theme::Metrics;
@@ -69,11 +76,13 @@ pub(super) fn run() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let handle = runtime.handle().clone();
+    // Temporary projects of crashed or killed app instances.
+    handle.spawn(daemon::sweep_temporary());
     let startup = runtime.block_on(handle.spawn_blocking(move || {
         let store = Store::load(preferences::directory().as_deref());
         let custom = store.prefs.theme_path.as_ref().map(std::fs::read_to_string);
         let project = args.data.map(|path| {
-            let result = project::resolve_project(&path);
+            let result = project::open_existing(&path);
             (path, result)
         });
         Startup {
@@ -129,12 +138,49 @@ enum Overlay {
     Health,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Drawer {
+    Events,
+    Issues,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum HealthOp {
+    Restart,
+    Stop,
+}
+
 struct Desktop {
     runtime: Handle,
     connection: Connection,
     monitor: Option<JoinHandle<()>>,
     tx: mpsc::Sender<connection::Update>,
     _updates: Task<()>,
+    /// The open project when it is temporary (closed on switch and quit).
+    temporary: Option<PathBuf>,
+    live: Option<JoinHandle<()>>,
+    live_pid: u32,
+    live_tx: mpsc::Sender<(u64, LiveUpdate)>,
+    _live_updates: Task<()>,
+    api: Option<Api>,
+    jobs: Vec<Job>,
+    issues: Vec<Issue>,
+    scope: Option<ScopeInfo>,
+    task: Option<i64>,
+    task_detail: Option<Value>,
+    issue: Option<i64>,
+    issue_detail: Option<IssueDetail>,
+    pending: Option<StartupPlan>,
+    drawer: Option<Drawer>,
+    severity: Option<&'static str>,
+    issue_filter: Entity<InputState>,
+    health_notice: Option<String>,
+    health_force: Option<HealthOp>,
+    task_load: Option<Task<()>>,
+    issue_load: Option<Task<()>>,
+    /// Held by Restart/Stop and by closing a temporary project, so they never interleave.
+    ops: Arc<tokio::sync::Mutex<()>>,
+    daemon_task: Option<Task<()>>,
     uptime: Entity<Uptime>,
     store: Store,
     writer: Option<JoinHandle<()>>,
@@ -222,6 +268,23 @@ impl Desktop {
                             app.sync_clock(cx);
                             cx.notify();
                         }
+                        app.ensure_live(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let (live_tx, mut live_rx) = mpsc::channel(64);
+        let live_updates = cx.spawn(async move |this, cx| {
+            while let Some((generation, update)) = live_rx.recv().await {
+                if this
+                    .update(cx, |app, cx| {
+                        if generation == app.connection.generation {
+                            app.apply_live(update, cx);
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -268,12 +331,42 @@ impl Desktop {
             }
         })
         .detach();
+        let issue_filter = field("Search issues…", window, cx);
+        cx.subscribe(&issue_filter, |_, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                cx.notify()
+            }
+        })
+        .detach();
         let mut app = Self {
             runtime,
             connection: Connection::default(),
             monitor: None,
             tx,
             _updates: updates,
+            temporary: None,
+            live: None,
+            live_pid: 0,
+            live_tx,
+            _live_updates: live_updates,
+            api: None,
+            jobs: Vec::new(),
+            issues: Vec::new(),
+            scope: None,
+            task: None,
+            task_detail: None,
+            issue: None,
+            issue_detail: None,
+            pending: None,
+            drawer: Some(Drawer::Events),
+            severity: None,
+            issue_filter,
+            health_notice: None,
+            health_force: None,
+            task_load: None,
+            issue_load: None,
+            ops: Arc::default(),
+            daemon_task: None,
             uptime: cx.new(|_| Uptime::default()),
             store,
             writer,
@@ -298,11 +391,11 @@ impl Desktop {
         app.root.focus(window, cx);
         app.connection.events.set_open(true);
         match project {
-            Some((_, Ok(data))) => app.connect(data, window, cx),
+            Some((_, Ok(data))) => app.open_disk(data, window, cx),
             invalid => {
                 app.show(Overlay::Launcher, window, cx);
                 if let Some((path, Err(e))) = invalid {
-                    app.launcher.set_path(path, window, cx);
+                    app.launcher.set_existing(path, window, cx);
                     app.launcher.error = Some(e.to_string());
                 }
             }
@@ -310,10 +403,57 @@ impl Desktop {
         app
     }
 
+    /// `--data`: starts the project's daemon when none runs (like Open existing), then
+    /// connects.
+    fn open_disk(&mut self, data: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let job = self.runtime.spawn(daemon::ensure(data.clone(), false));
+        self.daemon_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update_in(cx, |app, window, cx| match result {
+                Ok(()) => {
+                    app.daemon_task = None;
+                    app.store.prefs.remember(&data);
+                    app.store.queue();
+                    app.connect(data, false, window, cx);
+                }
+                Err(e) => {
+                    app.daemon_task = None;
+                    app.show(Overlay::Launcher, window, cx);
+                    app.launcher.set_existing(data, window, cx);
+                    app.launcher.error = Some(e);
+                }
+            });
+        }));
+    }
+
     fn shutdown(&mut self) {
         self.connection.generation += 1;
         if let Some(task) = self.monitor.take() {
             task.abort();
+        }
+        if let Some(task) = self.live.take() {
+            task.abort();
+        }
+        if let Some(api) = self.api.take().filter(|_| self.temporary.is_none()) {
+            // The timer needs the runtime's context: build it inside the future.
+            let close = async {
+                tokio::time::timeout(Duration::from_secs(2), live::close_sessions(api)).await
+            };
+            let _ = self.runtime.block_on(close);
+        }
+        if let Some(dir) = self.temporary.take() {
+            // The timer needs the runtime's context: build it inside the future.
+            let ops = self.ops.clone();
+            let close = async {
+                tokio::time::timeout(Duration::from_secs(12), async {
+                    let _op = ops.lock_owned().await;
+                    daemon::close_temporary(dir).await
+                })
+                .await
+            };
+            if self.runtime.block_on(close).is_err() {
+                eprintln!("Kage: temporary project cleanup timed out");
+            }
         }
         self.store.close();
         // GPUI limits async quit handlers. Drain the sole writer before returning to AppKit.
@@ -329,10 +469,42 @@ impl Desktop {
             .update(cx, |clock, cx| clock.sync(&self.connection, cx));
     }
 
-    fn connect(&mut self, data: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn connect(
+        &mut self,
+        data: PathBuf,
+        temporary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.connection.project.as_ref() != Some(&data) {
             self.level = None;
+            self.severity = None;
             fill(&self.filter, "", window, cx);
+            fill(&self.issue_filter, "", window, cx);
+            self.reset_live();
+            if let Some(previous) = self.temporary.take_if(|p| *p != data) {
+                let ops = self.ops.clone();
+                let job = self.runtime.spawn(async move {
+                    let _op = ops.lock_owned().await;
+                    daemon::close_temporary(previous).await
+                });
+                cx.spawn(async move |this, cx| {
+                    if job.await.is_ok() {
+                        let _ = this.update(cx, |app, cx| {
+                            app.connection.events.push(
+                                Level::Info,
+                                "connection",
+                                "Closed temporary project",
+                            );
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+        if temporary {
+            self.temporary = Some(data.clone());
         }
         if self.connection.project.is_none()
             && self.overlay == Some(Overlay::Launcher)
@@ -358,7 +530,205 @@ impl Desktop {
             }
             connection::monitor(data, generation, tx).await;
         }));
+        // The feed of the previous generation is dropped; ensure_live restarts it.
+        if let Some(task) = self.live.take() {
+            task.abort();
+        }
+        self.api = None;
         cx.notify();
+    }
+
+    /// Forgets the live state of the previous project.
+    fn reset_live(&mut self) {
+        if let Some(task) = self.live.take() {
+            task.abort();
+        }
+        if let Some(api) = self.api.take() {
+            self.runtime.spawn(live::close_sessions(api));
+        }
+        self.jobs.clear();
+        self.issues.clear();
+        self.scope = None;
+        self.task = None;
+        self.task_detail = None;
+        self.issue = None;
+        self.issue_detail = None;
+        self.task_load = None;
+        self.issue_load = None;
+        self.health_notice = None;
+        self.health_force = None;
+    }
+
+    /// (Re)starts the live feed once the daemon answers, and whenever it stopped or the
+    /// daemon was replaced.
+    fn ensure_live(&mut self, _cx: &mut Context<Self>) {
+        if self.connection.state != ConnectionState::Connected {
+            return;
+        }
+        let Some(info) = &self.connection.info else {
+            return;
+        };
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|t| !t.is_finished() && self.live_pid == info.pid)
+        {
+            return;
+        }
+        if let Some(task) = self.live.take() {
+            task.abort();
+        }
+        self.live_pid = info.pid;
+        let socket = info.socket.clone();
+        let since = self.connection.seen;
+        let generation = self.connection.generation;
+        let tx = self.live_tx.clone();
+        self.live = Some(self.runtime.spawn(live::run(socket, since, generation, tx)));
+    }
+
+    fn restart_live(&mut self, cx: &mut Context<Self>) {
+        if let Some(task) = self.live.take() {
+            task.abort();
+        }
+        self.api = None;
+        self.ensure_live(cx);
+        cx.notify();
+    }
+
+    fn apply_live(&mut self, update: LiveUpdate, cx: &mut Context<Self>) {
+        match update {
+            LiveUpdate::Ready(api) => {
+                self.api = Some(api.clone());
+                if self.task.is_some() {
+                    self.load_task(cx);
+                }
+                let data = self.connection.project.clone();
+                if let Some(plan) = self.pending.take_if(|p| Some(&p.data) == data.as_ref()) {
+                    self.run_plan(plan, api, cx);
+                }
+            }
+            LiveUpdate::Jobs(jobs) => {
+                let changed = self.task.is_some_and(|id| {
+                    let old = self.jobs.iter().find(|j| j.id == id);
+                    let new = jobs.iter().find(|j| j.id == id);
+                    old != new
+                });
+                self.jobs = jobs;
+                if changed {
+                    self.load_task(cx);
+                }
+            }
+            LiveUpdate::Issues(issues) => self.issues = issues,
+            LiveUpdate::Scope(scope) => self.scope = Some(scope),
+            LiveUpdate::Event {
+                seq,
+                kind,
+                line,
+                ts,
+            } => {
+                self.connection
+                    .events
+                    .push_at(live::level(&kind), &kind, ts, line);
+                self.connection.seen = self.connection.seen.max(seq);
+            }
+            LiveUpdate::Lost(msg) => {
+                self.connection.events.push(
+                    Level::Warning,
+                    "connection",
+                    format!("Live updates stopped: {msg}"),
+                );
+                self.api = None;
+            }
+        }
+    }
+
+    fn select_task(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.task != Some(id) {
+            self.task = Some(id);
+            self.task_detail = None;
+        }
+        self.load_task(cx);
+        cx.notify();
+    }
+
+    fn load_task(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.task else { return };
+        let Some(mut api) = self.api.clone() else {
+            return;
+        };
+        let generation = self.connection.generation;
+        let job = self.runtime.spawn(async move {
+            live::call::<Value>(&mut api, true, "job.show", json!({"job": id.to_string()})).await
+        });
+        self.task_load = Some(cx.spawn(async move |this, cx| {
+            let Ok(result) = job.await else { return };
+            let _ = this.update(cx, |app, cx| {
+                if app.connection.generation != generation || app.task != Some(id) {
+                    return;
+                }
+                match result {
+                    Ok(detail) => app.task_detail = Some(detail),
+                    Err(e) => app.connection.events.push(
+                        Level::Error,
+                        "connection",
+                        format!("Cannot load task #{id}: {e}"),
+                    ),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn select_issue(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.issue = Some(id);
+        self.issue_detail = None;
+        let Some(mut api) = self.api.clone() else {
+            cx.notify();
+            return;
+        };
+        let generation = self.connection.generation;
+        let job = self.runtime.spawn(async move {
+            live::call::<IssueDetail>(&mut api, true, "issue.show", json!({"id": id.to_string()}))
+                .await
+        });
+        self.issue_load = Some(cx.spawn(async move |this, cx| {
+            let Ok(result) = job.await else { return };
+            let _ = this.update(cx, |app, cx| {
+                if app.connection.generation != generation || app.issue != Some(id) {
+                    return;
+                }
+                match result {
+                    Ok(detail) => app.issue_detail = Some(detail),
+                    Err(e) => app.connection.events.push(
+                        Level::Error,
+                        "connection",
+                        format!("Cannot load issue #{id}: {e}"),
+                    ),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The Session Configuration chosen in the launcher: scope enforcement and a pack import.
+    fn run_plan(&mut self, plan: StartupPlan, api: Api, cx: &mut Context<Self>) {
+        let generation = self.connection.generation;
+        let job = self.runtime.spawn(live::startup(plan, api));
+        cx.spawn(async move |this, cx| {
+            let Ok(lines) = job.await else { return };
+            let _ = this.update(cx, |app, cx| {
+                if app.connection.generation != generation {
+                    return;
+                }
+                for (level, line) in lines {
+                    app.connection.events.push(level, "startup", line);
+                }
+                // An import files issues without events: refetch every list.
+                app.restart_live(cx);
+            });
+        })
+        .detach();
     }
 
     fn button(&self, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {

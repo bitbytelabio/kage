@@ -1,12 +1,12 @@
 //! Finding, spawning and talking to `kaged`.
 
-use std::fs::{self, TryLockError};
+use std::fs;
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kage_rpc::paths::{DaemonPaths, Record, open_lock};
+use kage_rpc::paths::{DaemonPaths, Record};
+use kage_rpc::spawn::{lock_held, spawn_daemon};
 use kage_rpc::v0::bootstrap_client::BootstrapClient;
 use kage_rpc::v0::{HelloReq, HelloResp, ShutdownReq};
 use kage_rpc::v1::kage_client::KageClient;
@@ -72,34 +72,6 @@ pub(crate) fn session_key(flag: Option<&str>) -> String {
         return format!("omp:{s}");
     }
     format!("tty:{}", std::os::unix::process::parent_id())
-}
-
-/// The `kaged` executable: `$KAGED`, next to this `kage`, else `kaged` on `PATH`.
-fn kaged_exe() -> PathBuf {
-    if let Some(p) = std::env::var_os("KAGED").filter(|p| !p.is_empty()) {
-        return PathBuf::from(p);
-    }
-    if let Ok(me) = std::env::current_exe()
-        && let Some(dir) = me.parent()
-    {
-        let sib = dir.join("kaged");
-        if sib.is_file() {
-            return sib;
-        }
-    }
-    PathBuf::from("kaged")
-}
-
-/// Whether some process holds `kaged.lock`.
-pub(crate) fn lock_held(paths: &DaemonPaths) -> bool {
-    let Ok(f) = open_lock(&paths.lock) else {
-        return false;
-    };
-    match f.try_lock() {
-        Ok(()) => false,
-        Err(TryLockError::WouldBlock) => true,
-        Err(TryLockError::Error(_)) => false,
-    }
 }
 
 /// A connection to the project's daemon.
@@ -221,7 +193,7 @@ async fn connect_rw(data: &Path, session: String, spawn: bool) -> Result<Conn, R
             return Err(daemon_err(format!("no kaged serves {}", data.display()))
                 .with_hint("any other kage verb starts one"));
         }
-        spawn_daemon(&paths).await?;
+        spawn_daemon(&paths, true).await?;
     }
     Err(daemon_err("could not reach kaged"))
 }
@@ -270,87 +242,6 @@ async fn skew(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Ok(())
-}
-
-async fn spawn_daemon(paths: &DaemonPaths) -> Result<(), RpcError> {
-    let spawn_lock = open_lock(&paths.spawn_lock)
-        .map_err(|e| RpcError::new("io", format!("spawn lock: {e}"), exit::RUNTIME))?;
-    // Serialise spawns: whoever waits here finds the daemon the first spawner started.
-    let lock = tokio::task::spawn_blocking(move || spawn_lock.lock().map(|()| spawn_lock))
-        .await
-        .map_err(|e| RpcError::new("io", e.to_string(), exit::RUNTIME))?
-        .map_err(|e| RpcError::new("io", format!("spawn lock: {e}"), exit::RUNTIME))?;
-    if lock_held(paths) {
-        return Ok(());
-    }
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.log)
-        .map_err(|e| {
-            RpcError::new(
-                "io",
-                format!("open {}: {e}", paths.log.display()),
-                exit::RUNTIME,
-            )
-        })?;
-    let log2 = log
-        .try_clone()
-        .map_err(|e| RpcError::new("io", e.to_string(), exit::RUNTIME))?;
-    let exe = kaged_exe();
-    let mut cmd = Command::new(&exe);
-    cmd.arg("--data")
-        .arg(&paths.data)
-        .arg("--managed")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log2));
-    if let Some(v) = std::env::var_os("KAGE_IDLE_EXIT") {
-        cmd.arg("--idle-exit").arg(v);
-    }
-    if let Some(v) = std::env::var_os("KAGE_LEASE_TTL") {
-        cmd.arg("--lease-ttl").arg(v);
-    }
-    {
-        use std::os::unix::process::CommandExt as _;
-        // Its own process group: a Ctrl-C or a killed shell job does not take it down.
-        cmd.process_group(0);
-    }
-    let mut child = cmd.spawn().map_err(|e| {
-        daemon_err(format!("spawn {}: {e}", exe.display()))
-            .with_hint("install kaged next to kage, put it on PATH, or set KAGED")
-    })?;
-    let deadline = Instant::now() + SPAWN_WAIT;
-    loop {
-        if lock_held(paths) && paths.record.is_file() {
-            break;
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            let tail = fs::read_to_string(&paths.log).unwrap_or_default();
-            let last: Vec<&str> = tail.lines().rev().take(3).collect();
-            // Whatever kaged exited with, the client's answer is a daemon failure (exit 4).
-            return Err(RpcError::new(
-                "daemon_start",
-                format!(
-                    "kaged exited with {status}: {}",
-                    last.into_iter().rev().collect::<Vec<_>>().join(" | ")
-                ),
-                exit::DAEMON,
-            )
-            .with_hint(format!("see {}", paths.log.display())));
-        }
-        if Instant::now() >= deadline {
-            return Err(daemon_err("kaged did not start within 10 s")
-                .with_hint(format!("see {}", paths.log.display())));
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    drop(lock);
-    // Reap it in the background if it ever exits while we run.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
     Ok(())
 }
 

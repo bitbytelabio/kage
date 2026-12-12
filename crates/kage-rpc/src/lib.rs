@@ -6,11 +6,13 @@
 //! - [`paths`]: the per-data-directory registry layout (`_kaged/`), socket paths and the
 //!   per-user daemon index.
 //! - [`uds`]: the Unix-socket channel.
+//! - [`spawn`]: locating, starting and probing `kaged`.
 //! - [`RpcError`]: kage error codes, hints and exit codes carried in gRPC metadata.
 
 #![forbid(unsafe_code)]
 
 pub mod paths;
+pub mod spawn;
 pub mod uds;
 
 mod error;

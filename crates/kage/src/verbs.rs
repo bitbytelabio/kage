@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kage_rpc::paths::{DaemonPaths, Record, user_index_dir};
+use kage_rpc::spawn::lock_held;
 use kage_rpc::v0::ShutdownReq;
 use kage_rpc::v1::{BlobReq, ExecReq, OpenSessionReq, SessionRef, WatchReq, exec_event};
 use kage_rpc::{RpcError, exit};
@@ -13,7 +14,7 @@ use serde_json::{Map, Value, json};
 use tokio_stream::StreamExt as _;
 
 use crate::Cmd;
-use crate::client::{self, Conn, connect, lock_held};
+use crate::client::{self, Conn, connect};
 use crate::output::{self, Fmt};
 
 fn usage(msg: impl Into<String>) -> RpcError {

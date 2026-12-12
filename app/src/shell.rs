@@ -1,8 +1,46 @@
 use super::*;
 use gpui::{
     base::SelectableText,
-    component::{ResizableState, resizable_panel, v_resizable},
+    component::{ResizableState, h_resizable, resizable_panel, v_resizable},
 };
+
+fn state_color(state: &str, cx: &App) -> Hsla {
+    let t = cx.theme();
+    match state {
+        "running" => t.info,
+        "paused" => t.warning,
+        "done" => t.success,
+        "failed" | "error" => t.danger,
+        _ => t.muted_foreground,
+    }
+}
+
+fn severity_color(severity: &str, cx: &App) -> Hsla {
+    let t = cx.theme();
+    match severity.to_ascii_lowercase().as_str() {
+        "critical" | "high" => t.danger,
+        "medium" => t.warning,
+        "low" => t.info,
+        _ => t.muted_foreground,
+    }
+}
+
+fn title_case(word: &str) -> String {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+const SEVERITIES: [(&str, Option<&str>); 6] = [
+    ("All", None),
+    ("Critical", Some("critical")),
+    ("High", Some("high")),
+    ("Medium", Some("medium")),
+    ("Low", Some("low")),
+    ("Info", Some("info")),
+];
 
 #[derive(Default)]
 pub(super) struct Uptime {
@@ -50,7 +88,7 @@ impl Render for Uptime {
     }
 }
 
-fn dot(color: Hsla) -> Div {
+pub(super) fn dot(color: Hsla) -> Div {
     div().flex_none().size(px(7.)).rounded_full().bg(color)
 }
 
@@ -110,6 +148,9 @@ impl Desktop {
         let mut title = TitleBar::new().h(self.metrics.title).pr_2();
         if let Some(overlay) = self.overlay {
             let name = match overlay {
+                Overlay::Launcher if self.launcher.step == launcher::Step::Configuration => {
+                    "Session Configuration"
+                }
                 Overlay::Launcher => "Select Project",
                 Overlay::Palette => "Command Palette",
                 Overlay::Settings => "Settings",
@@ -150,13 +191,20 @@ impl Desktop {
                                 .tooltip(path.display().to_string())
                                 .accessibility_label("Switch project")
                                 .on_click(dispatch(SwitchProject))
-                                .child(div().max_w(px(280.)).truncate().child(project::name(path)))
+                                .child(
+                                    div()
+                                        .max_w(px(280.))
+                                        .truncate()
+                                        .child(project::display_name(path)),
+                                )
                                 .child(
                                     Icon::new(IconName::ChevronDown)
                                         .xsmall()
                                         .text_color(self.metrics.icon),
                                 ),
-                        ),
+                        )
+                        .children(self.proxy_pill(cx))
+                        .children(self.scope_pill(cx)),
                 )
                 .child(
                     div()
@@ -240,82 +288,63 @@ impl Desktop {
             .text_color(cx.theme().accent_foreground)
     }
 
-    fn project(&self, path: &Path, cx: &App) -> Div {
+    pub(super) fn property_row(
+        &self,
+        index: usize,
+        label: &'static str,
+        value: impl IntoElement,
+        cx: &App,
+    ) -> Div {
         let t = cx.theme();
-        pane(
-            self.metrics,
-            "Project",
-            self.button("switch", "Switch project…")
-                .on_click(dispatch(SwitchProject)),
-            cx,
-        )
-        .child(
-            v_flex()
-                .id("project-scroll")
-                .flex_1()
-                .overflow_y_scroll()
-                .p_3()
-                .gap_3()
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(div().font_weight(FontWeight::BOLD).child("Name"))
-                        .child(
-                            div().text_size(t.font_size).line_height(px(24.)).child(
-                                self.copy_value("name", "Copy name", project::name(path), cx),
-                            ),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(div().font_weight(FontWeight::BOLD).child("Data directory"))
-                        .child(
-                            div()
-                                .font_family(t.mono_font_family.clone())
-                                .text_size(t.mono_font_size)
-                                .child(self.copy_value(
-                                    "path",
-                                    "Copy path",
-                                    path.display().to_string(),
-                                    cx,
-                                )),
-                        ),
-                ),
-        )
+        h_flex()
+            .flex_none()
+            .h(self.metrics.row)
+            .px(px(8.))
+            .bg(if index.is_multiple_of(2) {
+                t.background
+            } else {
+                t.table_even
+            })
+            .child(
+                div()
+                    .w(px(110.))
+                    .flex_none()
+                    .text_color(t.foreground)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(t.mono_font_family.clone())
+                    .text_size(t.mono_font_size)
+                    .child(value),
+            )
+    }
+
+    fn property_head(&self, cx: &App) -> Div {
+        let t = cx.theme();
+        h_flex()
+            .flex_none()
+            .h(self.metrics.row)
+            .px(px(8.))
+            .bg(t.table_head)
+            .child(
+                div()
+                    .w(px(110.))
+                    .flex_none()
+                    .border_r_1()
+                    .border_color(t.input)
+                    .child("Property"),
+            )
+            .child(div().pl_2().child("Value"))
     }
 
     pub(super) fn daemon_data(&self, cx: &App) -> Div {
         let (label, color) = self.state(cx);
         let t = cx.theme();
         let stale = self.connection.state != ConnectionState::Connected;
-        let row = |index: usize, label: &'static str, value: AnyElement| {
-            h_flex()
-                .flex_none()
-                .h(self.metrics.row)
-                .px(px(8.))
-                .bg(if index.is_multiple_of(2) {
-                    t.background
-                } else {
-                    t.table_even
-                })
-                .child(
-                    div()
-                        .w(px(110.))
-                        .flex_none()
-                        .text_color(t.foreground)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(t.mono_font_family.clone())
-                        .text_size(t.mono_font_size)
-                        .child(value),
-                )
-        };
         v_flex()
             .min_w_0()
             .child(
@@ -346,80 +375,334 @@ impl Desktop {
                         .child(banner),
                 )
             })
+            .child(self.property_head(cx))
+            .when_some(self.connection.project.as_ref(), |el, path| {
+                el.child(self.property_row(
+                    0,
+                    "Project",
+                    self.copy_value("path", "Copy path", path.display().to_string(), cx),
+                    cx,
+                ))
+            })
             .when_some(self.connection.info.as_ref(), |el, info| {
-                el.child(
-                    h_flex()
-                        .h(self.metrics.row)
-                        .px(px(8.))
-                        .bg(t.table_head)
-                        .child(
-                            div()
-                                .w(px(110.))
-                                .border_r_1()
-                                .border_color(t.input)
-                                .child("Property"),
-                        )
-                        .child(div().pl_2().child("Value")),
-                )
-                .child(row(0, "PID", info.pid.to_string().into_any_element()))
-                .child(row(1, "Version", info.version.clone().into_any_element()))
-                .child(row(
-                    2,
-                    "Protocol",
-                    info.protocol.to_string().into_any_element(),
-                ))
-                .child(row(3, "Mode", info.mode.clone().into_any_element()))
-                .child(row(
-                    4,
-                    "Socket",
-                    self.copy_value(
-                        "socket",
-                        "Copy socket path",
-                        info.socket.display().to_string(),
+                el.child(self.property_row(1, "Proxy", info.proxy_addr.clone(), cx))
+                    .child(self.property_row(2, "PID", info.pid.to_string(), cx))
+                    .child(self.property_row(3, "Version", info.version.clone(), cx))
+                    .child(self.property_row(4, "Protocol", info.protocol.to_string(), cx))
+                    .child(self.property_row(5, "Mode", info.mode.clone(), cx))
+                    .child(self.property_row(
+                        6,
+                        "Socket",
+                        self.copy_value(
+                            "socket",
+                            "Copy socket path",
+                            info.socket.display().to_string(),
+                            cx,
+                        ),
                         cx,
-                    )
-                    .into_any_element(),
-                ))
-                .child(row(5, "Uptime", self.uptime.clone().into_any_element()))
+                    ))
+                    .child(self.property_row(7, "Uptime", self.uptime.clone(), cx))
             })
     }
 
-    fn dashboard(&self, path: &Path, cx: &App) -> Div {
-        h_flex()
-            .size_full()
-            .items_stretch()
-            .gap(self.metrics.gutter)
+    fn proxy_pill(&self, cx: &App) -> Option<Button> {
+        let info = self.connection.info.as_ref()?;
+        if info.proxy_addr.is_empty() {
+            return None;
+        }
+        let t = cx.theme();
+        let color = if self.connection.state == ConnectionState::Connected {
+            t.success
+        } else {
+            t.muted_foreground
+        };
+        let addr = info.proxy_addr.trim_start_matches("http://").to_owned();
+        Some(
+            Button::new("proxy")
+                .xsmall()
+                .ghost()
+                .rounded_full()
+                .bg(t.secondary)
+                .tooltip("Proxy listener — click to copy")
+                .accessibility_label("Copy proxy listener address")
+                .child(dot(color))
+                .child(addr.clone())
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(addr.clone()))
+                }),
+        )
+    }
+
+    fn scope_pill(&self, cx: &App) -> Option<Button> {
+        let scope = self.scope.as_ref()?;
+        let t = cx.theme();
+        let (label, color) = if scope.enforce {
+            ("Scope: Enforced", t.warning)
+        } else {
+            ("Scope: View only", t.muted_foreground)
+        };
+        Some(
+            Button::new("scope")
+                .xsmall()
+                .ghost()
+                .rounded_full()
+                .bg(color.alpha(0.12))
+                .text_color(color)
+                .tooltip(format!(
+                    "{} include, {} exclude rules",
+                    scope.include.len(),
+                    scope.exclude.len()
+                ))
+                .accessibility_label(label)
+                .child(label),
+        )
+    }
+
+    fn progress(&self, done: i64, planned: i64, cx: &App) -> Div {
+        let t = cx.theme();
+        let fraction = (done as f32 / planned.max(1) as f32).clamp(0., 1.);
+        div()
+            .flex_none()
+            .h(px(3.))
+            .w_full()
+            .rounded_full()
+            .bg(t.border)
             .child(
                 div()
-                    .w(relative(0.4))
-                    .min_w_0()
-                    .child(self.project(path, cx)),
-            )
-            .child(
-                div().flex_1().min_w_0().child(
-                    pane(
-                        self.metrics,
-                        "Daemon",
-                        self.button("reconnect", "Reconnect")
-                            .icon(IconName::RefreshCw)
-                            .on_click(dispatch(Reconnect)),
-                        cx,
-                    )
-                    .child(
-                        div()
-                            .id("daemon-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .px_3()
-                            .py_1()
-                            .child(self.daemon_data(cx)),
-                    ),
-                ),
+                    .h_full()
+                    .w(relative(fraction))
+                    .rounded_full()
+                    .bg(t.primary),
             )
     }
 
-    fn drawer(&self, cx: &Context<Self>) -> Div {
+    fn tasks(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let cards = self.jobs.iter().map(|job| {
+            let id = job.id;
+            let selected = self.task == Some(id);
+            let title = if job.label.is_empty() {
+                &job.kind
+            } else {
+                &job.label
+            };
+            let hover = t.list_hover;
+            v_flex()
+                .id(("task", id as usize))
+                .flex_none()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .border_b_1()
+                .border_color(t.border)
+                .cursor_pointer()
+                .when(selected, |el| el.bg(t.list_active))
+                .when(!selected, |el| el.hover(move |el| el.bg(hover)))
+                .child(
+                    div()
+                        .truncate()
+                        .font_weight(FontWeight::BOLD)
+                        .child(format!("#{id}. {title}")),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(dot(state_color(&job.state, cx)))
+                        .child(meta(cx).child(format!("{} · {}", job.kind, job.state))),
+                )
+                .when(job.planned > 0, |el| {
+                    el.child(self.progress(job.done, job.planned, cx))
+                })
+                .on_click(cx.listener(move |app, _, _, cx| app.select_task(id, cx)))
+        });
+        let empty = if self.api.is_none() && self.jobs.is_empty() {
+            Some("Waiting for kaged…")
+        } else if self.jobs.is_empty() {
+            Some("No tasks yet. Tasks started from the kage CLI or agents appear here.")
+        } else {
+            None
+        };
+        pane(
+            self.metrics,
+            "Tasks",
+            self.button("refresh-live", "Refresh")
+                .ghost()
+                .icon(IconName::RefreshCw)
+                .tooltip("Reload tasks, issues and scope")
+                .on_click(dispatch(RefreshLive)),
+            cx,
+        )
+        .child(
+            v_flex()
+                .id("tasks-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .when_some(empty, |el, text| {
+                    el.child(div().p_3().text_color(t.muted_foreground).child(text))
+                })
+                .children(cards),
+        )
+    }
+
+    fn task_detail(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let pane = pane(
+            self.metrics,
+            "Task",
+            self.button("daemon-details", "Daemon details")
+                .on_click(dispatch(Health)),
+            cx,
+        );
+        let Some(id) = self.task else {
+            return pane.child(
+                div()
+                    .p_3()
+                    .text_color(t.muted_foreground)
+                    .child("Select a task to see its progress and result."),
+            );
+        };
+        let detail = self.task_detail.as_ref();
+        let job = self
+            .jobs
+            .iter()
+            .find(|j| j.id == id)
+            .cloned()
+            .or_else(|| detail.and_then(|d| serde_json::from_value(d.clone()).ok()))
+            .unwrap_or_default();
+        let title = if job.label.is_empty() {
+            job.kind.clone()
+        } else {
+            job.label.clone()
+        };
+        let color = state_color(&job.state, cx);
+        let count = |key: &str| {
+            detail
+                .and_then(|d| d.get(key))
+                .and_then(Value::as_i64)
+                .map_or_else(|| "—".to_owned(), |n| n.to_string())
+        };
+        let progress = if job.planned > 0 {
+            format!("{} / {}", job.done, job.planned)
+        } else {
+            job.done.to_string()
+        };
+        let result = detail
+            .and_then(|d| d.get("result"))
+            .filter(|r| !r.is_null())
+            .map(|r| serde_json::to_string_pretty(r).unwrap_or_default());
+        pane.child(
+            v_flex()
+                .id("task-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_3()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("#{id}. {title}")),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .px_2()
+                                .rounded_full()
+                                .bg(color.alpha(0.13))
+                                .child(dot(color))
+                                .child(meta(cx).child(job.state.clone())),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .child(self.property_head(cx))
+                        .child(self.property_row(0, "Kind", job.kind.clone(), cx))
+                        .child(self.property_row(1, "State", job.state.clone(), cx))
+                        .child(
+                            self.property_row(
+                                2,
+                                "Progress",
+                                h_flex()
+                                    .gap_3()
+                                    .child(progress)
+                                    .when(job.planned > 0, |el| {
+                                        el.child(div().w(px(160.)).child(self.progress(
+                                            job.done,
+                                            job.planned,
+                                            cx,
+                                        )))
+                                    }),
+                                cx,
+                            ),
+                        )
+                        .child(self.property_row(
+                            3,
+                            "Created",
+                            events::local_time(job.created, "%b %-d, %Y %H:%M:%S"),
+                            cx,
+                        ))
+                        .child(self.property_row(
+                            4,
+                            "Finished",
+                            events::local_time(job.finished, "%b %-d, %Y %H:%M:%S"),
+                            cx,
+                        ))
+                        .child(self.property_row(
+                            5,
+                            "Error",
+                            if job.error.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                job.error.clone()
+                            },
+                            cx,
+                        ))
+                        .child(self.property_row(6, "Rows", count("rows"), cx))
+                        .child(self.property_row(7, "Anomalies", count("anomalies"), cx)),
+                )
+                .when_some(result, |el, result| {
+                    el.child(div().font_weight(FontWeight::BOLD).child("Result"))
+                        .child(
+                            div()
+                                .id("task-result")
+                                .flex_none()
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .p_2()
+                                .bg(t.background)
+                                .border_1()
+                                .border_color(t.border)
+                                .font_family(t.mono_font_family.clone())
+                                .text_size(t.mono_font_size)
+                                .child(SelectableText::new("task-result-text", result)),
+                        )
+                }),
+        )
+    }
+
+    fn dashboard(&self, cx: &Context<Self>) -> Div {
+        let m = self.metrics;
+        div().size_full().child(
+            h_resizable("dashboard")
+                .child(
+                    resizable_panel()
+                        .size(px(260.))
+                        .size_range(px(180.)..px(360.))
+                        .child(div().size_full().pr(m.gutter).child(self.tasks(cx))),
+                )
+                .child(resizable_panel().child(self.task_detail(cx))),
+        )
+    }
+
+    fn event_log(&self, cx: &Context<Self>) -> Div {
         let events = &self.connection.events;
         let rows = events.filtered(self.level, &self.filter.read(cx).value());
         let m = self.metrics;
@@ -473,6 +756,7 @@ impl Desktop {
                                     .text_color(color)
                                     .child(format!("{:?}", event.level)),
                             )
+                            .child(div().w(px(110.)).truncate().child(event.kind.clone()))
                             .child(div().flex_1().truncate().child(event.message.clone())),
                     )
                 })
@@ -556,6 +840,13 @@ impl Desktop {
                                 .border_color(cx.theme().input)
                                 .child("Level"),
                         )
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .border_r_1()
+                                .border_color(cx.theme().input)
+                                .child("Type"),
+                        )
                         .child("Message"),
                 )
                 .when(count == 0, |el| {
@@ -564,13 +855,290 @@ impl Desktop {
                             .flex_1()
                             .justify_center()
                             .child(if events.rows.is_empty() {
-                                "No connection events"
+                                "No events"
                             } else {
                                 "No matching events"
                             }),
                     )
                 })
                 .when(count > 0, |el| el.child(table)),
+        )
+    }
+
+    fn issue_detail(&self, cx: &App) -> Div {
+        let t = cx.theme();
+        let Some(detail) = &self.issue_detail else {
+            return v_flex()
+                .p_3()
+                .text_color(t.muted_foreground)
+                .child(if self.issue.is_some() {
+                    "Loading…"
+                } else {
+                    "Select an issue."
+                });
+        };
+        let issue = &detail.issue;
+        let section = |label: &'static str, value: &str, mono: bool| {
+            (!value.is_empty()).then(|| {
+                v_flex()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::BOLD).child(label))
+                    .child(
+                        div()
+                            .when(mono, |el| {
+                                el.font_family(t.mono_font_family.clone())
+                                    .text_size(t.mono_font_size)
+                            })
+                            .child(SelectableText::new(
+                                SharedString::from(format!("issue-{label}")),
+                                value.to_owned(),
+                            )),
+                    )
+            })
+        };
+        v_flex()
+            .p_3()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_2()
+                            .rounded_full()
+                            .bg(severity_color(&issue.sev, cx).alpha(0.15))
+                            .text_color(severity_color(&issue.sev, cx))
+                            .child(title_case(&issue.sev)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("#{}. {}", issue.id, issue.title)),
+                    ),
+            )
+            .child(meta(cx).child(format!(
+                "{} · {} · {}{}",
+                if issue.host.is_empty() {
+                    "no host"
+                } else {
+                    &issue.host
+                },
+                issue.source,
+                issue.state,
+                issue
+                    .cwe
+                    .as_ref()
+                    .map(|c| format!(" · CWE-{c}"))
+                    .unwrap_or_default()
+            )))
+            .children(section("URL", &detail.url, true))
+            .children(section("Confidence", &detail.confidence, false))
+            .children(section("Detail", live::unfence(&detail.detail), false))
+            .children(section("Evidence", live::unfence(&detail.evidence), true))
+            .children(section("Remediation", &detail.remediation, false))
+            .children(section("Note", &detail.note, false))
+    }
+
+    fn issues_drawer(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let m = self.metrics;
+        let t = cx.theme();
+        let rows = live::filter_issues(
+            &self.issues,
+            self.severity,
+            &self.issue_filter.read(cx).value(),
+        );
+        let count = rows.len();
+        let owner = cx.entity();
+        let selected = self.issue;
+        let pills = SEVERITIES.iter().enumerate().map(|(i, &(label, sev))| {
+            self.button(("severity", i), label)
+                .ghost()
+                .selected(self.severity == sev)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.severity = sev;
+                    cx.notify();
+                }))
+        });
+        let table = uniform_list("issues", count, move |range, _, cx| {
+            let app = owner.read(cx);
+            let t = cx.theme();
+            range
+                .filter_map(|i| {
+                    let issue = app.issues.get(rows[i])?;
+                    let id = issue.id;
+                    let active = selected == Some(id);
+                    let owner = owner.clone();
+                    let hover = t.list_hover;
+                    Some(
+                        h_flex()
+                            .id(("issue", i))
+                            .w_full()
+                            .h(m.row)
+                            .when(i % 2 == 1, |el| el.bg(t.table_even))
+                            .when(active, |el| el.bg(t.list_active))
+                            .when(!active, |el| el.hover(move |el| el.bg(hover)))
+                            .cursor_pointer()
+                            .px_3()
+                            .gap_3()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .child(
+                                div()
+                                    .w(px(64.))
+                                    .flex_none()
+                                    .text_color(severity_color(&issue.sev, cx))
+                                    .child(title_case(&issue.sev)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(issue.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(110.))
+                                    .flex_none()
+                                    .truncate()
+                                    .child(issue.host.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(60.))
+                                    .flex_none()
+                                    .truncate()
+                                    .child(issue.source.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(70.))
+                                    .flex_none()
+                                    .truncate()
+                                    .child(issue.state.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(44.))
+                                    .flex_none()
+                                    .truncate()
+                                    .child(issue.cwe.clone().unwrap_or_default()),
+                            )
+                            .on_click(move |_, _, cx| {
+                                owner.update(cx, |app, cx| app.select_issue(id, cx))
+                            }),
+                    )
+                })
+                .collect()
+        })
+        .w_full()
+        .flex_1()
+        .min_h_0();
+        let head = |label: &'static str, width: Option<f32>| {
+            div()
+                .when_some(width, |el, w| el.w(px(w)).flex_none())
+                .when(width.is_none(), |el| el.flex_1().min_w_0())
+                .border_r_1()
+                .border_color(t.input)
+                .child(label)
+        };
+        let list = v_flex()
+            .size_full()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h(m.row)
+                    .bg(t.table_head)
+                    .px_3()
+                    .gap_3()
+                    .child(head("Severity", Some(64.)))
+                    .child(head("Issue", None))
+                    .child(head("Host", Some(110.)))
+                    .child(head("Source", Some(60.)))
+                    .child(head("State", Some(70.)))
+                    .child(div().w(px(44.)).flex_none().child("CWE")),
+            )
+            .when(count == 0, |el| {
+                el.child(
+                    h_flex()
+                        .flex_1()
+                        .justify_center()
+                        .child(if self.issues.is_empty() {
+                            "No issues"
+                        } else {
+                            "No matching issues"
+                        }),
+                )
+            })
+            .when(count > 0, |el| el.child(table));
+        let width = window.viewport_size().width - m.gutter * 2.;
+        v_flex().size_full().pt(m.gutter).child(
+            v_flex()
+                .size_full()
+                .min_h_0()
+                .bg(t.background)
+                .overflow_hidden()
+                .border_1()
+                .border_color(t.border)
+                .in_focus(|el| el.border(px(1.5)).border_color(t.ring))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .h(m.control + px(12.))
+                        .px_3()
+                        .gap_2()
+                        .bg(t.secondary)
+                        .child(
+                            div()
+                                .mr_2()
+                                .text_color(t.primary)
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("All issues"),
+                        )
+                        .children(pills)
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                self.input(&self.issue_filter, "Search issues")
+                                    .cleanable(true),
+                            ),
+                        )
+                        .child(
+                            Button::new("close-issues")
+                                .small()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip("Close All issues")
+                                .accessibility_label("Close All issues")
+                                .on_click(dispatch(ToggleIssues)),
+                        ),
+                )
+                .child(
+                    div().flex_1().min_h_0().child(
+                        h_resizable("issues-split")
+                            .child(
+                                resizable_panel()
+                                    .size(width * 0.55)
+                                    .size_range(width * 0.3..width * 0.75)
+                                    .child(list),
+                            )
+                            .child(
+                                resizable_panel().child(
+                                    div()
+                                        .id("issue-detail")
+                                        .size_full()
+                                        .border_l_1()
+                                        .border_color(t.border)
+                                        .overflow_y_scroll()
+                                        .child(self.issue_detail(cx)),
+                                ),
+                            ),
+                    ),
+                ),
         )
     }
 
@@ -609,6 +1177,15 @@ impl Desktop {
                     .on_click(dispatch(ToggleLog)),
             )
             .child(
+                Button::new("issues")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::TriangleAlert)
+                    .label(format!("All issues ({})", self.issues.len()))
+                    .tooltip("Toggle All issues  ⌘⇧I")
+                    .on_click(dispatch(ToggleIssues)),
+            )
+            .child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -616,6 +1193,10 @@ impl Desktop {
                     .text_color(cx.theme().warning)
                     .children(warning.map(str::to_owned)),
             )
+            .child(meta(cx).child(format!(
+                "Jobs: {} running",
+                self.jobs.iter().filter(|j| j.state == "running").count()
+            )))
             .child(
                 Button::new("health")
                     .xsmall()
@@ -633,9 +1214,13 @@ impl Desktop {
         let t = cx.theme();
         let m = self.metrics;
         let mut el = v_flex().size_full().child(self.title(cx));
-        if let Some(path) = &self.connection.project {
-            let dashboard = self.dashboard(path, cx);
-            let content = if self.connection.events.open {
+        if self.connection.project.is_some() {
+            let dashboard = self.dashboard(cx);
+            let content = if let Some(drawer) = self.drawer {
+                let drawer = match drawer {
+                    Drawer::Events => self.event_log(cx),
+                    Drawer::Issues => self.issues_drawer(window, cx),
+                };
                 let height = window.viewport_size().height - m.title - m.tab - m.status - m.gutter;
                 let fraction = self.store.prefs.drawer_fraction;
                 v_resizable("split")
@@ -649,7 +1234,7 @@ impl Desktop {
                         resizable_panel()
                             .size(height * fraction)
                             .size_range(height * 0.2..height * 0.7)
-                            .child(animate(self.drawer(cx), "drawer-enter", cx)),
+                            .child(animate(drawer, "drawer-enter", cx)),
                     )
                     .on_resize(cx.listener(|app, state: &Entity<ResizableState>, _, cx| {
                         let state = state.read(cx);

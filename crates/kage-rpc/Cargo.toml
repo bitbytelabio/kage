@@ -15,7 +15,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "rt", "time"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 tower = { workspace = true, features = ["util"] }
