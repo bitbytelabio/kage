@@ -3,7 +3,7 @@
 //! Find & Replace, the Inspector rail, non-printable characters, a right-click menu
 //! (convert, Send to, Copy as, Insert) and, for large bodies, Load full and Save body.
 
-use std::{collections::HashSet, ops::Range, path::PathBuf, sync::Arc};
+use std::{cell::Cell, collections::HashSet, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{
@@ -11,7 +11,10 @@ use gpui::{
         ActiveTheme, Disableable, IconName, Sizable,
         button::ButtonVariants,
         h_flex, h_resizable,
-        input::{Editor, EditorState, InputEvent, default_context_menu},
+        input::{
+            Editor, EditorState, InlayHintProvider, InputEvent, Rope, RopeExt,
+            default_context_menu,
+        },
         native_menu::NativeMenu,
         resizable_panel,
         tooltip::Tooltip,
@@ -203,6 +206,8 @@ pub(super) struct MessageView {
     length_toggle: bool,
     update_length: bool,
     invisibles: bool,
+    /// Whether the editable text shows its line ends (`invisibles`, read by [`LineEnds`]).
+    line_ends: Rc<Cell<bool>>,
     /// The whole body (up to `FULL_MAX`) is loaded.
     full: bool,
     find: Option<Entity<FindBar>>,
@@ -246,6 +251,38 @@ pub(super) fn visible_controls(s: &str) -> String {
         }
     }
     out
+}
+
+/// Marks each line end of the editable text as it is sent, while the flag is set: the
+/// editor holds `\n`, the head goes out as CRLF (see [`httpx::line_ends`]).
+struct LineEnds(Rc<Cell<bool>>);
+
+impl InlayHintProvider for LineEnds {
+    fn inlay_hints(
+        &self,
+        text: &Rope,
+        _: Range<usize>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Task<anyhow::Result<Vec<lsp_types::InlayHint>>> {
+        if !self.0.get() {
+            return Task::ready(Ok(Vec::new()));
+        }
+        let hints = httpx::line_ends(&text.to_string())
+            .into_iter()
+            .map(|(at, label)| lsp_types::InlayHint {
+                position: text.offset_to_position(at),
+                label: lsp_types::InlayHintLabel::String(label.into()),
+                kind: None,
+                text_edits: None,
+                tooltip: None,
+                padding_left: None,
+                padding_right: None,
+                data: None,
+            })
+            .collect();
+        Task::ready(Ok(hints))
+    }
 }
 
 fn binary_note(msg: &Message) -> String {
@@ -390,6 +427,11 @@ impl MessageView {
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = editor_state("http", window, cx);
+        let line_ends = Rc::new(Cell::new(false));
+        if editable {
+            let provider = Rc::new(LineEnds(line_ends.clone()));
+            editor.update(cx, |e, _| e.lsp_mut().inlay_hint_provider = Some(provider));
+        }
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, |view, _, e: &InputEvent, window, cx| {
                 if matches!(e, InputEvent::Change) && view.editable {
@@ -419,6 +461,7 @@ impl MessageView {
             length_toggle: false,
             update_length: true,
             invisibles: false,
+            line_ends,
             full: false,
             find: None,
             inspector_open: false,
@@ -760,8 +803,15 @@ impl MessageView {
 
     fn toggle_invisibles(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.invisibles = on;
-        self.editor
-            .update(cx, |e, cx| e.set_show_whitespaces(on, window, cx));
+        self.line_ends.set(on);
+        let editable = self.editable;
+        self.editor.update(cx, |e, cx| {
+            e.set_show_whitespaces(on, window, cx);
+            if editable {
+                // Refetch the line-end hints now rather than on the next edit.
+                e.refresh(cx);
+            }
+        });
         if let Some(preview) = &self.preview {
             preview.update(cx, |e, cx| e.set_show_whitespaces(on, window, cx));
         }

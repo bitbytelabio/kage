@@ -5319,6 +5319,7 @@ dependencies = [
  "jiff 1.1.1",
  "kage-rpc",
  "kage-scope",
+ "lsp-types",
  "nix 0.32.0",
  "percent-encoding",
  "regex",

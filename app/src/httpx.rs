@@ -80,6 +80,20 @@ fn wire(text: &str, marked: bool, update_length: bool) -> String {
     out
 }
 
+/// Where each line of `text` ends and how it goes on the wire: `␍␊` for the head and the
+/// blank line after it (sent as CRLF), the body's own `␊` or `␍␊`. Offsets are of the line
+/// end (its `\r` when CRLF).
+pub(super) fn line_ends(text: &str) -> Vec<(usize, &'static str)> {
+    let body_start = text.len() - split(text).1.len();
+    text.match_indices('\n')
+        .map(|(i, _)| {
+            let cr = text[..i].ends_with('\r');
+            let at = if cr { i - 1 } else { i };
+            (at, if cr || i < body_start { "␍␊" } else { "␊" })
+        })
+        .collect()
+}
+
 /// `text` as an HTTP/1 message with CRLF line ends; `Content-Length` matches the body when
 /// `update_length`, else stays as typed.
 pub(super) fn to_wire_with(text: &str, update_length: bool) -> String {
@@ -363,6 +377,25 @@ pub(super) fn markers_to_placeholders(text: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_ends_mark_head_crlf_and_body_as_typed() {
+        let text = "GET / HTTP/1.1\nHost: x\n\na\nb\r\nc";
+        let ends: Vec<_> = line_ends(text)
+            .into_iter()
+            .map(|(at, label)| (&text[..at], label))
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                ("GET / HTTP/1.1", "␍␊"),
+                ("GET / HTTP/1.1\nHost: x", "␍␊"),
+                ("GET / HTTP/1.1\nHost: x\n", "␍␊"),
+                ("GET / HTTP/1.1\nHost: x\n\na", "␊"),
+                ("GET / HTTP/1.1\nHost: x\n\na\nb", "␍␊"),
+            ]
+        );
+    }
 
     #[test]
     fn parses_and_builds_wire_form() {
