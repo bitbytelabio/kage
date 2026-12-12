@@ -319,7 +319,7 @@ impl Desktop {
             .block_on(runtime.spawn_blocking(move || Brand::load(&renderer, scale)))
             .expect("logo worker")
             .expect("embedded Kage mark");
-        brand.tint(metrics.ink);
+        brand.tint(metrics.ink, metrics.seal);
 
         let (tx, mut rx) = mpsc::channel(16);
         let updates = cx.spawn(async move |this, cx| {

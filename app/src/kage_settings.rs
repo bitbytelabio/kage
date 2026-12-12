@@ -319,14 +319,18 @@ mod view {
     use super::{KageConfig, Layer, Source, list_text, parse_list, scalar_text};
     use settings::{Page, heading};
 
-/// How [`Desktop::set_config`] treats the field being edited.
+    /// How [`Desktop::set_config`] treats the field being edited.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Refill {
         All,
-        KeepEdits,
+        /// The focused field keeps text the user changed, unless it holds `saved`, the key
+        /// just saved.
+        KeepEdits {
+            saved: &'static str,
+        },
     }
 
-        fn id(prefix: &str, key: &str) -> ElementId {
+    fn id(prefix: &str, key: &str) -> ElementId {
         ElementId::Name(format!("{prefix}-{key}").into())
     }
 
@@ -361,8 +365,7 @@ mod view {
             ));
         }
 
-        /// Shows `cfg` in every field and list of the layer; with [`Refill::KeepEdits`], the
-        /// focused one keeps text the user changed from what was shown.
+        /// Shows `cfg` in every field and list of the layer, except edits [`Refill`] keeps.
         fn set_config(
             &mut self,
             cfg: KageConfig,
@@ -374,10 +377,13 @@ mod view {
             s.config_error = None;
             s.list_errors.clear();
             let layer = s.layer;
-            let keep_edits = refill == Refill::KeepEdits;
+            let keep_edits = |key: &str| match refill {
+                Refill::All => false,
+                Refill::KeepEdits { saved } => saved != key,
+            };
             for (key, input) in &s.fields {
                 let shown = scalar_text(cfg.shown(layer, key));
-                let edited = keep_edits
+                let edited = keep_edits(key)
                     && input.focus_handle(cx).is_focused(window)
                     && s.config.as_ref().is_some_and(|old| {
                         input.read(cx).value().trim() != scalar_text(old.shown(layer, key))
@@ -388,7 +394,7 @@ mod view {
             }
             for (key, editor) in &s.lists {
                 let shown = list_text(key, cfg.shown(layer, key));
-                let edited = keep_edits
+                let edited = keep_edits(key)
                     && editor.focus_handle(cx).is_focused(window)
                     && s.config.as_ref().is_some_and(|old| {
                         *editor.read(cx).value() != list_text(key, old.shown(layer, key))
@@ -402,27 +408,40 @@ mod view {
         }
 
         fn set_layer(&mut self, layer: Layer, window: &mut Window, cx: &mut Context<Self>) {
+            // Clicking a button does not blur the field being edited: save it to its layer first.
+            let focused = self
+                .settings
+                .fields
+                .iter()
+                .find(|(_, input)| input.focus_handle(cx).is_focused(window))
+                .map(|(key, _)| *key);
+            if let Some(key) = focused {
+                self.commit_field(key, window, cx);
+            }
             self.settings.layer = layer;
             if let Some(cfg) = self.settings.config.clone() {
                 self.set_config(cfg, Refill::All, window, cx);
             }
         }
 
-        /// `config.set` / `config.unset` in the selected layer; the reply is shown.
+        /// `config.set` (with `value`) or `config.unset` of `key` in the selected layer; the reply
+        /// is shown.
         fn config_call(
             &mut self,
-            f: &'static str,
-            mut args: Value,
+            key: &'static str,
+            value: Option<Value>,
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
-            args["layer"] = json!(self.settings.layer.as_str());
-            // A reset changes what the field being edited shows.
-            let refill = if f == "config.unset" {
-                Refill::All
-            } else {
-                Refill::KeepEdits
+            let layer = self.settings.layer.as_str();
+            let (f, args) = match value {
+                Some(value) => (
+                    "config.set",
+                    json!({"key": key, "value": value, "layer": layer}),
+                ),
+                None => ("config.unset", json!({"key": key, "layer": layer})),
             };
+            let refill = Refill::KeepEdits { saved: key };
             self.settings.config_error = None;
             self.settings.config_task = Some(shared::request(
                 window,
@@ -463,9 +482,9 @@ mod view {
                 return;
             }
             if text.is_empty() && cfg.is_set(s.layer, key) {
-                self.config_call("config.unset", json!({"key": key}), window, cx);
+                self.config_call(key, None, window, cx);
             } else {
-                self.config_call("config.set", json!({"key": key, "value": text}), window, cx);
+                self.config_call(key, Some(json!(text)), window, cx);
             }
         }
 
@@ -476,12 +495,7 @@ mod view {
             match parse_list(key, &editor.read(cx).value()) {
                 Ok(value) => {
                     self.settings.list_errors.remove(key);
-                    self.config_call(
-                        "config.set",
-                        json!({"key": key, "value": value}),
-                        window,
-                        cx,
-                    );
+                    self.config_call(key, Some(json!(value)), window, cx);
                 }
                 Err(e) => {
                     self.settings.list_errors.insert(key, e);
@@ -580,7 +594,7 @@ mod view {
                                     .ghost()
                                     .tooltip(format!("Remove this value from the {which} layer"))
                                     .on_click(cx.listener(move |app, _, w, cx| {
-                                        app.config_call("config.unset", json!({"key": key}), w, cx)
+                                        app.config_call(key, None, w, cx)
                                     })),
                             )
                         })),
@@ -628,12 +642,7 @@ mod view {
                 .on_click(move |checked: &bool, window, cx| {
                     let value = checked.to_string();
                     let _ = view.update(cx, |app, cx| {
-                        app.config_call(
-                            "config.set",
-                            json!({"key": key, "value": value}),
-                            window,
-                            cx,
-                        )
+                        app.config_call(key, Some(json!(value)), window, cx)
                     });
                 })
                 .into_any_element();
@@ -655,7 +664,7 @@ mod view {
                         .selected(shown == v)
                         .disabled(self.settings.config.is_none())
                         .on_click(cx.listener(move |app, _, w, cx| {
-                            app.config_call("config.set", json!({"key": key, "value": v}), w, cx)
+                            app.config_call(key, Some(json!(v)), w, cx)
                         }))
                 }))
                 .into_any_element();

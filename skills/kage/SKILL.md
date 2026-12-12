@@ -92,7 +92,7 @@ Long work goes to jobs: `kage job start script --source @FILE`.
 | sharing | `kage pack export x.kpack --hosts H --issues --accounts alice [--include-secrets --passphrase @f]`, `kage pack import x.kpack` |
 | scope | `kage scope add '*.t.com'`, `kage scope add https://t.com/logout --exclude`, `kage scope check URL`; `kage scope enforce true` refuses sends outside the scope and to private/metadata addresses (exit 4, code scope_blocked) |
 | safety | `kage --idempotency-key K …` (retry-safe sends/mutations), `kage session set budget.requests=N` (counts children too, survives restarts), `kage audit ls [--fn http.] [--errors]` |
-| settings | `kage config show`, `kage config set pacer.rps 5` (sends/host/s) |
+| settings | `kage config show`, `kage config set pacer.rps 5` (sends/host/s; this project), `kage config set oast.poll_secs 9 --layer global` (every project; a project value replaces it per key), `kage config unset KEY [--layer global]`, `kage config set proxy.listen 127.0.0.1:8081` (on kaged restart) |
 | events | `kage watch --lines` (omp service below) |
 
 `kage <group> --help` lists verbs, `kage <group> <verb> --help` their arguments.

@@ -242,7 +242,7 @@ impl Desktop {
     fn apply_preferences(&mut self, cx: &mut Context<Self>) {
         self.settings.error = None;
         self.metrics = theme::apply(&self.store.prefs, self.custom.as_deref(), &self.fonts, cx);
-        self.brand.tint(self.metrics.ink);
+        self.brand.tint(self.metrics.ink, self.metrics.seal);
         self.store.queue();
         cx.notify();
     }
@@ -288,7 +288,7 @@ impl Desktop {
             let result = job.await;
             let _ = this.update(cx, |app, cx| {
                 if let Ok(Ok(mut brand)) = result {
-                    brand.tint(app.metrics.ink);
+                    brand.tint(app.metrics.ink, app.metrics.seal);
                     app.brand = brand;
                     cx.notify();
                 }
@@ -368,7 +368,7 @@ impl Desktop {
         let p = &self.store.prefs;
         let t = cx.theme();
         let presets =
-            [("Islands Dark", Preset::Dark), ("Light", Preset::Light)].map(|(label, preset)| {
+            [("Sumi Dark", Preset::Dark), ("Washi Light", Preset::Light)].map(|(label, preset)| {
                 self.button(label, label)
                     .selected(p.preset == preset && self.custom.is_none())
                     .on_click(cx.listener(move |app, _, w, cx| {

@@ -12,6 +12,8 @@ const HEAD: &[u8] = include_bytes!("../../assets/brand/kage-head.svg");
 pub(super) struct Brand {
     source: [Arc<RenderImage>; 2],
     tinted: Option<(Hsla, [Arc<RenderImage>; 2])>,
+    /// The hanko seal tile behind the head.
+    seal: Hsla,
     pub scale: f32,
 }
 
@@ -27,14 +29,16 @@ impl Brand {
             Ok(renderer.render_parsed(&svg, SvgSize::ExactSize(size(edge, edge)))?)
         };
         Ok(Self {
-            source: [slot(22.)?, slot(40.)?],
+            source: [slot(16.)?, slot(30.)?],
             tinted: None,
+            seal: Hsla::default(),
             scale,
         })
     }
 
-    /// Recolours the head with `ink`.
-    pub(super) fn tint(&mut self, ink: Hsla) {
+    /// Recolours the head with `ink` on a `seal` tile.
+    pub(super) fn tint(&mut self, ink: Hsla, seal: Hsla) {
+        self.seal = seal;
         if self.tinted.as_ref().map(|(color, _)| *color) == Some(ink) {
             return;
         }
@@ -67,7 +71,9 @@ impl Brand {
             .items_center()
             .justify_center()
             .size(px(side))
-            .child(img(images[usize::from(large)].clone()).size(px(side)))
+            .rounded(px(if large { 9. } else { 5. }))
+            .bg(self.seal)
+            .child(img(images[usize::from(large)].clone()).size(px(if large { 30. } else { 16. })))
     }
 }
 
@@ -79,8 +85,11 @@ mod tests {
     fn default_head_is_always_tinted_with_clear_ground() {
         let renderer = SvgRenderer::new(Arc::new(gpui_kit::assets::Assets));
         let mut head = Brand::load(&renderer, 1.).unwrap();
-        assert_eq!(head.source[0].size(0).width.0, 22);
-        head.tint(gpui_kit::rgb(0xff0000).into());
+        assert_eq!(head.source[0].size(0).width.0, 16);
+        head.tint(
+            gpui_kit::rgb(0xff0000).into(),
+            gpui_kit::rgb(0x000000).into(),
+        );
         let (_, images) = head.tinted.expect("the head follows the theme ink");
         let pixels = images[1].as_bytes(0).unwrap();
         assert_eq!(pixels[3], 0, "no ground behind the head");

@@ -334,15 +334,20 @@ pub(crate) const LIST_KEYS: &[&str] = &[
 /// Keys that apply when kaged restarts.
 pub(crate) const RESTART_KEYS: &[&str] = &["proxy.listen"];
 
-/// The file's table; a missing or unreadable file is empty.
-fn read_table(path: &Path) -> toml::Table {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return toml::Table::new();
+/// The file's table (empty when there is no file); `None`, with a warning, when it cannot be
+/// read or parsed.
+fn read_table(path: &Path) -> Option<toml::Table> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(toml::Table::new()),
+        Err(e) => {
+            tracing::warn!("kage.toml {}: {e}; ignored", path.display());
+            return None;
+        }
     };
-    raw.parse().unwrap_or_else(|e| {
-        tracing::warn!("kage.toml {}: {e}; ignored", path.display());
-        toml::Table::new()
-    })
+    raw.parse()
+        .map_err(|e| tracing::warn!("kage.toml {}: {e}; ignored", path.display()))
+        .ok()
 }
 
 /// `top` over `base`: tables merge, every other value (lists too) replaces.
@@ -481,8 +486,11 @@ fn unknown_key(key: &str) -> CallError {
 
 impl ConfigFile {
     pub(crate) fn load(project_path: PathBuf, global_path: Option<PathBuf>) -> Self {
-        let global = global_path.as_deref().map(read_table).unwrap_or_default();
-        let project = read_table(&project_path);
+        let global = global_path
+            .as_deref()
+            .and_then(read_table)
+            .unwrap_or_default();
+        let project = read_table(&project_path).unwrap_or_default();
         let merged = merged(&global, &project).unwrap_or_else(|e| {
             tracing::warn!("kage.toml: {e}; using the defaults");
             Config::default()
@@ -500,6 +508,25 @@ impl ConfigFile {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Layers> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The lock, with the global file read again: every project's daemon writes it, so an edit
+    /// planned from this daemon's startup copy would drop theirs.
+    fn lock_fresh(&self) -> std::sync::MutexGuard<'_, Layers> {
+        let mut l = self.lock();
+        if let Some(path) = &self.global_path
+            && let Some(global) = read_table(path)
+            && global != l.global
+        {
+            match merged(&global, &l.project) {
+                Ok(m) => {
+                    l.global = global;
+                    l.merged = m;
+                }
+                Err(e) => tracing::warn!("kage.toml {}: {e}; ignored", path.display()),
+            }
+        }
+        l
     }
 
     /// The settings with environment overrides.
@@ -604,13 +631,13 @@ impl ConfigFile {
         key: &str,
         edit: &Edit,
     ) -> Result<Config, CallError> {
-        let l = self.lock();
+        let l = self.lock_fresh();
         self.plan(&l, layer, key, edit).map(|(_, merged)| merged)
     }
 
     /// Applies `edit` to the layer's file; returns the new merge.
     pub(crate) fn commit(&self, layer: Layer, key: &str, edit: &Edit) -> Result<Config, CallError> {
-        let mut l = self.lock();
+        let mut l = self.lock_fresh();
         let (table, merged) = self.plan(&l, layer, key, edit)?;
         match layer {
             Layer::Global => {
@@ -881,6 +908,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.get().scan.disabled, ["x"]);
+    }
+
+    #[test]
+    fn global_edits_from_two_daemons_both_stay() {
+        let d = Dirs::new("two-daemons");
+        let a = d.load("", "");
+        let b = ConfigFile::load(d.0.join("other.toml"), Some(d.global()));
+        a.commit(Layer::Global, "oast.poll_secs", &Edit::Set("9".into()))
+            .unwrap();
+        b.commit(Layer::Global, "scan.strength", &Edit::Set("high".into()))
+            .unwrap();
+        let want: toml::Table = "[oast]\npoll_secs = 9\n[scan]\nstrength = \"high\""
+            .parse()
+            .unwrap();
+        assert_eq!(Dirs::table(d.global()), want);
+        assert_eq!(b.get().oast.poll_secs, 9, "b saw a's edit when it saved");
     }
 
     #[test]

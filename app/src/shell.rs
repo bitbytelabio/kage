@@ -202,7 +202,8 @@ impl Desktop {
                         .child(
                             Button::new("about")
                                 .ghost()
-                                .xsmall()
+                                // An explicit size drops the fixed rem height, which would squash the 22 px seal.
+                                .with_size(px(26.))
                                 .accessibility_label("About Kage")
                                 .tooltip("About Kage")
                                 .child(self.brand.mark(false))

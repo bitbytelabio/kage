@@ -392,14 +392,14 @@ impl DecoderView {
             })
             .child(
                 h_flex()
-                    .h(px(190.))
+                    .min_h(px(190.))
                     .items_start()
                     .gap_2()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h_full()
+                            .h(px(190.))
                             .rounded(px(6.))
                             .border_1()
                             .border_color(t.border)
