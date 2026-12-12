@@ -208,7 +208,8 @@ fn http(text: &str, out: &mut Vec<Span>) {
     let mut body = None;
     while at < text.len() {
         let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
-        let line = text[at..end].trim_end_matches('\r');
+        // With non-printable characters shown, line ends read `␍␊` before the break.
+        let line = text[at..end].trim_end_matches(['\r', '␍', '␊']);
         if line.is_empty() && !first {
             body = Some((end + 1).min(text.len()));
             break;
@@ -1002,6 +1003,24 @@ mod tests {
                 ("\"k\"", "property"),
                 ("2", "number"),
                 ("\"v\"", "string"),
+            ],
+        );
+    }
+
+    #[test]
+    fn invisibles_keep_the_body() {
+        // A read-only message with non-printable characters shown (`message::view_text`).
+        let text = "HTTP/1.1 200 OK␍␊\nContent-Type: application/json␍␊\n␍␊\n{\"k\": 2}";
+        let spans = lex(Lang::Http, text);
+        assert_sorted(text, &spans);
+        assert_has(
+            text,
+            &spans,
+            &[
+                ("Content-Type", "attribute"),
+                ("application/json", "string"),
+                ("\"k\"", "property"),
+                ("2", "number"),
             ],
         );
     }

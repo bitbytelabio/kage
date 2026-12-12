@@ -1,5 +1,6 @@
 //! Find & Replace over a message editor: literal search through the editor's own engine
-//! (every match highlighted), or a regex with captures in the replacement.
+//! (every match highlighted), or a regex with captures in the replacement (matched off the UI
+//! thread, every match filled).
 
 use std::ops::Range;
 
@@ -8,7 +9,10 @@ use gpui::{
         ActiveTheme, IconName, Sizable,
         button::{Button, ButtonVariants},
         h_flex,
-        input::{EditorState, InputEvent, InputState},
+        input::{
+            EditorState, InputEvent, InputState, RangeDecoration, RangeDecorationCollection,
+            RangeDecorationStyle,
+        },
         v_flex,
     },
     prelude::*,
@@ -16,13 +20,20 @@ use gpui::{
 };
 use regex::{Regex, RegexBuilder};
 
-use super::{message::CloseFind, widgets};
+use super::{
+    message::CloseFind,
+    shared::{Debounce, Shared},
+    widgets,
+};
 
-/// Regex matches listed at most.
+/// Regex matches listed and filled at most.
 const REGEX_MATCHES: usize = 10_000;
 
 /// The bar asks to close (Escape, the close button).
 pub(super) struct FindClosed;
+
+/// Regex matches: their ranges (at most `REGEX_MATCHES`) and whether there were more.
+type Found = (Vec<Range<usize>>, bool);
 
 pub(super) struct FindBar {
     query: Entity<InputState>,
@@ -31,9 +42,19 @@ pub(super) struct FindBar {
     case: bool,
     target: Entity<EditorState>,
     editable: bool,
-    /// Regex mode: the matches in the target, and the one selected.
+    /// Regex mode: the matches in the target, whether there were more than listed, and the
+    /// one selected.
     matches: Vec<Range<usize>>,
+    truncated: bool,
     current: Option<usize>,
+    /// The next regex results select the current match (the first when none is).
+    reveal: bool,
+    /// Regex mode: every match filled in the target.
+    highlights: Option<RangeDecorationCollection>,
+    /// The regex search running off the UI thread; replacing it drops a stale one.
+    search: Option<Task<()>>,
+    /// Throttles searching again while the target is edited.
+    edit_debounce: Debounce,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
     target_subscription: Subscription,
@@ -41,23 +62,38 @@ pub(super) struct FindBar {
 
 impl EventEmitter<FindClosed> for FindBar {}
 
-/// The non-empty matches of `pattern` in `text` (at most `REGEX_MATCHES`), or the pattern's
-/// error.
-pub(super) fn regex_matches(
-    text: &str,
-    pattern: &str,
-    case: bool,
-) -> Result<Vec<Range<usize>>, String> {
+/// The non-empty matches of `pattern` in `text`, or the pattern's error.
+pub(super) fn regex_matches(text: &str, pattern: &str, case: bool) -> Result<Found, String> {
     if pattern.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let re = compile(pattern, case)?;
-    Ok(re
+    let mut matches: Vec<Range<usize>> = re
         .find_iter(text)
-        .filter(|m| !m.range().is_empty())
-        .take(REGEX_MATCHES)
         .map(|m| m.range())
-        .collect())
+        .filter(|r| !r.is_empty())
+        .take(REGEX_MATCHES + 1)
+        .collect();
+    let truncated = matches.len() > REGEX_MATCHES;
+    matches.truncate(REGEX_MATCHES);
+    Ok((matches, truncated))
+}
+
+/// `text` with every non-empty match of `re` replaced by `rep` (captures expanded); empty
+/// matches are left alone, as the bar never lists them.
+fn replace_matches(text: &str, re: &Regex, rep: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0).filter(|m| !m.range().is_empty()) else {
+            continue;
+        };
+        out.push_str(&text[copied..m.start()]);
+        caps.expand(rep, &mut out);
+        copied = m.end();
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 fn compile(pattern: &str, case: bool) -> Result<Regex, String> {
@@ -74,7 +110,7 @@ fn watch_target(
 ) -> Subscription {
     cx.subscribe_in(target, window, |bar, _, e: &InputEvent, window, cx| {
         if matches!(e, InputEvent::Change) {
-            bar.refresh(window, cx);
+            bar.edit_debounce.schedule(window, cx, 150, FindBar::search);
         }
     })
 }
@@ -106,7 +142,12 @@ impl FindBar {
             target,
             editable,
             matches: Vec::new(),
+            truncated: false,
             current: None,
+            reveal: false,
+            highlights: None,
+            search: None,
+            edit_debounce: Debounce::default(),
             error: None,
             _subscriptions: subscriptions,
             target_subscription,
@@ -124,23 +165,32 @@ impl FindBar {
         if target == self.target {
             return;
         }
+        self.clear_highlights(cx);
         self.target.update(cx, |e, cx| e.close_search(cx));
         self.target_subscription = watch_target(&target, window, cx);
         self.target = target;
         self.editable = editable;
-        self.current = None;
         self.refresh(window, cx);
     }
 
-    /// Focuses the query, seeded with the target's selection when it has one.
+    /// Focuses the query, seeded with the target's selection when it has one (not when that
+    /// is the selected regex match).
     pub(super) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.target.read(cx).selected_value();
-        if !selected.is_empty() && !selected.contains('\n') {
+        let target = self.target.read(cx);
+        let on_match = self.regex
+            && self.current.and_then(|c| self.matches.get(c)) == Some(&target.selected_range());
+        let selected = target.selected_value();
+        let seeded = !on_match && !selected.is_empty() && !selected.contains('\n');
+        if seeded {
             self.query
                 .update(cx, |q, cx| q.set_value(selected, window, cx));
         }
         self.query.update(cx, |q, cx| q.focus(window, cx));
-        self.refresh(window, cx);
+        if seeded {
+            self.refresh(window, cx);
+        } else {
+            self.search(window, cx);
+        }
     }
 
     /// Searches for `q` literally, ignoring case.
@@ -154,12 +204,14 @@ impl FindBar {
 
     /// The target's text was replaced without an edit event (`set_value`).
     pub(super) fn target_replaced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.current = None;
         self.refresh(window, cx);
     }
 
     /// Ends the search: no highlights remain.
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+        self.search = None;
+        self.edit_debounce.cancel();
+        self.clear_highlights(cx);
         self.target.update(cx, |e, cx| e.close_search(cx));
     }
 
@@ -167,29 +219,95 @@ impl FindBar {
         self.query.read(cx).value().to_string()
     }
 
-    /// Recomputes the matches for the query, mode and target text.
-    fn refresh(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    /// A new query, mode or target text: searches again and selects the first match.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.current = None;
+        self.reveal = true;
+        self.search(window, cx);
+    }
+
+    /// Recomputes the matches for the query, mode and target text, keeping the current one
+    /// (target edits). A regex runs off the UI thread; [`Self::show_matches`] takes its result.
+    fn search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query_text(cx);
         self.error = None;
-        if self.regex {
-            let text = self.target.read(cx).value();
-            match regex_matches(&text, &query, self.case) {
-                Ok(matches) => self.matches = matches,
-                Err(e) => {
-                    self.matches.clear();
-                    self.error = Some(e);
-                }
-            }
-            self.current = self
-                .current
-                .filter(|&c| c < self.matches.len())
-                .or((!self.matches.is_empty()).then_some(0));
-        } else {
+        if !self.regex {
+            self.reveal = false;
             let case = self.case;
             self.target
                 .update(cx, |e, cx| e.set_search_query(query, !case, cx));
+            cx.notify();
+            return;
+        }
+        if query.is_empty() {
+            self.search = None;
+            self.show_matches(Ok((Vec::new(), false)), cx);
+            return;
+        }
+        // The rope clone shares its chunks: the copy into one string happens off the UI thread.
+        let text = self.target.read(cx).text().clone();
+        let case = self.case;
+        let job = cx
+            .global::<Shared>()
+            .runtime
+            .spawn_blocking(move || regex_matches(&text.to_string(), &query, case));
+        self.search = Some(cx.spawn_in(window, async move |bar, cx| {
+            let Ok(found) = job.await else { return };
+            let _ = bar.update(cx, |bar, cx| bar.show_matches(found, cx));
+        }));
+    }
+
+    /// Takes a regex search's result: lists and fills the matches, and selects the current
+    /// one when asked to (`reveal`).
+    fn show_matches(&mut self, found: Result<Found, String>, cx: &mut Context<Self>) {
+        match found {
+            Ok((matches, truncated)) => {
+                self.matches = matches;
+                self.truncated = truncated;
+            }
+            Err(e) => {
+                self.matches.clear();
+                self.truncated = false;
+                self.error = Some(e);
+            }
+        }
+        self.current = self.current.filter(|&c| c < self.matches.len());
+        if std::mem::take(&mut self.reveal) && !self.matches.is_empty() {
+            let range = self.matches[*self.current.get_or_insert(0)].clone();
+            self.target
+                .update(cx, |e, cx| e.set_selected_range(range, cx));
+        }
+        let color = Hsla {
+            s: 0.1,
+            ..cx.theme().selection
+        };
+        let fills: Vec<RangeDecoration> = self
+            .matches
+            .iter()
+            .map(|r| {
+                RangeDecoration::new(r.clone())
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color)
+            })
+            .collect();
+        match &self.highlights {
+            Some(highlights) => highlights.set(fills, cx),
+            None if fills.is_empty() => {}
+            None => {
+                let highlights = self
+                    .target
+                    .update(cx, |e, cx| e.create_range_decorations_collection(fills, cx));
+                self.highlights = Some(highlights);
+            }
         }
         cx.notify();
+    }
+
+    /// Removes the regex match fills from the target.
+    fn clear_highlights(&mut self, cx: &mut App) {
+        if let Some(highlights) = self.highlights.take() {
+            highlights.dispose(cx);
+        }
     }
 
     /// Moves to the next (`forward`) or previous match.
@@ -249,7 +367,9 @@ impl FindBar {
             e.set_selected_range(range, cx);
             e.replace(expanded, window, cx);
         });
-        self.refresh(window, cx);
+        // The same index is now the next match: select it once the search is back.
+        self.reveal = true;
+        self.search(window, cx);
     }
 
     fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -263,41 +383,44 @@ impl FindBar {
         let Ok(re) = compile(&self.query_text(cx), self.case) else {
             return;
         };
-        let text = self.target.read(cx).value().to_string();
-        let new = re.replace_all(&text, rep.as_str()).into_owned();
-        if new != text {
+        let text = self.target.read(cx).value();
+        let new = replace_matches(&text, &re, &rep);
+        if new != *text {
             self.target
                 .update(cx, |e, cx| e.replace_all(new, window, cx));
         }
-        self.current = None;
         self.refresh(window, cx);
     }
 
     fn set_regex(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.regex = on;
-        self.current = None;
         self.matches.clear();
+        self.truncated = false;
+        self.search = None;
         if on {
             self.target.update(cx, |e, cx| e.close_search(cx));
+        } else {
+            self.clear_highlights(cx);
         }
         self.refresh(window, cx);
     }
 
-    /// `i/N`, `No results`, or nothing without a query.
+    /// `i/N`, `No results`, or nothing without a query; `N+` when regex matches were cut.
     fn count_label(&self, cx: &App) -> String {
         if self.query.read(cx).value().is_empty() {
             return String::new();
         }
-        let (current, len) = if self.regex {
-            (self.current, self.matches.len())
+        let (current, len, more) = if self.regex {
+            let more = if self.truncated { "+" } else { "" };
+            (self.current, self.matches.len(), more)
         } else {
             let matcher = &self.target.read(cx).search_session().matcher;
-            (matcher.current(), matcher.len())
+            (matcher.current(), matcher.len(), "")
         };
         match (current, len) {
             (_, 0) => "No results".into(),
-            (Some(c), n) => format!("{}/{n}", c + 1),
-            (None, n) => format!("{n} found"),
+            (Some(c), n) => format!("{}/{n}{more}", c + 1),
+            (None, n) => format!("{n}{more} found"),
         }
     }
 }
@@ -411,18 +534,36 @@ mod tests {
     fn regex_matching() {
         assert_eq!(
             regex_matches("a1 b22 c", r"\d+", false),
-            Ok(vec![1..2, 4..6])
+            Ok((vec![1..2, 4..6], false))
         );
         let exact: Vec<Range<usize>> = std::iter::once(3..5).collect();
-        assert_eq!(regex_matches("Ab ab", "ab", true), Ok(exact));
-        assert_eq!(regex_matches("Ab ab", "ab", false), Ok(vec![0..2, 3..5]));
-        assert_eq!(regex_matches("abc", "x*", false), Ok(vec![]));
-        assert_eq!(regex_matches("abc", "", false), Ok(vec![]));
-        assert!(regex_matches("abc", "(", false).is_err());
-        let many = "a".repeat(REGEX_MATCHES + 5);
+        assert_eq!(regex_matches("Ab ab", "ab", true), Ok((exact, false)));
         assert_eq!(
-            regex_matches(&many, "a", false).map(|m| m.len()),
-            Ok(REGEX_MATCHES)
+            regex_matches("Ab ab", "ab", false),
+            Ok((vec![0..2, 3..5], false))
+        );
+        assert_eq!(regex_matches("abc", "x*", false), Ok((vec![], false)));
+        assert_eq!(regex_matches("abc", "", false), Ok((vec![], false)));
+        assert!(regex_matches("abc", "(", false).is_err());
+    }
+
+    #[test]
+    fn regex_matches_are_capped() {
+        let count =
+            |n: usize| regex_matches(&"a".repeat(n), "a", false).map(|(m, more)| (m.len(), more));
+        assert_eq!(count(REGEX_MATCHES), Ok((REGEX_MATCHES, false)));
+        assert_eq!(count(REGEX_MATCHES + 1), Ok((REGEX_MATCHES, true)));
+        assert_eq!(count(REGEX_MATCHES + 5), Ok((REGEX_MATCHES, true)));
+    }
+
+    #[test]
+    fn replace_all_skips_empty_matches() {
+        let re = |p| compile(p, false).expect("valid pattern");
+        assert_eq!(replace_matches("abc", &re("x*"), "-"), "abc");
+        assert_eq!(replace_matches("a1b22", &re(r"\d*"), "<$0>"), "a<1>b<22>");
+        assert_eq!(
+            replace_matches("k=v; x=y", &re(r"(\w)=(\w)"), "$2=$1"),
+            "v=k; y=x"
         );
     }
 }

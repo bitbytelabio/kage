@@ -209,6 +209,10 @@ pub(super) struct MessageView {
     line_ends: Rc<Cell<bool>>,
     /// The whole body (up to `FULL_MAX`) is loaded.
     full: bool,
+    /// "Load full" is reading the body; its task has its own slot so another action does
+    /// not cancel it.
+    loading_full: bool,
+    full_task: Option<Task<()>>,
     find: Option<Entity<FindBar>>,
     inspector_open: bool,
     facts: Option<Arc<Facts>>,
@@ -462,6 +466,8 @@ impl MessageView {
             invisibles: false,
             line_ends,
             full: false,
+            loading_full: false,
+            full_task: None,
             find: None,
             inspector_open: false,
             facts: None,
@@ -548,8 +554,11 @@ impl MessageView {
         self.render = None;
         self.action = None;
         self.full = false;
+        self.loading_full = false;
+        self.full_task = None;
         self.facts = None;
         self.facts_task = None;
+        self.forget_selection();
         self.url = None;
         let Some(id) = id else {
             self.load = None;
@@ -587,11 +596,21 @@ impl MessageView {
         self.exchange = None;
         self.status = None;
         self.full = false;
+        self.loading_full = false;
+        self.full_task = None;
         self.facts_task = None;
+        self.forget_selection();
         self.set_editor(text.to_owned(), window, cx);
         if self.editable {
             self.text_changed(window, cx);
         }
+    }
+
+    /// The Inspector's selection belongs to the text being replaced.
+    fn forget_selection(&mut self) {
+        self.selection = None;
+        self.selection_task = None;
+        self.last_selection = 0..0;
     }
 
     pub(super) fn text(&self, cx: &App) -> String {
@@ -692,9 +711,16 @@ impl MessageView {
             && is_protobuf(&content_type)
         {
             let part = self.part.as_str();
-            let bare = !content_type
-                .to_ascii_lowercase()
-                .starts_with("application/grpc");
+            let ct = content_type.to_ascii_lowercase();
+            let bare = !ct.starts_with("application/grpc");
+            // A gRPC-Web text body is base64 already; the daemon decodes it as such.
+            let text_body = ct.starts_with("application/grpc-web-text");
+            // Frames are compressed per `grpc-encoding`, which the blob read does not undo.
+            let encoding = msg
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("grpc-encoding"))
+                .map(|(_, v)| v.trim().to_owned());
             self.status = Some("Loading…".into());
             self.render = Some(shared::spawn(
                 window,
@@ -703,15 +729,23 @@ impl MessageView {
                     let head = head_text(&msg.head);
                     let decoded = async {
                         let bytes = shared::read_blob(api.clone(), id, part, PROTO_MAX).await?;
-                        let args = json!({"base64": STANDARD.encode(&bytes), "bare": bare});
+                        let body = if text_body {
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        } else {
+                            STANDARD.encode(&bytes)
+                        };
+                        let mut args = json!({"base64": body, "bare": bare});
+                        if let Some(encoding) = encoding {
+                            args["encoding"] = encoding.into();
+                        }
                         live::call::<Value>(&mut api, true, "grpc.decode", args).await
                     }
                     .await;
                     Ok(match decoded {
-                        Ok(value) => format!(
-                            "{head}\n\n{}",
-                            serde_json::to_string_pretty(&value).unwrap_or_default()
-                        ),
+                        Ok(value) => {
+                            let json = serde_json::to_string_pretty(&value).unwrap_or_default();
+                            format!("{head}\n\n{}", capped(&json, json.len(), opts))
+                        }
                         Err(e) => {
                             format!(
                                 "{head}\n\n{}\n[protobuf decode failed: {e}]",
@@ -777,7 +811,10 @@ impl MessageView {
         let update_length = self.update_length();
         let json = self.language == "json";
         let job = cx.global::<Shared>().runtime.spawn_blocking(move || {
-            if hex {
+            if hex && json {
+                // A JSON message (WebSocket) has no HTTP head to rebuild: its bytes as they are.
+                widgets::hexdump(text.as_bytes())
+            } else if hex {
                 widgets::hexdump(httpx::to_wire_with(&text, update_length).as_bytes())
             } else if json {
                 pretty::pretty_body("application/json", &text).unwrap_or(text)
@@ -998,7 +1035,12 @@ impl MessageView {
                     return;
                 };
                 if !apply {
-                    view.inspector_open = true;
+                    if !view.inspector_open {
+                        view.inspector_open = true;
+                        view.refresh_facts(window, cx);
+                    }
+                    // The same selection is not decoded again over this result.
+                    view.last_selection = range;
                     let sel = view.selection.get_or_insert_with(SelectionInfo::default);
                     sel.text = selected;
                     sel.result = Some(out);
@@ -1191,14 +1233,23 @@ impl MessageView {
         let (Some(id), Some(msg)) = (self.exchange.clone(), self.msg.clone()) else {
             return;
         };
+        if msg.binary {
+            // Raw and Pretty only name a binary body; Hex reads the blob up to `FULL_MAX`.
+            self.full = true;
+            self.render_text(window, cx);
+            cx.notify();
+            return;
+        }
         let part = self.part.as_str();
         self.status = Some("Loading…".into());
-        self.action = Some(shared::spawn(
+        self.loading_full = true;
+        self.full_task = Some(shared::spawn(
             window,
             cx,
             move |api| async move { shared::read_blob(api, id, part, FULL_MAX).await },
             move |view: &mut Self, result: Result<Vec<u8>, String>, window, cx| {
                 view.status = None;
+                view.loading_full = false;
                 match result {
                     Ok(bytes) => {
                         let mut full = (*msg).clone();
@@ -1208,6 +1259,7 @@ impl MessageView {
                         view.msg = Some(Arc::new(full));
                         view.full = true;
                         view.render_text(window, cx);
+                        view.refresh_facts(window, cx);
                     }
                     Err(e) => view.status = Some(e),
                 }
@@ -1263,14 +1315,18 @@ impl MessageView {
         let can_send = self.send.is_some();
         let has_request = self.editable || self.exchange.is_some();
         let request = self.part == Part::Req;
-        let mut menu = menu;
-        if editing {
+        // Read-only views show the result in the Inspector; native submenus cannot be
+        // disabled, so without a selection the entry is a plain disabled item.
+        let mut menu = if has_selection {
             let mut convert = NativeMenu::new();
             for (label, op) in CONVERTS {
-                convert = convert.menu_with_disabled(label, !has_selection, convert_action(op));
+                convert = convert.menu(label, convert_action(op));
             }
-            menu = menu.submenu("Convert selection", convert).separator();
+            menu.submenu("Convert selection", convert)
+        } else {
+            menu.menu_with_disabled("Convert selection", true, Box::new(SmartDecode))
         }
+        .separator();
         menu = menu
             .menu_with_disabled(
                 "Send to Repeater",
@@ -1596,7 +1652,7 @@ impl MessageView {
                 el.child(
                     widgets::button("load-full", "Load full", cx)
                         .ghost()
-                        .disabled(self.action.is_some() && self.status.is_some())
+                        .disabled(self.loading_full)
                         .on_click(cx.listener(|view, _, window, cx| view.load_full(window, cx))),
                 )
             })

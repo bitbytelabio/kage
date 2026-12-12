@@ -37,8 +37,11 @@ pub(super) fn pretty_body(content_type: &str, body: &str) -> Option<String> {
     if ct.contains("xml") || ct.contains("html") || ct.contains("svg") || trimmed.starts_with('<') {
         return Some(format_markup(body));
     }
-    if ct.contains("javascript") || ct.contains("ecmascript") || ct.contains("css") {
-        return format_braces(body);
+    if ct.contains("javascript") || ct.contains("ecmascript") {
+        return format_braces(body, /* js= */ true);
+    }
+    if ct.contains("css") {
+        return format_braces(body, /* js= */ false);
     }
     None
 }
@@ -97,6 +100,11 @@ fn graphql_request(value: &Value) -> String {
     }
     if let Some(name) = value.get("operationName").and_then(Value::as_str) {
         out.push_str(&format!("\n# operationName: {name}"));
+    }
+    // Persisted-query hashes and the like.
+    if let Some(ext) = value.get("extensions").filter(|v| !v.is_null()) {
+        out.push_str("\n\n# extensions\n");
+        out.push_str(&json_text(ext));
     }
     out
 }
@@ -374,9 +382,48 @@ pub(super) fn format_markup(src: &str) -> String {
     out.trim_end().to_owned()
 }
 
-/// JavaScript or CSS with a line per statement or declaration and blocks indented; `None`
-/// when it already has a line break every 200 bytes on average.
-pub(super) fn format_braces(src: &str) -> Option<String> {
+/// Whether a `/` after `out` starts a JavaScript regex literal rather than a division: after
+/// an operator, an opening bracket, a statement end, `return` or `typeof`, or at the start.
+fn regex_allowed(out: &str) -> bool {
+    let before = out.trim_end();
+    match before.chars().last() {
+        None => true,
+        Some(c) if "(,=:[!&|?{};+-*%<>~^".contains(c) => true,
+        Some(_) => ["return", "typeof"].iter().any(|word| {
+            before.strip_suffix(word).is_some_and(|rest| {
+                !rest.ends_with(|c: char| c == '_' || c == '$' || c.is_alphanumeric())
+            })
+        }),
+    }
+}
+
+/// The end of the regex literal whose `/` is at `start`: past its closing `/` (escapes and
+/// `[…]` classes honoured) and flags, or the line end when it has none.
+fn regex_end(chars: &[char], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut class = false;
+    while i < chars.len() && chars[i] != '\n' {
+        match chars[i] {
+            '\\' if chars.get(i + 1).is_some_and(|&c| c != '\n') => i += 1,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                return i;
+            }
+            _ => (),
+        }
+        i += 1;
+    }
+    i
+}
+
+/// JavaScript (`js`) or CSS with a line per statement or declaration and blocks indented;
+/// `None` when it already has a line break every 200 bytes on average.
+pub(super) fn format_braces(src: &str, js: bool) -> Option<String> {
     let lines = src.matches('\n').count();
     if lines > 0 && src.len() / lines <= 200 {
         return None;
@@ -440,6 +487,13 @@ pub(super) fn format_braces(src: &str) -> Option<String> {
                     i += 1;
                 }
             }
+            // A regex literal stays verbatim: its brackets, `;` and quotes are not code.
+            '/' if js && regex_allowed(&out) => {
+                begin(&mut out, &mut at_start, indent);
+                let end = regex_end(&chars, i);
+                out.extend(&chars[i..end]);
+                i = end - 1;
+            }
             '{' => {
                 begin(&mut out, &mut at_start, indent);
                 if !out.ends_with(' ') {
@@ -502,6 +556,15 @@ mod tests {
             request,
             "{\n  a\n  b\n}\n\n# variables\n{\n  \"x\": 1\n}\n# operationName: Q"
         );
+        let persisted = pretty_body(
+            "application/json",
+            r#"{"query":"{a}","extensions":{"persistedQuery":{"version":1}}}"#,
+        )
+        .expect("a GraphQL request");
+        assert_eq!(
+            persisted,
+            "{\n  a\n}\n\n# extensions\n{\n  \"persistedQuery\": {\n    \"version\": 1\n  }\n}"
+        );
         let search =
             pretty_body("application/json", r#"{"query":"red shoes","page":2}"#).expect("JSON");
         assert!(
@@ -557,8 +620,29 @@ mod tests {
             Some("a {\n  b:c;\n  d:e\n}")
         );
         assert_eq!(
-            format_braces("f(a;b);s='{;}';").as_deref(),
+            format_braces("f(a;b);s='{;}';", true).as_deref(),
             Some("f(a;b);\ns='{;}';")
+        );
+        assert_eq!(
+            pretty_body("text/css", "a{background:url(/i.png);b:c}").as_deref(),
+            Some("a {\n  background:url(/i.png);\n  b:c\n}")
+        );
+    }
+
+    #[test]
+    fn regex_literals_stay_intact() {
+        assert_eq!(
+            format_braces("a=/[{};]'/g;b()", true).as_deref(),
+            Some("a=/[{};]'/g;\nb()")
+        );
+        assert_eq!(
+            format_braces(r"f(/\/{2}/i,x);return /a;b/.test(s)", true).as_deref(),
+            Some("f(/\\/{2}/i,x);\nreturn /a;b/.test(s)")
+        );
+        assert_eq!(
+            format_braces("x=a/b;y=c/d", true).as_deref(),
+            Some("x=a/b;\ny=c/d"),
+            "division"
         );
         assert_eq!(
             pretty_body("application/javascript", "function f() {\n  return 1;\n}\n"),
