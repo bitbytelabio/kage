@@ -40,6 +40,8 @@ pub(crate) struct ReqRecord {
     pub(crate) arrival_us: i64,
     pub(crate) interesting: bool,
     pub(crate) endpoint: String,
+    /// The 3xx answers followed to reach this request, oldest first (`RunConfig::redirects`).
+    pub(crate) hops: Vec<TableRow>,
 }
 
 impl ReqRecord {
@@ -97,6 +99,7 @@ impl ReqRecord {
             endpoint: self.endpoint.clone(),
             request: latin1_decode(&self.request),
             response: self.response.as_deref().map(latin1_decode),
+            hops: self.hops.clone(),
         }
     }
 }
@@ -122,6 +125,9 @@ pub struct TableRow {
     pub request: String,
     /// The response head plus decoded body, Latin-1 decoded; `None` when the request failed.
     pub response: Option<String>,
+    /// The redirects followed to reach this response, oldest first; empty unless
+    /// [`crate::RunConfig::redirects`] is set.
+    pub hops: Vec<TableRow>,
 }
 
 #[cfg(test)]

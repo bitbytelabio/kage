@@ -110,10 +110,10 @@ fn endpoint_of(u: &url::Url) -> String {
 /// Separates the payloads of one request in the `combos` wordlist.
 const COMBO_SEP: char = '\x1f';
 
-fn marker_script(concurrency: i64) -> String {
+fn marker_script(concurrency: i64, retries: i64) -> String {
     format!(
         r#"fn queue_requests(target, wordlists) {{
-    let engine = request_engine(#{{endpoint: target.endpoint, concurrent_connections: {concurrency}, engine: "threaded"}});
+    let engine = request_engine(#{{endpoint: target.endpoint, concurrent_connections: {concurrency}, max_retries_per_request: {retries}, engine: "threaded"}});
     for w in wordlists.combos {{
         let p = w.split("\x1f");
         let i = p.shift();
@@ -137,13 +137,22 @@ fn latin1_to_utf8(s: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// The `extra` of an intruder row: which `grep` patterns match the response and what each
-/// `extract` pattern captures (group 1, else the whole match); empty when neither is set.
-fn grep_extract(response: &str, grep: &[regex::Regex], extract: &[regex::Regex]) -> String {
-    if grep.is_empty() && extract.is_empty() {
+/// The `extra` of an intruder row: which `grep` patterns match the response, what each
+/// `extract` pattern captures (group 1, else the whole match) and how many `redirects` were
+/// followed; empty when none of them applies.
+fn grep_extract(
+    response: &str,
+    grep: &[regex::Regex],
+    extract: &[regex::Regex],
+    redirects: usize,
+) -> String {
+    if grep.is_empty() && extract.is_empty() && redirects == 0 {
         return String::new();
     }
     let mut v = json!({});
+    if redirects > 0 {
+        v["redirects"] = json!(redirects);
+    }
     if !grep.is_empty() {
         let hits: Vec<&str> = grep
             .iter()
@@ -266,6 +275,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                 a.i64_or("concurrency", 5)?
                     .clamp(1, 64)
                     .min(i64::try_from(pool.max_concurrent()).unwrap_or(64)),
+                a.i64_or("retries", 3)?.clamp(0, 10),
             )
         }
     };
@@ -309,6 +319,9 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         )
         .unwrap_or(MAX_INTRUDER_SECS),
     );
+    let redirects = redirects_of(cx, a, &endpoint)?;
+    // Each followed hop is a request too: the cap grows with the hops allowed.
+    let cap = max.saturating_mul(1 + redirects.as_ref().map_or(0, |r| i64::from(r.max)));
     let spec = json!({"from": draft.parent, "endpoint": endpoint, "attack": attack, "requests": combos.len(), "max_requests": max});
     let job = Resume::or_new(resume, || {
         cx.d.jobs.create(
@@ -339,11 +352,31 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
     let sink: TableSink = {
         let d = Arc::clone(&d);
         Arc::new(move |row: &TableRow| {
-            let x = record_row(&d, &tag, &parent, row);
+            // Followed redirects: each hop is recorded, the later ones (and the final
+            // response) as children of the first.
+            let mut first = String::new();
+            for hop in &row.hops {
+                let x = record_row(
+                    &d,
+                    &tag,
+                    if first.is_empty() { &parent } else { &first },
+                    hop,
+                );
+                if first.is_empty() {
+                    first = x;
+                }
+            }
+            let x = record_row(
+                &d,
+                &tag,
+                if first.is_empty() { &parent } else { &first },
+                row,
+            );
             let extra = grep_extract(
                 &latin1_to_utf8(row.response.as_deref().unwrap_or_default()),
                 &grep,
                 &extract,
+                row.hops.len(),
             );
             jobs::add_row(
                 &d.state,
@@ -391,7 +424,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                     }
                 }
                 ctl.gate_blocking()?;
-                if sent.fetch_add(1, Ordering::Relaxed) >= max {
+                if sent.fetch_add(1, Ordering::Relaxed) >= cap {
                     let why = format!("stopped at max_requests {max}");
                     capped
                         .lock()
@@ -447,6 +480,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         ],
         tls_policy: Some((*cx.d.traffic.upstream_tls()).clone()),
         scope_gate: crate::egress::EgressGate::for_session(cx),
+        redirects,
         on_response: Some(pool_observer(&d, &session, &pool)),
         slots: Some(Arc::new(PoolSlots {
             d: Arc::clone(&d),
@@ -473,7 +507,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
     let cancel = live.cancel.clone();
     tokio::task::spawn_blocking(move || {
         let out = kage_intruder::run(cfg, rt);
-        let n = sent.load(Ordering::Relaxed).min(max);
+        let n = sent.load(Ordering::Relaxed).min(cap);
         let stopped = capped.lock().unwrap_or_else(|e| e.into_inner()).take();
         let (state, err) = match out {
             _ if stopped.is_some() => ("done", stopped.unwrap_or_default()),
@@ -491,6 +525,34 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         finish(&d, id, &session, state, &err, json!({"sent": n}));
     });
     Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
+}
+
+/// Intruder's `follow_redirects` (never, on_site, in_scope, always) and `max_redirects`.
+fn redirects_of(
+    cx: &Cx,
+    a: &Args<'_>,
+    endpoint: &str,
+) -> Result<Option<kage_intruder::Redirects>, CallError> {
+    let mode = a.str_or("follow_redirects", "never");
+    let max = u32::try_from(a.i64_or("max_redirects", 10)?.clamp(1, 10)).unwrap_or(10);
+    let allow: Arc<dyn Fn(&str) -> bool + Send + Sync> = match mode.as_str() {
+        "never" => return Ok(None),
+        "on_site" => {
+            let endpoint = endpoint.to_owned();
+            Arc::new(move |u: &str| url::Url::parse(u).is_ok_and(|u| endpoint_of(&u) == endpoint))
+        }
+        "in_scope" => {
+            let rules = cx.d.scope.rules();
+            Arc::new(move |u: &str| rules.has_includes() && rules.url_in(u))
+        }
+        "always" => Arc::new(|_: &str| true),
+        other => {
+            return Err(CallError::usage(format!(
+                "follow_redirects must be never, on_site, in_scope or always, got {other:?}"
+            )));
+        }
+    };
+    Ok(Some(kage_intruder::Redirects { max, allow }))
 }
 
 /// The payload tuples of an intruder-style job, in template order: one payload set per
@@ -521,11 +583,38 @@ fn combo_tuples(
         None => vec![payloads.to_vec()],
     };
     let rules = super::payloads::rules(&a.strings("process"))?;
-    if !rules.is_empty() {
-        for s in &mut sets {
-            for p in s.iter_mut() {
-                *p = super::payloads::process(p, &rules)?;
+    for set in &mut sets {
+        super::payloads::process_set(set, &rules)?;
+    }
+    // Per-set rules, in `sets` order, after the global ones.
+    match a.get("set_process") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(lists)) => {
+            if lists.len() > sets.len() {
+                return Err(CallError::usage(format!(
+                    "set_process has {} lists for {} sets",
+                    lists.len(),
+                    sets.len()
+                )));
             }
+            for (set, list) in sets.iter_mut().zip(lists) {
+                let Some(list) = list.as_array() else {
+                    return Err(CallError::usage(
+                        "set_process is an array of arrays of processing rules",
+                    ));
+                };
+                let specs: Vec<String> = list
+                    .iter()
+                    .map(|r| r.as_str().map(str::to_owned))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| CallError::usage("set_process rules are strings"))?;
+                super::payloads::process_set(set, &super::payloads::rules(&specs)?)?;
+            }
+        }
+        Some(_) => {
+            return Err(CallError::usage(
+                "set_process is an array of arrays of processing rules",
+            ));
         }
     }
     let attack = a.str_or("attack", "sniper").to_ascii_lowercase();
@@ -797,7 +886,7 @@ impl WsAttack {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let mut extra: Value =
-                    serde_json::from_str(&grep_extract(&text, &self.grep, &self.extract))
+                    serde_json::from_str(&grep_extract(&text, &self.grep, &self.extract, 0))
                         .unwrap_or_else(|_| json!({}));
                 extra["received"] = json!(r.received);
                 extra["closed"] = json!(r.closed);
@@ -1685,7 +1774,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("offsets", "array", "intruder: positions as byte ranges [[start, end], …] into raw, sorted and not overlapping (start = end: an insertion point); instead of marker/markers"),
                 ("attack", "string", "intruder: sniper (default; each position in turn), battering_ram (same payload everywhere), pitchfork (set i at position i, in step), cluster_bomb (every combination)"),
                 ("sets", "array", "intruder: one payload set per position (in --markers or --offsets order): an array, or a generator num:FROM..TO[:STEP[:WIDTH]], date:FROM..TO[:FORMAT][/STEPd], null:N, chars:SET:LEN, list:a,b, file:PATH, url:LIST[:TAG[:ATTACKER[:ALLOWED]]], xss:CATEGORY[:BROWSER[:INTERACTION]]"),
-                ("process", "array", "intruder: payload processing in order: prefix:X, suffix:X, replace:A=>B, encode:url|urlall|base64|base64url|hex|html, hash:md5|sha1|sha256, upper, lower, reverse"),
+                ("process", "array", "intruder: payload processing in order: prefix:X, suffix:X, replace:A=>B, encode:url|urlall|base64|base64url|hex|html, hash:md5|sha1|sha256, upper, lower, reverse, skip:REGEX (drops matching payloads)"),
                 ("grep", "array", "intruder: regexes flagged per row (extra.grep)"),
                 ("extract", "array", "intruder: regexes captured per row (extra.extract, group 1)"),
                 ("script", "string", "intruder: Turbo Intruder Rhai script"),
@@ -1727,7 +1816,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("prelude", "array", "ws_intruder: text frames sent first on each connection"),
                 ("idle_ms", "int", "ws_intruder: stop reading after this much silence (default 1000, at most 30000)"),
                 ("label", "string", "label"),
-            ]),
+                ("set_process", "array", "intruder/ws_intruder: processing rules per payload set, an array of arrays in `sets` order, applied after `process`"),
+                ("retries", "int", "intruder marker jobs: retries per failed request (default 3, max 10)"),
+                ("follow_redirects", "string", "intruder: follow 3xx Location like Burp Redirections: never (default), on_site (same scheme, host and port), in_scope (scope includes the URL), always; the row shows the final response, extra.redirects the hops"),
+                ("max_redirects", "int", "intruder: hops followed per request (default and max 10)"),
+            ])
+            .enum_values("follow_redirects", &["never", "on_site", "in_scope", "always"]),
         |cx: Cx, v| async move {
             let out = start_kind(&cx, v.clone(), None).await?;
             if let Some(id) = out["job"].as_str().and_then(|h| h.rsplit('/').next()).and_then(|n| n.parse().ok()) {

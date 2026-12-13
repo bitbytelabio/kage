@@ -322,6 +322,44 @@ pub(super) fn set_body(msg: &str, body: &str) -> Result<String, String> {
     Ok(format!("{}{body}", &msg[..head.body_start()]))
 }
 
+/// The request that follows `resp`'s redirect (301, 302, 303, 307, 308) from `req`, sent to
+/// `endpoint` (`scheme://host:port`): its absolute URL and text. 301/302/303 turn a non-HEAD
+/// request into a body-less GET; 307/308 keep the method and body. Cookies stay as they are.
+pub(crate) fn redirect(req: &str, resp: &str, endpoint: &str) -> Option<(String, String)> {
+    let resp = final_message(resp);
+    let status: u16 = resp.split(' ').nth(1)?.trim().parse().ok()?;
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = header(resp, "location")?;
+    let first = split_eol(req.split_inclusive('\n').next()?).0;
+    let mut parts = first.splitn(3, ' ');
+    let (method, target) = (parts.next()?, parts.next()?);
+    let base = if target.starts_with("http://") || target.starts_with("https://") {
+        url::Url::parse(target)
+    } else {
+        url::Url::parse(&format!("{endpoint}{target}"))
+    }
+    .ok()?;
+    let mut next = base.join(location.trim()).ok()?;
+    if !matches!(next.scheme(), "http" | "https") || next.host_str().is_none() {
+        return None;
+    }
+    next.set_fragment(None);
+    let target = &next[url::Position::BeforePath..url::Position::AfterQuery];
+    let authority = &next[url::Position::BeforeHost..url::Position::AfterPort];
+    let to_get = matches!(status, 301..=303) && !method.eq_ignore_ascii_case("HEAD");
+    let mut out = set_request_line(req, if to_get { "GET" } else { method }, target).ok()?;
+    out = set_header(&out, "Host", authority).ok()?;
+    if to_get {
+        for name in ["Content-Length", "Content-Type", "Transfer-Encoding"] {
+            out = remove_header(&out, name).ok()?;
+        }
+        out = set_body(&out, "").ok()?;
+    }
+    Some((next.to_string(), out))
+}
+
 pub(super) fn register(engine: &mut Engine) {
     fn thrown(r: Result<String, String>) -> Fallible<String> {
         r.map_err(Into::into)

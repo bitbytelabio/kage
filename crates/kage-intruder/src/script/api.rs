@@ -324,6 +324,11 @@ fn new_engine(shared: &RunShared, opts: &Map) -> Fallible<EngineHandle> {
         return Err(CANCELLED.into());
     }
     let cfg = EngineConfig::from_map(opts, shared.limits.max_concurrent_connections)?;
+    engine_from_cfg(shared, cfg).map(EngineHandle)
+}
+
+/// A new engine of the run (cancelled with it, completed at its end) for `cfg`.
+pub(super) fn engine_from_cfg(shared: &RunShared, cfg: EngineConfig) -> Fallible<Arc<EngineCore>> {
     let resolve = shared.resolve_for(cfg.kind);
     let mut core = EngineCore::new(
         cfg,
@@ -346,7 +351,7 @@ fn new_engine(shared: &RunShared, opts: &Map) -> Fallible<EngineHandle> {
     if core.cfg.auto_start {
         core.start();
     }
-    Ok(EngineHandle(core))
+    Ok(core)
 }
 
 struct QueueOpts {
@@ -919,6 +924,9 @@ fn register_request(engine: &mut Engine) {
         })
         .register_get("line_count", |r: &mut ReqHandle| {
             r.with(ReqRecord::line_count)
+        })
+        .register_get("redirects", |r: &mut ReqHandle| {
+            r.with(|r| r.hops.len() as i64)
         })
         .register_get("response", |r: &mut ReqHandle| {
             r.with(|r| latin1_decode(r.response.as_deref().unwrap_or_default()))

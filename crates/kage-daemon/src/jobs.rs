@@ -550,7 +550,7 @@ pub(crate) fn ranked(db: &StateDb, job: i64) -> Result<Vec<Ranked>, CallError> {
 pub(crate) const ANOMALY_AT: f64 = 1.0;
 
 pub(crate) fn ranked_json(r: &Ranked) -> Value {
-    let mut v = json!({"n": r.n, "words": r.row.words, "status": r.row.status, "len": r.row.length, "wc": r.row.wc, "ms": r.row.ttfb_us / 1000, "anomaly": r.anomaly});
+    let mut v = json!({"n": r.n, "words": r.row.words, "status": r.row.status, "len": r.row.length, "wc": r.row.wc, "lc": r.row.lc, "ms": r.row.ttfb_us / 1000, "anomaly": r.anomaly});
     if !r.row.label.is_empty() {
         v["label"] = json!(r.row.label);
     }

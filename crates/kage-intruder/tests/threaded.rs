@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kage_intruder::{
-    CancellationToken, CheckRequest, Error, Limits, LogSink, OnResponse, OpenFile, Resolve,
-    RunConfig, RunOutcome, RunPersona, run,
+    CancellationToken, CheckRequest, Error, Limits, LogSink, OnResponse, OpenFile, Redirects,
+    Resolve, RunConfig, RunOutcome, RunPersona, run,
 };
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -26,6 +26,10 @@ struct Opts {
     tls: bool,
     /// Answer with `Set-Cookie: s=<path>`.
     set_cookie: bool,
+    /// `/r` answers 302 to `/final`, `/off` 302 to another host.
+    redirects: bool,
+    /// `/away` answers 307 to this URL.
+    away: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -140,10 +144,21 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, opts: Opts, log: Arc<
             } else {
                 String::new()
             };
-            let resp = format!(
-                "HTTP/1.1 {status}\r\n{cookie}Content-Length: {}\r\n\r\n{path}",
-                path.len()
-            );
+            let location = match path.as_str() {
+                "/r" if opts.redirects => Some("/final"),
+                "/off" if opts.redirects => Some("http://elsewhere.invalid/x"),
+                "/away" => opts.away,
+                _ => None,
+            };
+            let resp = match location {
+                Some(to) => {
+                    format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n")
+                }
+                None => format!(
+                    "HTTP/1.1 {status}\r\n{cookie}Content-Length: {}\r\n\r\n{path}",
+                    path.len()
+                ),
+            };
             if s.write_all(resp.as_bytes()).await.is_err() {
                 return;
             }
@@ -1151,4 +1166,96 @@ async fn on_response_sees_every_completion() {
     assert!(seen.iter().all(|(h, _)| h == "127.0.0.1"), "{seen:?}");
     let not_found = seen.iter().filter(|(_, l)| l.contains(" 404")).count();
     assert_eq!(not_found, 5, "{seen:?}");
+}
+
+const ONE: &str = r#"
+fn queue_requests(target, wordlists) {
+    let engine = request_engine(#{endpoint: target.endpoint, concurrent_connections: 1});
+    for w in wordlists.payloads { engine.queue(target.req, w); }
+}
+fn handle_response(req, interesting) { table.add(req); }
+"#;
+
+async fn redirect_run(srv: &Server, path: &str, follow: Option<Redirects>) -> RunOutcome {
+    run_with(
+        ONE,
+        srv.endpoint("http"),
+        RunConfig {
+            redirects: follow,
+            extra_wordlists: vec![("payloads".to_owned(), Arc::from(path))],
+            ..RunConfig::default()
+        },
+    )
+    .await
+    .expect("run")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirects_follow_on_site_only_when_asked() {
+    let srv = serve(Opts {
+        redirects: true,
+        ..Opts::default()
+    })
+    .await;
+    let origin = srv.endpoint("http");
+    let on_site = move || {
+        let origin = origin.clone();
+        Some(Redirects {
+            max: 10,
+            allow: Arc::new(move |u: &str| u.starts_with(&format!("{origin}/"))),
+        })
+    };
+    let out = redirect_run(&srv, "r", on_site()).await;
+    assert_eq!(
+        out.rows.len(),
+        1,
+        "one row per queued request: {:?}",
+        out.rows
+    );
+    let row = &out.rows[0];
+    assert_eq!(row.status, 200, "the row shows the final response");
+    assert!(
+        row.response
+            .as_deref()
+            .unwrap_or_default()
+            .ends_with("/final")
+    );
+    assert_eq!(row.hops.len(), 1);
+    assert_eq!(row.hops[0].status, 302);
+    assert!(
+        row.request.starts_with("GET /final HTTP/1.1\r\n"),
+        "{}",
+        row.request
+    );
+
+    let out = redirect_run(&srv, "r", None).await;
+    assert_eq!(
+        (out.rows[0].status, out.rows[0].hops.len()),
+        (302, 0),
+        "never follows"
+    );
+
+    // To another endpoint: the run waits for the hop on its own engine.
+    let other = serve(Opts::default()).await;
+    let to: &'static str = Box::leak(format!("{}/landed", other.endpoint("http")).into_boxed_str());
+    let srv2 = serve(Opts {
+        away: Some(to),
+        ..Opts::default()
+    })
+    .await;
+    let always = Some(Redirects {
+        max: 10,
+        allow: Arc::new(|_: &str| true),
+    });
+    let out = redirect_run(&srv2, "away", always).await;
+    assert_eq!(out.rows.len(), 1, "{:?}", out.rows);
+    assert_eq!((out.rows[0].status, out.rows[0].hops.len()), (200, 1));
+    assert_eq!(out.rows[0].endpoint, other.endpoint("http"));
+
+    let out = redirect_run(&srv, "off", on_site()).await;
+    assert_eq!(
+        (out.rows[0].status, out.rows[0].hops.len()),
+        (302, 0),
+        "an off-site Location is delivered as is"
+    );
 }

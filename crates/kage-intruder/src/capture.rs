@@ -92,6 +92,7 @@ mod tests {
             endpoint: "https://shop.example:443".to_owned(),
             request: format!("GET {request_target} HTTP/1.1\r\nHost: shop.example\r\n\r\n"),
             response: Some("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()),
+            hops: Vec::new(),
         }
     }
 

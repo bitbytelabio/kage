@@ -6,10 +6,17 @@ use std::time::{Duration, Instant};
 
 use rhai::{Dynamic, Engine};
 
-use super::RunShared;
-use super::api::ReqHandle;
-use crate::engine::{Callback, EngineCore, Event, STATE_COMPLETED, STATE_LIVE, STATE_QUEUED, lock};
+use std::sync::Mutex;
+
+use super::api::{ReqHandle, engine_from_cfg};
+use super::{Redirects, RunShared};
+use crate::engine::{
+    Callback, EngineCore, EngineKind, Event, Job, STATE_COMPLETED, STATE_LIVE, STATE_QUEUED, lock,
+};
 use crate::fingerprint::Fingerprint;
+use crate::record::ReqRecord;
+use kage_wire::bytes::{latin1_decode, wire_bytes};
+use kage_wire::endpoint::{Endpoint, Scheme};
 
 /// Waits up to `wait` for one event and dispatches it; returns whether one arrived.
 pub(super) fn pump(engine: &Engine, shared: &RunShared, wait: Duration) -> bool {
@@ -95,6 +102,31 @@ fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
             if core.is_cancelled() {
                 return;
             }
+            // The first engine of a redirect chain that left it: its held count goes when the
+            // chain ends (or moves to the next hop).
+            let mut hold = {
+                let id = lock(&record).id;
+                lock(&shared.hop_owner).remove(&id)
+            };
+            if !matches!(callback, Callback::Sync(_))
+                && let Some(r) = &shared.redirects
+                && follow(shared, &core, &record, &callback, &mut hold, r)
+            {
+                if let Some(g) = gate {
+                    g.finish_one();
+                }
+                let _ = core
+                    .outstanding
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                core.touch();
+                return;
+            }
+            if let Some(owner) = hold {
+                let _ = owner
+                    .outstanding
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                owner.touch();
+            }
             let interesting = {
                 let mut rec = lock(&record);
                 let interesting = rec.error.is_some()
@@ -141,6 +173,133 @@ fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
             }
         }
     }
+}
+
+/// Queues the request that follows `record`'s redirect, when it has one `r` allows; returns
+/// whether it did. The new request keeps the words, label and callback, and the hops so far.
+fn follow(
+    shared: &RunShared,
+    core: &Arc<EngineCore>,
+    record: &Arc<Mutex<ReqRecord>>,
+    callback: &Callback,
+    hold: &mut Option<Arc<EngineCore>>,
+    r: &Redirects,
+) -> bool {
+    let (url, bytes, mut next) = {
+        let rec = lock(record);
+        if rec.error.is_some() || rec.hops.len() >= r.max as usize {
+            return false;
+        }
+        let Some(resp) = rec.response.as_deref() else {
+            return false;
+        };
+        let Some((url, text)) = super::http::redirect(
+            &latin1_decode(&rec.request),
+            &latin1_decode(resp),
+            &rec.endpoint,
+        ) else {
+            return false;
+        };
+        if !(r.allow)(&url) {
+            return false;
+        }
+        let bytes: Arc<[u8]> = wire_bytes(&text).into();
+        let mut hops = rec.hops.clone();
+        let mut hop = rec.row();
+        hop.hops.clear();
+        hops.push(hop);
+        let next = ReqRecord {
+            id: shared.next_id.fetch_add(1, Ordering::Relaxed),
+            words: rec.words.clone(),
+            label: rec.label.clone(),
+            learn: rec.learn,
+            template: rec.template.clone(),
+            request: Arc::clone(&bytes),
+            hops,
+            ..ReqRecord::default()
+        };
+        (url, bytes, next)
+    };
+    let Ok(ep) = Endpoint::parse(&url) else {
+        return false;
+    };
+    if let Some(check) = &shared.check_request
+        && let Err(e) = check(&ep, &bytes)
+    {
+        shared.log.line(&format!("Not following redirect: {e}"));
+        return false;
+    }
+    let target = if core.cfg.endpoint == ep && core.state() <= STATE_QUEUED {
+        Arc::clone(core)
+    } else {
+        match hop_engine(shared, core, ep) {
+            Ok(c) => c,
+            Err(e) => {
+                shared.log.line(&format!("Not following redirect: {e}"));
+                return false;
+            }
+        }
+    };
+    next.endpoint = target.cfg.endpoint.to_string();
+    let new_id = next.id;
+    let job = Job {
+        record: Arc::new(Mutex::new(next)),
+        head_request: bytes.starts_with(b"HEAD "),
+        bytes,
+        callback: callback.clone(),
+        gate: None,
+        gate_reached: false,
+        pause_before: 0,
+        pause_time_ms: 0,
+        pause_markers: Vec::new(),
+        delay_ms: 0,
+        attempts: 0,
+        kettled: false,
+        slot: None,
+    };
+    target.outstanding.fetch_add(1, Ordering::SeqCst);
+    // The chain's first engine waits for it while it runs on another engine.
+    let held = hold.is_some();
+    let owner = hold.take().unwrap_or_else(|| Arc::clone(core));
+    if Arc::ptr_eq(&owner, &target) {
+        if held {
+            let _ = owner
+                .outstanding
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        }
+    } else {
+        if !held {
+            owner.outstanding.fetch_add(1, Ordering::SeqCst);
+        }
+        lock(&shared.hop_owner).insert(new_id, owner);
+    }
+    target.queue.push_retry(job);
+    target.touch();
+    true
+}
+
+/// The engine redirects to `ep` use: `core`'s settings with that endpoint, made once.
+fn hop_engine(
+    shared: &RunShared,
+    core: &Arc<EngineCore>,
+    ep: Endpoint,
+) -> Result<Arc<EngineCore>, String> {
+    let key = ep.to_string();
+    if let Some(c) = lock(&shared.hop_engines)
+        .get(&key)
+        .filter(|c| c.state() <= STATE_QUEUED)
+    {
+        return Ok(Arc::clone(c));
+    }
+    let mut cfg = core.cfg.clone();
+    if cfg.kind == EngineKind::Http3 && ep.scheme == Scheme::Http {
+        cfg.kind = EngineKind::Threaded;
+    }
+    cfg.endpoint = ep;
+    let c = engine_from_cfg(shared, cfg).map_err(|e| e.to_string())?;
+    c.start();
+    lock(&shared.hop_engines).insert(key, Arc::clone(&c));
+    Ok(c)
 }
 
 /// `engine.complete(timeout)`: waits until every queued request was handled, or cancels the

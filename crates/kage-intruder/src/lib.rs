@@ -51,7 +51,8 @@
 //! A `Request` (`req`) has `id`, `status` (`code`), `length`, `word_count`, `line_count`,
 //! `response`, `response_text`, `response_bytes`, `request`, `request_bytes`, `label` (also
 //! settable), `words`, `time` (`ttfb`), `ttlb`, `arrival` (microseconds), `connection_id`,
-//! `interesting`, `error`, `gate`, `engine`, `template` (as passed to `queue`) and `order`
+//! `interesting`, `error`, `gate`, `engine`, `template` (as passed to `queue`), `redirects`
+//! (the redirects followed to reach it, with `RunConfig::redirects`) and `order`
 //! (rank of its TTFB among its gate's answered requests, 0 = first; 0 when ungated, -1 without
 //! a response).
 //!
@@ -118,7 +119,7 @@ pub use scope::{gated_resolve, gated_resolve_for, gated_resolve_udp};
 pub use script::http::{remove_header, set_header, set_request_line};
 pub use script::insertion::{InsertionPoint, insert_payload, insertion_points};
 pub use script::{
-    CheckRequest, Limits, OnResponse, OpenFile, Resolve, RunConfig, RunOutcome, RunPersona,
-    SendSlot, SendSlots, TableSink, UpstreamFor, check, run,
+    CheckRequest, Limits, OnResponse, OpenFile, Redirects, Resolve, RunConfig, RunOutcome,
+    RunPersona, SendSlot, SendSlots, TableSink, UpstreamFor, check, run,
 };
 pub use tokio_util::sync::CancellationToken;

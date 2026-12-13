@@ -333,10 +333,12 @@ pub(super) enum Rule {
     Upper,
     Lower,
     Reverse,
+    /// Drops payloads the regex matches.
+    Skip(regex::Regex),
 }
 
 /// Parses `prefix:X`, `suffix:X`, `replace:FROM=>TO`, `encode:url|urlall|base64|base64url|hex|html`,
-/// `hash:md5|sha1|sha256`, `upper`, `lower`, `reverse`.
+/// `hash:md5|sha1|sha256`, `upper`, `lower`, `reverse`, `skip:REGEX` (drops matching payloads).
 pub(super) fn rules(specs: &[String]) -> Result<Vec<Rule>, CallError> {
     specs
         .iter()
@@ -354,9 +356,12 @@ pub(super) fn rules(specs: &[String]) -> Result<Vec<Rule>, CallError> {
                 "upper" => Rule::Upper,
                 "lower" => Rule::Lower,
                 "reverse" => Rule::Reverse,
+                "skip" => Rule::Skip(
+                    regex::Regex::new(v).map_err(|e| CallError::usage(format!("skip:{v}: {e}")))?,
+                ),
                 _ => {
                     return Err(CallError::usage(format!(
-                        "unknown processing rule {s:?}: prefix:X, suffix:X, replace:FROM=>TO, encode:url|urlall|base64|base64url|hex|html, hash:md5|sha1|sha256, upper, lower, reverse"
+                        "unknown processing rule {s:?}: prefix:X, suffix:X, replace:FROM=>TO, encode:url|urlall|base64|base64url|hex|html, hash:md5|sha1|sha256, upper, lower, reverse, skip:REGEX"
                     )));
                 }
             })
@@ -364,10 +369,10 @@ pub(super) fn rules(specs: &[String]) -> Result<Vec<Rule>, CallError> {
         .collect()
 }
 
-/// `p` through the processing `rules`; refused when a step would make it longer than
-/// [`MAX_PAYLOAD`] (each step at most multiplies a bounded input by a constant, except
-/// `replace`, checked before it runs).
-pub(super) fn process(p: &str, rules: &[Rule]) -> Result<String, CallError> {
+/// `p` through the processing `rules`, `None` when a `skip` rule drops it; refused when a
+/// step would make it longer than [`MAX_PAYLOAD`] (each step at most multiplies a bounded
+/// input by a constant, except `replace`, checked before it runs).
+pub(super) fn process(p: &str, rules: &[Rule]) -> Result<Option<String>, CallError> {
     let too_long = || {
         CallError::usage(format!(
             "processing makes a payload longer than {MAX_PAYLOAD} bytes"
@@ -424,12 +429,29 @@ pub(super) fn process(p: &str, rules: &[Rule]) -> Result<String, CallError> {
             Rule::Upper => s.to_uppercase(),
             Rule::Lower => s.to_lowercase(),
             Rule::Reverse => s.chars().rev().collect(),
+            Rule::Skip(r) if r.is_match(&s) => return Ok(None),
+            Rule::Skip(_) => s,
         };
     }
     if s.len() > MAX_PAYLOAD {
         return Err(too_long());
     }
-    Ok(s)
+    Ok(Some(s))
+}
+
+/// `set` through `rules`, without the payloads a `skip` rule dropped.
+pub(super) fn process_set(set: &mut Vec<String>, rules: &[Rule]) -> Result<(), CallError> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let mut out = Vec::with_capacity(set.len());
+    for p in set.iter() {
+        if let Some(p) = process(p, rules)? {
+            out.push(p);
+        }
+    }
+    *set = out;
+    Ok(())
 }
 
 /// The payload tuples (one value per position) of an attack, at most `max`.
@@ -597,16 +619,24 @@ mod tests {
     #[test]
     fn processing_chain() {
         let r = rules(&["prefix:a=".into(), "encode:url".into(), "suffix:!".into()]).unwrap();
-        assert_eq!(process("b c&", &r).unwrap(), "a%3Db%20c%26!");
+        assert_eq!(
+            process("b c&", &r).unwrap().as_deref(),
+            Some("a%3Db%20c%26!")
+        );
         let r = rules(&["encode:url".into()]).unwrap();
-        assert_eq!(process("x y+", &r).unwrap(), "x%20y%2B");
+        assert_eq!(process("x y+", &r).unwrap().as_deref(), Some("x%20y%2B"));
+        let r = rules(&["skip:^a".into(), "upper".into()]).unwrap();
+        let mut set = vec!["a1".to_owned(), "b1".to_owned()];
+        process_set(&mut set, &r).unwrap();
+        assert_eq!(set, ["B1"], "skip drops a1 before upper runs");
+        assert_eq!(rules(&["skip:(".into()]).unwrap_err().code, "usage");
         let r = rules(&["hash:md5".into()]).unwrap();
         assert_eq!(
-            process("admin", &r).unwrap(),
-            "21232f297a57a5a743894a0e4a801fc3"
+            process("admin", &r).unwrap().as_deref(),
+            Some("21232f297a57a5a743894a0e4a801fc3")
         );
         let r = rules(&["encode:base64".into(), "reverse".into()]).unwrap();
-        assert_eq!(process("hi", &r).unwrap(), "=kGa");
+        assert_eq!(process("hi", &r).unwrap().as_deref(), Some("=kGa"));
         assert!(rules(&["encode:rot13".into()]).is_err());
     }
 

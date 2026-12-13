@@ -1810,3 +1810,110 @@ fn environments_fill_sends_and_hosted_files_feed_intruder() {
     let bad = p.kage("e", &["file", "put", "../x", "y"]);
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn intruder_set_processing_and_redirects() {
+    let p = Project::new("intruder-opts");
+    let app = Target::start_full(|r| {
+        if r.line.starts_with("GET /d/") {
+            (200, "text/plain", Vec::new(), "landed\nhere".to_owned())
+        } else if r.line.starts_with("GET /d") {
+            let to = vec![("Location".to_owned(), "/d/".to_owned())];
+            (301, "text/plain", to, String::new())
+        } else {
+            (200, "text/plain", Vec::new(), r.line.clone())
+        }
+    });
+    let tag = p.json("i", &["session", "info"])["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let proxy = p.proxy();
+    fetch(&proxy, &tag, &app.url("/q?a=AAA&b=BBB"));
+    fetch(&proxy, &tag, &app.url("/d?x=111"));
+    let id_of = |needle: &str| {
+        eventually(10, || {
+            lines(&p.ok("i", &["ls"]))
+                .into_iter()
+                .find(|r| r["url"].as_str().is_some_and(|u| u.contains(needle)))
+                .and_then(|r| r["id"].as_str().map(str::to_owned))
+        })
+    };
+    let (q, d) = (id_of("/q?"), id_of("/d?"));
+    let wait = |job: &Value| -> Vec<Value> {
+        let jid = job["job"].as_str().unwrap().to_owned();
+        let done: Value = eventually(60, || {
+            let v = p.json("i", &["job", "wait", &jid, "--timeout", "30"]);
+            (v["state"] != "running").then_some(v)
+        });
+        assert_eq!(done["state"], "done", "{done}");
+        rows(&p.ok("i", &["job", "rows", &jid, "--limit", "20"]))
+    };
+    let start = |extra: &[&str]| {
+        let mut args = vec![
+            "job",
+            "start",
+            "intruder",
+            "--from",
+            &q,
+            "--markers",
+            r#"["AAA","BBB"]"#,
+            "--attack",
+            "pitchfork",
+            "--sets",
+            r#"["list:a1,b1",["c","d"]]"#,
+        ];
+        args.extend_from_slice(extra);
+        p.kage("i", &args)
+    };
+    let out = start(&[
+        "--process",
+        "skip:^a",
+        "--set-process",
+        r#"[["upper"],["prefix:x"]]"#,
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let job: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        job["planned"], 1,
+        "a1 skipped: one pitchfork pair left: {job}"
+    );
+    let got = wait(&job);
+    assert_eq!(got[0]["words"], "B1/xc", "{got:?}");
+    assert!(
+        got[0]["lc"].as_i64().is_some_and(|n| n > 0),
+        "rows carry lc: {got:?}"
+    );
+    let bad = start(&["--set-process", r#"[["upper"],["lower"],["reverse"]]"#]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("set_process has 3 lists for 2 sets"));
+
+    let follow = |mode: &str| {
+        let job = p.json(
+            "i",
+            &[
+                "job",
+                "start",
+                "intruder",
+                "--from",
+                &d,
+                "--markers",
+                r#"["111"]"#,
+                "--sets",
+                r#"[["222"]]"#,
+                "--follow-redirects",
+                mode,
+            ],
+        );
+        wait(&job)
+    };
+    let got = follow("on_site");
+    assert_eq!(got[0]["status"], 200, "{got:?}");
+    assert_eq!(got[0]["extra"]["redirects"], 1, "{got:?}");
+    let got = follow("never");
+    assert_eq!(got[0]["status"], 301, "{got:?}");
+}

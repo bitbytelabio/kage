@@ -5,6 +5,7 @@ mod dispatch;
 pub(crate) mod http;
 pub(crate) mod insertion;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -78,6 +79,14 @@ pub trait RunPersona: Send + Sync {
     fn refresh(&self) -> Result<(), String>;
 }
 
+/// Following 3xx answers like Burp's Redirections: at most `max` hops per request, to URLs
+/// `allow` accepts. A followed request's row shows the final response; its hops are kept.
+#[derive(Clone)]
+pub struct Redirects {
+    pub max: u32,
+    pub allow: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+}
+
 #[derive(Default)]
 pub struct RunConfig {
     /// Rhai source defining `queue_requests(target, wordlists)` and `handle_response(req, interesting)`.
@@ -128,6 +137,8 @@ pub struct RunConfig {
     /// them. A name must match `[a-z][a-z0-9_]*` and differ from every bundled wordlist and from
     /// `observed_words`, `clipboard`, `bruteforce`; otherwise `run` fails with `Error::Wordlist`.
     pub extra_wordlists: Vec<(String, Arc<str>)>,
+    /// `None` delivers 3xx answers as they are.
+    pub redirects: Option<Redirects>,
 }
 
 /// Getters on `wordlists` other than the bundled lists.
@@ -215,6 +226,12 @@ pub(crate) struct RunShared {
     /// Milliseconds the script thread spent blocked in request checks (a paused job holds it
     /// there): not active time of `complete` or `sleep`.
     pub(crate) blocked_ms: AtomicU64,
+    pub(crate) redirects: Option<Redirects>,
+    /// Engines made for redirects to another endpoint, by `scheme://host:port`.
+    pub(crate) hop_engines: Mutex<HashMap<String, Arc<EngineCore>>>,
+    /// A redirect chain that left its first engine keeps one count of that engine's
+    /// `outstanding` (so `complete()` waits for it), by the id of the chain's newest request.
+    pub(crate) hop_owner: Mutex<HashMap<u64, Arc<EngineCore>>>,
 }
 
 impl RunShared {
@@ -330,6 +347,9 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         open_lines: Arc::default(),
         state_bytes: Arc::default(),
         blocked_ms: AtomicU64::new(0),
+        redirects: config.redirects,
+        hop_engines: Mutex::default(),
+        hop_owner: Mutex::default(),
     });
     let target = TargetHandle {
         req: latin1_decode(&request).into(),
