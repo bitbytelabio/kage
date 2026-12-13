@@ -1,16 +1,16 @@
 //! The browser side of a crawl: one page in a fresh context of the profile whose requests are
-//! intercepted (scope, budget, pool, pace and the persona's headers applied before they leave),
-//! and the state model of the SPA crawl (`spa`): a page state is its path plus its visible
-//! interactive elements; actions are clicks and form submissions.
+//! intercepted (scope, budget, pool, pace and the persona's headers applied before they leave).
+//! It reads and acts on the SPA crawl's page states ([`kage_browser::spa`]) and traces DOM
+//! sinks ([`kage_browser::dom_trace`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use kage_browser::{CdpEvent, Running};
+use kage_browser::spa::{self, ActionRef, PageState};
+use kage_browser::{CdpEvent, Running, dom_trace as trace};
 use kage_script::CallError;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use url::Url;
@@ -34,128 +34,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Whether the crawl follows a URL (its scope).
 pub(super) type Allowed = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
-
-/// One action of a page state: a click on `sel`, or filling and submitting form `sel`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct ActionRef {
-    pub sel: String,
-    pub text: String,
-    /// `click` or `form`.
-    pub kind: String,
-    /// A form's method (lowercase); empty for clicks.
-    #[serde(default)]
-    pub method: String,
-}
-
-/// What a page shows: the state key, its links and its actions.
-#[derive(Debug, Default)]
-pub(super) struct PageState {
-    pub url: String,
-    pub key: String,
-    pub links: Vec<Url>,
-    pub actions: Vec<ActionRef>,
-}
-
-/// SPA crawl work.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum Work {
-    Page {
-        url: String,
-        depth: usize,
-    },
-    /// Loads `state_url`, replays `replay`, then takes `action`.
-    Action {
-        state_url: String,
-        replay: Vec<ActionRef>,
-        action: ActionRef,
-        depth: usize,
-    },
-}
-
-/// The SPA frontier, saved in the crawl cursor.
-#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(super) struct SpaFrontier {
-    pub work: Vec<Work>,
-    /// State keys already expanded.
-    pub states: Vec<String>,
-    /// `state key + selector` of queued actions.
-    #[serde(default)]
-    pub queued: Vec<String>,
-}
-
-/// Reads the page state: links (like the static collector), visible enabled interactive
-/// elements with unique selectors, and forms.
-const STATE_JS: &str = r#"(() => {
-  const q = (v) => '"' + String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
-  const unique = (s) => { try { return document.querySelectorAll(s).length === 1; } catch (e) { return false; } };
-  const volatile = /\d{3,}|[0-9a-f]{8,}/i;
-  const sel = (el) => {
-    const tag = el.tagName.toLowerCase();
-    if (el.id && !volatile.test(el.id) && unique('#' + CSS.escape(el.id))) return '#' + CSS.escape(el.id);
-    const name = el.getAttribute('name');
-    if (name && unique(tag + '[name=' + q(name) + ']')) return tag + '[name=' + q(name) + ']';
-    for (const a of ['data-testid', 'data-test', 'data-qa', 'aria-label']) {
-      const v = el.getAttribute(a);
-      if (v && unique('[' + a + '=' + q(v) + ']')) return '[' + a + '=' + q(v) + ']';
-    }
-    const parts = [];
-    let cur = el;
-    while (cur && cur.nodeType === 1 && parts.length < 8) {
-      if (cur === document.body) { parts.unshift('body'); break; }
-      if (cur !== el && cur.id && !volatile.test(cur.id) && unique('#' + CSS.escape(cur.id))) { parts.unshift('#' + CSS.escape(cur.id)); break; }
-      let n = 1, sib = cur;
-      while ((sib = sib.previousElementSibling)) if (sib.tagName === cur.tagName) n++;
-      parts.unshift(cur.tagName.toLowerCase() + ':nth-of-type(' + n + ')');
-      cur = cur.parentElement;
-    }
-    return parts.join(' > ');
-  };
-  const visible = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !el.disabled; };
-  const text = (el) => (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 40);
-  const links = new Set();
-  for (const a of document.querySelectorAll('a[href], area[href], iframe[src], frame[src]')) {
-    try { const u = new URL(a.href || a.src, location.href); if (u.protocol.startsWith('http')) { u.hash = ''; links.add(u.href); } } catch (e) {}
-  }
-  const sig = [];
-  const actions = [];
-  const seen = new Set();
-  for (const el of document.querySelectorAll('button, [role=button], a, input[type=submit], input[type=button], [onclick], summary')) {
-    if (!visible(el) || el.closest('form') && (el.type === 'submit' || el.tagName === 'BUTTON' && (el.type || 'submit') === 'submit')) continue;
-    const href = el.tagName === 'A' ? (el.getAttribute('href') || '') : '';
-    sig.push([el.tagName.toLowerCase(), el.getAttribute('role') || '', text(el), href].join('|'));
-    // Links that navigate are links; anchors without one (or to a fragment) act.
-    if (el.tagName === 'A' && href && !href.startsWith('#') && !href.startsWith('javascript:')) continue;
-    const s = sel(el);
-    if (seen.has(s)) continue;
-    seen.add(s);
-    actions.push({sel: s, text: text(el), kind: 'click', method: ''});
-  }
-  for (const f of document.querySelectorAll('form')) {
-    if (!visible(f)) continue;
-    const submit = f.querySelector('[type=submit], button:not([type]), button[type=submit]');
-    const method = (f.getAttribute('method') || 'get').toLowerCase();
-    sig.push(['form', method, f.getAttribute('action') || '', Array.from(f.elements).map((e) => e.name).join(',')].join('|'));
-    actions.push({sel: sel(f), text: submit ? text(submit) : (f.getAttribute('action') || 'form'), kind: 'form', method});
-  }
-  sig.sort();
-  return {url: location.href, sig: location.pathname + '\n' + sig.join('\n'), links: Array.from(links), actions};
-})()"#;
-
-/// Fills a form's fields by type and submits it.
-const SUBMIT_JS: &str = r#"(f) => {
-  for (const el of f.elements) {
-    const t = (el.type || '').toLowerCase();
-    if (!el.name || ['submit', 'button', 'image', 'reset', 'file', 'hidden'].includes(t) || el.disabled) continue;
-    const set = (v) => { const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value'); if (d && d.set) d.set.call(el, v); else el.value = v; el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); };
-    if (t === 'checkbox' || t === 'radio') { if (!el.checked) el.click(); continue; }
-    if (el.tagName === 'SELECT') { const o = Array.from(el.options).find((o) => o.value); if (o) set(o.value); continue; }
-    if (el.value) continue;
-    set({email: 'kage@example.com', password: 'Kage-Test-1!', number: '1', tel: '5555555555', url: 'https://example.com', date: '2024-01-01'}[t] || 'test');
-  }
-  const s = f.querySelector('[type=submit], button:not([type]), button[type=submit]');
-  if (s) s.click(); else if (f.requestSubmit) f.requestSubmit(); else f.submit();
-}"#;
 
 #[derive(Default)]
 struct Shared {
@@ -331,37 +209,16 @@ impl CrawlPage {
     pub(super) async fn snapshot(&self) -> Result<PageState, String> {
         let v = self
             .ctx
-            .eval(&self.run, STATE_JS)
+            .eval(&self.run, spa::STATE_JS)
             .await
             .map_err(|e| e.message)?;
-        let sig = v["sig"].as_str().unwrap_or_default();
-        let key = hex::encode(Sha256::digest(sig.as_bytes()))[..16].to_owned();
-        Ok(PageState {
-            url: v["url"].as_str().unwrap_or_default().to_owned(),
-            key,
-            links: v["links"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s.as_str().and_then(|s| Url::parse(s).ok()))
-                .collect(),
-            actions: serde_json::from_value(v["actions"].clone()).unwrap_or_default(),
-        })
+        Ok(spa::page_state(&v))
     }
 
     /// Takes `a` (a click, or a filled form's submission), then settles.
     pub(super) async fn act(&self, a: &ActionRef) -> Result<(), String> {
         lock(&self.shared).main_status = None;
-        let sel = serde_json::to_string(&a.sel).unwrap_or_default();
-        let body = if a.kind == "form" {
-            format!("({SUBMIT_JS})(el)")
-        } else {
-            "el.scrollIntoView({block: 'center'}); el.click()".to_owned()
-        };
-        let expr = format!(
-            "(() => {{ const el = document.querySelector({sel}); if (!el) return false; {body}; return true; }})()"
-        );
-        match self.ctx.eval(&self.run, &expr).await {
+        match self.ctx.eval(&self.run, &spa::act_expr(a)).await {
             Ok(Value::Bool(true)) => {}
             Ok(_) => return Err(format!("{} is gone", a.sel)),
             Err(e) => return Err(e.message),
@@ -1011,40 +868,10 @@ async fn release_stuck(cx: Cx, run: Arc<Running>, top: String, sessions: Vec<Str
 const TRACE_DEADLINE: Duration = Duration::from_secs(45);
 /// Time timers get after the load before the hooks are read.
 const TRACE_LINGER: Duration = Duration::from_millis(1500);
-/// Sink hits a trace keeps.
-const MAX_HITS: usize = 200;
-/// Characters of a sink argument a hit keeps.
-const MAX_HIT_ARG: usize = 300;
 /// Main-frame navigations a page records between loads.
 const MAX_NAVIGATIONS: usize = 200;
 /// Characters of a recorded navigation URL.
 const MAX_NAVIGATION_URL: usize = 2048;
-
-/// Hooks DOM sinks before any page script runs; `__KG_TOK__` is the canary (a JSON string).
-/// Hits go to `window["__kg_trace_" + TOK]`: `{sink, arg (≤ 300 chars), tainted}`.
-const TRACE_INIT_JS: &str = r#"(() => { const TOK = __KG_TOK__, KEY = '__kg_trace_' + TOK; if (window[KEY]) return;
- const hits = []; Object.defineProperty(window, KEY, {value: hits});
- const rec = (sink, v) => { try { const a = String(v); if (hits.length < 200) hits.push({sink, arg: a.slice(0, 300), tainted: a.includes(TOK)}); } catch (e) {} };
- const setter = (P, prop, sink) => { const d = Object.getOwnPropertyDescriptor(P, prop); if (d && d.set) Object.defineProperty(P, prop, {...d, set(v) { rec(sink, v); return d.set.call(this, v); }}); };
- setter(Element.prototype, 'innerHTML', 'innerHTML'); setter(ShadowRoot.prototype, 'innerHTML', 'innerHTML');
- setter(Element.prototype, 'outerHTML', 'outerHTML'); setter(HTMLIFrameElement.prototype, 'srcdoc', 'srcdoc');
- setter(HTMLScriptElement.prototype, 'src', 'script.src');
- const wrap = (o, n, sink, pick = (a) => a[0]) => { const f = o[n]; if (typeof f === 'function') o[n] = function (...a) { rec(sink, pick(a)); return f.apply(this, a); }; };
- wrap(Element.prototype, 'insertAdjacentHTML', 'insertAdjacentHTML', (a) => a[1]);
- wrap(Document.prototype, 'write', 'document.write', (a) => a.join('')); wrap(Document.prototype, 'writeln', 'document.write', (a) => a.join(''));
- wrap(window, 'eval', 'eval'); wrap(window, 'open', 'window.open');
- for (const n of ['setTimeout', 'setInterval']) { const f = window[n]; window[n] = function (h, ...r) { if (typeof h === 'string') rec(n, h); return f.call(this, h, ...r); }; }
- window.Function = new Proxy(Function, {apply(t, s, a) { rec('Function', a.join(',')); return Reflect.apply(t, s, a); }, construct(t, a, nt) { rec('Function', a.join(',')); return Reflect.construct(t, a, nt); }});
- const jq = (j) => { if (j && j.fn && !j.fn.__kg) { j.fn.__kg = 1; const h = j.fn.html; j.fn.html = function (v) { if (arguments.length && typeof v === 'string') rec('jQuery.html', v); return h.apply(this, arguments); }; wrap(j, 'globalEval', 'jQuery.globalEval'); } return j; };
- for (const n of ['jQuery', '$']) { let cur; Object.defineProperty(window, n, {configurable: true, get() { return cur; }, set(v) { cur = jq(v); }}); }
-})()"#;
-
-/// Delivers canary messages (HTML and a redirect URL, as text, JSON and an object) from a
-/// foreign origin; `__KG_TOK__` is the canary (a JSON string).
-const TRACE_PM_JS: &str = r#"(() => { const T = __KG_TOK__, html = '<img src=x data-c=' + T + '>', url = 'https://kage-redirect.example/' + T;
- const o = {html, url, message: html, data: html, content: html, href: url, redirect: url, location: url};
- for (const data of [html, url, JSON.stringify(o), o]) { try { window.dispatchEvent(new MessageEvent('message', {data, origin: 'https://kage-attacker.example', source: null})); } catch (e) {} }
- return true; })()"#;
 
 /// The browser profile `browser.trace` loads pages in: the call's own, else the scan job's
 /// (`--browser`).
@@ -1061,7 +888,7 @@ pub(super) fn trace_profile(opt: Option<String>, job: Option<&str>) -> Result<St
 
 /// Refuses a canary that is not 4-64 ASCII letters or digits (it is written into scripts).
 pub(super) fn valid_trace_token(tok: &str) -> Result<(), CallError> {
-    if (4..=64).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if trace::valid_token(tok) {
         Ok(())
     } else {
         Err(CallError::usage("tok must be 4-64 letters or digits"))
@@ -1104,8 +931,7 @@ async fn trace_page(
     tok: &str,
     post_message: bool,
 ) -> Result<Value, CallError> {
-    let tok_js = serde_json::to_string(tok).map_err(|e| CallError::runtime(e.to_string()))?;
-    page.add_init_script(&TRACE_INIT_JS.replace("__KG_TOK__", &tok_js))
+    page.add_init_script(&trace::init_script(tok))
         .await
         .map_err(CallError::runtime)?;
     let load = page.load(url).await;
@@ -1118,37 +944,19 @@ async fn trace_page(
     // A refused navigation away from the target (the load "failed") is the finding itself.
     tokio::time::sleep(TRACE_LINGER).await;
     if post_message {
-        let _ = page.eval(&TRACE_PM_JS.replace("__KG_TOK__", &tok_js)).await;
+        let _ = page.eval(&trace::pm_script(tok)).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         page.settle().await;
     }
-    let key = serde_json::to_string(&format!("__kg_trace_{tok}"))
-        .map_err(|e| CallError::runtime(e.to_string()))?;
-    // The page can reach its hits too: only `{sink, arg}` is kept, cut and judged here.
     let raw: Vec<Value> = page
-        .eval(&format!("JSON.stringify(window[{key}] || [])"))
+        .eval(&trace::hits_script(tok))
         .await
         .ok()
         .and_then(|v| v.as_str().and_then(|s| serde_json::from_str(s).ok()))
         .unwrap_or_default();
-    let mut hits: Vec<Value> = raw
-        .iter()
-        .take(MAX_HITS)
-        .filter_map(|h| {
-            let sink = clip(h["sink"].as_str()?, 32);
-            let arg = clip(h["arg"].as_str()?, MAX_HIT_ARG);
-            let tainted = arg.contains(tok);
-            Some(json!({"sink": sink, "arg": arg, "tainted": tainted}))
-        })
-        .collect();
     let mut navs = navs;
     navs.extend(page.take_navigations());
-    for u in navs.iter().skip(1) {
-        hits.push(
-            json!({"sink": "navigate", "arg": clip(u, MAX_HIT_ARG), "tainted": u.contains(tok)}),
-        );
-    }
-    hits.truncate(MAX_HITS);
+    let hits = trace::hits(&raw, &navs, tok);
     let final_url = page
         .eval("location.href")
         .await
@@ -1171,15 +979,6 @@ mod tests {
         assert_eq!(trace_profile(None, Some("job")).expect("job"), "job");
         let e = trace_profile(None, None).expect_err("none");
         assert_eq!((e.code.as_str(), e.exit), ("browser_unconfigured", 2));
-    }
-
-    #[test]
-    fn trace_token_must_be_alnum_4_to_64() {
-        assert!(valid_trace_token("kg12ab34").is_ok());
-        assert!(valid_trace_token(&"a".repeat(64)).is_ok());
-        for bad in ["abc", "kg-12", "kg'1", &"a".repeat(65)] {
-            assert!(valid_trace_token(bad).is_err(), "{bad}");
-        }
     }
 
     #[test]

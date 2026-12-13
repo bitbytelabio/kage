@@ -36,7 +36,7 @@ fn change(d: &Daemon, layer: Layer, key: &str, edit: Edit) -> Result<(), CallErr
         super::net::apply_net(d, &next.net, Some(&prev.net))?;
     }
     if key.starts_with("scan.") {
-        super::issues::ScanPolicy::build(&next.scan)?;
+        kage_scan::policy::ScanPolicy::build(&next.scan.policy).map_err(CallError::usage)?;
     }
     d.config.commit(layer, key, &edit)?;
     if key.starts_with("scan.") {

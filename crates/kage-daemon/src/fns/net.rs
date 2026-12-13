@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use kage_proxy::{
     ClientCertRule, Pkcs11Spec, UpstreamRoute, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
-    load_pkcs11_key,
+    load_pkcs11_key, p12_to_pem,
 };
 use kage_scope::{ScopeFile, ScopeRules};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
@@ -401,31 +401,6 @@ fn allowed_module(allowed: &[PathBuf], module: &str) -> Result<PathBuf, CallErro
     Ok(canon)
 }
 
-/// The PEM chain (leaf first) and PKCS#8 key of a PKCS#12 file.
-fn p12_to_pem(bytes: &[u8], password: &str) -> Result<Vec<u8>, CallError> {
-    use p12_keystore::{KeyStore, Pkcs12ImportPolicy};
-    let ks = KeyStore::from_pkcs12(bytes, password, Pkcs12ImportPolicy::Strict).map_err(|e| {
-        CallError::usage(format!("PKCS#12 file: {e}")).with_hint(
-            "a wrong password, or a legacy RC2-40 file: re-export with: openssl pkcs12 -export -keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256",
-        )
-    })?;
-    let (_, chain) = ks.private_key_chain().ok_or_else(|| {
-        CallError::usage("no private key with its certificate in the PKCS#12 file")
-    })?;
-    if chain.certs().is_empty() {
-        return Err(CallError::usage(
-            "no private key with its certificate in the PKCS#12 file",
-        ));
-    }
-    let mut blocks: Vec<pem::Pem> = chain
-        .certs()
-        .iter()
-        .map(|c| pem::Pem::new("CERTIFICATE", c.as_der().to_vec()))
-        .collect();
-    blocks.push(pem::Pem::new("PRIVATE KEY", chain.key().as_der().to_vec()));
-    Ok(pem::encode_many(&blocks).into_bytes())
-}
-
 type PendingPem = (String, Vec<u8>);
 
 /// The rule `net.cert_add` stores plus any converted PKCS#12 PEM bytes waiting to be written
@@ -499,7 +474,15 @@ fn client_cert(
     }
     let bytes = read_confined(&cx.d, &cert, "PKCS#12 file")?;
     let password = expand_secret(&cx.d, &password.unwrap_or_default())?;
-    let pem = p12_to_pem(&bytes, &password)?;
+    let pem = p12_to_pem(&bytes, &password).map_err(|e| {
+        let msg = match e {
+            kage_engine::ProxyError::Tls(m) => m,
+            e => e.to_string(),
+        };
+        CallError::usage(msg).with_hint(
+            "a wrong password, or a legacy RC2-40 file: re-export with: openssl pkcs12 -export -keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256",
+        )
+    })?;
     let digest = {
         use sha2::Digest as _;
         hex::encode(sha2::Sha256::digest(&bytes))
@@ -925,7 +908,7 @@ mod tests {
         assert!(!super::valid_local_tag(&"a".repeat(65)));
     }
     use super::{
-        allowed_module, fatal_ca, fatal_cert, host_matcher, imported, p12_to_pem, pkcs11_allowlist,
+        allowed_module, fatal_ca, fatal_cert, host_matcher, imported, pkcs11_allowlist,
         secret_label,
     };
     use crate::config::{ClientCertConfig, NetConfig};
@@ -992,27 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn p12_imports_to_pem_and_matches() {
-        use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
-        let ck = rcgen::generate_simple_self_signed(vec!["mtls.test".to_owned()]).expect("cert");
-        let chain = PrivateKeyChain::new(
-            "k1",
-            PrivateKey::from_der(&ck.signing_key.serialize_der()).expect("PKCS#8"),
-            [Certificate::from_der(ck.cert.der()).expect("DER")],
-        );
-        let mut ks = KeyStore::new();
-        ks.add_entry("client", KeyStoreEntry::PrivateKeyChain(chain));
-        let p12 = ks.writer("pw").write().expect("PKCS#12");
-        let pem = p12_to_pem(&p12, "pw").expect("import");
-        let text = String::from_utf8_lossy(&pem);
-        assert!(
-            text.starts_with("-----BEGIN CERTIFICATE-----"),
-            "leaf first: {text}"
-        );
-        assert!(text.contains("-----BEGIN PRIVATE KEY-----"));
-        kage_proxy::load_client_cert(&pem, None).expect("the PEM loads and its key matches");
-        let wrong = p12_to_pem(&p12, "nope").expect_err("a wrong password");
-        assert_eq!(wrong.code, "usage", "{}", wrong.message);
+    fn pin_placeholders_name_their_secret() {
         assert_eq!(secret_label("{{secret:pin}}"), Some("pin"));
         assert_eq!(secret_label("1234"), None);
     }

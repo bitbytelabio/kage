@@ -92,14 +92,16 @@ pub fn types_of(phase: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-fn is_header(kind: &str) -> bool {
+/// Whether action type `kind` edits a header (has a header name).
+pub fn is_header(kind: &str) -> bool {
     matches!(
         kind,
         "replace_header" | "add_header" | "set_header" | "delete_header"
     )
 }
 
-fn is_replace(kind: &str) -> bool {
+/// Whether action type `kind` is a `replace_*` (has a pattern).
+pub fn is_replace(kind: &str) -> bool {
     kind.starts_with("replace_")
 }
 

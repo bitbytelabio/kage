@@ -5,13 +5,14 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 use kage_proxy::{IssueQuery, IssueRow, NewIssue, severity_rank};
+use kage_scan::policy::{AlertFilter, PolicyConfig, ScanPolicy};
 use kage_scan::{ScanInput, Scanner};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{Handle, Kind, fence};
 use serde_json::{Value, json};
 
 use super::blocking;
-use crate::config::{AlertFilter, ScanConfig};
+use crate::config::ScanConfig;
 use crate::daemon::{Cx, Daemon};
 use crate::util::proxy_err;
 
@@ -62,74 +63,16 @@ pub(crate) fn announce(d: &Daemon, id: i64) {
     );
 }
 
-/// The compiled `[scan]` policy every finding passes through before it is filed.
-#[derive(Debug, Default)]
-pub(crate) struct ScanPolicy {
-    disabled: HashSet<String>,
-    /// (rule or `*`, URL regex, action) in order.
-    filters: Vec<(String, Option<regex::Regex>, String)>,
-}
-
-/// Actions an alert filter takes.
-const FILTER_ACTIONS: &[&str] = &["drop", "info", "low", "medium", "high", "critical"];
-
-impl ScanPolicy {
-    pub(crate) fn build(c: &ScanConfig) -> Result<Self, CallError> {
-        let mut filters = Vec::with_capacity(c.filters.len());
-        for (i, f) in c.filters.iter().enumerate() {
-            if !FILTER_ACTIONS.contains(&f.action.as_str()) {
-                return Err(CallError::usage(format!(
-                    "scan filter {i}: action must be one of {FILTER_ACTIONS:?}"
-                )));
-            }
-            let re = if f.url.is_empty() {
-                None
-            } else {
-                Some(
-                    regex::RegexBuilder::new(&f.url)
-                        .size_limit(1 << 20)
-                        .build()
-                        .map_err(|e| CallError::usage(format!("scan filter {i}: url: {e}")))?,
-                )
-            };
-            let rule = if f.rule.is_empty() {
-                "*".to_owned()
-            } else {
-                f.rule.clone()
-            };
-            filters.push((rule, re, f.action.clone()));
-        }
-        Ok(Self {
-            disabled: c.disabled.iter().cloned().collect(),
-            filters,
-        })
-    }
-
-    /// The finding as it is filed, or `None` when the policy drops it. A rule id matches the
-    /// finding's rule or the active `check` that filed it. `bypass_disabled` files even a
-    /// disabled rule's finding (an agent filed it on purpose).
-    fn apply(
-        &self,
-        mut ni: NewIssue,
-        check: Option<&str>,
-        bypass_disabled: bool,
-    ) -> Option<NewIssue> {
-        let names = |r: &str| r == ni.rule || check == Some(r);
-        if !bypass_disabled && self.disabled.iter().any(|r| names(r)) {
-            return None;
-        }
-        let hit = self.filters.iter().find(|(rule, re, _)| {
-            (rule == "*" || names(rule)) && re.as_ref().is_none_or(|re| re.is_match(&ni.url))
-        });
-        match hit {
-            Some((_, _, action)) if action == "drop" => None,
-            Some((_, _, action)) => {
-                ni.severity.clone_from(action);
-                Some(ni)
-            }
-            None => Some(ni),
-        }
-    }
+/// Finding `ni` as `policy` files it (with the severity an alert filter gives it), or `None`
+/// when the policy drops it; see [`ScanPolicy::apply`] for `check` and `bypass_disabled`.
+fn through_policy(
+    policy: &ScanPolicy,
+    mut ni: NewIssue,
+    check: Option<&str>,
+    bypass_disabled: bool,
+) -> Option<NewIssue> {
+    ni.severity = policy.apply(&ni.rule, check, &ni.url, &ni.severity, bypass_disabled)?;
+    Some(ni)
 }
 
 /// Files a finding through the scan policy: `Ok(None)` when the policy dropped it or it is
@@ -145,7 +88,7 @@ pub(crate) fn file_from(
     check: Option<&str>,
 ) -> kage_proxy::Result<Option<i64>> {
     let policy = Arc::clone(&d.passive.policy.read().unwrap_or_else(|e| e.into_inner()));
-    match policy.apply(ni, check, false) {
+    match through_policy(&policy, ni, check, false) {
         Some(ni) => d.traffic.issue_add(&ni),
         None => Ok(None),
     }
@@ -153,13 +96,13 @@ pub(crate) fn file_from(
 
 /// Whether a finding of confidence `c` is below the project's `scan.threshold`.
 pub(crate) fn below_threshold(d: &Daemon, c: kage_scan::Confidence) -> bool {
-    c < kage_scan::Confidence::parse(&d.config.get().scan.threshold)
-        .unwrap_or(kage_scan::Confidence::Tentative)
+    let policy = d.passive.policy.read().unwrap_or_else(|e| e.into_inner());
+    c < policy.threshold
 }
 
 /// Rebuilds the policy from `kage.toml` (after an edit of `[scan]`).
 pub(crate) fn reload_policy(d: &Daemon) -> Result<(), CallError> {
-    let p = ScanPolicy::build(&d.config.get().scan)?;
+    let p = ScanPolicy::build(&d.config.get().scan.policy).map_err(CallError::usage)?;
     *d.passive.policy.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(p);
     Ok(())
 }
@@ -173,8 +116,8 @@ pub(crate) struct Passive {
 impl Passive {
     pub(crate) fn load(d: &std::path::Path, scan: &ScanConfig) -> (Self, Vec<String>) {
         let (scanner, mut warnings) = Scanner::with_dir(&d.join("scan"));
-        let policy = ScanPolicy::build(scan).unwrap_or_else(|e| {
-            warnings.push(format!("kage.toml [scan]: {}; policy ignored", e.message));
+        let policy = ScanPolicy::build(&scan.policy).unwrap_or_else(|e| {
+            warnings.push(format!("kage.toml [scan]: {e}; policy ignored"));
             ScanPolicy::default()
         });
         (
@@ -271,23 +214,23 @@ fn issue_id(raw: &str) -> Result<i64, CallError> {
 const STATES: &[&str] = &["new", "confirmed", "false_positive", "fixed", "reported"];
 const SEVERITIES: &[&str] = &["info", "low", "medium", "high", "critical"];
 
-/// Saves an edit of `[scan]` once the policy it makes compiles, then installs it.
+/// Saves an edit of the `[scan]` policy once it compiles, then installs it.
 fn edit_scan(
     d: &Daemon,
-    f: impl FnOnce(&mut ScanConfig) -> Result<(), CallError>,
-) -> Result<ScanConfig, CallError> {
+    f: impl FnOnce(&mut PolicyConfig) -> Result<(), CallError>,
+) -> Result<PolicyConfig, CallError> {
     let mut next = d.config.raw().scan;
-    f(&mut next)?;
-    ScanPolicy::build(&next)?;
+    f(&mut next.policy)?;
+    ScanPolicy::build(&next.policy).map_err(CallError::usage)?;
     let saved = d.config.update(|c| {
         c.scan = next;
         Ok(())
     })?;
     reload_policy(d)?;
-    Ok(saved.scan)
+    Ok(saved.scan.policy)
 }
 
-fn filters_json(s: &ScanConfig) -> Value {
+fn filters_json(s: &PolicyConfig) -> Value {
     let items: Vec<Value> = s
         .filters
         .iter()
@@ -337,7 +280,7 @@ fn register_policy(r: &mut Registry<Cx>) {
             .returns("map"),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
-                let disabled: HashSet<String> = cx.d.config.raw().scan.disabled.into_iter().collect();
+                let disabled: HashSet<String> = cx.d.config.raw().scan.policy.disabled.into_iter().collect();
                 let rules: Vec<&kage_scan::RuleInfo> = cx.d.passive.scanner.rules().collect();
                 let items = rule_items(&rules, &disabled);
                 Ok(json!({"items": items, "meta": {"total": items.len()}}))
@@ -422,7 +365,7 @@ fn register_policy(r: &mut Registry<Cx>) {
             .doc("The alert filters in order, with the disabled rules, strength and threshold of the scan policy.")
             .returns("map"),
         |cx: Cx, _v| async move {
-            let s = cx.d.config.get().scan;
+            let s = cx.d.config.get().scan.policy;
             let mut v = filters_json(&s);
             v["meta"]["disabled"] = json!(s.disabled);
             v["meta"]["strength"] = json!(s.strength);
@@ -530,7 +473,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 };
                 // Agent-filed: a disabled rule does not apply, alert filters do.
                 let policy = Arc::clone(&cx.d.passive.policy.read().unwrap_or_else(|e| e.into_inner()));
-                let Some(ni) = policy.apply(ni, None, true) else {
+                let Some(ni) = through_policy(&policy, ni, None, true) else {
                     return Ok(json!({"dropped": true, "reason": "a scan filter (scan.filter_ls) drops it"}));
                 };
                 match cx.d.traffic.issue_add(&ni).map_err(proxy_err)? {
@@ -677,85 +620,24 @@ mod tests {
     }
 
     #[test]
-    fn disabled_rules_drop_unless_bypassed() {
-        let p = ScanPolicy::build(&ScanConfig {
-            disabled: vec!["csp".to_owned()],
-            ..ScanConfig::default()
-        })
-        .expect("valid policy");
-        assert!(
-            p.apply(issue("csp", "https://a.test/"), None, false)
-                .is_none()
-        );
-        assert!(
-            p.apply(issue("csp", "https://a.test/"), None, true)
-                .is_some()
-        );
-        assert!(
-            p.apply(issue("hsts", "https://a.test/"), None, false)
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn active_check_names_disable_and_filter_their_findings() {
-        let p = ScanPolicy::build(&ScanConfig {
+    fn filed_findings_take_the_policy_severity() {
+        let p = ScanPolicy::build(&PolicyConfig {
             disabled: vec!["sqli".to_owned()],
             filters: vec![filter("xss", "", "low")],
-            ..ScanConfig::default()
+            ..PolicyConfig::default()
         })
         .expect("valid policy");
-        assert!(
-            p.apply(issue("sqli-error", "https://a.test/"), Some("sqli"), false)
-                .is_none()
-        );
-        let xss = p
-            .apply(
-                issue("xss-reflected", "https://a.test/"),
-                Some("xss"),
-                false,
-            )
-            .expect("kept");
+        let sqli = || issue("sqli-error", "https://a.test/");
+        assert!(through_policy(&p, sqli(), Some("sqli"), false).is_none());
+        let kept = through_policy(&p, sqli(), Some("sqli"), true).expect("bypassed");
+        assert_eq!(kept.severity, "medium");
+        let xss = through_policy(
+            &p,
+            issue("xss-reflected", "https://a.test/"),
+            Some("xss"),
+            false,
+        )
+        .expect("kept");
         assert_eq!(xss.severity, "low");
-    }
-
-    #[test]
-    fn first_matching_filter_wins() {
-        let p = ScanPolicy::build(&ScanConfig {
-            filters: vec![
-                filter("*", "^https://cdn\\.", "drop"),
-                filter("csp", "", "high"),
-                filter("*", "", "info"),
-            ],
-            ..ScanConfig::default()
-        })
-        .expect("valid policy");
-        assert!(
-            p.apply(issue("csp", "https://cdn.test/x"), None, false)
-                .is_none()
-        );
-        let csp = p
-            .apply(issue("csp", "https://a.test/"), None, false)
-            .expect("kept");
-        assert_eq!(csp.severity, "high");
-        let other = p
-            .apply(issue("hsts", "https://a.test/"), None, false)
-            .expect("kept");
-        assert_eq!(other.severity, "info");
-    }
-
-    #[test]
-    fn bad_filters_are_refused_with_their_index() {
-        let bad_re = ScanPolicy::build(&ScanConfig {
-            filters: vec![filter("*", "", "drop"), filter("*", "(", "drop")],
-            ..ScanConfig::default()
-        })
-        .expect_err("unbalanced regex");
-        assert!(bad_re.message.contains("filter 1"), "{}", bad_re.message);
-        let bad_action = ScanPolicy::build(&ScanConfig {
-            filters: vec![filter("*", "", "nuke")],
-            ..ScanConfig::default()
-        });
-        assert!(bad_action.is_err());
     }
 }

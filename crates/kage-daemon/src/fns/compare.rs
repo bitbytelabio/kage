@@ -1,12 +1,9 @@
 //! `compare.text`: the comparer over two pasted texts or byte strings (`diff` compares
 //! recorded exchanges).
 
-use std::borrow::Cow;
-use std::fmt::Write as _;
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use kage_diff::text::{Unit, text_diff};
+use kage_diff::text::{Ignore, Unit, bytes_diff, text_diff};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use serde_json::json;
 
@@ -17,81 +14,6 @@ use crate::daemon::Cx;
 const MAX_INPUT: usize = 1 << 20;
 /// Hunks kept.
 const MAX_HUNKS: usize = 200;
-
-/// One line per 16 bytes: the offset, then the bytes as lowercase hex.
-fn hex_lines(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 3 + bytes.len() / 16 * 11);
-    for (n, chunk) in bytes.chunks(16).enumerate() {
-        if n > 0 {
-            out.push('\n');
-        }
-        let _ = write!(out, "{:08x} ", n * 16);
-        for b in chunk {
-            let _ = write!(out, " {b:02x}");
-        }
-    }
-    out
-}
-
-/// What the `ignore_*` options make of a side before diffing.
-#[derive(Clone, Copy, Default)]
-struct Ignore {
-    ws: bool,
-    case: bool,
-    headers: bool,
-}
-
-impl Ignore {
-    fn any(self) -> bool {
-        self.ws || self.case || self.headers
-    }
-
-    /// `text` without what is ignored: the head up to the first blank line, case, and runs of
-    /// spaces and tabs (collapsed to one space; line ends trimmed).
-    fn apply<'a>(self, text: Cow<'a, str>) -> Cow<'a, str> {
-        if !self.any() {
-            return text;
-        }
-        let mut t: &str = &text;
-        if self.headers {
-            let crlf = t.find("\r\n\r\n").map(|i| i + 4);
-            let lf = t.find("\n\n").map(|i| i + 2);
-            t = match (crlf, lf) {
-                (Some(a), Some(b)) => &t[a.min(b)..],
-                (Some(a), None) | (None, Some(a)) => &t[a..],
-                (None, None) => "",
-            };
-        }
-        let mut out = if self.case {
-            t.to_lowercase()
-        } else {
-            t.to_owned()
-        };
-        if self.ws {
-            out = out
-                .split('\n')
-                .map(|line| {
-                    let mut l = String::with_capacity(line.len());
-                    let mut blank = false;
-                    for c in line.trim_end().chars() {
-                        if c == ' ' || c == '\t' {
-                            if !blank {
-                                l.push(' ');
-                            }
-                            blank = true;
-                        } else {
-                            l.push(c);
-                            blank = false;
-                        }
-                    }
-                    l
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-        }
-        Cow::Owned(out)
-    }
-}
 
 /// Side `k` as bytes, base64-decoded with `b64`.
 fn side(a: &Args<'_>, k: &str, b64: bool) -> Result<Vec<u8>, CallError> {
@@ -137,19 +59,19 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                     case: a.bool("ignore_case")?,
                     headers: a.bool("ignore_headers")?,
                 };
-                let (unit, x_text, y_text): (_, Cow<'_, str>, Cow<'_, str>) =
-                    match a.str_or("unit", "line").as_str() {
-                        "byte" if ignore.any() => {
-                            return Err(CallError::usage("ignore options do not apply to unit=byte"));
-                        }
-                        "byte" => (Unit::Line, hex_lines(&x).into(), hex_lines(&y).into()),
-                        u => (
-                            if u == "word" { Unit::Word } else { Unit::Line },
-                            ignore.apply(String::from_utf8_lossy(&x)),
-                            ignore.apply(String::from_utf8_lossy(&y)),
-                        ),
-                    };
-                let td = text_diff(&x_text, &y_text, unit, context, MAX_HUNKS);
+                let td = match a.str_or("unit", "line").as_str() {
+                    "byte" if ignore.any() => {
+                        return Err(CallError::usage("ignore options do not apply to unit=byte"));
+                    }
+                    "byte" => bytes_diff(&x, &y, context, MAX_HUNKS),
+                    u => text_diff(
+                        &ignore.apply(String::from_utf8_lossy(&x)),
+                        &ignore.apply(String::from_utf8_lossy(&y)),
+                        if u == "word" { Unit::Word } else { Unit::Line },
+                        context,
+                        MAX_HUNKS,
+                    ),
+                };
                 let mut out = serde_json::to_value(&td).map_err(|e| CallError::runtime(e.to_string()))?;
                 out["a_len"] = json!(x.len());
                 out["b_len"] = json!(y.len());
@@ -157,52 +79,4 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
             })
         },
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compare_hex_lines_wrap_every_16_bytes() {
-        assert_eq!(hex_lines(b"ABC"), "00000000  41 42 43");
-        assert_eq!(hex_lines(b""), "");
-        let two = hex_lines(&[0xffu8; 17]);
-        let lines: Vec<&str> = two.lines().collect();
-        assert_eq!(lines.len(), 2, "{two}");
-        assert_eq!(lines[1], "00000010  ff");
-    }
-
-    fn equal(a: &str, b: &str, ignore: Ignore) -> bool {
-        let (a, b) = (ignore.apply(a.into()), ignore.apply(b.into()));
-        text_diff(&a, &b, Unit::Line, 3, MAX_HUNKS).equal
-    }
-
-    #[test]
-    fn ignore_options_normalize_both_sides() {
-        let ws = Ignore {
-            ws: true,
-            ..Ignore::default()
-        };
-        assert!(!equal("a b", "a  b", Ignore::default()));
-        assert!(equal("a b", "a  b", ws));
-        assert!(equal("a\tb  \nc", "a b\nc", ws));
-        let case = Ignore {
-            case: true,
-            ..Ignore::default()
-        };
-        assert!(!equal("A", "a", Ignore::default()));
-        assert!(equal("A", "a", case));
-        let headers = Ignore {
-            headers: true,
-            ..Ignore::default()
-        };
-        let (x, y) = (
-            "HTTP/1.1 200 OK\r\nDate: 1\r\n\r\nbody",
-            "HTTP/1.1 200 OK\r\nDate: 2\r\n\r\nbody",
-        );
-        assert!(!equal(x, y, Ignore::default()));
-        assert!(equal(x, y, headers));
-        assert!(equal("h: 1\n\nx", "h: 2\n\nx", headers), "LF heads too");
-    }
 }

@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use kage_diff::token::{Extract, head_pairs, redact_report, report_value};
 use kage_proxy::{BodySide, ReplayMode};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
-use regex::Regex;
 use rusqlite::params;
 use serde_json::{Value, json};
 
@@ -20,95 +20,16 @@ use crate::state::db_err;
 /// Default and largest sample a sequencer job collects.
 const DEFAULT_COUNT: i64 = 200;
 const MAX_COUNT: i64 = 20_000;
-/// Longest token kept.
-const MAX_TOKEN: usize = 1024;
 
-/// Where a token sits in a response: a cookie, a header or the body, optionally narrowed by a
-/// JSON pointer (body only) and a regex (first group, else the whole match).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Extract {
-    cookie: Option<String>,
-    header: Option<String>,
-    json: Option<String>,
-    regex: Option<Regex>,
-}
-
-impl Extract {
-    pub(crate) fn from_args(a: &Args<'_>) -> Result<Self, CallError> {
-        let regex = a
-            .str("regex")
-            .map(|r| Regex::new(&r).map_err(|e| CallError::usage(format!("regex: {e}"))))
-            .transpose()?;
-        let json = a.str("pointer").map(|p| {
-            if p.starts_with('/') {
-                p
-            } else {
-                format!("/{}", p.replace('.', "/"))
-            }
-        });
-        let e = Self {
-            cookie: a.str("cookie"),
-            header: a.str("header"),
-            json,
-            regex,
-        };
-        if e.cookie.is_some() as u8 + e.header.is_some() as u8 > 1 {
-            return Err(CallError::usage("pass one of --cookie or --header"));
-        }
-        if e.cookie.is_none() && e.header.is_none() && e.json.is_none() && e.regex.is_none() {
-            return Err(CallError::usage(
-                "say where the token is: --cookie NAME, --header NAME, --pointer /a/b or --regex RE",
-            ));
-        }
-        Ok(e)
-    }
-
-    /// The token in a response, if present.
-    pub(crate) fn apply(&self, headers: &[(String, String)], body: &[u8]) -> Option<String> {
-        let header = |name: &str| {
-            headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.clone())
-        };
-        let mut text = if let Some(c) = &self.cookie {
-            headers
-                .iter()
-                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-                .find_map(|(_, v)| {
-                    let pair = v.split(';').next()?;
-                    let (k, val) = pair.split_once('=')?;
-                    (k.trim() == c).then(|| val.trim().trim_matches('"').to_owned())
-                })?
-        } else if let Some(h) = &self.header {
-            header(h)?
-        } else {
-            String::from_utf8_lossy(body).into_owned()
-        };
-        if let Some(p) = &self.json {
-            let v: Value = serde_json::from_str(&text).ok()?;
-            text = match v.pointer(p)? {
-                Value::String(s) => s.clone(),
-                Value::Null => return None,
-                other => other.to_string(),
-            };
-        }
-        if let Some(re) = &self.regex {
-            let caps = re.captures(&text)?;
-            text = caps.get(1).or_else(|| caps.get(0))?.as_str().to_owned();
-        }
-        let t = text.trim();
-        (!t.is_empty()).then(|| t.chars().take(MAX_TOKEN).collect())
-    }
-}
-
-/// Response headers of a stored head (`HTTP/1.1 200 OK\nName: value…`).
-fn head_pairs(head: &str) -> Vec<(String, String)> {
-    head.lines()
-        .skip(1)
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-        .collect()
+/// The extractor `cookie`/`header`/`pointer`/`regex` describe.
+fn extract_of(a: &Args<'_>) -> Result<Extract, CallError> {
+    Extract::new(
+        a.str("cookie"),
+        a.str("header"),
+        a.str("pointer"),
+        a.str("regex").as_deref(),
+    )
+    .map_err(CallError::usage)
 }
 
 /// Whether `seq.analyze` reads its tokens out of recorded traffic (not `tokens` or a `job`).
@@ -128,13 +49,13 @@ fn from_history(cx: &Cx, a: &Args<'_>, ex: &Extract) -> Result<(Vec<String>, usi
         let Ok(parts) = cx.d.traffic.exchange_parts(id) else {
             continue;
         };
-        let body = if ex.cookie.is_some() || ex.header.is_some() {
-            Vec::new()
-        } else {
+        let body = if ex.reads_body() {
             cx.d.traffic
                 .read_body(id, BodySide::Resp, true, 0, 1 << 20)
                 .map(|b| b.data)
                 .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         if let Some(t) = ex.apply(&head_pairs(&parts.resp_head), &body) {
             out.push(t);
@@ -167,53 +88,10 @@ fn literal_tokens(a: &Args<'_>) -> Vec<String> {
     }
 }
 
-/// The report as JSON, with per-position detail trimmed unless `full`.
-pub(crate) fn report_json(tokens: &[String], full: bool) -> Value {
-    let r = kage_diff::token::analyze_tokens_with(tokens, full);
-    let mut v = serde_json::to_value(&r).unwrap_or_default();
-    if !full {
-        if let Some(d) = v
-            .pointer_mut("/char_level/detail")
-            .and_then(Value::as_array_mut)
-        {
-            d.retain(|p| p["pass"] == json!(false));
-            d.truncate(16);
-        }
-        if let Some(d) = v
-            .pointer_mut("/bit_level/failing")
-            .and_then(Value::as_array_mut)
-        {
-            d.truncate(16);
-        }
-    }
-    v
-}
-
-/// Removes what spells out the analysed tokens: the alphabet, and which value a biased bit
-/// leans to (a bit every token shares is that bit of every token). The bias stays, as
-/// `bias` = |2·ones − 1|.
-pub(crate) fn redact_report(v: &mut Value) {
-    if let Some(o) = v.as_object_mut() {
-        o.remove("alphabet");
-    }
-    for list in ["/bit_level/failing", "/bit_level/all"] {
-        let Some(d) = v.pointer_mut(list).and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for p in d {
-            if let Some(o) = p.as_object_mut()
-                && let Some(ones) = o.remove("ones").and_then(|x| x.as_f64())
-            {
-                o.insert("bias".to_owned(), json!((2.0 * ones - 1.0).abs()));
-            }
-        }
-    }
-}
-
 /// The summary a finished sequencer job stores: counts, rating and the redacted report (the
 /// tokens themselves stay in its rows, for `seq.analyze --job`).
 pub(crate) fn job_summary(tokens: &[String]) -> Value {
-    let mut report = report_json(tokens, false);
+    let mut report = report_value(tokens, false);
     redact_report(&mut report);
     json!({
         "tokens": tokens.len(),
@@ -230,7 +108,7 @@ pub(crate) fn start_job(
     resume: Option<crate::jobs::Resume>,
 ) -> Result<Value, CallError> {
     let a = Args::new("job.start", v);
-    let ex = Extract::from_args(&a)?;
+    let ex = extract_of(&a)?;
     let draft = build_draft(cx, &a)?;
     let count = a.i64_or("count", DEFAULT_COUNT)?.clamp(1, MAX_COUNT);
     let workers = usize::try_from(a.i64_or("concurrency", 4)?.clamp(1, 32)).unwrap_or(4);
@@ -381,7 +259,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     recorded = false;
                     literal_tokens(&a)
                 } else {
-                    let ex = Extract::from_args(&a)?;
+                    let ex = extract_of(&a)?;
                     if !cx.exec {
                         super::vault::audit_reveal(&cx, "seq.analyze/traffic");
                     }
@@ -393,7 +271,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     return Err(CallError::usage(format!("{} token(s) found: need at least 2", tokens.len()))
                         .with_hint("check the extractor (--cookie/--header/--pointer/--regex) or collect with `kage job start sequencer --from ID --cookie NAME`"));
                 }
-                let mut out = report_json(&tokens, a.bool("full")?);
+                let mut out = report_value(&tokens, a.bool("full")?);
                 if redact && recorded {
                     redact_report(&mut out);
                 }
@@ -411,10 +289,6 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 mod tests {
     use super::*;
 
-    fn ex(v: Value) -> Extract {
-        Extract::from_args(&Args::new("t", &v)).unwrap()
-    }
-
     #[test]
     fn job_summary_hides_alphabet_and_ones() {
         let toks: Vec<String> = (0..64).map(|i| format!("aa{i:04x}")).collect();
@@ -427,77 +301,5 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         assert!(failing.iter().all(|p| p.get("ones").is_none()), "{v}");
-    }
-
-    #[test]
-    fn a_redacted_report_does_not_spell_out_the_tokens() {
-        // A constant prefix makes constant bits: each one spells out that bit of every token.
-        let toks: Vec<String> = (0..300u32)
-            .map(|i| format!("abc0{:08x}", i.wrapping_mul(2_654_435_761)))
-            .collect();
-        let mut v = report_json(&toks, true);
-        redact_report(&mut v);
-        assert!(v.get("alphabet").is_none(), "{v}");
-        let all = v["bit_level"]["all"]
-            .as_array()
-            .expect("every bit with full");
-        assert_eq!(all.len() as u64, v["bit_level"]["bits"].as_u64().unwrap());
-        assert!(
-            all.iter()
-                .all(|p| p.get("ones").is_none() && p.get("bias").is_some()),
-            "{v}"
-        );
-        assert!(report_json(&toks, false)["bit_level"].get("all").is_none());
-        let failing = v["bit_level"]["failing"].as_array().expect("failing bits");
-        assert!(!failing.is_empty(), "{v}");
-        for p in failing {
-            assert!(p.get("ones").is_none(), "{p}");
-            let bias = p["bias"].as_f64().expect("bias");
-            assert!((0.0..=1.0).contains(&bias), "{p}");
-        }
-        assert_eq!(failing[0]["pos"], json!(0));
-        assert_eq!(failing[0]["bias"], json!(1.0));
-    }
-
-    #[test]
-    fn extracts_cookie_header_json_and_regex() {
-        let headers = vec![
-            ("Set-Cookie".to_owned(), "other=1; Path=/".to_owned()),
-            (
-                "set-cookie".to_owned(),
-                "SID=\"abc123\"; HttpOnly".to_owned(),
-            ),
-            ("X-Token".to_owned(), "tok-77".to_owned()),
-        ];
-        let body = br#"{"data":{"token":"zz9"},"n":5}"#;
-        assert_eq!(
-            ex(json!({"cookie": "SID"}))
-                .apply(&headers, body)
-                .as_deref(),
-            Some("abc123")
-        );
-        assert_eq!(
-            ex(json!({"header": "x-token", "regex": "tok-(\\d+)"}))
-                .apply(&headers, body)
-                .as_deref(),
-            Some("77")
-        );
-        assert_eq!(
-            ex(json!({"pointer": "data.token"}))
-                .apply(&headers, body)
-                .as_deref(),
-            Some("zz9")
-        );
-        assert_eq!(
-            ex(json!({"pointer": "/n"}))
-                .apply(&headers, body)
-                .as_deref(),
-            Some("5")
-        );
-        assert_eq!(ex(json!({"cookie": "missing"})).apply(&headers, body), None);
-        assert!(Extract::from_args(&Args::new("t", &json!({}))).is_err());
-        assert!(
-            Extract::from_args(&Args::new("t", &json!({"cookie": "a", "header": "b"}))).is_err()
-        );
     }
 }
