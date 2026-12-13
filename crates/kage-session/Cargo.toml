@@ -9,6 +9,7 @@ description = "Personas: per-identity headers and cookie jars applied to replays
 
 [dependencies]
 cookie = { workspace = true }
+kage-query = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

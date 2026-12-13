@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod authz;
+pub mod recorder;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -218,6 +221,24 @@ impl Default for StorageExtraction {
     }
 }
 
+impl StorageExtraction {
+    /// The header this extraction sends for `raw`, the stored value: `pointer` (when set)
+    /// reads into it as JSON (a string as is, anything else as JSON text), then `template`
+    /// places it. `None` when `raw` is not JSON or `pointer` is not in it.
+    pub fn header(&self, raw: &str) -> Option<(String, String)> {
+        let value = if self.pointer.is_empty() {
+            raw.to_owned()
+        } else {
+            let mut doc: serde_json::Value = serde_json::from_str(raw).ok()?;
+            match doc.pointer_mut(&self.pointer)?.take() {
+                serde_json::Value::String(t) => t,
+                other => other.to_string(),
+            }
+        };
+        Some((self.header.clone(), self.template.replace("{}", &value)))
+    }
+}
+
 /// What a browser login yields for the persona.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrowserHarvest {
@@ -273,6 +294,23 @@ impl BrowserLogin {
         }
         Ok(())
     }
+
+    /// The `(domains, hosts)` [`harvest_cookies`] keeps the cookies of: `cookie_domains`, and
+    /// the lowercase hosts of the `goto` steps. A `goto` URL is read as written: expand its
+    /// placeholders first when it has some (a host that does not parse is skipped).
+    pub fn cookie_hosts(&self) -> (Vec<String>, Vec<String>) {
+        let hosts = self
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                BrowserStep::Goto { url } => Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase)),
+                _ => None,
+            })
+            .collect();
+        (self.cookie_domains.clone(), hosts)
+    }
 }
 
 impl PersonaState {
@@ -288,6 +326,52 @@ impl PersonaState {
         }
         changed
     }
+}
+
+/// Whether cookie domain `cookie_domain` belongs to `host`: the host itself or a parent of it.
+pub fn domain_covers(cookie_domain: &str, host: &str) -> bool {
+    host.strip_suffix(cookie_domain)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// The browser's cookies (CDP `Network.Cookie` objects) a browser login keeps for its persona:
+/// those of `domains` and their subdomains, else (no `domains`) those the `hosts` receive.
+pub fn harvest_cookies(
+    cdp_cookies: &serde_json::Value,
+    domains: &[String],
+    hosts: &[String],
+) -> Vec<SessionCookie> {
+    let domains: Vec<String> = domains
+        .iter()
+        .map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase())
+        .collect();
+    cdp_cookies
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let raw_domain = c["domain"].as_str()?;
+            let domain = raw_domain.trim_start_matches('.').to_ascii_lowercase();
+            let keep = if domains.is_empty() {
+                hosts.iter().any(|h| domain_covers(&domain, h))
+            } else {
+                domains.iter().any(|d| domain_covers(d, &domain))
+            };
+            if !keep {
+                return None;
+            }
+            let expires = c["expires"].as_f64().filter(|e| *e > 0.0);
+            Some(SessionCookie {
+                name: c["name"].as_str()?.to_owned(),
+                value: c["value"].as_str().unwrap_or_default().to_owned(),
+                host_only: !raw_domain.starts_with('.'),
+                domain,
+                path: c["path"].as_str().unwrap_or("/").to_owned(),
+                secure: c["secure"].as_bool().unwrap_or(false),
+                expires: expires.map(|e| e as i64),
+            })
+        })
+        .collect()
 }
 
 /// A variable captured from a macro step's response.
@@ -1667,5 +1751,85 @@ mod tests {
         let mut bad = login;
         bad.steps.push(BrowserStep::Press { key: "F5".into() });
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn browser_harvest_keeps_the_login_hosts_cookies() {
+        assert!(domain_covers("t.test", "t.test"));
+        assert!(domain_covers("t.test", "app.t.test"));
+        assert!(!domain_covers("t.test", "evilt.test"));
+        assert!(!domain_covers("app.t.test", "t.test"));
+        let login = BrowserLogin {
+            steps: vec![
+                BrowserStep::Goto {
+                    url: "https://App.T.test/login".into(),
+                },
+                BrowserStep::Goto {
+                    url: "{{acct:alice.target}}".into(),
+                },
+            ],
+            ..BrowserLogin::default()
+        };
+        let (domains, hosts) = login.cookie_hosts();
+        assert!(domains.is_empty());
+        assert_eq!(hosts, ["app.t.test"]);
+        let raw = serde_json::json!([
+            {"name": "sid", "value": "1", "domain": ".t.test", "path": "/", "secure": true, "expires": 1_900_000_000.5},
+            {"name": "host", "value": "2", "domain": "app.t.test", "path": "/a", "expires": -1},
+            {"name": "other", "value": "3", "domain": "other.test"},
+            {"name": "sub", "value": "4", "domain": "x.app.t.test"}
+        ]);
+        let names = |c: &[SessionCookie]| c.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        let by_host = harvest_cookies(&raw, &domains, &hosts);
+        assert_eq!(names(&by_host), ["sid", "host"]);
+        assert_eq!(
+            by_host[0],
+            SessionCookie {
+                name: "sid".into(),
+                value: "1".into(),
+                domain: "t.test".into(),
+                host_only: false,
+                path: "/".into(),
+                secure: true,
+                expires: Some(1_900_000_000)
+            }
+        );
+        assert!(by_host[1].host_only && by_host[1].expires.is_none());
+        let by_domain = harvest_cookies(&raw, &[" .APP.t.test".into()], &hosts);
+        assert_eq!(names(&by_domain), ["host", "sub"]);
+        assert!(harvest_cookies(&serde_json::json!({}), &domains, &hosts).is_empty());
+    }
+
+    #[test]
+    fn storage_values_become_headers() {
+        let s = StorageExtraction {
+            key: "auth".into(),
+            pointer: "/token".into(),
+            header: "Authorization".into(),
+            template: "Bearer {}".into(),
+            ..StorageExtraction::default()
+        };
+        assert_eq!(
+            s.header(r#"{"token":"abc"}"#),
+            Some(("Authorization".into(), "Bearer abc".into()))
+        );
+        let n = StorageExtraction {
+            pointer: "/n".into(),
+            ..s.clone()
+        };
+        assert_eq!(
+            n.header(r#"{"n":7}"#),
+            Some(("Authorization".into(), "Bearer 7".into()))
+        );
+        assert_eq!(s.header("not json"), None);
+        assert_eq!(s.header(r#"{"other":1}"#), None);
+        let whole = StorageExtraction {
+            pointer: String::new(),
+            ..s
+        };
+        assert_eq!(
+            whole.header("raw-token"),
+            Some(("Authorization".into(), "Bearer raw-token".into()))
+        );
     }
 }

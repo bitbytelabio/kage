@@ -34,6 +34,8 @@ pub struct Mail {
     pub message_id: String,
     /// The text part, or the HTML part with tags stripped.
     pub text: String,
+    /// `text` was clipped to the `max_text` given to [`parse`].
+    pub text_truncated: bool,
     pub html_present: bool,
     /// Distinct http(s) links in order of appearance (at most [`MAX_LINKS`]).
     pub links: Vec<String>,
@@ -120,7 +122,8 @@ pub fn parse(raw: &[u8], max_text: usize) -> Mail {
     }
     let subject = clip_chars(m.subject().unwrap_or("").trim(), MAX_FIELD_CHARS);
     let (links, codes) = links_and_codes(&subject, &text, html.as_deref());
-    if text.len() > max_text {
+    let text_truncated = text.len() > max_text;
+    if text_truncated {
         text.truncate(text.floor_char_boundary(max_text));
     }
     Mail {
@@ -129,6 +132,7 @@ pub fn parse(raw: &[u8], max_text: usize) -> Mail {
         subject,
         message_id: clip_chars(m.message_id().unwrap_or("").trim(), MAX_FIELD_CHARS),
         text,
+        text_truncated,
         html_present: html.is_some(),
         links,
         codes,
@@ -145,6 +149,8 @@ pub struct FumiMessage {
     pub envelope_to: String,
     pub envelope_from: String,
     pub header_to: String,
+    /// The `Delivered-To` address.
+    pub delivered_to: String,
     pub from_addr: String,
     pub message_id: String,
     pub subject: String,
@@ -175,6 +181,8 @@ pub struct FumiHealth {
     pub api: i64,
     pub features: Vec<String>,
     pub consumer: String,
+    /// Messages still unacknowledged by this consumer.
+    pub consumer_pending: i64,
 }
 
 /// fumi errors (the token never appears in them).
@@ -366,7 +374,24 @@ Content-Type: text/html; charset=utf-8\r\n\
         );
         assert_eq!(m.codes, ["482913"]);
         assert_eq!(parse(RAW.as_bytes(), 4).text, "Your");
+        assert!(parse(RAW.as_bytes(), 4).text_truncated);
+        assert!(!m.text_truncated);
         assert_eq!(parse(b"", 10), Mail::default());
+    }
+
+    #[test]
+    fn html_only_mail_yields_its_code() {
+        let raw = "From: no-reply@app.example.com\r\n\
+To: alice@abc.oast.example\r\n\
+Subject: Sign in\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<html><body><p>Your code: <b>123456</b></p></body></html>\r\n";
+        let m = parse(raw.as_bytes(), 1 << 16);
+        assert!(m.html_present);
+        assert!(m.text.contains("123456"), "{:?}", m.text);
+        assert_eq!(m.codes, ["123456"]);
     }
 
     #[tokio::test]
