@@ -56,6 +56,31 @@ fn kg_url_bypass(list, opts, n) {
     payloads
 }
 
+// Vectors (maps of `scan.xss_cheatsheet`) a check adds to its own: none at low strength, the
+// first `n` at medium, all at high.
+fn kg_xss(category, opts, n) {
+    let s = kg_strength();
+    if s == "low" {
+        return [];
+    }
+    if s == "medium" {
+        opts.max = n;
+    }
+    scan.xss_cheatsheet(category, opts).items
+}
+
+// The first of `items` whose code, sent as `prefix + code`, comes back verbatim in an HTML
+// response: #{r, item}, or () when none does.
+fn kg_xss_reflects(ex, p, prefix, items) {
+    for it in items {
+        let r = scan.probe(ex.id, p.id, prefix + it.code);
+        if kg_html(r) && r.body.contains(it.code) {
+            return #{r: r, item: it};
+        }
+    }
+    ()
+}
+
 // `list` joined by `sep` (the engine has no array `join`).
 fn kg_join(list, sep) {
     let text = "";

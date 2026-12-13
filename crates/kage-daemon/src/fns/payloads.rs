@@ -35,8 +35,10 @@ pub(super) fn file_reader(
 /// (FORMAT tokens YYYY, MM, DD; e.g. `date:2024-01-01..2024-01-31:DD/MM/YYYY/7d`),
 /// `null:N` (N empty payloads), `file:PATH` (one per line), `list:a,b,c`, `chars:SET:LEN`
 /// (every string of LEN characters from SET), `url:LIST[:TAG[:ATTACKER[:ALLOWED]]]`
-/// (PortSwigger URL cheat sheet; LIST `all` or a list name; CR, LF and \x1f written as
-/// `%0D`, `%0A`, `%1F`).
+/// (PortSwigger URL cheat sheet; LIST `all` or a list name), `xss:CATEGORY[:BROWSER[:INTERACTION]]`
+/// (PortSwigger XSS cheat sheet; CATEGORY `all` or a category, BROWSER chrome/firefox/safari/
+/// edge, INTERACTION `none` for vectors without user interaction). `url:` and `xss:` write CR,
+/// LF and \x1f as `%0D`, `%0A`, `%1F`.
 pub(super) fn set_of(
     spec: &serde_json::Value,
     read: ReadFile<'_>,
@@ -57,7 +59,7 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
     let bad = |m: &str| CallError::usage(format!("payload set {spec:?}: {m}"));
     let (kind, rest) = spec
         .split_once(':')
-        .ok_or_else(|| bad("expected KIND:ARGS (num, date, null, file, list, chars, url)"))?;
+        .ok_or_else(|| bad("expected KIND:ARGS (num, date, null, file, list, chars, url, xss)"))?;
     match kind {
         "num" => {
             let mut parts = rest.split(':');
@@ -242,25 +244,53 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
                 .ok_or_else(|| bad("TAG is URL, HOST, CORS or empty"))?;
             let attacker = parts.next().filter(|s| !s.is_empty());
             let allowed = parts.next().filter(|s| !s.is_empty());
-            // A marker payload cannot carry CR, LF or \x1f raw (they would split the request or
-            // the combo), so those few URL-splitting payloads go out in their URL form.
             Ok(kage_scan::url_bypass::select(list, tag)
                 .map_err(|e| bad(&e))?
-                .map(|p| {
-                    let s = p.render(attacker, allowed, "");
-                    if s.contains(['\r', '\n', '\x1f']) {
-                        s.replace('\r', "%0D")
-                            .replace('\n', "%0A")
-                            .replace('\x1f', "%1F")
-                    } else {
-                        s
-                    }
-                })
+                .map(|p| marker_safe(p.render(attacker, allowed, "")))
+                .collect())
+        }
+        "xss" => {
+            use kage_scan::xss_cheatsheet::{self, Filter};
+            let mut parts = rest.splitn(3, ':');
+            let category = parts
+                .next()
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| bad("expected xss:CATEGORY[:BROWSER[:INTERACTION]]"))?;
+            let browsers = xss_cheatsheet::browser(parts.next().unwrap_or_default())
+                .ok_or_else(|| bad("BROWSER is chrome, firefox, safari, edge, any or empty"))?;
+            let no_interaction = match parts.next().unwrap_or_default() {
+                "" | "any" => false,
+                "none" => true,
+                _ => return Err(bad("INTERACTION is none, any or empty")),
+            };
+            let filter = Filter {
+                browsers,
+                no_interaction,
+                ..Filter::default()
+            };
+            let mut seen = std::collections::HashSet::new();
+            Ok(xss_cheatsheet::select(category, filter)
+                .map_err(|e| bad(&e))?
+                .map(|v| marker_safe(v.code.to_owned()))
+                .filter(|s| seen.insert(s.clone()))
+                .take(MAX_SET)
                 .collect())
         }
         _ => Err(bad(
-            "unknown generator (num, date, null, file, list, chars, url)",
+            "unknown generator (num, date, null, file, list, chars, url, xss)",
         )),
+    }
+}
+
+/// A marker payload cannot carry CR, LF or \x1f raw (they would split the request or the
+/// combo), so payloads holding them go out with those written as `%0D`, `%0A`, `%1F`.
+fn marker_safe(s: String) -> String {
+    if s.contains(['\r', '\n', '\x1f']) {
+        s.replace('\r', "%0D")
+            .replace('\n', "%0A")
+            .replace('\x1f', "%1F")
+    } else {
+        s
     }
 }
 
@@ -546,6 +576,22 @@ mod tests {
         assert!(all.iter().any(|p| p.contains("%0D%0A")), "{all:?}");
         assert!(set_of(&json!("url:nope")).is_err());
         assert!(set_of(&json!("url:loopback:BAD")).is_err());
+    }
+
+    #[test]
+    fn xss_cheatsheet_generator() {
+        let chrome = set_of(&json!("xss:events:chrome:none")).unwrap();
+        assert!(
+            chrome.iter().any(|p| p == "<img src/onerror=alert(1)>"),
+            "{chrome:?}"
+        );
+        assert!(chrome.iter().all(|p| !p.contains(['\r', '\n', '\x1f'])));
+        let all = set_of(&json!("xss:all")).unwrap();
+        let distinct: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), all.len(), "xss:all repeats a payload");
+        assert!(set_of(&json!("xss:nope")).is_err());
+        assert!(set_of(&json!("xss:events:opera")).is_err());
+        assert!(set_of(&json!("xss:events::sometimes")).is_err());
     }
 
     #[test]

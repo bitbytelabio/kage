@@ -16,7 +16,7 @@ fn dom_sinks() {
 
 // The exchange URL with query parameter `name` set to `value` (appended when absent).
 fn dom_url(ex, name, value) {
-    let out = [];
+    let pairs = [];
     let seen = false;
     let q = kg_query(ex);
     if q != "" {
@@ -24,17 +24,17 @@ fn dom_url(ex, name, value) {
             let i = pair.index_of("=");
             let k = if i < 0 { pair } else { pair.sub_string(0, i) };
             if k == name && !seen {
-                out.push(k + "=" + value);
+                pairs.push(k + "=" + value);
                 seen = true;
             } else {
-                out.push(pair);
+                pairs.push(pair);
             }
         }
     }
     if !seen {
-        out.push(name + "=" + value);
+        pairs.push(name + "=" + value);
     }
-    kg_origin(ex) + kg_path(ex) + "?" + kg_join(out, "&")
+    kg_origin(ex) + kg_path(ex) + "?" + kg_join(pairs, "&")
 }
 
 // Sinks that parse HTML: an encoded value there is safe, so they need the raw markup.

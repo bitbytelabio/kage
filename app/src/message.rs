@@ -1796,21 +1796,14 @@ impl MessageView {
         } else {
             "Show non-printable characters"
         };
-        h_flex()
-            .flex_none()
-            .h(m.control + px(10.))
-            .px_3()
+        // The controls after the mode tabs right-align as one group and wrap onto a second line
+        // when the pane is narrow, instead of painting over the neighbouring pane.
+        let controls = h_flex()
+            .ml_auto()
+            .min_w_0()
             .gap_2()
-            .child(widgets::heading(self.title, cx))
-            .child(widgets::tabs(
-                "message-mode",
-                &labels,
-                selected,
-                true,
-                cx,
-                |view: &mut Self, i, window, cx| view.set_mode(MODES[i], window, cx),
-            ))
-            .child(div().flex_1())
+            .flex_wrap()
+            .justify_end()
             .when_some(status, |el, status| {
                 el.child(
                     div()
@@ -1896,7 +1889,24 @@ impl MessageView {
                         .ghost()
                         .on_click(cx.listener(|view, _, window, cx| view.save_body(window, cx))),
                 )
-            })
+            });
+        h_flex()
+            .flex_none()
+            .min_h(m.control + px(10.))
+            .py_1()
+            .px_3()
+            .gap_2()
+            .flex_wrap()
+            .child(widgets::heading(self.title, cx))
+            .child(widgets::tabs(
+                "message-mode",
+                &labels,
+                selected,
+                true,
+                cx,
+                |view: &mut Self, i, window, cx| view.set_mode(MODES[i], window, cx),
+            ))
+            .child(controls)
     }
 
     fn actions(&self, el: Div, cx: &mut Context<Self>) -> Div {

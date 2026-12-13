@@ -147,7 +147,7 @@ Three large selectable cards (`180 × 150 px`, `10 px` radius, `border.focus` wh
   - `OAST Blind Probes`: Status pill showing active Collaborator server (or warning link to Settings if OAST is unconfigured per DR-2).
 - **Built-in Active Checks Matrix (`48 checks / 86 rules`)**: Searchable grouped checkbox list by category:
   - *Injection* (`sqli`, `cmdi`, `ssti`, `ldap`, `xpath`, `nosql`, `crlf`, `header-injection`)
-  - *Cross-Site & Client* (`xss`, `xss-stored`, `xss-blind`, `open-redirect`, `cors`)
+  - *Cross-Site & Client* (`xss`, `xss-stored`, `xss-blind`, `dangling-markup`, `open-redirect`, `cors`)
   - *Server-Side & Files* (`ssrf`, `xxe`, `path-traversal`, `hidden-files`, `backup-files`)
   - *Auth, Session & Protocol* (`jwt`, `cache-poisoning`, `request-smuggling`, `host-header`, `graphql`, `xml-soap`)
   - Each row shows check name, scope badge (`Insertion Point` vs `Host-level once per origin`), severity range, and toggle switch.

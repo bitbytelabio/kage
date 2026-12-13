@@ -52,6 +52,7 @@
 
 pub mod url_bypass;
 pub mod wire;
+pub mod xss_cheatsheet;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -268,8 +269,34 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
         })
         .register_fn("origin_of", |url: &str| {
             normalized_origin(url).unwrap_or_default()
-        });
+        })
+        .register_fn("pp_gadgets", || PP_GADGETS.clone());
     engine
+});
+
+/// `pp_gadgets()` for `dom.rhai`: per [`xss_cheatsheet::GADGETS`] library
+/// `#{name, detect, count, payload}` (payload: its first vector on one line).
+static PP_GADGETS: LazyLock<Array> = LazyLock::new(|| {
+    xss_cheatsheet::GADGETS
+        .iter()
+        .map(|g| {
+            let mut m = Map::new();
+            m.insert("name".into(), g.name.into());
+            m.insert("detect".into(), g.detect.into());
+            m.insert(
+                "count".into(),
+                i64::try_from(g.vectors().count())
+                    .unwrap_or(i64::MAX)
+                    .into(),
+            );
+            let payload = g
+                .vectors()
+                .next()
+                .map_or_else(String::new, |v| v.code.replace('\n', " "));
+            m.insert("payload".into(), payload.into());
+            Dynamic::from_map(m)
+        })
+        .collect()
 });
 
 impl Scanner {
@@ -875,6 +902,7 @@ pub const ACTIVE_CHECKS: &[ActiveCheck] = &[
     check!("crlf", Exchange, ["crlf-injection"]),
     check!("xss-stored", Exchange, ["xss-stored", "input-stored"]),
     check!("xss-blind", Exchange, ["xss-blind"]),
+    check!("dangling-markup", Exchange, ["dangling-markup"]),
     check!("csti", Exchange, ["csti"]),
     check!("code-injection", Exchange, ["code-injection"]),
     check!("ssi", Exchange, ["ssi"]),
@@ -1657,6 +1685,22 @@ mod tests {
         assert!(has(&i, "dom.postmessage_no_origin_check"));
         i.resp_body = b"window.addEventListener('message', function(e){ if (e.origin !== 'https://a') return; eval(e.data); });";
         assert!(!has(&i, "dom.postmessage_no_origin_check"));
+
+        let page = html(
+            H,
+            b"<script src=\"https://cdnjs.cloudflare.com/ajax/libs/dompurify/2.0.12/purify.min.js\"></script>",
+        );
+        let hits = passive_scan(&page);
+        assert!(
+            hits.iter()
+                .any(|x| x.rule_id == "dom.prototype_pollution_gadget"
+                    && x.title == "Prototype pollution gadget: DOMPurify"),
+            "{hits:?}"
+        );
+        assert!(!has(
+            &html(H, b"<script src=\"/app.js\"></script>"),
+            "dom.prototype_pollution_gadget"
+        ));
     }
 
     #[test]
@@ -2114,6 +2158,7 @@ mod tests {
                 "disclosure.stack_trace",
                 "disclosure.suspicious_comment",
                 "dom.postmessage_no_origin_check",
+                "dom.prototype_pollution_gadget",
                 "dom.source_sink",
                 "exposure.cloud_endpoint",
                 "exposure.file",

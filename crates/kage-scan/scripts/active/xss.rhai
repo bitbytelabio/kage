@@ -1,5 +1,32 @@
 // Reflected cross-site scripting (CWE-79): an HTML tag reflected unencoded, a breakout from a
-// script block, a javascript: URL in a link attribute, or unencoded quotes.
+// script block, a javascript: URL in a link attribute, or unencoded quotes. At medium and high
+// strength, vectors from PortSwigger's XSS cheat sheet also try filter bypasses: allowed tags
+// with event handlers, JavaScript string and attribute breakouts, javascript: URL variants and
+// (high only) polyglots.
+
+// A cheat-sheet event-handler vector for a tag the filter lets through: tags in order of how
+// many vectors they have (15 at medium, all at high), up to 3 vectors per passing tag.
+fn tag_bypass(ex, p, t) {
+    if kg_strength() == "low" {
+        return ();
+    }
+    let tags = scan.xss_cheatsheet("events", #{browser: "chrome", interaction: false, hash: false}).tags;
+    if kg_strength() == "medium" && tags.len() > 15 {
+        tags.truncate(15);
+    }
+    for tg in tags {
+        let open = "<" + tg + " " + t;
+        let r = scan.probe(ex.id, p.id, p.value + open + ">");
+        if !r.body.contains(open) {
+            continue;
+        }
+        let hit = kg_xss_reflects(ex, p, p.value, scan.xss_cheatsheet("events", #{browser: "chrome", interaction: false, hash: false, tag: tg, max: 3}).items);
+        if hit != () {
+            return hit;
+        }
+    }
+    ()
+}
 
 fn check(ex) {
     let found = [];
@@ -21,6 +48,23 @@ fn check(ex) {
         // A filter that rejected the tag may still pass quotes: the quote probe runs either way.
         let reflected = r.body.contains(t);
         let in_script = reflected && regex_is_match("(?is)<script[^>]*>[^<]*" + t, r.body);
+
+        // A filter drops or refuses arbitrary tags (rather than encoding them): try the tags it
+        // may let through.
+        if !in_script && !r.body.contains("&lt;" + t) {
+            let shows = reflected || scan.probe(ex.id, p.id, p.value + t).body.contains(t);
+            if shows {
+                let hit = tag_bypass(ex, p, t);
+                if hit != () {
+                    found.push(kg_issue("xss-reflected", "Reflected cross-site scripting (filter bypass)", "high", "firm", p, hit.r,
+                        "vector " + hit.item.description + " → " + kg_around(hit.r.body, hit.item.code),
+                        "A filter drops or refuses arbitrary tags, but a tag and event handler from the PortSwigger XSS cheat sheet come back unencoded in an HTML response, so a script runs without user interaction.",
+                        "79", remediation));
+                    continue;
+                }
+            }
+        }
+
         if in_script {
             let close = "</script><" + t + "y>";
             let r2 = scan.probe(ex.id, p.id, p.value + t + close);
@@ -31,9 +75,23 @@ fn check(ex) {
                     "79", remediation));
                 continue;
             }
+            let q = regex_find("['\"`][^'\"`\\n]*" + t, r.body);
+            if q != () && q.starts_with("'") {
+                let hit = kg_xss_reflects(ex, p, p.value,
+                    kg_xss("restricted-characters", #{context: "js_string_single", hash: false}, 8)
+                        + kg_xss("waf-bypass-global-obj", #{context: "js_string_single"}, 4));
+                if hit != () {
+                    found.push(kg_issue("xss-script", "Reflected cross-site scripting (JavaScript string breakout)", "high", "firm", p, hit.r,
+                        "vector " + hit.item.description + " → " + kg_around(hit.r.body, hit.item.code),
+                        "The value is reflected inside a single-quoted JavaScript string and a cheat-sheet breakout comes back unencoded, so it ends the string and runs code.",
+                        "79", remediation));
+                    continue;
+                }
+            }
         }
+
         let url_attr = "(?i)(?:href|src|action|formaction|data)\\s*=\\s*[\"']?\\s*";
-        if reflected && regex_is_match(url_attr + t, r.body) {
+        if reflected && regex_is_match(url_attr + "[^\"'<>\\s]*" + t, r.body) {
             let r3 = scan.probe(ex.id, p.id, "javascript:" + t + "//");
             if regex_is_match(url_attr + "javascript:" + t, r3.body) {
                 found.push(kg_issue("xss-url", "Reflected cross-site scripting (javascript: URL)", "high", "firm", p, r3,
@@ -42,7 +100,56 @@ fn check(ex) {
                     "79", remediation));
                 continue;
             }
+            let bypass = ();
+            for it in kg_xss("restricted-characters", #{context: "attribute_href"}, 8) {
+                let rh = scan.probe(ex.id, p.id, it.code);
+                if kg_html(rh) && (rh.body.contains("=\"" + it.code) || rh.body.contains("='" + it.code) || rh.body.contains("=" + it.code)) {
+                    bypass = #{r: rh, item: it};
+                    break;
+                }
+            }
+            if bypass != () {
+                found.push(kg_issue("xss-url", "Reflected cross-site scripting (javascript: URL filter bypass)", "high", "firm", p, bypass.r,
+                    "vector " + bypass.item.description + " → " + kg_around(bypass.r.body, bypass.item.code),
+                    "The value becomes a link or resource URL and a cheat-sheet javascript: variant passes the filter unencoded, so a click runs script.",
+                    "79", remediation));
+                continue;
+            }
         }
+
+        if reflected && !in_script {
+            let ctx = if regex_is_match("(?i)<[a-z][^<>]*\\son[a-z]+\\s*=\\s*\"[^\"]*'[^'\"]*" + t, r.body) {
+                "event_handler_js_string_single"
+            } else if regex_is_match("(?i)<[a-z][^<>]*=\\s*\"[^\"<>]*" + t, r.body) {
+                "attribute_double"
+            } else if regex_is_match("(?i)<[a-z][^<>]*=[^\\s\"'<>`=]*" + t, r.body) {
+                "attribute_unquoted"
+            } else {
+                ""
+            };
+            if ctx != "" {
+                let hit = kg_xss_reflects(ex, p, p.value, kg_xss("restricted-characters", #{context: ctx}, 6));
+                if hit != () {
+                    found.push(kg_issue("xss-attribute", "Reflected cross-site scripting (attribute breakout)", "high", "firm", p, hit.r,
+                        "vector " + hit.item.description + " → " + kg_around(hit.r.body, hit.item.code),
+                        "The value is reflected inside an HTML attribute and a cheat-sheet breakout for that context comes back unencoded, so it adds an event handler.",
+                        "79", remediation));
+                    continue;
+                }
+            }
+        }
+
+        if reflected && kg_strength() == "high" {
+            let hit = kg_xss_reflects(ex, p, p.value, scan.xss_cheatsheet("polyglot", #{}).items);
+            if hit != () {
+                found.push(kg_issue("xss-reflected", "Reflected cross-site scripting (polyglot)", "high", "firm", p, hit.r,
+                    "vector " + hit.item.description + " → " + kg_around(hit.r.body, hit.item.code),
+                    "A polyglot vector from the PortSwigger XSS cheat sheet comes back unencoded; it executes in most HTML, attribute and script contexts.",
+                    "79", remediation));
+                continue;
+            }
+        }
+
         let q = t + "\"'" + t;
         let r4 = scan.probe(ex.id, p.id, p.value + q);
         if r4.body.contains(q) {

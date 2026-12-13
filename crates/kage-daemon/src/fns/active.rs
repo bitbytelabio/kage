@@ -548,6 +548,90 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }))
         },
     );
+    r.register(
+        FnDesc::new("scan.xss_cheatsheet", Effect::Reads)
+            .doc("Vectors from PortSwigger's XSS cheat sheet. Returns {items: [{category, description, code, browsers, interaction, tag, event, context, hash, url, content_type, version, type, csp, setup}], categories, tags, meta: {total}}; tags lists the matches' element names, most vectors first; total counts matches before max.")
+            .example("scan.xss_cheatsheet(\"events\", #{browser: \"chrome\", interaction: false, tag: \"svg\", max: 5}).items")
+            .opt_arg("category", "string", "a category from `categories`, or all (default)")
+            .returns("map")
+            .opts(&[
+                ("browser", "string", "chrome, firefox, safari or edge: only vectors working there"),
+                ("interaction", "bool", "false: only vectors that run without user interaction"),
+                ("hash", "bool", "false: only vectors that need no URL fragment"),
+                ("tag", "string", "events: only vectors on this element"),
+                ("event", "string", "events: only this handler (e.g. onerror)"),
+                ("context", "string", "only vectors for this injection context (e.g. js_string_single, attribute_double)"),
+                ("version", "string", "e.g. 1.4.7 or 2: AngularJS/Vue vectors for that version"),
+                ("type", "string", "AngularJS/Vue: reflected or dom"),
+                ("csp", "bool", "AngularJS/Vue: whether the vector works under CSP"),
+                ("max", "int", "at most this many, in category order"),
+            ]),
+        |_cx: Cx, v| async move {
+            use kage_scan::xss_cheatsheet::{self, Filter};
+            let a = Args::new("scan.xss_cheatsheet", &v);
+            let category = a.str_or("category", "all");
+            // Absent → no filter; present → its value.
+            let opt_bool = |k: &str| a.get(k).is_some().then(|| a.bool(k)).transpose();
+            let browsers = xss_cheatsheet::browser(&a.str_or("browser", ""))
+                .ok_or_else(|| CallError::usage("browser is chrome, firefox, safari, edge or any"))?;
+            let version = match a.str("version") {
+                Some(s) => Some(
+                    xss_cheatsheet::version(&s)
+                        .ok_or_else(|| CallError::usage("version is like 1.4.7 or 2"))?,
+                ),
+                None => None,
+            };
+            let (tag, event, context, kind) =
+                (a.str("tag"), a.str("event"), a.str("context"), a.str("type"));
+            let filter = Filter {
+                browsers,
+                no_interaction: opt_bool("interaction")? == Some(false),
+                no_hash: opt_bool("hash")? == Some(false),
+                tag: tag.as_deref(),
+                event: event.as_deref(),
+                context: context.as_deref(),
+                version,
+                kind: kind.as_deref(),
+                csp: opt_bool("csp")?,
+            };
+            let max = a.i64_or("max", i64::MAX)?;
+            if max < 1 {
+                return Err(CallError::usage("max must be at least 1"));
+            }
+            let matches: Vec<_> = xss_cheatsheet::select(&category, filter)
+                .map_err(CallError::usage)?
+                .collect();
+            let items: Vec<Value> = matches
+                .iter()
+                .take(usize::try_from(max).unwrap_or(usize::MAX))
+                .map(|v| {
+                    json!({
+                        "category": v.category,
+                        "description": v.description,
+                        "code": v.code,
+                        "browsers": v.browser_names(),
+                        "interaction": v.interaction,
+                        "tag": v.tag,
+                        "event": v.event,
+                        "context": v.context,
+                        "hash": v.hash,
+                        "url": v.url,
+                        "content_type": v.content_type,
+                        "version": v.version,
+                        "type": v.kind,
+                        "csp": v.csp,
+                        "setup": v.setup,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "items": items,
+                "categories": xss_cheatsheet::CATEGORIES,
+                "tags": xss_cheatsheet::ranked_tags(&matches),
+                "meta": {"total": matches.len()},
+            }))
+        },
+    );
 }
 
 #[cfg(test)]

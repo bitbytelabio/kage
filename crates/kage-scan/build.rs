@@ -1,11 +1,15 @@
 //! Embeds every `scripts/*.rhai` as the built-in script list in `$OUT_DIR/builtin.rs`,
 //! sorted by id, and PortSwigger's URL validation bypass cheat sheet
 //! (`data/url-cheatsheet-data/src/*.json`) as `$OUT_DIR/url_lists.rs` and
-//! `$OUT_DIR/url_payloads.rs`.
+//! `$OUT_DIR/url_payloads.rs`, and PortSwigger's XSS cheat sheet
+//! (`data/xss-cheatsheet-data/json/*.json`) as `$OUT_DIR/xss_categories.rs` and
+//! `$OUT_DIR/xss_vectors.rs`.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
+use serde_json::Value;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -14,6 +18,9 @@ fn main() {
     let dir = manifest_dir().join("../../data/url-cheatsheet-data/src");
     println!("cargo:rerun-if-changed={}", dir.display());
     url_cheatsheet(&dir);
+    let xss = manifest_dir().join("../../data/xss-cheatsheet-data/json");
+    println!("cargo:rerun-if-changed={}", xss.display());
+    xss_cheatsheet(&xss);
 }
 
 fn manifest_dir() -> PathBuf {
@@ -170,6 +177,317 @@ fn list_entries(file: &str, path: &Path) -> Vec<Entry> {
     let mut seen = HashSet::new();
     entries.retain(|e| seen.insert(e.rendered()));
     entries
+}
+
+/// One XSS cheat-sheet vector as emitted into `xss_vectors.rs` (see `src/xss_cheatsheet.rs`).
+#[derive(Default)]
+struct Vector {
+    description: String,
+    code: String,
+    browsers: u8,
+    interaction: bool,
+    tag: String,
+    event: String,
+    context: String,
+    hash: String,
+    url: String,
+    content_type: String,
+    version: String,
+    since: u32,
+    until: u32,
+    kind: String,
+    csp: bool,
+    setup: String,
+}
+
+/// Writes `xss_categories.rs` (category slugs, sorted) and `xss_vectors.rs` (every vector,
+/// grouped by category in slug order) from the `*.json` files directly in `dir`, except
+/// `impossible.json` (unsolved labs without vectors).
+fn xss_cheatsheet(dir: &Path) {
+    const MISSING: &str = "data/xss-cheatsheet-data/json has no *.json: run `git submodule update --init data/xss-cheatsheet-data`";
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|_| panic!("{MISSING}")) {
+        let path = entry
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .path();
+        if !path.is_file() || path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("UTF-8 file name");
+        let slug = stem.replace('_', "-");
+        if slug != "impossible" {
+            files.push((slug, path));
+        }
+    }
+    assert!(!files.is_empty(), "{MISSING}");
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut categories = String::from("&[\n");
+    let mut vectors = String::from("&[\n");
+    for (slug, path) in &files {
+        let file = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("UTF-8 file name");
+        writeln!(categories, "    {slug:?},").expect("String writes are infallible");
+        // Later repeats of a vector are dropped; one code for several framework versions stays.
+        let mut seen = HashSet::new();
+        for v in xss_vectors(slug, file, path) {
+            let key = (
+                v.code.clone(),
+                v.hash.clone(),
+                v.context.clone(),
+                v.tag.clone(),
+                v.version.clone(),
+                v.kind.clone(),
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            writeln!(
+                vectors,
+                "    Vector {{ category: {slug:?}, description: {:?}, code: {:?}, browsers: {}, interaction: {}, tag: {:?}, event: {:?}, context: {:?}, hash: {:?}, url: {:?}, content_type: {:?}, version: {:?}, since: {}, until: {}, kind: {:?}, csp: {}, setup: {:?} }},",
+                v.description, v.code, v.browsers, v.interaction, v.tag, v.event, v.context, v.hash,
+                v.url, v.content_type, v.version, v.since, v.until, v.kind, v.csp, v.setup
+            )
+            .expect("String writes are infallible");
+        }
+    }
+    categories.push_str("]\n");
+    vectors.push_str("]\n");
+    write_out("xss_categories.rs", &categories);
+    write_out("xss_vectors.rs", &vectors);
+}
+
+/// The vectors of one category file, in file order.
+fn xss_vectors(slug: &str, file: &str, path: &Path) -> Vec<Vector> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {file}: {e}"));
+    let doc: Value =
+        serde_json::from_str(&fix_lone_surrogates(&text)).unwrap_or_else(|e| panic!("{file}: {e}"));
+    // Missing or null → "".
+    let string = |o: &Value, key: &str| -> String {
+        match o.get(key) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => panic!("{file}: {key} is not a string"),
+        }
+    };
+    let flag = |o: &Value, key: &str| -> bool {
+        match o.get(key) {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => panic!("{file}: {key} is not a bool"),
+        }
+    };
+    // Missing → every browser; [] (old-browser vectors) → none.
+    let browsers = |o: &Value| -> u8 {
+        let Some(list) = o.get("browsers") else {
+            return 15;
+        };
+        let list = list
+            .as_array()
+            .unwrap_or_else(|| panic!("{file}: browsers is not an array"));
+        list.iter().fold(0, |bits, b| {
+            bits | match b.as_str() {
+                Some("chrome") => 1,
+                Some("firefox") => 2,
+                Some("safari") => 4,
+                Some("edge") => 8,
+                other => panic!("{file}: unknown browser {other:?}"),
+            }
+        })
+    };
+    match slug {
+        "events" => {
+            let events = doc
+                .as_object()
+                .unwrap_or_else(|| panic!("{file}: not an object"));
+            let mut out = Vec::new();
+            for (event, e) in events {
+                let tags = e
+                    .get("tags")
+                    .and_then(|t| t.as_array())
+                    .unwrap_or_else(|| panic!("{file}: {event} has no tags array"));
+                for t in tags {
+                    let tag = string(t, "tag");
+                    let mut code = string(t, "code");
+                    let element = if tag == "*" {
+                        code = code.replace("<*", "<xss").replace("</*", "</xss");
+                        if code.contains("<xss") {
+                            "xss".to_owned()
+                        } else {
+                            first_start_tag(&code)
+                                .unwrap_or_else(|| panic!("{file}: {event}: no tag in {code:?}"))
+                        }
+                    } else {
+                        tag.trim_end_matches(|c: char| c.is_ascii_digit())
+                            .to_ascii_lowercase()
+                    };
+                    let own = string(t, "description");
+                    out.push(Vector {
+                        description: if own.is_empty() {
+                            string(e, "description")
+                        } else {
+                            own
+                        },
+                        code,
+                        browsers: browsers(t),
+                        interaction: flag(t, "interaction"),
+                        tag: element,
+                        event: event.clone(),
+                        context: string(t, "context"),
+                        hash: string(t, "hash"),
+                        url: string(t, "url"),
+                        ..Vector::default()
+                    });
+                }
+            }
+            out
+        }
+        "angularjs" => as_array(file, &doc)
+            .iter()
+            .map(|v| {
+                let range = string(v, "versionRange");
+                let (since, until) = angular_range(&range);
+                Vector {
+                    description: format!("AngularJS {range}"),
+                    code: string(v, "vector"),
+                    browsers: browsers(v),
+                    interaction: flag(v, "interaction"),
+                    hash: string(v, "hash"),
+                    version: range,
+                    since,
+                    until,
+                    kind: string(v, "type"),
+                    csp: flag(v, "csp"),
+                    ..Vector::default()
+                }
+            })
+            .collect(),
+        "vuejs" => as_array(file, &doc)
+            .iter()
+            .map(|v| {
+                let major = v
+                    .get("version")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n < 1000)
+                    .unwrap_or_else(|| panic!("{file}: version is not a major version number"));
+                let since = major * 1_000_000;
+                Vector {
+                    description: format!("Vue {major}"),
+                    code: string(v, "vector"),
+                    browsers: browsers(v),
+                    hash: string(v, "hash"),
+                    version: major.to_string(),
+                    since,
+                    until: since + 999_999,
+                    kind: string(v, "type"),
+                    csp: flag(v, "csp"),
+                    ..Vector::default()
+                }
+            })
+            .collect(),
+        "prototype-pollution" => as_array(file, &doc)
+            .iter()
+            .map(|v| Vector {
+                description: string(v, "library"),
+                code: string(v, "payload"),
+                browsers: browsers(v),
+                version: string(v, "version"),
+                setup: string(v, "frameworkCode"),
+                ..Vector::default()
+            })
+            .collect(),
+        _ => as_array(file, &doc)
+            .iter()
+            .map(|v| Vector {
+                description: string(v, "description"),
+                code: string(v, "code"),
+                browsers: browsers(v),
+                interaction: flag(v, "interaction"),
+                context: string(v, "context"),
+                hash: string(v, "hash"),
+                url: string(v, "url"),
+                content_type: match slug {
+                    "content-types" => string(v, "description"),
+                    "response-content-types" => string(v, "content-type"),
+                    _ => String::new(),
+                },
+                ..Vector::default()
+            })
+            .collect(),
+    }
+}
+
+fn as_array<'a>(file: &str, v: &'a Value) -> &'a [Value] {
+    v.as_array()
+        .unwrap_or_else(|| panic!("{file}: not an array"))
+}
+
+/// The lowercased name of the first start tag (`<` + ASCII letter) in `code`.
+fn first_start_tag(code: &str) -> Option<String> {
+    let bytes = code.as_bytes();
+    let at = (0..bytes.len().saturating_sub(1))
+        .find(|&i| bytes[i] == b'<' && bytes[i + 1].is_ascii_alphabetic())?;
+    let name: String = code[at + 1..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    Some(name.to_ascii_lowercase())
+}
+
+/// `1.4.7` → `1_004_007`: at most 3 dot-separated parts, each below 1000, missing parts 0.
+fn pack(v: &str) -> Option<u32> {
+    let parts: Vec<&str> = v.split('.').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    let mut packed = 0;
+    for i in 0..3 {
+        let n = match parts.get(i) {
+            Some(p) => p.parse::<u32>().ok().filter(|n| *n < 1000)?,
+            None => 0,
+        };
+        packed = packed * 1000 + n;
+    }
+    Some(packed)
+}
+
+/// [`pack`] of the leading `[0-9.]` run of `s` (a trailing `.` dropped).
+fn leading_version(s: &str) -> Option<u32> {
+    let end = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    pack(s[..end].trim_end_matches('.'))
+}
+
+/// The packed `(lowest, highest)` versions an AngularJS `versionRange` covers, e.g.
+/// `"1.2.27-1.2.29/1.3.0-1.3.20"` → `(1_002_027, 1_003_020)`.
+///
+/// # Panics
+/// The range has none of the known shapes.
+fn angular_range(s: &str) -> (u32, u32) {
+    if s.starts_with("All versions") {
+        return (0, u32::MAX);
+    }
+    if let Some(rest) = s.strip_prefix(">=") {
+        let lo = leading_version(rest.trim())
+            .unwrap_or_else(|| panic!("angularjs.json: bad versionRange {s:?}"));
+        return (lo, u32::MAX);
+    }
+    let mut range: Option<(u32, u32)> = None;
+    for part in s.split('/') {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (Some(lo), Some(hi)) = (leading_version(a.trim()), leading_version(b.trim())) else {
+            panic!("angularjs.json: bad versionRange {s:?}");
+        };
+        range = Some(range.map_or((lo, hi), |(l, h)| (l.min(lo), h.max(hi))));
+    }
+    range.unwrap_or_else(|| panic!("angularjs.json: bad versionRange {s:?}"))
 }
 
 /// Replaces `\uXXXX` escapes of unpaired UTF-16 surrogates with `\uFFFD` (what a browser's

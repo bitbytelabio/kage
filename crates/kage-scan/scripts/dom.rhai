@@ -10,6 +10,10 @@ fn rules() {
            background: "A message event handler does not appear to check event.origin. Any window that can reference this page can send it messages and drive its logic.",
            remediation: "Check event.origin against an allow-list before using event.data.",
            cwe: [346], references: ["https://cwe.mitre.org/data/definitions/346.html"] },
+        #{ id: "dom.prototype_pollution_gadget", name: "Prototype pollution gadget in a loaded library", severity: "info", confidence: "tentative",
+           background: "The page loads a library with a known client-side prototype pollution gadget (PortSwigger XSS cheat sheet). If any code on the page lets an attacker set properties on Object.prototype, for example by merging URL query or hash parameters into an object, the gadget turns that into script execution.",
+           remediation: "Remove prototype pollution sources (unsafe recursive merges, query or hash parsers that accept __proto__ or constructor.prototype), freeze Object.prototype where possible, and keep the library up to date.",
+           cwe: [1321], references: ["https://cwe.mitre.org/data/definitions/1321.html", "https://portswigger.net/web-security/cross-site-scripting/cheat-sheet#prototype-pollution"] },
     ]
 }
 fn is_html(ex) {
@@ -35,6 +39,12 @@ fn scan(ex) {
         let win = body.sub_string(idx, 500);
         if !win.contains("origin") {
             out.push(#{ rule: "dom.postmessage_no_origin_check", severity: "info", title: "Message handler without an origin check", evidence: win.sub_string(0, 200), dedup_key: ex.url_template, marker: h });
+        }
+    }
+    for g in pp_gadgets() {
+        let m = regex_find(g.detect, body);
+        if type_of(m) == "string" {
+            out.push(#{ rule: "dom.prototype_pollution_gadget", severity: "info", title: "Prototype pollution gadget: " + g.name, evidence: (m + " · gadget: " + g.payload).sub_string(0, 200), dedup_key: g.name, marker: m });
         }
     }
     out

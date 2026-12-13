@@ -586,6 +586,122 @@ fn injection_checks_file_their_rules() {
     );
 }
 
+/// `s` with every `<` dropped unless it opens or closes an `img` tag (any case).
+fn img_only(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        if c == '<' {
+            let rest = &s[i + 1..];
+            let rest = rest.strip_prefix('/').unwrap_or(rest);
+            if !rest.get(..3).is_some_and(|t| t.eq_ignore_ascii_case("img")) {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[test]
+fn xss_cheatsheet_vectors_file_their_rules() {
+    let p = Project::new("active-xss-cheatsheet");
+    p.ok("t", &["config", "set", "pacer.rps", "1000"]);
+    let app = Target::start(|r| {
+        let target = r.line.split_whitespace().nth(1).unwrap_or("/");
+        let path = target.split('?').next().unwrap_or("/");
+        let query = target.split_once('?').map_or("", |(_, q)| q);
+        let v = query
+            .split('&')
+            .find_map(|kv| {
+                let (k, val) = kv.split_once('=')?;
+                (unescape(k) == "v").then(|| unescape(val))
+            })
+            .unwrap_or_default();
+        let body = match path {
+            "/imgonly" => format!("<html><body>{}</body></html>", img_only(&v)),
+            "/jsstr" => format!(
+                "<html><body><script>var s = '{}';</script></body></html>",
+                v.replace('<', "\\x3c")
+                    .replace('>', "\\x3e")
+                    .replace('"', "\\\"")
+            ),
+            "/attr" => format!(
+                "<html><body><input value=\"{}\"></body></html>",
+                v.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            ),
+            "/href" => format!(
+                "<html><body><a href=\"{}\">x</a></body></html>",
+                html_escape(&v.replace("javascript:", ""))
+            ),
+            "/ng" => format!(
+                "<html ng-app><head><script src=\"/js/angular/1.4.7/angular.min.js\"></script></head><body>Hi {}</body></html>",
+                html_escape(&v)
+            ),
+            "/vue" => format!(
+                "<html><head><script src=\"https://unpkg.com/vue@2.6.14/dist/vue.js\"></script></head><body><div id=app>{}</div></body></html>",
+                v.replace("{{", "").replace("}}", "")
+            ),
+            "/plain" => format!("<p>{}</p>", html_escape(&v)),
+            _ => return (404, "text/plain", "nope".to_owned()),
+        };
+        (200, "text/html", body)
+    });
+    let (tag, proxy) = (tag(&p), p.proxy());
+    let paths = ["imgonly", "jsstr", "attr", "href", "ng", "vue", "plain"];
+    let mut ids = Vec::new();
+    for path in paths {
+        fetch(&proxy, &tag, &app.url(&format!("/{path}?v=a")));
+        ids.push(exchange(&p, &format!("/{path}?v=a")));
+    }
+    let job = p.json(
+        "t",
+        &[
+            "job",
+            "start",
+            "scan",
+            "--from",
+            &ids.join(","),
+            "--builtin",
+            "xss,csti,dangling-markup",
+            "--strength",
+            "medium",
+        ],
+    );
+    let done = wait_job(&p, &job);
+    assert_eq!(done["state"], "done", "{done}");
+    let found = issues_with_url(&p);
+    let find = |path: &str, rule: &str, title: &str| {
+        found
+            .iter()
+            .find(|(i, url)| {
+                i["rule"] == rule
+                    && url.contains(path)
+                    && i["title"].as_str().is_some_and(|t| t.contains(title))
+            })
+            .unwrap_or_else(|| panic!("no {rule} {title:?} finding for {path}: {found:?}"))
+    };
+    find("/imgonly", "xss-reflected", "(filter bypass)");
+    find("/imgonly", "dangling-markup", "Dangling markup");
+    find("/jsstr", "xss-script", "(JavaScript string breakout)");
+    find("/attr", "xss-attribute", "(attribute breakout)");
+    find("/href", "xss-url", "(javascript: URL filter bypass)");
+    find("/vue", "csti", "(Vue directive)");
+    let ng = find("/ng", "csti", "Client-side template injection");
+    let shown = p.json("t", &["issue", "show", &ng.0["id"].to_string()]);
+    assert!(
+        shown["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("Sandbox escape for AngularJS 1.4.7")),
+        "{shown}"
+    );
+    assert!(
+        !found.iter().any(|(_, url)| url.contains("/plain")),
+        "the benign page got findings: {found:?}"
+    );
+}
+
 #[test]
 fn request_checks_file_their_rules() {
     let p = Project::new("active-request");

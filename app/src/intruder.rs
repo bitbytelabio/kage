@@ -66,7 +66,39 @@ const ATTACKS: &[&str] = &[
     "Cluster bomb attack",
 ];
 const ATTACK_KEYS: [&str; 4] = ["sniper", "battering_ram", "pitchfork", "cluster_bomb"];
-const PAYLOAD_TYPES: &[&str] = &["Simple list", "Numbers", "Null payloads", "URL bypass"];
+const PAYLOAD_TYPES: &[&str] = &[
+    "Simple list",
+    "Numbers",
+    "Null payloads",
+    "URL bypass",
+    "XSS cheat sheet",
+];
+/// `xss:` generator categories (the daemon rejects an unknown one with the real list).
+const XSS_CATEGORIES: &[&str] = &[
+    "all",
+    "angularjs",
+    "classic",
+    "consuming-tags",
+    "content-types",
+    "dangling-markup",
+    "encodings",
+    "events",
+    "file-uploads",
+    "frameworks",
+    "hoisting",
+    "math-ml",
+    "obfuscation",
+    "polyglot",
+    "protocols",
+    "prototype-pollution",
+    "response-content-types",
+    "restricted-characters",
+    "special-tags",
+    "useful-tags",
+    "vuejs",
+    "waf-bypass-global-obj",
+];
+const XSS_BROWSERS: &[&str] = &["Any browser", "Chrome", "Firefox", "Safari", "Edge"];
 /// `url:` generator lists (the daemon rejects an unknown one with the real list).
 const URL_LISTS: &[&str] = &[
     "all",
@@ -276,6 +308,26 @@ struct PayloadSet {
     url_tag: usize,
     attacker: Entity<InputState>,
     allowed: Entity<InputState>,
+    /// Index into [`XSS_CATEGORIES`].
+    xss_category: usize,
+    /// Index into [`XSS_BROWSERS`].
+    xss_browser: usize,
+    /// Only vectors that run without user interaction.
+    xss_no_interaction: bool,
+}
+
+/// The `xss:` generator for the picked category, browser (0 = any) and interaction filter.
+fn xss_spec(category: usize, browser: usize, no_interaction: bool) -> String {
+    let browser = if browser == 0 {
+        String::new()
+    } else {
+        XSS_BROWSERS[browser].to_ascii_lowercase()
+    };
+    format!(
+        "xss:{}:{browser}:{}",
+        XSS_CATEGORIES[category],
+        if no_interaction { "none" } else { "" }
+    )
 }
 
 impl PayloadSet {
@@ -301,10 +353,14 @@ impl PayloadSet {
             url_tag: 0,
             attacker: field("Attacker host", window, cx),
             allowed: field("Allowed host", window, cx),
+            xss_category: 0,
+            xss_browser: 0,
+            xss_no_interaction: true,
         }
     }
 
-    /// The set as `job.start` takes it: an array, or a `num:` / `null:` / `url:` generator.
+    /// The set as `job.start` takes it: an array, or a `num:` / `null:` / `url:` / `xss:`
+    /// generator.
     fn spec(&self, cx: &App) -> Result<Value, String> {
         let int = |f: &Entity<InputState>, name: &str| {
             f.read(cx)
@@ -339,7 +395,7 @@ impl PayloadSet {
                 }
                 Ok(json!(format!("null:{n}")))
             }
-            _ => {
+            3 => {
                 let attacker = self.attacker.read(cx).value();
                 let allowed = self.allowed.read(cx).value();
                 let (attacker, allowed) = (attacker.trim(), allowed.trim());
@@ -357,6 +413,11 @@ impl PayloadSet {
                     URL_LISTS[self.url_list]
                 )))
             }
+            _ => Ok(json!(xss_spec(
+                self.xss_category,
+                self.xss_browser,
+                self.xss_no_interaction
+            ))),
         }
     }
 }
@@ -1213,7 +1274,7 @@ impl IntruderView {
                 )
                 .child(widgets::label("null payloads", cx))
                 .into_any_element(),
-            (Some(set), _) => v_flex()
+            (Some(set), 3) => v_flex()
                 .gap_2()
                 .child(
                     h_flex()
@@ -1269,6 +1330,64 @@ impl IntruderView {
                 )
                 .child(widgets::label(
                     "Empty hosts keep <attacker>/<allowed>; PortSwigger URL validation bypass cheat sheet.",
+                    cx,
+                ))
+                .into_any_element(),
+            (Some(set), _) => v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(widgets::label("Category", cx))
+                        .child(widgets::choice(
+                            "xss-category",
+                            XSS_CATEGORIES,
+                            set.xss_category,
+                            cx,
+                            move |view: &mut Self, i, _, cx| {
+                                let ix = view.active;
+                                if let Some(s) =
+                                    view.attacks.get_mut(ix).and_then(|a| a.sets.get_mut(position))
+                                {
+                                    s.xss_category = i;
+                                }
+                                cx.notify();
+                            },
+                        ))
+                        .child(widgets::label("Browser", cx))
+                        .child(widgets::choice(
+                            "xss-browser",
+                            XSS_BROWSERS,
+                            set.xss_browser,
+                            cx,
+                            move |view: &mut Self, i, _, cx| {
+                                let ix = view.active;
+                                if let Some(s) =
+                                    view.attacks.get_mut(ix).and_then(|a| a.sets.get_mut(position))
+                                {
+                                    s.xss_browser = i;
+                                }
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Checkbox::new("xss-no-interaction")
+                        .label("Only vectors that need no user interaction")
+                        .checked(set.xss_no_interaction)
+                        .on_click(cx.listener(move |view, on: &bool, _, cx| {
+                            let ix = view.active;
+                            if let Some(s) =
+                                view.attacks.get_mut(ix).and_then(|a| a.sets.get_mut(position))
+                            {
+                                s.xss_no_interaction = *on;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(widgets::label(
+                    "PortSwigger XSS cheat sheet; CR/LF are sent as %0D/%0A.",
                     cx,
                 ))
                 .into_any_element(),
@@ -1880,6 +1999,8 @@ impl Render for IntruderView {
             .size_full()
             .child(
                 widgets::toolbar(cx)
+                    .flex_wrap()
+                    .py_1()
                     .child(widgets::tabs(
                         "intruder-mode",
                         &modes,
@@ -1960,12 +2081,13 @@ impl Render for IntruderView {
                             cx.notify();
                         },
                     ))
-                    .child(div().flex_1())
                     .child(
-                        widgets::button("attack-start", "Start attack", cx)
-                            .primary()
-                            .disabled(busy || running)
-                            .on_click(cx.listener(|view, _, window, cx| view.start(window, cx))),
+                        div().ml_auto().child(
+                            widgets::button("attack-start", "Start attack", cx)
+                                .primary()
+                                .disabled(busy || running)
+                                .on_click(cx.listener(|view, _, window, cx| view.start(window, cx))),
+                        ),
                     ),
             )
             .when_some(a.error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
@@ -2121,5 +2243,7 @@ mod tests {
         assert_eq!(list_items("a\r\n\nb\n"), ["a", "b"]);
         assert_eq!(positions("a§1§b§2§"), 2);
         assert_eq!(with_newline("a"), "a\n");
+        assert_eq!(xss_spec(7, 1, true), "xss:events:chrome:none");
+        assert_eq!(xss_spec(0, 0, false), "xss:all::");
     }
 }
