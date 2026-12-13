@@ -3,6 +3,7 @@
 
 pub(super) mod accounts;
 pub(super) mod authz;
+pub(super) mod captcha;
 pub(super) mod mail;
 pub(super) mod personas;
 pub(super) mod recorder;
@@ -25,12 +26,13 @@ use super::{
     widgets,
 };
 
-const TABS: [&str; 6] = [
+const TABS: [&str; 7] = [
     "Personas",
     "Login recorder",
     "Accounts",
     "Secrets",
     "Mail",
+    "Captcha",
     "Authz",
 ];
 
@@ -169,6 +171,7 @@ pub(super) struct IdentityView {
     pub(super) accounts: Entity<accounts::AccountsPanel>,
     pub(super) secrets: Entity<secrets::SecretsPanel>,
     pub(super) mail: Entity<mail::MailPanel>,
+    pub(super) captcha: Entity<captcha::CaptchaPanel>,
     pub(super) authz: Entity<authz::AuthzPanel>,
     _subscriptions: Vec<Subscription>,
 }
@@ -181,14 +184,19 @@ impl IdentityView {
         let authz = cx.new(|cx| authz::AuthzPanel::new(window, cx));
         // Authz lists the personas: a persona created or deleted here reloads it.
         let watch = authz.clone();
-        let subscriptions =
-            vec![
-                cx.subscribe_in(&personas, window, move |_, _, e: &ToolEvent, window, cx| {
-                    if matches!(e, ToolEvent::Info(_)) {
-                        watch.update(cx, |v, cx| v.changed(window, cx));
-                    }
-                }),
-            ];
+        let captcha = cx.new(|cx| captcha::CaptchaPanel::new(window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&personas, window, move |_, _, e: &ToolEvent, window, cx| {
+                if matches!(e, ToolEvent::Info(_)) {
+                    watch.update(cx, |v, cx| v.changed(window, cx));
+                }
+            }),
+            cx.subscribe_in(
+                &captcha,
+                window,
+                |view, _, _: &captcha::OpenSecrets, window, cx| view.select(3, window, cx),
+            ),
+        ];
         Self {
             tab: 0,
             personas,
@@ -196,6 +204,7 @@ impl IdentityView {
             accounts: cx.new(|cx| accounts::AccountsPanel::new(window, cx)),
             secrets: cx.new(|cx| secrets::SecretsPanel::new(window, cx)),
             mail: cx.new(|cx| mail::MailPanel::new(window, cx)),
+            captcha,
             authz,
             _subscriptions: subscriptions,
         }
@@ -207,6 +216,7 @@ impl IdentityView {
         self.accounts.update(cx, |v, cx| v.ready(window, cx));
         self.secrets.update(cx, |v, cx| v.ready(window, cx));
         self.mail.update(cx, |v, cx| v.ready(window, cx));
+        self.captcha.update(cx, |v, cx| v.ready(window, cx));
         self.authz.update(cx, |v, cx| v.ready(window, cx));
     }
 
@@ -216,6 +226,7 @@ impl IdentityView {
         self.accounts.update(cx, |v, cx| v.reset(window, cx));
         self.secrets.update(cx, |v, cx| v.reset(window, cx));
         self.mail.update(cx, |v, cx| v.reset(window, cx));
+        self.captcha.update(cx, |v, cx| v.reset(window, cx));
         self.authz.update(cx, |v, cx| v.reset(window, cx));
     }
 
@@ -239,9 +250,12 @@ impl IdentityView {
                 self.accounts.update(cx, |v, cx| v.changed(window, cx));
             }
             "mail" => self.mail.update(cx, |v, cx| v.changed(window, cx)),
+            "captcha" => self.captcha.update(cx, |v, cx| v.changed(window, cx)),
             "browser" => {
                 self.recorder.update(cx, |v, cx| v.changed(window, cx));
                 self.personas.update(cx, |v, cx| v.changed(window, cx));
+                // Its profile list.
+                self.captcha.update(cx, |v, cx| v.changed(window, cx));
             }
             _ => (),
         }
@@ -255,7 +269,7 @@ impl IdentityView {
         cx: &mut Context<Self>,
     ) {
         if let Handoff::Exchange { id, .. } = handoff {
-            self.select(5, window, cx);
+            self.select(6, window, cx);
             self.authz
                 .update(cx, |v, cx| v.add_exchange(id, window, cx));
         }
@@ -270,6 +284,7 @@ impl IdentityView {
             2 => self.accounts.update(cx, |v, cx| v.changed(window, cx)),
             3 => self.secrets.update(cx, |v, cx| v.changed(window, cx)),
             4 => self.mail.update(cx, |v, cx| v.changed(window, cx)),
+            5 => self.captcha.update(cx, |v, cx| v.changed(window, cx)),
             _ => self.authz.update(cx, |v, cx| v.changed(window, cx)),
         }
         cx.notify();
@@ -285,6 +300,7 @@ impl Render for IdentityView {
             2 => self.accounts.clone().into_any_element(),
             3 => self.secrets.clone().into_any_element(),
             4 => self.mail.clone().into_any_element(),
+            5 => self.captcha.clone().into_any_element(),
             _ => self.authz.clone().into_any_element(),
         };
         widgets::island(cx)

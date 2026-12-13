@@ -228,7 +228,7 @@ impl ToolEntity {
             (Self::Browser(v), "browser") => v.update(cx, |v, cx| v.changed(window, cx)),
             (
                 Self::Identity(v),
-                "browser" | "browser-record" | "vault-reveal" | "passkey" | "mail",
+                "browser" | "browser-record" | "vault-reveal" | "passkey" | "mail" | "captcha",
             ) => v.update(cx, |v, cx| v.event(kind, window, cx)),
             _ => (),
         }
