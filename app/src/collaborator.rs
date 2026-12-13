@@ -5,7 +5,7 @@ use gpui::{
         ActiveTheme, Disableable,
         button::ButtonVariants,
         checkbox::Checkbox,
-        h_flex,
+        h_flex, h_resizable,
         input::{Editor, EditorState, InputEvent, InputState},
         resizable_panel,
         table::{TableEvent, TableState},
@@ -14,7 +14,7 @@ use gpui::{
     prelude::*,
     *,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use kage_query::url::contains_ci;
@@ -22,13 +22,14 @@ use kage_query::url::contains_ci;
 use super::{
     events, field, fill,
     grid::{self, Grid, GridRow},
+    highlight,
     preferences::Tool,
     shared::{self, Debounce, Handoff, ToolEvent},
     widgets,
 };
 
 /// An `oast.poll` hit.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Hit {
     id: i64,
@@ -38,10 +39,27 @@ struct Hit {
     smtp_from: String,
     exchange: Option<String>,
     raw: String,
-    /// When this app received it.
-    #[serde(skip)]
-    seen: i64,
+    /// When the daemon stored it (unix seconds).
+    t: i64,
 }
+
+/// An `oast.ls` probe.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct Probe {
+    probe: String,
+    domain: String,
+    label: String,
+    t: i64,
+    hits: i64,
+}
+
+#[derive(Deserialize)]
+struct Probes {
+    items: Vec<Probe>,
+}
+
+const TIME: &str = "%H:%M:%S %-d %b %Y";
 
 #[derive(Deserialize)]
 struct Hits {
@@ -65,6 +83,17 @@ pub(super) struct CollaboratorView {
     hits: Vec<Hit>,
     shown: Vec<usize>,
     table: Entity<TableState<Grid>>,
+    /// `oast.ls`, newest first, and the payload list (row 0 = All payloads).
+    probes: Vec<Probe>,
+    probe_table: Entity<TableState<Grid>>,
+    /// The probe the hits are filtered to.
+    probe_filter: Option<String>,
+    /// New payloads' label ("desktop" when empty).
+    label: Entity<InputState>,
+    /// Clear: hits up to this id are hidden (view only).
+    cleared: i64,
+    probes_task: Option<Task<()>>,
+    save_task: Option<Task<()>>,
     detail: Entity<EditorState>,
     count: Entity<InputState>,
     search: Entity<InputState>,
@@ -89,8 +118,19 @@ impl CollaboratorView {
                 ("Time", 170.),
                 ("Type", 70.),
                 ("Payload", 220.),
+                ("Label", 120.),
                 ("Source IP address", 160.),
                 ("Comment", 220.),
+            ]),
+            window,
+            cx,
+        );
+        let probe_table = grid::state(
+            Grid::new(&[
+                ("Payload", 200.),
+                ("Label", 110.),
+                ("Created", 150.),
+                ("Hits", 60.),
             ]),
             window,
             cx,
@@ -105,15 +145,32 @@ impl CollaboratorView {
                     && view.selected != Some(key)
                 {
                     view.selected = Some(key);
-                    let raw = view
-                        .hits
-                        .get(key)
-                        .map(|h| h.raw.clone())
-                        .unwrap_or_default();
-                    view.detail.update(cx, |d, cx| d.set_value(raw, window, cx));
+                    let (raw, lang) = view.hits.get(key).map_or((String::new(), "text"), |h| {
+                        let http = h.protocol.to_ascii_lowercase().starts_with("http");
+                        (h.raw.clone(), if http { "http" } else { "text" })
+                    });
+                    view.detail.update(cx, |d, cx| {
+                        d.set_highlighter(lang, cx);
+                        d.set_value(raw, window, cx);
+                    });
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(
+                &probe_table,
+                window,
+                |view, table, e: &TableEvent, _, cx| {
+                    if let TableEvent::SelectRow(row) = e
+                        && let Some(key) = table.read(cx).delegate().key(*row)
+                    {
+                        view.probe_filter = key
+                            .checked_sub(1)
+                            .and_then(|i| view.probes.get(i))
+                            .map(|p| p.probe.clone());
+                        view.update_table(cx);
+                    }
+                },
+            ),
             cx.subscribe(&search, |view, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     view.update_table(cx);
@@ -125,10 +182,19 @@ impl CollaboratorView {
             shown: Vec::new(),
             table,
             detail: cx.new(|cx| {
-                EditorState::new(window, cx)
+                let mut e = EditorState::new(window, cx)
                     .line_number(true)
-                    .soft_wrap(true)
+                    .soft_wrap(true);
+                highlight::install(&mut e, "text", cx);
+                e
             }),
+            probes: Vec::new(),
+            probe_table,
+            probe_filter: None,
+            label: field("desktop", window, cx),
+            cleared: 0,
+            probes_task: None,
+            save_task: None,
             count,
             search,
             kinds: [true; 3],
@@ -145,10 +211,16 @@ impl CollaboratorView {
 
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load(window, cx);
+        self.load_probes(window, cx);
     }
 
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hits.clear();
+        self.probes.clear();
+        self.probe_filter = None;
+        self.cleared = 0;
+        self.probes_task = None;
+        self.save_task = None;
         self.selected = None;
         self.last_id = 0;
         self.task = None;
@@ -162,8 +234,103 @@ impl CollaboratorView {
     pub(super) fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.debounce
             .schedule(window, cx, 300, |view: &mut Self, window, cx| {
-                view.load(window, cx)
+                view.load(window, cx);
+                view.load_probes(window, cx);
             });
+    }
+
+    /// The payloads pane: `oast.ls`, newest first.
+    fn load_probes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.probes_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "oast.ls",
+            json!({"limit": 200}),
+            |view: &mut Self, result: Result<Probes, String>, _, cx| {
+                view.probes_task = None;
+                match result {
+                    Ok(p) => {
+                        view.probes = p.items;
+                        view.update_probes(cx);
+                        // Labels join from the probes.
+                        view.update_table(cx);
+                    }
+                    Err(e) => view.error = Some(e),
+                }
+            },
+        ));
+    }
+
+    fn update_probes(&mut self, cx: &mut Context<Self>) {
+        let total: i64 = self.probes.iter().map(|p| p.hits).sum();
+        let mut rows = vec![GridRow::new(
+            0,
+            [
+                "All payloads".to_owned(),
+                String::new(),
+                String::new(),
+                total.to_string(),
+            ],
+        )];
+        rows.extend(self.probes.iter().enumerate().map(|(i, p)| {
+            GridRow::new(
+                i + 1,
+                [
+                    p.domain.clone(),
+                    p.label.clone(),
+                    events::local_time(p.t, TIME),
+                    p.hits.to_string(),
+                ],
+            )
+            .sort_key(2, p.t)
+            .sort_key(3, p.hits)
+        }));
+        let selected = match &self.probe_filter {
+            Some(f) => self
+                .probes
+                .iter()
+                .position(|p| &p.probe == f)
+                .map(|i| i + 1),
+            None => Some(0),
+        };
+        self.probe_table.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(rows);
+            match selected.and_then(|key| t.delegate().index_of(key)) {
+                Some(row) => t.set_selected_row(row, cx),
+                None => cx.notify(),
+            }
+        });
+    }
+
+    fn label_of(&self, probe: &str) -> String {
+        self.probes
+            .iter()
+            .find(|p| p.probe == probe)
+            .map(|p| p.label.clone())
+            .unwrap_or_default()
+    }
+
+    /// Export JSON…: the interactions shown.
+    fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hits: Vec<&Hit> = self
+            .shown
+            .iter()
+            .filter_map(|&i| self.hits.get(i))
+            .collect();
+        let text = serde_json::to_string_pretty(&hits).unwrap_or_default();
+        self.save_task = Some(shared::save_as(
+            window,
+            cx,
+            "collaborator-interactions.json",
+            move |_| async move { Ok(text) },
+            |view: &mut Self, result, _, _| {
+                view.save_task = None;
+                if let Err(e) = result {
+                    view.error = Some(format!("Export: {e}"));
+                }
+            },
+        ));
     }
 
     /// Appends stored hits newer than the last one shown.
@@ -182,7 +349,10 @@ impl CollaboratorView {
                         let now = events::now();
                         for mut hit in hits.items {
                             view.last_id = view.last_id.max(hit.id);
-                            hit.seen = now;
+                            // A daemon from before hit times: when this app saw it.
+                            if hit.t == 0 {
+                                hit.t = now;
+                            }
                             view.hits.push(hit);
                         }
                         view.update_table(cx);
@@ -225,6 +395,10 @@ impl CollaboratorView {
             }
         };
         let with_location = self.with_location;
+        let label = match self.label.read(cx).value().trim() {
+            "" => "desktop".to_owned(),
+            l => l.to_owned(),
+        };
         self.error = None;
         self.task = Some(shared::spawn(
             window,
@@ -233,14 +407,15 @@ impl CollaboratorView {
                 let mut domains = Vec::with_capacity(n);
                 for _ in 0..n {
                     let probe: Value =
-                        super::live::call(&mut api, false, "oast.new", json!({"label": "desktop"}))
+                        super::live::call(&mut api, false, "oast.new", json!({"label": label}))
                             .await?;
                     domains.push(probe["domain"].as_str().unwrap_or_default().to_owned());
                 }
                 Ok(domains)
             },
-            move |view: &mut Self, result: Result<Vec<String>, String>, _, cx| {
+            move |view: &mut Self, result: Result<Vec<String>, String>, window, cx| {
                 view.task = None;
+                view.load_probes(window, cx);
                 match result {
                     Ok(domains) => {
                         let text = domains
@@ -273,6 +448,8 @@ impl CollaboratorView {
                     .iter()
                     .position(|k| h.protocol.to_ascii_uppercase().starts_with(k));
                 kind.is_none_or(|k| self.kinds[k])
+                    && h.id > self.cleared
+                    && self.probe_filter.as_ref().is_none_or(|p| &h.probe == p)
                     && (contains_ci(&h.raw, &needle)
                         || contains_ci(&h.from, &needle)
                         || contains_ci(&h.probe, &needle))
@@ -288,14 +465,16 @@ impl CollaboratorView {
                     i,
                     [
                         h.id.to_string(),
-                        events::local_time(h.seen, "%H:%M:%S %-d %b %Y"),
+                        events::local_time(h.t, TIME),
                         h.protocol.to_ascii_uppercase(),
                         h.probe.trim_start_matches("kage://oast/").to_owned(),
+                        self.label_of(&h.probe),
                         h.from.clone(),
                         h.smtp_from.clone(),
                     ],
                 )
-                .sort_key(1, h.seen)
+                .sort_key(0, h.id)
+                .sort_key(1, h.t)
             })
             .collect();
         let selected = self.selected;
@@ -355,11 +534,49 @@ impl Render for CollaboratorView {
                     view.update_table(cx);
                 }))
         });
-        let has_exchange = self
-            .selected
-            .and_then(|k| self.hits.get(k))
-            .is_some_and(|h| h.exchange.is_some());
-        let body = if self.hits.is_empty() {
+        let hit = self.selected.and_then(|k| self.hits.get(k));
+        let has_exchange = hit.is_some_and(|h| h.exchange.is_some());
+        let facts: Vec<(&str, String)> = hit
+            .map(|h| {
+                vec![
+                    ("Type", h.protocol.to_ascii_uppercase()),
+                    ("From", h.from.clone()),
+                    ("SMTP From", h.smtp_from.clone()),
+                    (
+                        "Probe",
+                        h.probe.trim_start_matches("kage://oast/").to_owned(),
+                    ),
+                    ("Label", self.label_of(&h.probe)),
+                    ("Time", events::local_time(h.t, TIME)),
+                    (
+                        "Exchange",
+                        h.exchange.as_deref().map_or_else(String::new, |x| {
+                            x.trim_start_matches("kage://ex/").to_owned()
+                        }),
+                    ),
+                ]
+                .into_iter()
+                .filter(|(_, v)| !v.is_empty())
+                .collect()
+            })
+            .unwrap_or_default();
+        let payloads = v_flex()
+            .size_full()
+            .border_r_1()
+            .border_color(t.border)
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .child(widgets::heading("Payloads", cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(grid::table(&self.probe_table, cx).accessibility_label("Payloads")),
+            );
+        let hits = if self.hits.is_empty() {
             widgets::empty(
                 "Your interactions will appear here",
                 "Click \"Copy to clipboard\" to generate payloads that you can use when testing.",
@@ -397,6 +614,28 @@ impl Render for CollaboratorView {
                                         )
                                     }),
                             )
+                            .when(!facts.is_empty(), |el| {
+                                el.child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .px_3()
+                                        .pb_1()
+                                        .gap_x_4()
+                                        .gap_y_1()
+                                        .children(facts.into_iter().map(|(k, v)| {
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div().text_color(t.muted_foreground).child(k),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(t.mono_font_family.clone())
+                                                        .child(v),
+                                                )
+                                        })),
+                                )
+                            })
                             .child(
                                 div().flex_1().min_h_0().child(
                                     Editor::new(&self.detail)
@@ -410,6 +649,10 @@ impl Render for CollaboratorView {
                 )
                 .into_any_element()
         };
+        let width = window.viewport_size().width;
+        let body = h_resizable("oast-panes")
+            .child(resizable_panel().size(width * 0.28).child(payloads))
+            .child(resizable_panel().child(hits));
         widgets::island(cx)
             .child(
                 widgets::toolbar(cx)
@@ -419,6 +662,7 @@ impl Render for CollaboratorView {
                         "Payloads to generate",
                         cx,
                     )))
+                    .child(div().w(px(120.)).child(widgets::input(&self.label, "Payload label", cx)))
                     .child(
                         widgets::button("oast-copy", "Copy to clipboard", cx)
                             .primary()
@@ -435,6 +679,29 @@ impl Render for CollaboratorView {
                             })),
                     )
                     .child(div().flex_1())
+                    .child(
+                        widgets::button("oast-clear", "Clear", cx)
+                            .ghost()
+                            .disabled(self.shown.is_empty())
+                            .tooltip("Hide the interactions shown now (view only: they come back when the project reopens)")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.cleared = view
+                                    .shown
+                                    .iter()
+                                    .filter_map(|&i| view.hits.get(i))
+                                    .map(|h| h.id)
+                                    .max()
+                                    .unwrap_or(view.cleared)
+                                    .max(view.cleared);
+                                view.update_table(cx);
+                            })),
+                    )
+                    .child(
+                        widgets::button("oast-export", "Export JSON…", cx)
+                            .ghost()
+                            .disabled(self.shown.is_empty() || self.save_task.is_some())
+                            .on_click(cx.listener(|view, _, window, cx| view.export(window, cx))),
+                    )
                     .child(
                         widgets::button("oast-poll", "Poll now", cx)
                             .disabled(busy)
@@ -480,5 +747,8 @@ mod tests {
         .unwrap();
         assert_eq!(hit.exchange, None);
         assert_eq!(hit.protocol, "dns");
+        assert_eq!(hit.t, 0, "a daemon from before hit times");
+        let back = serde_json::to_value(&hit).unwrap();
+        assert_eq!(back["probe"], "kage://oast/n1");
     }
 }

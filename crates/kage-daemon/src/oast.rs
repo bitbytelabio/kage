@@ -54,6 +54,8 @@ pub(crate) struct Hit {
     pub smtp_from: String,
     pub exchange: String,
     pub threshold: String,
+    /// When the hit was stored (`oast_hits.ts`).
+    pub ts: i64,
 }
 
 impl Hit {
@@ -70,6 +72,7 @@ impl Hit {
             "smtp_from": self.smtp_from,
             "exchange": if self.exchange.is_empty() { Value::Null } else { json!(format!("kage://ex/{}", self.exchange)) },
             "raw": raw,
+            "t": self.ts,
         })
     }
 }
@@ -436,9 +439,10 @@ impl Oast {
             String::new()
         };
         let c = self.state.conn();
+        let ts = now();
         c.execute(
             "INSERT INTO oast_hits(nonce,protocol,remote,q_type,full_id,raw_request,smtp_from,ts,exchange) VALUES(?,?,?,?,?,?,?,?,?)",
-            params![nonce, i.protocol, i.remote_address, i.q_type, i.full_id, i.raw_request, i.smtp_from, now(), exchange],
+            params![nonce, i.protocol, i.remote_address, i.q_type, i.full_id, i.raw_request, i.smtp_from, ts, exchange],
         )
         .map_err(db_err)?;
         Ok(Some(Hit {
@@ -453,6 +457,7 @@ impl Oast {
             smtp_from: i.smtp_from.clone(),
             exchange,
             threshold,
+            ts,
         }))
     }
 
@@ -466,7 +471,7 @@ impl Oast {
         let c = self.state.conn();
         let mut stmt = c
             .prepare(
-                "SELECT h.id,h.nonce,h.protocol,h.remote,p.purpose,p.label,p.session,h.raw_request,h.smtp_from,h.exchange,p.threshold FROM oast_hits h JOIN oast_probes p ON p.nonce=h.nonce WHERE (?1 IS NULL OR h.nonce=?1) AND h.id>?2 ORDER BY h.id LIMIT ?3",
+                "SELECT h.id,h.nonce,h.protocol,h.remote,p.purpose,p.label,p.session,h.raw_request,h.smtp_from,h.exchange,p.threshold,h.ts FROM oast_hits h JOIN oast_probes p ON p.nonce=h.nonce WHERE (?1 IS NULL OR h.nonce=?1) AND h.id>?2 ORDER BY h.id LIMIT ?3",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -483,6 +488,7 @@ impl Oast {
                     smtp_from: r.get(8)?,
                     exchange: r.get(9)?,
                     threshold: r.get(10)?,
+                    ts: r.get(11)?,
                 })
             })
             .map_err(db_err)?;
@@ -582,6 +588,10 @@ mod tests {
         let hits = o.poll(None, |_| String::new()).await.expect("poll");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].nonce, nonce);
+        assert!(hits[0].ts > 0);
+        let stored = o.hits(Some(&nonce), 0, 10).expect("hits");
+        assert_eq!(stored[0].ts, hits[0].ts, "the stored time reads back");
+        assert_eq!(stored[0].json()["t"], json!(hits[0].ts));
 
         // Another server: the session on the old one is dropped.
         f.config
