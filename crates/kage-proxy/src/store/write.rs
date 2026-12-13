@@ -173,6 +173,9 @@ impl Traffic {
         lines: &[TraceLine],
         meta: RecordMeta,
     ) {
+        if meta.origin == crate::origin::PROXY && !self.capture_on() {
+            return;
+        }
         // Decoded on the hook thread so the single writer does not decompress.
         let req_index = index_body(&rq.header, &rq.body);
         let resp_index = index_body(&rs.header, &rs.body);

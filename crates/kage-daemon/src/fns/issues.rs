@@ -189,10 +189,17 @@ impl Passive {
     /// Scans exchanges and files new issues; returns their ids.
     pub(crate) fn scan(&self, d: &Daemon, ids: &[String]) -> Vec<i64> {
         let mut out = Vec::new();
+        // `scan.passive_scope = in`: only traffic the scope includes (all while it has none).
+        let scope = (d.config.get().scan.passive_scope == "in")
+            .then(|| d.scope.rules())
+            .filter(|r| r.has_includes());
         for id in ids {
             let Ok(Some(v)) = d.traffic.scan_view(id, SCAN_BODY) else {
                 continue;
             };
+            if scope.as_ref().is_some_and(|r| !r.url_in(&v.url)) {
+                continue;
+            }
             let host = url::Url::parse(&v.url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))

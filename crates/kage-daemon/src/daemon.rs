@@ -801,6 +801,8 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     d.pools.sync(&d.config.get().pools);
     crate::fns::persona::restore(&d);
     crate::fns::icpt::install_hooks(&d);
+    d.traffic
+        .set_capture(d.config.get().proxy.capture.unwrap_or(true));
     if let Err(e) = crate::fns::net::apply(&d) {
         warn!(
             "[kaged] network settings in kage.toml not applied: {}",
@@ -1019,7 +1021,10 @@ async fn pump(d: Arc<Daemon>) {
                 }
             }
             _ = tick.tick() => {
-                crate::fns::issues::passive_step(&d, std::mem::take(&mut to_scan)).await;
+                // Paused (`scan.passive = false`): queued exchanges wait for the resume.
+                if d.config.get().scan.passive.unwrap_or(true) {
+                    crate::fns::issues::passive_step(&d, std::mem::take(&mut to_scan)).await;
+                }
                 crate::fns::tap::step(&d, std::mem::take(&mut to_tap)).await;
                 if dirty {
                     dirty = false;

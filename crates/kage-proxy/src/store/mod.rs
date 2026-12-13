@@ -136,6 +136,8 @@ pub struct Traffic {
     pub(crate) ws_live: Mutex<HashMap<String, crate::ws_live::LiveWs>>,
     /// Operator network rules (passthrough lists, upstream routes).
     pub(crate) net: RwLock<crate::net_rules::NetRules>,
+    /// Proxied traffic is recorded ([`Traffic::set_capture`]); tool traffic always is.
+    capture: std::sync::atomic::AtomicBool,
 }
 
 /// Options of [`Traffic::open`].
@@ -178,6 +180,17 @@ impl fmt::Debug for Traffic {
 }
 
 impl Traffic {
+    /// Turns recording of proxied traffic on or off; it is still proxied (and rewritten)
+    /// either way. Repeater, scanner, import and other tool traffic is always recorded.
+    pub fn set_capture(&self, on: bool) {
+        self.capture.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether proxied traffic is recorded.
+    pub fn capture_on(&self) -> bool {
+        self.capture.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Initializes the traffic directory tree, blob store, SQLite index, and MITM proxy.
     pub fn open(dir: impl AsRef<Path>, opts: TrafficOptions) -> Result<Arc<Self>> {
         let dir = dir.as_ref().to_path_buf();
@@ -278,6 +291,7 @@ impl Traffic {
             scope: ArcSwapOption::empty(),
             ws_live: Mutex::new(HashMap::new()),
             net: RwLock::new(crate::net_rules::NetRules::default()),
+            capture: std::sync::atomic::AtomicBool::new(true),
         });
         traffic.writer.start(Arc::downgrade(&traffic), write_rx);
 

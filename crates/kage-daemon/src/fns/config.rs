@@ -45,6 +45,10 @@ fn change(d: &Daemon, layer: Layer, key: &str, edit: Edit) -> Result<(), CallErr
     if key == "pools" || key.starts_with("pools.") {
         d.pools.sync(&d.config.get().pools);
     }
+    if key == "proxy.capture" {
+        d.traffic
+            .set_capture(d.config.get().proxy.capture.unwrap_or(true));
+    }
     Ok(())
 }
 

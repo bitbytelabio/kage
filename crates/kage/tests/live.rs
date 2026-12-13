@@ -1704,3 +1704,42 @@ fn hook_rpc_bridges_live_hooks_to_a_helper() {
     p.stop();
     let _ = child.wait();
 }
+
+#[test]
+fn capture_pause_skips_proxied_traffic_only() {
+    let p = Project::new("capture");
+    let port = http_server(b"ok".to_vec());
+    let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
+    let urls = || -> Vec<String> {
+        rows(&p.ok("cap", &["ls", "--json", "--scope", "all", "--limit", "50"]))
+            .iter()
+            .filter_map(|r| r["url"].as_str().map(str::to_owned))
+            .collect()
+    };
+    p.ok("cap", &["config", "set", "proxy.capture", "false"]);
+    let proxy = p.proxy();
+    curl(&proxy, "cap", &url("/paused"));
+    let req = json!({"method": "GET", "url": url("/tool")}).to_string();
+    p.ok(
+        "cap",
+        &[
+            "call",
+            "http.send",
+            &json!({"req": serde_json::from_str::<Value>(&req).unwrap()}).to_string(),
+        ],
+    );
+    p.ok("cap", &["config", "set", "proxy.capture", "true"]);
+    curl(&proxy, "cap", &url("/resumed"));
+    let seen = eventually(10, || {
+        let u = urls();
+        u.iter().any(|x| x.ends_with("/resumed")).then_some(u)
+    });
+    assert!(seen.iter().any(|x| x.ends_with("/tool")), "{seen:?}");
+    assert!(!seen.iter().any(|x| x.ends_with("/paused")), "{seen:?}");
+    let shown = p.json("cap", &["config", "show"]);
+    assert_eq!(shown["effective"]["proxy"]["capture"], true);
+    assert_eq!(shown["effective"]["scan"]["passive"], true);
+    assert_eq!(shown["effective"]["scan"]["passive_scope"], "all");
+    let bad = p.kage("cap", &["config", "set", "scan.passive_scope", "nope"]);
+    assert_eq!(bad.status.code(), Some(2));
+}

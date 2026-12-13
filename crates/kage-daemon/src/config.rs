@@ -154,6 +154,11 @@ pub(crate) struct ScanConfig {
     pub strength: String,
     /// tentative, firm or certain (default tentative).
     pub threshold: String,
+    /// Live passive scanning of recorded traffic (default on); off queues new exchanges until
+    /// it is turned on again.
+    pub passive: Option<bool>,
+    /// What live passive scanning reads: `all` (default) or `in` (in-scope traffic only).
+    pub passive_scope: String,
 }
 
 /// Drops a finding or overrides its severity.
@@ -179,6 +184,8 @@ pub(crate) const THRESHOLDS: &[&str] = &["tentative", "firm", "certain"];
 pub(crate) struct ProxyConfig {
     /// Address (`ip:port`) bound at daemon start; empty: the persisted one, else 127.0.0.1:8080.
     pub listen: String,
+    /// Record proxied traffic (default on); off still proxies it, storing nothing.
+    pub capture: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -250,6 +257,11 @@ impl Config {
         if c.scan.threshold.is_empty() {
             c.scan.threshold = "tentative".to_owned();
         }
+        c.scan.passive.get_or_insert(true);
+        if c.scan.passive_scope.is_empty() {
+            c.scan.passive_scope = "all".to_owned();
+        }
+        c.proxy.capture.get_or_insert(true);
         c.pools.entry("default".to_owned()).or_default();
         c
     }
@@ -317,6 +329,9 @@ pub(crate) const KEYS: &[&str] = &[
     "net.invisible",
     "scan.strength",
     "scan.threshold",
+    "scan.passive",
+    "scan.passive_scope",
+    "proxy.capture",
 ];
 
 /// Settable keys with a JSON value.
@@ -712,6 +727,14 @@ impl ConfigFile {
                 }
                 c.scan.threshold = value.to_owned();
             }
+            "scan.passive" => c.scan.passive = Some(b(value)?),
+            "scan.passive_scope" => {
+                if !matches!(value, "all" | "in") {
+                    return Err(CallError::usage("scan.passive_scope must be all or in"));
+                }
+                c.scan.passive_scope = value.to_owned();
+            }
+            "proxy.capture" => c.proxy.capture = Some(b(value)?),
             "pacer.rps" => {
                 let v: f64 = value
                     .parse()

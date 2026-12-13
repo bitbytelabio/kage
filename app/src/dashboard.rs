@@ -120,6 +120,44 @@ pub(super) fn job_matches(job: &Job, state: usize, search: &str) -> bool {
             || format!("#{}", job.id).contains(&needle))
 }
 
+/// The live tasks' settings, from `config.show`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LiveCfg {
+    passive: bool,
+    /// `all` or `in`.
+    passive_scope: String,
+    strength: String,
+    threshold: String,
+    capture: bool,
+}
+
+impl LiveCfg {
+    fn from_show(v: &Value) -> Self {
+        let e = &v["effective"];
+        let text = |v: &Value, d: &str| v.as_str().unwrap_or(d).to_owned();
+        Self {
+            passive: e["scan"]["passive"].as_bool().unwrap_or(true),
+            passive_scope: text(&e["scan"]["passive_scope"], "all"),
+            strength: text(&e["scan"]["strength"], "medium"),
+            threshold: text(&e["scan"]["threshold"], "tentative"),
+            capture: e["proxy"]["capture"].as_bool().unwrap_or(true),
+        }
+    }
+
+    /// Whether the live task is running.
+    fn on(&self, task: TaskRef) -> bool {
+        match task {
+            TaskRef::LiveAudit => self.passive,
+            TaskRef::LiveCapture => self.capture,
+            TaskRef::Job(_) => true,
+        }
+    }
+}
+
+const PASSIVE_SCOPES: [&str; 2] = ["All traffic", "In-scope only"];
+const STRENGTHS: [&str; 3] = ["low", "medium", "high"];
+const THRESHOLDS: [&str; 3] = ["tentative", "firm", "certain"];
+
 fn job_title(job: &Job) -> &str {
     if job.label.is_empty() {
         &job.kind
@@ -291,9 +329,24 @@ impl Desktop {
                     .child(
                         self.card("task-live-audit", TaskRef::LiveAudit, cx)
                             .child(Self::card_title(
-                                "1. Live audit from Proxy (all traffic)".into(),
+                                if self
+                                    .live_cfg
+                                    .as_ref()
+                                    .is_some_and(|c| c.passive_scope == "in")
+                                {
+                                    "1. Live audit from Proxy (in scope)"
+                                } else {
+                                    "1. Live audit from Proxy (all traffic)"
+                                }
+                                .into(),
                             ))
-                            .child(meta(cx).child("Passive scan checks"))
+                            .child(meta(cx).child(
+                                if self.live_cfg.as_ref().is_some_and(|c| !c.passive) {
+                                    "Passive scan checks · Paused"
+                                } else {
+                                    "Passive scan checks"
+                                },
+                            ))
                             .child(
                                 h_flex()
                                     .gap_1()
@@ -311,9 +364,14 @@ impl Desktop {
                                 ),
                             )
                             .child(meta(cx).child(format!(
-                                "{} requests · {} hosts",
+                                "{} requests · {} hosts{}",
                                 traffic.rows.len(),
-                                traffic.host_count()
+                                traffic.host_count(),
+                                if self.live_cfg.as_ref().is_some_and(|c| !c.capture) {
+                                    " · Paused"
+                                } else {
+                                    ""
+                                }
                             ))),
                     )
                     .children(job_cards)
@@ -331,6 +389,59 @@ impl Desktop {
                 .as_ref()
                 .and_then(|d| serde_json::from_value(d.clone()).ok())
         })
+    }
+
+    /// Reads the live tasks' settings (`config.show`).
+    pub(super) fn load_live_cfg(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.cfg_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "config.show",
+            json!({}),
+            |app: &mut Self, result: Result<Value, String>, _, cx| {
+                app.cfg_task = None;
+                match result {
+                    Ok(v) => app.live_cfg = Some(LiveCfg::from_show(&v)),
+                    Err(e) => app.connection.events.push(
+                        Level::Error,
+                        "connection",
+                        format!("config.show: {e}"),
+                    ),
+                }
+                cx.notify();
+            },
+        ));
+    }
+
+    /// Sets one live-task setting, then reads them all again.
+    fn set_live_cfg(
+        &mut self,
+        key: &'static str,
+        value: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cfg_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "config.set",
+            json!({"key": key, "value": value}),
+            move |app: &mut Self, result: Result<Value, String>, window, cx| {
+                app.cfg_task = None;
+                if let Err(e) = result {
+                    app.connection.events.push(
+                        Level::Error,
+                        "connection",
+                        format!("config.set {key}: {e}"),
+                    );
+                }
+                app.load_live_cfg(window, cx);
+                cx.notify();
+            },
+        ));
+        cx.notify();
     }
 
     fn job_op(&mut self, f: &'static str, id: i64, window: &Window, cx: &mut Context<Self>) {
@@ -378,14 +489,22 @@ impl Desktop {
                     .child(dot(color))
                     .child(meta(cx).child(job.state.clone()))
             }
-            None => h_flex()
-                .flex_none()
-                .gap_1()
-                .px_2()
-                .rounded_full()
-                .bg(t.success.alpha(0.13))
-                .child(dot(t.success))
-                .child(meta(cx).text_color(t.success).child("Live")),
+            None => {
+                let on = self.live_cfg.as_ref().is_none_or(|c| c.on(self.task));
+                let (color, label) = if on {
+                    (t.success, "Live")
+                } else {
+                    (t.warning, "Paused")
+                };
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .px_2()
+                    .rounded_full()
+                    .bg(color.alpha(0.13))
+                    .child(dot(color))
+                    .child(meta(cx).text_color(color).child(label))
+            }
         };
         let busy = self.job_op.is_some();
         let job_button = |label: &'static str, f: &'static str, id: i64| {
@@ -413,7 +532,27 @@ impl Desktop {
                     _ => Vec::new(),
                 }
             }
-            None => Vec::new(),
+            None => match (&self.live_cfg, self.task) {
+                (Some(c), task @ (TaskRef::LiveAudit | TaskRef::LiveCapture)) => {
+                    let key = if task == TaskRef::LiveAudit {
+                        "scan.passive"
+                    } else {
+                        "proxy.capture"
+                    };
+                    let on = c.on(task);
+                    vec![
+                        self.button("live-toggle", if on { "Pause" } else { "Resume" })
+                            .ghost()
+                            .small()
+                            .loading(self.cfg_task.is_some())
+                            .disabled(self.cfg_task.is_some())
+                            .on_click(cx.listener(move |app, _, w, cx| {
+                                app.set_live_cfg(key, (!on).to_string(), w, cx)
+                            })),
+                    ]
+                }
+                _ => Vec::new(),
+            },
         };
         let tabs: &[DashTab] = if self.task == TaskRef::LiveAudit {
             &[DashTab::Summary, DashTab::Issues, DashTab::Log]
@@ -618,6 +757,84 @@ impl Desktop {
         } else {
             format!("{enforce} · {rules}")
         };
+        if self.task == TaskRef::LiveAudit
+            && let Some(c) = &self.live_cfg
+        {
+            let scope_ix = usize::from(c.passive_scope == "in");
+            let strength_ix = STRENGTHS.iter().position(|s| *s == c.strength).unwrap_or(1);
+            let threshold_ix = THRESHOLDS
+                .iter()
+                .position(|s| *s == c.threshold)
+                .unwrap_or(0);
+            return v_flex()
+                .child(self.property_row(0, "Task type", "Live audit", cx))
+                .child(self.property_row(
+                    1,
+                    "Status",
+                    if c.passive {
+                        "Running"
+                    } else {
+                        "Paused (new traffic waits)"
+                    },
+                    cx,
+                ))
+                .child(self.property_row(
+                    2,
+                    "Scope",
+                    widgets::choice(
+                        "live-scope",
+                        &PASSIVE_SCOPES,
+                        scope_ix,
+                        cx,
+                        |app: &mut Self, i, w, cx| {
+                            app.set_live_cfg(
+                                "scan.passive_scope",
+                                if i == 1 { "in" } else { "all" }.into(),
+                                w,
+                                cx,
+                            )
+                        },
+                    ),
+                    cx,
+                ))
+                .child(self.property_row(
+                    3,
+                    "Strength",
+                    widgets::choice(
+                        "live-strength",
+                        &STRENGTHS,
+                        strength_ix,
+                        cx,
+                        |app: &mut Self, i, w, cx| {
+                            app.set_live_cfg("scan.strength", STRENGTHS[i].into(), w, cx)
+                        },
+                    ),
+                    cx,
+                ))
+                .child(self.property_row(
+                    4,
+                    "Threshold",
+                    widgets::choice(
+                        "live-threshold",
+                        &THRESHOLDS,
+                        threshold_ix,
+                        cx,
+                        |app: &mut Self, i, w, cx| {
+                            app.set_live_cfg("scan.threshold", THRESHOLDS[i].into(), w, cx)
+                        },
+                    ),
+                    cx,
+                ))
+                .child(self.property_row(5, "Enforcement", scope, cx))
+                .child(
+                    h_flex().px(px(8.)).py_1().child(
+                        self.link("dash-issue-defs", "Issue definitions…", cx)
+                            .on_click(
+                                cx.listener(|app, _, w, cx| app.show_issue_definitions(w, cx)),
+                            ),
+                    ),
+                );
+        }
         let rows: Vec<(&'static str, String)> = match self.task {
             TaskRef::LiveAudit => vec![
                 ("Task type", "Live audit".into()),
@@ -625,14 +842,28 @@ impl Desktop {
                 ("Configuration", "Passive scan checks".into()),
                 ("Enforcement", scope),
             ],
-            TaskRef::LiveCapture => vec![
-                ("Task type", "Live capture".into()),
-                (
-                    "Listener",
-                    self.listener_addr().unwrap_or_else(|| "—".into()),
-                ),
-                ("Enforcement", scope),
-            ],
+            TaskRef::LiveCapture => {
+                let mut rows = vec![
+                    ("Task type", "Live capture".into()),
+                    (
+                        "Listener",
+                        self.listener_addr().unwrap_or_else(|| "—".into()),
+                    ),
+                ];
+                if let Some(c) = &self.live_cfg {
+                    rows.push((
+                        "Recording",
+                        if c.capture {
+                            "Recording".into()
+                        } else {
+                            "Paused: traffic still flows through the proxy; nothing is stored"
+                                .into()
+                        },
+                    ));
+                }
+                rows.push(("Enforcement", scope));
+                rows
+            }
             TaskRef::Job(_) => {
                 let job = job.cloned().unwrap_or_default();
                 vec![

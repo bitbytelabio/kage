@@ -256,6 +256,10 @@ struct Desktop {
     task_state: usize,
     /// A pending job.pause / resume / cancel / restart.
     job_op: Option<Task<()>>,
+    /// The live tasks' settings (`config.show`), once read.
+    live_cfg: Option<dashboard::LiveCfg>,
+    /// A pending config.show / config.set of the live tasks.
+    cfg_task: Option<Task<()>>,
     issue: Option<i64>,
     issue_detail: Option<IssueDetail>,
     issue_tab: IssueTab,
@@ -520,6 +524,8 @@ impl Desktop {
             task_filter,
             task_state: 0,
             job_op: None,
+            live_cfg: None,
+            cfg_task: None,
             issue: None,
             issue_detail: None,
             issue_tab: IssueTab::Advisory,
@@ -969,6 +975,7 @@ impl Desktop {
                 if self.task.job().is_some() {
                     self.load_task(cx);
                 }
+                self.load_live_cfg(window, cx);
                 let data = self.connection.project.clone();
                 if let Some(plan) = self.pending.take_if(|p| Some(&p.data) == data.as_ref()) {
                     self.run_plan(plan, api, cx);

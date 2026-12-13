@@ -110,6 +110,10 @@ impl Sink {
             .insert(flow.id, Arc::clone(&st_arc));
 
         let (rq, rs, lines, _res) = self.rewrite_stream(&t, flow, kind);
+        // Capture paused: the stream is proxied, not recorded.
+        if !t.capture_on() {
+            return;
+        }
         match t.record_stream_start(
             &rq,
             &rs,
@@ -173,21 +177,27 @@ impl Sink {
             return;
         }
         let (rq, rs, lines, res) = self.rewrite_stream(&t, flow, "sse");
-        let rec_res = t.record_stream_start(
-            &rq,
-            &rs,
-            "sse",
-            &lines,
-            &self.conn_tag(flow),
-            crate::origin::PROXY,
-            "",
-        );
+        // Capture paused: the stream is proxied (rewritten), not recorded.
+        let rec_res = t.capture_on().then(|| {
+            t.record_stream_start(
+                &rq,
+                &rs,
+                "sse",
+                &lines,
+                &self.conn_tag(flow),
+                crate::origin::PROXY,
+                "",
+            )
+        });
         if res.changed
             && let Some(resp) = flow.response.as_mut()
         {
             resp.status_code = u16::try_from(res.response.status).unwrap_or(resp.status_code);
             resp.header = Headers(res.response.header);
         }
+        let Some(rec_res) = rec_res else {
+            return;
+        };
         match rec_res {
             Ok(id) => {
                 st.id = id;
