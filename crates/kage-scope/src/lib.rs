@@ -17,7 +17,10 @@ pub use addr::{
 };
 pub use futures_util::future::BoxFuture;
 pub use gate::{BoxError, GateError, Route, ScopeGate};
-pub use reserved::{ReservedAddress, is_non_public_addr, validate_exemption_host, voids_exemption};
+pub use reserved::{
+    DialPolicy, ReservedAddress, canonical_ip, is_dial_blocked, is_forbidden_exemption_addr,
+    is_metadata_addr, is_non_public_addr, validate_exemption_host, voids_exemption,
+};
 pub use resolve::{
     DnsError, LookupError, RESOLVE_CACHE_TTL, RESOLVE_TIMEOUT, Resolution, ResolveCache, Resolver,
     SystemResolver, resolve_route, subset,

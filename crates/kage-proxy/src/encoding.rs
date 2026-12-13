@@ -1,13 +1,44 @@
-//! Content-Encoding decompression (`gzip`, `x-gzip`,
-//! `deflate` zlib + raw flate fallback, `br`) with bounded partial output on corrupt streams.
+//! Content-Encoding decompression (`gzip`, `x-gzip`, `deflate` (zlib or raw flate), `br`,
+//! `zstd`): best-effort with bounded partial output on corrupt streams ([`decode_body`]), or
+//! exact with typed errors ([`decode_body_exact`], [`decode_coding`]).
 
-use std::io::Read;
+use std::io::{self, Read};
 
 use brotli_decompressor::Decompressor as BrotliDecoder;
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use kage_engine::Headers;
 
 use crate::store::{MAX_INDEX_BODY, is_binary_body};
+
+/// Why a body could not be decoded exactly.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DecodeError {
+    /// A coding other than `identity`, `gzip`, `x-gzip`, `deflate`, `br` or `zstd`.
+    #[error("unsupported content-encoding: {0:?}")]
+    Unsupported(String),
+    /// Two compressed layers, in one header line or across several.
+    #[error("unsupported content-encoding: more than one compressed layer")]
+    Stacked,
+    /// The compressed stream is corrupt, cut short, or (zstd) needs too large a window.
+    #[error("{coding} body: {source}")]
+    Corrupt {
+        /// The coding being undone.
+        coding: &'static str,
+        /// The decoder's error.
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// A body decoded by [`decode_coding`] or [`decode_body_exact`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decoded {
+    /// The decoded bytes: all of them, or the first `limit` when `truncated`.
+    pub body: Vec<u8>,
+    /// The decoded body is longer than the limit and was cut to it.
+    pub truncated: bool,
+}
 
 /// Undoes a single `Content-Encoding` layer (`gzip`, `x-gzip`, `deflate`, `br`)
 /// and returns at most `limit` decoded bytes.
@@ -19,27 +50,7 @@ use crate::store::{MAX_INDEX_BODY, is_binary_body};
 /// - Keeps partial decoded bytes produced before a truncation or corruption error (`Some(out)`
 ///   when `!out.is_empty()`).
 pub fn decode_body(header: &Headers, body: &[u8], limit: usize) -> Option<Vec<u8>> {
-    decode_with(header, body, limit, false)
-}
-
-/// Like [`decode_body`], but all or nothing: `None` on any decoder error and when the decoded
-/// body is longer than `limit`.
-pub(crate) fn decode_body_exact(header: &Headers, body: &[u8], limit: usize) -> Option<Vec<u8>> {
-    decode_with(header, body, limit, true)
-}
-
-/// Largest zstd window decoded (2^23 = 8 MiB, the HTTP limit of RFC 9659): a frame asking for
-/// more is refused rather than allocated.
-const ZSTD_WINDOW_LOG_MAX: u32 = 23;
-
-fn decode_with(header: &Headers, body: &[u8], limit: usize, exact: bool) -> Option<Vec<u8>> {
-    let read = |r: &mut dyn Read| {
-        if exact {
-            read_whole_bounded(r, limit)
-        } else {
-            read_bounded_partial(r, limit)
-        }
-    };
+    let read = |r: &mut dyn Read| read_bounded_partial(r, limit);
     if body.is_empty() {
         return None;
     }
@@ -90,6 +101,108 @@ fn decode_with(header: &Headers, body: &[u8], limit: usize, exact: bool) -> Opti
         }
         _ => None,
     }
+}
+
+/// Largest zstd window decoded (2^23 = 8 MiB, the HTTP limit of RFC 9659): a frame asking for
+/// more is refused rather than allocated.
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+
+/// The one compressed coding the `Content-Encoding` header `values` declare (every line, every
+/// comma-separated token, case-insensitive): `None` when absent, empty or `identity`; `x-gzip`
+/// reports as `gzip`.
+///
+/// A second compressed layer is [`DecodeError::Stacked`]; any coding other than `gzip`,
+/// `deflate`, `br` or `zstd` is [`DecodeError::Unsupported`].
+pub fn content_coding<'a>(
+    values: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<Option<&'static str>, DecodeError> {
+    let mut coding = None;
+    for value in values {
+        for tok in String::from_utf8_lossy(value).split(',') {
+            let tok = tok.trim().to_ascii_lowercase();
+            let layer = match tok.as_str() {
+                "" | "identity" => continue,
+                "gzip" | "x-gzip" => "gzip",
+                "deflate" => "deflate",
+                "br" => "br",
+                "zstd" => "zstd",
+                _ => return Err(DecodeError::Unsupported(tok)),
+            };
+            if coding.is_some() {
+                return Err(DecodeError::Stacked);
+            }
+            coding = Some(layer);
+        }
+    }
+    Ok(coding)
+}
+
+/// Undoes one `coding` layer (`gzip`, `x-gzip`, `deflate`, `br`, `zstd`, as [`content_coding`]
+/// names it) of `body`, all or nothing: a decoder error is [`DecodeError::Corrupt`], never a
+/// partial result. Past `limit` decoded bytes, the first `limit` come back with
+/// [`Decoded::truncated`] set. An empty body decodes to an empty body.
+///
+/// `deflate` is the zlib format (RFC 9110); a body without a zlib header is read as the raw
+/// deflate stream some servers send instead.
+pub fn decode_coding(
+    coding: &'static str,
+    body: &[u8],
+    limit: usize,
+) -> Result<Decoded, DecodeError> {
+    if body.is_empty() {
+        return Ok(Decoded {
+            body: Vec::new(),
+            truncated: false,
+        });
+    }
+    let read = match coding {
+        "gzip" | "x-gzip" => {
+            if body.len() < 2 || body[0] != 0x1f || body[1] != 0x8b {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "no gzip magic header",
+                ))
+            } else {
+                read_whole_bounded(&mut MultiGzDecoder::new(body), limit)
+            }
+        }
+        "deflate" if is_zlib_header(body) => read_whole_bounded(&mut ZlibDecoder::new(body), limit),
+        "deflate" => read_whole_bounded(&mut DeflateDecoder::new(body), limit),
+        "br" => read_whole_bounded(&mut BrotliDecoder::new(body, 4096), limit),
+        "zstd" => zstd::stream::read::Decoder::with_buffer(body).and_then(|mut d| {
+            d.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
+            read_whole_bounded(&mut d, limit)
+        }),
+        other => return Err(DecodeError::Unsupported(other.to_owned())),
+    };
+    let (body, truncated) = read.map_err(|source| DecodeError::Corrupt { coding, source })?;
+    Ok(Decoded { body, truncated })
+}
+
+/// Undoes the single `Content-Encoding` layer of `header` on `body` ([`content_coding`], then
+/// [`decode_coding`]): `Ok(None)` when the body is empty or not encoded (`identity`).
+pub fn decode_body_exact(
+    header: &Headers,
+    body: &[u8],
+    limit: usize,
+) -> Result<Option<Decoded>, DecodeError> {
+    let values = header.values("Content-Encoding").iter().map(Vec::as_slice);
+    let Some(coding) = content_coding(values)? else {
+        return Ok(None);
+    };
+    if body.is_empty() {
+        return Ok(None);
+    }
+    decode_coding(coding, body, limit).map(Some)
+}
+
+/// Whether `body` starts with a zlib header (RFC 1950): deflate method, a window of at most
+/// 32 KiB, and a valid header checksum.
+fn is_zlib_header(body: &[u8]) -> bool {
+    let [b0, b1, ..] = *body else {
+        return false;
+    };
+    b0 & 0x0f == 8 && b0 >> 4 <= 7 && ((u16::from(b0) << 8) | u16::from(b1)) % 31 == 0
 }
 
 /// Compresses `plain` with the `Content-Encoding` values `encodings` (comma lists allowed),
@@ -175,12 +288,14 @@ fn brotli_stored(data: &[u8]) -> Vec<u8> {
     b.out
 }
 
-/// Reads all of `reader`; `None` on an error or when it yields more than `limit` bytes.
-fn read_whole_bounded(reader: &mut dyn Read, limit: usize) -> Option<Vec<u8>> {
+/// Reads all of `reader` up to `limit` bytes; past `limit`, the first `limit` bytes and `true`.
+fn read_whole_bounded(reader: &mut dyn Read, limit: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
     let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    reader.take(cap).read_to_end(&mut out).ok()?;
-    (out.len() <= limit).then_some(out)
+    reader.take(cap).read_to_end(&mut out)?;
+    let truncated = out.len() > limit;
+    out.truncate(limit);
+    Ok((out, truncated))
 }
 
 /// Reads up to `limit` bytes from `reader`, preserving whatever decoded before an error.
@@ -323,6 +438,7 @@ mod tests {
     use super::*;
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use std::assert_matches;
     use std::io::Write as _;
 
     #[test]
@@ -354,6 +470,9 @@ mod tests {
                     Some(Vec::new())
                 } else {
                     decode_body_exact(&h, &encoded, 1 << 20)
+                        .ok()
+                        .flatten()
+                        .map(|d| d.body)
                 };
                 assert_eq!(
                     decoded.as_deref(),
@@ -369,5 +488,188 @@ mod tests {
         );
         assert_eq!(encode_body(&[b"compress".to_vec()], b"x"), None);
         assert_eq!(brotli_stored(b""), [6], "the empty brotli stream");
+    }
+
+    const HTML: &str = "<html>\n  <body>user   admin:\tx7\n  end of dump</body>\n</html>";
+    const CAP: usize = 4 << 20;
+
+    fn gzip_body(data: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).expect("write");
+        enc.finish().expect("finish")
+    }
+
+    fn zlib_body(data: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).expect("write");
+        enc.finish().expect("finish")
+    }
+
+    fn raw_deflate_body(data: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).expect("write");
+        enc.finish().expect("finish")
+    }
+
+    /// Headers with one `Content-Encoding` line per value.
+    fn encoded(values: &[&str]) -> Headers {
+        let mut h = Headers::new();
+        for v in values {
+            h.add("Content-Encoding", *v);
+        }
+        h
+    }
+
+    fn decoded(h: &Headers, raw: &[u8], limit: usize) -> Decoded {
+        decode_body_exact(h, raw, limit)
+            .expect("decodes")
+            .expect("encoded")
+    }
+
+    #[test]
+    fn decode_truncated_gzip_and_plain_as_gzip_fail() {
+        let h = encoded(&["gzip"]);
+        let raw = gzip_body(HTML.repeat(50).as_bytes());
+        for cut in [5, raw.len() / 2, raw.len() - 1] {
+            assert_matches!(
+                decode_body_exact(&h, &raw[..cut], CAP),
+                Err(DecodeError::Corrupt { coding: "gzip", .. }),
+                "cut at {cut} should fail"
+            );
+        }
+        assert_matches!(
+            decode_body_exact(&h, HTML.as_bytes(), CAP),
+            Err(DecodeError::Corrupt { coding: "gzip", .. })
+        );
+    }
+
+    #[test]
+    fn decode_identity_empty_and_no_header_are_not_encoded() {
+        let raw = HTML.as_bytes();
+        for values in [&[][..], &["identity"], &[" Identity "], &[""]] {
+            assert_eq!(
+                decode_body_exact(&encoded(values), raw, CAP).expect("ok"),
+                None,
+                "{values:?}"
+            );
+        }
+        assert_eq!(
+            decode_body_exact(&encoded(&["gzip"]), b"", CAP).expect("ok"),
+            None
+        );
+        assert_eq!(
+            decode_coding("gzip", b"", CAP).expect("ok"),
+            Decoded {
+                body: Vec::new(),
+                truncated: false
+            }
+        );
+        assert_eq!(
+            content_coding([b"identity, gzip".as_slice()]).expect("ok"),
+            Some("gzip")
+        );
+    }
+
+    #[test]
+    fn decode_unknown_and_stacked_encodings_fail() {
+        let raw = gzip_body(HTML.as_bytes());
+        assert_matches!(
+            decode_body_exact(&encoded(&["compress"]), &raw, CAP),
+            Err(DecodeError::Unsupported(ref c)) if c == "compress"
+        );
+        for values in [
+            &["gzip, br"][..],
+            &["gzip", "zstd"],
+            &["gzip, gzip"],
+            &["gzip", "deflate"],
+        ] {
+            assert_matches!(
+                decode_body_exact(&encoded(values), &raw, CAP),
+                Err(DecodeError::Stacked),
+                "{values:?}"
+            );
+        }
+        assert_matches!(
+            decode_coding("compress", &raw, CAP),
+            Err(DecodeError::Unsupported(ref c)) if c == "compress"
+        );
+    }
+
+    /// `brotli.compress(b'{"unitCost":"8.88"}')` from the Python `brotli` package.
+    const BR_UNIT_COST: [u8; 23] = [
+        11, 9, 128, 123, 34, 117, 110, 105, 116, 67, 111, 115, 116, 34, 58, 34, 56, 46, 56, 56, 34,
+        125, 3,
+    ];
+
+    #[test]
+    fn decode_br_zstd_and_x_gzip() {
+        let out = decoded(&encoded(&["br"]), &BR_UNIT_COST, CAP);
+        assert!(!out.truncated);
+        assert_eq!(out.body, br#"{"unitCost":"8.88"}"#);
+
+        let zst = zstd::encode_all(HTML.as_bytes(), 3).expect("zstd");
+        let zstd_head = encoded(&["zstd"]);
+        let out = decoded(&zstd_head, &zst, CAP);
+        assert!(!out.truncated);
+        assert_eq!(out.body, HTML.as_bytes());
+        assert_matches!(
+            decode_body_exact(&zstd_head, &zst[..zst.len() - 2], CAP),
+            Err(DecodeError::Corrupt { coding: "zstd", .. })
+        );
+
+        assert_eq!(
+            content_coding([b"x-gzip".as_slice()]).expect("ok"),
+            Some("gzip")
+        );
+        let out = decoded(&encoded(&["x-gzip"]), &gzip_body(HTML.as_bytes()), CAP);
+        assert_eq!(out.body, HTML.as_bytes());
+
+        assert_matches!(
+            decode_body_exact(&encoded(&["br, gzip"]), &BR_UNIT_COST, CAP),
+            Err(DecodeError::Stacked)
+        );
+    }
+
+    #[test]
+    fn decode_over_limit_and_at_limit() {
+        const LIMIT: usize = 1000;
+        let h = encoded(&["gzip"]);
+        let plain = "0123456789".repeat(500);
+        let out = decoded(&h, &gzip_body(plain.as_bytes()), LIMIT);
+        assert!(out.truncated);
+        assert_eq!(out.body, &plain.as_bytes()[..LIMIT]);
+
+        let out = decoded(&h, &gzip_body(&plain.as_bytes()[..LIMIT]), LIMIT);
+        assert!(!out.truncated);
+        assert_eq!(out.body.len(), LIMIT);
+    }
+
+    #[test]
+    fn decode_uppercase_header_and_deflate_variants() {
+        let gz = gzip_body(HTML.as_bytes());
+        let mut upper = Headers::new();
+        upper.add("CONTENT-ENCODING", "GZIP");
+        for h in [encoded(&["GZIP"]), upper] {
+            let out = decoded(&h, &gz, CAP);
+            assert!(!out.truncated);
+            assert_eq!(out.body, HTML.as_bytes());
+        }
+
+        let deflate_head = encoded(&["deflate"]);
+        for raw in [
+            zlib_body(HTML.as_bytes()),
+            raw_deflate_body(HTML.as_bytes()),
+        ] {
+            let out = decoded(&deflate_head, &raw, CAP);
+            assert!(!out.truncated);
+            assert_eq!(out.body, HTML.as_bytes());
+            assert_matches!(
+                decode_body_exact(&deflate_head, &raw[..raw.len() - 1], CAP),
+                Err(DecodeError::Corrupt {
+                    coding: "deflate",
+                    ..
+                })
+            );
+        }
     }
 }

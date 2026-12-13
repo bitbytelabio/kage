@@ -156,11 +156,14 @@ pub struct TrafficOptions {
     pub upstream_h3: kage_engine::UpstreamH3,
     /// Directory of the MITM CA; `None` keeps it in `<dir>/_ca`.
     pub ca_dir: Option<PathBuf>,
+    /// Serve `http://kage/` ([`crate::INTERNAL_PAGE_URL`]) on the MITM proxy and record the TLS
+    /// echo probes its check sends. Off, requests to `kage` go upstream like any other host.
+    pub internal_page: bool,
 }
 
 impl TrafficOptions {
-    /// Options listening on `addr` with no pacing ([`NoopPacer`]), no upstream gate and the CA
-    /// in `<dir>/_ca`.
+    /// Options listening on `addr` with no pacing ([`NoopPacer`]), no upstream gate, the CA
+    /// in `<dir>/_ca` and the internal page served.
     pub fn new(addr: impl Into<String>) -> Self {
         Self {
             addr: addr.into(),
@@ -168,6 +171,7 @@ impl TrafficOptions {
             scope_gate: None,
             upstream_h3: kage_engine::UpstreamH3::Off,
             ca_dir: None,
+            internal_page: true,
         }
     }
 }
@@ -203,6 +207,7 @@ impl Traffic {
             scope_gate,
             upstream_h3,
             ca_dir,
+            internal_page,
         } = opts;
         let ca_dir = ca_dir.unwrap_or_else(|| dir.join("_ca"));
         for sub in [dir.clone(), dir.join("_index"), ca_dir.clone()] {
@@ -345,13 +350,15 @@ impl Traffic {
                     .mitm_allowed_any(&targets)
         }));
 
-        let page_tags = Arc::clone(&tags);
+        let page_tags = internal_page.then(|| Arc::clone(&tags));
         proxy.add_addon(Arc::new(Sink::new(Arc::downgrade(&traffic), pacer, tags)));
         // After `Sink`, which reads the source tag and strips `Proxy-Authorization`.
-        proxy.add_addon(Arc::new(InternalPage::new(
-            Arc::downgrade(&traffic),
-            page_tags,
-        )));
+        if let Some(page_tags) = page_tags {
+            proxy.add_addon(Arc::new(InternalPage::new(
+                Arc::downgrade(&traffic),
+                page_tags,
+            )));
+        }
         proxy.set_breakpoint(Some(intercept));
 
         // Start snapshot sweeper background thread (stopped by `close`).

@@ -64,5 +64,5 @@ pub use upstream::{
     BoxUpstreamIo, ClientCertRule, DirectTcpDialFn, PrefixedStream, UpstreamIo, UpstreamProxyFn,
     UpstreamRequestInfo, UpstreamTlsPolicy, build_upstream_tls_config, dial_http_connect_upstream,
     dial_socks4_upstream, dial_socks5_upstream, dial_upstream, dial_upstream_with, load_ca_bundle,
-    load_client_cert, quic_crypto, server_name_for_upstream,
+    load_client_cert, p12_to_pem, quic_crypto, server_name_for_upstream,
 };
