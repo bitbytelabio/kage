@@ -19,6 +19,11 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_http::msg;
+use kage_query::{
+    filter::{FilterSettings, STATUSES, combine},
+    url::hostname,
+};
 use kage_scope::{ScopeFile, ScopeRules};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,17 +33,16 @@ use super::{
     field, fill,
     grid::{self, Grid, GridRow},
     history::{
-        filter::{self, FilterSettings, STATUSES},
+        filter,
         table::{Col, HistoryPane, RhaiStatus, sender},
     },
-    httpx,
     live::ScopeInfo,
     match_replace::MatchReplaceView,
     message::{MessageView, Part},
     preferences::{self, FilterPreset, InterceptPrefs, InterceptRules, Tool, ViewPrefs},
     rhai_filter::{self, RhaiFilterChanged, RhaiFilterEditor},
     shared::{self, Debounce, Handoff, Items, ToolEvent},
-    traffic::{self, Traffic},
+    traffic::Traffic,
     websocket::{self, WsHandoff, WsMsg, WsPage},
     widgets, ws_transcript,
 };
@@ -448,7 +452,7 @@ fn forward_args(item: &HeldItem, text: &str, update_length: bool, reencode: bool
     if item.phase == "ws" {
         return json!({"id": item.id.to_string(), "body": text, "body_base64": item.body_base64});
     }
-    let mut parsed = httpx::parse(text);
+    let mut parsed = msg::parse(text);
     // An edited body keeps a stated Content-Length true (kaged also recomputes it), unless
     // the typed one is to be sent.
     if update_length && !item.body_base64 && parsed.body != item.body {
@@ -479,7 +483,7 @@ fn forward_args(item: &HeldItem, text: &str, update_length: bool, reencode: bool
         }
     } else {
         args["method"] = json!(first);
-        args["url"] = json!(httpx::target_url(httpx::origin(&item.url), &parsed.start));
+        args["url"] = json!(msg::target_url(msg::origin(&item.url), &parsed.start));
     }
     if !update_length {
         args["keep_length"] = json!(true);
@@ -1225,10 +1229,7 @@ impl ProxyView {
                 // kaged's search matches what this window lists: proxy traffic only.
                 let server = self.all_history.then(|| {
                     (
-                        filter::combine(
-                            &format!("{} origin:proxy", self.settings.query()),
-                            &needle,
-                        ),
+                        combine(&format!("{} origin:proxy", self.settings.query()), &needle),
                         self.settings.text_opts(),
                         self.settings.in_scope,
                         if self.settings.in_scope {
@@ -1880,7 +1881,7 @@ impl ProxyView {
                 match result {
                     Ok(item) => {
                         let text = held_text(&item);
-                        let origin = httpx::origin(&item.url).to_owned();
+                        let origin = msg::origin(&item.url).to_owned();
                         // Only a request offers Send to Repeater/Intruder and Copy as.
                         let part = if matches!(item.phase.as_str(), "response" | "ws") {
                             Part::Resp
@@ -1986,8 +1987,8 @@ impl ProxyView {
         let item = self.held_item.as_ref().filter(|i| !i.phase.is_empty())?;
         let text = self.held_editor.read(cx).text(cx);
         let url = if item.phase == "request" {
-            httpx::target_url(
-                httpx::origin(&item.url),
+            msg::target_url(
+                msg::origin(&item.url),
                 text.lines().next().unwrap_or_default(),
             )
         } else {
@@ -2033,7 +2034,7 @@ impl ProxyView {
                                 };
                                 if let Some((text, url)) = view.read(cx).loaded_request(cx) {
                                     let curl =
-                                        httpx::snippet(&text, &url, httpx::Snippet::Curl, true);
+                                        msg::snippet(&text, &url, msg::Snippet::Curl, true);
                                     cx.write_to_clipboard(ClipboardItem::new_string(curl));
                                 }
                             }),
@@ -2126,7 +2127,7 @@ impl ProxyView {
             RowAction::ForwardResponse => ("icpt.fwd", self.fwd_args(h.id, true, cx)),
             RowAction::Drop => ("icpt.drop", json!({"id": h.id.to_string()})),
             RowAction::SkipHost => {
-                let host = traffic::hostname(&h.url);
+                let host = hostname(&h.url);
                 if !host.is_empty() {
                     // Responses and WebSockets with their own rules skip the host too.
                     let p = &mut self.intercept;

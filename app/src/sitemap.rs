@@ -17,6 +17,7 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_query::sitemap::{self, MapNode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -48,75 +49,14 @@ const COLS: &[Col] = &[
     Col::Time,
 ];
 
-/// A `history.map` node.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub(super) struct MapNode {
-    pub k: String,
-    pub key: String,
-    pub n: i64,
-    pub m: Vec<String>,
-}
-
+/// The `history.map` reply.
 #[derive(Deserialize)]
 struct Map {
     nodes: Vec<MapNode>,
 }
 
-/// The last path segment: `dir/` for a directory, `/` for a directory's index endpoint.
-fn label(node: &MapNode) -> String {
-    let key = node.key.trim_end_matches('#');
-    match node.k.as_str() {
-        "host" => node.key.clone(),
-        "dir" => format!(
-            "{}/",
-            key.trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-        ),
-        _ if key.ends_with('/') => "/".into(),
-        _ => key.rsplit('/').next().unwrap_or(key).to_owned(),
-    }
-}
-
-/// Whether `url` lies under the site map node `kind`/`key` (`host[:port][/templated path][#]`):
-/// a host matches by name (with or without its port), a directory by templated-path prefix,
-/// an endpoint exactly (its path templated as the index templates it).
-fn under_node(kind: &str, key: &str, url: &str) -> bool {
-    let key = key.strip_suffix('#').unwrap_or(key);
-    let (key_host, key_path) = key.find('/').map_or((key, ""), |i| key.split_at(i));
-    let authority = kage_query::url::host_of(url);
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    if !authority.eq_ignore_ascii_case(key_host)
-        && !super::traffic::hostname(url).eq_ignore_ascii_case(key_host)
-    {
-        return false;
-    }
-    let path = kage_query::url::template_path(kage_query::url::path_query(url).0);
-    match kind {
-        "host" => true,
-        "dir" => path.starts_with(key_path),
-        _ => path == key_path,
-    }
-}
-
 /// What a site map menu item does to the view.
 type NodeAction = Box<dyn Fn(&mut SiteMapView, &mut Window, &mut Context<SiteMapView>)>;
-
-/// A node's URL (`scheme://key`, `#` dropped) given the scheme its traffic uses.
-fn node_url(scheme: &str, key: &str) -> String {
-    format!("{scheme}://{}", key.trim_end_matches('#'))
-}
-
-/// The scope rule a node adds: its host for a host node, else its URL prefix.
-fn scope_rule(kind: &str, scheme: &str, key: &str) -> String {
-    if kind == "host" {
-        key.split(':').next().unwrap_or(key).to_owned()
-    } else {
-        node_url(scheme, key)
-    }
-}
 
 /// The site map as a tree: hosts are roots; a directory or endpoint hangs under the longest
 /// directory before it whose key is a proper prefix of its own, else under its host.
@@ -142,7 +82,7 @@ pub(super) fn build_tree(
         let ix = slots.len();
         slots.push(Slot {
             key: node.key.clone(),
-            label: label(node),
+            label: sitemap::label(node),
             expanded: open.contains(&node.key) || (node.k == "host" && !known.contains(&node.key)),
             children: Vec::new(),
         });
@@ -245,7 +185,10 @@ impl SiteMapView {
         let (key, kind) = (self.selected.clone(), self.selected_kind.clone());
         self.pane.update(cx, |p, cx| {
             p.set_filter(
-                Filter::gate(move |r| key.as_deref().is_none_or(|k| under_node(&kind, k, &r.url))),
+                Filter::gate(move |r| {
+                    key.as_deref()
+                        .is_none_or(|k| sitemap::under_node(&kind, k, &r.url))
+                }),
                 cx,
             )
         });
@@ -265,7 +208,7 @@ impl SiteMapView {
             .rows
             .iter()
             .rev()
-            .find(|r| under_node(kind, key, &r.url))
+            .find(|r| sitemap::under_node(kind, key, &r.url))
             .is_some_and(|r| r.url.starts_with("http://"));
         if http { "http" } else { "https" }
     }
@@ -305,7 +248,7 @@ impl SiteMapView {
             .rows
             .iter()
             .rev()
-            .filter(|r| under_node(kind, key, &r.url))
+            .filter(|r| sitemap::under_node(kind, key, &r.url))
             .take(BRANCH_SCAN_MAX)
             .map(|r| r.id.clone())
             .collect()
@@ -324,8 +267,8 @@ impl SiteMapView {
         };
         let v = this.read(cx);
         let scheme = v.scheme(&kind, &key, cx);
-        let url = node_url(scheme, &key);
-        let rule = scope_rule(&kind, scheme, &key);
+        let url = sitemap::node_url(scheme, &key);
+        let rule = sitemap::scope_rule(&kind, scheme, &key);
         let host = key
             .split('/')
             .next()
@@ -448,7 +391,7 @@ impl SiteMapView {
                 }
                 Some(k) => urls
                     .get(i.x.as_str())
-                    .is_some_and(|url| under_node(kind, k, url)),
+                    .is_some_and(|url| sitemap::under_node(kind, k, url)),
             })
             .collect()
     }
@@ -703,19 +646,6 @@ mod tests {
     }
 
     #[test]
-    fn node_urls_and_scope_rules() {
-        assert_eq!(
-            node_url("https", "a.test/api/v2/#"),
-            "https://a.test/api/v2/"
-        );
-        assert_eq!(scope_rule("host", "https", "a.test:8443"), "a.test");
-        assert_eq!(
-            scope_rule("dir", "http", "a.test/api/"),
-            "http://a.test/api/"
-        );
-    }
-
-    #[test]
     fn tree_nests_dirs_and_endpoints() {
         let nodes = [
             node("host", "a.test"),
@@ -748,63 +678,5 @@ mod tests {
         assert_eq!(api.children[1].children[0].label.as_ref(), "/");
         assert_eq!(api.children[1].children[0].id.as_ref(), "a.test/api/v2/#");
         assert_eq!(tree[1].children[0].label.as_ref(), "login");
-        assert!(under_node(
-            "host",
-            "127.0.0.1",
-            "http://127.0.0.1:8765/?a=1"
-        ));
-        assert!(under_node(
-            "endpoint",
-            "127.0.0.1/index.html",
-            "http://127.0.0.1:8765/index.html"
-        ));
-        assert!(!under_node(
-            "endpoint",
-            "127.0.0.1/index.html",
-            "http://127.0.0.1:8765/?a=1"
-        ));
-        assert!(under_node(
-            "dir",
-            "a.test:8080/api/",
-            "http://a.test:8080/api/users"
-        ));
-        assert!(!under_node("host", "a.test", "http://b.test/"));
-        assert!(under_node(
-            "endpoint",
-            "127.0.0.1/#",
-            "http://127.0.0.1:8765/?a=1"
-        ));
-        assert!(!under_node(
-            "endpoint",
-            "127.0.0.1/#",
-            "http://127.0.0.1:8765/index.html"
-        ));
-    }
-
-    #[test]
-    fn site_map_selection_matches_templated_paths() {
-        let ep = |key: &str, url: &str| under_node("endpoint", key, url);
-        assert!(ep(
-            "api.test/users/{id}/orders",
-            "https://api.test/users/123/orders?x=1"
-        ));
-        assert!(!ep(
-            "api.test/users/{id}/orders",
-            "https://api.test/users/123/orders/9"
-        ));
-        assert!(under_node(
-            "dir",
-            "api.test/users/{id}/",
-            "https://api.test/users/42/orders"
-        ));
-        assert!(under_node("host", "::1", "http://[::1]:8080/api"));
-        assert!(ep("::1/api", "http://[::1]:8080/api"));
-        assert!(ep("a.test/#", "http://a.test"));
-        assert!(!ep("a.test/#", "http://a.test/users"));
-        assert!(!ep("a.test/user", "http://a.test/users"));
-        assert!(!ep("a.test/user", "http://a.test/user-profile"));
-        assert!(ep("a.test/api/v2/#", "http://a.test/api/v2/"));
-        assert!(!ep("a.test/api/v2/#", "http://a.test/api/v2/x"));
-        assert!(under_node("host", "A.Test", "http://a.test/x"));
     }
 }

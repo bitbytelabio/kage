@@ -34,12 +34,8 @@ mod highlight;
 mod history;
 #[path = "hooks.rs"]
 mod hooks;
-#[path = "httpx.rs"]
-mod httpx;
 #[path = "identity/mod.rs"]
 mod identity;
-#[path = "inspector.rs"]
-mod inspector;
 #[path = "intruder.rs"]
 mod intruder;
 #[path = "issue_defs.rs"]
@@ -66,8 +62,6 @@ mod organizer;
 mod pack_export;
 #[path = "preferences.rs"]
 mod preferences;
-#[path = "pretty.rs"]
-mod pretty;
 #[path = "project.rs"]
 mod project;
 #[path = "project_settings.rs"]

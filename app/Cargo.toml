@@ -14,9 +14,14 @@ clap.workspace = true
 gpui-kit.workspace = true
 image = { workspace = true }
 jiff.workspace = true
+kage-diff.workspace = true
+kage-hook.workspace = true
+kage-http.workspace = true
 kage-query.workspace = true
+kage-rewrite.workspace = true
 kage-rpc.workspace = true
 kage-scope.workspace = true
+kage-view.workspace = true
 lsp-types.workspace = true
 nix = { workspace = true, features = ["signal", "process"] }
 percent-encoding.workspace = true

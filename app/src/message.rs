@@ -23,6 +23,12 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_http::msg::{self, Snippet};
+use kage_view::{
+    bytes::{hex_pairs, hexdump, parse_hex_pairs, visible_controls},
+    inspector::{self, Facts},
+    pretty::{self, body_extension, content_type_of, is_protobuf},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -31,11 +37,8 @@ use super::{
     find::{FindBar, FindClosed},
     highlight,
     history::table::SendFn,
-    httpx::{self, Snippet},
-    inspector::{self, Facts},
     live,
     preferences::Tool,
-    pretty::{self, content_type_of},
     shared::{self, Debounce, Handoff, Shared, ToolEvent},
     widgets,
 };
@@ -101,39 +104,6 @@ impl Mode {
 }
 
 const MODES: [Mode; 3] = [Mode::Pretty, Mode::Raw, Mode::Hex];
-
-/// `bytes` as space-separated hex pairs, 16 per line (the editable Hex view).
-pub(super) fn hex_pairs(bytes: &[u8]) -> String {
-    bytes
-        .chunks(16)
-        .map(|line| {
-            line.iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The bytes of edited hex pairs (whitespace ignored); an error naming the first bad digit
-/// (0-based byte index) or an odd digit count.
-pub(super) fn parse_hex_pairs(text: &str) -> Result<Vec<u8>, String> {
-    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if let Some(at) = digits.iter().position(|b| !b.is_ascii_hexdigit()) {
-        return Err(format!("hex: invalid digit at byte {}", at / 2));
-    }
-    if digits.len() % 2 == 1 {
-        return Err("hex: odd number of digits".to_owned());
-    }
-    Ok(digits
-        .chunks(2)
-        .map(|p| {
-            let v = |c: u8| char::from(c).to_digit(16).unwrap_or(0) as u8;
-            v(p[0]) << 4 | v(p[1])
-        })
-        .collect())
-}
 
 /// Edited hex as the request editor's text.
 pub(super) fn hex_to_text(text: &str) -> Result<String, String> {
@@ -316,27 +286,8 @@ pub(super) fn raw_text(msg: &Message) -> String {
     format!("{}\n\n{}", head_text(&msg.head), msg.body)
 }
 
-/// Control characters as visible symbols: `\r` → `␍`, `\n` → `␊` (then the line break),
-/// other C0 controls but tab as their Control Pictures, DEL → `␡`.
-pub(super) fn visible_controls(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + s.len() / 8);
-    for c in s.chars() {
-        match c {
-            '\r' => out.push('␍'),
-            '\n' => out.push_str("␊\n"),
-            '\t' => out.push('\t'),
-            '\u{7f}' => out.push('␡'),
-            c if (c as u32) < 0x20 => {
-                out.push(char::from_u32(0x2400 + c as u32).unwrap_or('?'));
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Marks each line end of the editable text as it is sent, while the flag is set: the
-/// editor holds `\n`, the head goes out as CRLF (see [`httpx::line_ends`]).
+/// editor holds `\n`, the head goes out as CRLF (see [`msg::line_ends`]).
 struct LineEnds(Rc<Cell<bool>>);
 
 impl InlayHintProvider for LineEnds {
@@ -350,7 +301,7 @@ impl InlayHintProvider for LineEnds {
         if !self.0.get() {
             return Task::ready(Ok(Vec::new()));
         }
-        let hints = httpx::line_ends(&text.to_string())
+        let hints = msg::line_ends(&text.to_string())
             .into_iter()
             .map(|(at, label)| lsp_types::InlayHint {
                 position: text.offset_to_position(at),
@@ -425,7 +376,7 @@ fn hex_text(head: &str, body: &[u8], total: u64, opts: ViewOpts) -> String {
     let mut all = head.trim_end_matches(['\r', '\n']).as_bytes().to_vec();
     all.extend_from_slice(b"\r\n\r\n");
     all.extend_from_slice(shown);
-    let mut text = widgets::hexdump(&all);
+    let mut text = hexdump(&all);
     if total > shown.len() as u64 {
         text.push('\n');
         text.push_str(&cap_note(total, opts.full));
@@ -471,7 +422,7 @@ fn frame_text(msg: &Message, bytes: &[u8], mode: Mode, opts: ViewOpts) -> (Strin
     let (body, cut) = match mode {
         Mode::Hex => {
             let shown = &bytes[..bytes.len().min(opts.hex_max() as usize)];
-            let mut text = widgets::hexdump(shown);
+            let mut text = hexdump(shown);
             if total > shown.len() as u64 {
                 text.push('\n');
                 text.push_str(&cap_note(total, opts.full));
@@ -492,37 +443,6 @@ fn frame_text(msg: &Message, bytes: &[u8], mode: Mode, opts: ViewOpts) -> (Strin
         (visible_controls(&body), cut)
     } else {
         (body, cut)
-    }
-}
-
-/// Whether a body of `content_type` is protobuf (gRPC or bare).
-fn is_protobuf(content_type: &str) -> bool {
-    let ct = content_type.to_ascii_lowercase();
-    let ct = ct.split(';').next().unwrap_or_default().trim();
-    ct.starts_with("application/grpc")
-        || matches!(
-            ct,
-            "application/x-protobuf" | "application/protobuf" | "application/vnd.google.protobuf"
-        )
-}
-
-/// The file extension "Save body…" suggests for `content_type`.
-fn body_extension(content_type: &str) -> &'static str {
-    let ct = content_type.to_ascii_lowercase();
-    if ct.contains("json") {
-        "json"
-    } else if ct.contains("html") {
-        "html"
-    } else if ct.contains("xml") || ct.contains("svg") {
-        "xml"
-    } else if ct.contains("javascript") || ct.contains("ecmascript") {
-        "js"
-    } else if ct.contains("css") {
-        "css"
-    } else if ct.starts_with("text/") {
-        "txt"
-    } else {
-        "bin"
     }
 }
 
@@ -908,7 +828,7 @@ impl MessageView {
             Some(msg) => content_type_of(&msg.headers).to_ascii_lowercase(),
             None if self.editable && !self.frame => {
                 let text = self.text(cx);
-                content_type_of(&httpx::parse(httpx::split(&text).0).headers).to_ascii_lowercase()
+                content_type_of(&msg::parse(msg::split(&text).0).headers).to_ascii_lowercase()
             }
             None => String::new(),
         };
@@ -968,7 +888,7 @@ impl MessageView {
     fn open_in_browser(&mut self, cx: &mut Context<Self>) {
         let body = match &self.msg {
             Some(msg) => msg.body.clone(),
-            None => httpx::parse(&self.text(cx)).body,
+            None => msg::parse(&self.text(cx)).body,
         };
         let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1034,14 +954,14 @@ impl MessageView {
         }
         let text = self.text(cx);
         let next = match (edit.key, edit.index) {
-            ("query", Some(i)) => httpx::set_query_param(&text, i, &name, &value),
-            ("query", None) => httpx::add_query_param(&text, &name, &value),
-            ("body", Some(i)) => httpx::set_form_param(&text, i, &name, &value),
-            ("body", None) => httpx::add_form_param(&text, &name, &value),
-            ("cookies", Some(_)) => httpx::rename_cookie(&text, &edit.old_name, &name, &value),
-            ("cookies", None) => httpx::set_cookie(&text, &name, &value),
-            ("headers", Some(i)) => httpx::set_header(&text, i, &name, &value),
-            ("headers", None) => httpx::add_header(&text, &name, &value),
+            ("query", Some(i)) => msg::set_query_param(&text, i, &name, &value),
+            ("query", None) => msg::add_query_param(&text, &name, &value),
+            ("body", Some(i)) => msg::set_form_param(&text, i, &name, &value),
+            ("body", None) => msg::add_form_param(&text, &name, &value),
+            ("cookies", Some(_)) => msg::rename_cookie(&text, &edit.old_name, &name, &value),
+            ("cookies", None) => msg::set_cookie(&text, &name, &value),
+            ("headers", Some(i)) => msg::set_header(&text, i, &name, &value),
+            ("headers", None) => msg::add_header(&text, &name, &value),
             _ => text.clone(),
         };
         if next != text {
@@ -1060,10 +980,10 @@ impl MessageView {
     ) {
         let text = self.text(cx);
         let next = match key {
-            "query" => httpx::remove_query_param(&text, index),
-            "body" => httpx::remove_form_param(&text, index),
-            "cookies" => httpx::remove_cookie(&text, &name),
-            "headers" => httpx::remove_header(&text, index),
+            "query" => msg::remove_query_param(&text, index),
+            "body" => msg::remove_form_param(&text, index),
+            "cookies" => msg::remove_cookie(&text, &name),
+            "headers" => msg::remove_header(&text, index),
             _ => return,
         };
         self.row_edit = None;
@@ -1247,18 +1167,18 @@ impl MessageView {
         let binary_frame = self.frame && self.frame_binary;
         let job = cx.global::<Shared>().runtime.spawn_blocking(move || {
             if render {
-                pretty::html_text(view_prefix(httpx::split(&text).1))
+                pretty::html_text(view_prefix(msg::split(&text).1))
             } else if hex && binary_frame {
                 // A binary frame is typed as base64: its decoded bytes.
                 match STANDARD.decode(text.trim()) {
-                    Ok(bytes) => widgets::hexdump(&bytes),
+                    Ok(bytes) => hexdump(&bytes),
                     Err(_) => "[not valid base64]".to_owned(),
                 }
             } else if hex && json {
                 // A JSON message (WebSocket) has no HTTP head to rebuild: its bytes as they are.
-                widgets::hexdump(text.as_bytes())
+                hexdump(text.as_bytes())
             } else if hex {
-                hex_pairs(httpx::to_wire_with(&text, update_length).as_bytes())
+                hex_pairs(msg::to_wire_with(&text, update_length).as_bytes())
             } else if json {
                 pretty::pretty_body("application/json", &text).unwrap_or(text)
             } else {
@@ -1554,7 +1474,7 @@ impl MessageView {
     fn edited_url(&self, cx: &App) -> Option<String> {
         let origin = self.origin.as_deref()?;
         let text = self.text(cx);
-        Some(httpx::target_url(
+        Some(msg::target_url(
             origin,
             text.lines().next().unwrap_or_default(),
         ))
@@ -1663,7 +1583,7 @@ impl MessageView {
             self.set_status(Some("Set a target first".into()), cx);
             return;
         };
-        let text = httpx::snippet(&self.text(cx), &url, kind, self.update_length());
+        let text = msg::snippet(&self.text(cx), &url, kind, self.update_length());
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.set_status(Some(done), cx);
     }
@@ -2401,32 +2321,20 @@ mod tests {
     }
 
     #[test]
-    fn hex_edits_parse_or_say_why_not() {
+    fn hex_edits_become_text_or_say_why_not() {
         let text = "GET / HTTP/1.1\r\n\r\n";
         assert_eq!(
             hex_to_text(&hex_pairs(text.as_bytes())).expect("round trip"),
             text
         );
-        assert!(hex_pairs(&[0; 17]).lines().count() == 2, "16 bytes a line");
-        assert_eq!(parse_hex_pairs(" 41\n4 2 ").expect("spaces ignored"), b"AB");
         assert_eq!(
-            parse_hex_pairs("41 4g").unwrap_err(),
+            hex_to_text("41 4g").unwrap_err(),
             "hex: invalid digit at byte 1"
-        );
-        assert_eq!(
-            parse_hex_pairs("414").unwrap_err(),
-            "hex: odd number of digits"
         );
         assert_eq!(
             hex_to_text("ff fe").unwrap_err(),
             "the edited bytes are not UTF-8; the request editor holds text"
         );
-    }
-
-    #[test]
-    fn control_characters_show() {
-        assert_eq!(visible_controls("a\r\nb\x00"), "a␍␊\nb␀");
-        assert_eq!(visible_controls("\t\x7f\x1b"), "\t␡␛");
     }
 
     fn big(body: String) -> Message {
@@ -2520,7 +2428,7 @@ mod tests {
         };
         let opts = ViewOpts::default();
         let (hex, _) = frame_text(&msg, &[0x00, 0xff], Mode::Hex, opts);
-        assert_eq!(hex, widgets::hexdump(&[0x00, 0xff]));
+        assert_eq!(hex, hexdump(&[0x00, 0xff]));
         assert_eq!(
             frame_text(&msg, &[0x00, 0xff], Mode::Pretty, opts).0,
             "[binary frame, 2 bytes — see Hex]"
@@ -2536,15 +2444,5 @@ mod tests {
         // 19 head bytes ("HTTP/1.1 200 OK\r\n\r\n") + 256 KiB of body, then the note line.
         let dumped = 19 + VIEW_MAX;
         assert_eq!(text.lines().count(), dumped.div_ceil(16) + 1);
-    }
-
-    #[test]
-    fn body_kinds() {
-        assert!(is_protobuf("application/grpc+proto"));
-        assert!(is_protobuf("application/x-protobuf; charset=x"));
-        assert!(!is_protobuf("application/json"));
-        assert_eq!(body_extension("application/json; charset=utf-8"), "json");
-        assert_eq!(body_extension("image/png"), "bin");
-        assert_eq!(body_extension("text/plain"), "txt");
     }
 }

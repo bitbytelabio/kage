@@ -15,6 +15,10 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_diff::{
+    chart::{Bar, bit_bars, char_bars, fips_rows, numeric_summary},
+    token::{form_regex, set_cookie_names},
+};
 use serde_json::{Value, json};
 
 use super::{
@@ -37,35 +41,6 @@ const LOCATIONS: [&str; 5] = [
 ];
 /// Pages of sequencer job rows read by Save tokens….
 const ROWS_PAGE: i64 = 1000;
-
-/// The cookie names a response sets.
-fn set_cookie_names(msg: &Message) -> Vec<String> {
-    let mut names: Vec<String> = msg
-        .headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-        .filter_map(|(_, v)| v.split_once('=').map(|(n, _)| n.trim().to_owned()))
-        .filter(|n| !n.is_empty())
-        .collect();
-    names.dedup();
-    names
-}
-
-/// The regex that extracts a hidden form field's value.
-fn form_regex(name: &str) -> String {
-    format!(r#"name="{}"[^>]*value="([^"]*)""#, regex_escape(name))
-}
-
-fn regex_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if "\\.+*?()|[]{}^$#&-~".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
 
 pub(super) struct SequencerView {
     tab: usize,
@@ -258,7 +233,7 @@ impl SequencerView {
                 view.cookie_task = None;
                 match result {
                     Ok(msg) => {
-                        view.cookies = set_cookie_names(&msg);
+                        view.cookies = set_cookie_names(&msg.headers);
                         view.cookie = 0;
                         if view.cookies.is_empty() && view.location == 0 {
                             view.location = 1;
@@ -871,7 +846,7 @@ impl SequencerView {
                 ),
             ),
             ("Alphabet size", num(&r["alphabet_size"])),
-            ("Numeric pattern", numeric(&r["numeric"])),
+            ("Numeric pattern", numeric_summary(&r["numeric"])),
             (
                 "Character-level entropy",
                 format!("{} bits", num(&r["char_level"]["entropy_bits"])),
@@ -891,11 +866,11 @@ impl SequencerView {
                     div().h(px(150.)).w_full().child(
                         BarChart::new(data)
                             .id(id)
-                            .band(|b: &Bar| b.0.clone())
-                            .value(|b: &Bar| b.1)
-                            .fill(move |b: &Bar, _, _, _| if b.2 { ok } else { bad })
+                            .band(|b: &Bar| b.label.clone())
+                            .value(|b: &Bar| b.value)
+                            .fill(move |b: &Bar, _, _, _| if b.pass { ok } else { bad })
                             .tooltip_title(|b: &Bar| {
-                                SharedString::from(format!("position {}", b.0))
+                                SharedString::from(format!("position {}", b.label))
                             })
                             .tick_margin(8),
                     ),
@@ -1010,103 +985,6 @@ impl SequencerView {
     }
 }
 
-/// One chart bar: position label, value, passed.
-type Bar = (String, f64, bool);
-
-/// `char_level.detail`: entropy bits per position, in position order.
-fn char_bars(r: &Value) -> Vec<Bar> {
-    let mut bars: Vec<(u64, Bar)> = r["char_level"]["detail"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|p| {
-            let pos = p["pos"].as_u64().unwrap_or(0);
-            (
-                pos,
-                (
-                    pos.to_string(),
-                    p["entropy_bits"].as_f64().unwrap_or(0.),
-                    p["pass"].as_bool().unwrap_or(false),
-                ),
-            )
-        })
-        .collect();
-    bars.sort_by_key(|(pos, _)| *pos);
-    bars.into_iter().map(|(_, b)| b).collect()
-}
-
-/// `bit_level.all` (else `failing`): the count test's p-value per bit; a bit passes at 1 %.
-fn bit_bars(r: &Value) -> Vec<Bar> {
-    let bl = &r["bit_level"];
-    let list = bl["all"].as_array().or_else(|| bl["failing"].as_array());
-    list.into_iter()
-        .flatten()
-        .map(|p| {
-            let pc = p["p_count"].as_f64().unwrap_or(0.);
-            let pt = p["p_transitions"].as_f64().unwrap_or(0.);
-            (
-                p["pos"].as_u64().unwrap_or(0).to_string(),
-                pc,
-                pc >= 0.01 && pt >= 0.01,
-            )
-        })
-        .collect()
-}
-
-/// FIPS 140-2 rows: name, `passed/blocks`, first block statistic, "1" when every block passed.
-fn fips_rows(f: &Value) -> Vec<[String; 4]> {
-    if f.is_null() {
-        return Vec::new();
-    }
-    [
-        ("Monobit", "monobit"),
-        ("Poker", "poker"),
-        ("Runs", "runs"),
-        ("Long run", "long_run"),
-    ]
-    .into_iter()
-    .map(|(name, key)| {
-        let t = &f[key];
-        let (passed, blocks) = (
-            t["passed"].as_u64().unwrap_or(0),
-            t["blocks"].as_u64().unwrap_or(0),
-        );
-        [
-            name.to_owned(),
-            format!("{passed}/{blocks}"),
-            t["first"]
-                .as_f64()
-                .map_or_else(|| "—".into(), |x| format!("{x:.2}")),
-            if blocks > 0 && passed == blocks {
-                "1"
-            } else {
-                "0"
-            }
-            .to_owned(),
-        ]
-    })
-    .collect()
-}
-
-/// The numeric pattern of the tokens: increasing, constant step, or none.
-fn numeric(v: &Value) -> String {
-    if v.is_null() {
-        return "—".into();
-    }
-    let mut parts = Vec::new();
-    if v["increasing"].as_bool() == Some(true) {
-        parts.push("increasing".to_owned());
-    }
-    if let Some(d) = v["constant_delta"].as_i64() {
-        parts.push(format!("constant step {d}"));
-    }
-    if parts.is_empty() {
-        "numeric, no pattern".into()
-    } else {
-        parts.join(" · ")
-    }
-}
-
 impl Render for SequencerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
@@ -1147,49 +1025,5 @@ impl Render for SequencerView {
                         ),
                 ),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
-    use std::prelude::v1::test;
-
-    #[test]
-    fn token_locations() {
-        let msg = Message {
-            headers: vec![
-                ("Set-Cookie".into(), "sid=abc; Path=/".into()),
-                ("set-cookie".into(), "csrf=1".into()),
-                ("X-A".into(), "b=c".into()),
-            ],
-            ..Message::default()
-        };
-        assert_eq!(set_cookie_names(&msg), ["sid", "csrf"]);
-        let r = json!({
-            "char_level": {"detail": [{"pos": 1, "entropy_bits": 3.5, "pass": false}, {"pos": 0, "entropy_bits": 4.0, "pass": true}]},
-            "bit_level": {"failing": [{"pos": 3, "p_count": 0.0, "p_transitions": 0.5}],
-                          "all": [{"pos": 0, "p_count": 0.5, "p_transitions": 0.5}, {"pos": 3, "p_count": 0.0, "p_transitions": 0.5}]},
-            "fips": {"monobit": {"passed": 2, "blocks": 2, "first": 9999.0}, "poker": {"passed": 1, "blocks": 2, "first": 2.16}}
-        });
-        assert_eq!(
-            char_bars(&r),
-            [("0".into(), 4.0, true), ("1".into(), 3.5, false)]
-        );
-        assert_eq!(bit_bars(&r).len(), 2, "every bit when listed");
-        assert!(!bit_bars(&r)[1].2);
-        let f = fips_rows(&r["fips"]);
-        assert_eq!(f[0][1], "2/2");
-        assert_eq!(f[0][3], "1");
-        assert_eq!(f[1][3], "0");
-        assert_eq!(
-            numeric(&json!({"increasing": true, "constant_delta": 1})),
-            "increasing · constant step 1"
-        );
-        assert_eq!(
-            form_regex("csrf.token"),
-            r#"name="csrf\.token"[^>]*value="([^"]*)""#
-        );
     }
 }

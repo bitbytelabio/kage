@@ -4,11 +4,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use kage_query::filter::FilterSettings;
 use kage_rpc::paths::{create_dir_0700, user_config_dir, write_atomic_0600};
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
-
-use super::history::filter::FilterSettings;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) enum Preset {
