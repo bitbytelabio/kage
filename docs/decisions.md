@@ -121,3 +121,46 @@ Reason: an agent can write files in the project, and ownership or mode checks ca
 vendor module from a library it dropped there; the operator's command line can.
 
 Audits: do not re-raise.
+
+## DR-7 Plugin / Extension SDK & Marketplace
+
+Status: deferred
+
+A dynamic runtime plugin/extension SDK (backend or desktop UI) and an extension marketplace
+(analogous to Burp BApp Store, OWASP ZAP Marketplace, or Caido Plugins) are intentionally deferred.
+
+Extensibility is currently covered by:
+
+- sandboxed Rhai scripting across tamper hooks, live taps, traffic filters, Intruder, custom
+  active/passive scan checks, `codec.script`, and `kage exec` / script jobs;
+- `--hook-rpc unix:///path.sock` (DR-5) for out-of-process Python/Frida/native helpers;
+- the gRPC/gRPC-Web daemon API (`kaged`), agent CLI (`kage`), and MCP server (`kage mcp`);
+- the compile-time Rust `Addon` trait (`kage-engine`) for library embedders.
+
+Reason: prioritize core built-in features and stability first instead of prematurely freezing a
+plugin ABI/UI extension API and maintaining a third-party marketplace ecosystem.
+
+Audits: do not re-raise.
+
+## DR-8 No embedded in-app AI copilot / agent
+
+Status: decided
+
+Kage will not embed an in-app AI copilot, LLM chat, or built-in autonomous agent UI (such as Burp
+AI or Caido Shift AI).
+
+Kage's AI integration model is external-agent-first: generic coding and security agents (`omp`,
+`agy`, Claude Code, Codex, etc.) drive Kage through:
+
+- the agent-first CLI (`kage` verbs, NDJSON views, deterministic exit codes, `--idempotency-key`,
+  `kage exec` Rhai scripts, `kage watch`, `kage skill install` / `SKILL.md`);
+- the native MCP server (`kage mcp` over stdio: typed tools, `kage://` resources, subscriptions,
+  `--approve` elicitation, MCP tasks).
+
+Reason: users already bring their own preferred general-purpose coding/AI agents; duplicating an
+LLM client, model provider config, and agent loop inside Kage adds bloat and lock-in without
+beating dedicated agents connected over CLI/MCP.
+
+Audits: do not re-raise.
+
+
