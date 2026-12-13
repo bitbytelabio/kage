@@ -83,6 +83,35 @@ jobs:
           cargo update --workspace --offline || cargo update --workspace
           git diff --stat
 
+      - name: Import the release signing key
+        env:
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_GPG_PRIVATE_KEY" ]; then
+            echo "::error::RELEASE_GPG_PRIVATE_KEY is not set; release commits and tags must be signed"
+            exit 1
+          fi
+          gnupg="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$gnupg"
+          export GNUPGHOME="$gnupg"
+          echo "GNUPGHOME=$gnupg" >> "$GITHUB_ENV"
+          printf '%s\n' "$RELEASE_GPG_PRIVATE_KEY" | gpg --batch --import
+          (umask 077; printf '%s' "$RELEASE_GPG_PASSPHRASE" > "$RUNNER_TEMP/gpg-pass")
+          printf '#!/usr/bin/env bash\nexec gpg --batch --pinentry-mode loopback --passphrase-file "%s" "$@"\n' "$RUNNER_TEMP/gpg-pass" > "$RUNNER_TEMP/gpg-sign"
+          chmod 700 "$RUNNER_TEMP/gpg-sign"
+          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ {print $10; exit}')
+          uid=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^uid:/ {print $10; exit}')
+          name=${uid%% <*}; name=${name%% (*}
+          email=${uid##*<}; email=${email%>}
+          git config user.name "$name"
+          git config user.email "$email"
+          git config user.signingkey "$fpr"
+          git config gpg.program "$RUNNER_TEMP/gpg-sign"
+          git config commit.gpgsign true
+          git config tag.gpgSign true
+
       - name: Commit, tag, push
         env:
           GH_TOKEN: ${{ github.token }}
@@ -90,10 +119,10 @@ jobs:
         run: |
           set -euo pipefail
           gh auth setup-git
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "chore(release): v$NEW"
-          git tag "v$NEW"
+          git commit -S -am "chore(release): v$NEW"
+          git tag -s "v$NEW" -m "v$NEW"
+          git verify-commit HEAD
+          git verify-tag "v$NEW"
           git push origin HEAD:main
           git push origin "v$NEW"
 
@@ -101,7 +130,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NEW: ${{ steps.version.outputs.new }}
-        run: gh release create "v$NEW" --generate-notes --title "v$NEW"
+        run: gh release create "v$NEW" --verify-tag --generate-notes --title "v$NEW"
 
   cli:
     needs: release
@@ -131,7 +160,10 @@ jobs:
 
       - name: Install BoringSSL build deps (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
+        run: |
+          # A broken third-party source on the runner image (packages.microsoft.com 403) must not fail the job.
+          sudo apt-get update || echo "::warning::apt-get update reported errors; installing from the lists it fetched"
+          sudo apt-get install -y cmake clang libclang-dev
 
       - name: Install BoringSSL build deps (macOS)
         if: runner.os == 'macOS'
