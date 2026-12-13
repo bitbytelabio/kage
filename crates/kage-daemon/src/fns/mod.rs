@@ -32,6 +32,7 @@ pub(crate) mod rewrite;
 mod scope;
 pub(crate) mod seq;
 mod session;
+mod snippet;
 pub(crate) mod tap;
 pub(crate) mod vault;
 pub(crate) mod ws;
@@ -153,6 +154,7 @@ pub(crate) fn build() -> Registry<Cx> {
     net::register(&mut r);
     pool::register(&mut r);
     organizer::register(&mut r);
+    snippet::register(&mut r);
     compare::register(&mut r);
     r
 }

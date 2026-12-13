@@ -1,4 +1,4 @@
-//! Proxy › Hooks: Rhai tamper hooks that rewrite live traffic (`hook.*`, active) and live taps
+//! Scripts › Hooks: Rhai tamper hooks that rewrite live traffic (`hook.*`, active) and live taps
 //! that only report matches to the Event log (`tap.*`, passive).
 
 use std::rc::Rc;
@@ -321,20 +321,6 @@ impl HooksView {
         self.error = None;
         self.new_hook(window, cx);
         self.update_tables(cx);
-    }
-
-    /// The Proxy history selection, for the test panel's Exchange when it is empty.
-    pub(super) fn suggest_exchange(
-        &mut self,
-        id: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(id) = id
-            && self.test_exchange.read(cx).value().trim().is_empty()
-        {
-            fill(&self.test_exchange, id, window, cx);
-        }
     }
 
     /// A `tap` event: the counters changed.

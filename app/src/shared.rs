@@ -3,7 +3,7 @@
 use std::{cell::Cell, future::Future, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui::{Context, Global, PathPromptOptions, Task, Window};
-use kage_rpc::v1::BlobReq;
+use kage_rpc::v1::{BlobReq, ExecReq, RefReq, exec_event};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -345,6 +345,104 @@ pub(super) async fn save_blob(
         let _ = std::fs::remove_file(&path);
     }
     result
+}
+
+/// One event of a running `exec`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum ExecOut {
+    Print(String),
+    /// The script's value, as JSON.
+    Result(String),
+    /// `error[code]: message (hint)`, or a transport failure.
+    Error(String),
+}
+
+/// Runs Rhai `source` in the read-write session (`reset` clears its variables first),
+/// calling `on` with each print, the result or an error as it arrives, then with `None`
+/// when the run ends. Dropping the returned task cancels the run. `0` limits mean the
+/// daemon's defaults.
+pub(super) fn exec_stream<V: 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    source: String,
+    reset: bool,
+    max_ops: u64,
+    timeout_secs: u32,
+    mut on: impl FnMut(&mut V, Option<ExecOut>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()> {
+    let shared = cx.global::<Shared>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    if shared.api.is_none() {
+        let _ = tx.send(ExecOut::Error(OFFLINE.to_owned()));
+    }
+    let job = shared.api.clone().map(|mut api| {
+        shared.runtime.spawn(async move {
+            let req = ExecReq {
+                session: api.rw.clone(),
+                source,
+                max_ops,
+                timeout_secs,
+                reset,
+            };
+            let mut stream = match api.client.exec(req).await {
+                Ok(r) => r.into_inner(),
+                Err(s) => {
+                    let _ = tx.send(ExecOut::Error(s.message().to_owned()));
+                    return;
+                }
+            };
+            loop {
+                let out = match stream.message().await {
+                    Ok(Some(ev)) => match ev.ev {
+                        Some(exec_event::Ev::Print(p)) => ExecOut::Print(p),
+                        Some(exec_event::Ev::ResultJson(j)) => ExecOut::Result(j),
+                        Some(exec_event::Ev::Error(e)) => ExecOut::Error(if e.hint.is_empty() {
+                            format!("error[{}]: {}", e.code, e.message)
+                        } else {
+                            format!("error[{}]: {} ({})", e.code, e.message, e.hint)
+                        }),
+                        None => continue,
+                    },
+                    Ok(None) => return,
+                    Err(s) => ExecOut::Error(s.message().to_owned()),
+                };
+                let last = matches!(out, ExecOut::Error(_));
+                if tx.send(out).is_err() || last {
+                    return;
+                }
+            }
+        })
+    });
+    let abort = job.map(|j| AbortOnDrop(j.abort_handle()));
+    cx.spawn_in(window, async move |this, cx| {
+        let _abort = abort;
+        while let Some(out) = rx.recv().await {
+            let delivered = this.update_in(cx, |view, window, cx| {
+                on(view, Some(out), window, cx);
+                cx.notify();
+            });
+            if delivered.is_err() {
+                return;
+            }
+        }
+        let _ = this.update_in(cx, |view, window, cx| {
+            on(view, None, window, cx);
+            cx.notify();
+        });
+    })
+}
+
+/// The API reference (`kage ref`) for `query`: at most `limit` entries, as text.
+pub(super) async fn ref_text(mut api: Api, query: String, limit: u32) -> Result<String, String> {
+    api.client
+        .r#ref(RefReq {
+            query,
+            limit,
+            dump: false,
+        })
+        .await
+        .map(|r| r.into_inner().text)
+        .map_err(|s| s.message().to_owned())
 }
 
 /// Asks for a file, reads it on the runtime, then runs `done` (nothing when cancelled).

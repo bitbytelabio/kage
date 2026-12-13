@@ -31,7 +31,6 @@ use super::{
         filter::{self, FilterSettings, STATUSES},
         table::{Col, HistoryPane, RhaiStatus, sender},
     },
-    hooks::HooksView,
     httpx,
     live::ScopeInfo,
     match_replace::MatchReplaceView,
@@ -44,12 +43,11 @@ use super::{
     widgets, ws_transcript,
 };
 
-const TABS: [&str; 5] = [
+const TABS: [&str; 4] = [
     "Intercept",
     "HTTP history",
     "WebSockets history",
     "Match and replace",
-    "Hooks",
 ];
 /// The longest hold timeout kaged accepts.
 const MAX_TIMEOUT_SECS: u64 = 365 * 86_400;
@@ -66,7 +64,6 @@ const INTERCEPT: usize = 0;
 const HISTORY: usize = 1;
 const WEBSOCKETS: usize = 2;
 const MATCH_REPLACE: usize = 3;
-const HOOKS: usize = 4;
 
 const COLS: &[Col] = &[
     Col::N,
@@ -662,7 +659,6 @@ pub(super) struct ProxyView {
     ws_search_debounce: Debounce,
     ws_error: Option<String>,
     match_replace: Entity<MatchReplaceView>,
-    hooks: Entity<HooksView>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -940,7 +936,6 @@ impl ProxyView {
             RhaiFilterEditor::new("WebSocket Rhai filter", rhai_filter::WS_HINT, window, cx)
         });
         let match_replace = cx.new(|cx| MatchReplaceView::new(window, cx));
-        let hooks = cx.new(|cx| HooksView::new(window, cx));
         let ws_search = field("Search messages", window, cx);
         let ws_socket_filter = field("Filter sockets (URL)", window, cx);
         let held_send = sender(cx);
@@ -1195,7 +1190,6 @@ impl ProxyView {
             ws_search_debounce: Debounce::default(),
             ws_error: None,
             match_replace,
-            hooks,
             _subscriptions: subscriptions,
         };
         view.fill_rules(window, cx);
@@ -1306,11 +1300,6 @@ impl ProxyView {
         self.tab = i.min(TABS.len() - 1);
         match self.tab {
             WEBSOCKETS => self.refresh_sockets(window, cx),
-            HOOKS => {
-                let selected = self.pane.read(cx).selection(cx).map(|(id, _)| id);
-                self.hooks
-                    .update(cx, |h, cx| h.suggest_exchange(selected, window, cx));
-            }
             MATCH_REPLACE => {
                 let selected = self.pane.read(cx).selection(cx).map(|(id, _)| id);
                 self.match_replace
@@ -1338,18 +1327,12 @@ impl ProxyView {
         self.toggle_intercept(on, window, cx);
     }
 
-    /// A tap matched or changed: the Hooks tab lists taps again.
-    pub(super) fn taps_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hooks.update(cx, |h, cx| h.taps_changed(window, cx));
-    }
-
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.adopt_settings = true;
         self.refresh_held(window, cx);
         self.refresh_profiles(window, cx);
         self.refresh_sockets(window, cx);
         self.match_replace.update(cx, |v, cx| v.ready(window, cx));
-        self.hooks.update(cx, |v, cx| v.ready(window, cx));
     }
 
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1398,7 +1381,6 @@ impl ProxyView {
         self.clear_messages(window, cx);
         self.rebuild_ws(cx);
         self.match_replace.update(cx, |v, cx| v.reset(window, cx));
-        self.hooks.update(cx, |v, cx| v.reset(window, cx));
         cx.notify();
     }
 
@@ -3524,8 +3506,7 @@ impl Render for ProxyView {
             INTERCEPT => self.intercept(cx),
             HISTORY => self.history(cx),
             WEBSOCKETS => self.websockets(cx),
-            MATCH_REPLACE => div().size_full().child(self.match_replace.clone()),
-            _ => div().size_full().child(self.hooks.clone()),
+            _ => div().size_full().child(self.match_replace.clone()),
         };
         let held = self.held.len();
         widgets::island(cx)

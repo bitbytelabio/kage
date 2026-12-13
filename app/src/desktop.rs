@@ -68,6 +68,8 @@ mod proxy;
 mod repeater;
 #[path = "rhai_filter.rs"]
 mod rhai_filter;
+#[path = "scripts.rs"]
+mod scripts;
 #[path = "sequencer.rs"]
 mod sequencer;
 #[path = "settings.rs"]

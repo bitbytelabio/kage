@@ -161,6 +161,15 @@ CREATE TABLE IF NOT EXISTS organizer_collections (
   name    TEXT NOT NULL UNIQUE,
   created INTEGER NOT NULL
 );
+-- snippet.*: named Rhai sources (exec, job, check, hook).
+CREATE TABLE IF NOT EXISTS snippets (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  name    TEXT NOT NULL UNIQUE,
+  kind    TEXT NOT NULL,
+  source  TEXT NOT NULL,
+  note    TEXT NOT NULL DEFAULT '',
+  updated INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS organizer_items (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   collection INTEGER NOT NULL DEFAULT 0,   -- 0 = Inbox

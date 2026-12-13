@@ -20,6 +20,8 @@ gpui::actions!(
         GoLogger,
         GoOrganizer,
         GoDiscover,
+        GoScripts,
+        RunScript,
         SendToRepeater,
         SendToIntruder,
         SendRequest,
@@ -85,6 +87,7 @@ fn go_action(tool: Tool) -> Box<dyn Action> {
         Tool::Logger => Box::new(GoLogger),
         Tool::Organizer => Box::new(GoOrganizer),
         Tool::Discover => Box::new(GoDiscover),
+        Tool::Scripts => Box::new(GoScripts),
     }
 }
 
@@ -140,6 +143,8 @@ pub(super) enum PaletteRun {
     Detach(Tool),
     /// Target › Issue definitions.
     IssueDefinitions,
+    /// A Scripts sub-tab (Exec, Jobs, Snippets, Hooks …).
+    Scripts(usize),
 }
 
 /// A palette row: its label, its shortcut, what it runs.
@@ -221,6 +226,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("Logger", GoLogger),
             MenuItem::action("Organizer", GoOrganizer),
             MenuItem::action("Discover", GoDiscover),
+            MenuItem::action("Scripts", GoScripts),
         ]),
         Menu::new("Tools").items([
             MenuItem::action("Send to Repeater", SendToRepeater),
@@ -271,6 +277,7 @@ pub(super) fn bind(cx: &mut App) {
         KeyBinding::new("cmd-r", SendToRepeater, Some("KageIntercept")),
         KeyBinding::new("cmd-i", SendToIntruder, Some("KageIntercept")),
         KeyBinding::new("cmd-enter", SendRequest, Some("KageRepeater")),
+        KeyBinding::new("cmd-enter", RunScript, Some("KageScripts")),
         KeyBinding::new("cmd-f", message::FindInEditor, Some("KageMessage")),
         KeyBinding::new("escape", message::CloseFind, Some("KageFind")),
         KeyBinding::new("cmd-shift-e", ToggleLog, shell),
@@ -462,6 +469,16 @@ impl Desktop {
             keys: None,
             run: PaletteRun::IssueDefinitions,
         });
+        commands.extend(
+            scripts::TAB_NAMES
+                .iter()
+                .enumerate()
+                .map(|(i, tab)| PaletteEntry {
+                    label: format!("Scripts › {tab}"),
+                    keys: None,
+                    run: PaletteRun::Scripts(i),
+                }),
+        );
         commands.push(action("Settings", Some("⌘,"), Box::new(OpenSettings)));
         commands.push(action("About Kage", None, Box::new(About)));
         commands.extend(
@@ -528,6 +545,10 @@ impl Desktop {
             }
             PaletteRun::Detach(tool) => self.detach(*tool, None, window, cx),
             PaletteRun::IssueDefinitions => self.show_issue_definitions(window, cx),
+            PaletteRun::Scripts(tab) => {
+                self.select_tool(Tool::Scripts, window, cx);
+                self.views.scripts_tab(*tab, cx);
+            }
         }
     }
 

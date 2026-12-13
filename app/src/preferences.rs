@@ -42,10 +42,11 @@ pub(super) enum Tool {
     Logger,
     Organizer,
     Discover,
+    Scripts,
 }
 
 impl Tool {
-    pub(super) const ALL: [Tool; 14] = [
+    pub(super) const ALL: [Tool; 15] = [
         Tool::Dashboard,
         Tool::Target,
         Tool::Proxy,
@@ -60,6 +61,7 @@ impl Tool {
         Tool::Logger,
         Tool::Organizer,
         Tool::Discover,
+        Tool::Scripts,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -78,6 +80,7 @@ impl Tool {
             Tool::Logger => "Logger",
             Tool::Organizer => "Organizer",
             Tool::Discover => "Discover",
+            Tool::Scripts => "Scripts",
         }
     }
 }

@@ -19,6 +19,7 @@ use super::{
     preferences::{Preferences, Tool},
     proxy::ProxyView,
     repeater::{RepeaterView, SavedTab},
+    scripts::ScriptsView,
     sequencer::SequencerView,
     shared::{Handoff, ToolEvent},
     sitemap::SiteMapView,
@@ -26,7 +27,7 @@ use super::{
 };
 
 /// Tools that open in a window of their own. Dashboard and Target are drawn by `Desktop`.
-pub(super) const DETACHABLE: [Tool; 12] = [
+pub(super) const DETACHABLE: [Tool; 13] = [
     Tool::Proxy,
     Tool::Browser,
     Tool::Identity,
@@ -39,6 +40,7 @@ pub(super) const DETACHABLE: [Tool; 12] = [
     Tool::Logger,
     Tool::Organizer,
     Tool::Discover,
+    Tool::Scripts,
 ];
 
 /// One tool view, whichever tool it is.
@@ -57,6 +59,7 @@ pub(super) enum ToolEntity {
     Logger(Entity<LoggerView>),
     Organizer(Entity<OrganizerView>),
     Discover(Entity<DiscoverView>),
+    Scripts(Entity<ScriptsView>),
 }
 
 fn listen<V: EventEmitter<ToolEvent>>(
@@ -105,6 +108,7 @@ impl ToolEntity {
             Tool::Logger => Self::Logger(cx.new(|cx| LoggerView::new(traffic.clone(), window, cx))),
             Tool::Organizer => Self::Organizer(cx.new(|cx| OrganizerView::new(window, cx))),
             Tool::Discover => Self::Discover(cx.new(|cx| DiscoverView::new(window, cx))),
+            Tool::Scripts => Self::Scripts(cx.new(|cx| ScriptsView::new(window, cx))),
         })
     }
 
@@ -123,6 +127,7 @@ impl ToolEntity {
             Self::Logger(v) => v.clone().into(),
             Self::Organizer(v) => v.clone().into(),
             Self::Discover(v) => v.clone().into(),
+            Self::Scripts(v) => v.clone().into(),
         }
     }
 
@@ -167,6 +172,7 @@ impl ToolEntity {
             Self::Logger(v) => vec![listen(v, window, cx)],
             Self::Organizer(v) => vec![listen(v, window, cx)],
             Self::Discover(v) => vec![listen(v, window, cx)],
+            Self::Scripts(v) => vec![listen(v, window, cx)],
         }
     }
 
@@ -183,6 +189,7 @@ impl ToolEntity {
             Self::Sequencer(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             Self::Organizer(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             Self::Discover(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Scripts(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             _ => (),
         }
     }
@@ -203,6 +210,7 @@ impl ToolEntity {
             Self::Logger(v) => v.update(cx, |v, cx| v.reset(window, cx)),
             Self::Organizer(v) => v.update(cx, |v, cx| v.reset(window, cx)),
             Self::Discover(v) => v.update(cx, |v, cx| v.reset(window, cx)),
+            Self::Scripts(v) => v.update(cx, |v, cx| v.reset(window, cx)),
         }
     }
 
@@ -210,7 +218,7 @@ impl ToolEntity {
     pub(super) fn event(&self, kind: &str, window: &mut Window, cx: &mut App) {
         match (self, kind) {
             (Self::Proxy(v), "held") => v.update(cx, |v, cx| v.intercept_changed(window, cx)),
-            (Self::Proxy(v), "tap") => v.update(cx, |v, cx| v.taps_changed(window, cx)),
+            (Self::Scripts(v), "tap") => v.update(cx, |v, cx| v.taps_changed(window, cx)),
             (Self::Proxy(v), "browser") => v.update(cx, |v, cx| v.profiles_changed(window, cx)),
             (Self::Collaborator(v), "oast") => v.update(cx, |v, cx| v.changed(window, cx)),
             (Self::Browser(v), "browser") => v.update(cx, |v, cx| v.changed(window, cx)),
@@ -229,6 +237,7 @@ impl ToolEntity {
             Self::Sequencer(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
             Self::Discover(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
             Self::Identity(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
+            Self::Scripts(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
             _ => (),
         }
     }
@@ -327,6 +336,7 @@ pub(super) struct Views {
     logger: Entity<LoggerView>,
     organizer: Entity<OrganizerView>,
     discover: Entity<DiscoverView>,
+    scripts: Entity<ScriptsView>,
 }
 
 impl Views {
@@ -365,6 +375,7 @@ impl Views {
             logger: cx.new(|cx| LoggerView::new(traffic.clone(), window, cx)),
             organizer: cx.new(|cx| OrganizerView::new(window, cx)),
             discover: cx.new(|cx| DiscoverView::new(window, cx)),
+            scripts: cx.new(|cx| ScriptsView::new(window, cx)),
         };
         let subscriptions = views
             .entities()
@@ -375,7 +386,7 @@ impl Views {
     }
 
     /// Every tool view, for routing.
-    fn entities(&self) -> [ToolEntity; 13] {
+    fn entities(&self) -> [ToolEntity; 14] {
         [
             ToolEntity::SiteMap(self.sitemap.clone()),
             ToolEntity::Proxy(self.proxy.clone()),
@@ -390,6 +401,7 @@ impl Views {
             ToolEntity::Logger(self.logger.clone()),
             ToolEntity::Organizer(self.organizer.clone()),
             ToolEntity::Discover(self.discover.clone()),
+            ToolEntity::Scripts(self.scripts.clone()),
         ]
     }
 
@@ -409,6 +421,7 @@ impl Views {
             Tool::Logger => ToolEntity::Logger(self.logger.clone()),
             Tool::Organizer => ToolEntity::Organizer(self.organizer.clone()),
             Tool::Discover => ToolEntity::Discover(self.discover.clone()),
+            Tool::Scripts => ToolEntity::Scripts(self.scripts.clone()),
         })
     }
 
@@ -471,6 +484,11 @@ impl Views {
     pub(super) fn proxy_filter(&self, text: &str, window: &mut Window, cx: &mut App) {
         self.proxy
             .update(cx, |v, cx| v.filter_text(text, window, cx));
+    }
+
+    /// Shows Scripts sub-tab `tab`.
+    pub(super) fn scripts_tab(&self, tab: usize, cx: &mut App) {
+        self.scripts.update(cx, |v, cx| v.select(tab, cx));
     }
 
     pub(super) fn repeater_tab_names(&self, cx: &App) -> Vec<String> {
