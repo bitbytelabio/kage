@@ -1043,7 +1043,16 @@ impl PersonasPanel {
             ))
             .child(group(
                 "Cookies",
-                widgets::input(&self.form_cookies, "Cookies", cx),
+                h_flex()
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().child(widgets::input(&self.form_cookies, "Cookies", cx)))
+                    .when(editing && form.jar.is_some(), |el| {
+                        el.child(widgets::help_text(
+                            "cookies-keep-help",
+                            "Cookies",
+                            "Cookies empty: the current jar is kept.",
+                        ))
+                    }),
                 cx,
             ))
             .child(group(
@@ -1072,16 +1081,18 @@ impl PersonasPanel {
                 widgets::input(&self.form_refresh_on, "Refresh on statuses", cx),
                 cx,
             ))
-            .when(editing && form.jar.is_some(), |el| {
-                el.child(widgets::label("Cookies empty: the current jar is kept.", cx))
-            })
-            .child(widgets::heading("Login macro", cx))
-            .when(form.browser_login.is_some(), |el| {
-                el.child(widgets::label(
-                    "A browser login is kept as recorded (edit it in Login recorder); steps below replace it.",
-                    cx,
-                ))
-            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(widgets::heading("Login macro", cx))
+                    .when(form.browser_login.is_some(), |el| {
+                        el.child(widgets::help_text(
+                            "login-macro-help",
+                            "Login macro",
+                            "A browser login is kept as recorded (edit it in Login recorder); steps below replace it.",
+                        ))
+                    }),
+            )
             .child(group(
                 "Refresh from",
                 widgets::input(&self.form_refresh_from, "Refresh from exchange", cx),

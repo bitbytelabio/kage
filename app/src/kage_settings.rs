@@ -651,7 +651,8 @@ mod view {
                 .into_any_element()
         }
 
-        /// Label, control, source badge and Reset (when the layer sets `key`); a caption below.
+        /// Label, control, source badge and Reset (when the layer sets `key`); the caption behind an
+        /// info icon.
         fn kage_row(
             &self,
             key: &'static str,
@@ -660,7 +661,6 @@ mod view {
             caption: Option<SharedString>,
             cx: &Context<Self>,
         ) -> Div {
-            let t = cx.theme();
             let layer = self.settings.layer;
             let set = self
                 .settings
@@ -672,36 +672,28 @@ mod view {
             } else {
                 "Project"
             };
-            v_flex()
-                .flex_none()
-                .gap(px(2.))
-                .child(
-                    h_flex()
-                        .min_h(px(34.))
-                        .gap_2()
-                        .child(div().w(px(170.)).flex_none().child(label))
-                        .child(div().flex_1().min_w_0().child(control))
-                        .child(self.source_badge(key, cx))
-                        .child(div().w(px(56.)).flex_none().when(set, |d| {
-                            d.child(
-                                self.button(id("reset", key), "Reset")
-                                    .ghost()
-                                    .tooltip(format!("Remove this value from the {which} layer"))
-                                    .on_click(cx.listener(move |app, _, w, cx| {
-                                        app.config_call(key, None, w, cx)
-                                    })),
-                            )
-                        })),
-                )
-                .when_some(caption, |el, c| {
-                    el.child(
-                        div()
-                            .pl(px(178.))
-                            .typeset(CAPTION)
-                            .text_color(t.muted_foreground)
-                            .child(c),
-                    )
-                })
+            v_flex().flex_none().gap(px(2.)).child(
+                h_flex()
+                    .min_h(px(34.))
+                    .gap_2()
+                    .child(div().w(px(170.)).flex_none().child(
+                        h_flex().gap_1().child(label).when_some(caption, |el, c| {
+                            el.child(widgets::help_text(id("help", key), label, c))
+                        }),
+                    ))
+                    .child(div().flex_1().min_w_0().child(control))
+                    .child(self.source_badge(key, cx))
+                    .child(div().w(px(56.)).flex_none().when(set, |d| {
+                        d.child(
+                            self.button(id("reset", key), "Reset")
+                                .ghost()
+                                .tooltip(format!("Remove this value from the {which} layer"))
+                                .on_click(cx.listener(move |app, _, w, cx| {
+                                    app.config_call(key, None, w, cx)
+                                })),
+                        )
+                    })),
+            )
         }
 
         fn text_row(
@@ -852,18 +844,17 @@ mod view {
                         .gap_1()
                         .child(layer_button("Global (all projects)", Layer::Global))
                         .child(layer_button("This project", Layer::Project))
+                        .when_some(place, |el, place| {
+                            el.child(widgets::help_text(
+                                "settings-place-help",
+                                "Where settings are saved",
+                                place,
+                            ))
+                        })
                         .when(s.config_task.is_some(), |el| {
                             el.child(widgets::label("Saving…", cx).ml_2())
                         }),
                 )
-                .when_some(place, |el, place| {
-                    el.child(
-                        div()
-                            .typeset(CAPTION)
-                            .text_color(t.muted_foreground)
-                            .child(place),
-                    )
-                })
                 .when_some(s.config_error.clone(), |el, e| {
                     el.child(widgets::banner(e, t.danger).mx_0())
                 })

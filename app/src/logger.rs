@@ -236,7 +236,7 @@ impl LoggerView {
             cx,
         );
         let rhai_filter =
-            cx.new(|cx| RhaiFilterEditor::new("Rhai filter", rhai_filter::RHAI_HINT, window, cx));
+            cx.new(|cx| RhaiFilterEditor::new("Rhai filter", &rhai_filter::RHAI_HELP, window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&search, window, |view, _, e: &InputEvent, window, cx| {
                 if matches!(e, InputEvent::Change) {
@@ -443,9 +443,10 @@ impl LoggerView {
                     },
                 )),
             )
-            .child(widgets::label(
+            .child(widgets::help_text(
+                "capture-help",
+                "Capture",
                 "No tool checked: every tool. Exchanges outside the capture are never listed.",
-                cx,
             ))
     }
 

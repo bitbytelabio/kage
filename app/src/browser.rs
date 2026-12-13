@@ -1398,7 +1398,13 @@ impl BrowserView {
                     ),
                     Some(editor) => v_flex()
                         .gap_2()
-                        .child(widgets::label("CDP CookieParam array", cx))
+                        .child(h_flex().gap_1().child(widgets::label("Cookies to import", cx)).child(
+                            widgets::help_text(
+                                "cookie-import-help",
+                                "Cookie import",
+                                "Paste a CDP CookieParam array (JSON).",
+                            ),
+                        ))
                         .child(boxed(editor, "Cookies to import", 120., false))
                         .child(
                             h_flex()
@@ -1555,11 +1561,6 @@ impl BrowserView {
                 };
                 v_flex()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_color(t.muted_foreground)
-                            .child("Bend the page's virtual authenticator for the next WebAuthn ceremonies."),
-                    )
                     .child(flag(0, "browser-wa-up", "User presence off (bad UP)"))
                     .child(flag(1, "browser-wa-uv", "User verification off (bad UV)"))
                     .child(flag(2, "browser-wa-sig", "Bogus signature"))
@@ -1577,7 +1578,12 @@ impl BrowserView {
                                     .ghost()
                                     .disabled(busy)
                                     .on_click(cx.listener(|view, _, window, cx| view.set_webauthn(true, window, cx))),
-                            ),
+                            )
+                            .child(widgets::help_text(
+                                "webauthn-help",
+                                "WebAuthn flags",
+                                "Bend the page's virtual authenticator for the next WebAuthn ceremonies.",
+                            )),
                     )
                     .child(widgets::heading("Account passkeys", cx))
                     .when(self.passkeys.is_empty(), |el| {
@@ -1793,9 +1799,10 @@ impl BrowserView {
                             cx.notify();
                         },
                     ))
-                    .child(widgets::label(
+                    .child(widgets::help_text(
+                        "profile-account-help",
+                        "Account",
                         "Its passkeys answer WebAuthn in this profile",
-                        cx,
                     ))
             })
             .child(

@@ -8,7 +8,7 @@ use kage_query::{Query, TextOpts, Tri};
 use kage_scope::ScopeRules;
 use serde::{Deserialize, Serialize};
 
-use super::super::live::Row;
+use super::super::{live::Row, widgets::Help};
 use kage_query::mime::{MIMES, Mime};
 
 /// The status classes the settings panel lists: label and first code.
@@ -173,15 +173,44 @@ pub(in crate::desktop) fn combine(gates: &str, user: &str) -> String {
     }
 }
 
-/// The filter bar's help: the query keys.
-pub(in crate::desktop) const QUERY_HELP: &str = "Words match URL, method, MIME type, tag, note and tool.\n\
-host:  method:  status:4xx,500  ext:php  mime:  class:json  tag:  tool:proxy\n\
-path:  url:  query:  len:>1000  id:  parent:  params:yes  edited:yes\n\
-proto:2  ip:10.0.  tls:yes\n\
-hl:red|any|none  note:text|any|none\n\
-Headers and bodies (checked by kaged): req:  resp:  body:  header:  reqbody:  respbody:\n\
-reqheader:  respheader:  any:  — a value or /regex/; quote values with spaces or ( )\n\
-Combine with AND (or a space), OR, NOT or -term, and ( ). Commas OR values: method:GET,POST";
+/// The filter bar's help: the query syntax and keys.
+pub(in crate::desktop) static QUERY_HELP: Help = Help {
+    title: "Filter syntax",
+    text: &[
+        "Words match URL, method, MIME type, tag, note and tool.",
+        "Combine terms with AND (or a space), OR, NOT or -term, and ( ). Commas OR values: method:GET,POST.",
+        "A value is plain text or /regex/; quote values with spaces or ( ).",
+        "Header and body keys are checked by kaged.",
+    ],
+    terms: &[
+        ("host: path: url: query:", "URL parts"),
+        ("method:", "Request method"),
+        ("status:4xx,500", "Status codes or classes"),
+        ("ext:php", "Path extension"),
+        ("mime: class:json", "MIME type, content class"),
+        (
+            "tag: tool:proxy",
+            "Source tag; tool (origin) that recorded it",
+        ),
+        ("len:>1000", "Response length, with < or >"),
+        ("id: parent:", "Row id; parent row id"),
+        ("params:yes edited:yes", "Has parameters; was edited"),
+        ("proto:2 ip:10.0. tls:yes", "HTTP version, server IP, TLS"),
+        ("hl:red|any|none", "Row highlight"),
+        ("note:text|any|none", "Row note"),
+        (
+            "req: resp:",
+            "Request (URL, headers, body); response (headers, body)",
+        ),
+        (
+            "body: header:",
+            "Either side's bodies; either side's headers",
+        ),
+        ("reqbody: respbody: reqheader: respheader:", "One side only"),
+        ("any:", "Everything"),
+    ],
+    example: Some("status:5xx path:/api/ -tool:scanner"),
+};
 
 /// A view's own row condition (Proxy's in-scope and extension gates, …).
 type Gate = Box<dyn Fn(&Row) -> bool>;

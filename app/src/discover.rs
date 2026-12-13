@@ -1044,9 +1044,10 @@ impl DiscoverView {
                         }))
                     })
                     .when(self.source != 0, |el| {
-                        el.child(widgets::label(
-                            "Extensions add a second position: each word bare and with each extension",
-                            cx,
+                        el.child(widgets::help_text(
+                            "discover-ext-help",
+                            "Extensions",
+                            "Extensions add a second position: each word is tried bare and with each extension.",
                         ))
                     }),
             )
@@ -1113,7 +1114,11 @@ impl DiscoverView {
                                         "Recursion depth",
                                         cx,
                                     )))
-                                    .child(widgets::label("(0–3: recurse into found dirs)", cx)),
+                                    .child(widgets::help_text(
+                                        "discover-depth-help",
+                                        "Recursion depth",
+                                        "0–3: how many levels to recurse into directories found.",
+                                    )),
                             )
                             .child(self.pacing_fields(cx))
                             .child(self.persona_choice("content-persona", cx))
@@ -1234,9 +1239,10 @@ impl Render for DiscoverView {
                                                             },
                                                         )),
                                                 )
-                                                .child(widgets::label(
-                                                    "Double-click a row to open it in Repeater",
-                                                    cx,
+                                                .child(widgets::help_text(
+                                                    "discover-results-help",
+                                                    "Results",
+                                                    "Double-click a row to open it in Repeater.",
                                                 )),
                                         )
                                         .child(div().flex_1().min_h_0().child(table)),

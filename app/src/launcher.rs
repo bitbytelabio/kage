@@ -646,8 +646,11 @@ impl Desktop {
             v_flex()
                 .min_h(self.metrics.control)
                 .justify_center()
-                .text_color(t.muted_foreground)
-                .child("Deleted when you close the project or quit Kage."),
+                .child(widgets::help_text(
+                    "temporary-help",
+                    "Temporary project",
+                    "Deleted when you close the project or quit Kage.",
+                )),
         );
         let name = list.name.read(cx).value();
         let folder = list.folder.read(cx).value();

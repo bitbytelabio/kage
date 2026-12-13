@@ -24,11 +24,25 @@ use serde_json::{Value, json};
 use super::{
     field, fill,
     grid::{self, Grid, GridRow},
-    highlight,
-    rhai_filter::{self, RHAI_HINT},
+    highlight, rhai_filter,
     shared::{self, Debounce, Items},
     theme::{CAPTION, Typeset},
-    widgets,
+    widgets::{self, Help},
+};
+
+/// What a tap's filter sees and does.
+static TAP_HELP: Help = Help {
+    title: "Tap filter",
+    text: &[
+        "Every exchange kaged records (proxy traffic, replays, Intruder rows, …) runs through each tap's filter; a match alerts in the Event log.",
+        "Per minute caps the matches one tap reports in a minute; the rest are counted as suppressed.",
+        "Taps live in memory and end when Kage closes.",
+        "Write a bare expression, or define fn filter(f) { … } to use helper functions and several statements.",
+        "Anything but true — false, an error or a timeout — counts as no match.",
+        "Helpers: regex_is_match(pattern, text), regex_find, json_decode, jwt_decode, base64_decode, url_decode, sha256_hex and the other hook codec helpers.",
+    ],
+    terms: rhai_filter::FLOW_TERMS,
+    example: Some("f.status == 500"),
 };
 
 const PHASES: [(&str, &str); 3] = [
@@ -1065,7 +1079,6 @@ impl HooksView {
     }
 
     fn taps_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
         v_flex()
             .size_full()
             .child(
@@ -1095,7 +1108,11 @@ impl HooksView {
                         h_flex()
                             .gap_2()
                             .items_start()
-                            .child(widgets::prop_label("Filter", cx))
+                            .child(widgets::prop_label_help(
+                                "Filter",
+                                widgets::help("tap-help", &TAP_HELP),
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -1112,12 +1129,7 @@ impl HooksView {
                                     ),
                             ),
                     )
-                    .child(div().text_color(muted).child(RHAI_HINT))
-                    .child(
-                        div()
-                            .text_color(muted)
-                            .child("Taps alert in the Event log and last until Kage closes."),
-                    ),
+
             )
             .child(
                 div()

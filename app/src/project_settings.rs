@@ -393,10 +393,12 @@ impl Desktop {
                     )
                     .children(f.backup_line.clone().map(|l| widgets::label(l, cx))),
             )
-            .child(heading("Linked projects", cx))
-            .child(widgets::label(
-                "Other projects whose data `kage --project NAME` and kage://@NAME/… handles read (read-only).",
-                cx,
+            .child(h_flex().gap_1().child(heading("Linked projects", cx)).child(
+                widgets::help_text(
+                    "linked-help",
+                    "Linked projects",
+                    "Other projects whose data `kage --project NAME` and kage://@NAME/… handles read (read-only).",
+                ),
             ))
             .when(f.links.is_empty(), |el| el.child(widgets::label("No links.", cx)))
             .children(links)
@@ -417,11 +419,16 @@ impl Desktop {
             )
             .when_some(f.link_error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
             .when(temporary, |el| {
-                el.child(heading("Save temporary project as…", cx))
-                    .child(widgets::label(
-                        "Copies this temporary project into a new project folder and opens it there.",
-                        cx,
-                    ))
+                el.child(
+                    h_flex()
+                        .gap_1()
+                        .child(heading("Save temporary project as…", cx))
+                        .child(widgets::help_text(
+                            "save-temp-help",
+                            "Save temporary project",
+                            "Copies this temporary project into a new project folder and opens it there.",
+                        )),
+                )
                     .child(
                         h_flex()
                             .gap_2()
@@ -550,10 +557,12 @@ impl Desktop {
         });
         v_flex()
             .gap_1()
-            .child(heading("Keyboard shortcuts", cx))
-            .child(widgets::label(
-                "Go to shortcuts follow the tab order: ⌘1…⌘9, then ⌥⌘1…⌥⌘6. Record sets a key; Reset returns to the default.",
-                cx,
+            .child(h_flex().gap_1().child(heading("Keyboard shortcuts", cx)).child(
+                widgets::help_text(
+                    "shortcuts-help",
+                    "Keyboard shortcuts",
+                    "Go to shortcuts follow the tab order: ⌘1…⌘9, then ⌥⌘1…⌥⌘6. Record sets a key; Reset returns to the default.",
+                ),
             ))
             .children(rows)
     }

@@ -9,6 +9,8 @@ use gpui::{
         h_flex,
         input::{Editor, EditorState, Input, InputState},
         menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+        popover::Popover,
+        scroll::ScrollableElement,
         v_flex,
     },
     prelude::*,
@@ -17,7 +19,7 @@ use gpui::{
 
 use super::{
     shared::Shared,
-    theme::{HEADLINE, Metrics, TITLE, Typeset},
+    theme::{CALLOUT, HEADLINE, Metrics, TITLE, Typeset},
 };
 
 pub(super) fn metrics(cx: &App) -> Metrics {
@@ -352,6 +354,112 @@ pub(super) fn prop_label(label: &'static str, cx: &App) -> Div {
         .w(px(112.))
         .text_color(cx.theme().muted_foreground)
         .child(label)
+}
+
+/// [`prop_label`] followed by an info icon.
+pub(super) fn prop_label_help(label: &'static str, help: Popover, cx: &App) -> Div {
+    h_flex()
+        .flex_none()
+        .w(px(112.))
+        .gap_1()
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
+        .child(help)
+}
+
+/// Help behind an info icon: what a field, script or section does, in full.
+pub(super) struct Help {
+    pub(super) title: &'static str,
+    /// Paragraphs, in order.
+    pub(super) text: &'static [&'static str],
+    /// Term and meaning rows (script fields, query keys); terms use the mono font.
+    pub(super) terms: &'static [(&'static str, &'static str)],
+    /// Code shown last in the mono font.
+    pub(super) example: Option<&'static str>,
+}
+
+/// An info icon that opens `help` in a popover on click.
+pub(super) fn help(id: impl Into<ElementId>, help: &'static Help) -> Popover {
+    help_popover(id.into(), help.title.into(), move |cx| {
+        let t = cx.theme();
+        v_flex()
+            .gap_2()
+            .children(help.text.iter().map(|p| div().child(*p)))
+            .when(!help.terms.is_empty(), |el| {
+                el.child(
+                    v_flex()
+                        .gap_1()
+                        .children(help.terms.iter().map(|(term, meaning)| {
+                            h_flex()
+                                .items_start()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(150.))
+                                        .flex_none()
+                                        .font_family(t.mono_font_family.clone())
+                                        .child(*term),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(t.muted_foreground)
+                                        .child(*meaning),
+                                )
+                        })),
+                )
+            })
+            .when_some(help.example, |el, ex| {
+                el.child(
+                    div()
+                        .p_2()
+                        .rounded(px(4.))
+                        .bg(t.muted)
+                        .font_family(t.mono_font_family.clone())
+                        .child(ex),
+                )
+            })
+            .into_any_element()
+    })
+}
+
+/// [`help`] for one paragraph known at run time.
+pub(super) fn help_text(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+) -> Popover {
+    let text = text.into();
+    help_popover(id.into(), title.into(), move |_| {
+        div().child(text.clone()).into_any_element()
+    })
+}
+
+fn help_popover(
+    id: ElementId,
+    title: SharedString,
+    body: impl Fn(&App) -> AnyElement + 'static,
+) -> Popover {
+    Popover::new(id)
+        .anchor(Anchor::TopLeft)
+        .trigger(
+            Button::new("help")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Info)
+                .accessibility_label(SharedString::from(format!("Help: {title}"))),
+        )
+        .content(move |_, _, cx| {
+            v_flex()
+                .w(px(420.))
+                .max_h(px(600.))
+                .gap_2()
+                .typeset(CALLOUT)
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
+                .child(body(cx))
+                .overflow_y_scrollbar()
+        })
 }
 
 /// A label and a value on one line; the value truncates.

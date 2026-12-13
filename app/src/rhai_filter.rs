@@ -15,18 +15,117 @@ use gpui::{
 
 use super::{
     actions, highlight,
-    theme::{CALLOUT, CAPTION, TITLE, Typeset},
-    widgets,
+    theme::{CAPTION, TITLE, Typeset},
+    widgets::{self, Help},
 };
 
+/// The fields of `f` every exchange filter sees.
+pub(super) const FLOW_TERMS: &[(&str, &str)] = &[
+    ("f.method", "Request method, e.g. \"GET\""),
+    ("f.url", "Absolute URL"),
+    ("f.scheme", "\"http\" or \"https\""),
+    ("f.host", "Host, lower-case"),
+    ("f.port", "Port (the scheme's default when absent)"),
+    ("f.path", "Path, e.g. \"/api/users\""),
+    ("f.query", "Query string without \"?\" (\"\" when none)"),
+    ("f.status", "Response status; 0 when there is no response"),
+    ("f.content_type", "Response Content-Type (\"\" when none)"),
+    ("f.tag", "Traffic source tag"),
+    (
+        "f.origin",
+        "Tool that recorded the exchange, e.g. \"proxy\"",
+    ),
+    (
+        "f.req_headers · f.resp_headers",
+        "Maps of lower-case header name to value; repeated headers joined by \", \"",
+    ),
+    (
+        "f.req_body · f.resp_body",
+        "Body as text (lossy UTF-8, first 1 MiB; \"\" when absent)",
+    ),
+];
+
 /// What a Rhai filter sees.
-pub(super) const RHAI_HINT: &str = "Rhai over f: f.method, f.host, f.path, f.query, f.status, f.content_type, f.tag, f.origin, f.req_headers, f.resp_headers, f.req_body, f.resp_body — e.g. f.status >= 500 && f.path.contains(\"/api/\")";
+pub(super) static RHAI_HELP: Help = Help {
+    title: "Rhai filter",
+    text: &[
+        "Return true for the exchanges to keep; kaged runs the script over each one.",
+        "Write a bare expression, or define fn filter(f) { … } to use helper functions and several statements.",
+        "Anything but true — false, an error or a timeout — counts as no match.",
+        "Helpers: regex_is_match(pattern, text), regex_find, json_decode, jwt_decode, base64_decode, url_decode, sha256_hex and the other hook codec helpers.",
+    ],
+    terms: FLOW_TERMS,
+    example: Some(
+        "f.status >= 500 && f.path.contains(\"/api/\")\nregex_is_match(\"(?i)token\", f.resp_body)",
+    ),
+};
 
 /// What Intercept's Rhai filter sees.
-pub(super) const INTERCEPT_HINT: &str = "Rhai over f: f.phase (request|response|ws), f.method, f.url, f.host, f.path, f.query, f.status, f.content_type, f.tag, f.req_headers, f.resp_headers, f.req_body, f.resp_body, f.ws_text, f.ws_binary, f.ws_from_client — e.g. f.phase == \"response\" && f.status >= 500";
+pub(super) static INTERCEPT_HELP: Help = Help {
+    title: "Intercept Rhai filter",
+    text: &[
+        "Return true for the flows Intercept should hold; the rest pass through.",
+        "f.status is 0 in the request phase; the ws fields are set only in the ws phase.",
+        "Write a bare expression, or define fn filter(f) { … } to use helper functions and several statements.",
+        "Anything but true — false, an error or a timeout — counts as no match.",
+        "Helpers: regex_is_match(pattern, text), regex_find, json_decode, jwt_decode, base64_decode, url_decode, sha256_hex and the other hook codec helpers.",
+    ],
+    terms: &[
+        (
+            "f.phase",
+            "\"request\", \"response\" or \"ws\": the stage being intercepted",
+        ),
+        ("f.method", "Request method, e.g. \"GET\""),
+        ("f.url", "Absolute URL"),
+        ("f.scheme", "\"http\" or \"https\""),
+        ("f.host", "Host, lower-case"),
+        ("f.port", "Port (the scheme's default when absent)"),
+        ("f.path", "Path, e.g. \"/api/users\""),
+        ("f.query", "Query string without \"?\" (\"\" when none)"),
+        ("f.status", "Response status; 0 when there is no response"),
+        ("f.content_type", "Response Content-Type (\"\" when none)"),
+        ("f.tag", "Traffic source tag"),
+        (
+            "f.origin",
+            "Tool that recorded the exchange, e.g. \"proxy\"",
+        ),
+        (
+            "f.req_headers · f.resp_headers",
+            "Maps of lower-case header name to value; repeated headers joined by \", \"",
+        ),
+        (
+            "f.req_body · f.resp_body",
+            "Body as text (lossy UTF-8, first 1 MiB; \"\" when absent)",
+        ),
+        ("f.ws_text", "Message payload as text (lossy UTF-8)"),
+        ("f.ws_binary", "true for a binary frame"),
+        ("f.ws_from_client", "true for client → server"),
+    ],
+    example: Some("f.phase == \"response\" && f.status >= 500"),
+};
 
 /// What the WebSockets history Rhai filter sees.
-pub(super) const WS_HINT: &str = "Rhai over f.ws_text, f.ws_binary, f.ws_from_client, f.url, f.host, f.path — e.g. f.ws_text.contains(\"token\")";
+pub(super) static WS_HELP: Help = Help {
+    title: "WebSocket Rhai filter",
+    text: &[
+        "Return true for the messages to keep.",
+        "Headers and bodies are empty here; the URL fields come from the handshake.",
+        "Write a bare expression, or define fn filter(f) { … } to use helper functions and several statements.",
+        "Anything but true — false, an error or a timeout — counts as no match.",
+        "Helpers: regex_is_match(pattern, text), regex_find, json_decode, jwt_decode, base64_decode, url_decode, sha256_hex and the other hook codec helpers.",
+    ],
+    terms: &[
+        ("f.ws_text", "Message payload as text (lossy UTF-8)"),
+        ("f.ws_binary", "true for a binary frame"),
+        ("f.ws_from_client", "true for client → server"),
+        ("f.url", "Absolute URL"),
+        ("f.host", "Host, lower-case"),
+        ("f.path", "Path, e.g. \"/api/users\""),
+        ("f.method", "Handshake method"),
+        ("f.tag", "Traffic source tag"),
+    ],
+    example: Some("f.ws_text.contains(\"token\") && f.ws_from_client"),
+};
 
 /// The applied script changed (applied, replaced or cleared).
 pub(super) struct RhaiFilterChanged;
@@ -34,7 +133,7 @@ pub(super) struct RhaiFilterChanged;
 /// The dialog and the script it applied; renders nothing while closed.
 pub(super) struct RhaiFilterEditor {
     title: &'static str,
-    hint: &'static str,
+    help: &'static Help,
     editor: Entity<EditorState>,
     open: bool,
     applied: Option<String>,
@@ -54,7 +153,7 @@ pub(super) fn one_line(source: &str) -> String {
 impl RhaiFilterEditor {
     pub(super) fn new(
         title: &'static str,
-        hint: &'static str,
+        help: &'static Help,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -69,7 +168,7 @@ impl RhaiFilterEditor {
         });
         Self {
             title,
-            hint,
+            help,
             editor,
             open: false,
             applied: None,
@@ -170,6 +269,7 @@ impl Render for RhaiFilterEditor {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.title),
                     )
+                    .child(widgets::help("rhai-help", self.help))
                     .child(div().flex_1())
                     .child(
                         Button::new("rhai-close")
@@ -180,17 +280,6 @@ impl Render for RhaiFilterEditor {
                             .accessibility_label("Close")
                             .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
                     ),
-            )
-            .child(
-                v_flex()
-                    .flex_none()
-                    .px_4()
-                    .pb_2()
-                    .gap_1()
-                    .typeset(CALLOUT)
-                    .text_color(t.muted_foreground)
-                    .child(self.hint)
-                    .child("Return true for the items to keep; kaged runs it over each one."),
             )
             .child(
                 div()

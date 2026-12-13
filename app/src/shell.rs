@@ -1627,11 +1627,12 @@ impl Desktop {
                                 app.scope_call("scope.enforce", json!({"on": *on}), w, cx)
                             })),
                     )
-                    .child(div().flex_1())
-                    .child(widgets::label(
+                    .child(widgets::help_text(
+                        "enforce-scope-help",
+                        "Enforce scope",
                         "Enforced scope blocks agent sends to out-of-scope targets.",
-                        cx,
-                    )),
+                    ))
+                    .child(div().flex_1()),
             )
             .child(
                 h_flex()

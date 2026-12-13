@@ -1729,6 +1729,11 @@ impl ScriptsView {
             .child(
                 widgets::toolbar(cx)
                     .child(widgets::heading(env.clone().unwrap_or_else(|| "No environment".to_owned()), cx))
+                    .child(widgets::help_text(
+                        "env-help",
+                        "Environment variables",
+                        "Use {{env:NAME}} (active environment) or {{env:ENV/NAME}} in any request you send.",
+                    ))
                     .child(div().flex_1())
                     .child(
                         widgets::button("env-delete", "Delete environment", cx)
@@ -1756,12 +1761,6 @@ impl ScriptsView {
                             .disabled(busy || env.is_none())
                             .on_click(cx.listener(|view, _, window, cx| view.save_var(window, cx))),
                     ),
-            )
-            .child(
-                div().px_3().pb_2().child(widgets::label(
-                    "Use {{env:NAME}} (active environment) or {{env:ENV/NAME}} in any request you send.",
-                    cx,
-                )),
             );
         div().size_full().child(
             h_resizable("scripts-envs")

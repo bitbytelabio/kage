@@ -38,7 +38,7 @@ use super::{
     theme::{CAPTION, Typeset},
     transfer::csv_line,
     websocket::{WsHandoff, WsMsg},
-    widgets,
+    widgets::{self, Help},
     ws_transcript::WsTranscript,
 };
 
@@ -63,6 +63,32 @@ struct Example {
     doc: String,
     source: String,
 }
+
+/// What a Turbo Script defines and sees.
+static TURBO_HELP: Help = Help {
+    title: "Turbo Script",
+    text: &[
+        "Define fn queue_requests(target, wordlists) to queue requests and fn handle_response(req, interesting) to handle each response.",
+        "%s in the base request marks the payload slot.",
+    ],
+    terms: &[
+        ("target.req", "The base request"),
+        ("target.endpoint", "Its endpoint"),
+        ("target.base_input", "The Base input text"),
+        ("wordlists.payloads", "The Payloads list"),
+        (
+            "request_engine(#{…})",
+            "An engine: endpoint, concurrent_connections, …",
+        ),
+        ("engine.queue(req, word)", "Queue req with word in the slot"),
+        ("table.add(req)", "Add a row to the results"),
+        (
+            "req.status · req.length · req.time · req.word_count · req.response",
+            "Response facts in handle_response",
+        ),
+    ],
+    example: Some(SCRIPT_TEMPLATE),
+};
 
 const ATTACKS: &[&str] = &[
     "Sniper attack",
@@ -2220,12 +2246,13 @@ impl IntruderView {
                             div()
                                 .w(px(160.))
                                 .child(widgets::input(&set.allowed, "Allowed host", cx)),
-                        ),
+                        )
+                        .child(widgets::help_text(
+                            "payload-bypass-help",
+                            "URL validation bypass",
+                            "Payloads come from the PortSwigger URL validation bypass cheat sheet. Empty hosts keep the <attacker> and <allowed> placeholders.",
+                        )),
                 )
-                .child(widgets::label(
-                    "Empty hosts keep <attacker>/<allowed>; PortSwigger URL validation bypass cheat sheet.",
-                    cx,
-                ))
                 .into_any_element(),
             (Some(set), 5) => {
                 let names: Vec<SharedString> = std::iter::once(SharedString::from("Hosted files…"))
@@ -2288,11 +2315,16 @@ impl IntruderView {
                                     .on_click(cx.listener(|view, _, window, cx| view.load_hosted(window, cx))),
                             ),
                     )
-                    .child(widgets::input(&set.path, "File path", cx))
-                    .child(widgets::label(
-                        "kaged reads the file line by line when the attack starts (Scripts › Files hosts them).",
-                        cx,
-                    ))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(div().flex_1().min_w_0().child(widgets::input(&set.path, "File path", cx)))
+                            .child(widgets::help_text(
+                                "payload-file-help",
+                                "Payload file",
+                                "kaged reads the file line by line when the attack starts (Scripts › Files hosts them).",
+                            )),
+                    )
                     .into_any_element()
             }
             (Some(set), 6) => v_flex()
@@ -2312,9 +2344,13 @@ impl IntruderView {
                         .child(div().w(px(130.)).child(widgets::input(&set.date_format, "Date format", cx)))
                         .child(widgets::label("Every", cx))
                         .child(div().w(px(50.)).child(widgets::input(&set.date_step, "Step in days", cx)))
-                        .child(widgets::label("days", cx)),
+                        .child(widgets::label("days", cx))
+                        .child(widgets::help_text(
+                            "payload-date-help",
+                            "Date format",
+                            "Format tokens: YYYY, MM, DD, e.g. DD/MM/YYYY.",
+                        )),
                 )
-                .child(widgets::label("Format tokens: YYYY, MM, DD (e.g. DD/MM/YYYY).", cx))
                 .into_any_element(),
             (Some(set), 7) => {
                 let charset = set.charset.read(cx).value().to_string();
@@ -2352,7 +2388,7 @@ impl IntruderView {
                     .map_or(0, |i| i + 1);
                 v_flex()
                     .gap_2()
-                    .child(widgets::choice_list(
+                    .child(h_flex().gap_1().child(widgets::choice_list(
                         "bundled-wordlist",
                         names,
                         picked,
@@ -2367,8 +2403,11 @@ impl IntruderView {
                             }
                             cx.notify();
                         },
-                    ))
-                    .child(widgets::label("kaged expands the bundled list when the attack starts.", cx))
+                    )).child(widgets::help_text(
+                        "payload-wordlist-help",
+                        "Bundled wordlist",
+                        "kaged expands the bundled list when the attack starts.",
+                    )))
                     .into_any_element()
             }
             (Some(_), 9..) => div().into_any_element(),
@@ -2412,23 +2451,28 @@ impl IntruderView {
                         )),
                 )
                 .child(
-                    Checkbox::new("xss-no-interaction")
-                        .label("Only vectors that need no user interaction")
-                        .checked(set.xss_no_interaction)
-                        .on_click(cx.listener(move |view, on: &bool, _, cx| {
-                            let ix = view.active;
-                            if let Some(s) =
-                                view.attacks.get_mut(ix).and_then(|a| a.sets.get_mut(position))
-                            {
-                                s.xss_no_interaction = *on;
-                            }
-                            cx.notify();
-                        })),
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Checkbox::new("xss-no-interaction")
+                                .label("Only vectors that need no user interaction")
+                                .checked(set.xss_no_interaction)
+                                .on_click(cx.listener(move |view, on: &bool, _, cx| {
+                                    let ix = view.active;
+                                    if let Some(s) =
+                                        view.attacks.get_mut(ix).and_then(|a| a.sets.get_mut(position))
+                                    {
+                                        s.xss_no_interaction = *on;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(widgets::help_text(
+                            "payload-xss-help",
+                            "XSS payloads",
+                            "Payloads come from the PortSwigger XSS cheat sheet. CR and LF are sent as %0D and %0A.",
+                        )),
                 )
-                .child(widgets::label(
-                    "PortSwigger XSS cheat sheet; CR/LF are sent as %0D/%0A.",
-                    cx,
-                ))
                 .into_any_element(),
         };
         let process: Vec<String> = set.map(|s| s.process.clone()).unwrap_or_default();
@@ -2828,15 +2872,30 @@ impl IntruderView {
                     .child(widgets::heading("Settings", cx)),
             )
             .when(open, |el| {
-                el.child(widgets::label(
-                    "Grep - Match: flag responses matching a regex",
-                    cx,
-                ))
+                el.child(
+                    h_flex()
+                        .gap_1()
+                        .child(widgets::label("Grep - Match", cx))
+                        .child(widgets::help_text(
+                            "grep-match-help",
+                            "Grep - Match",
+                            "Flags responses matching a regex; one pattern per line.",
+                        )),
+                )
                 .child(boxed(&a.grep, "Grep - Match"))
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(widgets::label("Grep - Extract: capture group 1", cx))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(widgets::label("Grep - Extract", cx))
+                                .child(widgets::help_text(
+                                    "grep-extract-help",
+                                    "Grep - Extract",
+                                    "Extracts capture group 1 of each regex into a column; one pattern per line.",
+                                )),
+                        )
                         .child(div().flex_1())
                         .child(
                             widgets::button("extract-location", "+ Location header", cx)
@@ -3132,9 +3191,10 @@ impl IntruderView {
                 widgets::toolbar(cx)
                     .child(widgets::heading("Handshake headers", cx))
                     .when(!a.ws_from.is_empty(), |el| {
-                        el.child(widgets::label(
-                            "Copied from the recorded handshake; lines here override",
-                            cx,
+                        el.child(widgets::help_text(
+                            "ws-handshake-help",
+                            "Handshake headers",
+                            "Copied from the recorded handshake; lines here override them.",
                         ))
                     })
                     .child(div().flex_1())
@@ -3209,6 +3269,7 @@ impl IntruderView {
                             .typeset(CAPTION)
                             .child("Rhai"),
                     )
+                    .child(widgets::help("turbo-help", &TURBO_HELP))
                     .child(div().flex_1())
                     .child(widgets::choice_list(
                         "script-example",
@@ -3217,6 +3278,13 @@ impl IntruderView {
                         cx,
                         |view: &mut Self, i, window, cx| view.pick_example(i, window, cx),
                     ))
+                    .when_some(doc, |el, doc| {
+                        el.child(widgets::help_text(
+                            "script-example-help",
+                            "About this example",
+                            doc,
+                        ))
+                    })
                     .child(
                         widgets::button("script-validate", "Validate", cx)
                             .ghost()
@@ -3227,17 +3295,6 @@ impl IntruderView {
                     )
                     .children(status),
             )
-            .when_some(doc, |el, doc| {
-                el.child(
-                    div()
-                        .px_3()
-                        .pt_2()
-                        .typeset(CAPTION)
-                        .text_color(t.muted_foreground)
-                        .line_clamp(2)
-                        .child(doc),
-                )
-            })
             .when_some(self.examples_error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
             })
@@ -3336,18 +3393,13 @@ impl IntruderView {
                     ),
             )
             .when(a.base_open, |el| {
-                el.child(boxed(&a.base_input, "Base input").flex_none().h(px(80.)).mt_1())
+                el.child(
+                    boxed(&a.base_input, "Base input")
+                        .flex_none()
+                        .h(px(80.))
+                        .mt_1(),
+                )
             })
-            .child(
-                div()
-                    .flex_none()
-                    .px_3()
-                    .py_2()
-                    .typeset(CAPTION)
-                    .text_color(t.muted_foreground)
-                    .truncate()
-                    .child("fn queue_requests(target, wordlists) · fn handle_response(req, interesting) · %s = payload slot"),
-            )
             .when(a.job.is_some(), |el| {
                 el.child(div().flex_none().px_3().child(widgets::heading("Log", cx)))
                     .child(

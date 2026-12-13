@@ -22,7 +22,19 @@ use super::{
     preferences::Tool,
     shared::{self, Handoff, Items, ToolEvent},
     theme::{CAPTION, Typeset},
-    widgets,
+    widgets::{self, Help},
+};
+
+/// What a Decoder script sees and how it runs.
+static DECODER_SCRIPT_HELP: Help = Help {
+    title: "Decoder script",
+    text: &[
+        "A bare expression over input, or a script defining fn transform(input).",
+        "input is this panel: text, or a blob when the data is not UTF-8.",
+        "Every hook codec helper is available (base64_decode, url_encode, jwt_decode, bake, hmac_sha256_hex, aes_*, …). A run may take 2 s at most; a script has no inverse, so Re-encode stops at it.",
+    ],
+    terms: &[],
+    example: Some("input.to_upper()"),
 };
 
 /// Friendly names of common recipe helpers; other helpers show their own name.
@@ -928,12 +940,7 @@ impl DecoderView {
                                 view.run(ix, Step::Script(source), window, cx);
                             })),
                     )
-                    .child(
-                        div()
-                            .typeset(CAPTION)
-                            .text_color(t.muted_foreground)
-                            .child("input = this panel (text, or a blob when binary)"),
-                    )
+                    .child(widgets::help("decoder-script-help", &DECODER_SCRIPT_HELP))
                     .when_some(self.examples_error.clone(), |el, e| {
                         el.child(div().typeset(CAPTION).text_color(t.danger).child(e))
                     }),

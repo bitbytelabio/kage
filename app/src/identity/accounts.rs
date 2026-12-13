@@ -771,7 +771,16 @@ impl AccountsPanel {
         let busy = self.action_task.is_some();
         v_flex()
             .gap_3()
-            .child(widgets::heading("Import FUJIN accounts", cx))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(widgets::heading("Import FUJIN accounts", cx))
+                    .child(widgets::help_text(
+                        "fujin-help",
+                        "FUJIN import",
+                        "Files must be inside the project folder. Existing account names are skipped.",
+                    )),
+            )
             .children(FUJIN_FILES.iter().zip(&self.fujin_files).enumerate().map(
                 |(i, ((_, label), f))| {
                     group(
@@ -798,10 +807,6 @@ impl AccountsPanel {
             .child(group(
                 "Task",
                 widgets::input(&self.fujin_task, "FUJIN task", cx),
-                cx,
-            ))
-            .child(widgets::label(
-                "Files must be inside the project folder. Existing account names are skipped.",
                 cx,
             ))
             .child(
@@ -1358,11 +1363,16 @@ impl AccountsPanel {
                     .child(input("Tags", &self.f_tags))
                     .child(group(
                         "Password",
-                        widgets::input(&self.f_password, "Password", cx).mask_toggle(),
-                        cx,
-                    ))
-                    .child(widgets::label(
-                        "An empty password keeps the stored one.",
+                        h_flex()
+                            .gap_1()
+                            .child(div().flex_1().min_w_0().child(
+                                widgets::input(&self.f_password, "Password", cx).mask_toggle(),
+                            ))
+                            .child(widgets::help_text(
+                                "password-help",
+                                "Password",
+                                "An empty password keeps the stored one.",
+                            )),
                         cx,
                     ));
             }

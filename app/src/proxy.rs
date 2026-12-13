@@ -937,17 +937,17 @@ impl ProxyView {
             v
         });
         let rhai_filter =
-            cx.new(|cx| RhaiFilterEditor::new("Rhai filter", rhai_filter::RHAI_HINT, window, cx));
+            cx.new(|cx| RhaiFilterEditor::new("Rhai filter", &rhai_filter::RHAI_HELP, window, cx));
         let intercept_rhai = cx.new(|cx| {
             RhaiFilterEditor::new(
                 "Intercept Rhai filter",
-                rhai_filter::INTERCEPT_HINT,
+                &rhai_filter::INTERCEPT_HELP,
                 window,
                 cx,
             )
         });
         let ws_rhai = cx.new(|cx| {
-            RhaiFilterEditor::new("WebSocket Rhai filter", rhai_filter::WS_HINT, window, cx)
+            RhaiFilterEditor::new("WebSocket Rhai filter", &rhai_filter::WS_HELP, window, cx)
         });
         let match_replace = cx.new(|cx| MatchReplaceView::new(window, cx));
         let ws_search = field("Search messages", window, cx);
@@ -2739,14 +2739,7 @@ impl ProxyView {
                     .child(div().flex_1().min_w_0().child(
                         widgets::input(&self.filter, "Filter HTTP history", cx).cleanable(true),
                     ))
-                    .child(
-                        Button::new("filter-help")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Info)
-                            .accessibility_label("Filter syntax")
-                            .tooltip(filter::QUERY_HELP),
-                    )
+                    .child(widgets::help("filter-help", &filter::QUERY_HELP))
                     .child(
                         Checkbox::new("history-all")
                             .label("All history")

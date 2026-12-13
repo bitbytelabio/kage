@@ -694,7 +694,14 @@ impl Desktop {
                             app.settings.net.cert_kind = i;
                             cx.notify();
                         },
-                    )),
+                    ))
+                    .when(p11_off, |el| {
+                        el.child(widgets::help_text(
+                            "pkcs11-help",
+                            "PKCS#11 token",
+                            "Start kaged with --pkcs11-module PATH to use a token (DR-6).",
+                        ))
+                    }),
             )
             .when(kind == "PEM", |el| {
                 el.child(file_button(
@@ -766,14 +773,6 @@ impl Desktop {
                     &n.cert,
                     CertFile::Cert,
                 ))
-            })
-            .when(p11_off, |el| {
-                el.child(
-                    div()
-                        .typeset(CAPTION)
-                        .text_color(t.muted_foreground)
-                        .child("Start kaged with --pkcs11-module PATH to use a token (DR-6)"),
-                )
             })
             .child(
                 h_flex()

@@ -565,7 +565,11 @@ impl Render for IssueDefsView {
                     .flex_wrap()
                     .py_1()
                     .child(widgets::heading("Alert filters", cx))
-                    .child(widgets::label("The first match wins", cx))
+                    .child(widgets::help_text(
+                        "alert-filters-help",
+                        "Alert filters",
+                        "Filters are checked in order; the first match wins.",
+                    ))
                     .child(div().flex_1())
                     .child(
                         div()

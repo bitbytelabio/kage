@@ -466,7 +466,15 @@ impl Desktop {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(widgets::prop_label("File", cx))
+                    .child(widgets::prop_label_help(
+                        "File",
+                        widgets::help_text(
+                            "spec-formats-help",
+                            "Supported specs",
+                            "OpenAPI 3, Swagger 2, Postman v2, GraphQL (SDL or introspection JSON) and WSDL 1.1",
+                        ),
+                        cx,
+                    ))
                     .child(div().flex_1().min_w_0().truncate().child(file))
                     .child(
                         self.button("spec-choose", "Choose…")
@@ -480,9 +488,6 @@ impl Desktop {
                     .child(widgets::prop_label("Base URL", cx))
                     .child(div().flex_1().child(self.input(&spec.base_url, "Base URL"))),
             )
-            .child(div().text_color(t.muted_foreground).child(
-                "OpenAPI 3, Swagger 2, Postman v2, GraphQL (SDL or introspection JSON) and WSDL 1.1",
-            ))
             .when_some(spec.error.clone(), |el, e| {
                 el.child(div().text_color(t.danger).child(e))
             })

@@ -990,8 +990,13 @@ impl AuthzPanel {
                     .child(widgets::input(&self.rps, "Requests per second", cx)),
                 cx,
             ))
-            .child(widgets::heading("Live replay", cx))
-            .child(widgets::label("Live (toolbar) replays new exchanges of Host (any host when empty) as the identities above.", cx))
+            .child(h_flex().gap_1().child(widgets::heading("Live replay", cx)).child(
+                widgets::help_text(
+                    "live-replay-help",
+                    "Live replay",
+                    "Live (toolbar) replays new exchanges of Host (any host when empty) as the identities above.",
+                ),
+            ))
             .child(group("Methods", widgets::input(&self.live_methods, "Live methods", cx), cx))
             .child(group("Filter", widgets::input(&self.live_q, "Live filter", cx), cx))
             .child(
