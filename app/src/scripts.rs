@@ -427,6 +427,19 @@ impl ScriptsView {
         cx.notify();
     }
 
+    /// A sub-tab clicked: its list reloads (the CLI or an agent may have changed it), and the
+    /// last notice goes.
+    fn show_tab(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.notice = None;
+        match tab {
+            SNIPPETS => self.refresh_snippets(window, cx),
+            ENVIRONMENTS => self.refresh_envs(window, cx),
+            FILES => self.refresh_files(window, cx),
+            _ => (),
+        }
+        self.select(tab, cx);
+    }
+
     /// The job list changed: the Jobs tab lists the script jobs.
     pub(super) fn jobs(&mut self, jobs: &[Job], window: &mut Window, cx: &mut Context<Self>) {
         let scripts: Vec<Job> = jobs
@@ -1736,7 +1749,7 @@ impl ScriptsView {
         let table = if self.files.is_empty() {
             widgets::empty(
                 "No hosted files yet",
-                "Upload wordlists here or with kage file put NAME @local.txt; Intruder's Runtime file payloads read them.",
+                "Upload wordlists here or with kage file put NAME --content @local.txt; Intruder's Runtime file payloads read them.",
                 cx,
             )
             .into_any_element()
@@ -1851,7 +1864,7 @@ impl Render for ScriptsView {
                 self.tab,
                 true,
                 cx,
-                |view: &mut Self, i, _, cx| view.select(i, cx),
+                |view: &mut Self, i, window, cx| view.show_tab(i, window, cx),
             )))
             .when_some(self.error.clone(), |el, e| {
                 el.child(widgets::banner(e, danger))

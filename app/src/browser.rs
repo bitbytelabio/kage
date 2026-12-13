@@ -314,7 +314,7 @@ impl BrowserView {
                     .soft_wrap(true)
                     .placeholder("document.title")
             }),
-            cdp_method: field("Network.getAllCookies", window, cx),
+            cdp_method: field("Method, e.g. Page.getFrameTree", window, cx),
             cdp_params: cx.new(|cx| {
                 let mut e = EditorState::new(window, cx)
                     .line_number(false)
@@ -1762,8 +1762,8 @@ impl Render for BrowserView {
                         }))
                         .child(
                             resizable_panel()
-                                .size(px(380.))
-                                .size_range(px(300.)..px(600.))
+                                .size(px(540.))
+                                .size_range(px(300.)..px(900.))
                                 .child(
                                     v_flex()
                                         .id("browser-side")

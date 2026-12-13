@@ -526,30 +526,6 @@ impl CaptchaPanel {
 impl Render for CaptchaPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
-        if self.no_key {
-            return v_flex()
-                .size_full()
-                .child(widgets::empty(
-                    "2Captcha is not set up",
-                    "Set the 2Captcha key: Identity › Secrets › 2captcha.api_key. The daily cap is in Settings › Mail & Captcha.",
-                    cx,
-                ))
-                .child(
-                    h_flex().justify_center().pb_4().gap_2().child(
-                        widgets::button("captcha-secrets", "Open Secrets", cx)
-                            .primary()
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenSecrets))),
-                    ).child(
-                        widgets::button("captcha-recheck", "Check again", cx)
-                            .ghost()
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.no_key = false;
-                                view.refresh(window, cx);
-                            })),
-                    ),
-                )
-                .into_any_element();
-        }
         let profiles: Vec<SharedString> = if self.profiles.is_empty() {
             vec!["No running profile".into()]
         } else {
@@ -598,6 +574,7 @@ impl Render for CaptchaPanel {
                         widgets::button("captcha-balance", "Balance", cx)
                             .ghost()
                             .loading(self.usage_task.is_some())
+                            .disabled(self.no_key)
                             .tooltip("Ask 2Captcha for the account balance (1 request)")
                             .on_click(cx.listener(|view, _, window, cx| view.balance(window, cx))),
                     ),
@@ -607,6 +584,31 @@ impl Render for CaptchaPanel {
                     .h(px(110.))
                     .child(grid::table(&self.usage_table, cx).accessibility_label("Captcha usage")),
             )
+            .when(self.no_key, |el| {
+                el.child(
+                    h_flex()
+                        .gap_2()
+                        .p_2()
+                        .rounded(t.radius)
+                        .border_1()
+                        .border_color(t.warning.alpha(0.5))
+                        .child(div().flex_1().text_color(t.warning).child(
+                            "2Captcha is not set up: set the key in Identity › Secrets › 2captcha.api_key (the daily cap is in Settings › Mail & Captcha). Detect works without it.",
+                        ))
+                        .child(
+                            widgets::button("captcha-secrets", "Open Secrets", cx)
+                                .primary()
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenSecrets))),
+                        )
+                        .child(
+                            widgets::button("captcha-recheck", "Check again", cx)
+                                .ghost()
+                                .on_click(
+                                    cx.listener(|view, _, window, cx| view.refresh(window, cx)),
+                                ),
+                        ),
+                )
+            })
             .when_some(self.error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
             })
@@ -714,7 +716,7 @@ impl Render for CaptchaPanel {
                         widgets::button("captcha-solve", "Solve", cx)
                             .primary()
                             .loading(solving)
-                            .disabled(solving)
+                            .disabled(solving || self.no_key)
                             .tooltip(
                                 "Sends the task to 2Captcha (paid; counted against the daily cap)",
                             )

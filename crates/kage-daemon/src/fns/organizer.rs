@@ -312,6 +312,16 @@ fn collection_rm(c: &Connection, id: i64) -> Result<usize, CallError> {
     Ok(moved)
 }
 
+/// Tells watchers (the desktop's Organizer) that items or collections changed.
+fn changed(cx: &Cx, what: &str) {
+    cx.d.events.emit(
+        "organizer",
+        &cx.s.id,
+        &format!("organizer {what}"),
+        json!({"what": what}),
+    );
+}
+
 fn item_json(cx: &Cx, it: &Item) -> Value {
     let mut v = json!({
         "id": it.id,
@@ -400,6 +410,7 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                     &cx.s.id,
                     now(),
                 )?;
+                changed(&cx, "add");
                 Ok(json!({"id": id}))
             })
         },
@@ -439,6 +450,7 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                     Marks { color: color.as_deref(), tags: tags.as_deref() },
                     now(),
                 )?;
+                changed(&cx, "set");
                 Ok(json!({"id": id}))
             })
         },
@@ -455,6 +467,7 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("organizer.rm", &v);
                 let id = id_arg(&a)?;
                 rm(&cx.d.state.conn(), id)?;
+                changed(&cx, "rm");
                 Ok(json!({"removed": id}))
             })
         },
@@ -482,6 +495,7 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
             blocking(cx, move |cx| {
                 let a = Args::new("organizer.collection_add", &v);
                 let id = collection_add(&cx.d.state.conn(), &a.req_str("name")?, now())?;
+                changed(&cx, "collection_add");
                 Ok(json!({"id": id}))
             })
         },
@@ -498,6 +512,7 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("organizer.collection_set", &v);
                 let id = id_arg(&a)?;
                 collection_set(&cx.d.state.conn(), id, &a.req_str("name")?)?;
+                changed(&cx, "collection_set");
                 Ok(json!({"id": id}))
             })
         },
@@ -513,6 +528,7 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("organizer.collection_rm", &v);
                 let id = id_arg(&a)?;
                 let moved = collection_rm(&cx.d.state.conn(), id)?;
+                changed(&cx, "collection_rm");
                 Ok(json!({"removed": id, "moved": moved}))
             })
         },

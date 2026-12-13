@@ -225,6 +225,7 @@ impl ToolEntity {
             }
             (Self::Proxy(v), "browser") => v.update(cx, |v, cx| v.profiles_changed(window, cx)),
             (Self::Collaborator(v), "oast") => v.update(cx, |v, cx| v.changed(window, cx)),
+            (Self::Organizer(v), "organizer") => v.update(cx, |v, cx| v.changed(window, cx)),
             (Self::Browser(v), "browser") => v.update(cx, |v, cx| v.changed(window, cx)),
             (
                 Self::Identity(v),

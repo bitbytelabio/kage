@@ -366,6 +366,11 @@ impl OrganizerView {
         self.reload(window, cx);
     }
 
+    /// Items or collections changed (here, from the CLI or an agent).
+    pub(super) fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload(window, cx);
+    }
+
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.collections.clear();
         self.collection = 0;

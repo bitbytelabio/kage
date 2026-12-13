@@ -451,7 +451,9 @@ pub(super) fn exec_stream<V: 'static>(
                     Ok(None) => return,
                     Err(s) => ExecOut::Error(s.message().to_owned()),
                 };
-                let last = matches!(out, ExecOut::Error(_));
+                // The result or an error ends the run; kaged keeps the stream open until the
+                // reader goes, so its end is not waited for.
+                let last = matches!(out, ExecOut::Error(_) | ExecOut::Result(_));
                 if tx.send(out).is_err() || last {
                     return;
                 }
