@@ -2,22 +2,225 @@
 //! them. Recorded messages (live or closed sockets) read through `ws.messages` and
 //! `ws.message`; scripted conversations replay through `http.ws`.
 
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use kage_engine::WsInject;
 use kage_hook::{Filter, FilterInput};
-use kage_proxy::StreamMessage;
+use kage_proxy::{ReplayHeader, StreamMessage, WsOpenRequest};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{Handle, Kind};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::daemon::Cx;
+use super::expand::{expand_text, oast_probes};
+use super::history::ex_id;
+use super::http::{header_list, spend_async};
+use crate::daemon::{Cx, Daemon};
 use crate::util::proxy_err;
 
 /// Messages one `ws.messages` page holds at most.
-const PAGE_MAX: i64 = 200;
+const PAGE_MAX: i64 = 1000;
+/// WebSockets one session may keep open with `ws.open`.
+const OWNED_MAX: usize = 32;
+/// `ws.open` handshake timeout bounds, in milliseconds.
+const OPEN_TIMEOUT: (i64, i64, i64) = (30_000, 1_000, 120_000);
+/// Longest `ws.send --wait`, in milliseconds.
+const WAIT_MAX: i64 = 30_000;
+/// Request headers a handshake never copies from a recorded exchange: the WebSocket client
+/// sets them, or they described the old connection.
+const NOT_COPIED: [&str; 7] = [
+    "connection",
+    "upgrade",
+    "host",
+    "content-length",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-extensions",
+];
+
+/// The `http(s)` form of a `ws(s)` URL (egress and persona checks read it).
+pub(super) fn http_form(url: &str) -> String {
+    let url = url.trim();
+    match url.split_once("://") {
+        Some((s, rest)) if s.eq_ignore_ascii_case("wss") => format!("https://{rest}"),
+        Some((s, rest)) if s.eq_ignore_ascii_case("ws") => format!("http://{rest}"),
+        _ => url.to_owned(),
+    }
+}
+
+/// A WebSocket handshake for `url` from `ws.open`/`http.ws` arguments: every request header
+/// of `from` (but the client-set ones), overridden by `set_header`; placeholders expanded in
+/// the URL and the values; the persona's credentials applied. Returns the expanded URL, the
+/// headers and the parent exchange id (`""` without `from`).
+pub(super) async fn handshake_headers(
+    cx: &Cx,
+    a: &Args<'_>,
+    url: &str,
+) -> Result<(String, Vec<ReplayHeader>, String), CallError> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut parent = String::new();
+    if a.get("from").is_some() {
+        let h = ex_id(a, "from")?;
+        parent.clone_from(&h.id);
+        let d = Arc::clone(&cx.d);
+        let parts = tokio::task::spawn_blocking(move || d.traffic.exchange_parts(&h.id))
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))?
+            .map_err(proxy_err)?;
+        for (k, v) in parts
+            .req_head
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+        {
+            let k = k.trim();
+            if NOT_COPIED.contains(&k.to_ascii_lowercase().as_str()) {
+                continue;
+            }
+            headers.push((k.to_owned(), v.trim().to_owned()));
+        }
+    }
+    for (k, v) in header_list(a, "set_header") {
+        headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&k));
+        headers.push((k, v));
+    }
+    let probes = {
+        let texts: Vec<&str> = std::iter::once(url)
+            .chain(headers.iter().map(|(_, v)| v.as_str()))
+            .collect();
+        oast_probes(cx, &texts).await?
+    };
+    let (cx2, raw_url) = (cx.clone(), url.to_owned());
+    let (url, mut headers) = tokio::task::spawn_blocking(
+        move || -> Result<(String, Vec<(String, String)>), CallError> {
+            let ex = |t: &str| -> Result<String, CallError> {
+                let e = expand_text(&cx2, t, &probes)?;
+                cx2.s.remember_secrets(&e.secrets);
+                Ok(e.text)
+            };
+            let url = ex(&raw_url)?;
+            let headers = headers
+                .into_iter()
+                .map(|(k, v)| ex(&v).map(|v| (k, v)))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((url, headers))
+        },
+    )
+    .await
+    .map_err(|e| CallError::runtime(e.to_string()))??;
+    if let Some(key) = a.str("persona") {
+        let sessions = cx.d.traffic.sessions();
+        if sessions.snapshot(&key).is_none() {
+            return Err(CallError::usage(format!(
+                "persona {key} not found (persona.ls lists them)"
+            )));
+        }
+        let parsed =
+            url::Url::parse(&http_form(&url)).map_err(|e| CallError::usage(format!("url: {e}")))?;
+        sessions.apply_headers(&key, &parsed, &mut headers);
+    }
+    let headers = headers
+        .into_iter()
+        .map(|(name, value)| ReplayHeader { name, value })
+        .collect();
+    Ok((url, headers, parent))
+}
+
+/// `ws.open`'s `fingerprint`: `source` (needs `from`) or `profile:<id>`.
+fn fingerprint_arg(a: &Args<'_>) -> Result<Option<String>, CallError> {
+    let Some(f) = a.str("fingerprint") else {
+        return Ok(None);
+    };
+    if f != "source" && !f.starts_with("profile:") {
+        return Err(CallError::usage(
+            "fingerprint must be source or profile:<id>",
+        ));
+    }
+    if f == "source" && a.get("from").is_none() {
+        return Err(CallError::usage(
+            "fingerprint source needs from (the exchange whose browser to mimic)",
+        ));
+    }
+    Ok(Some(f))
+}
+
+/// `ws.open`'s handshake `timeout` in milliseconds.
+fn open_timeout(a: &Args<'_>) -> Result<u64, CallError> {
+    let (default, min, max) = OPEN_TIMEOUT;
+    let ms = a.i64_or("timeout", default)?;
+    if !(min..=max).contains(&ms) {
+        return Err(CallError::usage(format!(
+            "timeout must be {min} to {max} ms, got {ms}"
+        )));
+    }
+    Ok(u64::try_from(ms).unwrap_or(30_000))
+}
+
+/// `ws.close`'s `to`: both sides (`None`), the server or the client.
+fn close_to(a: &Args<'_>) -> Result<Option<bool>, CallError> {
+    match a.str_or("to", "both").as_str() {
+        "both" => Ok(None),
+        "server" => Ok(Some(true)),
+        "client" => Ok(Some(false)),
+        o => Err(CallError::usage(format!(
+            "to must be both, server or client, got {o:?}"
+        ))),
+    }
+}
+
+/// What `ws.send` sends: a recorded message (`from_seq`) or the given one.
+#[derive(Debug, PartialEq, Eq)]
+enum SendSource {
+    Recorded(i64),
+    Given,
+}
+
+fn send_source(a: &Args<'_>) -> Result<SendSource, CallError> {
+    let Some(seq) = a.i64("from_seq")? else {
+        return Ok(SendSource::Given);
+    };
+    if ["message", "type", "binary"]
+        .iter()
+        .any(|k| a.get(k).is_some())
+    {
+        return Err(CallError::usage(
+            "from_seq replaces message, type and binary",
+        ));
+    }
+    Ok(SendSource::Recorded(seq))
+}
+
+/// The WebSockets `session` opened that are still open, pruning closed ones.
+fn owned_open(d: &Daemon, session: &str) -> usize {
+    let open: HashSet<String> = d
+        .traffic
+        .websockets()
+        .into_iter()
+        .filter(|w| w.owned)
+        .map(|w| w.exchange_id)
+        .collect();
+    let mut owned = d.ws_owned.lock().unwrap_or_else(|e| e.into_inner());
+    owned.retain(|id, _| open.contains(id));
+    owned.values().filter(|s| *s == session).count()
+}
+
+/// Closes the WebSockets session `session` opened (the session ended).
+pub(crate) fn close_owned(d: &Daemon, session: &str) {
+    let ids: Vec<String> = d
+        .ws_owned
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, s)| *s == session)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        let _ = d.traffic.ws_close(&id, 1001, "session closed".into(), None);
+    }
+}
 
 /// The longest `ws.messages` regex, in bytes.
 const REGEX_MAX: usize = 1024;
@@ -144,25 +347,117 @@ fn exchange(a: &Args<'_>) -> Result<String, CallError> {
 }
 
 fn not_live(e: kage_proxy::WsSendError) -> CallError {
-    CallError::not_found(e.to_string()).with_hint("kage ws ls lists the live WebSockets")
+    match e {
+        kage_proxy::WsSendError::NoClient => CallError::usage(e.to_string()),
+        kage_proxy::WsSendError::NotLive => {
+            CallError::not_found(e.to_string()).with_hint("kage ws ls lists the live WebSockets")
+        }
+    }
 }
 
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
-        FnDesc::new("ws.ls", Effect::Reads)
-            .doc("WebSockets the proxy is relaying right now: recorded exchange handle, URL, source tag, start time and messages so far. Inject with ws.send; hold messages with icpt.on --websocket; rewrite them with hook.add --phase ws_message.")
-            .returns("map"),
-        |cx: Cx, _v| async move {
-            let items: Vec<serde_json::Value> = cx
+        FnDesc::new("ws.open", Effect::Sends)
+            .takes_secrets()
+            .doc("Opens a WebSocket from kaged and keeps it open (a WebSocket repeater connection): ws.send sends to the server (--wait for the reply), ws.messages reads both directions, ws.close ends it; it closes when the session ends. The handshake takes every request header of `from` and set_header lines; placeholders expand; persona adds its cookies and auth. hooks runs the ws_message rewrite rules and tamper hooks on its frames; fingerprint source mimics the TLS hello of the browser that made `from`. Returns {x, id, s, url, owned}; s is the HTTP status of a refused upgrade (no x).")
+            .example("ws.open(\"wss://app.t.com/socket\", #{from: \"1765000000-12\"})")
+            .arg("url", "string", "ws://, wss:// (or http(s)://) URL")
+            .returns("map")
+            .opts(&[
+                ("from", "string", "exchange whose request headers seed the handshake"),
+                ("set_header", "array", "handshake header lines (override from)"),
+                ("persona", "string", "add this persona's cookies and auth"),
+                ("hooks", "bool", "run ws_message rewrite rules and tamper hooks on its frames"),
+                ("fingerprint", "string", "source (the browser of `from`) or profile:<id>: mimic that TLS hello"),
+                ("timeout", "int", "handshake timeout in ms (default 30000, 1000-120000)"),
+            ]),
+        |cx: Cx, v| async move {
+            let a = Args::new("ws.open", &v);
+            let raw_url = a.req_str("url")?;
+            let fingerprint = fingerprint_arg(&a)?;
+            let timeout_ms = open_timeout(&a)?;
+            let hooks = a.bool("hooks")?;
+            let (url, headers, parent) = handshake_headers(&cx, &a, &raw_url).await?;
+            crate::egress::check(&cx, &http_form(&url)).await?;
+            if owned_open(&cx.d, &cx.s.id) >= OWNED_MAX {
+                return Err(CallError::usage(format!(
+                    "too many open WebSockets in this session ({OWNED_MAX}): close one with ws.close"
+                )));
+            }
+            spend_async(&cx, 1).await?;
+            let res = cx
                 .d
                 .traffic
-                .websockets()
+                .ws_open(WsOpenRequest {
+                    url,
+                    headers,
+                    resolve: crate::egress::EgressGate::for_session(&cx).map(kage_intruder::gated_resolve),
+                    parent_id: parent,
+                    tag: cx.s.tag.clone(),
+                    origin: kage_proxy::origin::REPEATER.to_owned(),
+                    hooks,
+                    fingerprint,
+                    timeout_ms,
+                })
+                .await
+                .map_err(|e| CallError::runtime(format!("ws: {e}")))?;
+            if res.status == 101 {
+                cx.d.ws_owned
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(res.exchange_id.clone(), cx.s.id.clone());
+            }
+            let x = (!res.exchange_id.is_empty()).then(|| Handle::exchange(&res.exchange_id));
+            Ok(json!({"x": x, "id": res.exchange_id, "s": res.status, "url": res.url, "owned": true}))
+        },
+    );
+    r.register(
+        FnDesc::new("ws.ls", Effect::Reads)
+            .doc("WebSockets: the ones the proxy relays (and ws.open opened) right now, or with all every recorded one, newest first: handle, URL, source tag, start time, messages, live, owned (opened by ws.open: no client side), origin. Inject with ws.send; hold messages with icpt.on --websocket; rewrite them with hook.add --phase ws_message. With all, meta.next pages (pass it as cursor).")
+            .returns("map")
+            .opts(&[
+                ("all", "bool", "include recorded (closed) sockets"),
+                ("live", "bool", "live sockets only"),
+                ("url", "string", "URL substring"),
+                ("limit", "int", "with all: rows (default 200, 1-500)"),
+                ("cursor", "string", "with all: meta.next of the previous page"),
+            ]),
+        |cx: Cx, v| async move {
+            let a = Args::new("ws.ls", &v);
+            let url = a.str_or("url", "");
+            let live_only = a.bool("live")?;
+            let live = cx.d.traffic.websockets();
+            if !a.bool("all")? {
+                let items: Vec<Value> = live
+                    .into_iter()
+                    .filter(|w| url.is_empty() || kage_query::url::contains_ci(&w.url, &url))
+                    .filter(|w| !live_only || w.live)
+                    .map(|w| {
+                        let origin = if w.owned { kage_proxy::origin::REPEATER } else { kage_proxy::origin::PROXY };
+                        json!({"x": Handle::exchange(&w.exchange_id), "url": w.url, "tag": w.tag, "started": w.started, "messages": w.messages, "live": w.live, "owned": w.owned, "origin": origin})
+                    })
+                    .collect();
+                return Ok(json!({"items": items, "meta": {"total": items.len(), "next": null}}));
+            }
+            let limit = usize::try_from(a.i64_or("limit", 200)?.clamp(1, 500)).unwrap_or(200);
+            let cursor = a.str("cursor");
+            let live_ids: HashSet<String> = live.iter().filter(|w| w.live).map(|w| w.exchange_id.clone()).collect();
+            let owned: HashSet<String> = live.iter().filter(|w| w.owned).map(|w| w.exchange_id.clone()).collect();
+            let d = Arc::clone(&cx.d);
+            let only = live_only.then(|| live_ids.clone());
+            let (rows, next) = tokio::task::spawn_blocking(move || {
+                d.traffic.websocket_page(&url, only.as_ref(), cursor.as_deref(), limit)
+            })
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))?
+            .map_err(proxy_err)?;
+            let items: Vec<Value> = rows
                 .into_iter()
-                .map(|w| {
-                    json!({"x": Handle::exchange(&w.exchange_id), "url": w.url, "tag": w.tag, "started": w.started, "messages": w.messages, "live": w.live})
+                .map(|r| {
+                    json!({"x": Handle::exchange(&r.id), "url": r.url, "tag": r.tag, "started": r.ts, "messages": r.messages, "live": live_ids.contains(&r.id), "owned": owned.contains(&r.id), "origin": r.origin})
                 })
                 .collect();
-            Ok(json!({"items": items, "meta": {"total": items.len()}}))
+            Ok(json!({"items": items, "meta": {"next": next}}))
         },
     );
     r.register(
@@ -172,7 +467,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("map")
             .opts(&[
                 ("offset", "int", "rows to skip (default 0)"),
-                ("limit", "int", "rows (default 200, at most 200)"),
+                ("limit", "int", "rows (default 1000, at most 1000)"),
                 ("dir", "string", "only c2s or s2c (meta rows stay)"),
                 ("type", "string", "text or binary"),
                 ("regex", "string", "only messages whose content (as UTF-8 text) matches this regex (at most 1024 bytes)"),
@@ -195,7 +490,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         &id,
                         &dir,
                         i32::try_from(offset).unwrap_or(i32::MAX),
-                        i32::try_from(limit).unwrap_or(200),
+                        i32::try_from(limit).unwrap_or(1000),
                     )
                     .map_err(proxy_err)?;
                 let pairs = mask_pairs(&cx);
@@ -291,7 +586,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("ws.send", Effect::Sends)
             .takes_secrets()
-            .doc("Injects a frame into a live WebSocket, to the server (default) or to the client. A text or binary message is recorded with the connection's messages; tamper hooks and intercept do not touch it. type ping or pong sends a control frame (payload at most 125 bytes, not recorded); type close closes both sides with code and reason. Placeholders expand.")
+            .doc("Injects a frame into a live WebSocket, to the server (default) or to the client. A text or binary message is recorded with the connection's messages; tamper hooks and intercept do not touch it (hooks of a ws.open --hooks socket do). from_seq resends a recorded message of the socket (to where it went, unless to says otherwise). wait returns the first message back from the other side within that many ms as reply. type ping or pong sends a control frame (payload at most 125 bytes, not recorded); type close closes both sides with code and reason. Placeholders expand.")
             .example("ws.send(\"kage://ex/1765000000-12\", \"{\\\"op\\\":\\\"subscribe\\\",\\\"id\\\":2}\")")
             .arg("id", "string", "the WebSocket's exchange id or handle")
             .opt_arg("message", "string", "text, or base64 with binary=true (a ping or pong payload: optional; close: unused)")
@@ -302,22 +597,51 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("type", "string", "text, binary, ping, pong or close (default: binary with binary=true, else text)"),
                 ("code", "int", "close code (default 1000): 1000-1003, 1007-1014 or 3000-4999"),
                 ("reason", "string", "close reason, at most 123 bytes"),
+                ("from_seq", "int", "resend this recorded message of the socket (replaces message, type and binary)"),
+                ("wait", "int", "ms to wait for a message back (0-30000); returned as reply"),
             ])
             .enum_values("to", &["server", "client"])
             .enum_values("type", &["text", "binary", "ping", "pong", "close"]),
         |cx: Cx, v| async move {
             let a = Args::new("ws.send", &v);
             let id = exchange(&a)?;
-            let to_server = match a.str_or("to", "server").as_str() {
+            let source = send_source(&a)?;
+            let wait = a.i64_or("wait", 0)?;
+            if !(0..=WAIT_MAX).contains(&wait) {
+                return Err(CallError::usage(format!("wait must be 0 to {WAIT_MAX} ms")));
+            }
+            let recorded = match source {
+                SendSource::Recorded(seq) => {
+                    let (d, rid) = (Arc::clone(&cx.d), id.clone());
+                    let m = tokio::task::spawn_blocking(move || d.traffic.stream_message(&rid, seq))
+                        .await
+                        .map_err(|e| CallError::runtime(e.to_string()))?
+                        .map_err(proxy_err)?
+                        .filter(|m| m.direction != "meta")
+                        .ok_or_else(|| CallError::not_found(format!("no message {seq} in {}", Handle::exchange(&id))))?;
+                    Some(m)
+                }
+                SendSource::Given => None,
+            };
+            let default_to = match &recorded {
+                Some(m) if m.direction == "s2c" => "client",
+                _ => "server",
+            };
+            let to_server = match a.str_or("to", default_to).as_str() {
                 "server" => true,
                 "client" => false,
                 o => return Err(CallError::usage(format!("to must be server or client, got {o:?}"))),
             };
+            if let Some(m) = recorded {
+                let binary = m.msg_type == "binary";
+                let content = payload_bytes(&m);
+                return send_and_wait(&cx, &id, to_server, if binary { "binary" } else { "text" }, content, wait).await;
+            }
             let binary = a.bool("binary")?;
             let kind = a.str_or("type", if binary { "binary" } else { "text" });
             if kind == "close" {
                 let (code, reason) = close_args(&a)?;
-                cx.d.traffic.ws_close(&id, code, reason).map_err(not_live)?;
+                cx.d.traffic.ws_close(&id, code, reason, None).map_err(not_live)?;
                 return Ok(json!({"sent": 0, "to": "both", "type": "close", "code": code, "x": Handle::exchange(&id)}));
             }
             let raw = match kind.as_str() {
@@ -339,10 +663,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             } else if raw.is_empty() {
                 Vec::new()
             } else {
+                let probes = oast_probes(&cx, &[&raw]).await?;
                 let cx2 = cx.clone();
                 tokio::task::spawn_blocking(move || -> Result<Vec<u8>, CallError> {
-                    let probes = super::expand::Probes::default();
-                    let e = super::expand::expand_text(&cx2, &raw, &probes)?;
+                    let e = expand_text(&cx2, &raw, &probes)?;
                     cx2.s.remember_secrets(&e.secrets);
                     Ok(e.text.into_bytes())
                 })
@@ -352,42 +676,150 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if kind == "ping" || kind == "pong" {
                 check_control_payload(&content)?;
             }
-            let len = content.len();
-            if to_server {
-                // Injecting toward the server is agent egress to the socket's URL (DR-1).
-                let w = cx.d.traffic.websockets().into_iter().find(|w| w.exchange_id == id);
-                let w = w.ok_or_else(|| not_live(kage_proxy::WsSendError::NotLive))?;
-                crate::egress::check(&cx, &w.url).await?;
-            }
-            super::http::spend_async(&cx, 1).await?;
-            match kind.as_str() {
-                "ping" => cx.d.traffic.ws_control(&id, WsInject::Ping { to_server, payload: content }),
-                "pong" => cx.d.traffic.ws_control(&id, WsInject::Pong { to_server, payload: content }),
-                _ => cx.d.traffic.ws_send(&id, to_server, kind == "binary", content),
-            }
-            .map_err(not_live)?;
-            Ok(json!({"sent": len, "to": if to_server { "server" } else { "client" }, "type": kind, "x": Handle::exchange(&id)}))
+            send_and_wait(&cx, &id, to_server, &kind, content, wait).await
         },
     );
     r.register(
         FnDesc::new("ws.close", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Closes a live WebSocket on both sides with a close code (default 1000) and reason.")
+            .doc("Closes a live WebSocket with a close code (default 1000) and reason: both sides, or to server or client only (the peer's Close reply then reaches the other side).")
             .arg("id", "string", "the WebSocket's exchange id or handle")
             .returns("map")
             .opts(&[
                 ("code", "int", "close code (default 1000): 1000-1003, 1007-1014 or 3000-4999"),
                 ("reason", "string", "close reason, at most 123 bytes"),
-            ]),
+                ("to", "string", "both (default), server or client"),
+            ])
+            .enum_values("to", &["both", "server", "client"]),
         |cx: Cx, v| async move {
             let a = Args::new("ws.close", &v);
             let id = exchange(&a)?;
             let (code, reason) = close_args(&a)?;
-            cx.d.traffic.ws_close(&id, code, reason).map_err(not_live)?;
-            Ok(json!({"closed": Handle::exchange(&id), "code": code}))
+            let to = close_to(&a)?;
+            cx.d.traffic.ws_close(&id, code, reason, to).map_err(not_live)?;
+            let side = match to {
+                None => "both",
+                Some(true) => "server",
+                Some(false) => "client",
+            };
+            Ok(json!({"closed": Handle::exchange(&id), "code": code, "to": side}))
         },
     );
+}
+
+/// Sends one frame (`kind`: text, binary, ping or pong) into socket `id`, then, with `wait`,
+/// waits that many ms for the first message back from the other side.
+async fn send_and_wait(
+    cx: &Cx,
+    id: &str,
+    to_server: bool,
+    kind: &str,
+    content: Vec<u8>,
+    wait: i64,
+) -> Result<Value, CallError> {
+    let len = content.len();
+    if to_server {
+        // Injecting toward the server is agent egress to the socket's URL (DR-1).
+        let w =
+            cx.d.traffic
+                .websockets()
+                .into_iter()
+                .find(|w| w.exchange_id == id);
+        let w = w.ok_or_else(|| not_live(kage_proxy::WsSendError::NotLive))?;
+        crate::egress::check(cx, &http_form(&w.url)).await?;
+    }
+    let base = if wait > 0 {
+        let (d, rid) = (Arc::clone(&cx.d), id.to_owned());
+        tokio::task::spawn_blocking(move || d.traffic.stream_info(&rid))
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))?
+            .map_err(proxy_err)?
+            .0
+    } else {
+        0
+    };
+    spend_async(cx, 1).await?;
+    match kind {
+        "ping" => cx.d.traffic.ws_control(
+            id,
+            WsInject::Ping {
+                to_server,
+                payload: content,
+            },
+        ),
+        "pong" => cx.d.traffic.ws_control(
+            id,
+            WsInject::Pong {
+                to_server,
+                payload: content,
+            },
+        ),
+        _ => {
+            cx.d.traffic
+                .ws_send(id, to_server, kind == "binary", content)
+        }
+    }
+    .map_err(not_live)?;
+    let mut out = json!({"sent": len, "to": if to_server { "server" } else { "client" }, "type": kind, "x": Handle::exchange(id)});
+    if wait > 0 {
+        let back = if to_server { "s2c" } else { "c2s" };
+        let reply = wait_reply(
+            cx,
+            id,
+            base,
+            back,
+            Duration::from_millis(u64::try_from(wait).unwrap_or(0)),
+        )
+        .await?;
+        out["reply"] = reply.map_or(Value::Null, |m| {
+            msg_json(&m, None, mask_pairs(cx).as_deref())
+        });
+    }
+    Ok(out)
+}
+
+/// The first message in direction `dir` recorded at or after row `from` of socket `id`,
+/// within `wait`.
+async fn wait_reply(
+    cx: &Cx,
+    id: &str,
+    from: i32,
+    dir: &'static str,
+    wait: Duration,
+) -> Result<Option<StreamMessage>, CallError> {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut next = from;
+    loop {
+        let (d, rid) = (Arc::clone(&cx.d), id.to_owned());
+        let (page, _) =
+            tokio::task::spawn_blocking(move || d.traffic.stream_messages(&rid, next, 50))
+                .await
+                .map_err(|e| CallError::runtime(e.to_string()))?
+                .map_err(proxy_err)?;
+        next += i32::try_from(page.len()).unwrap_or(0);
+        if let Some(m) = page.into_iter().find(|m| m.direction == dir) {
+            // A clipped page row: read it whole.
+            if payload_bytes(&m).len() < usize::try_from(m.size).unwrap_or(0) {
+                let (d, rid, seq) = (Arc::clone(&cx.d), id.to_owned(), m.seq);
+                let whole =
+                    tokio::task::spawn_blocking(move || d.traffic.stream_message(&rid, seq))
+                        .await
+                        .map_err(|e| CallError::runtime(e.to_string()))?
+                        .map_err(proxy_err)?;
+                return Ok(whole.or(Some(m)));
+            }
+            return Ok(Some(m));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep(
+            Duration::from_millis(100)
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+        )
+        .await;
+    }
 }
 
 /// A ping or pong payload's limit (RFC 6455 §5.5), in bytes.
@@ -507,6 +939,74 @@ mod tests {
         assert!(f.active() && !f.reads_content());
         let f = filters(&json!({"regex": "x", "filter": "f.ws_from_client"})).expect("both");
         assert!(f.reads_content());
+    }
+
+    #[test]
+    fn send_from_seq_conflicts_with_message() {
+        let source = |v: Value| send_source(&Args::new("ws.send", &v));
+        assert_eq!(
+            source(json!({"from_seq": 3})).expect("seq"),
+            SendSource::Recorded(3)
+        );
+        assert_eq!(
+            source(json!({"message": "hi"})).expect("given"),
+            SendSource::Given
+        );
+        for v in [
+            json!({"from_seq": 3, "message": "hi"}),
+            json!({"from_seq": 3, "type": "text"}),
+            json!({"from_seq": 3, "binary": true}),
+        ] {
+            assert_eq!(
+                source(v.clone()).expect_err("conflict").message,
+                "from_seq replaces message, type and binary",
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn close_to_values() {
+        let to = |v: Value| close_to(&Args::new("ws.close", &v));
+        assert_eq!(to(json!({})).expect("default"), None);
+        assert_eq!(to(json!({"to": "both"})).expect("both"), None);
+        assert_eq!(to(json!({"to": "server"})).expect("server"), Some(true));
+        assert_eq!(to(json!({"to": "client"})).expect("client"), Some(false));
+        assert!(to(json!({"to": "peer"})).is_err());
+    }
+
+    #[test]
+    fn open_args_validate_timeout_and_fingerprint() {
+        let timeout = |v: Value| open_timeout(&Args::new("ws.open", &v));
+        assert_eq!(timeout(json!({})).expect("default"), 30_000);
+        assert_eq!(timeout(json!({"timeout": 1000})).expect("min"), 1000);
+        assert!(timeout(json!({"timeout": 999})).is_err());
+        assert!(timeout(json!({"timeout": 120_001})).is_err());
+        let fp = |v: Value| fingerprint_arg(&Args::new("ws.open", &v));
+        assert_eq!(fp(json!({})).expect("none"), None);
+        assert_eq!(
+            fp(json!({"fingerprint": "profile:chrome"})).expect("profile"),
+            Some("profile:chrome".to_owned())
+        );
+        assert_eq!(
+            fp(json!({"fingerprint": "source", "from": "1-1"})).expect("source"),
+            Some("source".to_owned())
+        );
+        assert_eq!(
+            fp(json!({"fingerprint": "source"}))
+                .expect_err("no from")
+                .message,
+            "fingerprint source needs from (the exchange whose browser to mimic)"
+        );
+        assert_eq!(
+            fp(json!({"fingerprint": "chrome"}))
+                .expect_err("bad")
+                .message,
+            "fingerprint must be source or profile:<id>"
+        );
+        assert_eq!(http_form("WSS://a.test/x"), "https://a.test/x");
+        assert_eq!(http_form("ws://a.test"), "http://a.test");
+        assert_eq!(http_form("https://a.test"), "https://a.test");
     }
 
     #[test]

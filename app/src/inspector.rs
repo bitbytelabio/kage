@@ -18,6 +18,8 @@ const PART_PREVIEW: usize = 200;
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Facts {
     pub request: bool,
+    /// A WebSocket frame: attributes and body only.
+    pub frame: bool,
     pub attrs: Vec<(&'static str, String)>,
     pub query: Vec<(String, String)>,
     /// `Form`, `JSON` or `Multipart`; `""` without body parameters.
@@ -176,6 +178,33 @@ pub(super) fn facts(text: &str) -> Facts {
     facts
 }
 
+/// The facts of a WebSocket frame: its type, size and JSON validity, and a JSON body's
+/// fields. `bytes` are a binary frame's bytes (`text` is then their base64 or text form).
+pub(super) fn frame_facts(text: &str, bytes: Option<&[u8]>) -> Facts {
+    let size = bytes.map_or(text.len(), <[u8]>::len);
+    let json = serde_json::from_str::<Value>(text.trim()).ok();
+    let mut facts = Facts {
+        frame: true,
+        attrs: vec![
+            (
+                "Type",
+                if bytes.is_some() { "Binary" } else { "Text" }.to_owned(),
+            ),
+            ("Size", format!("{size} bytes")),
+            (
+                "JSON",
+                if json.is_some() { "valid" } else { "—" }.to_owned(),
+            ),
+        ],
+        ..Facts::default()
+    };
+    if let Some(value @ (Value::Object(_) | Value::Array(_))) = json {
+        facts.body_kind = "JSON";
+        flatten(String::new(), &value, 0, &mut facts.body);
+    }
+    facts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +247,26 @@ mod tests {
             f.body,
             kv(&[("a.b[0]", "1"), ("a.b[1].c", "true"), ("d", "\"x\"")])
         );
+    }
+
+    #[test]
+    fn frame_facts_flatten_json() {
+        let f = frame_facts(r#"{"args":[1,2],"op":"sub"}"#, None);
+        assert!(f.frame && !f.request);
+        assert_eq!(f.attrs[0], ("Type", "Text".to_owned()));
+        assert_eq!(f.attrs[1], ("Size", "25 bytes".to_owned()));
+        assert_eq!(f.attrs[2], ("JSON", "valid".to_owned()));
+        assert_eq!(f.body_kind, "JSON");
+        assert_eq!(
+            f.body,
+            kv(&[("args[0]", "1"), ("args[1]", "2"), ("op", "\"sub\"")])
+        );
+        assert!(f.headers.is_empty() && f.query.is_empty() && f.cookies.is_empty());
+        let bin = frame_facts("AAE=", Some(&[0, 1]));
+        assert_eq!(bin.attrs[0], ("Type", "Binary".to_owned()));
+        assert_eq!(bin.attrs[1], ("Size", "2 bytes".to_owned()));
+        assert_eq!(bin.attrs[2], ("JSON", "—".to_owned()));
+        assert!(bin.body.is_empty());
     }
 
     #[test]

@@ -19,6 +19,8 @@ use gpui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use kage_query::url::contains_ci;
+
 use super::{
     events, field, fill,
     grid::{self, Grid, GridRow},
@@ -28,7 +30,6 @@ use super::{
     preferences::Tool,
     shared::{self, Handoff, ToolEvent},
     theme::{CAPTION, Typeset},
-    traffic::contains_ci,
     widgets,
 };
 

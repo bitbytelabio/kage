@@ -128,6 +128,7 @@ impl Sink {
                         flow.request.url.to_string(),
                         self.conn_tag(flow),
                         Arc::clone(ws),
+                        false,
                     );
                 }
                 st.id = id;
@@ -552,6 +553,12 @@ impl Traffic {
         Ok(id)
     }
 
+    /// Stores the messages `ws` logged since the last call (a socket Kage relays itself).
+    pub(crate) fn persist_ws(&self, ws: &WebSocketData, st: &mut StreamState) {
+        let rows = ws_messages_since(ws, st);
+        self.persist_stream(st, rows);
+    }
+
     fn persist_stream(&self, st: &mut StreamState, rows: Vec<StreamRow>) {
         if st.id.is_empty() || rows.is_empty() {
             return;
@@ -656,7 +663,7 @@ impl Traffic {
         }
     }
 
-    fn finish_stream(&self, st: &StreamState) {
+    pub(crate) fn finish_stream(&self, st: &StreamState) {
         if st.id.is_empty() {
             return;
         }
@@ -725,7 +732,7 @@ impl Traffic {
             "c2s" | "s2c" => (" AND direction IN (?, 'meta')", Some(direction)),
             _ => return Err(Error::BadStreamDirection),
         };
-        let limit = if limit <= 0 { 50 } else { limit.min(200) };
+        let limit = if limit <= 0 { 50 } else { limit.min(1000) };
         let offset = offset.max(0);
 
         let mut base_args: Vec<Box<dyn ToSql>> = vec![Box::new(exchange_id.to_owned())];

@@ -205,6 +205,15 @@ pub(super) struct MessageView {
     origin: Option<String>,
     length_toggle: bool,
     update_length: bool,
+    /// The "Re-encode (…)" toggle's coding label (a held message decoded for editing).
+    encoding_toggle: Option<String>,
+    reencode: bool,
+    /// Shows a WebSocket frame: no HTTP head, JSON highlighting, frame facts.
+    frame: bool,
+    /// The shown frame's bytes (read-only frame views).
+    frame_bytes: Option<Arc<Vec<u8>>>,
+    /// The edited frame is binary: its text is base64 (Hex decodes it).
+    frame_binary: bool,
     invisibles: bool,
     /// Whether the editable text shows its line ends (`invisibles`, read by [`LineEnds`]).
     line_ends: Rc<Cell<bool>>,
@@ -379,6 +388,41 @@ fn view_text(msg: &Message, mode: Mode, opts: ViewOpts) -> (String, bool) {
     (text, cut)
 }
 
+fn frame_binary_note(total: u64) -> String {
+    format!("[binary frame, {total} bytes — see Hex]")
+}
+
+/// What `mode` shows for a WebSocket frame: its text (a binary frame's base64 in Raw), JSON
+/// pretty-printed, or `bytes` as a hex dump; no head. Also whether the view cut it.
+fn frame_text(msg: &Message, bytes: &[u8], mode: Mode, opts: ViewOpts) -> (String, bool) {
+    let total = msg.body_total.max(bytes.len() as u64);
+    let (body, cut) = match mode {
+        Mode::Hex => {
+            let shown = &bytes[..bytes.len().min(opts.hex_max() as usize)];
+            let mut text = widgets::hexdump(shown);
+            if total > shown.len() as u64 {
+                text.push('\n');
+                text.push_str(&cap_note(total, opts.full));
+            }
+            return (text, false);
+        }
+        Mode::Pretty if msg.binary => (frame_binary_note(total), false),
+        Mode::Raw => capped(&msg.body, msg.body.len(), opts),
+        Mode::Pretty => match pretty::pretty_body("application/json", &msg.body) {
+            Some(body) => {
+                let total = body.len();
+                capped(&body, total, opts)
+            }
+            None => capped(&msg.body, msg.body.len(), opts),
+        },
+    };
+    if opts.invisibles {
+        (visible_controls(&body), cut)
+    } else {
+        (body, cut)
+    }
+}
+
 /// Whether a body of `content_type` is protobuf (gRPC or bare).
 fn is_protobuf(content_type: &str) -> bool {
     let ct = content_type.to_ascii_lowercase();
@@ -477,6 +521,11 @@ impl MessageView {
             origin: None,
             length_toggle: false,
             update_length: true,
+            encoding_toggle: None,
+            reencode: true,
+            frame: false,
+            frame_bytes: None,
+            frame_binary: false,
             invisibles: false,
             line_ends,
             full: false,
@@ -548,6 +597,85 @@ impl MessageView {
         self.update_length = on;
     }
 
+    /// Shows "Re-encode (`label`)" (a held body decoded from `label`); `None` hides it.
+    pub(super) fn set_encoding_toggle(&mut self, label: Option<String>) {
+        self.encoding_toggle = label;
+    }
+
+    /// Whether an edited body goes out compressed again (only while the toggle shows).
+    pub(super) fn reencode(&self) -> bool {
+        self.encoding_toggle.is_some() && self.reencode
+    }
+
+    pub(super) fn set_reencode(&mut self, on: bool) {
+        self.reencode = on;
+    }
+
+    /// Shows WebSocket frames from now on (`on`): no HTTP head, JSON highlighting, frame facts
+    /// in the Inspector, and no HTTP-only menu items.
+    pub(super) fn set_frame_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.frame = on;
+        if !on {
+            self.frame_bytes = None;
+            self.frame_binary = false;
+        }
+        self.set_language(if on { "json" } else { "http" }, cx);
+    }
+
+    /// The edited frame is binary: its text is base64.
+    pub(super) fn set_frame_binary(&mut self, on: bool) {
+        self.frame_binary = on;
+    }
+
+    /// Shows one recorded WebSocket frame (read-only views): `data` is its text, or base64
+    /// with `base64`; `size` its whole length.
+    pub(super) fn show_frame(
+        &mut self,
+        data: &str,
+        base64: bool,
+        size: u64,
+        truncated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load = None;
+        self.render = None;
+        self.action = None;
+        self.exchange = None;
+        self.url = None;
+        self.status = None;
+        self.full = false;
+        self.cut = false;
+        self.loading_full = false;
+        self.full_task = None;
+        self.facts_task = None;
+        self.forget_selection();
+        let (body, binary, bytes) = if base64 {
+            let bytes = STANDARD.decode(data.trim()).unwrap_or_default();
+            match String::from_utf8(bytes) {
+                // A binary frame that is text reads as text; Hex shows its bytes either way.
+                Ok(text) => {
+                    let bytes = text.as_bytes().to_vec();
+                    (text, false, bytes)
+                }
+                Err(e) => (data.to_owned(), true, e.into_bytes()),
+            }
+        } else {
+            (data.to_owned(), false, data.as_bytes().to_vec())
+        };
+        self.frame_bytes = Some(Arc::new(bytes));
+        self.msg = Some(Arc::new(Message {
+            body,
+            binary,
+            truncated,
+            body_total: size,
+            ..Message::default()
+        }));
+        self.render_text(window, cx);
+        self.refresh_facts(window, cx);
+        cx.notify();
+    }
+
     /// Which side of an exchange this view shows from now on (its menus follow it).
     pub(super) fn set_part(&mut self, part: Part) {
         self.part = part;
@@ -563,6 +691,23 @@ impl MessageView {
         self.open_find(window, cx);
         if let Some(find) = &self.find {
             find.update(cx, |f, cx| f.set_query(query, window, cx));
+        }
+    }
+
+    /// Opens Find on `pattern`: a case-sensitive regex with `regex`, else literal text.
+    pub(super) fn find_pattern(
+        &mut self,
+        pattern: &str,
+        regex: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !regex {
+            return self.find_text(pattern, window, cx);
+        }
+        self.open_find(window, cx);
+        if let Some(find) = &self.find {
+            find.update(cx, |f, cx| f.set_regex_query(pattern, true, window, cx));
         }
     }
 
@@ -797,10 +942,16 @@ impl MessageView {
         }
         // Leaving Hex drops a pending blob read: its "Loading…" goes with it.
         self.status = None;
+        let frame = self
+            .frame
+            .then(|| self.frame_bytes.clone().unwrap_or_default());
         let job = cx
             .global::<Shared>()
             .runtime
-            .spawn_blocking(move || view_text(&msg, mode, opts));
+            .spawn_blocking(move || match frame {
+                Some(bytes) => frame_text(&msg, &bytes, mode, opts),
+                None => view_text(&msg, mode, opts),
+            });
         self.render = Some(cx.spawn_in(window, async move |view, cx| {
             let Ok((text, cut)) = job.await else { return };
             let _ = view.update_in(cx, |view, window, cx| {
@@ -844,8 +995,15 @@ impl MessageView {
         let text = self.text(cx);
         let update_length = self.update_length();
         let json = self.language == "json";
+        let binary_frame = self.frame && self.frame_binary;
         let job = cx.global::<Shared>().runtime.spawn_blocking(move || {
-            if hex && json {
+            if hex && binary_frame {
+                // A binary frame is typed as base64: its decoded bytes.
+                match STANDARD.decode(text.trim()) {
+                    Ok(bytes) => widgets::hexdump(&bytes),
+                    Err(_) => "[not valid base64]".to_owned(),
+                }
+            } else if hex && json {
                 // A JSON message (WebSocket) has no HTTP head to rebuild: its bytes as they are.
                 widgets::hexdump(text.as_bytes())
             } else if hex {
@@ -962,11 +1120,29 @@ impl MessageView {
         if !self.inspector_open {
             return;
         }
-        let text = self.message_text(cx);
+        let frame = self.frame.then(|| match (&self.msg, &self.frame_bytes) {
+            (Some(msg), Some(bytes)) => (msg.body.clone(), msg.binary.then(|| bytes.to_vec())),
+            _ => {
+                let text = self.text(cx);
+                let bytes = self
+                    .frame_binary
+                    .then(|| STANDARD.decode(text.trim()).ok())
+                    .flatten();
+                (text, bytes)
+            }
+        });
+        let text = if frame.is_some() {
+            String::new()
+        } else {
+            self.message_text(cx)
+        };
         let job = cx
             .global::<Shared>()
             .runtime
-            .spawn_blocking(move || inspector::facts(&text));
+            .spawn_blocking(move || match frame {
+                Some((text, bytes)) => inspector::frame_facts(&text, bytes.as_deref()),
+                None => inspector::facts(&text),
+            });
         self.facts_task = Some(cx.spawn_in(window, async move |view, cx| {
             let Ok(facts) = job.await else { return };
             let _ = view.update(cx, |view, cx| {
@@ -1347,7 +1523,8 @@ impl MessageView {
         let has_selection = !editor.selected_range().is_empty();
         let editing = self.editing();
         let can_send = self.send.is_some();
-        let has_request = self.editable || self.exchange.is_some();
+        // A WebSocket frame is no HTTP request.
+        let has_request = !self.frame && (self.editable || self.exchange.is_some());
         let request = self.part == Part::Req;
         // Read-only views show the result in the Inspector; native submenus cannot be
         // disabled, so without a selection the entry is a plain disabled item.
@@ -1377,7 +1554,11 @@ impl MessageView {
                 !can_send,
                 Box::new(SendToDecoder),
             )
-            .menu_with_disabled("Send to Comparer", !can_send, Box::new(SendToComparer));
+            .menu_with_disabled(
+                "Send to Comparer",
+                !can_send || self.frame,
+                Box::new(SendToComparer),
+            );
         if has_request && request {
             menu = menu.submenu(
                 "Copy as",
@@ -1416,13 +1597,15 @@ impl MessageView {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), v.clone()))
                 .collect();
-            let title = if f.request {
+            let title = if f.frame {
+                "Frame attributes".to_owned()
+            } else if f.request {
                 "Request attributes".to_owned()
             } else {
                 "Response attributes".to_owned()
             };
             let mut groups: Vec<Section<'_>> = vec![("attrs", title, &attrs)];
-            if f.request {
+            if f.request && !f.frame {
                 groups.push((
                     "query",
                     format!("Query parameters ({})", f.query.len()),
@@ -1435,16 +1618,18 @@ impl MessageView {
                 format!("Body parameters ({}) · {}", f.body.len(), f.body_kind)
             };
             groups.push(("body", body_title, &f.body));
-            groups.push((
-                "cookies",
-                format!("Cookies ({})", f.cookies.len()),
-                &f.cookies,
-            ));
-            groups.push((
-                "headers",
-                format!("Headers ({})", f.headers.len()),
-                &f.headers,
-            ));
+            if !f.frame {
+                groups.push((
+                    "cookies",
+                    format!("Cookies ({})", f.cookies.len()),
+                    &f.cookies,
+                ));
+                groups.push((
+                    "headers",
+                    format!("Headers ({})", f.headers.len()),
+                    &f.headers,
+                ));
+            }
             for (key, title, rows) in groups {
                 sections.push(self.section(key, title, rows, cx).into_any_element());
             }
@@ -1635,7 +1820,8 @@ impl MessageView {
                         .child(status),
                 )
             })
-            .when(self.length_toggle, |el| {
+            // A WebSocket frame has no Content-Length.
+            .when(self.length_toggle && !self.frame, |el| {
                 el.child(
                     widgets::toggle("update-length", self.update_length, cx)
                         .label("Update Content-Length")
@@ -1649,6 +1835,21 @@ impl MessageView {
                             if view.mode == Mode::Hex {
                                 view.render_text(window, cx);
                             }
+                            cx.notify();
+                        })),
+                )
+            })
+            .when_some(self.encoding_toggle.clone(), |el, coding| {
+                el.child(
+                    widgets::toggle("reencode", self.reencode, cx)
+                        .label(format!("Re-encode ({coding})"))
+                        .tooltip(
+                            "Compress an edited body with its original Content-Encoding (off: \
+                             it goes out decoded)",
+                        )
+                        .on_click(cx.listener(|view, on: &bool, _, cx| {
+                            view.reencode = *on;
+                            cx.emit(Edited);
                             cx.notify();
                         })),
                 )
@@ -1888,6 +2089,47 @@ mod tests {
             ..ViewOpts::default()
         };
         assert!(!view_text(&msg, Mode::Pretty, full).1);
+    }
+
+    #[test]
+    fn frame_views_have_no_head() {
+        let msg = Message {
+            body: r#"{"a":1}"#.into(),
+            body_total: 7,
+            ..Message::default()
+        };
+        let bytes = msg.body.as_bytes().to_vec();
+        let opts = ViewOpts::default();
+        let (pretty, _) = frame_text(&msg, &bytes, Mode::Pretty, opts);
+        assert_eq!(pretty, "{\n  \"a\": 1\n}");
+        let (raw, _) = frame_text(&msg, &bytes, Mode::Raw, opts);
+        assert_eq!(raw, r#"{"a":1}"#);
+        let plain = Message {
+            body: "not json".into(),
+            ..Message::default()
+        };
+        assert_eq!(
+            frame_text(&plain, b"not json", Mode::Pretty, opts).0,
+            "not json"
+        );
+    }
+
+    #[test]
+    fn binary_frames_hex_the_decoded_bytes() {
+        let msg = Message {
+            body: "AP8=".into(),
+            binary: true,
+            body_total: 2,
+            ..Message::default()
+        };
+        let opts = ViewOpts::default();
+        let (hex, _) = frame_text(&msg, &[0x00, 0xff], Mode::Hex, opts);
+        assert_eq!(hex, widgets::hexdump(&[0x00, 0xff]));
+        assert_eq!(
+            frame_text(&msg, &[0x00, 0xff], Mode::Pretty, opts).0,
+            "[binary frame, 2 bytes — see Hex]"
+        );
+        assert_eq!(frame_text(&msg, &[0x00, 0xff], Mode::Raw, opts).0, "AP8=");
     }
 
     #[test]

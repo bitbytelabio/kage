@@ -19,6 +19,7 @@ mod pace;
 mod repeater;
 mod rewrite;
 mod store;
+mod ws_client;
 mod ws_live;
 mod ws_replay;
 
@@ -44,8 +45,9 @@ pub use export::spec::{
     SpecImportResult, spec_targets,
 };
 pub use intercept::{
-    Hold, HoldCtx, HoldFilter, HoldHook, Intercept, InterceptConfig, InterceptEdit, InterceptError,
-    InterceptItem, InterceptPhase, InterceptSource, item_url, source_selected,
+    AnnotateError, Annotation, Hold, HoldCtx, HoldFilter, HoldHook, Intercept, InterceptConfig,
+    InterceptEdit, InterceptError, InterceptItem, InterceptPhase, InterceptSource, item_url,
+    source_selected,
 };
 pub use internal_page::INTERNAL_PAGE_URL;
 pub use kage_engine::{
@@ -109,7 +111,8 @@ pub use store::{
 pub use store::{
     MAX_BLOB_READ, MAX_DECODED_TOTAL, clamp_range, clip_bytes, is_binary_body, truncate_utf8,
 };
-pub use ws_live::{LiveWebSocket, WsSendError};
+pub use ws_client::{WsOpenRequest, WsOpened};
+pub use ws_live::{LiveWebSocket, WsRow, WsSendError};
 pub use ws_replay::{
     DEFAULT_WS_IDLE_MS, MAX_WS_IDLE_MS, MAX_WS_REPLAY_MESSAGES, MAX_WS_REPLAY_RECEIVED,
     WsReplayMessage, WsReplayRequest, WsReplayResult,

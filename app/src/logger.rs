@@ -2,6 +2,7 @@
 
 use gpui::{
     component::{
+        ActiveTheme,
         input::{InputEvent, InputState},
         switch::Switch,
     },
@@ -11,11 +12,14 @@ use gpui::{
 
 use super::{
     field, fill,
-    history::table::{Col, HistoryPane, sender},
+    history::{
+        filter,
+        table::{Col, HistoryPane, sender},
+    },
     proxy::{count_label, rhai_notes},
     rhai_filter::{self, RhaiFilterChanged, RhaiFilterEditor},
-    shared::ToolEvent,
-    traffic::{Traffic, contains_ci},
+    shared::{Debounce, ToolEvent},
+    traffic::Traffic,
     widgets,
 };
 
@@ -28,6 +32,7 @@ const COLS: &[Col] = &[
     Col::Path,
     Col::Query,
     Col::Status,
+    Col::Edited,
     Col::Length,
     Col::Mime,
     Col::Note,
@@ -36,6 +41,9 @@ const COLS: &[Col] = &[
 pub(super) struct LoggerView {
     pane: Entity<HistoryPane>,
     search: Entity<InputState>,
+    search_debounce: Debounce,
+    /// Why the search does not compile; the previous filter stays applied.
+    search_error: Option<String>,
     logging: bool,
     /// The Rhai filter dialog and the script it applied.
     rhai_filter: Entity<RhaiFilterEditor>,
@@ -52,13 +60,20 @@ impl LoggerView {
     ) -> Self {
         let send = sender(cx);
         let pane = cx.new(|cx| HistoryPane::new("logger", traffic, COLS, send, window, cx));
-        let search = field("Search URL, method or MIME type…", window, cx);
+        let search = field(
+            "Search URL, method, MIME, tool, tag, note — or host: status: resp:\"…\"",
+            window,
+            cx,
+        );
         let rhai_filter =
             cx.new(|cx| RhaiFilterEditor::new("Rhai filter", rhai_filter::RHAI_HINT, window, cx));
         let subscriptions = vec![
-            cx.subscribe(&search, |view, _, e: &InputEvent, cx| {
+            cx.subscribe_in(&search, window, |view, _, e: &InputEvent, window, cx| {
                 if matches!(e, InputEvent::Change) {
-                    view.apply_filter(cx);
+                    view.search_debounce
+                        .schedule(window, cx, 200, |view: &mut Self, _, cx| {
+                            view.apply_filter(cx)
+                        });
                 }
             }),
             cx.subscribe_in(
@@ -71,6 +86,8 @@ impl LoggerView {
         Self {
             pane,
             search,
+            search_debounce: Debounce::default(),
+            search_error: None,
             logging: true,
             rhai_filter,
             _subscriptions: subscriptions,
@@ -79,16 +96,14 @@ impl LoggerView {
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
         let needle = self.search.read(cx).value().trim().to_owned();
-        self.pane.update(cx, |p, cx| {
-            p.set_filter(
-                Box::new(move |r| {
-                    contains_ci(&r.url, &needle)
-                        || contains_ci(&r.m, &needle)
-                        || contains_ci(&r.ct, &needle)
-                }),
-                cx,
-            )
-        });
+        match filter::build_text(&needle) {
+            Ok(f) => {
+                self.search_error = None;
+                self.pane.update(cx, |p, cx| p.set_filter(f, cx));
+            }
+            Err(e) => self.search_error = Some(e),
+        }
+        cx.notify();
     }
 
     /// Sends the applied Rhai script to the pane (none when no script is applied).
@@ -147,6 +162,9 @@ impl Render for LoggerView {
                     )
                     .child(widgets::label(count_label(count, rhai.as_ref()), cx)),
             )
+            .when_some(self.search_error.clone(), |el, e| {
+                el.child(widgets::banner(e, cx.theme().danger))
+            })
             .when_some(applied, |el, source| {
                 let editor = self.rhai_filter.clone();
                 el.children(rhai_notes(

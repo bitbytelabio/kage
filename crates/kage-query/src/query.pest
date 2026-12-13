@@ -1,0 +1,38 @@
+// The history filter language. The grammar accepts every input: misplaced operators and
+// parentheses become nodes the builder in lib.rs turns into user-facing errors.
+
+WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
+
+query = { SOI ~ expr ~ (close ~ expr)* ~ EOI }
+
+// OR binds loosest; a missing side is an error the builder reports.
+expr = { term? ~ (or_op ~ term?)* }
+
+// Factors side by side are ANDed; AND between them is optional.
+term = { (factor | and_op) ~ (factor | and_op)* }
+
+factor = { not_op+ ~ primary? | primary }
+
+primary = { group | atom }
+
+group = { open ~ expr ~ close? }
+
+open  = { "(" }
+close = { ")" }
+
+boundary = _{ WHITESPACE | "(" | ")" | EOI }
+
+or_op  = @{ ("OR" | "||" | "|") ~ &boundary }
+and_op = @{ ("AND" | "&&" | "&") ~ &boundary }
+not_op = @{ ("NOT" | "!") ~ &boundary | neg }
+// A leading `-` negates the atom or group right after it.
+neg = @{ "-" ~ !(WHITESPACE | EOI | ")" | "-") }
+
+keyword = _{ "OR" | "AND" | "NOT" | "||" | "|" | "&&" | "&" | "!" }
+
+// One whitespace-separated word: bare runs and quoted runs glued together. `"` toggles
+// quoting (an unclosed quote runs to the end); unquoted `(` and `)` end the word.
+atom   = ${ !(keyword ~ boundary) ~ (quoted | bare)+ }
+quoted = ${ "\"" ~ inner ~ "\""? }
+inner  = @{ (!"\"" ~ ANY)* }
+bare   = @{ (!(WHITESPACE | "\"" | "(" | ")") ~ ANY)+ }

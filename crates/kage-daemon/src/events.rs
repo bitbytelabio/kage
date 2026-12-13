@@ -51,8 +51,17 @@ impl BusEvent {
     }
 
     /// Whether a watcher with these filters gets this event.
-    pub(crate) fn wanted(&self, types: &[String], scope_all: bool, exchanges: bool) -> bool {
+    pub(crate) fn wanted(
+        &self,
+        types: &[String],
+        scope_all: bool,
+        exchanges: bool,
+        rows: bool,
+    ) -> bool {
         if self.kind == "batch" && !exchanges {
+            return false;
+        }
+        if self.kind == "exchanges" && !rows {
             return false;
         }
         if !types.is_empty() && !types.iter().any(|t| t == &self.kind) {
@@ -103,6 +112,19 @@ impl EventBus {
         seq
     }
 
+    /// Broadcasts unpersisted new exchange rows (`history.ls` rows, oldest first); `overflow`
+    /// says some were dropped, so a watcher should re-read history.
+    pub(crate) fn rows(&self, items: Vec<Value>, overflow: bool) {
+        let _ = self.tx.send(BusEvent {
+            seq: 0,
+            kind: "exchanges".to_owned(),
+            line: format!("KAGE-EVENT exchanges n={}", items.len()),
+            json: json!({"items": items, "overflow": overflow}).to_string(),
+            ts: now(),
+            scope_out: false,
+        });
+    }
+
     /// Broadcasts an unpersisted coalesced exchange line.
     pub(crate) fn batch(&self, text: &str, data: Value) {
         let _ = self.tx.send(BusEvent {
@@ -113,5 +135,38 @@ impl EventBus {
             ts: now(),
             scope_out: false,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(kind: &str) -> BusEvent {
+        BusEvent {
+            seq: 0,
+            kind: kind.to_owned(),
+            line: String::new(),
+            json: String::new(),
+            ts: 0,
+            scope_out: false,
+        }
+    }
+
+    #[test]
+    fn exchanges_need_the_rows_flag() {
+        let rows = event("exchanges");
+        assert!(!rows.wanted(&[], true, true, false));
+        assert!(rows.wanted(&[], true, false, true));
+        assert!(
+            !rows.wanted(&["job".to_owned()], true, false, true),
+            "types still filter"
+        );
+        let batch = event("batch");
+        assert!(
+            !batch.wanted(&[], true, false, true),
+            "rows do not bring batch lines"
+        );
+        assert!(event("job").wanted(&[], true, false, false));
     }
 }

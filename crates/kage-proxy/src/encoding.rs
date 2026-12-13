@@ -92,6 +92,89 @@ fn decode_with(header: &Headers, body: &[u8], limit: usize, exact: bool) -> Opti
     }
 }
 
+/// Compresses `plain` with the `Content-Encoding` values `encodings` (comma lists allowed),
+/// in the order they were applied: `gzip`/`x-gzip`, `deflate` (zlib), `br`, `zstd`,
+/// `identity`. `None` on any other coding.
+pub(crate) fn encode_body(encodings: &[Vec<u8>], plain: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+    let mut data = plain.to_vec();
+    for raw in encodings {
+        for tok in String::from_utf8_lossy(raw).split(',') {
+            let tok = tok.trim().to_ascii_lowercase();
+            data = match tok.as_str() {
+                "" | "identity" => data,
+                "gzip" | "x-gzip" => {
+                    let mut e =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    e.write_all(&data).ok()?;
+                    e.finish().ok()?
+                }
+                "deflate" => {
+                    let mut e =
+                        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                    e.write_all(&data).ok()?;
+                    e.finish().ok()?
+                }
+                "br" => brotli_stored(&data),
+                "zstd" => zstd::stream::encode_all(&data[..], 3).ok()?,
+                _ => return None,
+            };
+        }
+    }
+    Some(data)
+}
+
+/// A valid brotli stream holding `data` in uncompressed meta-blocks (RFC 7932 §9.2): no
+/// brotli encoder is linked, and a receiver only needs to decode it.
+fn brotli_stored(data: &[u8]) -> Vec<u8> {
+    /// Bits written least significant first.
+    struct Bits {
+        out: Vec<u8>,
+        acc: u64,
+        n: u32,
+    }
+    impl Bits {
+        fn put(&mut self, v: u64, bits: u32) {
+            self.acc |= v << self.n;
+            self.n += bits;
+            while self.n >= 8 {
+                self.out.push(self.acc as u8);
+                self.acc >>= 8;
+                self.n -= 8;
+            }
+        }
+        fn align(&mut self) {
+            if self.n > 0 {
+                self.out.push(self.acc as u8);
+                self.acc = 0;
+                self.n = 0;
+            }
+        }
+    }
+    let mut b = Bits {
+        out: Vec::with_capacity(data.len() + data.len() / 65_536 * 4 + 8),
+        acc: 0,
+        n: 0,
+    };
+    // WBITS = 16.
+    b.put(0, 1);
+    for chunk in data.chunks(1 << 16) {
+        // ISLAST = 0, MNIBBLES = 4, MLEN - 1, ISUNCOMPRESSED = 1, then the bytes on a byte
+        // boundary.
+        b.put(0, 1);
+        b.put(0, 2);
+        b.put((chunk.len() - 1) as u64, 16);
+        b.put(1, 1);
+        b.align();
+        b.out.extend_from_slice(chunk);
+    }
+    // ISLAST = 1, ISLASTEMPTY = 1.
+    b.put(1, 1);
+    b.put(1, 1);
+    b.align();
+    b.out
+}
+
 /// Reads all of `reader`; `None` on an error or when it yields more than `limit` bytes.
 fn read_whole_bounded(reader: &mut dyn Read, limit: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
@@ -256,5 +339,35 @@ mod tests {
         assert!(
             decoding_reader("gzip, unknown", Box::new(std::io::Cursor::new(Vec::new()))).is_err()
         );
+    }
+
+    #[test]
+    fn encode_body_round_trips() {
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        for coding in ["gzip", "x-gzip", "deflate", "br", "zstd"] {
+            for plain in [&b"hello, intercept"[..], &[][..], &big[..]] {
+                let encoded =
+                    encode_body(&[coding.as_bytes().to_vec()], plain).expect("a known coding");
+                let mut h = Headers::new();
+                h.set("Content-Encoding", coding);
+                let decoded = if encoded.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    decode_body_exact(&h, &encoded, 1 << 20)
+                };
+                assert_eq!(
+                    decoded.as_deref(),
+                    Some(plain),
+                    "{coding}, {} bytes",
+                    plain.len()
+                );
+            }
+        }
+        assert_eq!(
+            encode_body(&[b"identity".to_vec()], b"x"),
+            Some(b"x".to_vec())
+        );
+        assert_eq!(encode_body(&[b"compress".to_vec()], b"x"), None);
+        assert_eq!(brotli_stored(b""), [6], "the empty brotli stream");
     }
 }

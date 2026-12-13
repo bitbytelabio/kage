@@ -12,6 +12,7 @@ use super::{
     discover::DiscoverView,
     identity::IdentityView,
     intruder::IntruderView,
+    issue_defs::IssueDefsView,
     live::{Job, ScopeInfo},
     logger::LoggerView,
     organizer::OrganizerView,
@@ -313,6 +314,7 @@ impl ToolEntity {
 
 pub(super) struct Views {
     pub sitemap: Entity<SiteMapView>,
+    pub issue_defs: Entity<IssueDefsView>,
     proxy: Entity<ProxyView>,
     browser: Entity<BrowserView>,
     identity: Entity<IdentityView>,
@@ -336,6 +338,7 @@ impl Views {
     ) -> (Self, Vec<Subscription>) {
         let views = Self {
             sitemap: cx.new(|cx| SiteMapView::new(traffic.clone(), window, cx)),
+            issue_defs: cx.new(|cx| IssueDefsView::new(window, cx)),
             proxy: cx.new(|cx| {
                 ProxyView::new(
                     traffic.clone(),
@@ -426,6 +429,7 @@ impl Views {
         for e in self.entities() {
             e.reset(window, cx);
         }
+        self.issue_defs.update(cx, |v, cx| v.reset(cx));
     }
 
     /// "Open browser": starts the default browser profile.

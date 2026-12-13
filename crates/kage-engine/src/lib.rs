@@ -49,8 +49,8 @@ pub use fingerprint::oracle::serve_fingerprint_oracle;
 pub use fingerprint::profiles::{BrowserProfileInfo, browser_profiles, profile_fingerprint};
 #[cfg(feature = "browser-fingerprint")]
 pub use fingerprint::public::{
-    ClientFingerprint, QuicFingerprint, connect_fingerprinted_tls, fingerprinted_h2_send,
-    fingerprinted_h3_send, h3_fingerprint,
+    ClientFingerprint, QuicFingerprint, connect_fingerprinted_tls, connect_fingerprinted_tls_h1,
+    fingerprinted_h2_send, fingerprinted_h3_send, h3_fingerprint,
 };
 pub use flow::{
     Flow, FlowDone, FlowRequest, FlowResponse, Headers, RawRequestInfo, SseData, SseEvent,

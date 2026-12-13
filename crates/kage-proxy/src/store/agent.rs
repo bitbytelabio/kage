@@ -234,7 +234,7 @@ pub(crate) fn head_headers_joined(head: &str, name: &str) -> String {
         .join(", ")
 }
 
-fn parse_cursor(c: &str) -> Result<(i64, String)> {
+pub(crate) fn parse_cursor(c: &str) -> Result<(i64, String)> {
     let bad = || Error::InvalidCursor {
         cursor: c.to_owned(),
     };

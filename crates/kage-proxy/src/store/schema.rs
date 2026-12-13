@@ -130,8 +130,8 @@ pub(super) const FTS_SCHEMA: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS ex_fts U
 pub(super) const MAX_INLINE_BODY: usize = 256 * 1024;
 
 pub(crate) const MAX_STREAM_PAYLOAD: usize = 1024 * 1024;
-pub(crate) const MAX_STREAM_MESSAGES: usize = 10_000;
-pub(crate) const MAX_STREAM_BYTES: i64 = 32 * 1024 * 1024;
+pub(crate) const MAX_STREAM_MESSAGES: usize = 100_000;
+pub(crate) const MAX_STREAM_BYTES: i64 = 256 * 1024 * 1024;
 pub(crate) const BLOB_PREVIEW: usize = 8 * 1024;
 pub(crate) const MAX_INDEX_BODY: usize = 4 * 1024 * 1024;
 

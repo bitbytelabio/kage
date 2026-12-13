@@ -139,6 +139,7 @@ impl Traffic {
             parent_id: e.parent_id,
             fp,
             replay_nonce: String::new(),
+            annotation: Default::default(),
         };
 
         if let Err(err) = self.insert_exchange(
@@ -174,6 +175,8 @@ impl Traffic {
             url_template: tmpl,
             status,
             content_type: resp_ct,
+            resp_len: e.response_body.len() as i64,
+            ..ExchangeEvent::default()
         });
         Ok(id)
     }

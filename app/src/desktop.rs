@@ -40,6 +40,8 @@ mod identity;
 mod inspector;
 #[path = "intruder.rs"]
 mod intruder;
+#[path = "issue_defs.rs"]
+mod issue_defs;
 #[path = "kage_settings.rs"]
 mod kage_settings;
 #[path = "launcher.rs"]
@@ -92,6 +94,8 @@ mod websocket;
 mod widgets;
 #[path = "ws_repeater.rs"]
 mod ws_repeater;
+#[path = "ws_transcript.rs"]
+mod ws_transcript;
 
 use std::{
     path::{Path, PathBuf},
@@ -700,6 +704,12 @@ impl Desktop {
     /// Target › Scope (the title bar's scope pill, the Dashboard's Scope settings link).
     pub(super) fn show_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.target_tab = TargetTab::Scope;
+        self.select_tool(Tool::Target, window, cx);
+    }
+
+    /// Target › Issue definitions (palette, Settings › Scanner).
+    pub(super) fn show_issue_definitions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.target_tab = TargetTab::IssueDefs;
         self.select_tool(Tool::Target, window, cx);
     }
 

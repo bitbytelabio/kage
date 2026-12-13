@@ -19,6 +19,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("secret.show", "secret.get"),
     ("authz.run", "authz.matrix"),
     ("captcha.balance", "captcha.usage"),
+    ("ws.replay", "http.ws"),
+    ("ws.connect", "ws.open"),
 ];
 
 fn usage(msg: impl Into<String>) -> RpcError {
@@ -62,10 +64,33 @@ fn group_help(group: &str) -> String {
         let first = d.doc.split(". ").next().unwrap_or(d.doc);
         s.push_str(&format!("  {verb:<16} {}\n", first.trim_end_matches('.')));
     }
+    let aliases: Vec<&(&str, &str)> = ALIASES
+        .iter()
+        .filter(|(a, _)| a.split_once('.').is_some_and(|(g, _)| g == group))
+        .collect();
+    if !aliases.is_empty() {
+        s.push_str("\nAliases:\n");
+        for (alias, target) in aliases {
+            let verb = alias[group.len() + 1..].replace('_', " ");
+            let target = target.replace(['.', '_'], " ");
+            s.push_str(&format!("  {verb:<16} = kage {target}\n"));
+        }
+    }
     s.push_str(&format!(
         "\nkage {group} <verb> --help for arguments; kage ref <words> to search all functions.\n"
     ));
     s
+}
+
+/// `kage --help`'s footer: the registry groups, exit codes and CI.
+pub(crate) fn after_help() -> String {
+    format!(
+        "Registry verbs (kage <group> --help): send, diff, {}. \
+         Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon, 5 pending (wait again), \
+         6 script error, 7 budget, 8 cancelled, 9 vault sealed. \
+         CI: kage plan run ci.yaml.",
+        groups().join(", ")
+    )
 }
 
 fn fn_help(d: &FnDesc, verb: &str) -> String {
@@ -92,7 +117,7 @@ fn fn_help(d: &FnDesc, verb: &str) -> String {
         }
     }
     s.push_str(
-        "\nValues: @FILE reads a file, @- stdin; JSON is accepted for map/array arguments.\n",
+        "\nValues: @FILE reads a file, @- stdin, @b64:FILE a file as base64; JSON is accepted for map/array arguments; plain words joined by commas are a list.\n",
     );
     if !d.example.is_empty() {
         s.push_str(&format!("\nExample (Rhai): {}\n", d.example));
@@ -114,9 +139,37 @@ fn read_at(v: &str) -> Result<String, RpcError> {
     std::fs::read_to_string(path).map_err(|e| usage(format!("read {path}: {e}")))
 }
 
+/// `@b64:PATH` (`@b64:-` stdin): the bytes as base64 text.
+fn read_b64(path: &str) -> Result<String, RpcError> {
+    use base64::Engine as _;
+    let bytes = if path == "-" {
+        let mut b = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut b)
+            .map_err(|e| RpcError::new("io", format!("read stdin: {e}"), exit::RUNTIME))?;
+        b
+    } else {
+        std::fs::read(path).map_err(|e| usage(format!("read {path}: {e}")))?
+    };
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// A plain comma list (`a,b`, handles, hosts): split on commas. Anything else (JSON, a regex
+/// like `a{1,5}`, a header line) is one item.
+fn is_word_list(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_.:/@%#~=-,".contains(c))
+}
+
 /// Types a CLI string by the parameter type.
 fn coerce(name: &str, ty: &str, raw: &str) -> Result<Value, RpcError> {
     let ty = ty.to_ascii_lowercase();
+    if let Some(path) = raw.strip_prefix("@b64:") {
+        if ty != "string" {
+            return Err(usage(format!("@b64: gives base64 text; {name} takes {ty}")));
+        }
+        return Ok(Value::String(read_b64(path)?));
+    }
     Ok(match ty.as_str() {
         "int" | "i64" | "integer" => Value::from(
             raw.parse::<i64>()
@@ -131,6 +184,19 @@ fn coerce(name: &str, ty: &str, raw: &str) -> Result<Value, RpcError> {
             "0" | "false" | "no" | "off" => Value::Bool(false),
             _ => return Err(usage(format!("--{name} wants true or false, got {raw:?}"))),
         },
+        // A remote kaged reads its own files: the path goes as written.
+        "path" if crate::client::remote().is_some() => Value::String(raw.to_owned()),
+        // A local file goes to a remote kaged as its contents.
+        "file_or_text" if crate::client::remote().is_some() => {
+            let p = std::path::Path::new(raw);
+            if p.is_file() {
+                Value::String(
+                    std::fs::read_to_string(p).map_err(|e| usage(format!("read {raw}: {e}")))?,
+                )
+            } else {
+                Value::String(raw.to_owned())
+            }
+        }
         // Paths are read by kaged, whose working directory is not ours: make them absolute.
         "path" => {
             let p = std::path::Path::new(raw);
@@ -163,10 +229,7 @@ fn coerce(name: &str, ty: &str, raw: &str) -> Result<Value, RpcError> {
                         .map(str::to_owned)
                         .collect::<Vec<_>>(),
                 )
-            } else if text.contains(": ") || text.contains([' ', ';']) {
-                // A header line or a cookie string is one item; repeat the flag for more.
-                Value::from(vec![text])
-            } else {
+            } else if is_word_list(&text) {
                 Value::from(
                     text.split(',')
                         .map(str::trim)
@@ -174,6 +237,10 @@ fn coerce(name: &str, ty: &str, raw: &str) -> Result<Value, RpcError> {
                         .map(str::to_owned)
                         .collect::<Vec<_>>(),
                 )
+            } else {
+                // A header line, cookie string, regex or JSON value is one item; repeat the
+                // flag for more.
+                Value::from(vec![text])
             }
         }
         _ => {
@@ -659,5 +726,61 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(v["headers"], serde_json::json!(["Cookie: a=b, c=d"]));
+        // JSON messages and regexes with commas stay one item.
+        let (_, v) = resolve(
+            &[
+                "http",
+                "ws",
+                "wss://a.test/",
+                "--messages",
+                r#"{"op":"sub","ids":[1,2]}"#,
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            v["messages"],
+            serde_json::json!([r#"{"op":"sub","ids":[1,2]}"#])
+        );
+        let (_, v) = resolve(&["job", "start", "intruder", "--grep", "a{1,5}"].map(str::to_owned))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["grep"], serde_json::json!(["a{1,5}"]));
+        let (_, v) = resolve(&w("job start authz --ids a,b")).unwrap().unwrap();
+        assert_eq!(v["ids"], serde_json::json!(["a", "b"]));
+    }
+
+    #[test]
+    fn b64_values_read_bytes() {
+        let dir = std::env::temp_dir().join(format!("kage-b64-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bytes.bin");
+        std::fs::write(&file, [0x00, 0xff]).unwrap();
+        let raw = format!("@b64:{}", file.display());
+        assert_eq!(coerce("data", "string", &raw).unwrap(), "AP8=");
+        let e = coerce("ids", "array", &raw).unwrap_err();
+        assert_eq!(e.exit, exit::USAGE);
+        assert_eq!(e.message, "@b64: gives base64 text; ids takes array");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aliases_resolve_and_show_in_group_help() {
+        let (d, _) = resolve(&w("ws replay wss://a.test/")).unwrap().unwrap();
+        assert_eq!(d.name, "http.ws");
+        let (d, _) = resolve(&w("ws connect wss://a.test/")).unwrap().unwrap();
+        assert_eq!(d.name, "ws.open");
+        let help = group_help("ws");
+        assert!(help.contains("Aliases:"), "{help}");
+        assert!(
+            help.contains(&format!("  {:<16} = kage http ws", "replay")),
+            "{help}"
+        );
+        assert!(
+            help.contains(&format!("  {:<16} = kage ws open", "connect")),
+            "{help}"
+        );
+        assert!(after_help().contains("ws"));
     }
 }

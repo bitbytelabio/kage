@@ -17,12 +17,13 @@ use gpui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use kage_query::url::contains_ci;
+
 use super::{
     events, field, fill,
     grid::{self, Grid, GridRow},
     preferences::Tool,
     shared::{self, Debounce, Handoff, ToolEvent},
-    traffic::contains_ci,
     widgets,
 };
 

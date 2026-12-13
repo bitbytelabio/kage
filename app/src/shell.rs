@@ -178,6 +178,7 @@ pub(super) enum TargetTab {
     SiteMap,
     Scope,
     Issues,
+    IssueDefs,
 }
 
 impl Desktop {
@@ -1299,11 +1300,16 @@ impl Desktop {
             )
     }
 
-    /// Target: Site map, Scope and Issues sub-tabs.
+    /// Target: Site map, Scope, Issues and Issue definitions sub-tabs.
     fn target(&self, window: &Window, cx: &Context<Self>) -> Div {
         let m = self.metrics;
-        const TABS: [TargetTab; 3] = [TargetTab::SiteMap, TargetTab::Scope, TargetTab::Issues];
-        let labels: Vec<SharedString> = ["Site map", "Scope", "Issues"]
+        const TABS: [TargetTab; 4] = [
+            TargetTab::SiteMap,
+            TargetTab::Scope,
+            TargetTab::Issues,
+            TargetTab::IssueDefs,
+        ];
+        let labels: Vec<SharedString> = ["Site map", "Scope", "Issues", "Issue definitions"]
             .map(SharedString::from)
             .into();
         let selected = TABS.iter().position(|&x| x == self.target_tab).unwrap_or(0);
@@ -1313,6 +1319,7 @@ impl Desktop {
             TargetTab::Issues => self
                 .issues_panel(IssuesPlace::Target, window, cx)
                 .into_any_element(),
+            TargetTab::IssueDefs => self.views.issue_defs.clone().into_any_element(),
         };
         v_flex()
             .size_full()

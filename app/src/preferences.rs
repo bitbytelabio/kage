@@ -112,12 +112,18 @@ pub(super) struct InterceptPrefs {
     pub url_regex: String,
     /// A Rhai flow filter; empty: none.
     pub filter: String,
+    /// WebSocket messages held while they follow these rules: `c2s` or `s2c`; empty: both.
+    pub ws_dir: String,
     /// Seconds until a held item is forwarded unchanged; `0` waits until released.
     pub timeout_secs: u64,
     /// The matchers of held responses; `None`: the request matchers above.
     pub response_rules: Option<InterceptRules>,
     /// The matchers of held WebSocket messages; `None`: the request matchers above.
     pub ws_rules: Option<InterceptRules>,
+    /// Forwarding an edit sets `Content-Length` to the body (off: the typed one is sent).
+    pub update_length: bool,
+    /// Forwarding an edited body compresses it with its original `Content-Encoding`.
+    pub reencode: bool,
 }
 
 /// One phase's Intercept matchers (the flat fields of [`InterceptPrefs`] are the requests').
@@ -130,6 +136,8 @@ pub(super) struct InterceptRules {
     pub methods: Vec<String>,
     pub url_regex: String,
     pub filter: String,
+    /// WebSocket messages: `c2s` or `s2c` only; empty: both.
+    pub ws_dir: String,
 }
 
 impl InterceptPrefs {
@@ -141,6 +149,7 @@ impl InterceptPrefs {
             methods: self.methods.clone(),
             url_regex: self.url_regex.clone(),
             filter: self.filter.clone(),
+            ws_dir: self.ws_dir.clone(),
         }
     }
 
@@ -151,6 +160,7 @@ impl InterceptPrefs {
         self.methods = r.methods;
         self.url_regex = r.url_regex;
         self.filter = r.filter;
+        self.ws_dir = r.ws_dir;
     }
 }
 
@@ -167,9 +177,12 @@ impl Default for InterceptPrefs {
             methods: Vec::new(),
             url_regex: String::new(),
             filter: String::new(),
+            ws_dir: String::new(),
             timeout_secs: 0,
             response_rules: None,
             ws_rules: None,
+            update_length: true,
+            reencode: true,
         }
     }
 }
@@ -462,6 +475,15 @@ mod tests {
         let text = toml::to_string_pretty(&p).expect("serializes");
         let back: Preferences = toml::from_str(&text).expect("parses back");
         assert_eq!(back.intercept, p.intercept);
+        assert!(
+            old.intercept.update_length && old.intercept.reencode,
+            "on by default"
+        );
+        p.intercept.update_length = false;
+        p.intercept.reencode = false;
+        let text = toml::to_string_pretty(&p).expect("serializes");
+        let back: Preferences = toml::from_str(&text).expect("parses back");
+        assert!(!back.intercept.update_length && !back.intercept.reencode);
         let mut q = p.intercept.clone();
         q.set_request_rules(InterceptRules {
             methods: vec!["POST".into()],

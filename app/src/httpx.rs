@@ -351,6 +351,27 @@ pub(super) fn wire_positions(
     Ok((wire, ranges))
 }
 
+/// `text` without its `§`s and the byte range of each marked value in it, in order (a
+/// WebSocket frame has no wire form). `§§` is an empty range, an insertion point.
+///
+/// Fails on an odd number of `§`.
+pub(super) fn plain_positions(text: &str) -> Result<(String, Vec<Range<usize>>), String> {
+    let mut clean = String::with_capacity(text.len());
+    let mut marked: Vec<Range<usize>> = Vec::new();
+    let mut parts = text.split(MARK);
+    clean.push_str(parts.next().unwrap_or_default());
+    while let Some(value) = parts.next() {
+        let Some(after) = parts.next() else {
+            return Err("Unbalanced § markers".into());
+        };
+        let start = clean.len();
+        clean.push_str(value);
+        marked.push(start..clean.len());
+        clean.push_str(after);
+    }
+    Ok((clean, marked))
+}
+
 /// Marks every non-empty value of `k=v` pairs separated by `sep`.
 fn mark_pairs(pairs: &str, sep: char) -> String {
     pairs
@@ -365,7 +386,7 @@ fn mark_pairs(pairs: &str, sep: char) -> String {
 
 /// Marks the string (inside the quotes) and number values of a JSON text, not its keys; the
 /// text is scanned as written, so malformed JSON is marked as far as it goes.
-fn mark_json(body: &str) -> String {
+pub(super) fn mark_json(body: &str) -> String {
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len() + 16);
     let mut copied = 0;
@@ -566,6 +587,22 @@ mod tests {
         assert_eq!(wire, to_wire_with(&clear_markers(text), update_length));
         let values = ranges.into_iter().map(|r| wire[r].to_owned()).collect();
         (wire, values)
+    }
+
+    #[test]
+    fn plain_positions_strip_markers() {
+        let (text, ranges) = plain_positions(r#"{"q":"§ab§","n":§1§,"e":"§§"}"#).unwrap();
+        assert_eq!(text, r#"{"q":"ab","n":1,"e":""}"#);
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(&text[ranges[0].clone()], "ab");
+        assert_eq!(&text[ranges[1].clone()], "1");
+        assert!(ranges[2].is_empty());
+        assert_eq!(&text[ranges[2].end..], r#""}"#);
+        assert_eq!(plain_positions("a§b").unwrap_err(), "Unbalanced § markers");
+        assert_eq!(
+            plain_positions("plain").unwrap(),
+            ("plain".to_owned(), Vec::new())
+        );
     }
 
     #[test]

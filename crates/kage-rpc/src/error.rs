@@ -102,6 +102,11 @@ impl RpcError {
                     .unwrap_or(exit::RUNTIME),
             };
         }
+        if st.code() == Code::Unauthenticated {
+            return Self::new("unauthenticated", st.message(), exit::DAEMON).with_hint(
+                "pass the daemon's token: --token-file <data>/_kaged/control.token or KAGE_REMOTE_TOKEN",
+            );
+        }
         let (code, exit_code) = match st.code() {
             Code::InvalidArgument => ("usage", exit::USAGE),
             Code::NotFound => ("not_found", exit::NOT_FOUND),

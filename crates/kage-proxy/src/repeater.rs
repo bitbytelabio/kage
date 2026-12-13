@@ -1008,10 +1008,10 @@ const DIRECT_TIMEOUT: Duration = Duration::from_secs(60);
 const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(feature = "browser-fingerprint")]
-type StoredClientFp = kage_engine::ClientFingerprint;
+pub(crate) type StoredClientFp = kage_engine::ClientFingerprint;
 /// Without the `browser-fingerprint` feature no fingerprint is ever loaded.
 #[cfg(not(feature = "browser-fingerprint"))]
-type StoredClientFp = std::convert::Infallible;
+pub(crate) type StoredClientFp = std::convert::Infallible;
 
 /// The client fingerprint of a recorded exchange, for display.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -1170,7 +1170,7 @@ impl Traffic {
     /// The client fingerprint recorded with exchange `id`, read on the blocking pool; `None`
     /// when there is none or the read failed (logged).
     #[cfg(feature = "browser-fingerprint")]
-    async fn load_fingerprint(self: &Arc<Self>, id: &str) -> Option<StoredClientFp> {
+    pub(crate) async fn load_fingerprint(self: &Arc<Self>, id: &str) -> Option<StoredClientFp> {
         if id.is_empty() {
             return None;
         }
@@ -1191,7 +1191,7 @@ impl Traffic {
 
     #[cfg(not(feature = "browser-fingerprint"))]
     #[allow(clippy::unused_async)]
-    async fn load_fingerprint(self: &Arc<Self>, _id: &str) -> Option<StoredClientFp> {
+    pub(crate) async fn load_fingerprint(self: &Arc<Self>, _id: &str) -> Option<StoredClientFp> {
         None
     }
 
@@ -1709,13 +1709,13 @@ fn normalize_multiplexed_fields(fields: &mut Vec<(Vec<u8>, Vec<u8>)>) {
 
 /// The fingerprint of browser profile `id`.
 #[cfg(feature = "browser-fingerprint")]
-fn profile_fp(id: &str) -> Result<StoredClientFp, ReplayError> {
+pub(crate) fn profile_fp(id: &str) -> Result<StoredClientFp, ReplayError> {
     kage_engine::profile_fingerprint(id)
         .ok_or_else(|| InvalidReplay::UnknownProfile { id: id.to_owned() }.into())
 }
 
 #[cfg(not(feature = "browser-fingerprint"))]
-fn profile_fp(_id: &str) -> Result<StoredClientFp, ReplayError> {
+pub(crate) fn profile_fp(_id: &str) -> Result<StoredClientFp, ReplayError> {
     Err(InvalidReplay::ProfileNeedsFingerprint.into())
 }
 
@@ -1879,6 +1879,30 @@ async fn fp_tls(
     kage_engine::connect_fingerprinted_tls(io, fp, host, policy)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// [`fp_tls`] offering only `http/1.1` (a WebSocket upgrade).
+#[cfg(feature = "browser-fingerprint")]
+pub(crate) async fn fp_tls_h1(
+    io: kage_engine::BoxUpstreamIo,
+    fp: &StoredClientFp,
+    host: &str,
+    policy: &kage_engine::UpstreamTlsPolicy,
+) -> Result<(kage_engine::BoxUpstreamIo, Option<Vec<u8>>), String> {
+    kage_engine::connect_fingerprinted_tls_h1(io, fp, host, policy)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "browser-fingerprint"))]
+#[allow(clippy::unused_async)]
+pub(crate) async fn fp_tls_h1(
+    _io: kage_engine::BoxUpstreamIo,
+    fp: &StoredClientFp,
+    _host: &str,
+    _policy: &kage_engine::UpstreamTlsPolicy,
+) -> Result<(kage_engine::BoxUpstreamIo, Option<Vec<u8>>), String> {
+    match *fp {}
 }
 
 #[cfg(not(feature = "browser-fingerprint"))]

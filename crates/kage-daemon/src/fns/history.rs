@@ -50,6 +50,41 @@ pub(crate) fn row(m: &ExchangeMeta) -> Value {
     if !m.parent_id.is_empty() {
         o.insert("parent".into(), json!(m.parent_id));
     }
+    if m.rewritten {
+        o.insert("rw".into(), json!(true));
+    }
+    Value::Object(o)
+}
+
+/// The agent row of a just-recorded exchange, as [`row`] lists it (plus its intercept
+/// annotation).
+pub(crate) fn event_row(ev: &kage_proxy::ExchangeEvent) -> Value {
+    let mut o = Map::new();
+    o.insert("id".into(), json!(ev.id));
+    o.insert("t".into(), json!(ev.ts));
+    o.insert("m".into(), json!(ev.method));
+    o.insert("url".into(), json!(ev.url));
+    o.insert("s".into(), json!(ev.status));
+    if !ev.content_type.is_empty() {
+        o.insert("ct".into(), json!(ev.content_type));
+    }
+    o.insert("len".into(), json!(ev.resp_len));
+    o.insert("o".into(), json!(ev.origin));
+    if !ev.tag.is_empty() {
+        o.insert("tag".into(), json!(ev.tag));
+    }
+    if !ev.parent_id.is_empty() {
+        o.insert("parent".into(), json!(ev.parent_id));
+    }
+    if ev.rewritten {
+        o.insert("rw".into(), json!(true));
+    }
+    if !ev.hl.is_empty() {
+        o.insert("hl".into(), json!(ev.hl));
+    }
+    if !ev.note.is_empty() {
+        o.insert("note".into(), json!(ev.note));
+    }
     Value::Object(o)
 }
 
@@ -66,21 +101,51 @@ pub(crate) fn ex_id(a: &Args<'_>, key: &str) -> Result<Handle, CallError> {
 }
 
 /// The highlight colours `history.annotate` takes (the desktop's row tints).
-const HIGHLIGHTS: &[&str] = &[
+pub(super) const HIGHLIGHTS: &[&str] = &[
     "red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink", "gray",
 ];
 /// Exchanges one `history.annotate` call marks.
 const ANNOTATE_IDS: usize = 10_000;
 /// Characters in an exchange note.
-const NOTE_CHARS: usize = 4096;
+pub(super) const NOTE_CHARS: usize = 4096;
 
 /// A checked `history.annotate` call: distinct exchange ids and the fields to write (`""`
 /// clears one, `None` leaves it as it is).
 #[derive(Debug, PartialEq, Eq)]
-struct Annotate {
-    ids: Vec<String>,
-    hl: Option<String>,
-    note: Option<String>,
+pub(crate) struct Annotate {
+    pub(crate) ids: Vec<String>,
+    pub(crate) hl: Option<String>,
+    pub(crate) note: Option<String>,
+}
+
+/// The `hl` and `note` options of an annotate call, checked: `None` leaves a field as it is,
+/// `""` clears it; at least one is required.
+pub(super) fn annotation_fields(
+    a: &Args<'_>,
+) -> Result<(Option<String>, Option<String>), CallError> {
+    // `str` reads an empty string as absent: an empty value clears the field.
+    let hl = a.get("hl").map(|_| a.str_or("hl", ""));
+    if let Some(h) = &hl
+        && !h.is_empty()
+        && !HIGHLIGHTS.contains(&h.as_str())
+    {
+        return Err(CallError::usage(format!(
+            "hl must be one of {} or \"\", got {h:?}",
+            HIGHLIGHTS.join(", ")
+        )));
+    }
+    let note = a.get("note").map(|_| a.str_or("note", ""));
+    if let Some(n) = &note
+        && n.chars().count() > NOTE_CHARS
+    {
+        return Err(CallError::usage(format!(
+            "note is longer than {NOTE_CHARS} characters"
+        )));
+    }
+    if hl.is_none() && note.is_none() {
+        return Err(CallError::usage("pass hl or note"));
+    }
+    Ok((hl, note))
 }
 
 impl Annotate {
@@ -102,34 +167,13 @@ impl Annotate {
                 ids.push(id);
             }
         }
-        // `str` reads an empty string as absent: an empty value clears the field.
-        let hl = a.get("hl").map(|_| a.str_or("hl", ""));
-        if let Some(h) = &hl
-            && !h.is_empty()
-            && !HIGHLIGHTS.contains(&h.as_str())
-        {
-            return Err(CallError::usage(format!(
-                "hl must be one of {} or \"\", got {h:?}",
-                HIGHLIGHTS.join(", ")
-            )));
-        }
-        let note = a.get("note").map(|_| a.str_or("note", ""));
-        if let Some(n) = &note
-            && n.chars().count() > NOTE_CHARS
-        {
-            return Err(CallError::usage(format!(
-                "note is longer than {NOTE_CHARS} characters"
-            )));
-        }
-        if hl.is_none() && note.is_none() {
-            return Err(CallError::usage("pass hl or note"));
-        }
+        let (hl, note) = annotation_fields(a)?;
         Ok(Self { ids, hl, note })
     }
 
     /// Writes the given fields of every id; an id left with neither loses its row. Returns
     /// how many ids were written.
-    fn write(&self, c: &Connection, ts: i64) -> Result<usize, CallError> {
+    pub(crate) fn write(&self, c: &Connection, ts: i64) -> Result<usize, CallError> {
         let tx = c.unchecked_transaction().map_err(db_err)?;
         {
             let mut up = tx
@@ -156,25 +200,33 @@ impl Annotate {
     }
 }
 
+/// The `(hl, note)` of each annotated id among `ids`, in one query.
+fn annotations_of(
+    c: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, (String, String)>, CallError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sql = format!(
+        "SELECT id,hl,note FROM annotations WHERE id IN ({})",
+        vec!["?"; ids.len()].join(",")
+    );
+    let mut stmt = c.prepare(&sql).map_err(db_err)?;
+    stmt.query_map(rusqlite::params_from_iter(ids), |r| {
+        Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+    })
+    .map_err(db_err)?
+    .collect::<Result<_, _>>()
+    .map_err(db_err)
+}
+
 /// Adds each agent row's `hl` and `note` (only when set) from the annotations table, in one
 /// query for the page.
 fn with_annotations(c: &Connection, rows: &mut [Value]) -> Result<(), CallError> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let mut found: HashMap<String, (String, String)> = {
+    let mut found = {
         let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
-        let sql = format!(
-            "SELECT id,hl,note FROM annotations WHERE id IN ({})",
-            vec!["?"; ids.len()].join(",")
-        );
-        let mut stmt = c.prepare(&sql).map_err(db_err)?;
-        stmt.query_map(rusqlite::params_from_iter(ids), |r| {
-            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
-        })
-        .map_err(db_err)?
-        .collect::<Result<_, _>>()
-        .map_err(db_err)?
+        annotations_of(c, &ids)?
     };
     if found.is_empty() {
         return Ok(());
@@ -183,14 +235,40 @@ fn with_annotations(c: &Connection, rows: &mut [Value]) -> Result<(), CallError>
         let Some((hl, note)) = r["id"].as_str().and_then(|id| found.remove(id)) else {
             continue;
         };
-        if !hl.is_empty() {
-            r["hl"] = json!(hl);
-        }
-        if !note.is_empty() {
-            r["note"] = json!(note);
-        }
+        annotate_row(r, &hl, &note);
     }
     Ok(())
+}
+
+/// Sets `hl` and `note` on an agent row when they are non-empty.
+fn annotate_row(r: &mut Value, hl: &str, note: &str) {
+    if !hl.is_empty() {
+        r["hl"] = json!(hl);
+    }
+    if !note.is_empty() {
+        r["note"] = json!(note);
+    }
+}
+
+/// Ids carrying highlight `hl` (a colour, or `any`) and, with `note_any`, a note; at most
+/// [`ANNOTATED_IDS`] + 1, so a caller can tell when there are too many to list.
+fn annotated_ids(
+    c: &Connection,
+    hl: Option<&str>,
+    note_any: bool,
+) -> Result<Vec<String>, CallError> {
+    let mut stmt = c
+        .prepare(
+            "SELECT id FROM annotations WHERE (?1 IS NULL OR (?1='any' AND hl<>'') OR hl=?1) \
+             AND (?2=0 OR note<>'') LIMIT ?3",
+        )
+        .map_err(db_err)?;
+    stmt.query_map(params![hl, note_any, ANNOTATED_IDS as i64 + 1], |r| {
+        r.get(0)
+    })
+    .map_err(db_err)?
+    .collect::<Result<_, _>>()
+    .map_err(db_err)
 }
 
 /// The most hosts one `history.rm` takes.
@@ -770,10 +848,351 @@ fn regex_page(
     Ok(json!({"items": items, "meta": {"scanned": scanned, "matched": found.len(), "next": next}}))
 }
 
+/// Rows one `history.ls --q` page examines at most when the query reads only metadata.
+const MAX_QUERY_SCAN: usize = 50_000;
+/// Rows one page examines at most when the query reads heads or bodies.
+const MAX_DEEP_SCAN: usize = 5_000;
+/// Annotated ids an `hl:`/`note:` query narrows its scan to; past this it scans every row.
+const ANNOTATED_IDS: usize = 10_000;
+
+/// An exchange row as the query language reads it.
+struct QRow<'a> {
+    m: &'a ExchangeMeta,
+    hl: &'a str,
+    note: &'a str,
+}
+
+impl kage_query::Exchange for QRow<'_> {
+    fn id(&self) -> &str {
+        &self.m.id
+    }
+    fn url(&self) -> &str {
+        &self.m.url
+    }
+    fn method(&self) -> &str {
+        &self.m.method
+    }
+    fn status(&self) -> i32 {
+        self.m.status
+    }
+    fn content_type(&self) -> &str {
+        &self.m.content_type
+    }
+    fn resp_len(&self) -> i64 {
+        i64::from(self.m.resp_len)
+    }
+    fn origin(&self) -> &str {
+        &self.m.origin
+    }
+    fn tag(&self) -> &str {
+        &self.m.tag
+    }
+    fn parent(&self) -> &str {
+        &self.m.parent_id
+    }
+    fn hl(&self) -> &str {
+        self.hl
+    }
+    fn note(&self) -> &str {
+        self.note
+    }
+    fn edited(&self) -> bool {
+        self.m.rewritten
+    }
+}
+
+/// Whether a header/body leaf matches exchange `m`: the URL, heads (credential headers
+/// redacted when `redact`) and decoded text bodies it names, vault values masked by `pairs`.
+/// Only the parts the leaf names are read.
+fn deep_hit(
+    traffic: &Traffic,
+    m: &ExchangeMeta,
+    d: &kage_query::Deep,
+    redact: bool,
+    pairs: Option<&[(String, String)]>,
+) -> bool {
+    use kage_query::Fields;
+    let f = d.fields;
+    if f.has(Fields::URL) && d.regex.is_match(&mask_cow(&m.url, pairs)) {
+        return true;
+    }
+    if (f.has(Fields::REQ_HEAD) || f.has(Fields::RESP_HEAD))
+        && let Ok(parts) = traffic.exchange_parts(&m.id)
+    {
+        for (field, head) in [
+            (Fields::REQ_HEAD, parts.req_head),
+            (Fields::RESP_HEAD, parts.resp_head),
+        ] {
+            if !f.has(field) {
+                continue;
+            }
+            let head = if redact {
+                kage_view::redact_head(&head)
+            } else {
+                head
+            };
+            if d.regex.is_match(&mask_cow(&head, pairs)) {
+                return true;
+            }
+        }
+    }
+    for (field, side) in [
+        (Fields::REQ_BODY, BodySide::Req),
+        (Fields::RESP_BODY, BodySide::Resp),
+    ] {
+        if !f.has(field) {
+            continue;
+        }
+        let Ok(body) = traffic.read_body(&m.id, side, true, 0, GREP_BODY) else {
+            continue;
+        };
+        if body.binary {
+            continue;
+        }
+        if d.regex
+            .is_match(&mask_cow(&String::from_utf8_lossy(&body.data), pairs))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The query of a `history.ls` call: `q` plus the `hl`/`note` shortcuts, `None` without any.
+/// `q` replaces the text, body and regex filters.
+fn query_text(a: &Args<'_>) -> Result<Option<String>, CallError> {
+    let q = a.get("q").map(|_| a.str_or("q", ""));
+    let (hl, note) = (a.str("hl"), a.str("note"));
+    let text = if hl.is_none() && note.is_none() {
+        q
+    } else {
+        let mut s = match q {
+            Some(t) if !t.trim().is_empty() => format!("({t})"),
+            _ => String::new(),
+        };
+        if let Some(h) = hl {
+            s.push_str(&format!(" hl:{h}"));
+        }
+        if let Some(n) = note {
+            if n.contains('"') {
+                return Err(CallError::usage("note may not contain a double quote"));
+            }
+            if n == "any" || n == "none" {
+                s.push_str(&format!(" note:{n}"));
+            } else {
+                s.push_str(&format!(" note:\"{n}\""));
+            }
+        }
+        Some(s)
+    };
+    if text.is_some()
+        && (a.get("regex").is_some() || a.str("text").is_some() || a.str("body").is_some())
+    {
+        return Err(CallError::usage(
+            "q replaces text, body and regex: put them in q (any:\"…\", body:\"…\", /regex/)",
+        ));
+    }
+    Ok(text)
+}
+
+/// `q_opts`: how bare words in `q` match.
+fn text_opts(a: &Args<'_>) -> Result<kage_query::TextOpts, CallError> {
+    match a.get("q_opts") {
+        None => Ok(kage_query::TextOpts::default()),
+        Some(v @ Value::Object(_)) => {
+            let o = Args::new(a.func, v);
+            Ok(kage_query::TextOpts {
+                regex: o.bool("regex")?,
+                case: o.bool("case")?,
+                negative: o.bool("negative")?,
+                deep: o.bool("deep")?,
+            })
+        }
+        Some(_) => Err(CallError::usage(
+            "q_opts must be a map {regex, case, negative, deep}",
+        )),
+    }
+}
+
+fn parse_query(a: &Args<'_>, text: &str) -> Result<kage_query::Query, CallError> {
+    kage_query::Query::parse(text, text_opts(a)?).map_err(CallError::usage)
+}
+
+/// One page of a query scan: matching agent rows (annotated), the cursor after the last row
+/// examined (`None` at the end of history) and the rows examined.
+struct QueryScan {
+    items: Vec<Value>,
+    next: Option<String>,
+    scanned: usize,
+}
+
+/// Rows of `base` that `query` matches, newest first, from `cursor`: stops after `limit`
+/// matches or [`MAX_QUERY_SCAN`] ([`MAX_DEEP_SCAN`] when it reads bodies) rows. `deep` answers
+/// header and body leaves.
+fn query_scan(
+    traffic: &Traffic,
+    state: &StateDb,
+    base: &PageQuery,
+    query: &kage_query::Query,
+    mut cursor: Option<String>,
+    limit: usize,
+    deep: &mut dyn FnMut(&ExchangeMeta, &kage_query::Deep) -> bool,
+) -> Result<QueryScan, CallError> {
+    let cap = if query.deep().is_empty() {
+        MAX_QUERY_SCAN
+    } else {
+        MAX_DEEP_SCAN
+    };
+    let empty = QueryScan {
+        items: Vec::new(),
+        next: None,
+        scanned: 0,
+    };
+    let hints = query.hints();
+    let mut base = base.clone();
+    if base.method.is_empty()
+        && let Some(m) = hints.method
+    {
+        base.method = m;
+    }
+    if base.status.is_empty()
+        && let Some(s) = hints.status
+    {
+        base.status = s;
+    }
+    if base.origin.is_empty()
+        && let Some(o) = hints.origin
+    {
+        base.origin = o;
+    }
+    base.ids = hints.ids;
+    if hints.hl.is_some() || hints.note_any {
+        let marked = annotated_ids(&state.conn(), hints.hl.as_deref(), hints.note_any)?;
+        if marked.is_empty() {
+            return Ok(empty);
+        }
+        if marked.len() <= ANNOTATED_IDS {
+            base.ids = if base.ids.is_empty() {
+                marked
+            } else {
+                let marked: HashSet<String> = marked.into_iter().collect();
+                base.ids
+                    .into_iter()
+                    .filter(|i| marked.contains(i))
+                    .collect()
+            };
+            if base.ids.is_empty() {
+                return Ok(empty);
+            }
+        }
+    }
+    let mut items = Vec::new();
+    let mut scanned = 0usize;
+    loop {
+        let (rows, next) = traffic
+            .list_rows(&base, cursor.as_deref(), 200)
+            .map_err(proxy_err)?;
+        let notes = {
+            let ids: Vec<&str> = rows.iter().map(|m| m.id.as_str()).collect();
+            annotations_of(&state.conn(), &ids)?
+        };
+        let n = rows.len();
+        for (i, m) in rows.iter().enumerate() {
+            scanned += 1;
+            let (hl, note) = notes
+                .get(&m.id)
+                .map_or(("", ""), |(h, n)| (h.as_str(), n.as_str()));
+            let x = QRow { m, hl, note };
+            if query.eval(&x, &mut |d| Some(deep(m, &query.deep()[d]))) == kage_query::Tri::Yes {
+                let mut r = row(m);
+                annotate_row(&mut r, hl, note);
+                items.push(r);
+            }
+            if items.len() >= limit || scanned >= cap {
+                let last = i + 1 == n && next.is_none();
+                return Ok(QueryScan {
+                    items,
+                    next: (!last).then(|| format!("{}:{}", m.ts, m.id)),
+                    scanned,
+                });
+            }
+        }
+        match next {
+            Some(n) => cursor = Some(n),
+            None => {
+                return Ok(QueryScan {
+                    items,
+                    next: None,
+                    scanned,
+                });
+            }
+        }
+    }
+}
+
+/// A `history.ls --q` page as `{items, meta: {scanned, matched, next}}`.
+fn query_page(
+    cx: &Cx,
+    a: &Args<'_>,
+    base: &PageQuery,
+    query: &kage_query::Query,
+    limit: usize,
+) -> Result<Value, CallError> {
+    let reveal = a.bool("reveal")?;
+    if reveal && !query.deep().is_empty() && !cx.exec {
+        super::vault::audit_reveal(cx, a.func);
+    }
+    let redact = !reveal && (!cx.exec || cx.s.reveal_never());
+    let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+    let traffic = &cx.d.traffic;
+    let scan = query_scan(
+        traffic,
+        &cx.d.state,
+        base,
+        query,
+        a.str("cursor"),
+        limit,
+        &mut |m, d| deep_hit(traffic, m, d, redact, pairs.as_deref()),
+    )?;
+    let matched = scan.items.len();
+    Ok(
+        json!({"items": scan.items, "meta": {"scanned": scan.scanned, "matched": matched, "next": scan.next}}),
+    )
+}
+
+/// Which of `ids` `query` matches (`Yes`), and how many were not found.
+fn query_ids(
+    traffic: &Traffic,
+    state: &StateDb,
+    ids: &[String],
+    query: &kage_query::Query,
+    deep: &mut dyn FnMut(&ExchangeMeta, &kage_query::Deep) -> bool,
+) -> Result<(Vec<String>, usize), CallError> {
+    let notes = {
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        annotations_of(&state.conn(), &refs)?
+    };
+    let (mut items, mut missing) = (Vec::new(), 0usize);
+    for id in ids {
+        let Ok(m) = traffic.meta(id) else {
+            missing += 1;
+            continue;
+        };
+        let (hl, note) = notes
+            .get(id)
+            .map_or(("", ""), |(h, n)| (h.as_str(), n.as_str()));
+        let x = QRow { m: &m, hl, note };
+        if query.eval(&x, &mut |d| Some(deep(&m, &query.deep()[d]))) == kage_query::Tri::Yes {
+            items.push(id.clone());
+        }
+    }
+    Ok((items, missing))
+}
+
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("history.ls", Effect::Reads)
-            .doc("List recorded exchanges, newest first, as compact rows (id, t, m, url, s, ct, len, o, tag; hl and note when annotated with history.annotate) plus meta {total, hidden, hidden_hosts, next, scope}. Out-of-scope traffic is hidden by default (the session's scope view); meta.hidden says how much. Pass meta.next as `cursor` for the next page: new traffic never shifts later pages.")
+            .doc("List recorded exchanges, newest first, as compact rows (id, t, m, url, s, ct, len, o, tag; hl and note when annotated with history.annotate) plus meta {total, hidden, hidden_hosts, next, scope}. Out-of-scope traffic is hidden by default (the session's scope view); meta.hidden says how much. Pass meta.next as `cursor` for the next page: new traffic never shifts later pages. With q (key:value terms host: method: status: ext: mime: class: tag: origin: path: url: query: len: id: parent: hl: note: params: edited:, header/body terms req: resp: body: header: reqbody: respbody: reqheader: respheader: any: taking text or /regex/, bare words, AND OR NOT - ( )) meta becomes {scanned, matched, next}.")
             .returns("Page")
             .example(r#"history.ls(#{host: "app.t.com", status: "2xx", since: "10m", limit: 20})"#)
             .opts(&[
@@ -793,7 +1212,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("cursor", "string", "meta.next of the previous page"),
                 ("scope", "string", "in (default view), out or all"),
                 ("exclude_probes", "bool", "hide intruder, authz, sequencer and scanner probes"),
-                ("reveal", "bool", "regex: search unredacted credential headers (audited)"),
+                ("reveal", "bool", "regex or q: search unredacted credential headers (audited)"),
+                ("q", "string", "query: host:a status:4xx resp:\"token\" hl:red … with AND OR NOT ( ) — see kage ref history.ls"),
+                ("q_opts", "map", "{regex, case, negative, deep}: how bare words in q match"),
+                ("hl", "string", "highlight: a color, any or none"),
+                ("note", "string", "note contains (any, none)"),
+                ("count", "bool", "false: skip totals (faster paging)"),
             ])
             .enum_values("in", SIDES)
             .enum_values("scope", SCOPES)
@@ -803,6 +1227,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("history.ls", &v);
                 let q = page_query(&cx, &a)?;
                 let limit = usize::try_from(a.i64_or("limit", 20)?.clamp(1, 500)).unwrap_or(20);
+                if let Some(text) = query_text(&a)? {
+                    let query = parse_query(&a, &text)?;
+                    return query_page(&cx, &a, &q, &query, limit);
+                }
                 if let Some(re) = regex_opt(&a)? {
                     return regex_page(&cx, &a, &q, &re, limit);
                 }
@@ -819,6 +1247,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 }
                 if a.bool("reveal")? && (!q.body.is_empty() || !q.query.is_empty()) && !cx.exec {
                     super::vault::audit_reveal(&cx, "history.ls");
+                }
+                if a.get("count").is_some() && !a.bool("count")? {
+                    let (rows, next) = cx
+                        .d
+                        .traffic
+                        .list_rows(&q, a.str("cursor").as_deref(), limit)
+                        .map_err(proxy_err)?;
+                    let mut items: Vec<Value> = rows.iter().map(row).collect();
+                    with_annotations(&cx.d.state.conn(), &mut items)?;
+                    return Ok(json!({"items": items, "meta": {"next": next}}));
                 }
                 let page = cx
                     .d
@@ -1256,6 +1694,49 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 }
                 with_annotations(&cx.d.state.conn(), &mut items)?;
                 Ok(json!({"items": items, "meta": meta_json(&page)}))
+            })
+        },
+    );
+
+    r.register(
+        FnDesc::new("history.query", Effect::Reads)
+            .doc("Which of these exchanges match query q (the desktop's server-side check for header/body terms). q is the history.ls query language; credential headers are redacted and vault values masked first unless reveal. Returns {items: [matched ids], meta: {checked, missing}}.")
+            .example(r#"history.query(["1765000000-12"], "resp:\"token\" OR status:500")"#)
+            .arg("ids", "array", "exchange ids or handles (at most 500)")
+            .arg("q", "string", "query, as history.ls q")
+            .opts(&[
+                ("q_opts", "map", "{regex, case, negative, deep}: how bare words in q match"),
+                ("reveal", "bool", "match unredacted credential headers (audited)"),
+            ])
+            .escalates("reveal", Effect::Mutates)
+            .returns("map"),
+        |cx: Cx, v| {
+            blocking(cx, move |cx| {
+                let a = Args::new("history.query", &v);
+                let query = parse_query(&a, &a.str_or("q", ""))?;
+                let raw = a.strings("ids");
+                if raw.len() > MATCH_IDS {
+                    return Err(CallError::usage(format!("at most {MATCH_IDS} ids per call")));
+                }
+                let ids = raw
+                    .iter()
+                    .map(|r| {
+                        Handle::id_of(r, Kind::Exchange)
+                            .map(|h| h.id)
+                            .map_err(|e| CallError::usage(e.to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let reveal = a.bool("reveal")?;
+                if reveal && !query.deep().is_empty() && !cx.exec {
+                    super::vault::audit_reveal(&cx, "history.query");
+                }
+                let redact = !reveal && (!cx.exec || cx.s.reveal_never());
+                let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+                let traffic = &cx.d.traffic;
+                let (items, missing) = query_ids(traffic, &cx.d.state, &ids, &query, &mut |m, d| {
+                    deep_hit(traffic, m, d, redact, pairs.as_deref())
+                })?;
+                Ok(json!({"items": items, "meta": {"checked": ids.len() - missing, "missing": missing}}))
             })
         },
     );
@@ -1750,6 +2231,200 @@ mod tests {
             "annotations go with all"
         );
         tr.close().expect("close");
+    }
+
+    fn args_of(v: &Value) -> Args<'_> {
+        Args::new("history.ls", v)
+    }
+
+    #[test]
+    fn q_conflicts_with_text() {
+        for v in [
+            json!({"q": "host:a", "text": "x"}),
+            json!({"q": "", "body": "x"}),
+            json!({"hl": "red", "regex": "a"}),
+        ] {
+            assert!(
+                usage_of(query_text(&args_of(&v))).starts_with("q replaces text, body and regex"),
+                "{v}"
+            );
+        }
+        assert_eq!(
+            query_text(&args_of(
+                &json!({"q": "a OR b", "hl": "red", "note": "any"})
+            ))
+            .expect("valid"),
+            Some("(a OR b) hl:red note:any".to_owned())
+        );
+        assert_eq!(
+            query_text(&args_of(&json!({"note": "to do"}))).expect("valid"),
+            Some(" note:\"to do\"".to_owned())
+        );
+        assert_eq!(
+            query_text(&args_of(&json!({"q": ""}))).expect("valid"),
+            Some(String::new())
+        );
+        assert_eq!(
+            query_text(&args_of(&json!({"text": "x"}))).expect("valid"),
+            None
+        );
+        assert!(usage_of(query_text(&args_of(&json!({"note": "a\"b"})))).contains("double quote"));
+        assert!(usage_of(text_opts(&args_of(&json!({"q_opts": "x"})))).contains("q_opts"));
+        let o =
+            text_opts(&args_of(&json!({"q_opts": {"regex": true, "deep": "yes"}}))).expect("opts");
+        assert!(o.regex && o.deep && !o.case && !o.negative);
+    }
+
+    /// Three exchanges: a GET with a needle in its response, a POST and a 404.
+    fn query_fixture(name: &str) -> (Arc<Traffic>, StateDb, [String; 3]) {
+        let dir = tmp(name);
+        let tr = Traffic::open(dir.join("traffic"), TrafficOptions::new("")).expect("open traffic");
+        let rec = |method: &str, url: &str, status: i32, body: &[u8]| {
+            tr.record_raw(RawExchange {
+                method: method.into(),
+                url: url.into(),
+                status,
+                response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                response_body: body.to_vec(),
+                ..RawExchange::default()
+            })
+            .expect("record")
+        };
+        let a = rec("GET", "https://a.test/1", 200, b"the needle is here");
+        let b = rec("POST", "https://b.test/2", 200, b"nothing");
+        let c = rec("GET", "https://c.test/3", 404, b"missing");
+        let s = StateDb::open(&dir.join("state.sqlite")).expect("open state");
+        (tr, s, [a, b, c])
+    }
+
+    fn scan_ids(tr: &Traffic, s: &StateDb, q: &str) -> Vec<String> {
+        let query = kage_query::Query::parse(q, kage_query::TextOpts::default()).expect("query");
+        let scan = query_scan(
+            tr,
+            s,
+            &PageQuery::default(),
+            &query,
+            None,
+            50,
+            &mut |m, d| deep_hit(tr, m, d, true, None),
+        )
+        .expect("scan");
+        assert!(scan.next.is_none(), "the scan reaches the end");
+        let mut ids: Vec<String> = scan
+            .items
+            .iter()
+            .map(|r| r["id"].as_str().expect("id").to_owned())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn query_page_filters_metadata_annotations_and_bodies() {
+        let (tr, s, [a, b, c]) = query_fixture("query-page");
+        annotate(json!({"ids": [a.clone()], "hl": "red", "note": "look"}))
+            .expect("valid call")
+            .write(&s.conn(), 1)
+            .expect("annotate");
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        assert_eq!(scan_ids(&tr, &s, "hl:red"), std::slice::from_ref(&a));
+        assert_eq!(scan_ids(&tr, &s, "note:any"), std::slice::from_ref(&a));
+        assert_eq!(
+            scan_ids(&tr, &s, "hl:none"),
+            sorted(vec![b.clone(), c.clone()])
+        );
+        assert_eq!(scan_ids(&tr, &s, "resp:needle"), std::slice::from_ref(&a));
+        assert_eq!(
+            scan_ids(&tr, &s, "-resp:needle method:GET"),
+            std::slice::from_ref(&c)
+        );
+        assert_eq!(
+            scan_ids(&tr, &s, "method:POST OR status:404"),
+            sorted(vec![b.clone(), c.clone()])
+        );
+        assert_eq!(scan_ids(&tr, &s, ""), sorted(vec![a.clone(), b, c]));
+        let query = kage_query::Query::parse("", kage_query::TextOpts::default()).expect("query");
+        let page = query_scan(
+            &tr,
+            &s,
+            &PageQuery::default(),
+            &query,
+            None,
+            1,
+            &mut |_, _| false,
+        )
+        .expect("scan");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0]["hl"],
+            Value::Null,
+            "the newest row is not annotated"
+        );
+        assert!(page.next.is_some(), "a full page leaves a cursor");
+        assert_eq!(scan_ids(&tr, &s, &format!("id:{a}")), [a]);
+        tr.close().expect("close");
+    }
+
+    #[test]
+    fn history_query_returns_matching_ids() {
+        let (tr, s, [a, b, c]) = query_fixture("query-ids");
+        let query =
+            kage_query::Query::parse("resp:needle OR status:404", kage_query::TextOpts::default())
+                .expect("query");
+        let ids = [a.clone(), b, c.clone(), "1-404".to_owned()];
+        let (items, missing) = query_ids(&tr, &s, &ids, &query, &mut |m, d| {
+            deep_hit(&tr, m, d, true, None)
+        })
+        .expect("query");
+        assert_eq!(items, [a, c]);
+        assert_eq!(missing, 1);
+        tr.close().expect("close");
+    }
+
+    #[test]
+    fn event_rows_match_listed_rows() {
+        let m = ExchangeMeta {
+            id: "1-1".into(),
+            ts: 5,
+            host: "a.test".into(),
+            method: "POST".into(),
+            url: "https://a.test/x".into(),
+            status: 201,
+            content_type: "text/plain".into(),
+            resp_len: 7,
+            rewritten: true,
+            origin: "proxy".into(),
+            tag: "t".into(),
+            parent_id: "0-1".into(),
+            ..ExchangeMeta::default()
+        };
+        let ev = kage_proxy::ExchangeEvent {
+            id: m.id.clone(),
+            ts: m.ts,
+            host: m.host.clone(),
+            method: m.method.clone(),
+            url: m.url.clone(),
+            status: m.status,
+            content_type: m.content_type.clone(),
+            resp_len: 7,
+            rewritten: true,
+            origin: m.origin.clone(),
+            tag: m.tag.clone(),
+            parent_id: m.parent_id.clone(),
+            ..kage_proxy::ExchangeEvent::default()
+        };
+        assert_eq!(event_row(&ev), row(&m));
+        let marked = kage_proxy::ExchangeEvent {
+            hl: "red".into(),
+            note: "n".into(),
+            ..ev
+        };
+        let mut want = row(&m);
+        annotate_row(&mut want, "red", "n");
+        assert_eq!(event_row(&marked), want);
     }
 
     #[test]

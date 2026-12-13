@@ -616,6 +616,79 @@ fn control_port_needs_the_token() {
 }
 
 #[test]
+fn remote_flag_uses_the_control_port() {
+    let p = Project::new("remote");
+    let mut child = Command::new(kaged())
+        .args([
+            "--data",
+            p.data.to_str().unwrap(),
+            "--control-tcp",
+            "127.0.0.1:0",
+        ])
+        .env("XDG_RUNTIME_DIR", p.root.join("run"))
+        .env("XDG_STATE_HOME", p.root.join("state"))
+        .env("KAGE_CONFIG_DIR", p.root.join("config"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let addr = loop {
+        let mut l = String::new();
+        assert!(err.read_line(&mut l).unwrap() > 0, "kaged exited");
+        if let Some(rest) = l.strip_prefix("KAGED-CONTROL addr=") {
+            break rest.split_whitespace().next().unwrap().to_owned();
+        }
+    };
+    let token_file = p.data.join("_kaged/control.token");
+    let token_file = token_file.to_str().unwrap();
+    // A data dir of its own that --remote never touches.
+    let elsewhere = p.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let remote = |args: &[&str], token: &str| {
+        p.cmd("remote", Some(&elsewhere))
+            .args(["--remote", &addr, "--token-file", token, "--data"])
+            .arg(&elsewhere)
+            .args(args)
+            .output()
+            .expect("run kage")
+    };
+    let out = remote(&["daemon", "status", "--json"], token_file);
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status: Value = serde_json::from_slice(&out.stdout).expect("status JSON");
+    assert!(status["pid"].as_u64().is_some(), "{status}");
+    let out = remote(&["call", "history.ls", "{}"], token_file);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_dir(&elsewhere).unwrap().count(),
+        0,
+        "--remote created files in the local data dir"
+    );
+    let wrong = p.root.join("wrong.token");
+    std::fs::write(&wrong, "0".repeat(64)).unwrap();
+    let out = remote(&["daemon", "status"], wrong.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(4));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("unauthenticated"), "{text}");
+    let out = remote(&["proxy"], token_file);
+    assert_eq!(out.status.code(), Some(2));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
 fn captcha_and_fumi_mail_against_fakes() {
     let p = Project::new("assist");
     let address = Arc::new(Mutex::new(String::new()));

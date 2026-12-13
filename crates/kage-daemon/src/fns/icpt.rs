@@ -36,6 +36,9 @@ pub(crate) struct PhaseRules {
     pub url_regex: Option<Regex>,
     /// A Rhai flow filter (see `kage_hook::Filter`).
     pub filter: Option<Filter>,
+    /// WebSocket messages: only those the client sent (`true`) or the server sent; `None`:
+    /// both.
+    pub ws_from_client: Option<bool>,
 }
 
 impl PhaseRules {
@@ -95,6 +98,12 @@ impl Owner {
             || !r.host_ok(&kage_engine::uri_hostname(&req.url).to_ascii_lowercase())
             || (!r.methods.is_empty() && !r.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
             || r.url_regex.as_ref().is_some_and(|re| !re.is_match(url))
+        {
+            return false;
+        }
+        if ctx.phase == InterceptPhase::Ws
+            && let (Some(want), Some(w)) = (r.ws_from_client, ctx.ws)
+            && w.from_client != want
         {
             return false;
         }
@@ -261,7 +270,7 @@ fn human_size(n: usize) -> String {
     }
 }
 
-fn item_row(i: &InterceptItem) -> Value {
+fn item_row(i: &InterceptItem, note: &kage_proxy::Annotation) -> Value {
     let mut v = json!({
         "id": i.id,
         "h": Handle::new(Kind::Intercept, i.id.to_string()).to_string(),
@@ -278,7 +287,33 @@ fn item_row(i: &InterceptItem) -> Value {
         v["dir"] = json!(i.direction);
         v["binary"] = json!(i.binary);
     }
+    if !i.encoding.is_empty() {
+        v["encoding"] = json!(i.encoding);
+    }
+    annotate_json(&mut v, note);
     v
+}
+
+/// Adds `hl` and `note` when set.
+fn annotate_json(v: &mut Value, note: &kage_proxy::Annotation) {
+    if !note.hl.is_empty() {
+        v["hl"] = json!(note.hl);
+    }
+    if !note.note.is_empty() {
+        v["note"] = json!(note.note);
+    }
+}
+
+/// `icpt.annotate`'s error for a failed [`kage_proxy::Intercept::annotate`].
+fn annotate_error(e: kage_proxy::AnnotateError, id: u64) -> CallError {
+    match e {
+        kage_proxy::AnnotateError::NotHeld => CallError::not_found(format!(
+            "no held item {id} (forwarded, dropped or timed out)"
+        )),
+        kage_proxy::AnnotateError::WebSocket => CallError::usage(
+            "a held WebSocket message has no exchange of its own: annotate its connection (history.annotate)",
+        ),
+    }
 }
 
 fn find(cx: &Cx, a: &Args<'_>) -> Result<std::sync::Arc<InterceptItem>, CallError> {
@@ -313,6 +348,12 @@ fn phase_rules(a: &Args<'_>) -> Result<PhaseRules, CallError> {
         .str("url_regex")
         .map(|r| Regex::new(&r).map_err(|e| CallError::usage(format!("url_regex: {e}"))))
         .transpose()?;
+    let ws_from_client = match a.str_or("ws_dir", "").as_str() {
+        "" => None,
+        "c2s" => Some(true),
+        "s2c" => Some(false),
+        _ => return Err(CallError::usage("ws_dir must be c2s or s2c")),
+    };
     let filter = a
         .str("filter")
         .map(|src| Filter::compile(&src).map_err(|e| CallError::usage(format!("filter: {e}")).with_hint("a Rhai expression over `f`, e.g. f.method == \"POST\" && f.path.starts_with(\"/api/\")")))
@@ -336,6 +377,7 @@ fn phase_rules(a: &Args<'_>) -> Result<PhaseRules, CallError> {
             .collect(),
         url_regex,
         filter,
+        ws_from_client,
     })
 }
 
@@ -367,13 +409,14 @@ fn rules_arg(v: &Value, key: &str) -> Result<Option<PhaseRules>, CallError> {
 }
 
 /// The keys of a `response_rules` / `ws_rules` object.
-const PHASE_RULE_KEYS: [&str; 6] = [
+const PHASE_RULE_KEYS: [&str; 7] = [
     "scope",
     "host",
     "skip_host",
     "methods",
     "url_regex",
     "filter",
+    "ws_dir",
 ];
 
 /// An owner from `icpt.on` arguments `v` (`a` over the same map).
@@ -422,6 +465,11 @@ fn rules_json(r: &PhaseRules) -> Value {
         "methods": r.methods,
         "url_regex": r.url_regex.as_ref().map(Regex::as_str),
         "filter": r.filter.as_ref().map(Filter::source),
+        "ws_dir": match r.ws_from_client {
+            Some(true) => "c2s",
+            Some(false) => "s2c",
+            None => "",
+        },
     })
 }
 
@@ -464,9 +512,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("filter", "string", "only flows this Rhai expression (or fn filter(f)) returns true for"),
                 ("timeout", "int", "seconds until forwarded unchanged (default 120; 0 = forever)"),
                 ("scope", "string", "in (default) or all"),
+                ("ws_dir", "string", "WebSocket messages: only c2s (to the server) or s2c (to the client); default both"),
                 ("response_rules", "map", "matchers for held responses (scope, host, skip_host, methods, url_regex, filter); absent: same as requests"),
-                ("ws_rules", "map", "matchers for held WebSocket messages (scope, host, skip_host, methods, url_regex, filter); absent: same as requests"),
-            ]),
+                ("ws_rules", "map", "matchers for held WebSocket messages (scope, host, skip_host, methods, url_regex, filter, ws_dir); absent: same as requests"),
+            ])
+            .enum_values("ws_dir", &["c2s", "s2c"]),
         |cx: Cx, v| async move {
             let a = Args::new("icpt.on", &v);
             let owner = owner_of(&cx, &a, &v)?;
@@ -497,13 +547,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("Held items (requests, responses and WebSocket messages), oldest first, plus this session's intercept settings.")
             .returns("map"),
         |cx: Cx, _v| async move {
-            let items: Vec<Value> =
-                cx.d.traffic
-                    .intercept()
-                    .items()
-                    .iter()
-                    .map(|i| item_row(i))
-                    .collect();
+            let ic = cx.d.traffic.intercept();
+            let items: Vec<Value> = ic.items().iter().map(|i| item_row(i, &ic.note(i.id))).collect();
             let mine = cx.d.icpt.lock().unwrap_or_else(|e| e.into_inner()).get(&cx.s.id).map(owner_json);
             Ok(json!({"items": items, "meta": {"total": items.len(), "settings": mine}}))
         },
@@ -590,6 +635,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 out["dir"] = json!(i.direction);
                 out["binary"] = json!(i.binary);
             }
+            if !i.encoding.is_empty() {
+                out["encoding"] = json!(i.encoding);
+            }
+            annotate_json(&mut out, &cx.d.traffic.intercept().note(i.id));
             Ok(out)
         },
     );
@@ -599,7 +648,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("Forwards a held item, optionally edited: method, url (requests), status (responses), headers (replaces all, [[name, value]]), body. A WebSocket message takes body (body_base64 for binary) only. Placeholders expand.")
             .arg("id", "string", "item id or handle")
             .returns("map")
-            .opts(&[("method", "string", ""), ("url", "string", ""), ("status", "int", ""), ("headers", "array", "[[name, value]] (replaces all)"), ("body", "string", ""), ("body_base64", "bool", "body is base64"), ("intercept_response", "bool", "a held request: also hold its response for this session, even when responses are not held")]),
+            .opts(&[("method", "string", ""), ("url", "string", ""), ("status", "int", ""), ("headers", "array", "[[name, value]] (replaces all)"), ("body", "string", ""), ("body_base64", "bool", "body is base64"), ("intercept_response", "bool", "a held request: also hold its response for this session, even when responses are not held"), ("keep_length", "bool", "keep the Content-Length you typed (else kaged sets it to the body)"), ("reencode", "bool", "compress an edited body with its original Content-Encoding (else it goes out decoded)")]),
         |cx: Cx, v| async move {
             let a = Args::new("icpt.fwd", &v);
             let i = find(&cx, &a)?;
@@ -624,6 +673,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             };
             if i.phase == InterceptPhase::Ws && ["method", "url", "status", "headers"].iter().any(|k| a.get(k).is_some()) {
                 return Err(CallError::usage("a WebSocket message takes a body edit only"));
+            }
+            let (keep_length, reencode) = (a.bool("keep_length")?, a.bool("reencode")?);
+            if i.phase == InterceptPhase::Ws && (keep_length || reencode) {
+                return Err(CallError::usage("keep_length and reencode apply to HTTP messages"));
             }
             let edited = ["method", "url", "status", "headers", "body"].iter().any(|k| a.get(k).is_some());
             let edit = if edited {
@@ -715,6 +768,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     headers,
                     body,
                     body_base64,
+                    keep_length,
+                    reencode,
                 })
             } else {
                 None
@@ -732,6 +787,31 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }
             .map_err(|e| CallError::usage(e.to_string()))?;
             Ok(json!({"forwarded": i.id, "edited": edited, "intercept_response": intercept_response}))
+        },
+    );
+    r.register(
+        FnDesc::new("icpt.annotate", Effect::Mutates)
+            .idempotent()
+            .doc("Highlights and/or notes a held request or response: the exchange is recorded with them (shown as hl and note by history.ls). Only the fields passed change; \"\" clears one. A held WebSocket message has no exchange of its own. Returns {id, hl, note}.")
+            .arg("id", "string", "item id or handle")
+            .returns("map")
+            .example("icpt.annotate(\"3\", #{hl: \"red\", note: \"token in body\"})")
+            .opts(&[
+                ("hl", "string", "red, orange, yellow, green, cyan, blue, purple, pink, gray, or \"\" to clear"),
+                ("note", "string", "up to 4096 characters, or \"\" to clear"),
+            ])
+            .enum_values("hl", super::history::HIGHLIGHTS),
+        |cx: Cx, v| async move {
+            let a = Args::new("icpt.annotate", &v);
+            let (hl, note) = super::history::annotation_fields(&a)?;
+            let i = find(&cx, &a)?;
+            let set = cx
+                .d
+                .traffic
+                .intercept()
+                .annotate(i.id, hl, note)
+                .map_err(|e| annotate_error(e, i.id))?;
+            Ok(json!({"id": i.id, "hl": set.hl, "note": set.note}))
         },
     );
     r.register(
@@ -909,6 +989,75 @@ mod tests {
         assert_eq!(j["response_rules"]["scope"], "in");
         assert_eq!(j["ws_rules"], Value::Null);
         assert_eq!(j["sources"], json!(["agent"]));
+    }
+
+    #[test]
+    fn annotate_needs_a_field_and_refuses_websocket_items() {
+        let fields =
+            |v: Value| super::super::history::annotation_fields(&Args::new("icpt.annotate", &v));
+        assert_eq!(
+            fields(json!({"id": "1"})).expect_err("no field").message,
+            "pass hl or note"
+        );
+        assert!(fields(json!({"hl": "magenta"})).is_err());
+        assert_eq!(
+            fields(json!({"hl": "", "note": "x"})).expect("valid"),
+            (Some(String::new()), Some("x".to_owned()))
+        );
+        let ws = annotate_error(kage_proxy::AnnotateError::WebSocket, 3);
+        assert_eq!(ws.code, "usage");
+        assert!(ws.message.contains("history.annotate"), "{}", ws.message);
+        assert_eq!(
+            annotate_error(kage_proxy::AnnotateError::NotHeld, 3).code,
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn ws_dir_holds_one_direction() {
+        let o = owner(&json!({"websocket": true, "ws_rules": {"ws_dir": "s2c"}})).expect("owner");
+        let flow = kage_engine::Flow::new(
+            std::sync::Arc::new(kage_engine::ConnContext::new(std::sync::Arc::new(
+                kage_engine::ClientConn::new(None),
+            ))),
+            kage_engine::FlowRequest::new(
+                "GET".into(),
+                "http://a.test/ws".parse().expect("uri"),
+                "HTTP/1.1".into(),
+                kage_engine::Headers::new(),
+                "a.test".into(),
+            ),
+        );
+        let frame = |from_client| kage_engine::WsFrame {
+            from_client,
+            binary: false,
+            content: b"x".to_vec(),
+        };
+        let held = |w: &kage_engine::WsFrame| {
+            o.matches(
+                &HoldCtx {
+                    tag: "agent",
+                    phase: InterceptPhase::Ws,
+                    flow: &flow,
+                    ws: Some(w),
+                },
+                "ws://a.test/ws",
+            )
+        };
+        assert!(held(&frame(false)), "to the client");
+        assert!(!held(&frame(true)), "to the server");
+        let both = owner(&json!({"websocket": true})).expect("owner");
+        assert!(both.rules_for(InterceptPhase::Ws).ws_from_client.is_none());
+        let err = owner(&json!({"ws_dir": "up"})).expect_err("bad direction");
+        assert_eq!(err.message, "ws_dir must be c2s or s2c");
+    }
+
+    #[test]
+    fn owner_json_echoes_ws_dir() {
+        let o = owner(&json!({"ws_dir": "c2s", "ws_rules": {"ws_dir": "s2c"}})).expect("owner");
+        let j = owner_json(&o);
+        assert_eq!(j["ws_dir"], "c2s");
+        assert_eq!(j["ws_rules"]["ws_dir"], "s2c");
     }
 
     #[test]

@@ -35,6 +35,7 @@ kage-session = { workspace = true }
 url = { workspace = true }
 kage-vault = { workspace = true, features = ["store"] }
 kage-diff = { workspace = true }
+kage-query = { workspace = true }
 rusqlite = { workspace = true, features = ["bundled"] }
 base64 = { workspace = true }
 kage-engine = { workspace = true }

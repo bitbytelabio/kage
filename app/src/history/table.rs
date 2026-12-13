@@ -4,15 +4,15 @@
 use std::{
     cell::Cell,
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     time::Duration,
 };
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable,
-        button::ButtonVariants,
+        ActiveTheme, Disableable, IconName, Sizable,
+        button::{Button, ButtonVariants},
         h_flex, h_resizable,
         input::{InputEvent, InputState},
         menu::{PopupMenu, PopupMenuItem},
@@ -24,9 +24,12 @@ use gpui::{
     *,
 };
 
+use kage_query::{TextOpts, Tri};
+
 use super::super::{
     actions::{SendToIntruder, SendToRepeater},
-    events, field, fill, grid,
+    events, field, fill,
+    grid::{self, Grid, GridRow},
     httpx::Snippet,
     live::{self, Page, Row},
     message::{MessageView, Part},
@@ -35,6 +38,7 @@ use super::super::{
     traffic::{self, Traffic},
     widgets,
 };
+use super::filter::Filter;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -75,6 +79,7 @@ pub(in crate::desktop) enum Col {
     Query,
     Params,
     Status,
+    Edited,
     Length,
     Mime,
     Ext,
@@ -102,6 +107,7 @@ impl Col {
             Col::Query => "Query",
             Col::Params => "Params",
             Col::Status => "Status code",
+            Col::Edited => "Edited",
             Col::Length => "Length",
             Col::Mime => "MIME type",
             Col::Ext => "Extension",
@@ -122,6 +128,7 @@ impl Col {
             Col::Query => 180.,
             Col::Params => 60.,
             Col::Status => 90.,
+            Col::Edited => 52.,
             Col::Length => 80.,
             Col::Mime => 140.,
             Col::Ext => 80.,
@@ -135,21 +142,22 @@ impl Col {
     pub(in crate::desktop) fn text(self, row: &Row) -> String {
         match self {
             Col::N => row.n.to_string(),
-            Col::Host => traffic::host_of(&row.url).to_owned(),
+            Col::Host => kage_query::url::host_of(&row.url).to_owned(),
             Col::Method => row.m.clone(),
             Col::Url => {
-                let (path, query) = traffic::path_query(&row.url);
+                let (path, query) = kage_query::url::path_query(&row.url);
                 if query.is_empty() {
                     path.to_owned()
                 } else {
                     format!("{path}?{query}")
                 }
             }
-            Col::Path => traffic::path_query(&row.url).0.to_owned(),
-            Col::Query => traffic::path_query(&row.url).1.to_owned(),
+            Col::Path => kage_query::url::path_query(&row.url).0.to_owned(),
+            Col::Query => kage_query::url::path_query(&row.url).1.to_owned(),
             Col::Params => if traffic::has_params(row) { "✓" } else { "" }.to_owned(),
             Col::Status if row.s == 0 => String::new(),
             Col::Status => row.s.to_string(),
+            Col::Edited => if row.rw { "✎" } else { "" }.to_owned(),
             Col::Length => row.len.to_string(),
             Col::Mime => row
                 .ct
@@ -158,7 +166,9 @@ impl Col {
                 .unwrap_or_default()
                 .trim()
                 .to_owned(),
-            Col::Ext => traffic::extension(traffic::path_query(&row.url).0).to_owned(),
+            Col::Ext => {
+                kage_query::url::extension(kage_query::url::path_query(&row.url).0).to_owned()
+            }
             Col::Time => events::local_time(row.t, "%H:%M:%S %-d %b %Y"),
             Col::Tool => traffic::tool_name(&row.o),
             Col::Tag => row.tag.clone(),
@@ -174,6 +184,7 @@ impl Col {
             Col::Length => Key::Int(row.len),
             Col::Time => Key::Int(row.t),
             Col::Params => Key::Int(traffic::has_params(row).into()),
+            Col::Edited => Key::Int(row.rw.into()),
             _ => Key::Text(self.text(row)),
         }
     }
@@ -225,10 +236,38 @@ fn merge_rows<'a>(
     if new.is_empty() {
         return;
     }
+    new.sort_unstable();
+    new.dedup();
     let Some((col, desc)) = by else {
-        // Newest first, and every new row is newer.
-        new.sort_unstable_by(|a, b| b.cmp(a));
-        rows.splice(0..0, new);
+        // Newest first.
+        new.reverse();
+        if rows.first().is_none_or(|&top| new[new.len() - 1] > top) {
+            // Every new row is newer.
+            rows.splice(0..0, new);
+            return;
+        }
+        let mut out = Vec::with_capacity(rows.len() + new.len());
+        let (mut i, mut j) = (0, 0);
+        while i < rows.len() && j < new.len() {
+            match rows[i].cmp(&new[j]) {
+                Ordering::Greater => {
+                    out.push(rows[i]);
+                    i += 1;
+                }
+                Ordering::Less => {
+                    out.push(new[j]);
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    out.push(rows[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        out.extend_from_slice(&rows[i..]);
+        out.extend_from_slice(&new[j..]);
+        *rows = out;
         return;
     };
     let mut keyed: Vec<(Key, u64)> = new.iter().map(|&n| key_of(col, n, &get)).collect();
@@ -239,11 +278,52 @@ fn merge_rows<'a>(
         let at = done
             + rows[done..].partition_point(|&m| order(&key_of(col, m, &get), &key, desc).is_lt());
         out.extend_from_slice(&rows[done..at]);
-        out.push(key.1);
         done = at;
+        // Already shown.
+        if rows.get(at) != Some(&key.1) {
+            out.push(key.1);
+        }
     }
     out.extend_from_slice(&rows[done..]);
     *rows = out;
+}
+
+/// Where a table's rows live.
+pub(in crate::desktop) enum RowSource {
+    /// `Traffic`, by row number.
+    Traffic,
+    /// A server search's results: row `n` is result `n` (1-based), oldest last.
+    Server(Vec<Row>),
+}
+
+/// The rows a table reads.
+#[derive(Clone, Copy)]
+enum Src<'a> {
+    Traffic(&'a Traffic),
+    Server(&'a [Row]),
+}
+
+impl<'a> Src<'a> {
+    fn of(source: &'a RowSource, traffic: &'a Entity<Traffic>, cx: &'a App) -> Self {
+        match source {
+            RowSource::Traffic => Src::Traffic(traffic.read(cx)),
+            RowSource::Server(rows) => Src::Server(rows),
+        }
+    }
+
+    fn get(self, n: u64) -> Option<&'a Row> {
+        match self {
+            Src::Traffic(t) => t.get(n),
+            Src::Server(rows) => rows.get(usize::try_from(n.checked_sub(1)?).ok()?),
+        }
+    }
+
+    fn find(self, id: &str) -> Option<&'a Row> {
+        match self {
+            Src::Traffic(t) => t.find(id),
+            Src::Server(rows) => rows.iter().find(|r| r.id == id),
+        }
+    }
 }
 
 /// One exchange the context menu acts on.
@@ -269,6 +349,7 @@ pub(in crate::desktop) struct HistoryTable {
     marked: HashSet<String>,
     /// The row (id) Shift-click marks from: the last plain or ⌘-click.
     anchor: Option<String>,
+    source: RowSource,
 }
 
 impl HistoryTable {
@@ -288,7 +369,12 @@ impl HistoryTable {
             pane,
             marked: HashSet::new(),
             anchor: None,
+            source: RowSource::Traffic,
         }
+    }
+
+    fn src<'a>(&'a self, cx: &'a App) -> Src<'a> {
+        Src::of(&self.source, &self.traffic, cx)
     }
 
     /// Shows rows `ns` (any order), sorted by the current column or newest first.
@@ -302,11 +388,17 @@ impl HistoryTable {
     /// `drop_below` (no longer loaded).
     fn add_rows(&mut self, ns: Vec<u64>, drop_below: Option<u64>, cx: &App) {
         let by = self.sort_by();
-        let traffic = self.traffic.read(cx);
-        merge_rows(&mut self.rows, ns, drop_below, by, |n| traffic.get(n));
+        let src = Src::of(&self.source, &self.traffic, cx);
+        merge_rows(&mut self.rows, ns, drop_below, by, |n| src.get(n));
         if drop_below.is_some() {
             self.prune_marks(cx);
         }
+    }
+
+    /// Stops showing rows `ns`.
+    pub(in crate::desktop) fn remove_rows(&mut self, ns: &HashSet<u64>, cx: &App) {
+        self.rows.retain(|n| !ns.contains(n));
+        self.prune_marks(cx);
     }
 
     pub(in crate::desktop) fn len(&self) -> usize {
@@ -319,7 +411,11 @@ impl HistoryTable {
     }
 
     pub(in crate::desktop) fn index_of(&self, n: u64) -> Option<usize> {
-        self.rows.iter().position(|&x| x == n)
+        match self.sort_by() {
+            // Newest first: numbers descend.
+            None => self.rows.binary_search_by(|x| n.cmp(x)).ok(),
+            Some(_) => self.rows.iter().position(|&x| x == n),
+        }
     }
 
     fn sort_by(&self) -> SortBy {
@@ -327,14 +423,16 @@ impl HistoryTable {
             Some((col, sort)) if sort != ColumnSort::Default => {
                 Some((self.cols[col], sort == ColumnSort::Descending))
             }
+            // Search results list in result order (newest first).
+            _ if matches!(self.source, RowSource::Server(_)) => Some((Col::N, false)),
             _ => None,
         }
     }
 
     fn apply_sort(&mut self, cx: &App) {
         let by = self.sort_by();
-        let traffic = self.traffic.read(cx);
-        sort_rows(&mut self.rows, by, |n| traffic.get(n));
+        let src = Src::of(&self.source, &self.traffic, cx);
+        sort_rows(&mut self.rows, by, |n| src.get(n));
     }
 
     /// Unmarks rows no longer shown, so the menu never acts on hidden rows.
@@ -342,7 +440,7 @@ impl HistoryTable {
         if self.marked.is_empty() {
             return;
         }
-        let traffic = self.traffic.read(cx);
+        let traffic = self.src(cx);
         let mut kept = HashSet::new();
         for row in self.rows.iter().filter_map(|&n| traffic.get(n)) {
             if self.marked.contains(&row.id) {
@@ -353,7 +451,7 @@ impl HistoryTable {
     }
 
     fn id_at(&self, row_ix: usize, cx: &App) -> Option<String> {
-        let traffic = self.traffic.read(cx);
+        let traffic = self.src(cx);
         Some(traffic.get(*self.rows.get(row_ix)?)?.id.clone())
     }
 
@@ -381,7 +479,7 @@ impl HistoryTable {
             }
             self.anchor = Some(id);
         } else if modifiers.shift {
-            let traffic = self.traffic.read(cx);
+            let traffic = self.src(cx);
             let from = self
                 .anchor
                 .as_deref()
@@ -407,7 +505,7 @@ impl HistoryTable {
     /// The exchanges a right-click on `row_ix` acts on: the marked rows (display order) when
     /// it is one of them, else that row.
     fn targets(&self, row_ix: usize, cx: &App) -> Vec<Target> {
-        let traffic = self.traffic.read(cx);
+        let traffic = self.src(cx);
         let Some(row) = self.rows.get(row_ix).and_then(|&n| traffic.get(n)) else {
             return Vec::new();
         };
@@ -630,7 +728,7 @@ impl TableDelegate for HistoryTable {
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
         let tr = div().id(("row", row_ix));
-        let traffic = self.traffic.read(cx);
+        let traffic = self.src(cx);
         // Past the last row: the filler rows below it.
         let Some(row) = self.rows.get(row_ix).and_then(|&n| traffic.get(n)) else {
             return tr;
@@ -661,7 +759,7 @@ impl TableDelegate for HistoryTable {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let col = self.cols[col_ix];
-        let traffic = self.traffic.read(cx);
+        let traffic = self.src(cx);
         let row = self.rows.get(row_ix).and_then(|&n| traffic.get(n));
         let text = row.map(|r| col.text(r)).unwrap_or_default();
         let t = cx.theme();
@@ -678,7 +776,7 @@ impl TableDelegate for HistoryTable {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<SharedString> {
-        let row = self.traffic.read(cx).get(*self.rows.get(row_ix)?)?;
+        let row = self.src(cx).get(*self.rows.get(row_ix)?)?;
         Some(self.cols[col_ix].text(row).into())
     }
 
@@ -693,7 +791,7 @@ impl TableDelegate for HistoryTable {
         let Some(clicked) = self
             .rows
             .get(row_ix)
-            .and_then(|&n| self.traffic.read(cx).get(n))
+            .and_then(|&n| self.src(cx).get(n))
             .map(|r| traffic::hostname(&r.url))
         else {
             return menu;
@@ -751,12 +849,16 @@ fn host_list(hosts: &[String]) -> String {
     }
 }
 
-pub(in crate::desktop) type Filter = Box<dyn Fn(&Row) -> bool>;
-
 /// Exchanges one `history.match` call checks.
 const RHAI_BATCH: usize = 200;
+/// Exchanges one `history.query` call checks.
+const QUERY_BATCH: usize = 200;
 /// Verdicts kept before those of rows no longer listed are dropped.
 const RHAI_VERDICTS: usize = 100_000;
+/// "All history" keeps fetching pages until it shows this many rows (or made `SERVER_CALLS`
+/// calls); scrolling loads more.
+const SERVER_ROWS: usize = 300;
+const SERVER_CALLS: u8 = 20;
 
 /// A Rhai filter kaged runs over exchanges (`history.match`); rows show once it said yes.
 struct RhaiFilter {
@@ -777,6 +879,13 @@ pub(in crate::desktop) struct RhaiStatus {
     pub warning: Option<String>,
 }
 
+/// Where the header and body check (`history.query`) stands, for the footer.
+pub(in crate::desktop) struct SearchStatus {
+    pub busy: bool,
+    pub pending: usize,
+    pub error: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct MatchReply {
     items: Vec<String>,
@@ -789,6 +898,58 @@ struct MatchReply {
 struct MatchMeta {
     errors: usize,
     error: Option<String>,
+}
+
+/// A `history.ls --q` page.
+#[derive(Deserialize)]
+struct ServerPage {
+    items: Vec<Row>,
+    #[serde(default)]
+    meta: ServerMeta,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ServerMeta {
+    next: Option<String>,
+    scanned: u64,
+}
+
+/// "All history": the query kaged runs over every recorded exchange, paged.
+struct ServerSearch {
+    q: String,
+    opts: TextOpts,
+    scope_in: bool,
+    /// Where the next page starts; `None` at the end (or before the first page).
+    next: Option<String>,
+    /// A page arrived: `next == None` means the end of history.
+    started: bool,
+    scanned: u64,
+    task: Option<Task<()>>,
+    /// Pages fetched without the user scrolling.
+    calls: u8,
+    error: Option<String>,
+}
+
+/// One `rewrite.trace` line.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct TraceRow {
+    seq: i64,
+    phase: String,
+    source_kind: String,
+    rule_id: i64,
+    hook_id: i64,
+    action: String,
+    field: String,
+    outcome: String,
+    reason: String,
+    after: String,
+}
+
+#[derive(Deserialize)]
+struct TraceReply {
+    items: Vec<TraceRow>,
 }
 
 /// Where the shown rows stand in `Traffic`: its first and last row numbers, the last row's
@@ -813,7 +974,7 @@ impl Shown {
 
     /// The rows appended to `rows` since, when appending (and dropping the oldest past
     /// `traffic::CAP`) is all that changed. `None` when rows were inserted before the first,
-    /// renumbered, removed or annotated: each bumps the revision without appending.
+    /// renumbered or removed: each bumps the revision without appending.
     fn appended<'a>(&self, rows: &'a [Row], revision: u64) -> Option<&'a [Row]> {
         let first = rows.first()?.n;
         if first < self.first_n {
@@ -849,6 +1010,30 @@ struct SnippetText {
     text: String,
 }
 
+/// A row's verdict: the filter, then kaged's header/body answer, ANDed with the Rhai filter's
+/// (no verdict yet: unknown).
+fn verdict(
+    filter: &Filter,
+    checks: &HashMap<String, bool>,
+    rhai: Option<&RhaiFilter>,
+    r: &Row,
+) -> Tri {
+    let mut v = filter.local(r);
+    if v == Tri::Unknown
+        && let Some(&yes) = checks.get(&r.id)
+    {
+        v = yes.into();
+    }
+    if v == Tri::No {
+        return Tri::No;
+    }
+    match rhai.map(|f| f.verdicts.get(&r.id)) {
+        None | Some(Some(true)) => v,
+        Some(Some(false)) => Tri::No,
+        Some(None) => Tri::Unknown,
+    }
+}
+
 /// A history table over the `Traffic` rows a filter keeps, with Request and Response
 /// viewers below it. Keeps the selection (by exchange) while rows arrive.
 pub(in crate::desktop) struct HistoryPane {
@@ -858,8 +1043,21 @@ pub(in crate::desktop) struct HistoryPane {
     request: Entity<MessageView>,
     response: Entity<MessageView>,
     filter: Filter,
+    /// kaged's verdicts (`history.query`) on rows whose header/body terms the filter cannot
+    /// answer; cleared when the query changes.
+    query_checks: HashMap<String, bool>,
+    /// Loaded rows (newest first) whose verdict is unknown: kaged checks them in batches.
+    /// Entries decided since are dropped lazily.
+    pending: VecDeque<u64>,
+    query_task: Option<Task<()>>,
+    query_error: Option<String>,
     rhai: Option<RhaiFilter>,
-    /// The plain filter changed: the next render asks about rows it now keeps.
+    /// `Traffic::annotated` and `Traffic::removed` as last handled.
+    annotated_seen: u64,
+    removed_seen: u64,
+    /// "All history": rows come from kaged instead of `Traffic`.
+    server: Option<ServerSearch>,
+    /// The filter changed: the next render asks about rows it now keeps.
     pump_pending: bool,
     /// No recomputation while frozen (Logger with logging off).
     frozen: bool,
@@ -887,6 +1085,11 @@ pub(in crate::desktop) struct HistoryPane {
     /// it, a note changed elsewhere replaces it.
     note_shown: String,
     note_task: Option<Task<()>>,
+    /// The selected exchange's rewrite trace (rows edited by a rule or hook).
+    trace: Option<Vec<TraceRow>>,
+    trace_open: bool,
+    trace_task: Option<Task<()>>,
+    trace_table: Entity<TableState<Grid>>,
     copy_task: Option<Task<()>>,
     scope_task: Option<Task<()>>,
     delete_task: Option<Task<()>>,
@@ -912,9 +1115,29 @@ impl HistoryPane {
                 .select_on_modifier_click(false)
         });
         let note = field("Note on this exchange (Enter saves)", window, cx);
+        let trace_table = grid::state(
+            Grid::new(&[
+                ("Phase", 80.),
+                ("Source", 70.),
+                ("Rule", 160.),
+                ("Action", 120.),
+                ("Field", 120.),
+                ("Outcome", 80.),
+                ("Reason", 240.),
+                ("After", 240.),
+            ]),
+            window,
+            cx,
+        );
+        let (annotated_seen, removed_seen) = {
+            let t = traffic.read(cx);
+            (t.annotated, t.removed)
+        };
         let subscriptions = vec![
             cx.observe_in(&traffic, window, |pane, _, window, cx| {
                 pane.recompute(cx);
+                pane.follow_annotations(cx);
+                pane.follow_removals(cx);
                 pane.pump(window, cx);
                 pane.sync_selection(window, cx);
             }),
@@ -943,8 +1166,15 @@ impl HistoryPane {
                 v.set_sender(send.clone());
                 v
             }),
-            filter: Box::new(|_| true),
+            filter: Filter::all(),
+            query_checks: HashMap::new(),
+            pending: VecDeque::new(),
+            query_task: None,
+            query_error: None,
             rhai: None,
+            annotated_seen,
+            removed_seen,
+            server: None,
             pump_pending: false,
             frozen: false,
             selected: None,
@@ -959,6 +1189,10 @@ impl HistoryPane {
             note,
             note_shown: String::new(),
             note_task: None,
+            trace: None,
+            trace_open: false,
+            trace_task: None,
+            trace_table,
             copy_task: None,
             scope_task: None,
             delete_task: None,
@@ -970,8 +1204,12 @@ impl HistoryPane {
         pane
     }
 
-    /// Whether older exchanges can load now; `manual` ("Load older") ignores stalls.
+    /// Whether older exchanges (or the next search page) can load now; `manual` ("Load
+    /// older") ignores stalls.
     fn may_load(&self, manual: bool, cx: &App) -> bool {
+        if let Some(s) = &self.server {
+            return s.task.is_none() && s.next.is_some() && s.error.is_none();
+        }
         let traffic = self.traffic.read(cx);
         !self.frozen
             && self.older_task.is_none()
@@ -984,8 +1222,17 @@ impl HistoryPane {
         self.can_load.set(self.may_load(false, cx));
     }
 
-    /// Reads the page of exchanges before the oldest one loaded.
+    /// Reads the page of exchanges before the oldest one loaded (in "All history", the next
+    /// page of results).
     fn load_older(&mut self, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server.is_some() {
+            if let Some(s) = self.server.as_mut() {
+                s.calls = 0;
+                s.error = None;
+            }
+            self.fetch_server(window, cx);
+            return;
+        }
         if !self.may_load(manual, cx) {
             return;
         }
@@ -994,7 +1241,7 @@ impl HistoryPane {
         };
         let before = self.count(cx);
         self.error = None;
-        let args = json!({"limit": 500, "scope": "all", "cursor": cursor});
+        let args = json!({"limit": 500, "scope": "all", "cursor": cursor, "count": false});
         self.older_task = Some(shared::request(
             window,
             cx,
@@ -1026,8 +1273,13 @@ impl HistoryPane {
 
     pub(in crate::desktop) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.stall = 0;
+        if self.filter.remote != filter.remote {
+            self.query_checks.clear();
+            self.query_task = None;
+            self.query_error = None;
+        }
         self.filter = filter;
-        self.pump_pending = self.rhai.is_some();
+        self.pump_pending = true;
         self.full = true;
         self.recompute(cx);
     }
@@ -1085,11 +1337,121 @@ impl HistoryPane {
         })
     }
 
-    /// Asks kaged about the next unchecked rows (newest first) the plain filter keeps.
+    /// The header and body check's progress; `None` when the filter has no such terms.
+    pub(in crate::desktop) fn search_status(&self) -> Option<SearchStatus> {
+        self.filter.remote.as_ref()?;
+        Some(SearchStatus {
+            busy: self.query_task.is_some(),
+            pending: self.pending.len(),
+            error: self.query_error.clone(),
+        })
+    }
+
+    /// Asks kaged about the next undecided rows (newest first): header and body terms
+    /// (`history.query`) and the Rhai filter (`history.match`), one call of each at a time.
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.frozen {
+        if self.frozen || self.server.is_some() {
             return;
         }
+        self.trim_pending(cx);
+        self.pump_query(window, cx);
+        self.pump_rhai(window, cx);
+    }
+
+    /// Drops decided rows from the front of `pending`.
+    fn trim_pending(&mut self, cx: &App) {
+        let traffic = self.traffic.read(cx);
+        while let Some(&n) = self.pending.front() {
+            match traffic.get(n) {
+                Some(r)
+                    if verdict(&self.filter, &self.query_checks, self.rhai.as_ref(), r)
+                        == Tri::Unknown =>
+                {
+                    break;
+                }
+                _ => {
+                    self.pending.pop_front();
+                }
+            }
+        }
+    }
+
+    fn pump_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((q, opts)) = self.filter.remote.clone() else {
+            return;
+        };
+        if self.query_task.is_some() {
+            return;
+        }
+        let traffic = self.traffic.read(cx);
+        if self.query_checks.len() > RHAI_VERDICTS {
+            let listed: HashSet<&str> = traffic.rows.iter().map(|r| r.id.as_str()).collect();
+            self.query_checks
+                .retain(|id, _| listed.contains(id.as_str()));
+        }
+        let mut ids = Vec::new();
+        for &n in &self.pending {
+            let Some(r) = traffic.get(n) else {
+                continue;
+            };
+            if self.query_checks.contains_key(&r.id) || self.filter.local(r) != Tri::Unknown {
+                continue;
+            }
+            ids.push(r.id.clone());
+            if ids.len() == QUERY_BATCH {
+                break;
+            }
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let args = json!({
+            "ids": ids,
+            "q": q,
+            "q_opts": {"regex": opts.regex, "case": opts.case, "negative": opts.negative, "deep": opts.deep},
+        });
+        self.query_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "history.query",
+            args,
+            move |pane: &mut Self, result: Result<MatchReply, String>, window, cx| {
+                if pane.filter.remote.as_ref().map(|(q, _)| q) != Some(&q) {
+                    return;
+                }
+                pane.query_task = None;
+                match result {
+                    Ok(reply) => {
+                        pane.query_error = None;
+                        for id in &ids {
+                            pane.query_checks.insert(id.clone(), false);
+                        }
+                        for id in reply.items {
+                            pane.query_checks.insert(id, true);
+                        }
+                        pane.settle(&ids, cx);
+                        pane.pump(window, cx);
+                    }
+                    // A connection change: retry shortly.
+                    Err(e) => {
+                        pane.query_error = Some(format!("Header/body check failed: {e}; retrying"));
+                        pane.query_task = Some(cx.spawn_in(window, async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_secs(2)).await;
+                            let _ = this.update_in(cx, |pane, window, cx| {
+                                pane.query_task = None;
+                                pane.pump(window, cx);
+                            });
+                        }));
+                    }
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    fn pump_rhai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let traffic = self.traffic.read(cx);
         let Some(rhai) = self.rhai.as_mut() else {
             return;
@@ -1101,11 +1463,11 @@ impl HistoryPane {
             let listed: HashSet<&str> = traffic.rows.iter().map(|r| r.id.as_str()).collect();
             rhai.verdicts.retain(|id, _| listed.contains(id.as_str()));
         }
-        let ids: Vec<String> = traffic
-            .rows
+        let ids: Vec<String> = self
+            .pending
             .iter()
-            .rev()
-            .filter(|r| !rhai.verdicts.contains_key(&r.id) && (self.filter)(r))
+            .filter_map(|&n| traffic.get(n))
+            .filter(|r| !rhai.verdicts.contains_key(&r.id))
             .take(RHAI_BATCH)
             .map(|r| r.id.clone())
             .collect();
@@ -1127,8 +1489,8 @@ impl HistoryPane {
                 rhai.task = None;
                 match result {
                     Ok(reply) => {
-                        for id in ids {
-                            rhai.verdicts.insert(id, false);
+                        for id in &ids {
+                            rhai.verdicts.insert(id.clone(), false);
                         }
                         for id in reply.items {
                             rhai.verdicts.insert(id, true);
@@ -1146,8 +1508,7 @@ impl HistoryPane {
                         {
                             rhai.warning = None;
                         }
-                        pane.full = true;
-                        pane.recompute(cx);
+                        pane.settle(&ids, cx);
                         pane.pump(window, cx);
                     }
                     // Only a filter that does not compile stops checking; other failures
@@ -1170,8 +1531,288 @@ impl HistoryPane {
                         }));
                     }
                 }
+                cx.notify();
             },
         ));
+        cx.notify();
+    }
+
+    /// Shows the rows of `ids` kaged's answers now keep, and forgets the decided ones.
+    fn settle(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let traffic = self.traffic.read(cx);
+        let mut shown = Vec::new();
+        let mut decided = HashSet::new();
+        for r in ids.iter().filter_map(|id| traffic.find(id)) {
+            match verdict(&self.filter, &self.query_checks, self.rhai.as_ref(), r) {
+                Tri::Yes => {
+                    shown.push(r.n);
+                    decided.insert(r.n);
+                }
+                Tri::No => {
+                    decided.insert(r.n);
+                }
+                Tri::Unknown => {}
+            }
+        }
+        if !decided.is_empty() {
+            self.pending.retain(|n| !decided.contains(n));
+        }
+        if shown.is_empty() {
+            return;
+        }
+        self.table
+            .update(cx, |t, cx| t.delegate_mut().add_rows(shown, None, cx));
+        self.reselect(cx);
+        cx.notify();
+    }
+
+    /// Keeps the table's selected row on the selected exchange after rows moved.
+    fn reselect(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected.clone();
+        self.table.update(cx, |t, cx| {
+            let ix = selected.as_deref().and_then(|id| {
+                let d = t.delegate();
+                d.src(cx).find(id).and_then(|r| d.index_of(r.n))
+            });
+            match ix {
+                Some(ix) => t.set_selected_row(ix, cx),
+                None if t.selected_row().is_some() => t.clear_selection(cx),
+                None => cx.notify(),
+            }
+        });
+    }
+
+    /// Highlights or notes changed: re-decides just those rows when the filter reads them,
+    /// and updates "All history" rows.
+    fn follow_annotations(&mut self, cx: &mut Context<Self>) {
+        let (annotated, changed, mark) = {
+            let t = self.traffic.read(cx);
+            (t.annotated, t.last_annotated.clone(), t.last_mark.clone())
+        };
+        if annotated == self.annotated_seen {
+            return;
+        }
+        let skipped = annotated.wrapping_sub(self.annotated_seen) > 1;
+        self.annotated_seen = annotated;
+        if self.server.is_some() {
+            let ids: HashSet<&str> = mark.ids.iter().map(String::as_str).collect();
+            self.table.update(cx, |t, cx| {
+                if let RowSource::Server(rows) = &mut t.delegate_mut().source {
+                    for r in rows.iter_mut().filter(|r| ids.contains(r.id.as_str())) {
+                        if let Some(hl) = &mark.hl {
+                            r.hl.clone_from(hl);
+                        }
+                        if let Some(note) = &mark.note {
+                            r.note.clone_from(note);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            return;
+        }
+        if self.frozen || !self.filter.uses_annotations() {
+            cx.notify();
+            return;
+        }
+        for id in &mark.ids {
+            // kaged's answer read the old annotation.
+            self.query_checks.remove(id);
+        }
+        if skipped {
+            // Several annotations landed at once: only the last one's rows are known.
+            self.full = true;
+            self.recompute(cx);
+            return;
+        }
+        let traffic = self.traffic.read(cx);
+        let shown: HashSet<u64> = self
+            .table
+            .read(cx)
+            .delegate()
+            .rows
+            .iter()
+            .copied()
+            .collect();
+        let (mut add, mut remove) = (Vec::new(), HashSet::new());
+        for r in changed.iter().filter_map(|&n| traffic.get(n)) {
+            let v = verdict(&self.filter, &self.query_checks, self.rhai.as_ref(), r);
+            match (shown.contains(&r.n), v) {
+                (true, Tri::Yes) | (false, Tri::No) => {}
+                (true, Tri::No) => {
+                    remove.insert(r.n);
+                }
+                (true, Tri::Unknown) => {
+                    remove.insert(r.n);
+                    self.pending.push_front(r.n);
+                }
+                (false, Tri::Yes) => add.push(r.n),
+                (false, Tri::Unknown) => self.pending.push_front(r.n),
+            }
+        }
+        if add.is_empty() && remove.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            d.remove_rows(&remove, cx);
+            d.add_rows(add, None, cx);
+        });
+        self.reselect(cx);
+        cx.notify();
+    }
+
+    /// Hosts were deleted (or everything): drops them from "All history" rows.
+    fn follow_removals(&mut self, cx: &mut Context<Self>) {
+        let (removed, hosts) = {
+            let t = self.traffic.read(cx);
+            (t.removed, t.last_removed.clone())
+        };
+        if removed == self.removed_seen {
+            return;
+        }
+        self.removed_seen = removed;
+        if self.server.is_none() {
+            return;
+        }
+        self.table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            let RowSource::Server(rows) = &d.source else {
+                return;
+            };
+            let gone: HashSet<u64> = rows
+                .iter()
+                .filter(|r| {
+                    hosts
+                        .as_ref()
+                        .is_none_or(|h| h.contains(&traffic::hostname(&r.url)))
+                })
+                .map(|r| r.n)
+                .collect();
+            d.remove_rows(&gone, cx);
+            cx.notify();
+        });
+    }
+
+    /// Switches to "All history" (`Some((q, opts, in_scope_only))`): kaged runs `q` over every
+    /// recorded exchange, paged; new traffic is not added. `None` lists `Traffic` again.
+    pub(in crate::desktop) fn set_server(
+        &mut self,
+        search: Option<(String, TextOpts, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        match search {
+            Some((q, opts, scope_in)) => {
+                if self
+                    .server
+                    .as_ref()
+                    .is_some_and(|s| s.q == q && s.opts == opts && s.scope_in == scope_in)
+                {
+                    return;
+                }
+                self.server = Some(ServerSearch {
+                    q,
+                    opts,
+                    scope_in,
+                    next: None,
+                    started: false,
+                    scanned: 0,
+                    task: None,
+                    calls: 0,
+                    error: None,
+                });
+                self.shown = None;
+                self.table.update(cx, |t, cx| {
+                    let d = t.delegate_mut();
+                    d.source = RowSource::Server(Vec::new());
+                    d.set_rows(Vec::new(), cx);
+                    cx.notify();
+                });
+                self.reselect(cx);
+                // The next render fetches (it has the window).
+                self.pump_pending = true;
+            }
+            None => {
+                if self.server.take().is_none() {
+                    return;
+                }
+                self.table
+                    .update(cx, |t, _| t.delegate_mut().source = RowSource::Traffic);
+                self.full = true;
+                self.recompute(cx);
+                self.reselect(cx);
+                self.pump_pending = true;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Reads the next "All history" page.
+    fn fetch_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.server.as_mut() else {
+            return;
+        };
+        if s.task.is_some() || (s.started && s.next.is_none()) {
+            return;
+        }
+        let mut args = json!({
+            "q": s.q,
+            "q_opts": {"regex": s.opts.regex, "case": s.opts.case, "negative": s.opts.negative, "deep": s.opts.deep},
+            "scope": if s.scope_in { "in" } else { "all" },
+            "limit": 200,
+        });
+        if let Some(c) = &s.next {
+            args["cursor"] = json!(c);
+        }
+        s.calls = s.calls.saturating_add(1);
+        s.error = None;
+        let q = s.q.clone();
+        s.task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "history.ls",
+            args,
+            move |pane: &mut Self, result: Result<ServerPage, String>, window, cx| {
+                let Some(s) = pane.server.as_mut().filter(|s| s.q == q) else {
+                    return;
+                };
+                s.task = None;
+                match result {
+                    Ok(page) => {
+                        s.started = true;
+                        s.scanned += page.meta.scanned;
+                        s.next = page.meta.next;
+                        let more = s.next.is_some() && s.calls < SERVER_CALLS;
+                        let len = pane.table.update(cx, |t, cx| {
+                            let d = t.delegate_mut();
+                            let RowSource::Server(rows) = &mut d.source else {
+                                return 0;
+                            };
+                            let base = rows.len();
+                            for (i, mut r) in page.items.into_iter().enumerate() {
+                                r.n = (base + i + 1) as u64;
+                                rows.push(r);
+                            }
+                            let ns: Vec<u64> = (base as u64 + 1..=rows.len() as u64).collect();
+                            let len = rows.len();
+                            d.add_rows(ns, None, cx);
+                            cx.notify();
+                            len
+                        });
+                        pane.reselect(cx);
+                        if more && len < SERVER_ROWS {
+                            pane.fetch_server(window, cx);
+                        }
+                    }
+                    Err(e) => s.error = Some(format!("Search failed: {e}")),
+                }
+                pane.refresh_can_load(cx);
+                cx.notify();
+            },
+        ));
+        self.refresh_can_load(cx);
         cx.notify();
     }
 
@@ -1180,7 +1821,7 @@ impl HistoryPane {
     }
 
     fn recompute(&mut self, cx: &mut Context<Self>) {
-        if !self.frozen {
+        if !self.frozen && self.server.is_none() {
             self.refilter(cx);
             if let Some(before) = self.stall_before.take() {
                 self.stall = if self.count(cx) > before {
@@ -1194,12 +1835,10 @@ impl HistoryPane {
     }
 
     /// Brings the shown rows up to date: only the rows appended since the last pass when
-    /// that is all that changed, else every row.
+    /// that is all that changed, else every row. Rows kaged must decide go to `pending`.
     fn refilter(&mut self, cx: &mut Context<Self>) {
         let traffic = self.traffic.read(cx);
-        let filter = &self.filter;
-        let verdicts = self.rhai.as_ref().map(|r| &r.verdicts);
-        let keep = |r: &&Row| filter(r) && verdicts.is_none_or(|v| v.get(&r.id) == Some(&true));
+        let (filter, checks, rhai) = (&self.filter, &self.query_checks, self.rhai.as_ref());
         let appended = match std::mem::take(&mut self.full) {
             true => None,
             false => self
@@ -1207,11 +1846,23 @@ impl HistoryPane {
                 .as_ref()
                 .and_then(|s| s.appended(&traffic.rows, traffic.revision)),
         };
+        let mut unknown = Vec::new();
         let update = match appended {
             Some(new) => {
                 let first = traffic.rows[0].n;
                 let dropped = self.shown.as_ref().is_some_and(|s| first > s.first_n);
-                let ns: Vec<u64> = new.iter().filter(keep).map(|r| r.n).collect();
+                let mut ns = Vec::new();
+                for r in new {
+                    match verdict(filter, checks, rhai, r) {
+                        Tri::Yes => ns.push(r.n),
+                        Tri::Unknown => unknown.push(r.n),
+                        Tri::No => {}
+                    }
+                }
+                // Oldest first: pushing each to the front leaves the newest first.
+                for n in unknown {
+                    self.pending.push_front(n);
+                }
                 if ns.is_empty() && !dropped {
                     // Nothing shown changed; counts in the footer might have.
                     self.shown = Shown::of(&traffic.rows, traffic.revision);
@@ -1220,50 +1871,63 @@ impl HistoryPane {
                 }
                 Update::Add(ns, dropped.then_some(first))
             }
-            None => Update::All(traffic.rows.iter().filter(keep).map(|r| r.n).collect()),
+            None => {
+                let mut ns = Vec::new();
+                for r in traffic.rows.iter().rev() {
+                    match verdict(filter, checks, rhai, r) {
+                        Tri::Yes => ns.push(r.n),
+                        Tri::Unknown => unknown.push(r.n),
+                        Tri::No => {}
+                    }
+                }
+                self.pending = unknown.into();
+                Update::All(ns)
+            }
         };
-        let selected = self
-            .selected
-            .as_deref()
-            .and_then(|id| traffic.find(id))
-            .map(|r| r.n);
         self.shown = Shown::of(&traffic.rows, traffic.revision);
-        self.table.update(cx, |t, cx| {
-            match update {
-                Update::All(ns) => t.delegate_mut().set_rows(ns, cx),
-                Update::Add(ns, drop_below) => t.delegate_mut().add_rows(ns, drop_below, cx),
-            }
-            match selected.and_then(|n| t.delegate().index_of(n)) {
-                Some(ix) => t.set_selected_row(ix, cx),
-                // The selected exchange is filtered out: highlight no other row.
-                None if t.selected_row().is_some() => t.clear_selection(cx),
-                None => cx.notify(),
-            }
+        self.table.update(cx, |t, cx| match update {
+            Update::All(ns) => t.delegate_mut().set_rows(ns, cx),
+            Update::Add(ns, drop_below) => t.delegate_mut().add_rows(ns, drop_below, cx),
         });
+        self.reselect(cx);
         cx.notify();
+    }
+
+    /// The selected exchange's row, from wherever the table lists it.
+    fn selected_row(&self, cx: &App) -> Option<Row> {
+        let id = self.selected.as_deref()?;
+        let row = self.table.read(cx).delegate().src(cx).find(id).cloned();
+        row.or_else(|| self.traffic.read(cx).find(id).cloned())
     }
 
     /// The selected exchange `(id, url)`.
     pub(in crate::desktop) fn selection(&self, cx: &App) -> Option<(String, String)> {
-        let id = self.selected.as_deref()?;
-        let row = self.traffic.read(cx).find(id)?;
-        Some((row.id.clone(), row.url.clone()))
+        let row = self.selected_row(cx)?;
+        Some((row.id, row.url))
     }
 
     fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.table.read(cx).delegate().n(ix);
-        let Some(row) = n.and_then(|n| self.traffic.read(cx).get(n)) else {
+        let row = {
+            let d = self.table.read(cx).delegate();
+            d.n(ix).and_then(|n| d.src(cx).get(n)).cloned()
+        };
+        let Some(row) = row else {
             return;
         };
         if self.selected.as_deref() == Some(row.id.as_str()) {
             return;
         }
-        let id = row.id.clone();
-        let url = row.url.clone();
-        let note = row.note.clone();
+        let Row {
+            id, url, note, rw, ..
+        } = row;
         self.selected = Some(id.clone());
         fill(&self.note, note.clone(), window, cx);
         self.note_shown = note;
+        self.trace = None;
+        self.trace_task = None;
+        if rw {
+            self.load_trace(id.clone(), window, cx);
+        }
         self.request.update(cx, |v, cx| {
             v.load(Some(id.clone()), window, cx);
             v.set_url(Some(url.clone()));
@@ -1275,32 +1939,84 @@ impl HistoryPane {
         cx.notify();
     }
 
-    /// Follows the selected exchange in `Traffic`: empties the viewers when it is no longer
-    /// loaded (deleted), and shows a note changed elsewhere unless one is being typed.
-    fn sync_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = &self.selected else {
-            return;
-        };
-        let note = match self.traffic.read(cx).find(id) {
-            None => None,
-            Some(row) => {
-                let typed = self.note.read(cx).value();
-                if !note_refill(&self.note_shown, &typed, &row.note) {
+    /// Reads exchange `id`'s rewrite trace into the collapsible trace table.
+    fn load_trace(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.trace_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "rewrite.trace",
+            json!({"id": id}),
+            move |pane: &mut Self, result: Result<TraceReply, String>, _, cx| {
+                if pane.selected.as_deref() != Some(id.as_str()) {
                     return;
                 }
-                Some(row.note.clone())
-            }
-        };
-        let Some(note) = note else {
+                pane.trace_task = None;
+                match result {
+                    Ok(reply) => {
+                        let rows = reply
+                            .items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, l)| {
+                                let rule = if l.hook_id != 0 {
+                                    format!("hook {}", l.hook_id)
+                                } else if l.rule_id != 0 {
+                                    format!("rule {}", l.rule_id)
+                                } else {
+                                    String::new()
+                                };
+                                GridRow::new(
+                                    i,
+                                    [
+                                        l.phase.clone(),
+                                        l.source_kind.clone(),
+                                        rule,
+                                        l.action.clone(),
+                                        l.field.clone(),
+                                        l.outcome.clone(),
+                                        l.reason.clone(),
+                                        l.after.replace(['\r', '\n'], " "),
+                                    ],
+                                )
+                                .sort_key(0, l.seq)
+                            })
+                            .collect();
+                        pane.trace_table.update(cx, |t, cx| {
+                            t.delegate_mut().set_rows(rows);
+                            cx.notify();
+                        });
+                        pane.trace = Some(reply.items);
+                    }
+                    Err(e) => pane.error = Some(format!("Cannot read the rewrite trace: {e}")),
+                }
+                cx.notify();
+            },
+        ));
+    }
+
+    /// Follows the selected exchange: empties the viewers when it is no longer listed
+    /// (deleted), and shows a note changed elsewhere unless one is being typed.
+    fn sync_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.is_none() {
+            return;
+        }
+        let Some(row) = self.selected_row(cx) else {
             self.selected = None;
+            self.trace = None;
+            self.trace_task = None;
             fill(&self.note, "", window, cx);
             self.note_shown.clear();
             self.request.update(cx, |v, cx| v.load(None, window, cx));
             self.response.update(cx, |v, cx| v.load(None, window, cx));
             return;
         };
-        fill(&self.note, note.clone(), window, cx);
-        self.note_shown = note;
+        let typed = self.note.read(cx).value();
+        if !note_refill(&self.note_shown, &typed, &row.note) {
+            return;
+        }
+        fill(&self.note, row.note.clone(), window, cx);
+        self.note_shown = row.note;
     }
 
     pub(in crate::desktop) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1310,6 +2026,8 @@ impl HistoryPane {
         self.error = None;
         self.confirm = None;
         self.selected = None;
+        self.trace = None;
+        self.trace_task = None;
         fill(&self.note, "", window, cx);
         self.note_shown.clear();
         self.table.update(cx, |t, cx| t.clear_selection(cx));
@@ -1321,6 +2039,10 @@ impl HistoryPane {
             rhai.error = None;
             rhai.warning = None;
         }
+        self.query_checks.clear();
+        self.pending.clear();
+        self.query_task = None;
+        self.query_error = None;
         self.full = true;
         self.recompute(cx);
         self.pump(window, cx);
@@ -1409,11 +2131,10 @@ impl HistoryPane {
 
     /// Selects exchange `id` and puts the cursor in its note.
     fn edit_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let ix = self
-            .traffic
-            .read(cx)
-            .find(id)
-            .and_then(|r| self.table.read(cx).delegate().index_of(r.n));
+        let ix = {
+            let d = self.table.read(cx).delegate();
+            d.src(cx).find(id).and_then(|r| d.index_of(r.n))
+        };
         if let Some(ix) = ix {
             self.table.update(cx, |t, cx| t.set_selected_row(ix, cx));
             self.select(ix, window, cx);
@@ -1569,8 +2290,53 @@ impl HistoryPane {
         )
     }
 
+    /// "All history": results found and scanned, and "Load more".
+    fn server_footer(&self, s: &ServerSearch, cx: &mut Context<Self>) -> Div {
+        let marked = self.table.read(cx).delegate().marked.len();
+        let mut label = format!(
+            "{} found · {} scanned",
+            group(self.count(cx) as u64),
+            group(s.scanned)
+        );
+        if marked >= 2 {
+            label.push_str(&format!(" · {} selected", group(marked as u64)));
+        }
+        let busy = s.task.is_some();
+        let end = s.started && s.next.is_none();
+        v_flex()
+            .flex_none()
+            .when_some(s.error.clone().or_else(|| self.error.clone()), |d, e| {
+                d.child(widgets::banner(e, cx.theme().danger))
+            })
+            .children(self.confirm_strip(cx))
+            .child(
+                widgets::toolbar(cx)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(widgets::label(label, cx))
+                    .child(div().flex_1())
+                    .when(busy, |d| d.child(widgets::label("Searching…", cx)))
+                    .when(end && !busy, |d| {
+                        d.child(widgets::label("End of history", cx))
+                    })
+                    .when(!end && !busy, |d| {
+                        d.child(
+                            widgets::button((self.id, 6usize), "Load more", cx)
+                                .ghost()
+                                .on_click(cx.listener(|pane, _, window, cx| {
+                                    pane.load_older(true, window, cx)
+                                })),
+                        )
+                    }),
+            )
+    }
+
     /// Shown, loaded and project counts, marked rows, and "Load older".
     fn footer(&self, cx: &mut Context<Self>) -> Div {
+        if let Some(s) = &self.server {
+            return self.server_footer(s, cx);
+        }
+        let search = self.search_status();
         let traffic = self.traffic.read(cx);
         let loaded = traffic.rows.len() as u64;
         let at_cap = traffic.rows.len() >= traffic::CAP;
@@ -1587,11 +2353,18 @@ impl HistoryPane {
         if marked >= 2 {
             label.push_str(&format!(" · {} selected", group(marked as u64)));
         }
+        if let Some(s) = &search
+            && (s.busy || s.pending > 0)
+        {
+            label.push_str(&format!(
+                " · checking headers/bodies: {} left",
+                group(s.pending as u64)
+            ));
+        }
+        let error = self.error.clone().or_else(|| search.and_then(|s| s.error));
         v_flex()
             .flex_none()
-            .when_some(self.error.clone(), |d, e| {
-                d.child(widgets::banner(e, cx.theme().danger))
-            })
+            .when_some(error, |d, e| d.child(widgets::banner(e, cx.theme().danger)))
             .children(self.confirm_strip(cx))
             .child(
                 widgets::toolbar(cx)
@@ -1643,6 +2416,39 @@ impl HistoryPane {
             )
     }
 
+    /// "Rewrite trace (n)" over the selected exchange's rule and hook lines, collapsed by
+    /// default; `None` unless a rule or hook edited it.
+    fn trace_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let n = self.trace.as_ref()?.len();
+        let open = self.trace_open;
+        Some(
+            v_flex()
+                .flex_none()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    widgets::toolbar(cx).child(
+                        Button::new((self.id, 7usize))
+                            .ghost()
+                            .small()
+                            .icon(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label(format!("Rewrite trace ({n})"))
+                            .on_click(cx.listener(|pane, _, _, cx| {
+                                pane.trace_open = !pane.trace_open;
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .when(open, |d| {
+                    d.child(div().h(px(160.)).child(grid::table(&self.trace_table, cx)))
+                }),
+        )
+    }
+
     /// The selected exchange's note and its request and response side by side, or an empty
     /// state while no row is selected.
     fn detail(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
@@ -1657,25 +2463,27 @@ impl HistoryPane {
                 cx,
             ));
         }
-        pane.child(self.note_strip(cx)).child(
-            div().flex_1().min_h_0().child(
-                h_resizable((self.id, 1usize))
-                    .child(
-                        resizable_panel()
-                            .size(width * 0.45)
-                            .child(self.request.clone()),
-                    )
-                    .child(
-                        resizable_panel().child(
-                            div()
-                                .size_full()
-                                .border_l_1()
-                                .border_color(cx.theme().border)
-                                .child(self.response.clone()),
+        pane.children(self.trace_strip(cx))
+            .child(self.note_strip(cx))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable((self.id, 1usize))
+                        .child(
+                            resizable_panel()
+                                .size(width * 0.45)
+                                .child(self.request.clone()),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .border_l_1()
+                                    .border_color(cx.theme().border)
+                                    .child(self.response.clone()),
+                            ),
                         ),
-                    ),
-            ),
-        )
+                ),
+            )
     }
 
     fn send_selected(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1692,7 +2500,11 @@ impl HistoryPane {
 impl Render for HistoryPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.pump_pending) {
-            self.pump(window, cx);
+            if self.server.is_some() {
+                self.fetch_server(window, cx);
+            } else {
+                self.pump(window, cx);
+            }
         }
         let height = window.viewport_size().height;
         let width = window.viewport_size().width;
@@ -1852,6 +2664,25 @@ mod tests {
                 sort_rows(&mut full, by, getter(&now));
                 assert_eq!(shown, full, "{by:?}, {evicted} evicted");
             }
+        }
+    }
+
+    #[test]
+    fn merging_older_rows_and_duplicates_equals_sorting_everything() {
+        // kaged decided some older rows (and repeats one already shown).
+        let all = rows(1, 60);
+        let sorts = [None, Some((Col::Time, false)), Some((Col::Length, true))];
+        for by in sorts {
+            let mut shown: Vec<u64> = all.iter().filter(|r| r.n % 3 != 0).map(|r| r.n).collect();
+            sort_rows(&mut shown, by, getter(&all));
+            merge_rows(&mut shown, vec![3, 30, 9, 31, 3], None, by, getter(&all));
+            let mut full: Vec<u64> = all
+                .iter()
+                .filter(|r| r.n % 3 != 0 || [3, 30, 9].contains(&r.n))
+                .map(|r| r.n)
+                .collect();
+            sort_rows(&mut full, by, getter(&all));
+            assert_eq!(shown, full, "{by:?}");
         }
     }
 

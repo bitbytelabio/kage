@@ -936,8 +936,18 @@ mod view {
                             &["tentative", "firm", "certain"],
                             cx,
                         ),
-                        self.list_row("scan.disabled", "Disabled rules", None, cx),
-                        self.list_row("scan.filters", "Alert filters", caption("Applied in order; the first match wins."), cx),
+                        h_flex()
+                            .flex_none()
+                            .min_h(px(34.))
+                            .gap_2()
+                            .child(div().w(px(170.)).flex_none().child("Rules and alert filters"))
+                            .child(
+                                self.button("open-issue-defs", "Open Issue definitions")
+                                    .on_click(cx.listener(|app, _, w, cx| {
+                                        app.dismiss(w, cx);
+                                        app.show_issue_definitions(w, cx);
+                                    })),
+                            ),
                     ],
                 ),
                 Page::Collaborator => (

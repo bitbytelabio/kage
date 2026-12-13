@@ -160,6 +160,7 @@ async fn recent_events(sh: &Inner, since: i64) -> Result<Value, kage_rpc::RpcErr
             types: Vec::new(),
             scope: String::new(),
             exchanges: false,
+            rows: false,
         })
         .await
         .map_err(|s| kage_rpc::RpcError::from_status(&s))?

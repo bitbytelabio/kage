@@ -298,31 +298,41 @@ fn known_rule(d: &Daemon, id: &str) -> bool {
             .any(|c| c.name == id || c.rules.contains(&id))
 }
 
+/// `scan.rules` items: the passive `rules` by id, then the built-in active checks.
+fn rule_items(rules: &[&kage_scan::RuleInfo], disabled: &HashSet<String>) -> Vec<Value> {
+    let mut items: Vec<Value> = rules
+        .iter()
+        .map(|r| {
+            json!({"id": r.id, "name": r.name, "severity": r.severity.as_str(), "confidence": r.confidence.as_str(), "cwe": r.cwe, "kind": "passive", "background": r.background, "remediation": r.remediation, "references": r.references, "disabled": disabled.contains(&r.id)})
+        })
+        .collect();
+    items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    for c in kage_scan::ACTIVE_CHECKS {
+        let scope = match c.scope {
+            kage_scan::CheckScope::Exchange => "exchange",
+            kage_scan::CheckScope::Host => "host",
+        };
+        let severity = rules
+            .iter()
+            .filter(|r| c.rules.contains(&r.id.as_str()))
+            .map(|r| r.severity)
+            .max()
+            .map_or("", kage_scan::Severity::as_str);
+        items.push(json!({"id": c.name, "name": c.name, "severity": severity, "confidence": "", "cwe": [], "kind": "active", "background": "", "remediation": "", "references": [], "scope": scope, "rules": c.rules, "disabled": disabled.contains(c.name)}));
+    }
+    items
+}
+
 fn register_policy(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("scan.rules", Effect::Reads)
-            .doc("The passive rules (built-in and <data>/scan/*.rhai) and built-in active checks, with whether the scan policy disables them: {id, name, severity, cwe, kind, disabled}; active checks add scope (exchange, or host: once per origin per job) and the issue rules they file.")
+            .doc("The passive rules (built-in and <data>/scan/*.rhai) and built-in active checks, with whether the scan policy disables them: {id, name, severity, confidence, cwe, kind, background, remediation, references, disabled}; active checks add scope (exchange, or host: once per origin per job) and the issue rules they file, and take the highest severity of those rules (\"\" when none is a known rule).")
             .returns("map"),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
                 let disabled: HashSet<String> = cx.d.config.raw().scan.disabled.into_iter().collect();
-                let mut items: Vec<Value> = cx
-                    .d
-                    .passive
-                    .scanner
-                    .rules()
-                    .map(|r| {
-                        json!({"id": r.id, "name": r.name, "severity": r.severity.as_str(), "cwe": r.cwe, "kind": "passive", "disabled": disabled.contains(&r.id)})
-                    })
-                    .collect();
-                items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-                for c in kage_scan::ACTIVE_CHECKS {
-                    let scope = match c.scope {
-                        kage_scan::CheckScope::Exchange => "exchange",
-                        kage_scan::CheckScope::Host => "host",
-                    };
-                    items.push(json!({"id": c.name, "name": c.name, "severity": "", "cwe": [], "kind": "active", "scope": scope, "rules": c.rules, "disabled": disabled.contains(c.name)}));
-                }
+                let rules: Vec<&kage_scan::RuleInfo> = cx.d.passive.scanner.rules().collect();
+                let items = rule_items(&rules, &disabled);
                 Ok(json!({"items": items, "meta": {"total": items.len()}}))
             })
         },
@@ -593,6 +603,44 @@ mod tests {
             rule: rule.to_owned(),
             url: url.to_owned(),
             action: action.to_owned(),
+        }
+    }
+
+    #[test]
+    fn scan_rules_carry_descriptions() {
+        let scanner = kage_scan::Scanner::builtin();
+        let rules: Vec<&kage_scan::RuleInfo> = scanner.rules().collect();
+        let disabled: HashSet<String> = [rules[0].id.clone()].into_iter().collect();
+        let items = rule_items(&rules, &disabled);
+        let passive: Vec<&Value> = items.iter().filter(|i| i["kind"] == "passive").collect();
+        assert_eq!(passive.len(), rules.len());
+        assert!(passive.iter().all(|i| {
+            i["confidence"].as_str().is_some_and(|c| !c.is_empty())
+                && i["background"].is_string()
+                && i["remediation"].is_string()
+                && i["references"].is_array()
+        }));
+        assert!(
+            passive
+                .iter()
+                .any(|i| !i["background"].as_str().unwrap_or_default().is_empty())
+        );
+        let first = items
+            .iter()
+            .find(|i| i["id"] == rules[0].id.as_str())
+            .expect("listed");
+        assert_eq!(first["disabled"], true);
+        let active: Vec<&Value> = items.iter().filter(|i| i["kind"] == "active").collect();
+        assert_eq!(active.len(), kage_scan::ACTIVE_CHECKS.len());
+        for (item, check) in active.iter().zip(kage_scan::ACTIVE_CHECKS) {
+            let highest = rules
+                .iter()
+                .filter(|r| check.rules.contains(&r.id.as_str()))
+                .map(|r| r.severity)
+                .max()
+                .map_or("", kage_scan::Severity::as_str);
+            assert_eq!(item["severity"], highest, "{}", check.name);
+            assert_eq!(item["background"], "");
         }
     }
 

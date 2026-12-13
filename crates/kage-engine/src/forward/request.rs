@@ -179,12 +179,25 @@ pub(super) fn build_outgoing_request(
     // the client's position when the client sent one. Skip Content-Length on HTTP/1.1 when
     // request trailers are present so hyper uses chunked encoding.
     let has_req_trailers = req.trailers.as_ref().is_some_and(|t| !t.is_empty());
-    let content_length = exact_len
-        .filter(|&exact| {
-            !(has_req_trailers && !use_h2)
-                && (exact > 0 || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH"))
-        })
-        .and_then(|exact| HeaderValue::from_str(&exact.to_string()).ok());
+    // An Intercept edit may keep the Content-Length it typed.
+    let typed_length = match req.header.values("Content-Length").first() {
+        Some(v) if req.keep_length => {
+            let text = String::from_utf8_lossy(v);
+            let n: u64 = text.trim().parse().map_err(|_| {
+                ProxyError::Other(format!("Content-Length {text:?} is not a number"))
+            })?;
+            Some(HeaderValue::from(n))
+        }
+        _ => None,
+    };
+    let content_length = typed_length.or_else(|| {
+        exact_len
+            .filter(|&exact| {
+                !(has_req_trailers && !use_h2)
+                    && (exact > 0 || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH"))
+            })
+            .and_then(|exact| HeaderValue::from_str(&exact.to_string()).ok())
+    });
     let mut content_length_pending = content_length.is_some();
     // Client wire order first, then names an addon added (sorted).
     let extra = req

@@ -197,10 +197,10 @@ pub(super) struct HooksView {
     _subscriptions: Vec<Subscription>,
 }
 
-fn code_editor(
+pub(super) fn code_editor<V: 'static>(
     lang: &'static str,
     window: &mut Window,
-    cx: &mut Context<HooksView>,
+    cx: &mut Context<V>,
 ) -> Entity<EditorState> {
     cx.new(|cx| {
         let mut editor = EditorState::new(window, cx)

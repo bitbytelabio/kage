@@ -26,8 +26,9 @@ use super::{events::Level, launcher::StartupPlan};
 
 /// How often the job list is refetched without an event asking for it.
 const JOB_POLL: Duration = Duration::from_secs(5);
-/// How often new exchanges are fetched (there is no push stream for them).
-const HISTORY_POLL: Duration = Duration::from_secs(1);
+/// How often the feed re-reads the newest history pages: kaged pushes new rows (`Watch` with
+/// `rows`), and this catches any a lagging stream dropped.
+const HISTORY_RECONCILE: Duration = Duration::from_secs(30);
 /// Ids remembered by the feed before it forgets them (`Traffic` dedups too).
 const KNOWN_CAP: usize = 200_000;
 
@@ -110,9 +111,60 @@ pub(super) struct Row {
     pub hl: String,
     /// The user's note, `""` for none.
     pub note: String,
+    /// A rewrite rule or hook changed the exchange.
+    pub rw: bool,
     /// Arrival number in this app (`#`), set by `Traffic`.
     #[serde(skip)]
     pub n: u64,
+}
+
+impl kage_query::Exchange for Row {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn url(&self) -> &str {
+        &self.url
+    }
+    fn method(&self) -> &str {
+        &self.m
+    }
+    fn status(&self) -> i32 {
+        self.s
+    }
+    fn content_type(&self) -> &str {
+        &self.ct
+    }
+    fn resp_len(&self) -> i64 {
+        self.len
+    }
+    fn origin(&self) -> &str {
+        &self.o
+    }
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+    fn parent(&self) -> &str {
+        &self.parent
+    }
+    fn hl(&self) -> &str {
+        &self.hl
+    }
+    fn note(&self) -> &str {
+        &self.note
+    }
+    fn edited(&self) -> bool {
+        self.rw
+    }
+}
+
+/// A `Watch` `exchanges` event: new rows, oldest first.
+#[derive(Deserialize)]
+struct PushedRows {
+    #[serde(default)]
+    items: Vec<Row>,
+    /// Some rows were dropped: re-read history.
+    #[serde(default)]
+    overflow: bool,
 }
 
 #[derive(Deserialize)]
@@ -133,10 +185,11 @@ pub(super) struct PageMeta {
 
 pub(super) enum LiveUpdate {
     Ready(Api),
-    /// Exchanges not sent before, newest first, and the project's exchange count.
+    /// Exchanges not sent before, newest first, and the project's exchange count when it was
+    /// read (`None`: count the new rows).
     History {
         rows: Vec<Row>,
-        total: u64,
+        total: Option<u64>,
     },
     /// The first read, newest first. `older` is the `history.ls` cursor of the rows not
     /// read (`None`: there are none).
@@ -396,12 +449,8 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
     // Deletes and notes up to this event are in the backlog read next; the watch below replays
     // them too, and only later ones may change it.
     let backlog_seq = events_seq(&mut api).await?;
-    let mut known = Known::new(KNOWN_CAP);
-    let (rows, older, total) = history(&mut api, &mut known, 500, 10, false).await?;
-    let mut last_total = total;
-    if !send(LiveUpdate::Backlog { rows, older, total }).await {
-        return Ok(());
-    }
+    // Watch before reading the backlog: rows recorded meanwhile arrive pushed (`known` drops
+    // the ones the backlog has).
     let mut stream = api
         .client
         .watch(WatchReq {
@@ -410,29 +459,29 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
             types: Vec::new(),
             scope: "all".into(),
             exchanges: false,
+            rows: true,
         })
         .await
         .map_err(|s| s.message().to_owned())?
         .into_inner();
+    let mut known = Known::new(KNOWN_CAP);
+    let (rows, older, total) = history(&mut api, &mut known, 500, 10, false).await?;
+    let mut last_total = total;
+    if !send(LiveUpdate::Backlog { rows, older, total }).await {
+        return Ok(());
+    }
     let mut dirty = Dirty::default();
     let mut deadline: Option<Instant> = None;
     // Starting a job emits no event, and a job without progress emits none either.
     let mut poll = tokio::time::interval_at(Instant::now() + JOB_POLL, JOB_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut history_tick = tokio::time::interval_at(Instant::now() + HISTORY_POLL, HISTORY_POLL);
-    history_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut reconcile =
+        tokio::time::interval_at(Instant::now() + HISTORY_RECONCILE, HISTORY_RECONCILE);
+    reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        let mut reread = false;
         tokio::select! {
-            _ = history_tick.tick() => {
-                // Up to 5000 new exchanges a second (a fast Intruder run).
-                let (rows, _, total) = history(&mut api, &mut known, 200, 25, true).await?;
-                if (!rows.is_empty() || total != last_total)
-                    && !send(LiveUpdate::History { rows, total }).await
-                {
-                    return Ok(());
-                }
-                last_total = total;
-            }
+            _ = reconcile.tick() => reread = true,
             _ = poll.tick() => {
                 dirty.jobs = true;
                 deadline.get_or_insert_with(Instant::now);
@@ -441,30 +490,42 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
                 let Some(event) = message.map_err(|s| s.message().to_owned())? else {
                     return Err("the daemon closed the event stream".into());
                 };
-                if dirty.mark(&event.kind) && deadline.is_none() {
-                    deadline = Some(Instant::now() + Duration::from_millis(300));
-                }
-                let line = event
-                    .line
-                    .strip_prefix("KAGE-EVENT ")
-                    .unwrap_or(&event.line)
-                    .to_owned();
-                // A replayed event is already in the backlog (seq 0: live, not persisted).
-                let after_backlog = event.seq == 0 || event.seq > backlog_seq;
-                if after_backlog
-                    && let Some(u) = history_update(&event.kind, &event.json)
-                    && !send(u).await
-                {
-                    return Ok(());
-                }
-                let update = LiveUpdate::Event {
-                    seq: event.seq,
-                    kind: event.kind,
-                    line,
-                    ts: event.ts,
-                };
-                if !send(update).await {
-                    return Ok(());
+                if event.kind == "exchanges" {
+                    let pushed: PushedRows = serde_json::from_str(&event.json)
+                        .map_err(|e| format!("exchanges event: {e}"))?;
+                    let mut items = pushed.items;
+                    items.reverse();
+                    let (rows, _) = fresh(items, &mut known);
+                    if !rows.is_empty() && !send(LiveUpdate::History { rows, total: None }).await {
+                        return Ok(());
+                    }
+                    reread = pushed.overflow;
+                } else {
+                    if dirty.mark(&event.kind) && deadline.is_none() {
+                        deadline = Some(Instant::now() + Duration::from_millis(300));
+                    }
+                    let line = event
+                        .line
+                        .strip_prefix("KAGE-EVENT ")
+                        .unwrap_or(&event.line)
+                        .to_owned();
+                    // A replayed event is already in the backlog (seq 0: live, not persisted).
+                    let after_backlog = event.seq == 0 || event.seq > backlog_seq;
+                    if after_backlog
+                        && let Some(u) = history_update(&event.kind, &event.json)
+                        && !send(u).await
+                    {
+                        return Ok(());
+                    }
+                    let update = LiveUpdate::Event {
+                        seq: event.seq,
+                        kind: event.kind,
+                        line,
+                        ts: event.ts,
+                    };
+                    if !send(update).await {
+                        return Ok(());
+                    }
                 }
             }
             () = async { sleep_until(deadline.unwrap_or_else(Instant::now)).await },
@@ -478,6 +539,20 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
                     }
                 }
             }
+        }
+        if reread {
+            // Up to 5000 rows back from the newest, stopping at the first known one.
+            let (rows, _, total) = history(&mut api, &mut known, 200, 25, true).await?;
+            if (!rows.is_empty() || total != last_total)
+                && !send(LiveUpdate::History {
+                    rows,
+                    total: Some(total),
+                })
+                .await
+            {
+                return Ok(());
+            }
+            last_total = total;
         }
     }
 }

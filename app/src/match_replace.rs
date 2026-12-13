@@ -10,6 +10,7 @@ use gpui::{
         checkbox::Checkbox,
         h_flex,
         input::{Editor, EditorState, InputState},
+        table::TableState,
         tooltip::Tooltip,
         v_flex,
     },
@@ -20,10 +21,58 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    field, fill, highlight,
+    field, fill,
+    grid::{self, Grid, GridRow},
+    highlight,
+    hooks::code_editor,
     shared::{self, Items},
     widgets,
 };
+
+/// The arguments of `rewrite.test`: the rule, the exchange it runs on, and for a
+/// `ws_message` rule `(seq, message, from_server)`: a recorded message, else the typed one.
+fn test_args(
+    rule: Value,
+    from: &str,
+    ws: Option<(Option<i64>, String, bool)>,
+) -> Result<Value, String> {
+    if from.trim().is_empty() {
+        return Err("Enter the exchange to test on".into());
+    }
+    let mut args = json!({"from": from.trim(), "rule": rule});
+    match ws {
+        None => {}
+        Some((Some(seq), _, _)) => args["seq"] = json!(seq),
+        Some((None, message, _)) if message.is_empty() => {
+            return Err("Enter a recorded message's seq, or a message to test".into());
+        }
+        Some((None, message, from_server)) => {
+            args["message"] = json!(message);
+            args["from_server"] = json!(from_server);
+        }
+    }
+    Ok(args)
+}
+
+/// One `rewrite.test` trace line.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct TestLine {
+    kind: String,
+    rule: i64,
+    hook: i64,
+    action: String,
+    field: String,
+    outcome: String,
+    reason: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct TestReply {
+    changed: bool,
+    trace: Vec<TestLine>,
+}
 
 const PHASES: [(&str, &str); 3] = [
     ("Request", "request"),
@@ -404,6 +453,18 @@ pub(super) struct MatchReplaceView {
     /// The call in flight saves the form or the JSON editor.
     closes: bool,
     error: Option<String>,
+    // The Test panel: a dry run of the form's (or JSON editor's) rule on a recorded exchange.
+    test_open: bool,
+    test_exchange: Entity<InputState>,
+    test_seq: Entity<InputState>,
+    test_message: Entity<InputState>,
+    test_from_server: bool,
+    test_task: Option<Task<()>>,
+    /// `Some(changed)` once a test ran.
+    test_changed: Option<bool>,
+    test_error: Option<String>,
+    test_json: Entity<EditorState>,
+    trace_table: Entity<TableState<Grid>>,
 }
 
 impl MatchReplaceView {
@@ -431,7 +492,222 @@ impl MatchReplaceView {
             queue: VecDeque::new(),
             closes: false,
             error: None,
+            test_open: false,
+            test_exchange: field("Exchange id", window, cx),
+            test_seq: field("Message seq (recorded)", window, cx),
+            test_message: field("Or a message to test", window, cx),
+            test_from_server: false,
+            test_task: None,
+            test_changed: None,
+            test_error: None,
+            test_json: code_editor("json", window, cx),
+            trace_table: grid::state(
+                Grid::new(&[
+                    ("Kind", 70.),
+                    ("Rule", 80.),
+                    ("Action", 120.),
+                    ("Field", 120.),
+                    ("Outcome", 80.),
+                    ("Reason", 240.),
+                ]),
+                window,
+                cx,
+            ),
         }
+    }
+
+    /// The Proxy history selection, for the test panel's Exchange when it is empty.
+    pub(super) fn suggest_exchange(
+        &mut self,
+        id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = id
+            && self.test_exchange.read(cx).value().trim().is_empty()
+        {
+            fill(&self.test_exchange, id, window, cx);
+        }
+    }
+
+    /// The rule the Test panel runs: the JSON editor's while it is open, else the form's.
+    fn test_rule(&self, cx: &App) -> Result<Value, String> {
+        match &self.json {
+            Some((_, editor)) => {
+                let text = editor.read(cx).value().to_string();
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(rule) if rule.is_object() => Ok(rule),
+                    Ok(_) => Err("The rule must be a JSON object".into()),
+                    Err(e) => Err(format!("Invalid JSON: {e}")),
+                }
+            }
+            None => Ok(rule_json(&self.form(cx), 0)),
+        }
+    }
+
+    fn run_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let args = self.test_rule(cx).and_then(|rule| {
+            let ws = (rule["phase"] == "ws_message").then(|| {
+                let seq = self.test_seq.read(cx).value().trim().parse::<i64>().ok();
+                let message = self.test_message.read(cx).value().to_string();
+                (seq, message, self.test_from_server)
+            });
+            test_args(rule, &self.test_exchange.read(cx).value(), ws)
+        });
+        let args = match args {
+            Ok(a) => a,
+            Err(e) => {
+                self.test_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.test_error = None;
+        self.test_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "rewrite.test",
+            args,
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.test_task = None;
+                match result {
+                    Ok(v) => {
+                        let reply: TestReply =
+                            serde_json::from_value(v.clone()).unwrap_or_default();
+                        view.test_changed = Some(reply.changed);
+                        let rows = reply
+                            .trace
+                            .iter()
+                            .enumerate()
+                            .map(|(i, l)| {
+                                let id = if l.hook != 0 { l.hook } else { l.rule };
+                                GridRow::new(
+                                    i,
+                                    [
+                                        l.kind.clone(),
+                                        if id == 0 {
+                                            String::new()
+                                        } else {
+                                            id.to_string()
+                                        },
+                                        l.action.clone(),
+                                        l.field.clone(),
+                                        l.outcome.clone(),
+                                        l.reason.clone(),
+                                    ],
+                                )
+                            })
+                            .collect();
+                        view.trace_table.update(cx, |t, cx| {
+                            t.delegate_mut().set_rows(rows);
+                            cx.notify();
+                        });
+                        let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+                        view.test_json
+                            .update(cx, |e, cx| e.set_value(text, window, cx));
+                    }
+                    Err(e) => {
+                        view.test_changed = None;
+                        view.test_error = Some(e);
+                    }
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    /// The Test panel under the form or the JSON editor.
+    fn test_panel(&self, cx: &mut Context<Self>) -> Div {
+        let ws = self
+            .test_rule(cx)
+            .is_ok_and(|rule| rule["phase"] == "ws_message");
+        let t = cx.theme().clone();
+        let row = |label: &'static str, input: &Entity<InputState>, w: f32| {
+            h_flex()
+                .gap_2()
+                .child(widgets::label(label, cx))
+                .child(div().w(px(w)).child(widgets::input(input, label, cx)))
+        };
+        v_flex()
+            .flex_none()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                Checkbox::new("mr-test-open")
+                    .label("Test panel")
+                    .checked(self.test_open)
+                    .on_click(cx.listener(|v, on: &bool, _, cx| {
+                        v.test_open = *on;
+                        cx.notify();
+                    })),
+            )
+            .when(self.test_open, |el| {
+                el.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(row("Exchange", &self.test_exchange, 220.))
+                        .when(ws, |el| {
+                            el.child(row("Seq", &self.test_seq, 90.))
+                                .child(row("Message", &self.test_message, 220.))
+                                .child(
+                                    Checkbox::new("mr-test-server")
+                                        .label("From server")
+                                        .checked(self.test_from_server)
+                                        .on_click(cx.listener(|v, on: &bool, _, cx| {
+                                            v.test_from_server = *on;
+                                            cx.notify();
+                                        })),
+                                )
+                        })
+                        .child(
+                            widgets::button("mr-test-run", "Run test", cx)
+                                .disabled(self.test_task.is_some())
+                                .on_click(cx.listener(|v, _, window, cx| v.run_test(window, cx))),
+                        )
+                        .when(self.test_task.is_some(), |el| {
+                            el.child(widgets::label("Running…", cx))
+                        })
+                        .when_some(self.test_changed, |el, changed| {
+                            el.child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if changed {
+                                        t.success
+                                    } else {
+                                        t.muted_foreground
+                                    })
+                                    .child(if changed { "Changed" } else { "No change" }),
+                            )
+                        }),
+                )
+                .when_some(self.test_error.clone(), |el, e| {
+                    el.child(widgets::banner(e, t.danger))
+                })
+                .when(self.test_changed.is_some(), |el| {
+                    el.child(div().h(px(160.)).child(grid::table(&self.trace_table, cx)))
+                        .child(
+                            div()
+                                .h(px(180.))
+                                .border_1()
+                                .border_color(t.border)
+                                .rounded(px(4.))
+                                .overflow_hidden()
+                                .child(
+                                    Editor::new(&self.test_json)
+                                        .bordered(false)
+                                        .readonly(true)
+                                        .aria_label("Test result")
+                                        .h(relative(1.)),
+                                ),
+                        )
+                })
+            })
     }
 
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1077,6 +1353,7 @@ impl Render for MatchReplaceView {
                 Some(editor) => el.child(self.json_panel(editor, cx)),
                 None => el.child(self.form_panel(cx)),
             })
+            .child(self.test_panel(cx))
             .when_some(self.error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
             .child(
                 h_flex()
@@ -1117,6 +1394,30 @@ mod tests {
     use super::*;
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
+
+    #[test]
+    fn test_args_carry_the_rule_and_ws_fields() {
+        let rule = json!({"name": "r", "phase": "request"});
+        assert_eq!(
+            test_args(rule.clone(), " 1-2 ", None).expect("args"),
+            json!({"from": "1-2", "rule": rule})
+        );
+        assert_eq!(
+            test_args(rule.clone(), "", None).expect_err("no exchange"),
+            "Enter the exchange to test on"
+        );
+        let ws = json!({"name": "w", "phase": "ws_message"});
+        let recorded =
+            test_args(ws.clone(), "1-2", Some((Some(4), "ignored".into(), true))).expect("seq");
+        assert_eq!(recorded["seq"], 4);
+        assert_eq!(recorded["message"], Value::Null, "a recorded message wins");
+        let typed = test_args(ws.clone(), "1-2", Some((None, "{}".into(), true))).expect("typed");
+        assert_eq!(
+            (typed["message"].clone(), typed["from_server"].clone()),
+            (json!("{}"), json!(true))
+        );
+        assert!(test_args(ws, "1-2", Some((None, String::new(), false))).is_err());
+    }
 
     fn action(kind: &str, name: &str, regex: &str, value: &str, literal: bool) -> RuleAction {
         RuleAction {

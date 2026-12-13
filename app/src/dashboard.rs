@@ -7,12 +7,12 @@ use gpui::{
     base::SelectableText,
     component::{h_resizable, resizable_panel},
 };
+use kage_query::url::{host_of, path_query};
 use live::{Issue, Job};
 use shell::{
     IssuesPlace, count_badge, dot, duration, island_frame, meta, severity_color, severity_rank,
     state_color,
 };
-use traffic::{host_of, path_query};
 
 /// A Dashboard task: one of the two always-on proxy tasks, or a daemon job.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

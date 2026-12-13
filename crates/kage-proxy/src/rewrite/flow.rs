@@ -551,7 +551,7 @@ fn original_request(f: &Flow, snap: Option<ReqSnap>) -> (RequestView, Vec<TraceL
     (v, lines)
 }
 
-fn engine_request(r: &FlowRequest) -> rewrite::Request {
+pub(crate) fn engine_request(r: &FlowRequest) -> rewrite::Request {
     rewrite::Request {
         method: r.method.clone(),
         url: r.url.clone(),
@@ -562,6 +562,61 @@ fn engine_request(r: &FlowRequest) -> rewrite::Request {
 
 /// Whether the URL `url` builds is in the project scope, for the rules' scope matcher; `None`
 /// without an active scope (no include rule), where `url` is not built.
+/// Runs the `ws_message` rewrite rules, then the `ws_message` tamper hooks, on one message of
+/// the WebSocket whose handshake is `handshake` (`scope_url` decides the scope matcher). The
+/// new content and whether a hook dropped it; `None` when nothing changed it.
+pub(crate) fn ws_transform(
+    t: &Traffic,
+    handshake: &rewrite::Request,
+    scope_url: &str,
+    from_client: bool,
+    binary: bool,
+    body: &[u8],
+) -> Option<(Vec<u8>, bool)> {
+    let set = t.rewrite_rules().filter(|s| !s.is_empty(PHASE_WS_MESSAGE));
+    let hooks = t.tamper_hooks().filter(|h| !h.is_empty(PHASE_WS_MESSAGE));
+    if set.is_none() && hooks.is_none() {
+        return None;
+    }
+    // Rules: their output (or the message) goes on to the hooks.
+    let ruled = set.and_then(|s| {
+        let scope = in_scope(t, || scope_url.to_owned());
+        catch_unwind(AssertUnwindSafe(|| {
+            s.apply_ws(handshake, from_client, binary, body, scope)
+        }))
+        .unwrap_or_else(|_| {
+            error!(
+                host = %uri_hostname(&handshake.url),
+                class = ERR_CLASS_PANIC,
+                "[traffic] rewrite rules panicked on a WebSocket message, sent as-is"
+            );
+            None
+        })
+    });
+    let hooked = hooks.and_then(|h| {
+        let input = ruled.as_deref().unwrap_or(body);
+        match catch_unwind(AssertUnwindSafe(|| {
+            h.apply_ws(handshake, from_client, binary, input)
+        })) {
+            Ok(r) if r.changed => Some(r),
+            Ok(_) => None,
+            Err(_) => {
+                error!(
+                    host = %uri_hostname(&handshake.url),
+                    class = ERR_CLASS_PANIC,
+                    "[traffic] tamper hooks panicked on a WebSocket message, sent as-is"
+                );
+                None
+            }
+        }
+    });
+    match (hooked, ruled) {
+        (Some(r), _) => Some((r.body, r.dropped)),
+        (None, Some(b)) => Some((b, false)),
+        (None, None) => None,
+    }
+}
+
 fn in_scope(t: &Traffic, url: impl FnOnce() -> String) -> Option<bool> {
     let scope = t.scope.load();
     let s = scope.as_ref().filter(|s| s.rules.has_includes())?;
@@ -762,6 +817,11 @@ impl Sink {
             parent_id,
             fp: flow_fingerprint(flow),
             replay_nonce,
+            annotation: self
+                .t
+                .upgrade()
+                .map(|t| t.intercept().take_note(&flow.id))
+                .unwrap_or_default(),
         }
     }
 
@@ -998,42 +1058,11 @@ impl Sink {
             (last.from_client, last.msg_type == 2, last.content.clone())
         };
         let handshake = engine_request(&flow.request);
-        // Rules: their output (or the message) goes on to the hooks.
-        let ruled = set.and_then(|s| {
-            let scope = in_scope(&t, || item_url(flow, InterceptPhase::Ws));
-            catch_unwind(AssertUnwindSafe(|| {
-                s.apply_ws(&handshake, from_client, binary, &body, scope)
-            }))
-            .unwrap_or_else(|_| {
-                error!(
-                    host = %uri_hostname(&flow.request.url),
-                    class = ERR_CLASS_PANIC,
-                    "[traffic] rewrite rules panicked on a WebSocket message, sent as-is"
-                );
-                None
-            })
-        });
-        let hooked = hooks.and_then(|h| {
-            let input = ruled.as_deref().unwrap_or(&body);
-            match catch_unwind(AssertUnwindSafe(|| {
-                h.apply_ws(&handshake, from_client, binary, input)
-            })) {
-                Ok(r) if r.changed => Some(r),
-                Ok(_) => None,
-                Err(_) => {
-                    error!(
-                        host = %uri_hostname(&flow.request.url),
-                        class = ERR_CLASS_PANIC,
-                        "[traffic] tamper hooks panicked on a WebSocket message, sent as-is"
-                    );
-                    None
-                }
-            }
-        });
-        let (content, dropped) = match (hooked, ruled) {
-            (Some(r), _) => (r.body, r.dropped),
-            (None, Some(b)) => (b, false),
-            (None, None) => return,
+        let url = item_url(flow, InterceptPhase::Ws);
+        let Some((content, dropped)) =
+            ws_transform(&t, &handshake, &url, from_client, binary, &body)
+        else {
+            return;
         };
         let mut guard = ws.messages.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(last) = guard.last_mut() {

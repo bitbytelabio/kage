@@ -78,15 +78,6 @@ pub(super) fn preview(m: &WsMsg) -> String {
     out
 }
 
-/// A message's full text for a viewer: base64 behind a header for binary messages.
-pub(super) fn body_text(m: &WsMsg) -> String {
-    if m.base64 {
-        format!("[binary {} bytes, base64]\n{}", m.size, m.data)
-    } else {
-        m.data.clone()
-    }
-}
-
 /// The Type cell: the message type, marked when kaged stored it cut.
 fn type_label(m: &WsMsg) -> String {
     if m.truncated {
@@ -137,7 +128,6 @@ mod tests {
             ..WsMsg::default()
         };
         assert_eq!(preview(&bin), "[binary 10 bytes]");
-        assert_eq!(body_text(&bin), "[binary 10 bytes, base64]\nAAAA");
     }
 
     #[test]

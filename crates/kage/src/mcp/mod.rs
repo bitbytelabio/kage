@@ -49,7 +49,8 @@ const INSTRUCTIONS: &str = "kage: a Burp Suite for agents. Typed tools cover the
 #[derive(clap::Args)]
 pub(crate) struct McpArgs {
     /// Typed tools, one per registry function: core (history, http, issue, job, scan, scope,
-    /// oast, export, import, audit, ws, icpt, diff), all, none, or comma-separated namespaces.
+    /// oast, export, import, audit, ws, icpt, diff, codec), all, none, or comma-separated
+    /// namespaces.
     #[arg(long, default_value = "core", env = "KAGE_MCP_TOOLS")]
     tools: String,
     /// Confirm calls with the user (MCP elicitation) before they run: auto (sends, when the

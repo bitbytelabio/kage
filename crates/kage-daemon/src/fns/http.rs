@@ -1,7 +1,6 @@
 //! `http.*` and `diff`: the Repeater with response fingerprints, diffs, placeholders, scope
 //! warnings and request budgets.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use kage_proxy::{
@@ -922,47 +921,54 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("http.ws", Effect::Sends)
             .takes_secrets()
-            .doc("WebSocket repeater: connect (handshake headers from `from` or given), send messages in order, collect replies until idle, record the conversation. At most 200 sent and 500 received messages; each shown clipped to 512 bytes.")
+            .doc("WebSocket repeater, one shot: connect (handshake headers: every request header of `from`, then set_header; persona adds its cookies and auth), send messages in order, collect replies until idle, record the conversation. Messages are strings or maps {data, binary, delay_ms}; placeholders expand in the URL, headers and text messages. At most 200 sent and 500 received messages; each shown clipped to 512 bytes. To keep a connection open use ws.open.")
             .arg("url", "string", "ws:// or wss:// (or http(s)://) URL")
             .returns("map")
             .opts(&[
-                ("messages", "array", "strings (text frames) to send"),
+                ("messages", "array", "strings, or maps {data, binary, delay_ms}, to send"),
                 ("set_header", "array", "handshake header lines"),
                 ("from", "string", "exchange whose request headers seed the handshake"),
+                ("persona", "string", "add this persona's cookies and auth"),
                 ("idle_ms", "int", "stop after this much silence"),
+                ("binary", "bool", "string messages are base64 binary frames"),
+                ("delay_ms", "int", "wait before each string message (0-60000)"),
+                ("timeout", "int", "whole conversation, ms (default 60000, 1000-300000)"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("http.ws", &v);
-            let url = a.req_str("url")?;
-            let http_url = url.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
-            crate::egress::check(&cx, &http_url).await?;
-            let mut headers: Vec<ReplayHeader> = Vec::new();
-            let mut parent = String::new();
-            if a.get("from").is_some() {
-                let h = ex_id(&a, "from")?;
-                parent.clone_from(&h.id);
-                let d = Arc::clone(&cx.d);
-                let parts = tokio::task::spawn_blocking(move || d.traffic.exchange_parts(&h.id))
-                    .await
-                    .map_err(|e| CallError::runtime(e.to_string()))?
-                    .map_err(proxy_err)?;
-                for (k, v) in parts.req_head.lines().skip(1).filter_map(|l| l.split_once(':')) {
-                    let k = k.trim();
-                    if ["origin", "cookie", "authorization", "sec-websocket-protocol", "user-agent"].contains(&k.to_ascii_lowercase().as_str()) {
-                        headers.push(ReplayHeader { name: k.to_owned(), value: v.trim().to_owned() });
-                    }
-                }
+            let raw_url = a.req_str("url")?;
+            let mut messages = ws_messages(&a)?;
+            let timeout = a.i64_or("timeout", 60_000)?;
+            if !(1_000..=300_000).contains(&timeout) {
+                return Err(CallError::usage(format!("timeout must be 1000 to 300000 ms, got {timeout}")));
             }
-            for (k, v) in header_list(&a, "set_header") {
-                headers.retain(|h| !h.name.eq_ignore_ascii_case(&k));
-                headers.push(ReplayHeader { name: k, value: v });
-            }
-            let messages: Vec<WsReplayMessage> = a
-                .strings("messages")
-                .into_iter()
-                .take(kage_proxy::MAX_WS_REPLAY_MESSAGES)
-                .map(|m| WsReplayMessage { data: m.into_bytes(), binary: false, delay_ms: 0 })
+            let (url, headers, parent) = super::ws::handshake_headers(&cx, &a, &raw_url).await?;
+            crate::egress::check(&cx, &super::ws::http_form(&url)).await?;
+            // Placeholders in text messages.
+            let texts: Vec<String> = messages
+                .iter()
+                .filter(|m| !m.binary)
+                .filter_map(|m| String::from_utf8(m.data.clone()).ok())
                 .collect();
+            if !texts.is_empty() {
+                let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                let probes = oast_probes(&cx, &refs).await?;
+                let cx2 = cx.clone();
+                messages = tokio::task::spawn_blocking(move || -> Result<Vec<WsReplayMessage>, CallError> {
+                    for m in &mut messages {
+                        if m.binary {
+                            continue;
+                        }
+                        let Ok(text) = std::str::from_utf8(&m.data) else { continue };
+                        let e = super::expand::expand_text(&cx2, text, &probes)?;
+                        cx2.s.remember_secrets(&e.secrets);
+                        m.data = e.text.into_bytes();
+                    }
+                    Ok(messages)
+                })
+                .await
+                .map_err(|e| CallError::runtime(e.to_string()))??;
+            }
             spend_async(&cx, 1).await?;
             let res = cx
                 .d
@@ -978,7 +984,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         resolve: crate::egress::EgressGate::for_session(&cx).map(kage_intruder::gated_resolve),
                         ..WsReplayRequest::default()
                     },
-                    Some(tokio::time::Instant::now() + Duration::from_secs(60)),
+                    Some(tokio::time::Instant::now() + Duration::from_millis(u64::try_from(timeout).unwrap_or(60_000))),
                 )
                 .await
                 .map_err(|e| CallError::runtime(format!("ws: {e}")))?;
@@ -993,6 +999,79 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
 }
 
+/// `http.ws` messages: strings (base64 when `binary`, each after `delay_ms`) or maps
+/// `{data, binary, delay_ms}`. A single string is one message.
+fn ws_messages(a: &Args<'_>) -> Result<Vec<WsReplayMessage>, CallError> {
+    let binary = a.bool("binary")?;
+    let delay = a.i64_or("delay_ms", 0)?;
+    if !(0..=60_000).contains(&delay) {
+        return Err(CallError::usage("delay_ms must be 0 to 60000"));
+    }
+    let items: Vec<Value> = match a.get("messages") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(other) => vec![other.clone()],
+    };
+    if items.len() > kage_proxy::MAX_WS_REPLAY_MESSAGES {
+        return Err(CallError::usage(format!(
+            "at most {} messages",
+            kage_proxy::MAX_WS_REPLAY_MESSAGES
+        )));
+    }
+    let decode = |i: usize, s: &str| {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(s.trim())
+            .map_err(|_| CallError::usage(format!("messages[{i}] is not valid base64")))
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| match item {
+            Value::Object(m) => {
+                let o = Args::new("http.ws", item);
+                let bin = o.bool("binary")?;
+                let data = m
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CallError::usage(format!("messages[{i}] needs data")))?;
+                let delay = o.i64_or("delay_ms", 0)?;
+                if !(0..=60_000).contains(&delay) {
+                    return Err(CallError::usage(format!(
+                        "messages[{i}].delay_ms must be 0 to 60000"
+                    )));
+                }
+                Ok(WsReplayMessage {
+                    data: if bin {
+                        decode(i, data)?
+                    } else {
+                        data.as_bytes().to_vec()
+                    },
+                    binary: bin,
+                    delay_ms: u64::try_from(delay).unwrap_or(0),
+                })
+            }
+            Value::String(text) => Ok(WsReplayMessage {
+                data: if binary {
+                    decode(i, text)?
+                } else {
+                    text.as_bytes().to_vec()
+                },
+                binary,
+                delay_ms: u64::try_from(delay).unwrap_or(0),
+            }),
+            Value::Number(n) => Ok(WsReplayMessage {
+                data: n.to_string().into_bytes(),
+                binary: false,
+                delay_ms: u64::try_from(delay).unwrap_or(0),
+            }),
+            _ => Err(CallError::usage(format!(
+                "messages[{i}] must be a string or {{data, binary, delay_ms}}"
+            ))),
+        })
+        .collect()
+}
+
 fn id_empty(v: &Value) -> bool {
     v["id"].as_str().is_none_or(str::is_empty)
 }
@@ -1000,6 +1079,40 @@ fn id_empty(v: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_messages_take_strings_and_maps() {
+        let msgs = |v: Value| ws_messages(&Args::new("http.ws", &v));
+        let m = msgs(json!({"messages": ["{\"a\":1,\"b\":2}", {"data": "AAE=", "binary": true, "delay_ms": 5}]}))
+            .expect("messages");
+        assert_eq!(m.len(), 2, "a JSON text with commas stays one message");
+        assert_eq!(m[0].data, br#"{"a":1,"b":2}"#);
+        assert!(!m[0].binary);
+        assert_eq!(
+            (m[1].data.as_slice(), m[1].binary, m[1].delay_ms),
+            (&[0u8, 1][..], true, 5)
+        );
+        let one = msgs(json!({"messages": "x,y"})).expect("one string");
+        assert_eq!(one.len(), 1);
+        let bin =
+            msgs(json!({"messages": ["AAE="], "binary": true, "delay_ms": 7})).expect("binary");
+        assert_eq!(
+            (bin[0].data.as_slice(), bin[0].delay_ms),
+            (&[0u8, 1][..], 7)
+        );
+        assert_eq!(
+            msgs(json!({"messages": ["ok", "!!"], "binary": true}))
+                .expect_err("bad base64")
+                .message,
+            "messages[0] is not valid base64"
+        );
+        assert!(
+            msgs(json!({"messages": [{"binary": true}]})).is_err(),
+            "a map needs data"
+        );
+        assert!(msgs(json!({"delay_ms": 60_001})).is_err());
+        assert!(msgs(json!({})).expect("none").is_empty());
+    }
 
     fn wire(written: &str, expanded: &str) -> String {
         wire_raw(written, expanded)

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use kage_intruder::{RunConfig, TableRow, TableSink};
-use kage_proxy::{NewIssue, RawExchange, ReplayMode};
+use kage_proxy::{NewIssue, RawExchange, ReplayMode, WsReplayMessage, WsReplayRequest};
 use kage_scan::Confidence;
 use kage_script::engine::{ExecOptions, MAX_OPS_CEILING};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
@@ -250,55 +250,13 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             .map_err(CallError::usage)?
             .to_owned(),
         (None, None) => {
-            let at = positions(&request, a)?;
+            let at = positions(&request, a, "raw")?;
             // Tuples follow the request order.
             let originals;
             (originals, fixed) = at.template(&mut request);
-            let mut sets: Vec<Vec<String>> = match a.get("sets") {
-                Some(Value::Array(s)) => {
-                    let read = super::payloads::file_reader(&cx.d);
-                    s.iter()
-                        .map(|spec| super::payloads::set_of(spec, &read))
-                        .collect::<Result<_, _>>()?
-                }
-                Some(_) => return Err(CallError::usage("sets is an array of payload sets")),
-                None if payloads.is_empty() => {
-                    return Err(CallError::usage(
-                        "pass --payloads (an array, or @file with one payload per line) or --sets",
-                    ));
-                }
-                None => vec![payloads.clone()],
-            };
-            let rules = super::payloads::rules(&a.strings("process"))?;
-            if !rules.is_empty() {
-                for s in &mut sets {
-                    for p in s.iter_mut() {
-                        *p = super::payloads::process(p, &rules)?;
-                    }
-                }
-            }
-            attack = a.str_or("attack", "sniper").to_ascii_lowercase();
-            // Sets follow the positions as given (`positions` checked their count).
-            if sets.len() > 1 {
-                let mut by_position = std::mem::take(&mut sets);
-                sets = at
-                    .given
-                    .iter()
-                    .map(|&i| std::mem::take(&mut by_position[i]))
-                    .collect();
-            }
-            let tuples = super::payloads::combos(
-                &attack,
-                &originals,
-                &sets,
-                usize::try_from(max)
-                    .unwrap_or(usize::MAX)
-                    .min(super::payloads::MAX_COMBOS),
-            )?;
-            for mut t in tuples {
-                for &i in &fixed {
-                    t.insert(i, "%s".to_owned());
-                }
+            let tuples;
+            (attack, tuples) = combo_tuples(cx, a, &at, &originals, &fixed, &payloads, max)?;
+            for t in tuples {
                 if t.iter().any(|p| p.contains(['\n', '\r', COMBO_SEP])) {
                     return Err(CallError::usage("payloads cannot contain CR, LF or \\x1f"));
                 }
@@ -533,6 +491,335 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         finish(&d, id, &session, state, &err, json!({"sent": n}));
     });
     Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
+}
+
+/// The payload tuples of an intruder-style job, in template order: one payload set per
+/// position (`sets`, or `payloads` for all), processed (`process`), combined per `attack`
+/// (at most `max`), with `%s` at the `fixed` slots. Also returns the attack.
+fn combo_tuples(
+    cx: &Cx,
+    a: &Args<'_>,
+    at: &Positions,
+    originals: &[String],
+    fixed: &[usize],
+    payloads: &[String],
+    max: i64,
+) -> Result<(String, Vec<Vec<String>>), CallError> {
+    let mut sets: Vec<Vec<String>> = match a.get("sets") {
+        Some(Value::Array(s)) => {
+            let read = super::payloads::file_reader(&cx.d);
+            s.iter()
+                .map(|spec| super::payloads::set_of(spec, &read))
+                .collect::<Result<_, _>>()?
+        }
+        Some(_) => return Err(CallError::usage("sets is an array of payload sets")),
+        None if payloads.is_empty() => {
+            return Err(CallError::usage(
+                "pass --payloads (an array, or @file with one payload per line) or --sets",
+            ));
+        }
+        None => vec![payloads.to_vec()],
+    };
+    let rules = super::payloads::rules(&a.strings("process"))?;
+    if !rules.is_empty() {
+        for s in &mut sets {
+            for p in s.iter_mut() {
+                *p = super::payloads::process(p, &rules)?;
+            }
+        }
+    }
+    let attack = a.str_or("attack", "sniper").to_ascii_lowercase();
+    // Sets follow the positions as given (`positions` checked their count).
+    if sets.len() > 1 {
+        let mut by_position = std::mem::take(&mut sets);
+        sets = at
+            .given
+            .iter()
+            .map(|&i| std::mem::take(&mut by_position[i]))
+            .collect();
+    }
+    let mut tuples = super::payloads::combos(
+        &attack,
+        originals,
+        &sets,
+        usize::try_from(max)
+            .unwrap_or(usize::MAX)
+            .min(super::payloads::MAX_COMBOS),
+    )?;
+    for t in &mut tuples {
+        for &i in fixed {
+            t.insert(i, "%s".to_owned());
+        }
+    }
+    Ok((attack, tuples))
+}
+
+/// `template` with each `%s` replaced by the next of `words`, in order.
+fn fill(template: &str, words: &[String]) -> String {
+    let mut out =
+        String::with_capacity(template.len() + words.iter().map(String::len).sum::<usize>());
+    let mut words = words.iter();
+    let mut rest = template;
+    while let Some(at) = rest.find("%s") {
+        out.push_str(&rest[..at]);
+        match words.next() {
+            Some(w) => out.push_str(w),
+            None => out.push_str("%s"),
+        }
+        rest = &rest[at + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A WebSocket Intruder job: for each payload combination, a fresh connection (the handshake
+/// of `url`, `from`, set_header and persona) that sends the `prelude` frames, then `message`
+/// with the payloads in its positions, and collects replies until idle. Each combination is
+/// one row (label: its index) and one recorded exchange.
+async fn start_ws_intruder(cx: &Cx, v: &Value, resume: Option<Resume>) -> Result<Value, CallError> {
+    let a = Args::new("job.start", v);
+    let raw_url = a.req_str("url")?;
+    let mut message = a.req_str("message")?;
+    let payloads: Vec<String> = a.strings("payloads");
+    let max = a.i64_or("max_requests", DEFAULT_MAX_REQUESTS)?.max(1);
+    let at = positions(&message, &a, "message")?;
+    let (originals, fixed) = at.template(&mut message);
+    let (attack, tuples) = combo_tuples(cx, &a, &at, &originals, &fixed, &payloads, max)?;
+    let prelude: Vec<String> = match a.get("prelude") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|p| p.as_str().map_or_else(|| p.to_string(), str::to_owned))
+            .collect(),
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(_) => return Err(CallError::usage("prelude is an array of text frames")),
+    };
+    if prelude.len() + 1 > kage_proxy::MAX_WS_REPLAY_MESSAGES {
+        return Err(CallError::usage("prelude: too many frames"));
+    }
+    let idle_ms = a.i64_or("idle_ms", 1_000)?;
+    if !(1..=30_000).contains(&idle_ms) {
+        return Err(CallError::usage("idle_ms must be 1 to 30000"));
+    }
+    let concurrency = a.i64_or("concurrency", 4)?.clamp(1, 32);
+    let grep: Vec<regex::Regex> = a
+        .strings("grep")
+        .iter()
+        .map(|g| regex::Regex::new(g).map_err(|e| CallError::usage(format!("grep {g:?}: {e}"))))
+        .collect::<Result<_, _>>()?;
+    let extract: Vec<regex::Regex> = a
+        .strings("extract")
+        .iter()
+        .map(|g| regex::Regex::new(g).map_err(|e| CallError::usage(format!("extract {g:?}: {e}"))))
+        .collect::<Result<_, _>>()?;
+    let (url, headers, parent) = super::ws::handshake_headers(cx, &a, &raw_url).await?;
+    let http_url = super::ws::http_form(&url);
+    crate::egress::check(cx, &http_url).await?;
+    let host = url::Url::parse(&http_url)
+        .map_err(|e| CallError::usage(format!("url: {e}")))?
+        .host_str()
+        .unwrap_or_default()
+        .to_owned();
+    let rate = rps(cx, &a)?;
+    let pool_name = pool_of(cx, &a)?;
+    let pool = cx.d.pools.get(&pool_name)?;
+    let planned = tuples.len() as i64;
+    let spec = json!({"url": url, "from": parent, "attack": attack, "requests": tuples.len(), "max_requests": max});
+    let job = Resume::or_new(resume, || {
+        cx.d.jobs.create(
+            &cx.d.state,
+            "ws_intruder",
+            &cx.s.id,
+            &a.str_or("label", ""),
+            planned,
+            &spec,
+            &pool_name,
+        )
+    })?;
+    let (id, live, done) = (job.id, job.live, job.done);
+    let mut cx2 = cx.clone();
+    cx2.job = Some(Arc::clone(&live.ctl));
+    let resolve = crate::egress::EgressGate::for_session(cx).map(kage_intruder::gated_resolve);
+    let shared = Arc::new(WsAttack {
+        url,
+        headers,
+        parent,
+        prelude,
+        template: message,
+        fixed,
+        idle_ms: u64::try_from(idle_ms).unwrap_or(1_000),
+        grep,
+        extract,
+        resolve,
+        host,
+        rate,
+        pool,
+    });
+    tokio::spawn(async move {
+        let d = Arc::clone(&cx2.d);
+        let stopped: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+        let sem = Arc::new(tokio::sync::Semaphore::new(
+            usize::try_from(concurrency).unwrap_or(4),
+        ));
+        let mut running = tokio::task::JoinSet::new();
+        let mut sent = job.done_count;
+        for (i, words) in tuples.into_iter().enumerate() {
+            if done.contains(&i.to_string()) {
+                continue;
+            }
+            if live.cancel.is_cancelled() {
+                break;
+            }
+            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                break;
+            };
+            sent += 1;
+            let (cx3, at, stopped) = (cx2.clone(), Arc::clone(&shared), Arc::clone(&stopped));
+            running.spawn(async move {
+                let _permit = permit;
+                at.attempt(&cx3, id, i, words, &stopped).await;
+            });
+            // Finished attempts free their results as they go.
+            while running.try_join_next().is_some() {}
+        }
+        while running.join_next().await.is_some() {}
+        let stop = stopped.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (state, err) = match stop {
+            Some(why) => ("done", why),
+            None if live.cancel.is_cancelled() => ("cancelled", String::new()),
+            None => ("done", String::new()),
+        };
+        let sid = cx2.s.id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            finish(&d, id, &sid, state, &err, json!({"sent": sent}))
+        })
+        .await;
+    });
+    Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
+}
+
+/// What every attempt of a WebSocket Intruder job shares.
+struct WsAttack {
+    url: String,
+    headers: Vec<kage_proxy::ReplayHeader>,
+    parent: String,
+    prelude: Vec<String>,
+    /// The message with `%s` in its positions.
+    template: String,
+    /// Slots of the template that are literal `%s` (filled with `%s` again).
+    fixed: Vec<usize>,
+    idle_ms: u64,
+    grep: Vec<regex::Regex>,
+    extract: Vec<regex::Regex>,
+    resolve: Option<kage_intruder::Resolve>,
+    host: String,
+    rate: f64,
+    pool: Arc<crate::pools::Pool>,
+}
+
+impl WsAttack {
+    /// Runs combination `i` (`words`) and records its row; a budget stop or cancel is noted
+    /// in `stopped` and ends the job.
+    async fn attempt(
+        &self,
+        cx: &Cx,
+        id: i64,
+        i: usize,
+        words: Vec<String>,
+        stopped: &std::sync::Mutex<Option<String>>,
+    ) {
+        let Some(ctl) = cx.job.clone() else {
+            return;
+        };
+        if ctl.gate().await.is_err() {
+            return;
+        }
+        tokio::select! {
+            () = cx.d.pacer.acquire(&self.host, self.rate) => {}
+            () = ctl.cancel.cancelled() => return,
+        }
+        let Ok(_slot) = self.pool.acquire(&self.host, Some(&ctl)).await else {
+            return;
+        };
+        if let Err(e) = super::http::spend_async(cx, 1).await {
+            stopped
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert(format!("stopped: {}", e.message));
+            ctl.cancel.cancel();
+            return;
+        }
+        let frame = fill(&self.template, &words);
+        let messages: Vec<WsReplayMessage> = self
+            .prelude
+            .iter()
+            .chain(std::iter::once(&frame))
+            .map(|m| WsReplayMessage {
+                data: m.as_bytes().to_vec(),
+                binary: false,
+                delay_ms: 0,
+            })
+            .collect();
+        let res =
+            cx.d.traffic
+                .replay_ws(
+                    WsReplayRequest {
+                        url: self.url.clone(),
+                        headers: self.headers.clone(),
+                        messages,
+                        idle_ms: self.idle_ms,
+                        resolve: self.resolve.clone(),
+                        parent_id: self.parent.clone(),
+                        tag: cx.s.tag.clone(),
+                        origin: kage_proxy::origin::INTRUDER.to_owned(),
+                    },
+                    Some(tokio::time::Instant::now() + Duration::from_secs(60)),
+                )
+                .await;
+        let shown: Vec<&str> = words
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| !self.fixed.contains(k))
+            .map(|(_, w)| w.as_str())
+            .collect();
+        let mut row = Row {
+            words: shown.join("/"),
+            label: i.to_string(),
+            ..Row::default()
+        };
+        match res {
+            Ok(r) => {
+                let replies: Vec<&kage_proxy::StreamMessage> =
+                    r.messages.iter().filter(|m| m.direction == "s2c").collect();
+                let text: String = replies
+                    .iter()
+                    .map(|m| m.payload.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut extra: Value =
+                    serde_json::from_str(&grep_extract(&text, &self.grep, &self.extract))
+                        .unwrap_or_else(|_| json!({}));
+                extra["received"] = json!(r.received);
+                extra["closed"] = json!(r.closed);
+                extra["close_code"] = json!(r.close_code);
+                row.status = i64::from(r.status);
+                row.length = replies.iter().map(|m| i64::from(m.size)).sum();
+                row.wc = replies.len() as i64;
+                row.ttfb_us = r.duration_ms.saturating_mul(1000);
+                row.exchange = r.exchange_id;
+                row.extra = extra.to_string();
+            }
+            Err(e) => {
+                if ctl.cancel.is_cancelled() {
+                    // Cut short by a cancel: run again on resume.
+                    return;
+                }
+                row.error = e.to_string();
+            }
+        }
+        let d = Arc::clone(&cx.d);
+        let _ = tokio::task::spawn_blocking(move || jobs::add_row(&d.state, id, &row)).await;
+    }
 }
 
 /// Exchange ids a job targets: `ids`/`from` (comma lists) or recent in-scope exchanges of `host`.
@@ -1381,10 +1668,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.start", Effect::Sends)
             .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active checks on --from IDs or --host: every built-in active check by default (--builtin to pick; scan.rules lists them, kind=active), or your Rhai `fn check(ex)` scripts (--checks FILE|DIR, --source) returning issue maps {title, severity, confidence, evidence, detail, cwe, remediation}; blind payloads use {{oast}} and their hits are filed when they arrive), crawl (a breadth-first spider from --url/--from over the scope, or the seeds' hosts without one: links, GET forms, script paths, robots.txt and sitemap.xml; pages recorded as origin spider; --browser PROFILE reads links from the live DOM and captures XHR; --max-pages, --max-depth), script (--source; --max_ops caps Rhai operations (default and max 50000000), --timeout caps wall-clock seconds (default 3600, max 86400); prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
-            .arg("kind", "string", "intruder, scan, crawl, script, authz or sequencer")
+            .arg("kind", "string", "intruder, ws_intruder, scan, crawl, script, authz or sequencer")
             .enum_values(
                 "kind",
-                &["intruder", "scan", "crawl", "script", "authz", "sequencer"],
+                &["intruder", "ws_intruder", "scan", "crawl", "script", "authz", "sequencer"],
             )
             .returns("map")
             .opts(&[
@@ -1436,6 +1723,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("submit_forms", "bool", "crawl: also POST the forms found with default values (spa: submit non-GET forms)"),
                 ("avoid", "string", "crawl: regex of element texts never clicked (default: logout, sign out, delete, remove, destroy, unsubscribe, deactivate, cancel)"),
                 ("max_actions", "int", "crawl spa: actions queued per state (default 30, 1..=200)"),
+                ("message", "string", "ws_intruder: the frame sent with payloads at --marker/--markers/--offsets (offsets index this text)"),
+                ("prelude", "array", "ws_intruder: text frames sent first on each connection"),
+                ("idle_ms", "int", "ws_intruder: stop reading after this much silence (default 1000, at most 30000)"),
                 ("label", "string", "label"),
             ]),
         |cx: Cx, v| async move {
@@ -1600,8 +1890,9 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                     }
                     start_authz_resolved(cx, &v3, resume)
                 }
+                "ws_intruder" => start_ws_intruder(cx, &v, resume).await,
                 o => Err(CallError::usage(format!(
-                    "job kind must be intruder, scan, crawl, script, authz or sequencer, got {o:?}"
+                    "job kind must be intruder, ws_intruder, scan, crawl, script, authz or sequencer, got {o:?}"
                 ))),
             }
         }
@@ -1800,7 +2091,7 @@ fn register_more(r: &mut Registry<Cx>) {
             }
             let args = jobs::args(&cx.d.state, id)?
                 .ok_or_else(|| CallError::not_found(format!("job {id} has no recorded arguments (started before kage could resume jobs)")))?;
-            let col = if row["kind"] == "intruder" { "label" } else { "words" };
+            let col = if row["kind"] == "intruder" || row["kind"] == "ws_intruder" { "label" } else { "words" };
             let d = Arc::clone(&cx.d);
             let (done, done_count, cursor) = tokio::task::spawn_blocking(move || {
                 (jobs::done_keys(&d.state, id, col), jobs::done_count(&d.state, id), jobs::cursor(&d.state, id))
@@ -1927,7 +2218,7 @@ impl Positions {
 /// The payload positions of an intruder job from `marker`/`markers` (texts found in
 /// `request`) or `offsets` (byte ranges into `raw`, which must be `request` as sent), with
 /// the count of `sets` checked against them before any set is built: each may be large.
-fn positions(request: &str, a: &Args<'_>) -> Result<Positions, CallError> {
+fn positions(request: &str, a: &Args<'_>, key: &str) -> Result<Positions, CallError> {
     let mut markers: Vec<String> = a.str("marker").into_iter().collect();
     markers.extend(a.strings("markers"));
     let (p, what) = match a.get("offsets") {
@@ -1935,10 +2226,10 @@ fn positions(request: &str, a: &Args<'_>) -> Result<Positions, CallError> {
             return Err(CallError::usage("pass offsets or marker/markers, not both"));
         }
         Some(v) => {
-            if a.str("raw").as_deref() != Some(request) {
-                return Err(CallError::usage(
-                    "offsets are byte ranges into raw: pass raw, without vault placeholders when it edits a recorded exchange",
-                ));
+            if a.str(key).as_deref() != Some(request) {
+                return Err(CallError::usage(format!(
+                    "offsets are byte ranges into {key}: pass {key}, without vault placeholders when it edits a recorded exchange",
+                )));
             }
             let spans = offsets(request, v)?;
             let given = (0..spans.len()).collect();
@@ -2077,7 +2368,43 @@ mod tests {
     }
 
     fn pos(request: &str, v: Value) -> Result<Positions, CallError> {
-        positions(request, &Args::new("job.start", &v))
+        positions(request, &Args::new("job.start", &v), "raw")
+    }
+
+    #[test]
+    fn ws_intruder_positions_use_the_message() {
+        let msg = r#"{"op":"get","id":1}"#;
+        let v = json!({"message": msg, "offsets": [[17, 18]]});
+        let p = positions(msg, &Args::new("job.start", &v), "message").expect("offsets");
+        assert_eq!(p.spans, vec![std::ops::Range { start: 17, end: 18 }]);
+        let raw_only = json!({"raw": msg, "offsets": [[17, 18]]});
+        let e = positions(msg, &Args::new("job.start", &raw_only), "message")
+            .expect_err("offsets index the message");
+        assert!(
+            e.message
+                .starts_with("offsets are byte ranges into message"),
+            "{}",
+            e.message
+        );
+        let mut template = msg.to_owned();
+        let (originals, fixed) = p.template(&mut template);
+        assert_eq!(
+            (template.as_str(), originals, fixed),
+            (r#"{"op":"get","id":%s}"#, vec!["1".to_owned()], vec![])
+        );
+    }
+
+    #[test]
+    fn fill_replaces_slots_in_order() {
+        let words = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(fill("a=%s&b=%s", &words(&["1", "2"])), "a=1&b=2");
+        assert_eq!(
+            fill("%s%s", &words(&["x", "%s"])),
+            "x%s",
+            "a literal %s goes back"
+        );
+        assert_eq!(fill("no slots", &words(&["1"])), "no slots");
+        assert_eq!(fill("%s and %s", &words(&["only"])), "only and %s");
     }
 
     fn usage(r: Result<Positions, CallError>) -> String {

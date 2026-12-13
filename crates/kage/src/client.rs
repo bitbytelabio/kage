@@ -13,6 +13,8 @@ use kage_rpc::v1::kage_client::KageClient;
 use kage_rpc::v1::{CallReq, OpenSessionReq};
 use kage_rpc::{PROTOCOL, RpcError, exit};
 use serde_json::Value;
+use tonic::metadata::{Ascii, MetadataValue};
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 
 /// How long `kage` waits for a spawned daemon.
@@ -74,12 +76,29 @@ pub(crate) fn session_key(flag: Option<&str>) -> String {
     format!("tty:{}", std::os::unix::process::parent_id())
 }
 
+/// Adds `authorization: Bearer <token>` to every call of a remote connection.
+#[derive(Clone, Default)]
+pub(crate) struct Auth(Option<MetadataValue<Ascii>>);
+
+impl tonic::service::Interceptor for Auth {
+    fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+        if let Some(v) = &self.0 {
+            req.metadata_mut().insert("authorization", v.clone());
+        }
+        Ok(req)
+    }
+}
+
+/// The channel of a connection: the daemon socket, or a control port with its token.
+pub(crate) type Chan = InterceptedService<Channel, Auth>;
+
 /// A connection to the project's daemon.
 pub(crate) struct Conn {
-    pub boot: BootstrapClient<Channel>,
-    pub api: KageClient<Channel>,
+    pub boot: BootstrapClient<Chan>,
+    pub api: KageClient<Chan>,
     pub hello: HelloResp,
-    pub paths: DaemonPaths,
+    /// The local daemon's files; `None` over `--remote`.
+    pub paths: Option<DaemonPaths>,
     /// The session key this invocation acts as.
     pub session: String,
 }
@@ -88,27 +107,91 @@ fn daemon_err(msg: impl Into<String>) -> RpcError {
     RpcError::new("daemon_unavailable", msg, exit::DAEMON)
 }
 
-async fn dial(
-    paths: &DaemonPaths,
-) -> Result<(BootstrapClient<Channel>, KageClient<Channel>, HelloResp), RpcError> {
-    let rec = Record::read(&paths.record)
-        .map_err(|e| daemon_err(format!("read {}: {e}", paths.record.display())))?;
-    let ch = kage_rpc::uds::connect(&rec.socket)
-        .await
-        .map_err(|e| daemon_err(format!("connect {}: {e}", rec.socket.display())))?;
-    let mut boot = BootstrapClient::new(ch.clone());
+/// `kage --remote HOST:PORT`: every connection goes to that control port with `token`.
+pub(crate) struct Remote {
+    pub addr: String,
+    token: String,
+}
+
+static REMOTE: std::sync::OnceLock<Remote> = std::sync::OnceLock::new();
+
+pub(crate) fn set_remote(addr: String, token: String) {
+    let _ = REMOTE.set(Remote { addr, token });
+}
+
+pub(crate) fn remote() -> Option<&'static Remote> {
+    REMOTE.get()
+}
+
+const REMOTE_HINT: &str = "start kaged with --control-tcp 127.0.0.1:PORT; from another host tunnel it: ssh -L PORT:127.0.0.1:PORT host";
+
+/// The clients of `ch`, and the daemon's hello.
+async fn hello(
+    ch: Channel,
+    auth: Auth,
+) -> Result<(BootstrapClient<Chan>, KageClient<Chan>, HelloResp), tonic::Status> {
+    let mut boot = BootstrapClient::with_interceptor(ch.clone(), auth.clone());
     let hello = boot
         .hello(HelloReq {
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol: PROTOCOL,
         })
-        .await
-        .map_err(|s| daemon_err(format!("hello: {}", s.message())))?
+        .await?
         .into_inner();
-    let api = KageClient::new(ch)
+    let api = KageClient::with_interceptor(ch, auth)
         .max_decoding_message_size(64 << 20)
         .max_encoding_message_size(64 << 20);
     Ok((boot, api, hello))
+}
+
+async fn dial(
+    paths: &DaemonPaths,
+) -> Result<(BootstrapClient<Chan>, KageClient<Chan>, HelloResp), RpcError> {
+    let rec = Record::read(&paths.record)
+        .map_err(|e| daemon_err(format!("read {}: {e}", paths.record.display())))?;
+    let ch = kage_rpc::uds::connect(&rec.socket)
+        .await
+        .map_err(|e| daemon_err(format!("connect {}: {e}", rec.socket.display())))?;
+    hello(ch, Auth::default())
+        .await
+        .map_err(|s| daemon_err(format!("hello: {}", s.message())))
+}
+
+/// Connects to the control port of `--remote` (no spawning, no protocol restart).
+async fn connect_remote(r: &Remote, session: String) -> Result<Conn, RpcError> {
+    let token = MetadataValue::try_from(format!("Bearer {}", r.token)).map_err(|_| {
+        RpcError::new(
+            "usage",
+            "the control token has characters a header cannot carry",
+            exit::USAGE,
+        )
+    })?;
+    let ch = kage_rpc::tcp::connect(&r.addr).await.map_err(|e| {
+        daemon_err(format!("cannot reach kaged at {}: {e}", r.addr)).with_hint(REMOTE_HINT)
+    })?;
+    let (boot, api, hello) = hello(ch, Auth(Some(token)))
+        .await
+        .map_err(|s| RpcError::from_status(&s))?;
+    if hello.protocol != PROTOCOL {
+        return Err(RpcError::new(
+            "protocol",
+            format!(
+                "kaged at {} speaks protocol {} (this kage: {PROTOCOL}, version {})",
+                r.addr,
+                hello.protocol,
+                env!("CARGO_PKG_VERSION")
+            ),
+            exit::DAEMON,
+        )
+        .with_hint("use a kage of the daemon's version"));
+    }
+    Ok(Conn {
+        boot,
+        api,
+        hello,
+        paths: None,
+        session,
+    })
 }
 
 /// Whether `line` (an active-work entry) is the lease of `key`.
@@ -135,7 +218,10 @@ pub(crate) fn read_only() -> bool {
 /// Connects to the daemon of `data`, spawning a managed one when none runs. `spawn = false`
 /// only attaches.
 pub(crate) async fn connect(data: &Path, session: String, spawn: bool) -> Result<Conn, RpcError> {
-    let mut c = connect_rw(data, session, spawn).await?;
+    let mut c = match remote() {
+        Some(r) => connect_remote(r, session).await?,
+        None => connect_rw(data, session, spawn).await?,
+    };
     if READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
         let s = c
             .open_session(kage_rpc::v1::OpenSessionReq {
@@ -182,7 +268,7 @@ async fn connect_rw(data: &Path, session: String, spawn: bool) -> Result<Conn, R
                     boot,
                     api,
                     hello,
-                    paths,
+                    paths: Some(paths),
                     session,
                 });
             }
@@ -200,7 +286,7 @@ async fn connect_rw(data: &Path, session: String, spawn: bool) -> Result<Conn, R
 
 /// Protocol mismatch: restart an idle managed daemon, else refuse (exit 4).
 async fn skew(
-    mut boot: BootstrapClient<Channel>,
+    mut boot: BootstrapClient<Chan>,
     hello: &HelloResp,
     session: &str,
     paths: &DaemonPaths,
@@ -253,6 +339,17 @@ pub(crate) fn set_idempotency_key(k: String) {
 }
 
 impl Conn {
+    /// The local daemon's files, or the usage error of `what` over `--remote`.
+    pub(crate) fn local_paths(&self, what: &str) -> Result<&DaemonPaths, RpcError> {
+        self.paths.as_ref().ok_or_else(|| {
+            RpcError::new(
+                "usage",
+                format!("{what} works with a local daemon only; drop --remote"),
+                exit::USAGE,
+            )
+        })
+    }
+
     /// Calls a registry function with JSON arguments.
     pub(crate) async fn call(&mut self, func: &str, args: Value) -> Result<Value, RpcError> {
         let key = IDEMPOTENCY_KEY.get().cloned().unwrap_or_default();

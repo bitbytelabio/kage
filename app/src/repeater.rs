@@ -7,7 +7,8 @@ use std::{
     collections::HashSet,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    rc::Rc,
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use gpui::{
@@ -31,6 +32,7 @@ use serde_json::{Value, json};
 use super::{
     actions::SendRequest,
     api_client::{Edited, GraphqlClient, GraphqlForm, GrpcClient, GrpcForm},
+    comparer::diff_lines,
     events, field, fill,
     history::table::sender,
     httpx, identity, live,
@@ -273,31 +275,99 @@ fn send_summary(sent: &SentSummary) -> String {
     format!("{} · {} bytes · {} ms", sent.s, sent.len, sent.ms)
 }
 
-/// The values of `request`'s query parameters and of its URL-encoded or JSON body (strings
-/// and numbers), decoded, each once, at least [`REFLECT_MIN`] characters.
-fn reflection_values(request: &str) -> Vec<String> {
+/// Request headers whose values are not worth looking for in a response.
+const PLAIN_HEADERS: [&str; 14] = [
+    "host",
+    "content-length",
+    "content-type",
+    "cookie",
+    "connection",
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "user-agent",
+    "cache-control",
+    "pragma",
+    "upgrade-insecure-requests",
+    "te",
+    "priority",
+];
+
+static XML_TEXT: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r">([^<]+)<").expect("xml text regex"));
+static XML_ATTR: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r#"="([^"]*)""#).expect("xml attribute regex"));
+
+fn decoded(s: &str) -> String {
+    percent_decode_str(s).decode_utf8_lossy().into_owned()
+}
+
+/// The values of `request` a response may reflect, with where each came from: query
+/// parameters, the URL-encoded, JSON, multipart or XML body, cookies, headers and path
+/// segments. Each value once (its first source), decoded, at least [`REFLECT_MIN`]
+/// characters.
+fn reflection_values(request: &str) -> Vec<(String, &'static str)> {
     let parsed = httpx::parse(request);
-    let mut values = Vec::new();
+    let mut values: Vec<(String, &'static str)> = Vec::new();
+    let mut tagged = |found: Vec<String>, source: &'static str| {
+        values.extend(found.into_iter().map(|v| (v, source)));
+    };
     let target = parsed.start.split_whitespace().nth(1).unwrap_or_default();
-    if let Some((_, query)) = target.split_once('?') {
-        form_values(query.split('#').next().unwrap_or_default(), &mut values);
-    }
+    let target = target.split('#').next().unwrap_or_default();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut found = Vec::new();
+    form_values(query, &mut found);
+    tagged(found, "query");
     let content_type = parsed
         .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.to_ascii_lowercase())
+        .map(|(_, v)| v.as_str())
         .unwrap_or_default();
+    let ct = content_type.to_ascii_lowercase();
     let body = parsed.body.trim();
-    if content_type.contains("x-www-form-urlencoded") {
-        form_values(body, &mut values);
-    } else if (content_type.contains("json") || body.starts_with(['{', '[']))
+    let mut found = Vec::new();
+    if ct.contains("x-www-form-urlencoded") {
+        form_values(body, &mut found);
+        tagged(found, "form");
+    } else if ct.contains("multipart/form-data") {
+        multipart_values(content_type, body, &mut found);
+        tagged(found, "multipart");
+    } else if (ct.contains("json") || body.starts_with(['{', '[']))
         && let Ok(json) = serde_json::from_str::<Value>(body)
     {
-        json_values(&json, &mut values);
+        json_values(&json, &mut found);
+        tagged(found, "json");
+    } else if ct.contains("xml") || body.starts_with('<') {
+        found.extend(XML_TEXT.captures_iter(body).map(|c| c[1].trim().to_owned()));
+        found.extend(XML_ATTR.captures_iter(body).map(|c| c[1].to_owned()));
+        tagged(found, "xml");
     }
+    let mut cookies = Vec::new();
+    let mut headers = Vec::new();
+    for (k, v) in &parsed.headers {
+        let name = k.to_ascii_lowercase();
+        if name == "cookie" {
+            cookies.extend(
+                v.split(';')
+                    .filter_map(|c| c.split_once('='))
+                    .map(|(_, value)| decoded(value.trim())),
+            );
+        } else if !name.starts_with("sec-") && !PLAIN_HEADERS.contains(&name.as_str()) {
+            headers.push(v.trim().to_owned());
+        }
+    }
+    tagged(cookies, "cookie");
+    tagged(headers, "header");
+    tagged(
+        path.split('/')
+            .filter(|seg| !seg.is_empty())
+            .map(decoded)
+            .collect(),
+        "path",
+    );
     let mut seen = HashSet::new();
-    values.retain(|v| v.trim().chars().count() >= REFLECT_MIN && seen.insert(v.clone()));
+    values.retain(|(v, _)| v.trim().chars().count() >= REFLECT_MIN && seen.insert(v.clone()));
     values.truncate(REFLECT_MAX);
     values
 }
@@ -305,8 +375,33 @@ fn reflection_values(request: &str) -> Vec<String> {
 /// The decoded values of `a=1&b=2`.
 fn form_values(pairs: &str, out: &mut Vec<String>) {
     for (_, value) in pairs.split('&').filter_map(|p| p.split_once('=')) {
-        let value = value.replace('+', " ");
-        out.push(percent_decode_str(&value).decode_utf8_lossy().into_owned());
+        out.push(decoded(&value.replace('+', " ")));
+    }
+}
+
+/// The text fields (no `filename`) of a `multipart/form-data` body.
+fn multipart_values(content_type: &str, body: &str, out: &mut Vec<String>) {
+    let Some(boundary) = content_type.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("boundary")
+            .then(|| v.trim().trim_matches('"'))
+    }) else {
+        return;
+    };
+    let delimiter = format!("--{boundary}");
+    for part in body.split(delimiter.as_str()).skip(1) {
+        let part = part.trim_start_matches(['\r', '\n']);
+        let Some((head, value)) = part
+            .split_once("\r\n\r\n")
+            .or_else(|| part.split_once("\n\n"))
+        else {
+            continue;
+        };
+        if head.to_ascii_lowercase().contains("filename=") {
+            continue;
+        }
+        out.push(value.trim_end_matches(['\r', '\n']).to_owned());
     }
 }
 
@@ -334,17 +429,65 @@ fn json_values(json: &Value, out: &mut Vec<String>) {
 struct Reflection {
     value: String,
     count: usize,
+    /// Where in the request it came from: `query`, `form`, `json`, `cookie`, ….
+    source: &'static str,
 }
 
 /// Each value `response` contains and how often, in `values` order.
-fn count_reflections(values: Vec<String>, response: &str) -> Vec<Reflection> {
+fn count_reflections(values: Vec<(String, &'static str)>, response: &str) -> Vec<Reflection> {
     values
         .into_iter()
-        .filter_map(|v| {
-            let n = response.matches(v.as_str()).count();
-            (n > 0).then_some(Reflection { value: v, count: n })
+        .filter_map(|(value, source)| {
+            let count = response.matches(value.as_str()).count();
+            (count > 0).then_some(Reflection {
+                value,
+                count,
+                source,
+            })
         })
         .collect()
+}
+
+/// A case-sensitive regex matching every reflected value, longest first (so a value that
+/// contains another is matched whole).
+fn reflection_pattern(reflections: &[Reflection]) -> String {
+    let mut values: Vec<&str> = reflections.iter().map(|r| r.value.as_str()).collect();
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let alternation: Vec<String> = values.into_iter().map(regex::escape).collect();
+    format!("(?:{})", alternation.join("|"))
+}
+
+/// The inline diff of the shown response against the previous send.
+struct DiffView {
+    header: String,
+    lines: Rc<Vec<SharedString>>,
+}
+
+/// The diff view of a `diff` reply (`text_diff: line`).
+fn diff_view(v: &Value) -> DiffView {
+    let similarity = (v["similarity"].as_f64().unwrap_or(0.) * 100.).round();
+    let status = if v["status_equal"].as_bool() == Some(false) {
+        "different"
+    } else {
+        "same"
+    };
+    let changes = v["changed"].as_array().map_or(0, Vec::len);
+    let mut header = format!("≈{similarity}% · status {status} · {changes} JSON changes");
+    if v["text"]["truncated"].as_bool() == Some(true) {
+        header.push_str(" · more hunks not shown");
+    }
+    let lines = v["text"]["hunks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .flat_map(|h| h.split('\n'))
+        .map(|l| SharedString::from(l.to_owned()))
+        .collect();
+    DiffView {
+        header,
+        lines: Rc::new(lines),
+    }
 }
 
 /// A history message as text to search: head and body, the head only when binary.
@@ -475,6 +618,10 @@ struct HttpTab {
     /// Request values the shown response contains, and how often.
     reflections: Vec<Reflection>,
     reflect: Option<Task<()>>,
+    /// The response panel shows the line diff against the previous send.
+    diff_on: bool,
+    diff: Option<DiffView>,
+    diff_task: Option<Task<()>>,
     sending: Option<Task<()>>,
     load: Option<Task<()>>,
     summary: Option<String>,
@@ -677,13 +824,7 @@ impl RepeaterView {
                 self.restore_http(state, window, cx);
             }
             SavedTab::Ws(Named { name, color, form }) => {
-                let h = WsHandoff {
-                    id: form.from,
-                    url: form.url,
-                    seq: None,
-                };
-                let ws = cx.new(|cx| WsRepeater::new(h, window, cx));
-                ws.update(cx, |w, cx| w.set_headers(form.headers, window, cx));
+                let ws = cx.new(|cx| WsRepeater::restored(form, window, cx));
                 self.push_tab(name, color, Body::Ws(ws), window, cx);
             }
             SavedTab::Grpc(Named { name, color, form }) => {
@@ -817,6 +958,9 @@ impl RepeaterView {
             outcome: None,
             reflections: Vec::new(),
             reflect: None,
+            diff_on: false,
+            diff: None,
+            diff_task: None,
             sending: None,
             load: None,
             summary: None,
@@ -1349,6 +1493,7 @@ impl RepeaterView {
                 tab.response
                     .update(cx, |r, cx| r.load(Some(id.clone()), window, cx));
                 view.reflect(key, id, window, cx);
+                view.refresh_diff(key, window, cx);
                 view.changed(window, cx);
             },
         ));
@@ -1369,11 +1514,22 @@ impl RepeaterView {
             window,
             cx,
             move |mut api| async move {
-                let part = |part: &str| json!({"id": &id, "part": part});
-                let request =
-                    live::call::<Message>(&mut api, true, "history.message", part("req")).await?;
-                let response =
-                    live::call::<Message>(&mut api, true, "history.message", part("resp")).await?;
+                // Cookies and credential headers are redacted unless revealed (a mutating,
+                // audited read: the read-write session): their values are reflections too.
+                let request = live::call::<Message>(
+                    &mut api,
+                    false,
+                    "history.message",
+                    json!({"id": &id, "part": "req", "reveal": true}),
+                )
+                .await?;
+                let response = live::call::<Message>(
+                    &mut api,
+                    true,
+                    "history.message",
+                    json!({"id": &id, "part": "resp"}),
+                )
+                .await?;
                 tokio::task::spawn_blocking(move || {
                     let values = reflection_values(&searchable(&request));
                     count_reflections(values, &searchable(&response))
@@ -1391,6 +1547,58 @@ impl RepeaterView {
         if let Some(tab) = self.http_mut(key) {
             tab.reflections.clear();
             tab.reflect = Some(task);
+        }
+    }
+
+    /// Diffs the shown send's response against the previous send's, while the Diff toggle is
+    /// on.
+    fn refresh_diff(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.http_mut(key) else {
+            return;
+        };
+        tab.diff = None;
+        tab.diff_task = None;
+        let ids = tab.at.checked_sub(1).and_then(|prev| {
+            Some((
+                tab.history.get(prev)?.id.clone(),
+                tab.history.get(tab.at)?.id.clone(),
+            ))
+        });
+        let Some((a, b)) = ids.filter(|_| tab.diff_on) else {
+            return;
+        };
+        let task = shared::request(
+            window,
+            cx,
+            false,
+            "diff",
+            json!({"a": a, "b": b, "side": "res", "text_diff": "line", "context": 3}),
+            move |view: &mut Self, result: Result<Value, String>, _, cx| {
+                let Some(tab) = view.http_mut(key) else {
+                    return;
+                };
+                tab.diff_task = None;
+                match result {
+                    Ok(v) => tab.diff = Some(diff_view(&v)),
+                    Err(e) => tab.error = Some(e),
+                }
+                cx.notify();
+            },
+        );
+        if let Some(tab) = self.http_mut(key) {
+            tab.diff_task = Some(task);
+        }
+        cx.notify();
+    }
+
+    fn toggle_diff(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let key = tab.key;
+        if let Body::Http(tab) = &mut tab.body {
+            tab.diff_on = on;
+            self.refresh_diff(key, window, cx);
         }
     }
 
@@ -1417,6 +1625,7 @@ impl RepeaterView {
         // A send's request: the source exchange (Browser fingerprint) stays.
         self.fill_request(key, id.clone(), window, cx);
         self.reflect(key, id, window, cx);
+        self.refresh_diff(key, window, cx);
         self.changed(window, cx);
         cx.notify();
     }
@@ -1784,6 +1993,34 @@ impl Render for RepeaterView {
             .position(|&v| v == opts.http)
             .unwrap_or(0);
         let reflected = tab.reflections.len();
+        let can_diff = tab.at > 0;
+        let response_panel = match (&tab.diff, tab.diff_on && can_diff) {
+            (_, false) => tab.response.clone().into_any_element(),
+            (None, true) => {
+                widgets::empty("Comparing…", "The line diff against the previous send.", cx)
+                    .into_any_element()
+            }
+            (Some(d), true) => v_flex()
+                .size_full()
+                .child(
+                    widgets::toolbar(cx)
+                        .child(widgets::heading("Diff vs previous send", cx))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.muted_foreground)
+                                .child(d.header.clone()),
+                        ),
+                )
+                .child(div().flex_1().min_h_0().child(if d.lines.is_empty() {
+                    widgets::empty("Same body", "The responses' bodies are identical.", cx)
+                        .into_any_element()
+                } else {
+                    diff_lines("repeater-diff", d.lines.clone(), cx).into_any_element()
+                }))
+                .into_any_element(),
+        };
         widgets::island(cx)
             .key_context("KageRepeater")
             .on_action(cx.listener(|view, _: &SendRequest, window, cx| view.send(window, cx)))
@@ -1959,6 +2196,18 @@ impl Render for RepeaterView {
                                 .on_click(cx.listener(|view, _, _, cx| view.compare(cx))),
                         )
                     })
+                    .when(can_diff, |el| {
+                        el.child(
+                            widgets::toggle("repeater-diff", tab.diff_on, cx)
+                                .label("Diff")
+                                .tooltip(
+                                    "Show the line diff of this response against the previous send",
+                                )
+                                .on_click(cx.listener(|view, on: &bool, window, cx| {
+                                    view.toggle_diff(*on, window, cx)
+                                })),
+                        )
+                    })
                     .when(reflected > 0, |el| {
                         let view = cx.weak_entity();
                         el.child(
@@ -1979,18 +2228,42 @@ impl Render for RepeaterView {
                                 if values.len() > 16 {
                                     menu = menu.scrollable(true).max_h(px(360.));
                                 }
-                                for Reflection { value, count } in values {
-                                    let label: String = value.chars().take(60).collect();
-                                    let response = response.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(format!("{label} — {count}")).on_click(
+                                let pattern = reflection_pattern(&values);
+                                let all = response.clone();
+                                menu = menu
+                                    .item(
+                                        PopupMenuItem::new(format!(
+                                            "Highlight all ({})",
+                                            values.len()
+                                        ))
+                                        .on_click(
                                             move |_, window, cx| {
-                                                response.update(cx, |r, cx| {
-                                                    r.find_text(&value, window, cx)
+                                                all.update(cx, |r, cx| {
+                                                    r.find_pattern(&pattern, true, window, cx)
                                                 });
                                             },
                                         ),
-                                    );
+                                    )
+                                    .separator();
+                                for Reflection {
+                                    value,
+                                    count,
+                                    source,
+                                } in values
+                                {
+                                    let label: String = value.chars().take(60).collect();
+                                    let response = response.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "{label} — {count}× ({source})"
+                                            ))
+                                            .on_click(move |_, window, cx| {
+                                                response.update(cx, |r, cx| {
+                                                    r.find_text(&value, window, cx)
+                                                });
+                                            }),
+                                        );
                                 }
                                 menu
                             }),
@@ -2011,7 +2284,7 @@ impl Render for RepeaterView {
                                     .size_full()
                                     .border_l_1()
                                     .border_color(t.border)
-                                    .child(tab.response.clone()),
+                                    .child(response_panel),
                             ),
                         ),
                 ),
@@ -2082,7 +2355,13 @@ mod tests {
                     form: WsForm {
                         url: "wss://example.com/ws".into(),
                         headers: "Cookie: a=1".into(),
-                        from: String::new(),
+                        from: "1765000000-1".into(),
+                        message: "{\"op\":\"sub\"}".into(),
+                        frame: 1,
+                        to_server: false,
+                        persona: "bob".into(),
+                        hooks: true,
+                        fingerprint: true,
                     },
                 }),
                 SavedTab::Grpc(Named {
@@ -2167,28 +2446,89 @@ mod tests {
         let request = "POST /search?q=hello%20world&x=1&lang=en&dup=alice HTTP/1.1\n\
                        Host: example.com\nContent-Type: application/json\n\n\
                        {\"user\":\"alice\",\"id\":12345,\"tags\":[\"admin\"],\"ok\":true,\"n\":7}";
-        let mut values = reflection_values(request);
-        values.sort();
-        assert_eq!(values, ["12345", "admin", "alice", "hello world"]);
+        let values = reflection_values(request);
+        assert_eq!(
+            values,
+            [
+                ("hello world".to_owned(), "query"),
+                ("alice".to_owned(), "query"),
+                ("12345".to_owned(), "json"),
+                ("admin".to_owned(), "json"),
+                ("search".to_owned(), "path"),
+            ]
+        );
         let form = "POST / HTTP/1.1\nContent-Type: application/x-www-form-urlencoded\n\n\
                     a=foo+bar&b=%3Cscript%3E&c=&d";
-        assert_eq!(reflection_values(form), ["foo bar", "<script>"]);
+        let plain = |v: Vec<(String, &'static str)>| -> Vec<String> {
+            v.into_iter().map(|(v, _)| v).collect()
+        };
+        assert_eq!(plain(reflection_values(form)), ["foo bar", "<script>"]);
+        let headers = "GET /api/v1/users%20list HTTP/1.1\nHost: example.com\n\
+                       Cookie: sid=abc%2F123; theme=dark\nX-Trace: trace-77\n\
+                       User-Agent: Mozilla/5.0\nSec-Fetch-Mode: cors\n\n";
+        assert_eq!(
+            reflection_values(headers),
+            [
+                ("abc/123".to_owned(), "cookie"),
+                ("dark".to_owned(), "cookie"),
+                ("trace-77".to_owned(), "header"),
+                ("api".to_owned(), "path"),
+                ("users list".to_owned(), "path"),
+            ]
+        );
+        let multipart = "POST /up HTTP/1.1\nContent-Type: multipart/form-data; boundary=XX\n\n\
+             --XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n\
+             --XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.png\"\r\n\r\nbinary\r\n--XX--\r\n";
+        assert_eq!(
+            reflection_values(multipart),
+            [("hello".to_owned(), "multipart")]
+        );
+        let xml = "POST /soap HTTP/1.1\nContent-Type: text/xml\n\n\
+                   <user id=\"u-42\"><name>bobby</name></user>";
+        assert_eq!(
+            reflection_values(xml),
+            [
+                ("bobby".to_owned(), "xml"),
+                ("u-42".to_owned(), "xml"),
+                ("soap".to_owned(), "path"),
+            ]
+        );
         assert_eq!(
             count_reflections(
-                vec!["alice".into(), "admin".into(), "<script>".into()],
+                vec![
+                    ("alice".into(), "query"),
+                    ("admin".into(), "json"),
+                    ("<script>".into(), "form")
+                ],
                 "hi alice, alice is <script>"
             ),
             [
                 Reflection {
                     value: "alice".into(),
-                    count: 2
+                    count: 2,
+                    source: "query",
                 },
                 Reflection {
                     value: "<script>".into(),
-                    count: 1
+                    count: 1,
+                    source: "form",
                 }
             ]
         );
+    }
+
+    #[test]
+    fn highlight_pattern_escapes_and_orders_longest_first() {
+        let r = |value: &str| Reflection {
+            value: value.into(),
+            count: 1,
+            source: "query",
+        };
+        let pattern = reflection_pattern(&[r("abc"), r("a.b*c(d)"), r("abcd")]);
+        assert_eq!(pattern, r"(?:a\.b\*c\(d\)|abcd|abc)");
+        let re = regex::Regex::new(&pattern).expect("valid");
+        assert_eq!(re.find("xabcdx").map(|m| m.as_str()), Some("abcd"));
+        assert!(re.find("ABC").is_none());
     }
 
     #[test]

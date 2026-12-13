@@ -1,4 +1,5 @@
-//! Intruder: `§`-marked request positions, payload sets and processing, attack results.
+//! Intruder: `§`-marked request (or WebSocket frame) positions, payload sets and processing,
+//! attack results.
 
 use std::rc::Rc;
 
@@ -21,6 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
+    api_client::header_lines,
     field, fill,
     grid::{self, Grid, GridRow},
     highlight,
@@ -30,10 +32,15 @@ use super::{
     message::{Message, MessageView, Part, raw_text},
     shared::{self, Debounce, Handoff, Items, JobRow, JobRows, ToolEvent},
     theme::{CAPTION, Typeset},
+    websocket::{WsHandoff, WsMsg},
     widgets,
+    ws_transcript::WsTranscript,
 };
 
-const MODES: [&str; 2] = ["Classic", "Turbo Script (Rhai)"];
+const MODES: [&str; 3] = ["Classic", "Turbo Script (Rhai)", "WebSocket"];
+const SCRIPT_MODE: usize = 1;
+/// Payloads go into one frame sent over a new connection per request (`ws_intruder`).
+const WS_MODE: usize = 2;
 /// The script a new Turbo Script attack starts with.
 const SCRIPT_TEMPLATE: &str = r#"// Every line of the Payloads list into the %s of the base request.
 fn queue_requests(target, wordlists) {
@@ -388,6 +395,15 @@ struct Attack {
     results: Entity<TableState<Grid>>,
     result_request: Entity<MessageView>,
     result_response: Entity<MessageView>,
+    /// WebSocket mode: the handshake headers, the frames sent before the payload frame, and
+    /// how long to wait for replies.
+    handshake: Entity<EditorState>,
+    prelude: Entity<EditorState>,
+    idle: Entity<InputState>,
+    /// The proxied handshake exchange the connections copy (`""`: the typed URL and headers).
+    ws_from: String,
+    /// WebSocket mode: the frames of the selected result's connection.
+    transcript: Entity<WsTranscript>,
     selected: Option<i64>,
     rows_task: Option<Task<()>>,
     task: Option<Task<()>>,
@@ -542,6 +558,23 @@ impl IntruderView {
                 v.set_sender(send.clone());
                 v
             }),
+            handshake: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .soft_wrap(true)
+                    .placeholder("Handshake headers, one per line")
+            }),
+            prelude: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .soft_wrap(true)
+                    .placeholder("Frames sent before the payload frame, one per line")
+            }),
+            idle: {
+                let idle = field("1000", window, cx);
+                fill(&idle, "1000", window, cx);
+                idle
+            },
+            ws_from: String::new(),
+            transcript: cx.new(|cx| WsTranscript::new(window, cx)),
             selected: None,
             rows_task: None,
             task: None,
@@ -555,7 +588,8 @@ impl IntruderView {
 
     pub(super) fn open(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         match handoff {
-            Handoff::WebSocket(_) | Handoff::RepeaterTab(_) => {}
+            Handoff::RepeaterTab(_) => {}
+            Handoff::WebSocket(h) => self.open_ws(h, window, cx),
             Handoff::Text(text) => {
                 let ix = self.new_attack("", window, cx);
                 self.attacks[ix]
@@ -594,6 +628,37 @@ impl IntruderView {
         }
     }
 
+    /// A WebSocket attack on `h`'s socket; with `h.seq`, that message is the frame to mark.
+    fn open_ws(&mut self, h: WsHandoff, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.new_attack(&h.url, window, cx);
+        self.set_mode(WS_MODE, window, cx);
+        self.attacks[ix].ws_from = h.id.clone();
+        let Some(seq) = h.seq else {
+            return;
+        };
+        let editor = self.attacks[ix].editor.clone();
+        editor.update(cx, |e, cx| e.set_status(Some("Loading…".into()), cx));
+        self.attacks[ix].task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "ws.message",
+            json!({"id": h.id, "seq": seq}),
+            move |view: &mut Self, result: Result<WsMsg, String>, window, cx| {
+                match result {
+                    Ok(m) => editor.update(cx, |e, cx| {
+                        e.set_status(None, cx);
+                        e.set_text(&m.data, window, cx)
+                    }),
+                    Err(e) => editor.update(cx, |ed, cx| ed.set_status(Some(e), cx)),
+                }
+                if let Some(a) = view.attacks.get_mut(ix) {
+                    a.task = None;
+                }
+            },
+        ));
+    }
+
     fn edit_text(
         &mut self,
         f: impl FnOnce(&str, std::ops::Range<usize>) -> String,
@@ -629,8 +694,11 @@ impl IntruderView {
         let Some(a) = self.attacks.get(ix) else {
             return;
         };
-        if a.mode == 1 {
+        if a.mode == SCRIPT_MODE {
             return self.start_script(window, cx);
+        }
+        if a.mode == WS_MODE {
+            return self.start_ws(window, cx);
         }
         let text = a.editor.read(cx).text(cx);
         let update_length = a.editor.read(cx).update_length();
@@ -656,23 +724,10 @@ impl IntruderView {
                 return;
             }
         };
-        let n_sets = if Self::multi(a.attack) {
-            offsets.len()
-        } else {
-            1
+        let Some(sets) = self.set_specs(ix, offsets.len(), window, cx) else {
+            return;
         };
-        self.ensure_sets(ix, n_sets, window, cx);
         let a = &self.attacks[ix];
-        let sets: Result<Vec<Value>, String> =
-            a.sets[..n_sets].iter().map(|s| s.spec(cx)).collect();
-        let sets = match sets {
-            Ok(s) => s,
-            Err(e) => {
-                self.attacks[ix].error = Some(e);
-                cx.notify();
-                return;
-            }
-        };
         let mut process = a.process.clone();
         if a.url_encode {
             process.push("encode:url".into());
@@ -689,6 +744,102 @@ impl IntruderView {
             "process": process,
             "label": format!("Intruder {}", a.name),
         });
+        self.launch(ix, args, window, cx);
+    }
+
+    /// The payload sets of attack `ix` for `positions` marked values, or the error shown.
+    fn set_specs(
+        &mut self,
+        ix: usize,
+        positions: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<Value>> {
+        let n_sets = if Self::multi(self.attacks[ix].attack) {
+            positions
+        } else {
+            1
+        };
+        self.ensure_sets(ix, n_sets, window, cx);
+        let a = &self.attacks[ix];
+        match a.sets[..n_sets].iter().map(|s| s.spec(cx)).collect() {
+            Ok(sets) => Some(sets),
+            Err(e) => {
+                self.attacks[ix].error = Some(e);
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    /// WebSocket mode: payloads at the frame's `§` positions, one connection per request.
+    fn start_ws(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.active;
+        let a = &self.attacks[ix];
+        let text = a.editor.read(cx).text(cx);
+        let target = a.target.read(cx).value().trim().to_owned();
+        let prepared = (|| {
+            let scheme = target
+                .split_once("://")
+                .map(|(s, _)| s.to_ascii_lowercase());
+            if !matches!(scheme.as_deref(), Some("ws" | "wss" | "http" | "https"))
+                || target.ends_with("://")
+            {
+                return Err("Enter the target as ws(s)://host/path.".to_owned());
+            }
+            let (message, offsets) = httpx::plain_positions(&text)?;
+            if offsets.is_empty() {
+                return Err(
+                    "Mark the values to attack with § (select a value, then Add §, or Auto §)."
+                        .to_owned(),
+                );
+            }
+            let idle: i64 = a
+                .idle
+                .read(cx)
+                .value()
+                .trim()
+                .parse()
+                .ok()
+                .filter(|ms| (1..=30_000).contains(ms))
+                .ok_or_else(|| "Idle wait must be 1 to 30000 ms.".to_owned())?;
+            Ok((message, offsets, idle))
+        })();
+        let (message, offsets, idle) = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                self.attacks[ix].error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(sets) = self.set_specs(ix, offsets.len(), window, cx) else {
+            return;
+        };
+        let a = &self.attacks[ix];
+        let offsets: Vec<[usize; 2]> = offsets.iter().map(|r| [r.start, r.end]).collect();
+        let mut args = json!({
+            "kind": "ws_intruder",
+            "url": target,
+            "message": message,
+            "offsets": offsets,
+            "sets": sets,
+            "attack": ATTACK_KEYS[a.attack],
+            "process": a.process,
+            "idle_ms": idle,
+            "label": format!("Intruder {}", a.name),
+        });
+        let headers = header_lines(&a.handshake.read(cx).value());
+        if !headers.is_empty() {
+            args["set_header"] = json!(headers);
+        }
+        if !a.ws_from.is_empty() {
+            args["from"] = json!(a.ws_from);
+        }
+        let prelude = list_items(&a.prelude.read(cx).value());
+        if !prelude.is_empty() {
+            args["prelude"] = json!(prelude);
+        }
         self.launch(ix, args, window, cx);
     }
 
@@ -933,7 +1084,13 @@ impl IntruderView {
         let x = (!row.x.is_empty()).then(|| row.x.clone());
         a.result_request
             .update(cx, |v, cx| v.load(x.clone(), window, cx));
-        a.result_response.update(cx, |v, cx| v.load(x, window, cx));
+        if a.mode == WS_MODE {
+            // The handshake on the left, the connection's frames on the right.
+            let id = x.map(|x| x.trim_start_matches("kage://ex/").to_owned());
+            a.transcript.update(cx, |t, cx| t.load(id, window, cx));
+        } else {
+            a.result_response.update(cx, |v, cx| v.load(x, window, cx));
+        }
     }
 
     fn payloads(&self, a: &Attack, cx: &Context<Self>) -> Stateful<Div> {
@@ -1311,17 +1468,20 @@ impl IntruderView {
                         },
                     ))),
             )
-            .child(
-                Checkbox::new("url-encode")
-                    .label("URL-encode payloads")
-                    .checked(a.url_encode)
-                    .on_click(cx.listener(|view, on: &bool, _, cx| {
-                        if let Some(a) = view.attacks.get_mut(view.active) {
-                            a.url_encode = *on;
-                        }
-                        cx.notify();
-                    })),
-            )
+            // A WebSocket frame is not URL-encoded: its payloads go in as processed.
+            .when(a.mode != WS_MODE, |el| {
+                el.child(
+                    Checkbox::new("url-encode")
+                        .label("URL-encode payloads")
+                        .checked(a.url_encode)
+                        .on_click(cx.listener(|view, on: &bool, _, cx| {
+                            if let Some(a) = view.attacks.get_mut(view.active) {
+                                a.url_encode = *on;
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
     }
 
     /// Replaces the payload list of set `position` of the active attack.
@@ -1350,9 +1510,21 @@ impl IntruderView {
         let Some(a) = self.attacks.get_mut(self.active) else {
             return;
         };
+        let was_ws = a.mode == WS_MODE;
         a.mode = mode;
         a.error = None;
-        if mode == 1 {
+        if was_ws != (mode == WS_MODE) {
+            let ws = mode == WS_MODE;
+            a.editor.update(cx, |e, cx| e.set_frame_mode(ws, cx));
+            let placeholder = if ws {
+                "wss://host/path"
+            } else {
+                "https://host:443"
+            };
+            a.target
+                .update(cx, |t, cx| t.set_placeholder(placeholder, window, cx));
+        }
+        if mode == SCRIPT_MODE {
             let script = a.script.clone();
             if script.read(cx).value().is_empty() {
                 script.update(cx, |s, cx| s.set_value(SCRIPT_TEMPLATE, window, cx));
@@ -1429,6 +1601,48 @@ impl IntruderView {
             },
         ));
         cx.notify();
+    }
+
+    /// WebSocket mode's top-left panel: handshake headers, prelude frames, idle wait and the
+    /// payload frame.
+    fn ws_settings(&self, a: &Attack, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let small_editor = |state: &Entity<EditorState>, label: &'static str, h: f32| {
+            div()
+                .flex_none()
+                .h(px(h))
+                .border_b_1()
+                .border_color(t.border)
+                .child(
+                    Editor::new(state)
+                        .bordered(false)
+                        .aria_label(label)
+                        .h(relative(1.)),
+                )
+        };
+        v_flex()
+            .size_full()
+            .child(
+                widgets::toolbar(cx)
+                    .child(widgets::heading("Handshake headers", cx))
+                    .when(!a.ws_from.is_empty(), |el| {
+                        el.child(widgets::label(
+                            "Copied from the recorded handshake; lines here override",
+                            cx,
+                        ))
+                    })
+                    .child(div().flex_1())
+                    .child(widgets::label("Idle wait (ms)", cx))
+                    .child(
+                        div()
+                            .w(px(80.))
+                            .child(widgets::input(&a.idle, "Idle wait (ms)", cx)),
+                    ),
+            )
+            .child(small_editor(&a.handshake, "Handshake headers", 64.))
+            .child(widgets::toolbar(cx).child(widgets::heading("Prelude frames", cx)))
+            .child(small_editor(&a.prelude, "Prelude frames", 52.))
+            .child(div().flex_1().min_h_0().child(a.editor.clone()))
     }
 
     /// The right panel in Turbo Script mode: example, script, payloads.
@@ -1591,6 +1805,14 @@ impl IntruderView {
     }
 }
 
+/// Auto § for a WebSocket frame: the values of a JSON frame; other text stays as is.
+fn auto_frame_markers(text: &str) -> String {
+    if text.contains('§') || !text.trim_start().starts_with(['{', '[']) {
+        return text.to_owned();
+    }
+    httpx::mark_json(text)
+}
+
 fn with_newline(text: &str) -> String {
     if text.is_empty() || text.ends_with('\n') {
         text.to_owned()
@@ -1651,7 +1873,8 @@ impl Render for IntruderView {
         let paused = a.job_state == "paused";
         let height = window.viewport_size().height;
         let width = window.viewport_size().width;
-        let script_mode = a.mode == 1;
+        let script_mode = a.mode == SCRIPT_MODE;
+        let ws_mode = a.mode == WS_MODE;
         let modes: Vec<SharedString> = MODES.map(SharedString::from).into();
         let left = v_flex()
             .size_full()
@@ -1684,8 +1907,12 @@ impl Render for IntruderView {
                             widgets::button("marker-auto", "Auto §", cx)
                                 .ghost()
                                 .tooltip("Mark query, form, JSON and cookie values")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.edit_text(|t, _| httpx::auto_markers(t), window, cx)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if ws_mode {
+                                        view.edit_text(|t, _| auto_frame_markers(t), window, cx)
+                                    } else {
+                                        view.edit_text(|t, _| httpx::auto_markers(t), window, cx)
+                                    }
                                 })),
                         )
                         .child(widgets::choice(
@@ -1747,9 +1974,13 @@ impl Render for IntruderView {
                     v_resizable("intruder-left")
                         .child(
                             resizable_panel()
-                                .size(height * 0.32)
+                                .size(height * if ws_mode { 0.42 } else { 0.32 })
                                 .size_range(px(120.)..height * 0.8)
-                                .child(a.editor.clone()),
+                                .child(if ws_mode {
+                                    self.ws_settings(a, cx).into_any_element()
+                                } else {
+                                    a.editor.clone().into_any_element()
+                                }),
                         )
                         .child(
                             resizable_panel().child(
@@ -1820,7 +2051,11 @@ impl Render for IntruderView {
                                                                         .size_full()
                                                                         .border_l_1()
                                                                         .border_color(t.border)
-                                                                        .child(a.result_response.clone()),
+                                                                        .child(if ws_mode {
+                                                                            a.transcript.clone().into_any_element()
+                                                                        } else {
+                                                                            a.result_response.clone().into_any_element()
+                                                                        }),
                                                                 )),
                                                         ),
                                                     ),

@@ -112,7 +112,15 @@ struct ReportSpec {
 }
 
 const FAIL_ON: &[&str] = &["info", "low", "medium", "high", "critical", "none"];
-const JOB_KINDS: &[&str] = &["crawl", "scan", "intruder", "sequencer", "script", "authz"];
+const JOB_KINDS: &[&str] = &[
+    "crawl",
+    "scan",
+    "intruder",
+    "ws_intruder",
+    "sequencer",
+    "script",
+    "authz",
+];
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// One daemon call of a plan, in order.

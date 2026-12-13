@@ -23,7 +23,7 @@ use super::{
     live::Job,
     message::Message,
     shared::{self, Handoff, ToolEvent},
-    traffic, widgets,
+    widgets,
 };
 
 const TABS: [&str; 2] = ["Live capture", "Manual load"];
@@ -193,7 +193,7 @@ impl SequencerView {
                     i,
                     [
                         (i + 1).to_string(),
-                        traffic::host_of(url).to_owned(),
+                        kage_query::url::host_of(url).to_owned(),
                         url.clone(),
                     ],
                 )

@@ -61,16 +61,17 @@ Long work goes to jobs: `kage job start script --source @FILE`.
 
 | Task | Command |
 |---|---|
-| list / page | `kage ls --host H --status 2xx --since 10m --limit 20 [--cursor C]` |
+| list / page | `kage ls --host H --status 2xx --since 10m --limit 20 [--cursor C]`; `kage ls --q 'host:t.com status:5xx -ext:js' [--hl red] [--note TEXT]` (query language below) |
+| history | `kage history annotate ID --hl red --note 'idor?'`, `kage history rm ID`, `kage history get ID`; `kage history query ID1,ID2 'resp:"token"'` says which of those ids match |
 | view | `kage show ID [--part resp] [--grep RE -C 2] [--range 2048:] [--reveal]` |
 | search | `kage search TEXT [--in resp]` |
 | map | `kage map --host H` |
 | replay | `kage send ID --set-header 'X: y' [--persona P] [--diff ID] [--path /x] [--raw @req.txt]`; `kage diff A B` |
-| intercept | `kage icpt on [--responses] [--websocket] [--methods POST] [--host '*.t.com'] [--url-regex RE] [--filter 'f.path.starts_with("/api/")'] [--timeout 0]`, `icpt ls`, `icpt fwd N [--headers '[["X","y"]]'] [--body @f]`, `icpt drop N` |
-| match/replace | `kage rewrite add --name n [--phase response] [--host H] [--url-regex RE] --set-header 'X: y' \| --del-header H \| --replace RE --with T [--in body\|url\|header:Name]`; `rewrite ls`, `rewrite set N --enabled false`, `rewrite test ID --id N`, `rewrite trace ID` |
+| intercept | `kage icpt on [--responses] [--websocket] [--ws-dir c2s\|s2c] [--methods POST] [--host '*.t.com'] [--url-regex RE] [--filter 'f.path.starts_with("/api/")'] [--timeout 0]`, `icpt ls`, `icpt fwd N [--headers '[["X","y"]]'] [--body @f]`, `icpt drop N` |
+| match/replace | `kage rewrite add --name n [--phase response\|ws_message] [--direction c2s\|s2c] [--scope in\|out] [--host H] [--url-regex RE] --set-header 'X: y' \| --del-header H \| --replace RE --with T [--in body\|url\|header:Name]`; `rewrite ls`, `rewrite set N --enabled false`, `rewrite test ID --id N`, `rewrite trace ID` |
 | Rhai hooks | `kage hook add --name n --phase request\|response\|ws_message --source @hook.rhai`; `hook test ID --id N`, `hook ls`, `hook rm N` |
 | live taps | `kage tap add 'f.status >= 500 \|\| f.resp_body.contains("Traceback")' --name errors` → `tap` events; `tap ls`, `tap rm N` |
-| WebSocket | `kage ws ls` (live), `kage ws send ID '{"op":1}' [--to client] [--binary]`, `ws close ID`; hold with `icpt on --websocket` |
+| WebSocket | `kage ws ls [--all] [--live] [--url U]` (live sockets; `--all` pages recorded ones), `kage ws open URL [--from ID] [--persona P] [--hooks] [--fingerprint source]` (a socket Kage owns), `kage ws send ID '{"op":1}' [--to client] [--binary] [--from-seq N] [--wait MS]`, `kage ws close ID [--to server\|client]`, `kage ws replay URL --messages '…'` (one shot, = `kage http ws`); hold with `icpt on --websocket`; fuzz frames with `kage job start ws_intruder --url U --message '{"q":"x"}' --marker x --payloads @p.txt` |
 | sequencer | `kage job start sequencer --from ID --cookie SID [--count 1000]`; `kage seq analyze --job N` or `--host H --cookie SID` or `--tokens @t.txt` |
 | network | `kage net show`, `net verify true`, `net ca add ca.pem`, `net cert add '*.api.t' c.pem --key k.pem`, `net pass add '*.apple.com' [--only]`, `net route add '*.corp' socks5h://h:1080\|direct`, `net invisible true`; `kaged --reverse 127.0.0.1:9443=https://t.com`, `kaged --dns 127.0.0.1:5353` (DNS queries recorded as `QUERY dns://name/?type=A`) |
 | personas | `kage persona set bob --headers 'Cookie: sid=…'`, `kage persona login alice --from LOGIN_ID --body @tpl`; multi-step: `kage call persona.set '{"key":"a","steps":[{"from":GET_ID,"capture":[{"name":"csrf","from":{"kind":"body_regex","pattern":"csrf\" value=\"([^\"]+)"}}]},{"from":POST_ID,"body":"csrf={{var:csrf}}&u=a"}],"logged_out":{"body":"Sign in"}}'` (sends as `a` re-login once when a response matches) |
@@ -96,6 +97,21 @@ Long work goes to jobs: `kage job start script --source @FILE`.
 | events | `kage watch --lines` (omp service below) |
 
 `kage <group> --help` lists verbs, `kage <group> <verb> --help` their arguments.
+Values: `@FILE` reads a file, `@-` stdin, `@b64:FILE` a file as base64 (binary bodies and
+frames); plain words joined by commas are a list (`--ids a,b`), anything else is one item.
+
+Query language (`kage ls --q`, `history.query`, the desktop filters): bare words match URL,
+method, MIME type, tag, note and tool; keys `host:` `method:` `status:4xx,500` `ext:` `mime:`
+`class:json` `tag:` `tool:` `path:` `url:` `query:` `len:>1000` `id:` `parent:` `params:yes`
+`edited:yes` `hl:red|any|none` `note:text|any|none`, and over heads and bodies `req:` `resp:`
+`body:` `header:` `reqbody:` `respbody:` `reqheader:` `respheader:` `any:` (a value or
+`/regex/`). Combine with a space or `AND`, `OR`, `NOT` or `-term`, and `( )`; quote values with
+spaces or parentheses; commas OR values (`method:GET,POST`).
+
+Remote daemon: `kage --remote 127.0.0.1:PORT --token-file <data>/_kaged/control.token VERB`
+(or `KAGE_REMOTE`, `KAGE_REMOTE_TOKEN`) talks to `kaged --control-tcp 127.0.0.1:PORT`; from
+another host tunnel it with `ssh -L PORT:127.0.0.1:PORT host`. Local-only verbs (`proxy`, `run`,
+`ca`, `env`, `link`, `daemon ls|stop`, `--project`) refuse it.
 
 Vault values print masked (`‹password len=16 sha256:1a2b3c›`); `account reveal` is audited.
 `{{acct:A.totp|hotp|recovery|password}}`, `{{secret:L}}`, `{{mail:BOX}}`, `{{oast}}` expand at send time.
@@ -134,6 +150,10 @@ Each persisted line ends in `seq=N`; `kage watch --since N` resumes after a rest
   `f.resp_headers`, `f.req_body`, `f.resp_body`, `f.ws_text`, `f.phase`, `f.tag`, `f.origin`.
 - **WebSocket**: `icpt on --websocket --filter 'f.ws_text.contains("transfer")'` holds matching
   messages; `icpt fwd N --body '…'` edits; `ws send ID MSG` injects into the live socket.
+- **WebSocket repeater**: `kage ws open wss://t.com/ws --from HANDSHAKE_ID` (copies the recorded
+  handshake headers; prints the socket's `id`), then `kage ws send ID '{"op":"sub"}' --wait 2000`
+  (the reply comes back as `reply`), `kage ws messages ID` for the transcript, and
+  `kage ws close ID` when done. `--hooks` runs rewrite rules and hooks on its frames.
 - **Session tokens**: `kage job start sequencer --from LOGIN_ID --cookie SID --count 2000`, then
   `job show N`: effective bits, FIPS 140-2 results, rating; fewer than 100 samples is indicative only.
 - **mTLS / pinned / thick clients**: `net cert add`, `net pass add` for pinned hosts,

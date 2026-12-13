@@ -90,6 +90,10 @@ pub struct InterceptItem {
     /// WebSocket messages: a binary message.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub binary: bool,
+    /// The `Content-Encoding` the body was decoded from for editing (`gzip`, …); empty when
+    /// it was not encoded.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub encoding: String,
 }
 
 /// Operator changes applied when forwarding; `None` fields stay unchanged. `method` and `url`
@@ -105,7 +109,34 @@ pub struct InterceptEdit {
     /// Whether `body` is base64.
     #[serde(default)]
     pub body_base64: bool,
+    /// Send the `Content-Length` in `headers` as typed instead of the body's length.
+    #[serde(default)]
+    pub keep_length: bool,
+    /// Compress a changed body with the `Content-Encoding` it was decoded from (else it goes
+    /// out decoded).
+    #[serde(default)]
+    pub reencode: bool,
 }
+
+/// A highlight and note set on a held request or response; the exchange is recorded with
+/// them.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Annotation {
+    pub hl: String,
+    pub note: String,
+}
+
+/// Why [`Intercept::annotate`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AnnotateError {
+    #[error("intercept item not found")]
+    NotHeld,
+    #[error("a held WebSocket message has no exchange of its own")]
+    WebSocket,
+}
+
+/// Flows whose annotation waits for recording, at most.
+const MAX_NOTES: usize = 4096;
 
 /// A traffic source seen recently or selected in the config.
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +175,8 @@ struct Edit {
     status: Option<u16>,
     headers: Option<Vec<(String, Vec<u8>)>>,
     body: Option<Vec<u8>>,
+    keep_length: bool,
+    reencode: bool,
 }
 
 impl Edit {
@@ -211,6 +244,8 @@ impl Edit {
             status: e.status,
             headers,
             body,
+            keep_length: e.keep_length,
+            reencode: e.reencode,
         })
     }
 
@@ -219,9 +254,31 @@ impl Edit {
             && self.url.is_none()
             && self.status.is_none()
             && self.headers.is_none()
+            && !self.keep_length
+            && !self.reencode
+    }
+
+    /// Whether the edited headers set a `Content-Encoding` of their own.
+    fn sets_encoding(&self) -> bool {
+        self.headers.as_ref().is_some_and(|hs| {
+            hs.iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        })
+    }
+
+    /// The stale headers a changed body drops: all of [`STALE_ON_BODY`], except
+    /// `Content-Length` when the edit keeps the typed one.
+    fn stale(&self) -> impl Iterator<Item = &'static str> {
+        let keep = self.keep_length;
+        STALE_ON_BODY
+            .iter()
+            .copied()
+            .filter(move |h| !(keep && *h == "Content-Length"))
     }
 
     fn apply(self, flow: &mut Flow, phase: InterceptPhase) {
+        let caller_set_ce = self.sets_encoding();
+        let stale: Vec<&str> = self.stale().collect();
         match phase {
             InterceptPhase::Ws => {}
             InterceptPhase::Request => {
@@ -244,10 +301,7 @@ impl Edit {
                     r.url = u;
                 }
                 let headers_given = self.headers.is_some();
-                let caller_set_ce = self.headers.as_ref().is_some_and(|hs| {
-                    hs.iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                });
+                r.keep_length |= self.keep_length;
                 if let Some(hs) = self.headers {
                     let (h, order) = build_headers(hs);
                     r.header = h;
@@ -266,7 +320,7 @@ impl Edit {
                     && b != r.body
                 {
                     r.body = b;
-                    for h in STALE_ON_BODY {
+                    for h in &stale {
                         r.header.del(h);
                     }
                     if !caller_set_ce {
@@ -281,10 +335,7 @@ impl Edit {
                 if let Some(s) = self.status {
                     r.status_code = s;
                 }
-                let caller_set_ce = self.headers.as_ref().is_some_and(|hs| {
-                    hs.iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                });
+                r.keep_length |= self.keep_length;
                 if let Some(hs) = self.headers {
                     r.header = build_headers(hs).0;
                 }
@@ -292,7 +343,7 @@ impl Edit {
                     && Some(&b) != r.body.as_ref()
                 {
                     r.body = Some(b);
-                    for h in STALE_ON_BODY {
+                    for h in &stale {
                         r.header.del(h);
                     }
                     if !caller_set_ce {
@@ -405,6 +456,8 @@ pub struct Intercept {
     on_hold: Mutex<Option<HoldHook>>,
     /// Further narrows what selected sources hold and for how long.
     filter: Mutex<Option<HoldFilter>>,
+    /// Annotations set on held flows, until their exchange is recorded (or dropped).
+    notes: Mutex<HashMap<[u8; 16], (Annotation, std::time::Instant)>>,
 }
 
 /// What a [`HoldFilter`] decides on.
@@ -458,7 +511,70 @@ impl Intercept {
             tags,
             on_hold: Mutex::new(None),
             filter: Mutex::new(None),
+            notes: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn notes(&self) -> MutexGuard<'_, HashMap<[u8; 16], (Annotation, std::time::Instant)>> {
+        self.notes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sets the highlight and/or note of held item `id`'s exchange (`Some("")` clears one,
+    /// `None` leaves it); recorded with the exchange. Returns the annotation now set.
+    pub fn annotate(
+        &self,
+        id: u64,
+        hl: Option<String>,
+        note: Option<String>,
+    ) -> Result<Annotation, AnnotateError> {
+        let flow = {
+            let st = self.lock();
+            let h = st.held.get(&id).ok_or(AnnotateError::NotHeld)?;
+            if h.item.phase == InterceptPhase::Ws {
+                return Err(AnnotateError::WebSocket);
+            }
+            h.flow
+        };
+        let mut notes = self.notes();
+        if !notes.contains_key(&flow)
+            && notes.len() >= MAX_NOTES
+            && let Some(oldest) = notes.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k)
+        {
+            notes.remove(&oldest);
+        }
+        let entry = notes
+            .entry(flow)
+            .or_insert_with(|| (Annotation::default(), std::time::Instant::now()));
+        if let Some(hl) = hl {
+            entry.0.hl = hl;
+        }
+        if let Some(note) = note {
+            entry.0.note = note;
+        }
+        let out = entry.0.clone();
+        if out == Annotation::default() {
+            notes.remove(&flow);
+        }
+        Ok(out)
+    }
+
+    /// The annotation of held item `id`'s exchange (empty when none).
+    pub fn note(&self, id: u64) -> Annotation {
+        let Some(flow) = self.lock().held.get(&id).map(|h| h.flow) else {
+            return Annotation::default();
+        };
+        self.notes()
+            .get(&flow)
+            .map(|(a, _)| a.clone())
+            .unwrap_or_default()
+    }
+
+    /// Takes `flow`'s annotation for recording.
+    pub(crate) fn take_note(&self, flow: &[u8; 16]) -> Annotation {
+        self.notes()
+            .remove(flow)
+            .map(|(a, _)| a)
+            .unwrap_or_default()
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -601,7 +717,11 @@ impl Intercept {
         let held = std::mem::take(&mut self.lock().held);
         let n = held.len();
         for h in held.into_values() {
-            let _ = h.tx.send(d());
+            let decision = d();
+            if matches!(decision, Decision::Drop) {
+                self.notes().remove(&h.flow);
+            }
+            let _ = h.tx.send(decision);
         }
         n
     }
@@ -632,6 +752,10 @@ impl Intercept {
             .held
             .remove(&id)
             .ok_or(InterceptError::NotFound)?;
+        // A dropped flow is not recorded: its annotation goes with it.
+        if matches!(d, Decision::Drop) {
+            self.notes().remove(&h.flow);
+        }
         // The client may be gone; its flow then needs no decision.
         let _ = h.tx.send(d);
         Ok(())
@@ -824,6 +948,13 @@ impl Intercept {
             (encoded, hold)
         });
         let was_decoded = encoded.is_some();
+        let encoding_text = encoded.as_ref().map_or_else(String::new, |e| {
+            e.encoding
+                .iter()
+                .map(|v| String::from_utf8_lossy(v).into_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
         let flow_id = flow.id;
         let parked = {
             let flow_ref: &Flow = flow;
@@ -839,6 +970,7 @@ impl Intercept {
                     if was_decoded {
                         item.headers
                             .retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+                        item.encoding.clone_from(&encoding_text);
                     }
                     item
                 },
@@ -977,9 +1109,35 @@ fn forward_edit(flow: &mut Flow, phase: InterceptPhase, edit: Edit, encoded: Opt
         }
         (Some(_), InterceptPhase::Ws) => false,
     };
+    let reencode = !unchanged && edit.reencode && !edit.sets_encoding();
     edit.apply(flow, phase);
     if unchanged {
         restore_encoding(flow, phase, encoded);
+    } else if reencode && let Some(Encoded { encoding, .. }) = encoded {
+        reencode_body(flow, phase, &encoding);
+    }
+}
+
+/// Compresses the edited body with `encoding` (the values it was decoded from) and puts the
+/// header back; an unknown coding leaves the body plain.
+fn reencode_body(flow: &mut Flow, phase: InterceptPhase, encoding: &[Vec<u8>]) {
+    let body = match phase {
+        InterceptPhase::Request => Some(&mut flow.request.body),
+        InterceptPhase::Response => flow.response.as_mut().and_then(|r| r.body.as_mut()),
+        InterceptPhase::Ws => None,
+    };
+    let Some(body) = body else {
+        return;
+    };
+    let Some(packed) = crate::encoding::encode_body(encoding, body) else {
+        return;
+    };
+    *body = packed;
+    if let Some(h) = phase_headers(flow, phase) {
+        h.del("Content-Encoding");
+        for v in encoding {
+            h.add("Content-Encoding", v.clone());
+        }
     }
 }
 
@@ -1068,6 +1226,7 @@ fn new_item(
         body_base64,
         direction: String::new(),
         binary: false,
+        encoding: String::new(),
     }
 }
 
@@ -1236,6 +1395,76 @@ mod tests {
         let resp = flow.response.as_ref().expect("response");
         assert_eq!(resp.header.get("Content-Length"), "99");
         assert_eq!(resp.header.get("ETag"), "\"1\"");
+    }
+
+    #[test]
+    fn intercept_changed_body_reencodes_when_asked() {
+        let reencode = |body: &str| {
+            Edit::parse(InterceptEdit {
+                body: Some(body.to_owned()),
+                reencode: true,
+                ..InterceptEdit::default()
+            })
+            .expect("edit")
+        };
+        let gz = || {
+            Some(Encoded {
+                body: b"GZ".to_vec(),
+                encoding: vec![b"gzip".to_vec()],
+            })
+        };
+        let mut flow = held_flow();
+        forward_edit(
+            &mut flow,
+            InterceptPhase::Response,
+            reencode("edited"),
+            gz(),
+        );
+        let resp = flow.response.as_ref().expect("response");
+        assert_eq!(resp.header.get("Content-Encoding"), "gzip");
+        assert!(
+            !resp.header.has("Content-Length"),
+            "the proxy sets it from the body"
+        );
+        let plain = crate::encoding::decode_body(
+            &resp.header,
+            resp.body.as_deref().expect("body"),
+            1 << 20,
+        );
+        assert_eq!(plain.as_deref(), Some(&b"edited"[..]));
+        // An unchanged body goes back as received.
+        let mut flow = held_flow();
+        forward_edit(&mut flow, InterceptPhase::Response, reencode("abc"), gz());
+        let resp = flow.response.as_ref().expect("response");
+        assert_eq!(resp.body.as_deref(), Some(&b"GZ"[..]));
+        // An unknown coding leaves the edited body plain.
+        let mut flow = held_flow();
+        let odd = Some(Encoded {
+            body: b"X".to_vec(),
+            encoding: vec![b"compress".to_vec()],
+        });
+        forward_edit(&mut flow, InterceptPhase::Request, reencode("plain"), odd);
+        assert_eq!(flow.request.body, b"plain");
+        assert!(!flow.request.header.has("Content-Encoding"));
+    }
+
+    #[test]
+    fn keep_length_keeps_the_typed_content_length() {
+        let edit = Edit::parse(InterceptEdit {
+            headers: Some(vec![
+                ("Host".into(), "a.test".into()),
+                ("Content-Length".into(), "3".into()),
+            ]),
+            body: Some("abcdef".to_owned()),
+            keep_length: true,
+            ..InterceptEdit::default()
+        })
+        .expect("edit");
+        let mut flow = held_flow();
+        edit.apply(&mut flow, InterceptPhase::Request);
+        assert_eq!(flow.request.header.get("Content-Length"), "3");
+        assert!(flow.request.keep_length);
+        assert_eq!(flow.request.body, b"abcdef");
     }
 
     #[test]

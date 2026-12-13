@@ -1,7 +1,7 @@
 //! A sortable table of prepared text cells, for lists the views own (held items, job rows,
 //! interactions, organizer items, …).
 
-use std::{cmp::Ordering, rc::Rc};
+use std::{cell::Cell, cmp::Ordering, rc::Rc};
 
 use gpui::{
     component::{
@@ -16,6 +16,8 @@ use gpui::{
 use super::widgets;
 
 pub(super) type MenuFn = Rc<dyn Fn(usize, PopupMenu, &mut Window, &mut App) -> PopupMenu>;
+/// Loads the next page of a paged grid (scrolled to the end).
+pub(super) type MoreFn = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub(super) struct GridRow {
     /// The caller's index of the item shown (stable across sorting).
@@ -62,6 +64,9 @@ pub(super) struct Grid {
     rows: Vec<GridRow>,
     sort: Option<(usize, ColumnSort)>,
     menu: Option<MenuFn>,
+    /// More rows can load (set by the owner); scrolling to the end calls `on_more`.
+    has_more: Rc<Cell<bool>>,
+    on_more: Option<MoreFn>,
 }
 
 /// Numbers compare as numbers, everything else as text.
@@ -79,11 +84,20 @@ impl Grid {
             rows: Vec::new(),
             sort: None,
             menu: None,
+            has_more: Rc::default(),
+            on_more: None,
         }
     }
 
     pub(super) fn menu(mut self, menu: MenuFn) -> Self {
         self.menu = Some(menu);
+        self
+    }
+
+    /// Loads more rows when scrolled to the end while `has_more` is set.
+    pub(super) fn paged(mut self, has_more: Rc<Cell<bool>>, on_more: MoreFn) -> Self {
+        self.has_more = has_more;
+        self.on_more = Some(on_more);
         self
     }
 
@@ -189,6 +203,18 @@ impl TableDelegate for Grid {
             .justify_center()
             .text_color(cx.theme().muted_foreground)
             .child("No items")
+    }
+
+    fn has_more(&self, _: &App) -> bool {
+        self.on_more.is_some() && self.has_more.get()
+    }
+
+    fn load_more(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        // One request per page: the owner sets `has_more` again when it may load more.
+        self.has_more.set(false);
+        if let Some(more) = self.on_more.clone() {
+            window.defer(cx, move |window, cx| more(window, cx));
+        }
     }
 }
 

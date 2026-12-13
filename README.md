@@ -105,6 +105,7 @@ kage rewrite add --name no-csp --phase response --del-header Content-Security-Po
 kage hook add --name sign --source @sign.rhai
 kage proxy --hook-rpc unix://$HOME/.frida-bridge.sock   # hooks may call local_rpc("sign", #{body: req.body_text}) on your helper
 kage icpt on --websocket --filter 'f.method == "POST" && f.path.starts_with("/api/")'
+kage ws open wss://app.example.com/ws --from HANDSHAKE_ID   # a socket of Kage's own: ws send / ws close it
 kage job start sequencer --from 1796880000-0000002a --cookie SESSIONID --count 1000
 
 # Crawl, scan, report.
@@ -129,7 +130,7 @@ kage --idempotency-key retry-7 send ID   # a retried call returns the first resu
 kage audit ls --fn http.                # who sent or changed what
 ```
 
-Every verb is a registry function (`kage call FUNC '{json}'`, `kage <group> --help`). Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon unavailable or refused, 5 still running, 6 script error, 7 budget, 8 cancelled, 9 vault sealed. `kage mcp` serves the same API as an MCP server over stdio: typed tools per function (`--tools core|all|NS,…`), `kage://` resources, watch events as notifications and approval prompts before sends (`--approve`); `kaged --control-tcp 127.0.0.1:P` serves it as gRPC-Web with a bearer token for a browser UI. Projects share data through `kage pack` files and read-only links (`kage link add`, `kage --project NAME`).
+Every verb is a registry function (`kage call FUNC '{json}'`, `kage <group> --help`). Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon unavailable or refused, 5 still running, 6 script error, 7 budget, 8 cancelled, 9 vault sealed. `kage mcp` serves the same API as an MCP server over stdio: typed tools per function (`--tools core|all|NS,…`), `kage://` resources, watch events as notifications and approval prompts before sends (`--approve`); `kaged --control-tcp 127.0.0.1:P` serves it as gRPC and gRPC-Web with a bearer token, for a browser UI or `kage --remote 127.0.0.1:P --token-file <data>/_kaged/control.token` (from another host through `ssh -L P:127.0.0.1:P host`). Projects share data through `kage pack` files and read-only links (`kage link add`, `kage --project NAME`).
 
 ## HTTP/3 and QUIC
 

@@ -35,6 +35,8 @@ pub(crate) struct RecordMeta {
     pub fp: Option<StoredFp>,
     /// Nonce of a proxy-mode replay; recording reports the exchange id under it.
     pub replay_nonce: String,
+    /// Highlight and note set while Intercept held the flow.
+    pub annotation: crate::intercept::Annotation,
 }
 
 impl Default for RecordMeta {
@@ -45,6 +47,7 @@ impl Default for RecordMeta {
             parent_id: String::new(),
             fp: None,
             replay_nonce: String::new(),
+            annotation: Default::default(),
         }
     }
 }
@@ -378,6 +381,13 @@ impl Traffic {
             url_template: tmpl,
             status: rs.status,
             content_type: ct,
+            resp_len: rs.body.len() as i64,
+            rewritten: job
+                .lines
+                .iter()
+                .any(|l| l.outcome == kage_rewrite::OUTCOME_APPLIED),
+            hl: meta.annotation.hl.clone(),
+            note: meta.annotation.note.clone(),
         };
         Ok((fts, ev))
     }

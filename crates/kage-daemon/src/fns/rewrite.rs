@@ -52,6 +52,12 @@ const MATCH_OPTS: &[(&str, &str, &str)] = &[
         "match (response): `Name` or `Name: regex`",
     ),
     ("resp_body_regex", "string", "match (response): body regex"),
+    (
+        "direction",
+        "string",
+        "ws_message: c2s or s2c (default both)",
+    ),
+    ("scope", "string", "in or out (default any)"),
 ];
 
 /// The per-instance key of sensitive-value fingerprints in traces.
@@ -201,6 +207,73 @@ fn merge_matchers(m: &mut Matchers, a: &Args<'_>) {
     if has("resp_body_regex") {
         m.resp_body_regex = a.str_or("resp_body_regex", "");
     }
+    if has("direction") {
+        m.direction = a.str_or("direction", "");
+    }
+    if has("scope") {
+        m.scope = a.str_or("scope", "");
+    }
+}
+
+/// A recorded WebSocket message of exchange `from` as rule or hook input: its bytes (vault
+/// values masked unless `reveal`), whether the client sent it, and whether it is binary.
+fn recorded_ws_message(
+    cx: &Cx,
+    from: &str,
+    seq: i64,
+    reveal: bool,
+) -> Result<(Vec<u8>, bool, bool), CallError> {
+    let h = Handle::id_of(from, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
+    let m =
+        cx.d.traffic
+            .stream_message(&h.id, seq)
+            .map_err(proxy_err)?
+            .ok_or_else(|| CallError::not_found(format!("no message {seq}")))?;
+    let binary = m.encoding == "base64";
+    let mut body = if binary {
+        base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            m.payload.as_bytes(),
+        )
+        .unwrap_or_default()
+    } else {
+        m.payload.into_bytes()
+    };
+    if !reveal && (!cx.exec || cx.s.reveal_never()) && !cx.s.reveal_always() {
+        let pairs = cx.d.mask_pairs(&cx.s);
+        if !pairs.is_empty() {
+            body = crate::daemon::mask_bytes(&body, &pairs);
+        }
+    }
+    Ok((body, m.direction == "c2s", binary))
+}
+
+/// The message a `ws_message` rule test runs on.
+#[derive(Debug, PartialEq, Eq)]
+enum WsInput {
+    /// A recorded message of the exchange, by seq.
+    Recorded(i64),
+    Typed {
+        message: String,
+        from_server: bool,
+    },
+}
+
+/// The ws input of a `rewrite.test` call (`None` for other phases).
+fn ws_test_input(a: &Args<'_>, ws: bool) -> Result<Option<WsInput>, CallError> {
+    if !ws {
+        return Ok(None);
+    }
+    if let Some(seq) = a.i64("seq")? {
+        return Ok(Some(WsInput::Recorded(seq)));
+    }
+    let message = a.str("message").ok_or_else(|| {
+        CallError::usage("a ws_message rule needs seq (a recorded message) or message")
+    })?;
+    Ok(Some(WsInput::Typed {
+        message,
+        from_server: a.bool("from_server")?,
+    }))
 }
 
 /// Largest stored body `rewrite.test` runs a rule against.
@@ -693,6 +766,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             "bool",
             "feed unredacted credential headers and unmasked vault values (audited)",
         ),
+        (
+            "seq",
+            "int",
+            "ws_message: a recorded message of the exchange",
+        ),
+        ("message", "string", "ws_message: a message to test instead"),
+        (
+            "from_server",
+            "bool",
+            "ws_message: --message came from the server",
+        ),
     ];
     test_opts.extend_from_slice(add_opts);
     let test_opts: &'static [(&'static str, &'static str, &'static str)] =
@@ -827,17 +911,31 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     rule_of(&Args::new("rewrite.test", &v2), &local_reader(&cx.d))?
                 };
                 rule.enabled = true;
-                if rule.phase == PHASE_WS_MESSAGE {
-                    return Err(CallError::usage("rewrite.test does not run ws_message rules; use hook.test"));
-                }
                 kage_rewrite::validate(&rule).map_err(|e| CallError::usage(format!("invalid rule: {e}")))?;
                 let reveal = a.bool("reveal")?;
                 let from = a.req_str("from")?;
+                let ws = ws_test_input(&a, rule.phase == PHASE_WS_MESSAGE)?;
                 if reveal && !cx.exec {
                     super::vault::audit_reveal(&cx, &format!("rewrite.test/{from}"));
                 }
                 let (req, resp) = input_of(&cx, &from, reveal)?;
                 let set = Set::compile(std::slice::from_ref(&rule), Options { trace_key: trace_key(&cx.d), errors: None });
+                if let Some(ws) = ws {
+                    let (body, from_client, binary) = match ws {
+                        WsInput::Recorded(seq) => recorded_ws_message(&cx, &from, seq, reveal)?,
+                        WsInput::Typed { message, from_server } => (message.into_bytes(), !from_server, false),
+                    };
+                    let scope = cx.d.scope.rules();
+                    let in_scope = scope.has_includes().then(|| scope.url_in(&req.url.to_string()));
+                    let r = set.apply_ws(&req, from_client, binary, &body, in_scope);
+                    return Ok(json!({
+                        "phase": PHASE_WS_MESSAGE,
+                        "changed": r.is_some(),
+                        "direction": if from_client { "c2s" } else { "s2c" },
+                        "message": clip(r.as_deref().unwrap_or(&body)),
+                        "trace": [],
+                    }));
+                }
                 let phase = if rule.phase == PHASE_RESPONSE { PHASE_RESPONSE } else { PHASE_REQUEST };
                 // The scope matcher sees the project scope as the proxy does.
                 let scope = cx.d.scope.rules();
@@ -1020,22 +1118,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let (req, resp) = input_of(&cx, &from, reveal)?;
                 if def.phase == PHASE_WS_MESSAGE {
                     let (body, from_client, binary) = if let Some(seq) = a.i64("seq")? {
-                        let h = Handle::id_of(&from, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
-                        let (msgs, _) = cx.d.traffic.stream_messages(&h.id, 0, 200).map_err(proxy_err)?;
-                        let m = msgs.into_iter().find(|m| m.seq == seq).ok_or_else(|| CallError::not_found(format!("no message {seq}")))?;
-                        let binary = m.encoding == "base64";
-                        let mut body = if binary {
-                            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, m.payload.as_bytes()).unwrap_or_default()
-                        } else {
-                            m.payload.into_bytes()
-                        };
-                        if !reveal && (!cx.exec || cx.s.reveal_never()) && !cx.s.reveal_always() {
-                            let pairs = cx.d.mask_pairs(&cx.s);
-                            if !pairs.is_empty() {
-                                body = crate::daemon::mask_bytes(&body, &pairs);
-                            }
-                        }
-                        (body, m.direction == "c2s", binary)
+                        recorded_ws_message(&cx, &from, seq, reveal)?
                     } else {
                         (a.req_str("message")?.into_bytes(), !a.bool("from_server")?, false)
                     };
@@ -1060,6 +1143,31 @@ mod tests {
 
     fn no_files(p: &str) -> Result<Vec<u8>, CallError> {
         Err(CallError::not_found(p.to_owned()))
+    }
+
+    #[test]
+    fn ws_rule_test_needs_a_message() {
+        let input = |v: Value| ws_test_input(&Args::new("rewrite.test", &v), true);
+        let e = input(json!({"from": "1-1"})).expect_err("no message");
+        assert_eq!(
+            e.message,
+            "a ws_message rule needs seq (a recorded message) or message"
+        );
+        assert_eq!(
+            input(json!({"seq": 4})).expect("seq"),
+            Some(WsInput::Recorded(4))
+        );
+        assert_eq!(
+            input(json!({"message": "hi", "from_server": true})).expect("typed"),
+            Some(WsInput::Typed {
+                message: "hi".into(),
+                from_server: true
+            })
+        );
+        assert_eq!(
+            ws_test_input(&Args::new("rewrite.test", &json!({})), false).expect("http"),
+            None
+        );
     }
 
     #[test]
@@ -1099,6 +1207,20 @@ mod tests {
         assert_eq!(acts[2].typ, kage_rewrite::ACTION_REPLACE_HEADER);
         assert_eq!(acts[2].name, "Set-Cookie");
         assert_eq!(r.matchers.status, vec!["2xx"]);
+
+        let ws = json!({"name": "x", "phase": "ws_message", "direction": "c2s", "scope": "in",
+            "replace": "a", "with": "b"});
+        let r = rule_of(&Args::new("rewrite.add", &ws), &no_files).unwrap();
+        assert_eq!(r.matchers.direction, "c2s");
+        assert_eq!(r.matchers.scope, "in");
+        assert!(kage_rewrite::validate(&r).is_ok(), "{r:?}");
+        let sideways = json!({"name": "x", "phase": "ws_message", "direction": "up",
+            "replace": "a", "with": "b"});
+        let r = rule_of(&Args::new("rewrite.add", &sideways), &no_files).unwrap();
+        assert!(
+            kage_rewrite::validate(&r).is_err(),
+            "kage-rewrite checks the direction"
+        );
 
         let bad = json!({"name": "x", "replace": "a", "in": "nowhere"});
         assert!(rule_of(&Args::new("rewrite.add", &bad), &no_files).is_err());

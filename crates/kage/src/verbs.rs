@@ -39,6 +39,8 @@ const LS_COLUMNS: &[(&str, &str)] = &[
     ("len", "LEN"),
     ("url", "URL"),
     ("tag", "TAG"),
+    ("hl", "HL"),
+    ("note", "NOTE"),
 ];
 
 #[derive(clap::Subcommand)]
@@ -68,6 +70,13 @@ pub(crate) enum SessionCmd {
     Close { handle: Option<String> },
     /// Set a session setting: kage session set scope=all.
     Set { kv: String },
+    /// Post an event to this session's stream (KAGE-EVENT <kind> <text>).
+    Emit {
+        kind: String,
+        /// One line of text.
+        #[arg(value_name = "TEXT")]
+        line: String,
+    },
 }
 
 #[derive(clap::Args)]
@@ -172,6 +181,24 @@ pub(crate) struct LsArgs {
     /// in (default view), out or all.
     #[arg(long)]
     scope: Option<String>,
+    /// Body text (as text; ≥ 3 chars).
+    #[arg(long)]
+    body: Option<String>,
+    /// Hide intruder, authz, sequencer and scanner probes.
+    #[arg(long)]
+    exclude_probes: bool,
+    /// Search unredacted credential headers (audited).
+    #[arg(long)]
+    reveal: bool,
+    /// Highlight: a color, any or none.
+    #[arg(long)]
+    hl: Option<String>,
+    /// Note contains this (any, none).
+    #[arg(long)]
+    note: Option<String>,
+    /// Query: host:a status:4xx resp:"token" hl:red … with AND OR NOT ( ) (see `kage ref history.ls`).
+    #[arg(long)]
+    q: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -222,6 +249,13 @@ pub(crate) struct ShowArgs {
     out: Option<PathBuf>,
 }
 
+impl ShowArgs {
+    /// `--raw --local`: the blob file is read on this machine.
+    pub(crate) fn raw_local(&self) -> bool {
+        self.raw && self.local
+    }
+}
+
 #[derive(clap::Args)]
 pub(crate) struct SearchArgs {
     /// At least 3 characters (optional with --regex).
@@ -245,6 +279,9 @@ pub(crate) struct SearchArgs {
     cursor: Option<String>,
     #[arg(long)]
     scope: Option<String>,
+    /// Search unredacted credential headers (audited).
+    #[arg(long)]
+    reveal: bool,
 }
 
 #[derive(clap::Args)]
@@ -452,6 +489,16 @@ pub(crate) async fn run(fmt: Fmt, data: &Path, key: String, cmd: Cmd) -> Result<
             put(&mut m, "text", a.query);
             put(&mut m, "cursor", a.cursor);
             put(&mut m, "scope", a.scope);
+            put(&mut m, "body", a.body);
+            put(&mut m, "hl", a.hl);
+            put(&mut m, "note", a.note);
+            put(&mut m, "q", a.q);
+            if a.exclude_probes {
+                m.insert("exclude_probes".into(), true.into());
+            }
+            if a.reveal {
+                m.insert("reveal".into(), true.into());
+            }
             m.insert("limit".into(), a.limit.into());
             let v = c.call("history.ls", Value::Object(m)).await?;
             output::page(fmt, &v, LS_COLUMNS);
@@ -467,6 +514,9 @@ pub(crate) async fn run(fmt: Fmt, data: &Path, key: String, cmd: Cmd) -> Result<
             put(&mut m, "until", a.until);
             put(&mut m, "cursor", a.cursor);
             put(&mut m, "scope", a.scope);
+            if a.reveal {
+                m.insert("reveal".into(), true.into());
+            }
             m.insert("limit".into(), a.limit.into());
             let v = c.call("history.search", Value::Object(m)).await?;
             output::page(
@@ -635,6 +685,12 @@ async fn session(fmt: Fmt, c: &mut Conn, s: SessionCmd) -> Result<u8, RpcError> 
             let out = c.call("session.set", json!({"key": k, "value": v})).await?;
             output::value(fmt, &out);
         }
+        SessionCmd::Emit { kind, line } => {
+            let out = c
+                .call("session.emit", json!({"kind": kind, "text": line}))
+                .await?;
+            output::value(fmt, &out);
+        }
     }
     Ok(exit::OK)
 }
@@ -695,7 +751,10 @@ async fn env(c: &mut Conn, shell: Shell) -> Result<u8, RpcError> {
     let proxy = format!("http://k:{}@{addr}", sess.tag);
     let ca = c.hello.ca_cert.clone();
     let vars = [
-        ("KAGE_DATA", c.paths.data.display().to_string()),
+        (
+            "KAGE_DATA",
+            c.local_paths("kage env")?.data.display().to_string(),
+        ),
         ("KAGE_SESSION", sess.handle.clone()),
         ("HTTP_PROXY", proxy.clone()),
         ("HTTPS_PROXY", proxy.clone()),
@@ -722,7 +781,7 @@ async fn show(fmt: Fmt, c: &mut Conn, mut a: ShowArgs) -> Result<u8, RpcError> {
     if let Ok(mut h) = Handle::id_of(&a.id, Kind::Exchange)
         && let Some(p) = h.project.take()
     {
-        let data = crate::links::resolve(&c.paths.data, &p)?;
+        let data = crate::links::resolve(&c.local_paths("kage://@project handles")?.data, &p)?;
         crate::client::set_read_only();
         let mut other = connect(&data, format!("link:{p}"), true).await?;
         a.id = h.to_string();
@@ -816,16 +875,24 @@ async fn show_raw(c: &mut Conn, a: ShowArgs) -> Result<u8, RpcError> {
 async fn watch(fmt: Fmt, data: &Path, key: String, w: WatchArgs) -> Result<u8, RpcError> {
     let mut since = w.since;
     let mut first = true;
+    let remote = crate::client::remote().is_some();
+    // A remote daemon is redialed with backoff; a local one is awaited through its lock.
+    let mut backoff = Duration::from_millis(500);
     loop {
         let c = match connect(data, key.clone(), first).await {
             Ok(c) => c,
-            Err(e) if !first => {
-                let _ = e;
-                tokio::time::sleep(Duration::from_secs(5)).await;
+            Err(_) if !first => {
+                if remote {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                } else {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
                 continue;
             }
             Err(e) => return Err(e),
         };
+        backoff = Duration::from_millis(500);
         let mut api = c.api.clone();
         let mut stream = api
             .watch(WatchReq {
@@ -834,6 +901,7 @@ async fn watch(fmt: Fmt, data: &Path, key: String, w: WatchArgs) -> Result<u8, R
                 types: w.types.clone(),
                 scope: w.scope.clone().unwrap_or_default(),
                 exchanges: w.exchanges,
+                rows: false,
             })
             .await
             .map_err(rpc)?
@@ -868,6 +936,9 @@ async fn watch(fmt: Fmt, data: &Path, key: String, w: WatchArgs) -> Result<u8, R
         output::text(&format!(
             "KAGE-EVENT daemon-exit since={since} (waiting for kaged; any other kage verb restarts it)"
         ));
+        if remote {
+            continue;
+        }
         // Poll the registry; watch never spawns kaged itself.
         let paths = DaemonPaths::new(data);
         while !lock_held(&paths) {
@@ -946,7 +1017,8 @@ async fn daemon(fmt: Fmt, data: &Path, key: String, d: &DaemonCmd) -> Result<u8,
                 .map_err(rpc)?
                 .into_inner();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while lock_held(&c.paths) && std::time::Instant::now() < deadline {
+            let paths = c.local_paths("kage daemon stop")?;
+            while lock_held(paths) && std::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             output::value(fmt, &json!({"stopped": r.accepted, "pid": c.hello.pid}));

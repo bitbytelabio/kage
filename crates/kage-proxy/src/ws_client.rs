@@ -1,0 +1,348 @@
+//! WebSockets Kage opens itself (`ws.open`): dialled directly like the WebSocket repeater, then
+//! kept open. Messages sent with [`Traffic::ws_send`] go to the server; what the server sends
+//! is recorded live, as for a proxied connection. There is no client side.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use kage_engine::{BoxUpstreamIo, WebSocketData, WsInject};
+use kage_rewrite as rewrite;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+use crate::capture::stream::StreamState;
+use crate::error::{InvalidReplay, ReplayError, ReplayFailure};
+use crate::repeater::{ReplayHeader, StoredClientFp, profile_fp};
+use crate::rewrite::flow::ws_transform;
+use crate::store::{RequestView, ResponseView, Traffic};
+use crate::ws_replay::Upgrade;
+
+/// How long a close waits for the server's Close reply.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// Input of [`Traffic::ws_open`].
+#[derive(Clone, Default)]
+pub struct WsOpenRequest {
+    /// `ws://`, `wss://`, `http://` or `https://`.
+    pub url: String,
+    /// Handshake headers; the client sets `Host`, `Upgrade`, `Connection` and the
+    /// `Sec-WebSocket-Key`/`-Version`.
+    pub headers: Vec<ReplayHeader>,
+    /// Pins the addresses it may connect to (the target gate's approval).
+    pub resolve: Option<kage_wire::Resolve>,
+    /// The exchange it derives from (its handshake, its client fingerprint).
+    pub parent_id: String,
+    pub tag: String,
+    /// Empty = `repeater`.
+    pub origin: String,
+    /// Run the `ws_message` rewrite rules and tamper hooks on every frame, both ways.
+    pub hooks: bool,
+    /// `source` (the TLS fingerprint recorded with `parent_id`) or `profile:<id>`.
+    pub fingerprint: Option<String>,
+    /// Handshake deadline; `0` = 30 s.
+    pub timeout_ms: u64,
+}
+
+/// Outcome of [`Traffic::ws_open`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WsOpened {
+    /// 101, or the HTTP status of a refused upgrade.
+    pub status: i32,
+    /// The recorded exchange; empty when refused.
+    pub exchange_id: String,
+    pub url: String,
+}
+
+impl Traffic {
+    /// Opens a WebSocket to `req.url` and keeps it open: it is listed by
+    /// [`Traffic::websockets`] (`owned`), takes [`Traffic::ws_send`] (to the server) and
+    /// [`Traffic::ws_close`], and records both directions until either side closes.
+    pub async fn ws_open(self: &Arc<Self>, req: WsOpenRequest) -> Result<WsOpened, ReplayError> {
+        let fingerprint = self.open_fingerprint(&req).await?;
+        let timeout = match req.timeout_ms {
+            0 => Duration::from_secs(30),
+            ms => Duration::from_millis(ms),
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (ws, target, sent) = match self
+            .ws_connect(
+                &req.url,
+                &req.headers,
+                req.resolve.as_ref(),
+                fingerprint,
+                deadline,
+            )
+            .await?
+        {
+            Upgrade::Open { ws, target, sent } => (*ws, target, sent),
+            Upgrade::Refused(status) => {
+                return Ok(WsOpened {
+                    status,
+                    exchange_id: String::new(),
+                    url: req.url,
+                });
+            }
+        };
+        let header = kage_engine::Headers::from_http_headers(&sent);
+        let rq = RequestView {
+            method: "GET".to_owned(),
+            url: Some(target.clone()),
+            proto: "HTTP/1.1".to_owned(),
+            header: header.clone(),
+            ..RequestView::default()
+        };
+        let origin = if req.origin.is_empty() {
+            crate::origin::REPEATER.to_owned()
+        } else {
+            req.origin.clone()
+        };
+        let store = Arc::clone(self);
+        let (tag, parent_id) = (req.tag.clone(), req.parent_id.clone());
+        let id = tokio::task::spawn_blocking(move || {
+            store
+                .record_stream_start(
+                    &rq,
+                    &ResponseView::default(),
+                    "websocket",
+                    &[],
+                    &tag,
+                    &origin,
+                    &parent_id,
+                )
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        .map_err(|e| ReplayError::Failed {
+            method: "GET".to_owned(),
+            target: req.url.clone(),
+            source: ReplayFailure::Wire(format!("record: {e}")),
+        })?;
+        let ws_url = ws_form(&req.url);
+        let data = Arc::new(WebSocketData::new());
+        let rx = data.attach_injector();
+        self.ws_register(
+            &id,
+            ws_url.clone(),
+            req.tag.clone(),
+            Arc::clone(&data),
+            true,
+        );
+        let link = Link {
+            traffic: Arc::clone(self),
+            data,
+            handshake: Arc::new(rewrite::Request {
+                method: "GET".to_owned(),
+                url: target,
+                header: header.0,
+                body: Vec::new(),
+            }),
+            scope_url: ws_url.clone(),
+            hooks: req.hooks,
+            st: StreamState {
+                id: id.clone(),
+                ..StreamState::default()
+            },
+        };
+        tokio::spawn(link.run(ws, rx));
+        Ok(WsOpened {
+            status: 101,
+            exchange_id: id,
+            url: ws_url,
+        })
+    }
+
+    /// The fingerprint `req.fingerprint` names, if any.
+    // Without the feature the fingerprint type is uninhabited.
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(unreachable_code))]
+    async fn open_fingerprint(
+        self: &Arc<Self>,
+        req: &WsOpenRequest,
+    ) -> Result<Option<StoredClientFp>, ReplayError> {
+        let Some(which) = req.fingerprint.as_deref().filter(|f| !f.is_empty()) else {
+            return Ok(None);
+        };
+        if which == "source" {
+            if !cfg!(feature = "browser-fingerprint") {
+                return Err(InvalidReplay::ProfileNeedsFingerprint.into());
+            }
+            return match self.load_fingerprint(&req.parent_id).await {
+                Some(fp) => Ok(Some(fp)),
+                None => Err(ReplayError::FingerprintUnavailable {
+                    exchange_id: req.parent_id.clone(),
+                }),
+            };
+        }
+        match which.strip_prefix("profile:") {
+            Some(id) => profile_fp(id).map(Some),
+            None => Err(InvalidReplay::RawRequest {
+                reason: "fingerprint must be source or profile:<id>".into(),
+            }
+            .into()),
+        }
+    }
+}
+
+/// `url` with a `ws`/`wss` scheme.
+fn ws_form(url: &str) -> String {
+    let url = url.trim();
+    match url.split_once("://") {
+        Some((s, rest)) if s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("wss") => {
+            format!("wss://{rest}")
+        }
+        Some((_, rest)) => format!("ws://{rest}"),
+        None => url.to_owned(),
+    }
+}
+
+/// One open socket: its message log, recording state and the frame transform.
+struct Link {
+    traffic: Arc<Traffic>,
+    data: Arc<WebSocketData>,
+    handshake: Arc<rewrite::Request>,
+    scope_url: String,
+    hooks: bool,
+    st: StreamState,
+}
+
+impl Link {
+    async fn run(
+        mut self,
+        mut ws: WebSocketStream<BoxUpstreamIo>,
+        mut rx: UnboundedReceiver<WsInject>,
+    ) {
+        loop {
+            tokio::select! {
+                incoming = ws.next() => {
+                    let (binary, content) = match incoming {
+                        Some(Ok(Message::Text(t))) => (false, t.as_bytes().to_vec()),
+                        Some(Ok(Message::Binary(b))) => (true, b.to_vec()),
+                        // tungstenite queues the Pong: flush it out.
+                        Some(Ok(Message::Ping(_))) => {
+                            let _ = ws.flush().await;
+                            continue;
+                        }
+                        Some(Ok(Message::Pong(_) | Message::Frame(_))) => continue,
+                        Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    };
+                    let Some(content) = self.transform(false, binary, content).await else {
+                        continue;
+                    };
+                    self.data.add_message(kind_of(binary), content, false);
+                    self.persist().await;
+                }
+                cmd = rx.recv() => match cmd {
+                    Some(WsInject::Message { to_server: true, binary, content }) => {
+                        let Some(content) = self.transform(true, binary, content).await else {
+                            continue;
+                        };
+                        // A text message that is no longer UTF-8 goes out binary.
+                        let (binary, msg) = match String::from_utf8(content) {
+                            Ok(text) if !binary => (false, Message::Text(text.into())),
+                            Ok(text) => (true, Message::Binary(text.into_bytes().into())),
+                            Err(e) => (true, Message::Binary(e.into_bytes().into())),
+                        };
+                        let bytes = match &msg {
+                            Message::Text(t) => t.as_bytes().to_vec(),
+                            Message::Binary(b) => b.to_vec(),
+                            _ => Vec::new(),
+                        };
+                        if ws.send(msg).await.is_err() {
+                            break;
+                        }
+                        self.data.add_injected(kind_of(binary), bytes, true);
+                        self.persist().await;
+                    }
+                    Some(WsInject::Ping { to_server: true, payload }) => {
+                        if ws.send(Message::Ping(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(WsInject::Pong { to_server: true, payload }) => {
+                        if ws.send(Message::Pong(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(WsInject::Close { code, reason, .. }) => {
+                        let frame = CloseFrame {
+                            code: CloseCode::from(code),
+                            reason: reason.into(),
+                        };
+                        if ws.send(Message::Close(Some(frame))).await.is_ok() {
+                            // The server's Close reply (or the end of the stream).
+                            let _ = tokio::time::timeout(CLOSE_WAIT, async {
+                                while let Some(Ok(m)) = ws.next().await {
+                                    if matches!(m, Message::Close(_)) {
+                                        break;
+                                    }
+                                }
+                            })
+                            .await;
+                        }
+                        break;
+                    }
+                    // `ws_live` refuses frames to the (absent) client.
+                    Some(_) => {}
+                    None => break,
+                },
+            }
+        }
+        self.data.detach_injector();
+        self.traffic.ws_unregister(&self.st.id);
+        self.persist().await;
+        let (t, st) = (Arc::clone(&self.traffic), self.st);
+        let _ = tokio::task::spawn_blocking(move || t.finish_stream(&st)).await;
+    }
+
+    /// The frame after the `ws_message` rules and hooks (when on); `None` when a hook dropped
+    /// it.
+    async fn transform(
+        &self,
+        from_client: bool,
+        binary: bool,
+        content: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        if !self.hooks {
+            return Some(content);
+        }
+        let t = Arc::clone(&self.traffic);
+        let handshake = Arc::clone(&self.handshake);
+        let url = self.scope_url.clone();
+        tokio::task::spawn_blocking(move || {
+            match ws_transform(&t, &handshake, &url, from_client, binary, &content) {
+                Some((_, true)) => None,
+                Some((changed, false)) => Some(changed),
+                None => Some(content),
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Records the messages logged since the last call.
+    async fn persist(&mut self) {
+        let (t, data) = (Arc::clone(&self.traffic), Arc::clone(&self.data));
+        let mut st = std::mem::take(&mut self.st);
+        st = tokio::task::spawn_blocking(move || {
+            t.persist_ws(&data, &mut st);
+            st
+        })
+        .await
+        .unwrap_or_default();
+        self.st = st;
+    }
+}
+
+fn kind_of(binary: bool) -> i32 {
+    if binary {
+        crate::capture::stream::WS_BINARY
+    } else {
+        crate::capture::stream::WS_TEXT
+    }
+}

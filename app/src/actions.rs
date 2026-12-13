@@ -138,6 +138,8 @@ pub(super) enum PaletteRun {
     Job(i64),
     RepeaterTab(usize),
     Detach(Tool),
+    /// Target › Issue definitions.
+    IssueDefinitions,
 }
 
 /// A palette row: its label, its shortcut, what it runs.
@@ -455,6 +457,11 @@ impl Desktop {
         if self.temporary.is_none() {
             commands.push(action("Stop daemon", None, Box::new(StopDaemon)));
         }
+        commands.push(PaletteEntry {
+            label: "Issue definitions".to_owned(),
+            keys: None,
+            run: PaletteRun::IssueDefinitions,
+        });
         commands.push(action("Settings", Some("⌘,"), Box::new(OpenSettings)));
         commands.push(action("About Kage", None, Box::new(About)));
         commands.extend(
@@ -520,6 +527,7 @@ impl Desktop {
                 self.views.repeater_activate(*i, window, cx);
             }
             PaletteRun::Detach(tool) => self.detach(*tool, None, window, cx),
+            PaletteRun::IssueDefinitions => self.show_issue_definitions(window, cx),
         }
     }
 

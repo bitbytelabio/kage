@@ -176,6 +176,9 @@ pub struct FlowRequest {
     pub body: Vec<u8>,
     pub trailers: Option<Headers>,
     pub raw: RawRequestInfo,
+    /// Send the `Content-Length` header as set instead of the body's length (an Intercept
+    /// edit that kept the typed value; a shorter value truncates the body).
+    pub keep_length: bool,
 }
 
 impl FlowRequest {
@@ -195,6 +198,7 @@ impl FlowRequest {
             body: Vec::new(),
             trailers: None,
             raw,
+            keep_length: false,
         }
     }
 }
@@ -210,6 +214,8 @@ pub struct FlowResponse {
     pub trailers: Option<Headers>,
     /// Whether the upstream closed the connection (`Connection: close` sent to client).
     pub close: bool,
+    /// Send the `Content-Length` header as set instead of the body's length.
+    pub keep_length: bool,
 }
 
 impl FlowResponse {
@@ -220,6 +226,7 @@ impl FlowResponse {
             body: None,
             trailers: None,
             close: false,
+            keep_length: false,
         }
     }
 
@@ -230,6 +237,7 @@ impl FlowResponse {
             body: Some(body),
             trailers: None,
             close: false,
+            keep_length: false,
         }
     }
 }
@@ -260,8 +268,14 @@ pub enum WsInject {
     Ping { to_server: bool, payload: Vec<u8> },
     /// A Pong control frame to one peer (at most 125 payload bytes); not recorded.
     Pong { to_server: bool, payload: Vec<u8> },
-    /// Closes both sides with `code` and `reason` (at most 123 bytes).
-    Close { code: u16, reason: String },
+    /// A Close frame with `code` and `reason` (at most 123 bytes): to both sides (`to: None`,
+    /// which ends the relay), or to the server (`Some(true)`) or the client (`Some(false)`)
+    /// only, whose Close reply then reaches the other side.
+    Close {
+        code: u16,
+        reason: String,
+        to: Option<bool>,
+    },
 }
 
 /// Maximum WebSocket messages retained in memory on a [`Flow`] to bound long-lived streams.
@@ -312,6 +326,19 @@ impl WebSocketData {
 
     pub(crate) fn set_injector(&self, tx: Option<tokio::sync::mpsc::UnboundedSender<WsInject>>) {
         *self.inject.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+    }
+
+    /// Makes the connection live for a relay of the caller's own (a socket Kage opened):
+    /// [`Self::inject`] feeds the returned receiver until [`Self::detach_injector`].
+    pub fn attach_injector(&self) -> tokio::sync::mpsc::UnboundedReceiver<WsInject> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.set_injector(Some(tx));
+        rx
+    }
+
+    /// Ends what [`Self::attach_injector`] started: the connection is no longer live.
+    pub fn detach_injector(&self) {
+        self.set_injector(None);
     }
 
     fn push(&self, msg_type: i32, content: Vec<u8>, from_client: bool, injected: bool) -> usize {

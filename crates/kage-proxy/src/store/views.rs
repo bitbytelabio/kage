@@ -69,6 +69,14 @@ pub struct ExchangeEvent {
     pub url_template: String,
     pub status: i32,
     pub content_type: String,
+    /// Response body bytes.
+    pub resp_len: i64,
+    /// A rewrite rule or hook changed the exchange.
+    pub rewritten: bool,
+    /// The highlight set while Intercept held it; empty if none.
+    pub hl: String,
+    /// The note set while Intercept held it; empty if none.
+    pub note: String,
 }
 
 /// Distinct recorded host plus its exchange count.

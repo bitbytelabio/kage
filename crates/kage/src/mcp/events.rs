@@ -137,6 +137,7 @@ async fn watch(sh: &Inner) -> Option<tonic::Streaming<Event>> {
         types: Vec::new(),
         scope: String::new(),
         exchanges: false,
+        rows: false,
     })
     .await
     .ok()

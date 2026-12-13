@@ -34,7 +34,7 @@ pub(crate) mod seq;
 mod session;
 pub(crate) mod tap;
 pub(crate) mod vault;
-mod ws;
+pub(crate) mod ws;
 
 use kage_rpc::exit;
 use kage_script::{Args, CallError, Effect, FnDesc, Registry, registry::CallGuard};

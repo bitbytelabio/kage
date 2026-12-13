@@ -4568,7 +4568,7 @@ async fn ws_intercept_holds_edits_drops_and_injects() {
     tr.ws_send(&id, false, false, "x".repeat(10_240).into_bytes())
         .expect("inject a long message");
 
-    tr.ws_close(&id, 1000, String::new()).expect("close");
+    tr.ws_close(&id, 1000, String::new(), None).expect("close");
     let closed = timeout(TEST_TIMEOUT, async {
         use futures_util::StreamExt;
         loop {
@@ -4617,6 +4617,261 @@ async fn ws_intercept_holds_edits_drops_and_injects() {
 
     origin_task.abort();
     proxy_task.abort();
+    tr.close().expect("close");
+}
+
+/// Recorded messages of `id` as `(direction, payload)`, once `done` holds (or the timeout).
+async fn wait_messages(
+    tr: &Traffic,
+    id: &str,
+    done: impl Fn(&[(String, String)]) -> bool,
+) -> Vec<(String, String)> {
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    loop {
+        let msgs: Vec<(String, String)> = tr
+            .stream_messages(id, 0, 100)
+            .expect("stream messages")
+            .0
+            .into_iter()
+            .filter(|m| m.direction != "meta")
+            .map(|m| (m.direction, m.payload))
+            .collect();
+        if done(&msgs) || tokio::time::Instant::now() > deadline {
+            return msgs;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_not_live(tr: &Traffic, id: &str) -> bool {
+    timeout(TEST_TIMEOUT, async {
+        while tr.websockets().iter().any(|w| w.exchange_id == id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+async fn open_owned(tr: &Arc<Traffic>, url: String, hooks: bool) -> String {
+    let opened = timeout(
+        TEST_TIMEOUT,
+        tr.ws_open(kage_proxy::WsOpenRequest {
+            url,
+            tag: "t1".to_owned(),
+            hooks,
+            ..kage_proxy::WsOpenRequest::default()
+        }),
+    )
+    .await
+    .expect("open timeout")
+    .expect("open");
+    assert_eq!(opened.status, 101);
+    assert!(opened.url.starts_with("ws://"), "{}", opened.url);
+    opened.exchange_id
+}
+
+#[tokio::test]
+async fn owned_ws_sends_records_and_closes() {
+    use kage_proxy::WsSendError;
+    let tmp = TempDir::new("ws-owned");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let (origin, origin_task) = ws_echo_origin().await;
+    let id = open_owned(&tr, format!("http://{origin}/chat"), false).await;
+    let live = tr.websockets();
+    assert!(
+        live.iter()
+            .any(|w| w.exchange_id == id && w.owned && w.live),
+        "{live:?}"
+    );
+    tr.ws_send(&id, true, false, b"hi".to_vec()).expect("send");
+    let msgs = wait_messages(&tr, &id, |m| m.len() >= 2).await;
+    assert_eq!(
+        msgs,
+        [
+            ("c2s".to_owned(), "hi".to_owned()),
+            ("s2c".to_owned(), "hi".to_owned())
+        ],
+        "what was sent and the echo are recorded"
+    );
+    assert_eq!(
+        tr.ws_send(&id, false, false, b"x".to_vec()),
+        Err(WsSendError::NoClient)
+    );
+    assert_eq!(
+        tr.ws_close(&id, 1000, String::new(), Some(false)),
+        Err(WsSendError::NoClient)
+    );
+    tr.ws_close(&id, 1000, "bye".to_owned(), None)
+        .expect("close");
+    assert!(
+        wait_not_live(&tr, &id).await,
+        "a closed socket leaves the list"
+    );
+    assert_eq!(
+        tr.ws_send(&id, true, false, b"late".to_vec()),
+        Err(WsSendError::NotLive)
+    );
+    origin_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn owned_ws_applies_rules_when_hooks_on() {
+    let tmp = TempDir::new("ws-owned-rules");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let (origin, origin_task) = ws_echo_origin().await;
+    let rules = Set::compile(
+        &[RewriteRule {
+            id: 7,
+            name: "ws".to_owned(),
+            enabled: true,
+            phase: "ws_message".to_owned(),
+            matchers: Matchers {
+                direction: "c2s".to_owned(),
+                ..Matchers::default()
+            },
+            actions: Some(vec![Action {
+                typ: "replace_body".to_owned(),
+                regex: "p.ng".to_owned(),
+                value: "pong".to_owned(),
+                literal: true,
+                ..Action::default()
+            }]),
+            ..RewriteRule::default()
+        }],
+        Options::default(),
+    );
+    assert!(rules.load_errors().is_empty(), "{:?}", rules.load_errors());
+    tr.set_rewrite_rules(Some(Arc::new(rules)));
+    let hooked = open_owned(&tr, format!("ws://{origin}/a"), true).await;
+    tr.ws_send(&hooked, true, false, b"p.ng ping".to_vec())
+        .expect("send");
+    let msgs = wait_messages(&tr, &hooked, |m| m.len() >= 2).await;
+    assert_eq!(
+        msgs,
+        [
+            ("c2s".to_owned(), "pong ping".to_owned()),
+            ("s2c".to_owned(), "pong ping".to_owned())
+        ]
+    );
+    let plain = open_owned(&tr, format!("ws://{origin}/b"), false).await;
+    tr.ws_send(&plain, true, false, b"p.ng".to_vec())
+        .expect("send");
+    let msgs = wait_messages(&tr, &plain, |m| m.len() >= 2).await;
+    assert_eq!(msgs[0], ("c2s".to_owned(), "p.ng".to_owned()), "hooks off");
+    for id in [&hooked, &plain] {
+        tr.ws_close(id, 1000, String::new(), None).expect("close");
+        assert!(wait_not_live(&tr, id).await);
+    }
+    origin_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn one_sided_close_reaches_the_peer() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let tmp = TempDir::new("ws-close-client");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let (origin, origin_task) = ws_echo_origin().await;
+    let proxy = tr.proxy_addr().trim_start_matches("http://").to_owned();
+    let mut tunnel = TcpStream::connect(&proxy).await.expect("connect proxy");
+    tunnel
+        .write_all(format!("CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n").as_bytes())
+        .await
+        .expect("write connect");
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tunnel.read(&mut chunk).await.expect("read connect");
+        assert!(n > 0, "proxy closed the CONNECT");
+        head.extend_from_slice(&chunk[..n]);
+    }
+    let (mut ws, _) = timeout(
+        TEST_TIMEOUT,
+        tokio_tungstenite::client_async(format!("ws://{origin}/chat"), tunnel),
+    )
+    .await
+    .expect("ws handshake timeout")
+    .expect("ws handshake");
+    let id = timeout(TEST_TIMEOUT, async {
+        loop {
+            if let Some(w) = tr.websockets().into_iter().find(|w| w.live) {
+                return w.exchange_id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the socket is live");
+    tr.ws_close(&id, 4000, "bye".to_owned(), Some(false))
+        .expect("close the client side");
+    let frame = timeout(TEST_TIMEOUT, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(WsMsg::Close(cf))) => return cf,
+                Some(Ok(_)) => {}
+                other => panic!("no Close frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("close timeout");
+    let frame = frame.expect("a close frame");
+    assert_eq!(
+        (u16::from(frame.code), frame.reason.as_str()),
+        (4000, "bye")
+    );
+    // The client's Close reply goes on to the server, which ends the relay.
+    let _ = timeout(TEST_TIMEOUT, async { while ws.next().await.is_some() {} }).await;
+    assert!(wait_not_live(&tr, &id).await, "the relay ended");
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn websocket_page_lists_recorded_sockets() {
+    let tmp = TempDir::new("ws-page");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let (origin, origin_task) = ws_echo_origin().await;
+    let a = open_owned(&tr, format!("ws://{origin}/alpha"), false).await;
+    // Distinct handshake seconds keep the order deterministic.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let b = open_owned(&tr, format!("ws://{origin}/beta"), false).await;
+    tr.ws_send(&b, true, false, b"x".to_vec()).expect("send");
+    wait_messages(&tr, &b, |m| m.len() >= 2).await;
+    tr.ws_close(&a, 1000, String::new(), None).expect("close");
+    assert!(wait_not_live(&tr, &a).await);
+
+    let (rows, next) = tr.websocket_page("", None, None, 10).expect("page");
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, [b.as_str(), a.as_str()], "newest first");
+    assert!(next.is_none());
+    assert_eq!(rows[0].messages, 2);
+    assert_eq!(rows[0].tag, "t1");
+    let (rows, _) = tr.websocket_page("ALPHA", None, None, 10).expect("page");
+    assert_eq!(
+        rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        [a.as_str()]
+    );
+    let live: std::collections::HashSet<String> =
+        tr.websockets().into_iter().map(|w| w.exchange_id).collect();
+    let (rows, _) = tr.websocket_page("", Some(&live), None, 10).expect("page");
+    assert_eq!(
+        rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        [b.as_str()]
+    );
+    let (first, next) = tr.websocket_page("", None, None, 1).expect("page");
+    assert_eq!(first[0].id, b);
+    let (second, last) = tr
+        .websocket_page("", None, next.as_deref(), 1)
+        .expect("page");
+    assert_eq!(second[0].id, a);
+    assert!(last.is_none());
+    origin_task.abort();
     tr.close().expect("close");
 }
 
@@ -5037,6 +5292,76 @@ async fn intercept_url_edit_rewrites_host_and_body_edit_drops_encoding() {
     assert_eq!(resp.text().await.expect("body"), "x");
 
     second_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn intercepted_request_keeps_typed_content_length() {
+    let tmp = TempDir::new("intercept-cl");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    // A raw origin: records the request bytes it got (head, then Content-Length bytes).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let origin = listener.local_addr().expect("addr");
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let origin_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut buf).await.expect("read");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len: usize = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                if got.len() >= end + 4 + len {
+                    break;
+                }
+            }
+        }
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .expect("write");
+        let _ = seen_tx.send(got);
+    });
+    let mine = tagged(&tr, "t1-cl");
+    let ic = Arc::clone(tr.intercept());
+    ic.set_config(intercept_cfg(&["t1-cl"], false, 0));
+    let req = tokio::spawn(mine.post(format!("http://{origin}/p")).body("orig").send());
+    let items = wait_held(&tr, 1).await;
+    let edit = InterceptEdit {
+        headers: Some(vec![
+            ("Host".to_owned(), origin.to_string()),
+            ("Content-Length".to_owned(), "3".to_owned()),
+        ]),
+        body: Some("abcdef".to_owned()),
+        keep_length: true,
+        ..InterceptEdit::default()
+    };
+    ic.forward(items[0].id, Some(edit)).expect("forward");
+    let seen = timeout(TEST_TIMEOUT, seen_rx)
+        .await
+        .expect("origin timeout")
+        .expect("origin saw a request");
+    let text = String::from_utf8_lossy(&seen).into_owned();
+    assert!(
+        text.to_ascii_lowercase().contains("content-length: 3\r\n"),
+        "{text}"
+    );
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or_default();
+    assert_eq!(&body[..3.min(body.len())], "abc", "{text}");
+    let _ = timeout(TEST_TIMEOUT, req).await;
+    origin_task.abort();
     proxy_task.abort();
     tr.close().expect("close");
 }

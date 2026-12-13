@@ -6,7 +6,7 @@ pub(crate) mod cleanup;
 pub(crate) mod evidence;
 pub(crate) mod fts_queue;
 pub(crate) mod perms;
-mod query;
+pub(crate) mod query;
 mod schema;
 pub(crate) mod sqlite_pool;
 mod views;

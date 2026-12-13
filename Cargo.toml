@@ -30,6 +30,7 @@ kage-view = { path = "crates/kage-view" }
 kage-script = { path = "crates/kage-script" }
 kage-daemon = { path = "crates/kage-daemon" }
 kage-diff = { path = "crates/kage-diff" }
+kage-query = { path = "crates/kage-query" }
 kage-scan = { path = "crates/kage-scan" }
 kage-assist = { path = "crates/kage-assist" }
 kage-shardx = { path = "crates/kage-shardx" }
@@ -83,6 +84,8 @@ h3 = "=0.0.8"
 h3-quinn = "=0.0.10"
 percent-encoding = "2.3.2"
 rcgen = { version = "0.14", default-features = false }
+pest = "2.8"
+pest_derive = "2.8"
 regex = "1.13"
 rmpv = "1"
 similar = "2"

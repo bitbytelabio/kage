@@ -19,9 +19,12 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    history::table::{Col, HistoryPane, sender},
+    history::{
+        filter::Filter,
+        table::{Col, HistoryPane, sender},
+    },
     shared::{self, Debounce, ToolEvent},
-    traffic::{self, Traffic},
+    traffic::Traffic,
     widgets,
 };
 
@@ -81,9 +84,9 @@ fn under_key(key: &str, url: &str) -> bool {
         Some(i) => key.split_at(i),
         None => (key, ""),
     };
-    let host = traffic::host_of(url);
+    let host = kage_query::url::host_of(url);
     let bare = host.rsplit_once(':').map_or(host, |(h, _)| h);
-    let path = traffic::path_query(url).0;
+    let path = kage_query::url::path_query(url).0;
     (host.eq_ignore_ascii_case(key_host) || bare.eq_ignore_ascii_case(key_host))
         && if exact {
             path == key_path
@@ -206,7 +209,7 @@ impl SiteMapView {
         let prefix = self.selected.clone();
         self.pane.update(cx, |p, cx| {
             p.set_filter(
-                Box::new(move |r| prefix.as_deref().is_none_or(|p| under_key(p, &r.url))),
+                Filter::gate(move |r| prefix.as_deref().is_none_or(|p| under_key(p, &r.url))),
                 cx,
             )
         });

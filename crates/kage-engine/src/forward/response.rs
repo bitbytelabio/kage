@@ -122,10 +122,13 @@ pub(crate) fn build_client_response(
             }
             full_body_with_trailers(bytes, buffered_trailers)
         } else {
-            // Recompute Content-Length from actual buffered body (e.g. after rewrites).
+            // Recompute Content-Length from actual buffered body (e.g. after rewrites), unless
+            // an Intercept edit kept the one it typed.
             resp.header.del("Transfer-Encoding");
-            resp.header
-                .set("Content-Length", bytes.len().to_string().into_bytes());
+            if !(resp.keep_length && resp.header.has("Content-Length")) {
+                resp.header
+                    .set("Content-Length", bytes.len().to_string().into_bytes());
+            }
             full_body(bytes)
         }
     };

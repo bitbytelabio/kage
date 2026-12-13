@@ -702,13 +702,27 @@ where
                 // Control frames bypass the relay: not recorded, like peers' pings.
                 WsInject::Ping { to_server, payload } => (to_server, Message::Ping(payload.into())),
                 WsInject::Pong { to_server, payload } => (to_server, Message::Pong(payload.into())),
-                WsInject::Close { code, reason } => {
+                WsInject::Close { code, reason, to } => {
                     let close = || {
                         Message::Close(Some(CloseFrame {
                             code: CloseCode::from(code),
                             reason: reason.as_str().into(),
                         }))
                     };
+                    // One side: its Close reply reaches the other side through the relay,
+                    // which then ends as when a peer closes.
+                    if let Some(to_server) = to {
+                        if to_server {
+                            let mut sink = server_sink.lock().await;
+                            let _ = sink.send(close()).await;
+                            let _ = sink.flush().await;
+                        } else {
+                            let mut sink = client_sink.lock().await;
+                            let _ = sink.send(close()).await;
+                            let _ = sink.flush().await;
+                        }
+                        continue;
+                    }
                     // Ends the relay within the drain even when a peer never reads or
                     // answers the Close.
                     let deadline = tokio::time::Instant::now() + WS_CLOSE_DRAIN;

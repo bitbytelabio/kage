@@ -87,6 +87,20 @@ pub async fn connect_fingerprinted_tls(
     Ok((Box::new(tls), alpn))
 }
 
+/// [`connect_fingerprinted_tls`] offering only `http/1.1` (a WebSocket upgrade needs
+/// HTTP/1.1); the hello is otherwise `fp`'s.
+pub async fn connect_fingerprinted_tls_h1(
+    io: crate::BoxUpstreamIo,
+    fp: &ClientFingerprint,
+    host: &str,
+    policy: &crate::UpstreamTlsPolicy,
+) -> Result<(crate::BoxUpstreamIo, Option<Vec<u8>>), crate::ProxyError> {
+    let (spec, _) = tcp_side(fp)?;
+    let tls = super::tls::connect(io, &spec, host, &[b"http/1.1".to_vec()], policy).await?;
+    let alpn = tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
+    Ok((Box::new(tls), alpn))
+}
+
 /// Sends `req` over HTTP/2 on `io` with `fp`'s HTTP/2 connection settings (Chrome's when it
 /// has none) and reads at most `max_response` body bytes. Returns the response head, the body
 /// and whether it was cut. HTTP/1 connection-specific headers, which HTTP/2 forbids, are

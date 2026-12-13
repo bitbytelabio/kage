@@ -10,7 +10,7 @@ use kage_rpc::paths::{DaemonPaths, Record};
 use kage_rpc::{RpcError, exit};
 use kage_script::Registry;
 use kage_script::engine::Engine;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::net::UnixListener;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -132,6 +132,8 @@ pub struct Daemon {
     pub(crate) rewrite_reload: std::sync::Mutex<()>,
     /// Live Rhai filters over recorded traffic (`tap.*`).
     pub(crate) taps: crate::fns::tap::Taps,
+    /// WebSockets `ws.open` opened (exchange id) and the session that opened each.
+    pub(crate) ws_owned: std::sync::Mutex<std::collections::HashMap<String, String>>,
     pub(crate) jobs: crate::jobs::Jobs,
     pub(crate) pacer: crate::pacer::Pacer,
     /// Resource pools (`[pools]`), synced from kage.toml.
@@ -470,6 +472,7 @@ impl Daemon {
         // Releases the items this session held (others' holds stay).
         crate::fns::icpt::forget(self, &s.id);
         self.taps.forget(&s.id);
+        crate::fns::ws::close_owned(self, &s.id);
     }
 }
 
@@ -773,6 +776,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         rewrite_errors: Arc::default(),
         rewrite_reload: std::sync::Mutex::new(()),
         taps: crate::fns::tap::Taps::default(),
+        ws_owned: std::sync::Mutex::default(),
         jobs: crate::jobs::Jobs::default(),
         pacer: crate::pacer::Pacer::default(),
         pools: crate::pools::Pools::default(),
@@ -945,6 +949,10 @@ async fn pump(d: Arc<Daemon>) {
     let mut dirty = false;
     let mut to_scan: Vec<String> = Vec::new();
     let mut to_tap: Vec<kage_proxy::ExchangeEvent> = Vec::new();
+    // New rows pushed to `rows` watchers every 250 ms.
+    let mut rows: Vec<Value> = Vec::new();
+    let mut rows_overflow = false;
+    let mut row_tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
             () = d.shutdown.cancelled() => return,
@@ -960,6 +968,40 @@ async fn pump(d: Arc<Daemon>) {
                     if to_tap.len() < crate::fns::tap::MAX_PENDING && !d.taps.is_empty() {
                         to_tap.push(ev.clone());
                     }
+                    if rows.len() < 5_000 {
+                        rows.push(crate::fns::history::event_row(&ev));
+                    } else {
+                        rows_overflow = true;
+                    }
+                    // A highlight or note set while Intercept held it: stored like history.annotate.
+                    if !ev.hl.is_empty() || !ev.note.is_empty() {
+                        let d2 = Arc::clone(&d);
+                        let x = crate::fns::history::Annotate {
+                            ids: vec![ev.id.clone()],
+                            hl: (!ev.hl.is_empty()).then(|| ev.hl.clone()),
+                            note: (!ev.note.is_empty()).then(|| ev.note.clone()),
+                        };
+                        tokio::spawn(async move {
+                            let d3 = Arc::clone(&d2);
+                            let done = tokio::task::spawn_blocking(move || {
+                                let r = x.write(&d3.state.conn(), now());
+                                (x, r)
+                            })
+                            .await;
+                            match done {
+                                Ok((x, Ok(_))) => {
+                                    d2.events.emit(
+                                        "history-annotate",
+                                        "",
+                                        "n=1",
+                                        json!({"ids": x.ids, "hl": x.hl, "note": x.note}),
+                                    );
+                                }
+                                Ok((_, Err(e))) => warn!(err = %e.message, "[kaged] intercept annotation"),
+                                Err(e) => warn!(err = %e, "[kaged] intercept annotation"),
+                            }
+                        });
+                    }
                     *batch_hosts.entry(ev.host).or_default() += 1;
                     batch_n += 1;
                     dirty = true;
@@ -967,9 +1009,15 @@ async fn pump(d: Arc<Daemon>) {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     batch_n += n;
                     dirty = true;
+                    rows_overflow = true;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             },
+            _ = row_tick.tick() => {
+                if !rows.is_empty() || rows_overflow {
+                    d.events.rows(std::mem::take(&mut rows), std::mem::take(&mut rows_overflow));
+                }
+            }
             _ = tick.tick() => {
                 crate::fns::issues::passive_step(&d, std::mem::take(&mut to_scan)).await;
                 crate::fns::tap::step(&d, std::mem::take(&mut to_tap)).await;

@@ -526,7 +526,7 @@ impl Kage for Service {
                     for e in batch {
                         last = e.seq;
                         let be = BusEvent::from_stored(e);
-                        if be.wanted(&r.types, scope_all, r.exchanges)
+                        if be.wanted(&r.types, scope_all, r.exchanges, r.rows)
                             && tx.send(Ok(to_rpc(&be))).await.is_err()
                         {
                             return;
@@ -546,11 +546,24 @@ impl Kage for Service {
                             if e.seq > 0 {
                                 last = e.seq;
                             }
-                            if e.wanted(&r.types, scope_all, r.exchanges) && tx.send(Ok(to_rpc(&e))).await.is_err() {
+                            if e.wanted(&r.types, scope_all, r.exchanges, r.rows) && tx.send(Ok(to_rpc(&e))).await.is_err() {
                                 return;
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Rows are not stored: tell the watcher to re-read history.
+                            if r.rows {
+                                let overflow = Event {
+                                    seq: 0,
+                                    kind: "exchanges".into(),
+                                    line: "KAGE-EVENT exchanges overflow".into(),
+                                    json: r#"{"items":[],"overflow":true}"#.into(),
+                                    ts: crate::util::now(),
+                                };
+                                if tx.send(Ok(overflow)).await.is_err() {
+                                    return;
+                                }
+                            }
                             // Catch up from the store.
                             let d2 = Arc::clone(&d);
                             let after = last;
@@ -562,7 +575,7 @@ impl Kage for Service {
                             for e in batch {
                                 last = e.seq;
                                 let be = BusEvent::from_stored(e);
-                                if be.wanted(&r.types, scope_all, r.exchanges) && tx.send(Ok(to_rpc(&be))).await.is_err() {
+                                if be.wanted(&r.types, scope_all, r.exchanges, r.rows) && tx.send(Ok(to_rpc(&be))).await.is_err() {
                                     return;
                                 }
                             }

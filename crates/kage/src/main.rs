@@ -21,7 +21,7 @@ mod verbs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use kage_rpc::{RpcError, exit};
 
 use output::Fmt;
@@ -31,13 +31,7 @@ use output::Fmt;
     name = "kage",
     version,
     about = "kage: a CLI-first Burp Suite for agents. Verbs talk to kaged (spawned on demand); \
-             `kage ref <topic>` documents the API, `kage exec` runs Rhai against it.",
-    after_help = "Registry verbs (kage <group> --help): send, diff, account, secret, vault, passkey, otp, persona, icpt, \
-                  rewrite, hook, tap, ws, net, seq, oast, mail, captcha, browser, job, scan, issue, authz, audit, import, \
-                  export, pack, link, config, grpc, graphql (kage grpc …, kage graphql …). \
-                  Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon, 5 pending (wait again), \
-                  6 script error, 7 budget, 8 cancelled, 9 vault sealed. \
-                  CI: kage plan run ci.yaml."
+             `kage ref <topic>` documents the API, `kage exec` runs Rhai against it."
 )]
 pub(crate) struct Cli {
     /// Project data directory (default: KAGE_DATA, else the nearest kage-data/ above the
@@ -60,6 +54,19 @@ pub(crate) struct Cli {
     /// command with the same key and arguments within 24 h returns the first result.
     #[arg(long, global = true, value_name = "KEY")]
     idempotency_key: Option<String>,
+    /// Talk to a kaged control port (kaged --control-tcp) instead of this machine's daemon;
+    /// from another host tunnel it: ssh -L PORT:127.0.0.1:PORT host.
+    #[arg(long, global = true, value_name = "HOST:PORT", env = "KAGE_REMOTE")]
+    remote: Option<String>,
+    /// The control token for --remote (kaged writes <data>/_kaged/control.token); else
+    /// KAGE_REMOTE_TOKEN.
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        env = "KAGE_REMOTE_TOKEN_FILE"
+    )]
+    token_file: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -97,7 +104,6 @@ pub(crate) enum Cmd {
     #[command(subcommand)]
     Skill(skill::SkillCmd),
     /// List recorded exchanges (NDJSON rows + a meta line; out-of-scope hidden by default).
-    #[command(visible_alias = "history")]
     Ls(verbs::LsArgs),
     /// Clipped view of an exchange (or a spilled exec output).
     Show(verbs::ShowArgs),
@@ -170,7 +176,10 @@ fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
+    let matches = Cli::command()
+        .after_help(domain::after_help())
+        .get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // Before any runtime thread exists: unshare(CLONE_NEWUSER) refuses a multithreaded process.
     if let Cmd::NetnsRun(a) = &cli.cmd {
         return ExitCode::from(local::netns_main(a));
@@ -207,7 +216,76 @@ fn legacy(r: CliResult) -> Result<u8, RpcError> {
         .map_err(|e| RpcError::new("runtime", e.to_string(), exit::RUNTIME))
 }
 
+/// What does not work over `--remote`: verbs that run on this machine.
+fn local_only(cli: &Cli) -> Option<&'static str> {
+    use verbs::DaemonCmd;
+    if cli.project.is_some() {
+        return Some("--project");
+    }
+    match &cli.cmd {
+        Cmd::Proxy(_) => Some("proxy"),
+        Cmd::Run(_) | Cmd::NetnsRun(_) => Some("run"),
+        Cmd::Ca { .. } => Some("ca"),
+        #[cfg(feature = "browser-fingerprint")]
+        Cmd::Fp(_) => Some("fp"),
+        Cmd::Link(_) => Some("link"),
+        Cmd::Env { .. } => Some("env"),
+        Cmd::Daemon(DaemonCmd::Ls) => Some("daemon ls"),
+        Cmd::Daemon(DaemonCmd::Stop { .. }) => Some("daemon stop"),
+        Cmd::Show(a) if a.raw_local() => Some("show --raw --local"),
+        Cmd::External(words)
+            if words.len() >= 2 && words[0] == "account" && words[1] == "share" =>
+        {
+            Some("account share")
+        }
+        _ => None,
+    }
+}
+
+/// The control token of `--remote`: `--token-file` (trimmed), else `KAGE_REMOTE_TOKEN`.
+fn remote_token(file: Option<&std::path::Path>) -> Result<String, RpcError> {
+    if let Some(f) = file {
+        let t = std::fs::read_to_string(f).map_err(|e| {
+            RpcError::new(
+                "usage",
+                format!("--token-file {}: {e}", f.display()),
+                exit::USAGE,
+            )
+        })?;
+        return Ok(t.trim().to_owned());
+    }
+    std::env::var("KAGE_REMOTE_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            RpcError::new(
+                "usage",
+                "--remote needs --token-file or KAGE_REMOTE_TOKEN (kaged writes <data>/_kaged/control.token)",
+                exit::USAGE,
+            )
+        })
+}
+
+/// The project data directory; none over `--remote` (the daemon has its own).
+fn data_dir(flag: Option<&std::path::Path>) -> Result<PathBuf, RpcError> {
+    if client::remote().is_some() {
+        return Ok(PathBuf::new());
+    }
+    client::resolve_data(flag)
+}
+
 async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
+    if let Some(addr) = cli.remote.clone().filter(|a| !a.is_empty()) {
+        if let Some(name) = local_only(&cli) {
+            return Err(RpcError::new(
+                "usage",
+                format!("kage {name} works on the local machine only; drop --remote"),
+                exit::USAGE,
+            ));
+        }
+        client::set_remote(addr, remote_token(cli.token_file.as_deref())?);
+    }
     let mut data_flag = cli.data.clone();
     if let Some(p) = &cli.project {
         if !read_only_ok(&cli.cmd) {
@@ -240,9 +318,8 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
             } else {
                 fmt
             };
-            let data = client::resolve_data(
-                external_data(cli.project.as_deref(), g.data, data_flag)?.as_deref(),
-            )?;
+            let data =
+                data_dir(external_data(cli.project.as_deref(), g.data, data_flag)?.as_deref())?;
             let key = client::session_key(g.session.as_deref().or(cli.session.as_deref()));
             domain::run(fmt, &data, key, words).await
         }
@@ -251,7 +328,7 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
         Cmd::Ref(args) => verbs::reference(fmt, args),
         Cmd::Skill(cmd) => skill::run(fmt, cmd),
         Cmd::Mcp(args) => {
-            let data = client::resolve_data(data_flag.as_deref())?;
+            let data = data_dir(data_flag.as_deref())?;
             mcp::serve(data, args).await
         }
         Cmd::Link(cmd) => {
@@ -262,12 +339,12 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
         Cmd::Run(args) => local::run(data_flag.as_deref(), cli.session.as_deref(), args).await,
         Cmd::NetnsRun(_) => unreachable!("handled before the runtime starts"),
         Cmd::Plan(cmd) => {
-            let data = client::resolve_data(data_flag.as_deref())?;
+            let data = data_dir(data_flag.as_deref())?;
             let key = client::session_key(cli.session.as_deref());
             plan::run(&data, key, cmd).await
         }
         cmd => {
-            let data = client::resolve_data(data_flag.as_deref())?;
+            let data = data_dir(data_flag.as_deref())?;
             let key = client::session_key(cli.session.as_deref());
             verbs::run(fmt, &data, key, cmd).await
         }
@@ -390,6 +467,27 @@ mod tests {
         assert_eq!(
             external_data(None, None, Some("/d".into())).unwrap(),
             Some("/d".into())
+        );
+    }
+
+    #[test]
+    fn session_emit_takes_kind_and_text() {
+        let cli = Cli::try_parse_from(["kage", "session", "emit", "note", "hello there"])
+            .expect("parses");
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Session(crate::verbs::SessionCmd::Emit { kind, line })
+                if kind == "note" && line == "hello there"
+        ));
+    }
+
+    #[test]
+    fn history_is_a_registry_group() {
+        let cli = Cli::try_parse_from(["kage", "history", "annotate", "x", "--hl", "red"])
+            .expect("parses");
+        assert!(
+            matches!(&cli.cmd, Cmd::External(words) if words[..2] == ["history", "annotate"]),
+            "history must reach the registry"
         );
     }
 

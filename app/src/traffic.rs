@@ -1,8 +1,9 @@
 //! Every recorded exchange the app has seen, in arrival order (`#`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui::Context;
+use kage_query::url::{host_of, path_query};
 
 use super::live::Row;
 
@@ -12,7 +13,8 @@ pub(super) const CAP: usize = 200_000;
 #[derive(Default)]
 pub(super) struct Traffic {
     pub rows: Vec<Row>,
-    seen: HashSet<String>,
+    /// Row number (`Row::n`) of every row's id.
+    index: HashMap<String, u64>,
     /// Distinct `host[:port]`s of every row seen since the last clear.
     hosts: HashSet<String>,
     next_n: u64,
@@ -22,14 +24,36 @@ pub(super) struct Traffic {
     /// The `history.ls` cursor (`"{t}:{id}"`) of the rows older than the first one here;
     /// `None` when none are.
     pub older: Option<String>,
+    /// Bumped by every `annotate` (which leaves `revision` alone: no row came or went).
+    pub annotated: u64,
+    /// The numbers of the rows the last `annotate` changed.
+    pub last_annotated: Vec<u64>,
+    /// What the last `annotate` wrote, for views listing rows not loaded here.
+    pub last_mark: Mark,
+    /// Bumped by every `remove_hosts` and `clear`.
+    pub removed: u64,
+    /// The hosts the last removal dropped (`None`: every row).
+    pub last_removed: Option<Vec<String>>,
+}
+
+/// One `history.annotate` write: the ids and the fields it set (`None`: left alone).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Mark {
+    pub ids: Vec<String>,
+    pub hl: Option<String>,
+    pub note: Option<String>,
 }
 
 impl Traffic {
-    /// Appends `batch` (newest first, as `history.ls` lists it), skipping known ids.
-    pub(super) fn push(&mut self, batch: Vec<Row>, total: u64, cx: &mut Context<Self>) {
+    /// Appends `batch` (newest first, as `history.ls` lists it), skipping known ids. `total`
+    /// is the project's exchange count when it was read; `None` counts the rows added.
+    pub(super) fn push(&mut self, batch: Vec<Row>, total: Option<u64>, cx: &mut Context<Self>) {
+        let before = self.revision;
+        let added = self.add(batch);
+        let total = total.unwrap_or(self.total + (self.revision - before));
         let total_changed = self.total != total;
         self.total = total;
-        if self.add(batch) || total_changed {
+        if added || total_changed {
             cx.notify();
         }
     }
@@ -83,7 +107,7 @@ impl Traffic {
         let mut accepted: Vec<Row> = Vec::with_capacity(page.len().min(room));
         let mut capped = false;
         for row in page {
-            if self.seen.contains(&row.id) || accepted.iter().any(|r| r.id == row.id) {
+            if self.index.contains_key(&row.id) || accepted.iter().any(|r| r.id == row.id) {
                 continue;
             }
             if accepted.len() == room {
@@ -110,12 +134,15 @@ impl Traffic {
             for row in &mut self.rows {
                 row.n += shift;
             }
+            for n in self.index.values_mut() {
+                *n += shift;
+            }
             self.next_n += shift;
             first_n += shift;
         }
         for (i, row) in accepted.iter_mut().enumerate() {
             row.n = first_n - 1 - i as u64;
-            self.seen.insert(row.id.clone());
+            self.index.insert(row.id.clone(), row.n);
             if !self.hosts.contains(host_of(&row.url)) {
                 self.hosts.insert(host_of(&row.url).to_owned());
             }
@@ -129,11 +156,12 @@ impl Traffic {
     fn add(&mut self, batch: Vec<Row>) -> bool {
         let before = self.revision;
         for mut row in batch.into_iter().rev() {
-            if !self.seen.insert(row.id.clone()) {
+            if self.index.contains_key(&row.id) {
                 continue;
             }
             self.next_n += 1;
             row.n = self.next_n;
+            self.index.insert(row.id.clone(), row.n);
             if !self.hosts.contains(host_of(&row.url)) {
                 self.hosts.insert(host_of(&row.url).to_owned());
             }
@@ -143,7 +171,7 @@ impl Traffic {
         if self.rows.len() > CAP {
             let excess = self.rows.len() - CAP;
             for row in self.rows.drain(..excess) {
-                self.seen.remove(&row.id);
+                self.index.remove(&row.id);
             }
             self.older = self.rows.first().map(|r| format!("{}:{}", r.t, r.id));
         }
@@ -152,12 +180,14 @@ impl Traffic {
 
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
         self.rows.clear();
-        self.seen.clear();
+        self.index.clear();
         self.hosts.clear();
         self.next_n = 0;
         self.total = 0;
         self.older = None;
         self.revision += 1;
+        self.removed += 1;
+        self.last_removed = None;
         cx.notify();
     }
 
@@ -170,23 +200,42 @@ impl Traffic {
         note: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let marked = self.rows.iter_mut().filter(|r| ids.contains(r.id.as_str()));
-        for row in marked {
+        self.mark(ids, hl, note);
+        cx.notify();
+    }
+
+    fn mark(&mut self, ids: &[String], hl: Option<&str>, note: Option<&str>) {
+        let mut changed = Vec::new();
+        for id in ids {
+            let Some(&n) = self.index.get(id) else {
+                continue;
+            };
+            let Ok(at) = self.rows.binary_search_by_key(&n, |r| r.n) else {
+                continue;
+            };
+            let row = &mut self.rows[at];
             if let Some(hl) = hl {
                 hl.clone_into(&mut row.hl);
             }
             if let Some(note) = note {
                 note.clone_into(&mut row.note);
             }
+            changed.push(n);
         }
-        self.revision += 1;
-        cx.notify();
+        self.annotated += 1;
+        self.last_annotated = changed;
+        self.last_mark = Mark {
+            ids: ids.to_vec(),
+            hl: hl.map(str::to_owned),
+            note: note.map(str::to_owned),
+        };
     }
 
     /// Drops the rows of these host names (`hostname`), after `history.rm` deleted them.
     pub(super) fn remove_hosts(&mut self, hosts: &[String], cx: &mut Context<Self>) {
         self.drop_hosts(hosts);
+        self.removed += 1;
+        self.last_removed = Some(hosts.to_vec());
         cx.notify();
     }
 
@@ -200,10 +249,10 @@ impl Traffic {
             return;
         }
         self.total = self.total.saturating_sub(removed as u64);
-        self.seen.clear();
+        self.index.clear();
         self.hosts.clear();
         for row in &self.rows {
-            self.seen.insert(row.id.clone());
+            self.index.insert(row.id.clone(), row.n);
             if !self.hosts.contains(host_of(&row.url)) {
                 self.hosts.insert(host_of(&row.url).to_owned());
             }
@@ -225,20 +274,13 @@ impl Traffic {
     }
 
     pub(super) fn find(&self, id: &str) -> Option<&Row> {
-        self.rows.iter().rev().find(|r| r.id == id)
+        self.index.get(id).and_then(|&n| self.get(n))
     }
 
     /// Distinct hosts seen since the last clear.
     pub(super) fn host_count(&self) -> usize {
         self.hosts.len()
     }
-}
-
-/// `host[:port]` of an absolute URL.
-pub(super) fn host_of(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    &rest[..end]
 }
 
 /// The lower-case host name of `url`, without userinfo, port or IPv6 brackets.
@@ -261,30 +303,6 @@ pub(super) fn has_params(row: &Row) -> bool {
         || ["POST", "PUT", "PATCH"]
             .iter()
             .any(|m| m.eq_ignore_ascii_case(&row.m))
-}
-
-/// The path (`/` when empty) and the query (without `?`) of an absolute URL.
-pub(super) fn path_query(url: &str) -> (&str, &str) {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = &rest[rest.find(['/', '?', '#']).unwrap_or(rest.len())..];
-    let rest = rest.split_once('#').map_or(rest, |(r, _)| r);
-    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    (if path.is_empty() { "/" } else { path }, query)
-}
-
-/// The file extension of the last path segment, `""` when it has none.
-pub(super) fn extension(path: &str) -> &str {
-    let last = path.rsplit('/').next().unwrap_or(path);
-    last.rsplit_once('.').map_or("", |(_, ext)| ext)
-}
-
-/// Whether `hay` contains `needle` ignoring ASCII case (no allocation).
-pub(super) fn contains_ci(hay: &str, needle: &str) -> bool {
-    needle.is_empty()
-        || hay
-            .as_bytes()
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// `Proxy`, `Repeater`, … from an origin.
@@ -322,8 +340,29 @@ mod tests {
         assert_eq!(t.rows.len(), CAP);
         assert!(t.get(1).is_none());
         assert_eq!(t.get(5).map(|r| r.n), Some(5));
+        assert!(t.find("a").is_none(), "evicted rows are not found");
+        // The batch is newest first: x0 is numbered last.
+        assert_eq!(t.find("x0").map(|r| r.n), Some(CAP as u64 + 4));
         // A dropped id is new again.
         assert!(t.add(vec![row("a")]));
+        assert_eq!(t.find("a").map(|r| r.n), Some(CAP as u64 + 5));
+    }
+
+    #[test]
+    fn annotate_does_not_bump_revision() {
+        let mut t = Traffic::default();
+        t.add(vec![row("b"), row("a")]);
+        let revision = t.revision;
+        t.mark(&["b".into(), "gone".into()], Some("red"), None);
+        assert_eq!(t.revision, revision, "no row came or went");
+        assert_eq!(t.annotated, 1);
+        assert_eq!(t.last_annotated, [2]);
+        assert_eq!(t.find("b").map(|r| r.hl.as_str()), Some("red"));
+        t.mark(&["a".into()], None, Some("n"));
+        assert_eq!(t.annotated, 2);
+        assert_eq!(t.last_annotated, [1]);
+        assert_eq!(t.find("a").map(|r| r.note.as_str()), Some("n"));
+        assert_eq!(t.find("a").map(|r| r.hl.as_str()), Some(""));
     }
 
     fn timed(id: &str, t: i64) -> Row {
@@ -347,6 +386,11 @@ mod tests {
         for (i, row) in t.rows.iter().enumerate() {
             assert_eq!(row.n, first + i as u64);
             assert_eq!(t.get(row.n).map(|r| r.id.as_str()), Some(row.id.as_str()));
+            assert_eq!(
+                t.find(&row.id).map(|r| r.n),
+                Some(row.n),
+                "the id index follows"
+            );
         }
     }
 
@@ -410,18 +454,8 @@ mod tests {
     }
 
     #[test]
-    fn url_parts() {
-        assert_eq!(host_of("https://a.test:8443/x/y?q=1"), "a.test:8443");
-        assert_eq!(host_of("http://a.test"), "a.test");
-        assert_eq!(path_query("http://a.test"), ("/", ""));
-        assert_eq!(path_query("http://a.test?x=1"), ("/", "x=1"));
-        assert_eq!(path_query("http://a.test/a/b.js?v=2#f"), ("/a/b.js", "v=2"));
-        assert_eq!(extension("/a/b.min.js"), "js");
-        assert_eq!(extension("/a.d/b"), "");
+    fn host_names_and_params() {
         assert_eq!(tool_name("repeater"), "Repeater");
-        assert!(contains_ci("http://A.test/Login", "a.TEST/log"));
-        assert!(contains_ci("x", ""));
-        assert!(!contains_ci("ab", "abc"));
         assert_eq!(hostname("http://[::1]:8080/x"), "::1");
         assert_eq!(hostname("http://u@Ex.COM:80/"), "ex.com");
         assert_eq!(hostname("https://u:p@Example.org/x?y"), "example.org");

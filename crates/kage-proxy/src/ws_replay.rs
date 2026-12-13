@@ -11,13 +11,14 @@ use http::Uri;
 use http::header::{HeaderName, HeaderValue};
 use kage_engine::Headers;
 use serde::Serialize;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::capture::stream::{StreamMessage, WS_BINARY, WS_TEXT};
 use crate::error::{InvalidReplay, ReplayError, ReplayFailure};
-use crate::repeater::ReplayHeader;
+use crate::repeater::{ReplayHeader, StoredClientFp, fp_tls_h1};
 use crate::store::{RequestView, Traffic};
 
 /// Messages one replay may send.
@@ -111,124 +112,26 @@ impl Traffic {
             }
             .into());
         }
-        let (http_url, ws_url) = urls(&req.url)?;
-        let target: Uri = http_url
-            .parse()
-            .map_err(|source| InvalidReplay::InvalidUri { source })?;
-        let authority = target
-            .authority()
-            .map(|a| a.as_str().to_owned())
-            .filter(|a| !a.is_empty())
-            .ok_or(InvalidReplay::NoHost)?;
-        if authority.contains('@') {
-            return Err(InvalidReplay::UserInfo.into());
-        }
-        let host = target.host().unwrap_or_default().to_owned();
-        if host.is_empty() {
-            return Err(InvalidReplay::NoHost.into());
-        }
-        let https = target.scheme_str() == Some("https");
-        let fail = |source: ReplayFailure| ReplayError::Failed {
-            method: "GET".to_owned(),
-            target: ws_url.clone(),
-            source,
-        };
-        let wire_fail = |e: kage_wire::WireError| match e {
-            kage_wire::WireError::Timeout => fail(ReplayFailure::Timeout),
-            other => fail(ReplayFailure::Wire(other.to_string())),
-        };
-
-        let mut request =
-            ws_url
-                .as_str()
-                .into_client_request()
-                .map_err(|e| InvalidReplay::RawRequest {
-                    reason: e.to_string(),
-                })?;
-        for h in &req.headers {
-            if CLIENT_SET.iter().any(|c| h.name.eq_ignore_ascii_case(c)) {
-                continue;
-            }
-            let name = HeaderName::from_bytes(h.name.as_bytes()).map_err(|_| {
-                InvalidReplay::InvalidHeaderName {
-                    name: h.name.clone(),
-                }
-            })?;
-            // from_bytes keeps a captured non-ASCII value (obs-text) and still rejects CR, LF, NUL.
-            let value = HeaderValue::from_bytes(h.value.as_bytes()).map_err(|_| {
-                InvalidReplay::InvalidHeaderValue {
-                    name: h.name.clone(),
-                }
-            })?;
-            request.headers_mut().append(name, value);
-        }
-        let sent_headers = request.headers().clone();
-
         let start = Instant::now();
         let deadline =
             deadline.unwrap_or_else(|| tokio::time::Instant::now() + DEFAULT_WS_REPLAY_TIMEOUT);
-        let budget = deadline
-            .checked_duration_since(tokio::time::Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| fail(ReplayFailure::Timeout))?;
-        let ep = kage_wire::Endpoint::parse(&format!(
-            "{}://{authority}",
-            if https { "https" } else { "http" }
-        ))
-        .map_err(|e| InvalidReplay::RawRequest {
-            reason: e.to_string(),
-        })?;
-        let tls_target = ep.target();
-        let upstream = self.upstream_for(&tls_target);
-        let policy = self.upstream_tls();
-        let io = kage_wire::dial(
-            &ep,
-            req.resolve.as_ref(),
-            upstream.as_ref(),
-            &policy,
-            budget.min(WS_DIAL_TIMEOUT),
-        )
-        .await
-        .map_err(wire_fail)?;
-        let io = if https {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            tokio::time::timeout(
-                remaining,
-                kage_wire::tls_with_policy(
-                    io,
-                    &host,
-                    &tls_target,
-                    &[b"http/1.1"],
-                    &policy,
-                    remaining,
-                ),
-            )
-            .await
-            .map_err(|_| fail(ReplayFailure::Timeout))?
-            .map_err(wire_fail)?
-            .0
-        } else {
-            io
-        };
-        let cfg = WebSocketConfig::default()
-            .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
-            .max_frame_size(Some(MAX_WS_MESSAGE_BYTES));
-        let handshake = tokio::time::timeout_at(
-            deadline,
-            tokio_tungstenite::client_async_with_config(request, io, Some(cfg)),
-        )
-        .await
-        .map_err(|_| fail(ReplayFailure::Timeout))?;
-        let ws = match handshake {
-            Ok((ws, _)) => ws,
-            Err(WsError::Http(resp)) => {
+        let (ws, target, sent_headers) = match self
+            .ws_connect(&req.url, &req.headers, req.resolve.as_ref(), None, deadline)
+            .await?
+        {
+            Upgrade::Open { ws, target, sent } => (*ws, target, sent),
+            Upgrade::Refused(status) => {
                 return Ok(WsReplayResult {
-                    status: i32::from(resp.status().as_u16()),
+                    status,
                     duration_ms: elapsed_ms(start),
                     ..WsReplayResult::default()
                 });
             }
-            Err(e) => return Err(fail(ReplayFailure::Wire(e.to_string()))),
+        };
+        let fail = |source: ReplayFailure| ReplayError::Failed {
+            method: "GET".to_owned(),
+            target: req.url.clone(),
+            source,
         };
 
         let idle = Duration::from_millis(match req.idle_ms {
@@ -284,6 +187,159 @@ impl Traffic {
             duration_ms: elapsed_ms(start),
             messages,
         })
+    }
+}
+
+/// A WebSocket handshake's outcome.
+pub(crate) enum Upgrade<S> {
+    /// Upgraded: the connection, the `http(s)` form of the URL and the handshake headers sent.
+    Open {
+        ws: Box<WebSocketStream<S>>,
+        target: Uri,
+        sent: http::HeaderMap,
+    },
+    /// The server answered the upgrade with this HTTP status.
+    Refused(i32),
+}
+
+impl Traffic {
+    /// Dials `url` (`ws`, `wss`, `http` or `https`; through the upstream proxy when one is
+    /// set) and runs the WebSocket handshake with `headers`, by `deadline`. With `fingerprint`
+    /// a `wss` handshake mirrors that browser's TLS hello (unless a client certificate is
+    /// configured for the host: the mirroring stack presents none).
+    pub(crate) async fn ws_connect(
+        self: &Arc<Self>,
+        url: &str,
+        headers: &[ReplayHeader],
+        resolve: Option<&kage_wire::Resolve>,
+        fingerprint: Option<StoredClientFp>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Upgrade<kage_engine::BoxUpstreamIo>, ReplayError> {
+        let (http_url, ws_url) = urls(url)?;
+        let target: Uri = http_url
+            .parse()
+            .map_err(|source| InvalidReplay::InvalidUri { source })?;
+        let authority = target
+            .authority()
+            .map(|a| a.as_str().to_owned())
+            .filter(|a| !a.is_empty())
+            .ok_or(InvalidReplay::NoHost)?;
+        if authority.contains('@') {
+            return Err(InvalidReplay::UserInfo.into());
+        }
+        let host = target.host().unwrap_or_default().to_owned();
+        if host.is_empty() {
+            return Err(InvalidReplay::NoHost.into());
+        }
+        let https = target.scheme_str() == Some("https");
+        let fail = |source: ReplayFailure| ReplayError::Failed {
+            method: "GET".to_owned(),
+            target: ws_url.clone(),
+            source,
+        };
+        let wire_fail = |e: kage_wire::WireError| match e {
+            kage_wire::WireError::Timeout => fail(ReplayFailure::Timeout),
+            other => fail(ReplayFailure::Wire(other.to_string())),
+        };
+
+        let mut request =
+            ws_url
+                .as_str()
+                .into_client_request()
+                .map_err(|e| InvalidReplay::RawRequest {
+                    reason: e.to_string(),
+                })?;
+        for h in headers {
+            if CLIENT_SET.iter().any(|c| h.name.eq_ignore_ascii_case(c)) {
+                continue;
+            }
+            let name = HeaderName::from_bytes(h.name.as_bytes()).map_err(|_| {
+                InvalidReplay::InvalidHeaderName {
+                    name: h.name.clone(),
+                }
+            })?;
+            // from_bytes keeps a captured non-ASCII value (obs-text) and still rejects CR, LF, NUL.
+            let value = HeaderValue::from_bytes(h.value.as_bytes()).map_err(|_| {
+                InvalidReplay::InvalidHeaderValue {
+                    name: h.name.clone(),
+                }
+            })?;
+            request.headers_mut().append(name, value);
+        }
+        let sent = request.headers().clone();
+
+        let budget = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| fail(ReplayFailure::Timeout))?;
+        let ep = kage_wire::Endpoint::parse(&format!(
+            "{}://{authority}",
+            if https { "https" } else { "http" }
+        ))
+        .map_err(|e| InvalidReplay::RawRequest {
+            reason: e.to_string(),
+        })?;
+        let tls_target = ep.target();
+        let upstream = self.upstream_for(&tls_target);
+        let policy = self.upstream_tls();
+        let io = kage_wire::dial(
+            &ep,
+            resolve,
+            upstream.as_ref(),
+            &policy,
+            budget.min(WS_DIAL_TIMEOUT),
+        )
+        .await
+        .map_err(wire_fail)?;
+        let io = if https {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match fingerprint.filter(|_| policy.client_cert(&tls_target).is_none()) {
+                Some(fp) => {
+                    tokio::time::timeout(remaining, fp_tls_h1(io, &fp, &host, &policy))
+                        .await
+                        .map_err(|_| fail(ReplayFailure::Timeout))?
+                        .map_err(|e| fail(ReplayFailure::Wire(e)))?
+                        .0
+                }
+                None => {
+                    tokio::time::timeout(
+                        remaining,
+                        kage_wire::tls_with_policy(
+                            io,
+                            &host,
+                            &tls_target,
+                            &[b"http/1.1"],
+                            &policy,
+                            remaining,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| fail(ReplayFailure::Timeout))?
+                    .map_err(wire_fail)?
+                    .0
+                }
+            }
+        } else {
+            io
+        };
+        let cfg = WebSocketConfig::default()
+            .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_WS_MESSAGE_BYTES));
+        let handshake = tokio::time::timeout_at(
+            deadline,
+            tokio_tungstenite::client_async_with_config(request, io, Some(cfg)),
+        )
+        .await
+        .map_err(|_| fail(ReplayFailure::Timeout))?;
+        match handshake {
+            Ok((ws, _)) => Ok(Upgrade::Open {
+                ws: Box::new(ws),
+                target,
+                sent,
+            }),
+            Err(WsError::Http(resp)) => Ok(Upgrade::Refused(i32::from(resp.status().as_u16()))),
+            Err(e) => Err(fail(ReplayFailure::Wire(e.to_string()))),
+        }
     }
 }
 

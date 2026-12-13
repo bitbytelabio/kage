@@ -3441,6 +3441,7 @@ async fn operator_close_ends_the_relay_when_the_origin_ignores_it() {
         frames: vec![kage_engine::WsInject::Close {
             code: 1000,
             reason: String::new(),
+            to: None,
         }],
         ends: Arc::clone(&ends),
     }));
@@ -3487,6 +3488,7 @@ async fn operator_ping_and_close_code_reach_the_client() {
             kage_engine::WsInject::Close {
                 code: 4000,
                 reason: "bye".to_owned(),
+                to: None,
             },
         ],
         ends: Arc::clone(&ends),

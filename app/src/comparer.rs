@@ -274,8 +274,6 @@ impl ComparerView {
     }
 
     fn result_view(&self, result: &Comparison, cx: &Context<Self>) -> Div {
-        let t = cx.theme();
-        let m = widgets::metrics(cx);
         let body = if result.word {
             Editor::new(&self.words)
                 .bordered(false)
@@ -284,34 +282,7 @@ impl ComparerView {
                 .h(relative(1.))
                 .into_any_element()
         } else {
-            let lines = result.lines.clone();
-            let (success, danger, info, mono) =
-                (t.success, t.danger, t.info, t.mono_font_family.clone());
-            uniform_list("compare-lines", lines.len(), move |range, _, _| {
-                range
-                    .map(|i| {
-                        let line = lines[i].clone();
-                        let bg = match line.chars().next() {
-                            Some('+') => Some(success.alpha(0.15)),
-                            Some('-') => Some(danger.alpha(0.15)),
-                            Some('@') => Some(info.alpha(0.12)),
-                            _ => None,
-                        };
-                        div()
-                            .w_full()
-                            .h(m.row)
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .font_family(mono.clone())
-                            .whitespace_nowrap()
-                            .when_some(bg, |d, bg| d.bg(bg))
-                            .child(line)
-                    })
-                    .collect()
-            })
-            .size_full()
-            .into_any_element()
+            diff_lines("compare-lines", result.lines.clone(), cx).into_any_element()
         };
         v_flex()
             .size_full()
@@ -329,6 +300,41 @@ impl ComparerView {
             )
             .child(div().flex_1().min_h_0().child(body))
     }
+}
+
+/// Unified diff `lines`, coloured: `+` added, `-` removed, `@` hunk headers.
+pub(super) fn diff_lines(
+    id: &'static str,
+    lines: Rc<Vec<SharedString>>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let t = cx.theme();
+    let row = widgets::metrics(cx).row;
+    let (success, danger, info, mono) = (t.success, t.danger, t.info, t.mono_font_family.clone());
+    uniform_list(id, lines.len(), move |range, _, _| {
+        range
+            .map(|i| {
+                let line = lines[i].clone();
+                let bg = match line.chars().next() {
+                    Some('+') => Some(success.alpha(0.15)),
+                    Some('-') => Some(danger.alpha(0.15)),
+                    Some('@') => Some(info.alpha(0.12)),
+                    _ => None,
+                };
+                div()
+                    .w_full()
+                    .h(row)
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .font_family(mono.clone())
+                    .whitespace_nowrap()
+                    .when_some(bg, |d, bg| d.bg(bg))
+                    .child(line)
+            })
+            .collect()
+    })
+    .size_full()
 }
 
 impl Render for ComparerView {
