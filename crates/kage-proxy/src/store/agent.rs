@@ -83,8 +83,7 @@ CREATE INDEX IF NOT EXISTS idx_issues_host ON issues(host, severity);
 /// SQL predicate: the exchange row is in the scope view.
 pub(crate) const IN_SCOPE_SQL: &str = "(host IN (SELECT host FROM scope_hosts WHERE verdict=1) OR id IN (SELECT id FROM scope_ex WHERE verdict=1))";
 
-const META_COLS: &str =
-    "id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id";
+const META_COLS: &str = "id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip";
 
 /// Exchange rows the scope catch-up processes per step.
 const SYNC_BATCH: i64 = 5000;

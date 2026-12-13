@@ -14,6 +14,8 @@ struct X {
     hl: &'static str,
     note: &'static str,
     edited: bool,
+    proto: &'static str,
+    ip: &'static str,
 }
 
 impl Exchange for X {
@@ -52,6 +54,12 @@ impl Exchange for X {
     }
     fn edited(&self) -> bool {
         self.edited
+    }
+    fn proto(&self) -> &str {
+        self.proto
+    }
+    fn ip(&self) -> &str {
+        self.ip
     }
 }
 
@@ -353,4 +361,35 @@ fn free_text_flags() {
     assert_eq!(deep.deep()[0].fields, Fields::ALL);
     assert!(deep.deep()[0].regex.is_match("SE.CRET"));
     assert!(!deep.deep()[0].regex.is_match("sexcret"));
+}
+
+#[test]
+fn proto_ip_and_tls_terms() {
+    let h2 = X {
+        url: "https://a.test/",
+        proto: "HTTP/2.0",
+        ip: "10.0.3.4",
+        ..X::default()
+    };
+    let h1 = X {
+        url: "http://a.test/",
+        proto: "HTTP/1.1",
+        ip: "192.168.1.2",
+        ..X::default()
+    };
+    assert!(keeps("proto:2", &h2));
+    assert!(!keeps("proto:2", &h1));
+    assert!(keeps("protocol:1.1", &h1));
+    assert!(keeps("ip:10.0.", &h2));
+    assert!(!keeps("ip:10.0.", &h1));
+    assert!(keeps("tls:yes", &h2));
+    assert!(!keeps("tls:yes", &h1));
+    assert!(keeps("tls:no", &h1));
+    assert!(keeps(
+        "tls:yes",
+        &X {
+            url: "wss://a/",
+            ..X::default()
+        }
+    ));
 }

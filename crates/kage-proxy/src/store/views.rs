@@ -53,6 +53,12 @@ pub struct ExchangeMeta {
     /// The exchange this one was derived from (replay lineage); empty if none.
     #[serde(default)]
     pub parent_id: String,
+    /// HTTP version of the request (`HTTP/1.1`, `HTTP/2.0`); empty when not recorded.
+    #[serde(default)]
+    pub proto: String,
+    /// Upstream server address; empty when not recorded.
+    #[serde(default)]
+    pub ip: String,
 }
 
 /// Fired after an exchange row is committed (see `Traffic::subscribe`).
@@ -63,6 +69,8 @@ pub struct ExchangeEvent {
     pub tag: String,
     pub origin: String,
     pub parent_id: String,
+    pub proto: String,
+    pub ip: String,
     pub host: String,
     pub method: String,
     pub url: String,
@@ -276,7 +284,7 @@ pub(super) fn scan_exchange_meta(
     with_rewritten: bool,
 ) -> rusqlite::Result<ExchangeMeta> {
     let rewritten = if with_rewritten {
-        r.get::<_, i32>(13)? != 0
+        r.get::<_, i32>(15)? != 0
     } else {
         false
     };
@@ -295,6 +303,8 @@ pub(super) fn scan_exchange_meta(
         origin: row_string(r, 10)?,
         tag: row_string(r, 11)?,
         parent_id: row_string(r, 12)?,
+        proto: row_string(r, 13)?,
+        ip: row_string(r, 14)?,
     })
 }
 

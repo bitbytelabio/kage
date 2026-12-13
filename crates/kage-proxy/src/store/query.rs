@@ -90,7 +90,7 @@ impl Traffic {
         self.flush();
         let size = if size <= 0 || size > 500 { 100 } else { size };
         let mut q = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,{REWRITTEN_EXISTS_SQL} FROM exchanges"
+            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip,{REWRITTEN_EXISTS_SQL} FROM exchanges"
         );
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         if !host.is_empty() {
@@ -396,7 +396,7 @@ impl Traffic {
             "DESC"
         };
         let sel = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,{REWRITTEN_EXISTS_SQL} FROM exchanges{where_clause} ORDER BY {col} {dir}, id DESC LIMIT ? OFFSET ?"
+            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip,{REWRITTEN_EXISTS_SQL} FROM exchanges{where_clause} ORDER BY {col} {dir}, id DESC LIMIT ? OFFSET ?"
         );
         let mut qargs = args;
         qargs.push(Box::new(i64::from(size)));
@@ -419,7 +419,7 @@ impl Traffic {
     pub fn meta(&self, id: &str) -> Result<ExchangeMeta> {
         self.flush();
         let sql = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,{REWRITTEN_EXISTS_SQL} FROM exchanges WHERE id=?"
+            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip,{REWRITTEN_EXISTS_SQL} FROM exchanges WHERE id=?"
         );
         self.db
             .query_row(&sql, params![id], |r| scan_exchange_meta(r, true))
@@ -523,7 +523,7 @@ impl Traffic {
             ),
         };
         let sql = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,{REWRITTEN_EXISTS_SQL} FROM exchanges WHERE {cond} ORDER BY ts ASC, id ASC LIMIT ?"
+            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip,{REWRITTEN_EXISTS_SQL} FROM exchanges WHERE {cond} ORDER BY ts ASC, id ASC LIMIT ?"
         );
         let mut args = args;
         args.push(Box::new(limit));
@@ -618,7 +618,7 @@ impl Traffic {
         let limit = if limit <= 0 { 3 } else { limit.min(10) };
         let page = page.max(0);
         let mut q = String::from(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id FROM exchanges WHERE 1=1",
+            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip FROM exchanges WHERE 1=1",
         );
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         if !host.is_empty() {

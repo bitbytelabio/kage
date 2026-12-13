@@ -242,6 +242,14 @@ fn ensure_exchanges_meta_columns(conn: &PooledConn) -> Result<(), DbError> {
             "fp_id",
             "ALTER TABLE exchanges ADD COLUMN fp_id TEXT NOT NULL DEFAULT ''",
         ),
+        (
+            "proto",
+            "ALTER TABLE exchanges ADD COLUMN proto TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "ip",
+            "ALTER TABLE exchanges ADD COLUMN ip TEXT NOT NULL DEFAULT ''",
+        ),
     ] {
         if !existing.contains(name) {
             conn.exec_batch(ddl)?;

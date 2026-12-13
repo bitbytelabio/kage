@@ -37,6 +37,10 @@ pub(crate) struct RecordMeta {
     pub replay_nonce: String,
     /// Highlight and note set while Intercept held the flow.
     pub annotation: crate::intercept::Annotation,
+    /// HTTP version of the request (`HTTP/1.1`, `HTTP/2.0`); empty: taken from the request.
+    pub proto: String,
+    /// Address of the upstream server the request went to; empty when unknown.
+    pub ip: String,
 }
 
 impl Default for RecordMeta {
@@ -48,6 +52,8 @@ impl Default for RecordMeta {
             fp: None,
             replay_nonce: String::new(),
             annotation: Default::default(),
+            proto: String::new(),
+            ip: String::new(),
         }
     }
 }
@@ -292,6 +298,11 @@ impl Traffic {
 
         clear_replaced_exchange(tx, id, self.fts)?;
         write_fingerprint(tx, meta, now)?;
+        let proto = if meta.proto.is_empty() {
+            rq.proto.as_str()
+        } else {
+            meta.proto.as_str()
+        };
         tx.exec(
             INSERT_EXCHANGE_SQL,
             params![
@@ -308,7 +319,9 @@ impl Traffic {
                 meta.origin,
                 meta.tag,
                 meta.parent_id,
-                meta.fp.as_ref().map_or("", |f| f.id.as_str())
+                meta.fp.as_ref().map_or("", |f| f.id.as_str()),
+                proto,
+                meta.ip
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;
@@ -375,6 +388,8 @@ impl Traffic {
             tag: meta.tag.clone(),
             origin: meta.origin.clone(),
             parent_id: meta.parent_id.clone(),
+            proto: proto.to_owned(),
+            ip: meta.ip.clone(),
             host,
             method: rq.method.clone(),
             url: raw_url,
@@ -419,6 +434,11 @@ impl Traffic {
         clear_replaced_exchange(&mut tx, id, self.fts)?;
 
         write_fingerprint(&mut tx, meta, ts)?;
+        let proto = if meta.proto.is_empty() {
+            head_proto(req_head)
+        } else {
+            meta.proto.as_str()
+        };
         tx.exec(
             INSERT_EXCHANGE_SQL,
             params![
@@ -435,7 +455,9 @@ impl Traffic {
                 meta.origin,
                 meta.tag,
                 meta.parent_id,
-                meta.fp.as_ref().map_or("", |f| f.id.as_str())
+                meta.fp.as_ref().map_or("", |f| f.id.as_str()),
+                proto,
+                meta.ip
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;
@@ -561,7 +583,16 @@ impl Traffic {
 }
 
 /// Inserts (or replaces) one `exchanges` row with its provenance columns.
-pub(crate) const INSERT_EXCHANGE_SQL: &str = "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,fp_id)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)";
+/// The protocol token (`HTTP/1.1`) of a request head's first line, else "".
+fn head_proto(head: &str) -> &str {
+    head.lines()
+        .next()
+        .and_then(|l| l.rsplit(' ').next())
+        .filter(|p| p.starts_with("HTTP/"))
+        .unwrap_or("")
+}
+
+pub(crate) const INSERT_EXCHANGE_SQL: &str = "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,fp_id,proto,ip)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?)";
 
 /// Cleans dependent rows if an `id` already exists in `exchanges` before `INSERT OR REPLACE`.
 pub(crate) fn clear_replaced_exchange(

@@ -79,6 +79,9 @@ pub(in crate::desktop) enum Col {
     Query,
     Params,
     Status,
+    Protocol,
+    Tls,
+    Ip,
     Edited,
     Length,
     Mime,
@@ -107,6 +110,9 @@ impl Col {
             Col::Query => "Query",
             Col::Params => "Params",
             Col::Status => "Status code",
+            Col::Protocol => "Protocol",
+            Col::Tls => "TLS",
+            Col::Ip => "IP",
             Col::Edited => "Edited",
             Col::Length => "Length",
             Col::Mime => "MIME type",
@@ -128,6 +134,9 @@ impl Col {
             Col::Query => 180.,
             Col::Params => 60.,
             Col::Status => 90.,
+            Col::Protocol => 80.,
+            Col::Tls => 48.,
+            Col::Ip => 130.,
             Col::Edited => 52.,
             Col::Length => 80.,
             Col::Mime => 140.,
@@ -157,6 +166,19 @@ impl Col {
             Col::Params => if traffic::has_params(row) { "✓" } else { "" }.to_owned(),
             Col::Status if row.s == 0 => String::new(),
             Col::Status => row.s.to_string(),
+            Col::Protocol if row.proto == "HTTP/2.0" => "HTTP/2".to_owned(),
+            Col::Protocol => row.proto.clone(),
+            Col::Tls => if kage_query::Exchange::url(row)
+                .split_once("://")
+                .is_some_and(|(s, _)| {
+                    s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("wss")
+                }) {
+                "✓"
+            } else {
+                ""
+            }
+            .to_owned(),
+            Col::Ip => row.ip.clone(),
             Col::Edited => if row.rw { "✎" } else { "" }.to_owned(),
             Col::Length => row.len.to_string(),
             Col::Mime => row

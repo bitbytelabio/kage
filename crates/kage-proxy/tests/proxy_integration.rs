@@ -970,6 +970,21 @@ async fn proxy_mitm_https_compression_and_proxy_url_validation() {
         .expect("fts br search");
     assert!(found.is_some());
     assert_eq!(tr.count().expect("count"), 1);
+    // The row carries the request's HTTP version and the upstream address.
+    let (rows, _) = tr
+        .page(
+            &PageQuery {
+                resp_min: -1,
+                resp_max: -1,
+                ..PageQuery::default()
+            },
+            0,
+            10,
+        )
+        .expect("page");
+    let meta = tr.meta(&rows[0].id).expect("meta");
+    assert_eq!(meta.proto, "HTTP/1.1");
+    assert_eq!(meta.ip, "127.0.0.1");
 
     origin_task.abort();
     proxy_task.abort();

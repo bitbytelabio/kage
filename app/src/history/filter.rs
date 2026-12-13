@@ -177,6 +177,7 @@ pub(in crate::desktop) fn combine(gates: &str, user: &str) -> String {
 pub(in crate::desktop) const QUERY_HELP: &str = "Words match URL, method, MIME type, tag, note and tool.\n\
 host:  method:  status:4xx,500  ext:php  mime:  class:json  tag:  tool:proxy\n\
 path:  url:  query:  len:>1000  id:  parent:  params:yes  edited:yes\n\
+proto:2  ip:10.0.  tls:yes\n\
 hl:red|any|none  note:text|any|none\n\
 Headers and bodies (checked by kaged): req:  resp:  body:  header:  reqbody:  respbody:\n\
 reqheader:  respheader:  any:  — a value or /regex/; quote values with spaces or ( )\n\

@@ -472,6 +472,8 @@ impl Traffic {
                 origin,
                 tag,
                 parent_id,
+                "",
+                rq.proto,
                 ""
             ],
         )

@@ -41,6 +41,10 @@ pub trait Exchange {
     fn note(&self) -> &str;
     /// Whether a rewrite rule or hook changed the exchange.
     fn edited(&self) -> bool;
+    /// HTTP version of the request (`HTTP/1.1`, `HTTP/2.0`); `""` when not recorded.
+    fn proto(&self) -> &str;
+    /// Upstream server address; `""` when not recorded.
+    fn ip(&self) -> &str;
 }
 
 /// How bare words match.
@@ -409,6 +413,10 @@ enum Leaf {
     Note(Presence),
     Params(bool),
     Edited(bool),
+    Proto(Vec<String>),
+    Ip(Vec<String>),
+    /// Sent over TLS (`https://` or `wss://`).
+    Tls(bool),
     Text(Text),
     /// An index into [`Query::deep`].
     Deep(usize),
@@ -449,6 +457,16 @@ impl Leaf {
                 has == *want
             }
             Leaf::Edited(want) => x.edited() == *want,
+            Leaf::Proto(v) => any(v, x.proto()),
+            Leaf::Ip(v) => any(v, x.ip()),
+            Leaf::Tls(want) => {
+                let u = x.url();
+                let tls = u
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                    || u.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("wss://"));
+                tls == *want
+            }
             Leaf::Text(t) => t.matches(x),
             // `Node::eval` answers these.
             Leaf::Deep(_) => false,
@@ -673,6 +691,9 @@ impl Builder {
             }
             "params" => yes_no(value).map(Leaf::Params),
             "edited" => yes_no(value).map(Leaf::Edited),
+            "proto" | "protocol" => nonempty(list()).map(Leaf::Proto),
+            "ip" => nonempty(list()).map(Leaf::Ip),
+            "tls" => yes_no(value).map(Leaf::Tls),
             _ => match deep_fields(key) {
                 Some(fields) => {
                     let pattern = match value.strip_prefix('/').and_then(|v| v.strip_suffix('/')) {

@@ -822,6 +822,17 @@ impl Sink {
                 .upgrade()
                 .map(|t| t.intercept().take_note(&flow.id))
                 .unwrap_or_default(),
+            proto: flow.request.proto.clone(),
+            // Through an upstream proxy this is the proxy's address.
+            ip: flow
+                .conn_context
+                .server_conn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|s| s.remote_addr)
+                .map(|a| a.ip().to_string())
+                .unwrap_or_default(),
         }
     }
 

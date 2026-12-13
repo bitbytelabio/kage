@@ -113,6 +113,10 @@ pub(super) struct Row {
     pub note: String,
     /// A rewrite rule or hook changed the exchange.
     pub rw: bool,
+    /// HTTP version of the request (`HTTP/1.1`), `""` when not recorded.
+    pub proto: String,
+    /// Upstream server address, `""` when not recorded.
+    pub ip: String,
     /// Arrival number in this app (`#`), set by `Traffic`.
     #[serde(skip)]
     pub n: u64,
@@ -154,6 +158,12 @@ impl kage_query::Exchange for Row {
     }
     fn edited(&self) -> bool {
         self.rw
+    }
+    fn proto(&self) -> &str {
+        &self.proto
+    }
+    fn ip(&self) -> &str {
+        &self.ip
     }
 }
 

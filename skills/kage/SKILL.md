@@ -103,7 +103,7 @@ frames); plain words joined by commas are a list (`--ids a,b`), anything else is
 Query language (`kage ls --q`, `history.query`, the desktop filters): bare words match URL,
 method, MIME type, tag, note and tool; keys `host:` `method:` `status:4xx,500` `ext:` `mime:`
 `class:json` `tag:` `tool:` `path:` `url:` `query:` `len:>1000` `id:` `parent:` `params:yes`
-`edited:yes` `hl:red|any|none` `note:text|any|none`, and over heads and bodies `req:` `resp:`
+`edited:yes` `proto:2` `ip:10.0.` `tls:yes` `hl:red|any|none` `note:text|any|none`, and over heads and bodies `req:` `resp:`
 `body:` `header:` `reqbody:` `respbody:` `reqheader:` `respheader:` `any:` (a value or
 `/regex/`). Combine with a space or `AND`, `OR`, `NOT` or `-term`, and `( )`; quote values with
 spaces or parentheses; commas OR values (`method:GET,POST`).

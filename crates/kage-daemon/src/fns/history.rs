@@ -50,6 +50,12 @@ pub(crate) fn row(m: &ExchangeMeta) -> Value {
     if !m.parent_id.is_empty() {
         o.insert("parent".into(), json!(m.parent_id));
     }
+    if !m.proto.is_empty() {
+        o.insert("proto".into(), json!(m.proto));
+    }
+    if !m.ip.is_empty() {
+        o.insert("ip".into(), json!(m.ip));
+    }
     if m.rewritten {
         o.insert("rw".into(), json!(true));
     }
@@ -75,6 +81,12 @@ pub(crate) fn event_row(ev: &kage_proxy::ExchangeEvent) -> Value {
     }
     if !ev.parent_id.is_empty() {
         o.insert("parent".into(), json!(ev.parent_id));
+    }
+    if !ev.proto.is_empty() {
+        o.insert("proto".into(), json!(ev.proto));
+    }
+    if !ev.ip.is_empty() {
+        o.insert("ip".into(), json!(ev.ip));
     }
     if ev.rewritten {
         o.insert("rw".into(), json!(true));
@@ -899,6 +911,12 @@ impl kage_query::Exchange for QRow<'_> {
     fn edited(&self) -> bool {
         self.m.rewritten
     }
+    fn proto(&self) -> &str {
+        &self.m.proto
+    }
+    fn ip(&self) -> &str {
+        &self.m.ip
+    }
 }
 
 /// Whether a header/body leaf matches exchange `m`: the URL, heads (credential headers
@@ -1192,7 +1210,7 @@ fn query_ids(
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("history.ls", Effect::Reads)
-            .doc("List recorded exchanges, newest first, as compact rows (id, t, m, url, s, ct, len, o, tag; hl and note when annotated with history.annotate) plus meta {total, hidden, hidden_hosts, next, scope}. Out-of-scope traffic is hidden by default (the session's scope view); meta.hidden says how much. Pass meta.next as `cursor` for the next page: new traffic never shifts later pages. With q (key:value terms host: method: status: ext: mime: class: tag: origin: path: url: query: len: id: parent: hl: note: params: edited:, header/body terms req: resp: body: header: reqbody: respbody: reqheader: respheader: any: taking text or /regex/, bare words, AND OR NOT - ( )) meta becomes {scanned, matched, next}.")
+            .doc("List recorded exchanges, newest first, as compact rows (id, t, m, url, s, ct, len, o, tag, parent, proto (HTTP version) and ip (upstream address) when known; hl and note when annotated with history.annotate) plus meta {total, hidden, hidden_hosts, next, scope}. Out-of-scope traffic is hidden by default (the session's scope view); meta.hidden says how much. Pass meta.next as `cursor` for the next page: new traffic never shifts later pages. With q (key:value terms host: method: status: ext: mime: class: tag: origin: path: url: query: len: id: parent: hl: note: params: edited: proto: ip: tls:, header/body terms req: resp: body: header: reqbody: respbody: reqheader: respheader: any: taking text or /regex/, bare words, AND OR NOT - ( )) meta becomes {scanned, matched, next}.")
             .returns("Page")
             .example(r#"history.ls(#{host: "app.t.com", status: "2xx", since: "10m", limit: 20})"#)
             .opts(&[

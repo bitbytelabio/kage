@@ -140,6 +140,8 @@ impl Traffic {
             fp,
             replay_nonce: String::new(),
             annotation: Default::default(),
+            proto: String::new(),
+            ip: String::new(),
         };
 
         if let Err(err) = self.insert_exchange(
