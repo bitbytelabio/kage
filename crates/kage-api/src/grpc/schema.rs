@@ -84,6 +84,23 @@ fn find(pool: &DescriptorPool, symbol: &str) -> Option<Symbol> {
     pool.get_enum_by_name(s).map(Symbol::Enum)
 }
 
+/// The services of `pool` with their methods (`pkg.Svc/Method`), by name, at most `cap`.
+pub fn service_list(pool: &DescriptorPool, cap: usize) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = pool
+        .services()
+        .map(|s| {
+            let methods = s
+                .methods()
+                .map(|m| format!("{}/{}", s.full_name(), m.name()))
+                .collect();
+            (s.full_name().to_owned(), methods)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.truncate(cap);
+    out
+}
+
 /// Input and output message of `pkg.Svc/Method`, `/pkg.Svc/Method` or `pkg.Svc.Method`.
 pub fn method(pool: &DescriptorPool, path: &str) -> Result<MethodDescriptor, String> {
     match find(pool, path) {

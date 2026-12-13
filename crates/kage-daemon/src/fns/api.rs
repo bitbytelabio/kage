@@ -406,16 +406,33 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         ("timeout", "int", "seconds (default 30)"),
         ("http3", "bool", "over HTTP/3 (https only)"),
     ];
+    let mut ls_opts = vec![(
+        "descriptor_set",
+        "path",
+        "a FileDescriptorSet (or base64 FileDescriptorProto lines) inside the project: lists its services offline",
+    )];
+    ls_opts.extend_from_slice(grpc_common);
     r.register(
         FnDesc::new("grpc.ls", Effect::Sends)
             .takes_secrets()
-            .doc("Services and methods through server reflection. Each reflection RPC is paced, counted against the budget and recorded (origin api).")
-            .arg("endpoint", "string", "https://host:port")
+            .doc("Services and methods through server reflection (each reflection RPC is paced, counted against the budget and recorded, origin api), or offline from a descriptor_set. Returns {services: [{name, methods}], recorded, schema}.")
+            .opt_arg("endpoint", "string", "https://host:port")
             .returns("map")
-            .opts(grpc_common),
+            .opts(&ls_opts),
         |cx: Cx, v| async move {
             let a = Args::new("grpc.ls", &v);
-            let endpoint = a.req_str("endpoint")?;
+            let endpoint = match (a.str("endpoint"), a.str("descriptor_set")) {
+                (Some(e), None) => e,
+                (None, Some(path)) => {
+                    let pool = descriptor_pool(&cx, &path)?;
+                    let services: Vec<Value> = kage_api::grpc::schema::service_list(&pool, 50)
+                        .into_iter()
+                        .map(|(name, methods)| json!({"name": name, "methods": methods}))
+                        .collect();
+                    return Ok(json!({"services": services, "recorded": 0, "schema": "descriptor_set"}));
+                }
+                _ => return Err(CallError::usage("pass exactly one of endpoint or descriptor_set")),
+            };
             let wire = wire_of(&a)?;
             let metadata = header_pairs(&a)?;
             check_reflection(&cx, &endpoint)?;
@@ -456,7 +473,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if let Some(e) = gate_err(&err) {
                 return Err(e);
             }
-            Ok(json!({"services": services, "recorded": recorded}))
+            Ok(json!({"services": services, "recorded": recorded, "schema": "reflection"}))
         },
     );
     let mut call_opts = vec![

@@ -330,3 +330,18 @@ async fn compressed_calls_round_trip() {
         done.view
     );
 }
+
+#[test]
+fn service_list_reads_a_descriptor_set_offline() {
+    let pool = schema::pool_from_file(tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET)
+        .expect("descriptor set");
+    let services = schema::service_list(&pool, 50);
+    let (_, methods) = services
+        .iter()
+        .find(|(name, _)| name == "grpc.reflection.v1.ServerReflection")
+        .expect("the reflection service is listed");
+    assert_eq!(
+        methods,
+        &["grpc.reflection.v1.ServerReflection/ServerReflectionInfo"]
+    );
+}

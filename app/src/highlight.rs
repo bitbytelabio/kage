@@ -71,6 +71,8 @@ pub(super) enum Lang {
     Http,
     Rhai,
     Json,
+    Graphql,
+    Proto,
 }
 
 impl Lang {
@@ -79,6 +81,8 @@ impl Lang {
             "http" => Some(Lang::Http),
             "rhai" => Some(Lang::Rhai),
             "json" => Some(Lang::Json),
+            "graphql" => Some(Lang::Graphql),
+            "proto" => Some(Lang::Proto),
             _ => None,
         }
     }
@@ -88,6 +92,8 @@ impl Lang {
             Lang::Http => "http",
             Lang::Rhai => "rhai",
             Lang::Json => "json",
+            Lang::Graphql => "graphql",
+            Lang::Proto => "proto",
         }
     }
 }
@@ -104,8 +110,95 @@ pub(super) fn lex(lang: Lang, text: &str) -> Vec<Span> {
         Lang::Http => http(text, &mut out),
         Lang::Json => json(text, 0, &mut out),
         Lang::Rhai => rhai(text, &mut out),
+        Lang::Graphql => schema_lang(text, GRAPHQL_KEYWORDS, true, &mut out),
+        Lang::Proto => schema_lang(text, PROTO_KEYWORDS, false, &mut out),
     }
     out
+}
+
+const GRAPHQL_KEYWORDS: &[&str] = &[
+    "query",
+    "mutation",
+    "subscription",
+    "fragment",
+    "on",
+    "type",
+    "input",
+    "enum",
+    "interface",
+    "union",
+    "scalar",
+    "schema",
+    "extend",
+    "directive",
+    "implements",
+    "true",
+    "false",
+    "null",
+];
+const PROTO_KEYWORDS: &[&str] = &[
+    "syntax", "package", "import", "option", "message", "enum", "service", "rpc", "returns",
+    "stream", "repeated", "optional", "required", "map", "oneof", "reserved", "extend", "to",
+    "max", "true", "false",
+];
+
+/// GraphQL (`graphql`: `#` comments, `"""` blocks, `$variables`, `@directives`) or Protocol
+/// Buffers (`//` and `/* */` comments): keywords, strings, numbers, comments.
+fn schema_lang(text: &str, keywords: &[&str], graphql: bool, out: &mut Vec<Span>) {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let start = i;
+        match c {
+            b'#' if graphql => {
+                i = line_end(text, i);
+                push(out, start..i, "comment");
+            }
+            b'/' if !graphql && b.get(i + 1) == Some(&b'/') => {
+                i = line_end(text, i);
+                push(out, start..i, "comment");
+            }
+            b'/' if !graphql && b.get(i + 1) == Some(&b'*') => {
+                i = block_comment(b, i);
+                push(out, start..i, "comment");
+            }
+            b'"' if graphql && text[i..].starts_with("\"\"\"") => {
+                i = text[i + 3..]
+                    .find("\"\"\"")
+                    .map_or(b.len(), |e| i + 3 + e + 3);
+                push(out, start..i, "string");
+            }
+            b'"' | b'\'' => {
+                i = quoted(b, i, c);
+                push(out, start..i, "string");
+            }
+            b'0'..=b'9' => {
+                i = number(b, i);
+                push(out, start..i, "number");
+            }
+            b'$' | b'@' if graphql => {
+                i += 1;
+                while i < b.len() && ident_byte(b[i]) {
+                    i += 1;
+                }
+                push(
+                    out,
+                    start..i,
+                    if c == b'$' { "variable" } else { "attribute" },
+                );
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                while i < b.len() && ident_byte(b[i]) {
+                    i += 1;
+                }
+                if keywords.contains(&&text[start..i]) {
+                    push(out, start..i, "keyword");
+                }
+            }
+            _ => i += text[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
 }
 
 /// Runs covering `range` in order: the styled spans clipped to it, and `None` gaps.
@@ -978,6 +1071,34 @@ mod tests {
                 "{r:?} splits a character of {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn graphql_and_proto_keywords() {
+        let q = "query { a } # x";
+        assert_has(
+            q,
+            &lex(Lang::Graphql, q),
+            &[("query", "keyword"), ("# x", "comment")],
+        );
+        let q = "query($id: ID) @live { b }";
+        assert_has(
+            q,
+            &lex(Lang::Graphql, q),
+            &[("$id", "variable"), ("@live", "attribute")],
+        );
+        let p = "message M {} // c";
+        assert_has(
+            p,
+            &lex(Lang::Proto, p),
+            &[("message", "keyword"), ("// c", "comment")],
+        );
+        let p = "rpc Hello(Req) returns (Rep);";
+        assert_has(
+            p,
+            &lex(Lang::Proto, p),
+            &[("rpc", "keyword"), ("returns", "keyword")],
+        );
     }
 
     fn assert_has(text: &str, spans: &[Span], want: &[(&str, &str)]) {

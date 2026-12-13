@@ -2341,6 +2341,7 @@ mod tests {
                         http3: true,
                         headers: String::new(),
                         message: "{}".into(),
+                        ..GrpcForm::default()
                     },
                 }),
                 SavedTab::Graphql(Named {
