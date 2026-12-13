@@ -2,26 +2,153 @@
 
 use gpui::{
     component::{
-        ActiveTheme,
+        ActiveTheme, Disableable,
+        button::ButtonVariants,
+        checkbox::Checkbox,
+        h_flex,
         input::{InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
         switch::Switch,
+        table::TableState,
+        v_flex,
     },
     prelude::*,
     *,
 };
+use kage_query::TextOpts;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::{
-    field, fill,
+    events, field, fill,
+    grid::{self, Grid, GridRow},
     history::{
         filter,
         table::{Col, HistoryPane, sender},
     },
+    live::Row,
     proxy::{count_label, rhai_notes},
     rhai_filter::{self, RhaiFilterChanged, RhaiFilterEditor},
-    shared::{Debounce, ToolEvent},
+    shared::{self, Debounce, ToolEvent},
     traffic::Traffic,
-    widgets,
+    transfer, widgets,
 };
+
+/// `kage_proxy::origin`: the tools an exchange can come from.
+const TOOLS: [&str; 11] = [
+    "proxy",
+    "repeater",
+    "intruder",
+    "authz",
+    "sequencer",
+    "scanner",
+    "spider",
+    "macro",
+    "import",
+    "api",
+    "dns",
+];
+
+const CSV_HEADER: &str = "id,time,tool,method,url,status,length,mime,proto,ip,tag,highlight,note";
+
+/// The export columns of one row.
+fn export_fields(r: &Row) -> [String; 13] {
+    [
+        r.id.clone(),
+        events::local_time(r.t, "%Y-%m-%d %H:%M:%S"),
+        r.o.clone(),
+        r.m.clone(),
+        r.url.clone(),
+        r.s.to_string(),
+        r.len.to_string(),
+        r.ct.clone(),
+        r.proto.clone(),
+        r.ip.clone(),
+        r.tag.clone(),
+        r.hl.clone(),
+        r.note.clone(),
+    ]
+}
+
+fn rows_csv(rows: &[Row]) -> String {
+    let mut out = String::from(CSV_HEADER);
+    out.push('\n');
+    for r in rows {
+        let f = export_fields(r);
+        out.push_str(&transfer::csv_line(&f.each_ref().map(String::as_str)));
+        out.push('\n');
+    }
+    out
+}
+
+fn rows_json(rows: &[Row]) -> String {
+    let keys: Vec<&str> = CSV_HEADER.split(',').collect();
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let f = export_fields(r);
+            Value::Object(
+                keys.iter()
+                    .zip(f)
+                    .map(|(k, v)| ((*k).to_owned(), json!(v)))
+                    .collect(),
+            )
+        })
+        .collect();
+    serde_json::to_string_pretty(&items).unwrap_or_default()
+}
+
+/// The All history query clause for the chosen tools, `""` when every tool is chosen.
+fn origin_clause(tools: &[bool; 11]) -> String {
+    if tools.iter().all(|&on| on) {
+        return String::new();
+    }
+    let terms: Vec<String> = TOOLS
+        .iter()
+        .zip(tools)
+        .filter(|(_, on)| **on)
+        .map(|(t, _)| format!("origin:{t}"))
+        .collect();
+    match terms.len() {
+        // Nothing chosen: an origin no exchange has.
+        0 => "origin:none".to_owned(),
+        _ => format!("({})", terms.join(" OR ")),
+    }
+}
+
+/// An `audit.ls` row.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct AuditRow {
+    id: i64,
+    ts: i64,
+    session: String,
+    #[serde(rename = "fn")]
+    func: String,
+    effect: String,
+    exec: bool,
+    ok: bool,
+    code: String,
+    ms: i64,
+}
+
+#[derive(Deserialize)]
+struct AuditPage {
+    items: Vec<AuditRow>,
+    #[serde(default)]
+    meta: Value,
+}
+
+const AUDIT_COLS: [(&str, f32); 8] = [
+    ("Time", 170.),
+    ("Session", 160.),
+    ("Function", 200.),
+    ("Effect", 90.),
+    ("Script", 60.),
+    ("OK", 50.),
+    ("Code", 140.),
+    ("ms", 70.),
+];
 
 const COLS: &[Col] = &[
     Col::N,
@@ -50,6 +177,22 @@ pub(super) struct LoggerView {
     logging: bool,
     /// The Rhai filter dialog and the script it applied.
     rhai_filter: Entity<RhaiFilterEditor>,
+    /// Search every recorded exchange in kaged, not only this session's.
+    all_history: bool,
+    /// The tools (`TOOLS`) whose exchanges are listed.
+    tools: [bool; 11],
+    /// Clear: rows up to this time are hidden (view only); `Show all` resets it.
+    cleared_t: i64,
+    save_task: Option<Task<()>>,
+    /// The audit log instead of exchanges.
+    audit: bool,
+    audit_rows: Vec<AuditRow>,
+    audit_table: Entity<TableState<Grid>>,
+    audit_fn: Entity<InputState>,
+    audit_errors: bool,
+    audit_next: Option<i64>,
+    audit_task: Option<Task<()>>,
+    error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -86,6 +229,22 @@ impl LoggerView {
             ),
             cx.observe(&pane, |_, _, cx| cx.notify()),
         ];
+        let audit_fn = field("Function or prefix (http.)", window, cx);
+        let mut subscriptions = subscriptions;
+        subscriptions.push(cx.subscribe_in(
+            &audit_fn,
+            window,
+            |view, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::Change) {
+                    view.search_debounce.schedule(
+                        window,
+                        cx,
+                        300,
+                        |view: &mut Self, window, cx| view.load_audit(false, window, cx),
+                    );
+                }
+            },
+        ));
         Self {
             pane,
             search,
@@ -93,6 +252,18 @@ impl LoggerView {
             search_error: None,
             logging: true,
             rhai_filter,
+            all_history: false,
+            tools: [true; 11],
+            cleared_t: 0,
+            save_task: None,
+            audit: false,
+            audit_rows: Vec::new(),
+            audit_table: grid::state(Grid::new(&AUDIT_COLS), window, cx),
+            audit_fn,
+            audit_errors: false,
+            audit_next: None,
+            audit_task: None,
+            error: None,
             _subscriptions: subscriptions,
         }
     }
@@ -102,10 +273,122 @@ impl LoggerView {
         match filter::build_text(&needle) {
             Ok(f) => {
                 self.search_error = None;
-                self.pane.update(cx, |p, cx| p.set_filter(f, cx));
+                let tools = self.tools;
+                let cleared = self.cleared_t;
+                let gate = f.and_gate(move |r| {
+                    let origin = if r.o.is_empty() {
+                        "proxy"
+                    } else {
+                        r.o.as_str()
+                    };
+                    r.t > cleared && TOOLS.iter().zip(tools).any(|(t, on)| on && *t == origin)
+                });
+                let server = self.all_history.then(|| {
+                    (
+                        filter::combine(&origin_clause(&self.tools), &needle),
+                        TextOpts::default(),
+                        false,
+                    )
+                });
+                self.pane.update(cx, |p, cx| {
+                    p.set_filter(gate, cx);
+                    p.set_server(server, cx);
+                });
             }
             Err(e) => self.search_error = Some(e),
         }
+        cx.notify();
+    }
+
+    /// Export CSV… / Export JSON…: the rows shown.
+    fn export(&mut self, csv: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.pane.read(cx).visible_rows(cx);
+        let name = if csv { "logger.csv" } else { "logger.json" };
+        self.save_task = Some(shared::save_as(
+            window,
+            cx,
+            name,
+            move |_| async move {
+                Ok(if csv {
+                    rows_csv(&rows)
+                } else {
+                    rows_json(&rows)
+                })
+            },
+            |view: &mut Self, result, _, _| {
+                view.save_task = None;
+                if let Err(e) = result {
+                    view.error = Some(format!("Export: {e}"));
+                }
+            },
+        ));
+    }
+
+    /// The audit log, newest first; `more` appends the next page.
+    fn load_audit(&mut self, more: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut args = json!({"session": "all", "limit": 200, "errors": self.audit_errors});
+        let func = self.audit_fn.read(cx).value().trim().to_owned();
+        if !func.is_empty() {
+            args["fn"] = json!(func);
+        }
+        if more {
+            match self.audit_next {
+                Some(before) => args["before"] = json!(before),
+                None => return,
+            }
+        }
+        self.audit_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "audit.ls",
+            args,
+            move |view: &mut Self, result: Result<AuditPage, String>, _, cx| {
+                view.audit_task = None;
+                match result {
+                    Ok(page) => {
+                        if !more {
+                            view.audit_rows.clear();
+                        }
+                        view.audit_rows.extend(page.items);
+                        view.audit_next = page.meta["next"].as_i64();
+                        view.error = None;
+                        view.update_audit(cx);
+                    }
+                    Err(e) => view.error = Some(e),
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    fn update_audit(&mut self, cx: &mut Context<Self>) {
+        let rows: Vec<GridRow> = self
+            .audit_rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                GridRow::new(
+                    i,
+                    [
+                        events::local_time(r.ts, "%H:%M:%S %-d %b %Y"),
+                        r.session.clone(),
+                        r.func.clone(),
+                        r.effect.clone(),
+                        if r.exec { "✓" } else { "" }.to_owned(),
+                        if r.ok { "✓" } else { "✗" }.to_owned(),
+                        r.code.clone(),
+                        r.ms.to_string(),
+                    ],
+                )
+                .sort_key(0, r.id)
+                .sort_key(7, r.ms)
+            })
+            .collect();
+        self.audit_table.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(rows);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -119,6 +402,16 @@ impl LoggerView {
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         fill(&self.search, "", window, cx);
         self.logging = true;
+        self.all_history = false;
+        self.tools = [true; 11];
+        self.cleared_t = 0;
+        self.save_task = None;
+        self.audit = false;
+        self.audit_rows.clear();
+        self.audit_next = None;
+        self.audit_task = None;
+        self.error = None;
+        self.update_audit(cx);
         self.rhai_filter.update(cx, |r, cx| r.clear(window, cx));
         self.apply_filter(cx);
         self.push_rhai(window, cx);
@@ -135,40 +428,203 @@ impl Render for LoggerView {
         let count = pane.count(cx);
         let rhai = pane.rhai_status();
         let applied = self.rhai_filter.read(cx).applied();
-        widgets::island(cx)
-            .relative()
+        let t = cx.theme();
+        let view = cx.weak_entity();
+        let tools = self.tools;
+        let chosen = tools.iter().filter(|&&on| on).count();
+        let tools_menu = widgets::button(
+            "logger-tools",
+            if chosen == TOOLS.len() {
+                "All tools".to_owned()
+            } else {
+                format!("{chosen} tools")
+            },
+            cx,
+        )
+        .ghost()
+        .tooltip("The tools whose exchanges are listed")
+        .dropdown_menu(move |mut menu, _, _| {
+            for (i, tool) in TOOLS.iter().enumerate() {
+                let view = view.clone();
+                menu = menu.item(PopupMenuItem::new(*tool).checked(tools[i]).on_click(
+                    move |_, _, cx| {
+                        let _ = view.update(cx, |v, cx| {
+                            v.tools[i] = !v.tools[i];
+                            v.apply_filter(cx);
+                        });
+                    },
+                ));
+            }
+            menu
+        });
+        let export_view = cx.weak_entity();
+        let export = widgets::button("logger-export", "Export", cx)
+            .ghost()
+            .disabled(self.save_task.is_some() || count == 0)
+            .dropdown_menu(move |menu, _, _| {
+                let (a, b, c) = (
+                    export_view.clone(),
+                    export_view.clone(),
+                    export_view.clone(),
+                );
+                menu.item(
+                    PopupMenuItem::new("Export CSV…").on_click(move |_, window, cx| {
+                        let _ = a.update(cx, |v, cx| v.export(true, window, cx));
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("Export JSON…").on_click(move |_, window, cx| {
+                        let _ = b.update(cx, |v, cx| v.export(false, window, cx));
+                    }),
+                )
+                .item(PopupMenuItem::new("Export HAR…").on_click(move |_, _, cx| {
+                    let _ = c.update(cx, |_, cx| cx.emit(ToolEvent::ExportHar { host: None }));
+                }))
+            });
+        let toolbar = widgets::toolbar(cx)
             .child(
-                widgets::toolbar(cx)
-                    .child(
-                        Switch::new("logging")
-                            .label("Logging on")
-                            .checked(self.logging)
-                            .tooltip("Off freezes the list; new traffic is still recorded")
-                            .on_click(cx.listener(|view, on: &bool, window, cx| {
-                                view.logging = *on;
-                                view.pane.update(cx, |p, cx| p.set_frozen(!*on, window, cx));
-                                cx.notify();
-                            })),
+                Switch::new("logging")
+                    .label("Logging on")
+                    .checked(self.logging)
+                    .tooltip("Off freezes the list; new traffic is still recorded")
+                    .on_click(cx.listener(|view, on: &bool, window, cx| {
+                        view.logging = *on;
+                        view.pane.update(cx, |p, cx| p.set_frozen(!*on, window, cx));
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::toggle("logger-audit", self.audit, cx)
+                    .label("Audit log")
+                    .tooltip("Every call that changed or sent something, from any session")
+                    .on_click(cx.listener(|view, on: &bool, window, cx| {
+                        view.audit = *on;
+                        if *on {
+                            view.load_audit(false, window, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        let toolbar = if self.audit {
+            toolbar
+                .child(div().flex_1().min_w_0().child(
+                    widgets::input(&self.audit_fn, "Audit function filter", cx).cleanable(true),
+                ))
+                .child(
+                    Checkbox::new("logger-audit-errors")
+                        .label("Errors only")
+                        .checked(self.audit_errors)
+                        .on_click(cx.listener(|view, on: &bool, window, cx| {
+                            view.audit_errors = *on;
+                            view.load_audit(false, window, cx);
+                        })),
+                )
+                .child(
+                    widgets::button("logger-audit-refresh", "Refresh", cx)
+                        .ghost()
+                        .disabled(self.audit_task.is_some())
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.load_audit(false, window, cx)),
+                        ),
+                )
+                .child(widgets::label(
+                    format!("{} calls", self.audit_rows.len()),
+                    cx,
+                ))
+        } else {
+            toolbar
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(widgets::input(&self.search, "Search Logger", cx).cleanable(true)),
+                )
+                .child(
+                    Checkbox::new("logger-all")
+                        .label("All history")
+                        .checked(self.all_history)
+                        .tooltip("Search every recorded exchange in kaged, not only this session's")
+                        .on_click(cx.listener(|view, on: &bool, _, cx| {
+                            view.all_history = *on;
+                            view.apply_filter(cx);
+                        })),
+                )
+                .child(tools_menu)
+                .child(
+                    widgets::toggle("logger-rhai", applied.is_some(), cx)
+                        .label("Rhai")
+                        .tooltip("Edit the Rhai filter kaged runs over each exchange")
+                        .on_click(cx.listener(|view, _: &bool, window, cx| {
+                            view.rhai_filter.update(cx, |r, cx| r.open(window, cx))
+                        })),
+                )
+                .child(
+                    widgets::button(
+                        "logger-clear",
+                        if self.cleared_t > 0 {
+                            "Show all"
+                        } else {
+                            "Clear"
+                        },
+                        cx,
                     )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            widgets::input(&self.search, "Search Logger", cx).cleanable(true),
+                    .ghost()
+                    .tooltip(
+                        "Clear hides the rows listed now (view only); Show all brings them back",
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.cleared_t = if view.cleared_t > 0 {
+                            0
+                        } else {
+                            view.pane
+                                .read(cx)
+                                .visible_rows(cx)
+                                .iter()
+                                .map(|r| r.t)
+                                .max()
+                                .unwrap_or(0)
+                        };
+                        view.apply_filter(cx);
+                    })),
+                )
+                .child(export)
+                .child(widgets::label(count_label(count, rhai.as_ref()), cx))
+        };
+        let body = if self.audit {
+            v_flex()
+                .size_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(grid::table(&self.audit_table, cx).accessibility_label("Audit log")),
+                )
+                .when(self.audit_next.is_some(), |el| {
+                    el.child(
+                        h_flex().p_2().child(
+                            widgets::button("logger-audit-more", "Load more", cx)
+                                .ghost()
+                                .disabled(self.audit_task.is_some())
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.load_audit(true, window, cx)
+                                })),
                         ),
                     )
-                    .child(
-                        widgets::toggle("logger-rhai", applied.is_some(), cx)
-                            .label("Rhai")
-                            .tooltip("Edit the Rhai filter kaged runs over each exchange")
-                            .on_click(cx.listener(|view, _: &bool, window, cx| {
-                                view.rhai_filter.update(cx, |r, cx| r.open(window, cx))
-                            })),
-                    )
-                    .child(widgets::label(count_label(count, rhai.as_ref()), cx)),
-            )
+                })
+                .into_any_element()
+        } else {
+            self.pane.clone().into_any_element()
+        };
+        widgets::island(cx)
+            .relative()
+            .child(toolbar)
             .when_some(self.search_error.clone(), |el, e| {
-                el.child(widgets::banner(e, cx.theme().danger))
+                el.child(widgets::banner(e, t.danger))
             })
-            .when_some(applied, |el, source| {
+            .when_some(self.error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger))
+            })
+            .when_some(applied.filter(|_| !self.audit), |el, source| {
                 let editor = self.rhai_filter.clone();
                 el.children(rhai_notes(
                     &source,
@@ -177,7 +633,38 @@ impl Render for LoggerView {
                     cx,
                 ))
             })
-            .child(div().flex_1().min_h_0().child(self.pane.clone()))
+            .child(div().flex_1().min_h_0().child(body))
             .child(self.rhai_filter.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
+    use std::prelude::v1::test;
+
+    #[test]
+    fn tool_clause_and_exports() {
+        assert_eq!(origin_clause(&[true; 11]), "");
+        let mut only = [false; 11];
+        only[0] = true;
+        only[1] = true;
+        assert_eq!(origin_clause(&only), "(origin:proxy OR origin:repeater)");
+        assert_eq!(origin_clause(&[false; 11]), "origin:none");
+        let row = Row {
+            id: "x1".into(),
+            m: "GET".into(),
+            url: "http://a.test/?q=1,2".into(),
+            s: 200,
+            o: "proxy".into(),
+            ..Row::default()
+        };
+        let csv = rows_csv(std::slice::from_ref(&row));
+        assert!(csv.starts_with(CSV_HEADER), "{csv}");
+        assert!(csv.contains("\"http://a.test/?q=1,2\""), "{csv}");
+        let json: Value = serde_json::from_str(&rows_json(&[row])).unwrap();
+        assert_eq!(json[0]["status"], "200");
+        assert_eq!(json[0]["tool"], "proxy");
     }
 }

@@ -1842,6 +1842,13 @@ impl HistoryPane {
         self.table.read(cx).delegate().len()
     }
 
+    /// The rows shown, in display order.
+    pub(in crate::desktop) fn visible_rows(&self, cx: &App) -> Vec<Row> {
+        let d = self.table.read(cx).delegate();
+        let src = d.src(cx);
+        d.rows.iter().filter_map(|&n| src.get(n).cloned()).collect()
+    }
+
     fn recompute(&mut self, cx: &mut Context<Self>) {
         if !self.frozen && self.server.is_none() {
             self.refilter(cx);
