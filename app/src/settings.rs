@@ -220,7 +220,7 @@ impl Desktop {
         self.sync_fields(window, cx);
         self.load_config(window, cx);
         self.load_net(window, cx);
-        self.load_links();
+        self.load_links(cx);
         self.settings.project.recording = None;
     }
 
@@ -339,6 +339,10 @@ impl Desktop {
         self.close_drawer();
         self.previous = Some(self.root.clone());
         self.apply_preferences(cx);
+        // Tables read the view prefs global; shortcuts need their default bindings back.
+        cx.set_global(self.store.prefs.view.clone());
+        self.rebind(cx);
+        cx.refresh_windows();
         self.sync_fields(window, cx);
         // Open views show the defaults too: the default browser first, as Hold's default
         // sources follow it.
@@ -605,6 +609,7 @@ impl Desktop {
                         .child(title)
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.settings.page = page;
+                            app.settings.project.recording = None;
                             cx.notify();
                         })),
                 );

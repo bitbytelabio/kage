@@ -559,14 +559,19 @@ impl RecorderPanel {
             cx,
             move |mut api| async move {
                 let mut args = json!({"key": key, "browser_login": login});
-                if let Ok(current) = super::super::live::call::<Value>(
-                    &mut api,
-                    true,
-                    "persona.show",
-                    json!({"key": key, "reveal": true}),
-                )
-                .await
+                // `persona.show reveal` mutates (it reveals secrets), so it needs a read-write
+                // session; a failure must stop the save, or persona.set would drop the data.
+                if super::names(&mut api, "persona.ls", "key")
+                    .await?
+                    .contains(&key)
                 {
+                    let current: Value = super::super::live::call(
+                        &mut api,
+                        false,
+                        "persona.show",
+                        json!({"key": key, "reveal": true}),
+                    )
+                    .await?;
                     args["headers"] = current["headers"].clone();
                     args["cookies"] = current["jar"].clone();
                     args["refresh_on"] = current["refresh_on"].clone();
@@ -622,10 +627,12 @@ impl RecorderPanel {
                     .gap_4()
                     .child(group(
                         "Profile",
-                        h_flex().child(widgets::choice_list(
+                        h_flex().child(widgets::choice_list_opts(
                             "record-profile",
                             profiles,
                             self.profile_ix,
+                            recording,
+                            None,
                             cx,
                             |view: &mut Self, i, window, cx| {
                                 view.profile_ix = i;
@@ -639,15 +646,17 @@ impl RecorderPanel {
                         "Login URL",
                         div()
                             .w(px(360.))
-                            .child(widgets::input(&self.url, "Login URL", cx)),
+                            .child(widgets::input(&self.url, "Login URL", cx).disabled(recording)),
                         cx,
                     ))
                     .child(group(
                         "Account",
-                        h_flex().child(widgets::choice_list(
+                        h_flex().child(widgets::choice_list_opts(
                             "record-account",
                             accounts,
                             self.account_ix,
+                            recording,
+                            None,
                             cx,
                             |view: &mut Self, i, _, cx| {
                                 view.account_ix = i;

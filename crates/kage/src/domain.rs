@@ -187,7 +187,7 @@ fn is_set_spec(text: &str) -> bool {
     text.split_once(':').is_some_and(|(k, _)| {
         matches!(
             k,
-            "num" | "date" | "null" | "chars" | "list" | "file" | "url" | "xss"
+            "num" | "date" | "null" | "chars" | "list" | "file" | "url" | "xss" | "wordlist"
         )
     })
 }
@@ -869,6 +869,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(v["sets"], serde_json::json!(["list:a,b"]));
+        let (_, v) = resolve(&w("job start intruder --sets wordlist:common"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["sets"], serde_json::json!(["wordlist:common"]));
 
         let (_, v) = resolve(&w("import spec f --vars a=1,b=2"))
             .unwrap()

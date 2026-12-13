@@ -529,8 +529,25 @@ pub(super) fn choice_list<V: 'static>(
     cx: &Context<V>,
     on: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
+    choice_list_opts(id, options, selected, false, None, cx, on)
+}
+
+/// Called with the owning view when a [`choice_list_opts`] menu opens.
+pub(super) type OnOpen<V> = Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
+
+/// [`choice_list`] that can be `disabled` and runs `on_open` each time its menu opens.
+pub(super) fn choice_list_opts<V: 'static>(
+    id: &'static str,
+    options: Vec<SharedString>,
+    selected: usize,
+    disabled: bool,
+    on_open: Option<OnOpen<V>>,
+    cx: &Context<V>,
+    on: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
+) -> impl IntoElement {
     let on = Rc::new(on);
     let view = cx.weak_entity();
+    let opened = view.clone();
     let current = options.get(selected).cloned().unwrap_or_default();
     button(id, current, cx)
         .ghost()
@@ -538,6 +555,7 @@ pub(super) fn choice_list<V: 'static>(
         .border_1()
         .border_color(cx.theme().input)
         .child(Icon::new(IconName::ChevronDown).xsmall())
+        .disabled(disabled)
         .dropdown_menu(move |mut menu, _, _| {
             if options.len() > 16 {
                 menu = menu.scrollable(true).max_h(px(360.));
@@ -554,6 +572,11 @@ pub(super) fn choice_list<V: 'static>(
                 );
             }
             menu
+        })
+        .on_open_change(move |open, window, cx| {
+            if *open && let Some(f) = &on_open {
+                let _ = opened.update(cx, |v, cx| f(v, window, cx));
+            }
         })
 }
 

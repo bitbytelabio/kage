@@ -734,7 +734,6 @@ impl Desktop {
             detached: Vec::new(),
         };
         app.root.focus(window, cx);
-        app.connection.events.set_open(true);
         match project {
             Some((_, Ok(data))) => app.open_disk(data, window, cx),
             invalid => {
@@ -1131,6 +1130,22 @@ impl Desktop {
         self.health_force = None;
         self.intercept = (false, 0);
         self.oast_unseen = 0;
+        self.live_cfg = None;
+        self.cfg_task = None;
+        self.scope_verdict = None;
+        self.scope_audit.clear();
+        self.scope_audit_task = None;
+        self.issue_marked.clear();
+        self.issue_state = None;
+        self.triage_task = None;
+        fill(&self.scope_test, "", window, cx);
+        fill(&self.triage_note, "", window, cx);
+        self.settings.net.clear();
+        self.global_search.update(cx, |v, cx| v.clear(window, cx));
+        self.scan_launch.update(cx, |v, cx| v.clear(window, cx));
+        self.new_issue.update(cx, |v, cx| v.clear(window, cx));
+        self.report.update(cx, |v, cx| v.clear(window, cx));
+        self.pack_export.update(cx, |v, cx| v.clear(window, cx));
     }
 
     /// (Re)starts the live feed once the daemon answers, and whenever it stopped or the

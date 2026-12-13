@@ -98,7 +98,8 @@ struct ListenerArgs {
     #[cfg(target_os = "linux")]
     #[arg(long, value_name = "ADDR")]
     transparent_udp: Option<String>,
-    /// Send HTTP/1 and HTTP/2 clients' requests upstream over HTTP/3.
+    /// Send HTTP/1 and HTTP/2 clients' requests upstream over HTTP/3: `off` (default),
+    /// `alt-svc` (once the origin advertises h3), `force` (h3 first, fall back to TCP).
     #[arg(long, value_enum, default_value_t = UpstreamH3Opt::Off)]
     upstream_h3: UpstreamH3Opt,
     /// Reverse QUIC listener: `LISTEN=URL`.

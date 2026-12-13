@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    field,
+    field, fill,
     live::Issue,
     preferences::Tool,
     shared::{self, Debounce, Handoff, ToolEvent},
@@ -174,6 +174,23 @@ impl GlobalSearch {
             note_task: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Forgets the previous project's query and results.
+    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        fill(&self.query, "", window, cx);
+        self.issues.clear();
+        self.searched.clear();
+        self.exchanges.clear();
+        self.next = None;
+        self.items.clear();
+        self.notes.clear();
+        self.error = None;
+        self.debounce.cancel();
+        self.exchange_task = None;
+        self.item_task = None;
+        self.note_task = None;
+        cx.notify();
     }
 
     /// Opens with the current issue list, the query focused.

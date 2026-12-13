@@ -400,6 +400,11 @@ impl ViewOpts {
     }
 }
 
+/// At most the first [`VIEW_MAX`] bytes of `body`, cut on a char boundary: Render's input.
+fn view_prefix(body: &str) -> &str {
+    &body[..body.floor_char_boundary(VIEW_MAX)]
+}
+
 /// `text`, cut to the view's limit with a note naming `total` when longer, and whether it
 /// was cut.
 fn capped(text: &str, total: usize, opts: ViewOpts) -> (String, bool) {
@@ -435,7 +440,7 @@ fn view_text(msg: &Message, mode: Mode, opts: ViewOpts) -> (String, bool) {
     let total = msg.body_total.max(msg.body.len() as u64);
     let (body, cut) = match mode {
         Mode::Hex => return (hex_text(&msg.head, msg.body.as_bytes(), total, opts), false),
-        Mode::Render => return (pretty::html_text(&msg.body), false),
+        Mode::Render => return (pretty::html_text(view_prefix(&msg.body)), false),
         Mode::Raw | Mode::Pretty if msg.binary => (binary_note(msg), false),
         Mode::Raw => capped(&msg.body, total as usize, opts),
         Mode::Pretty => match pretty::pretty_body(content_type_of(&msg.headers), &msg.body) {
@@ -812,7 +817,9 @@ impl MessageView {
                 match result {
                     Ok(msg) => {
                         view.msg = Some(Arc::new(msg));
-                        view.render_text(window, cx);
+                        if !view.leave_render(window, cx) {
+                            view.render_text(window, cx);
+                        }
                         view.refresh_facts(window, cx);
                     }
                     Err(e) => view.status = Some(e),
@@ -901,12 +908,21 @@ impl MessageView {
             Some(msg) => content_type_of(&msg.headers).to_ascii_lowercase(),
             None if self.editable && !self.frame => {
                 let text = self.text(cx);
-                let head = &text[..text.find("\n\n").unwrap_or(text.len())];
-                content_type_of(&httpx::parse(head).headers).to_ascii_lowercase()
+                content_type_of(&httpx::parse(httpx::split(&text).0).headers).to_ascii_lowercase()
             }
             None => String::new(),
         };
         ct.contains("text/html") || ct.contains("application/xhtml")
+    }
+
+    /// Switches Render to Pretty once the message is no longer an HTML page; whether it did
+    /// (the new mode is rendered then).
+    fn leave_render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.mode != Mode::Render || self.modes(cx).contains(&Mode::Render) {
+            return false;
+        }
+        self.set_mode(Mode::Pretty, window, cx);
+        true
     }
 
     /// The modes the header offers: Render only for an HTML page.
@@ -1064,7 +1080,7 @@ impl MessageView {
 
     /// An edit in an editable view: previews and facts follow.
     fn text_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode != Mode::Raw {
+        if self.mode != Mode::Raw && !self.leave_render(window, cx) {
             self.render_text(window, cx);
         }
         if self.inspector_open {
@@ -1231,7 +1247,7 @@ impl MessageView {
         let binary_frame = self.frame && self.frame_binary;
         let job = cx.global::<Shared>().runtime.spawn_blocking(move || {
             if render {
-                pretty::html_text(&httpx::parse(&text).body)
+                pretty::html_text(view_prefix(httpx::split(&text).1))
             } else if hex && binary_frame {
                 // A binary frame is typed as base64: its decoded bytes.
                 match STANDARD.decode(text.trim()) {
@@ -1647,7 +1663,7 @@ impl MessageView {
             self.set_status(Some("Set a target first".into()), cx);
             return;
         };
-        let text = httpx::snippet(&self.text(cx), &url, kind);
+        let text = httpx::snippet(&self.text(cx), &url, kind, self.update_length());
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.set_status(Some(done), cx);
     }

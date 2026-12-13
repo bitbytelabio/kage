@@ -73,10 +73,16 @@ kage ls
 kage ls --host example.com --method GET --status 2xx --limit 20
 kage show 1796880000-0000002a --part resp --grep token
 kage send 1796880000-0000002a --set-header 'X-Test: 1' --diff 1796880000-0000002a
+kage history rm --ids 1796880000-0000002a,1796880000-0000002b
+# 2-50 requests as one group: sequence, parallel or single_packet (race conditions).
+kage http send_group '[{"from":"1796880000-0000002a"},{"from":"1796880000-0000002b"}]' --mode single_packet
+kage http profiles                  # browser TLS/HTTP fingerprints: send with --fingerprint profile:<id>
 
 # Export or import HAR 1.2 (every history filter applies to the export).
 kage export har example.har --host example.com --status 2xx
 kage import har traffic.har
+kage import burp items.xml          # Burp "Save items" XML
+kage import mitm flows.dump         # mitmproxy flow dump
 kage export snippet 1796880000-0000002a --format python
 
 # API descriptions become request-only exchanges, ready for repeater, intruder and scans.
@@ -93,6 +99,11 @@ kage proxy --reverse 127.0.0.1:9443=https://api.example.com
 
 # DNS mode: a forwarding resolver recording each query as an exchange (QUERY dns://name/?type=A).
 kage proxy --dns 127.0.0.1:5353
+
+# Or add, list and remove listeners on the running kaged (saved in kage.toml unless --persist false).
+kage listen add reverse 127.0.0.1:9443 --target https://api.example.com
+kage listen ls
+kage listen rm ID
 
 # Network settings, kept in kage-data/kage.toml and applied live.
 kage net cert add '*.mtls.example.com' client.pem --key client.key
@@ -113,7 +124,9 @@ kage job start crawl --url https://app.example.com/ --max-pages 500
 kage job start scan --host app.example.com --builtin sqli,xss,ssrf
 kage job start intruder --from ID --markers '["alice","hunter2"]' --attack cluster_bomb \
   --sets '[["alice","admin"], "file:pw.txt"]' --process '["encode:url"]' --extract '["token=(\\w+)"]'
+kage intruder wordlists             # bundled lists, used as --sets '["wordlist:NAME"]'
 kage issue report --format sarif --out kage.sarif
+kage issue report --format pdf --out report.pdf [--browser PROFILE]   # html printed by a headless profile
 ```
 
 ## Agent CLI
@@ -128,6 +141,11 @@ kage watch --lines                      # KAGE-EVENT lines: held, tap, oast, mai
 kage scope enforce true                 # refuse sends outside the scope and to private addresses
 kage --idempotency-key retry-7 send ID   # a retried call returns the first result
 kage audit ls --fn http.                # who sent or changed what
+kage job start authz_live --personas alice,bob   # replay new traffic as each persona until `kage job cancel N`
+kage oast get HIT_ID                    # one out-of-band hit: whole request and response
+kage pack backup                        # <project>/backups/kage-<unix>.kpack (backup.keep, backup.interval_min)
+kage environment set staging base https://stg.example.com && kage environment use staging   # {{env:base}} in sends
+kage file put users.txt @users.txt      # hosted files; kage snippet save NAME @f.rhai (desktop Scripts tab)
 ```
 
 Every verb is a registry function (`kage call FUNC '{json}'`, `kage <group> --help`). Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon unavailable or refused, 5 still running, 6 script error, 7 budget, 8 cancelled, 9 vault sealed. `kage mcp` serves the same API as an MCP server over stdio: typed tools per function (`--tools core|all|NS,…`), `kage://` resources, watch events as notifications and approval prompts before sends (`--approve`); `kaged --control-tcp 127.0.0.1:P` serves it as gRPC and gRPC-Web with a bearer token, for a browser UI or `kage --remote 127.0.0.1:P --token-file <data>/_kaged/control.token` (from another host through `ssh -L P:127.0.0.1:P host`). Projects share data through `kage pack` files and read-only links (`kage link add`, `kage --project NAME`).

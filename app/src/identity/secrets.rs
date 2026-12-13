@@ -210,6 +210,7 @@ impl SecretsPanel {
         self.secrets.clear();
         self.audit.clear();
         self.selected = None;
+        self.revealed = None;
         self.account.clear();
         self.form = false;
         self.list_task = None;

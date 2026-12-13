@@ -383,7 +383,12 @@ impl SequencerView {
     /// Tokens (.txt): every token the capture job collected (else the pasted sample), one per
     /// line.
     fn save_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(job) = self.job else {
+        if self.tab == 2 {
+            self.error = Some("From history analysis has no token list to export.".into());
+            cx.notify();
+            return;
+        }
+        let Some(job) = self.job.filter(|_| self.tab == 0) else {
             let text = self.tokens.read(cx).value().to_string();
             self.save_task = Some(shared::save_as(
                 window,
@@ -526,11 +531,13 @@ impl SequencerView {
     /// `seq.analyze` with `args` and every position (`full`).
     fn analyze(&mut self, mut args: Value, window: &mut Window, cx: &mut Context<Self>) {
         args["full"] = json!(true);
+        // Without a job or pasted tokens, seq.analyze reads recorded traffic: a read-write call.
+        let rw = args.get("job").is_none() && args.get("tokens").is_none();
         self.error = None;
         self.task = Some(shared::request(
             window,
             cx,
-            false,
+            rw,
             "seq.analyze",
             args,
             |view: &mut Self, result: Result<Value, String>, _, _| {

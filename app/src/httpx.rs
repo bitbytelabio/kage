@@ -12,18 +12,19 @@ pub(super) struct Parsed {
     pub body: String,
 }
 
-/// The head and the body of `text`, split at the first blank line (`\n\n` or `\r\n\r\n`).
-fn split(text: &str) -> (&str, &str) {
-    let lf = text.find("\n\n").map(|i| (i, 2));
-    let crlf = text.find("\r\n\r\n").map(|i| (i, 4));
-    match (lf, crlf) {
-        (Some(a), Some(b)) => {
-            let (i, n) = if a.0 < b.0 { a } else { b };
-            (&text[..i], &text[i + n..])
+/// The head and the body of `text`, split at the first blank line after the start line,
+/// whatever its line ends (`\n\n`, `\r\n\r\n`, `\n\r\n`, `\r\n\n`).
+pub(super) fn split(text: &str) -> (&str, &str) {
+    let mut at = 0;
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        if i > 0 && line.trim_end_matches(['\r', '\n']).is_empty() {
+            let head = text[..at].strip_suffix('\n').unwrap_or(&text[..at]);
+            let head = head.strip_suffix('\r').unwrap_or(head);
+            return (head, &text[at + line.len()..]);
         }
-        (Some((i, n)), None) | (None, Some((i, n))) => (&text[..i], &text[i + n..]),
-        (None, None) => (text, ""),
+        at += line.len();
     }
+    (text, "")
 }
 
 fn head_lines(head: &str) -> impl Iterator<Item = &str> {
@@ -231,9 +232,10 @@ fn shell_quote(s: &str) -> String {
 
 /// The editable request `text`, sent to `url`, as a cURL command, a Python script or the
 /// raw wire form.
-pub(super) fn snippet(text: &str, url: &str, kind: Snippet) -> String {
+/// Raw keeps the typed `Content-Length` unless `update_length`.
+pub(super) fn snippet(text: &str, url: &str, kind: Snippet, update_length: bool) -> String {
     if kind == Snippet::Raw {
-        return to_wire_with(text, true);
+        return to_wire_with(text, update_length);
     }
     let parsed = parse(text);
     let method = parsed.start.split_whitespace().next().unwrap_or("GET");
@@ -249,7 +251,13 @@ pub(super) fn snippet(text: &str, url: &str, kind: Snippet) -> String {
         Snippet::Curl => {
             let mut out = format!("curl -i -s -k -X {}", shell_quote(method));
             for (k, v) in headers {
-                out.push_str(&format!(" -H {}", shell_quote(&format!("{k}: {v}"))));
+                // `Name;` sends an empty header; `Name:` would remove it.
+                let h = if v.is_empty() {
+                    format!("{k};")
+                } else {
+                    format!("{k}: {v}")
+                };
+                out.push_str(&format!(" -H {}", shell_quote(&h)));
             }
             if !parsed.body.is_empty() {
                 out.push_str(&format!(" --data-binary {}", shell_quote(&parsed.body)));
@@ -259,9 +267,30 @@ pub(super) fn snippet(text: &str, url: &str, kind: Snippet) -> String {
             out
         }
         _ => {
-            let mut out = String::from("import requests\n\nheaders = {\n");
+            // A dict holds one value per name: repeated headers are joined (cookies with `; `).
+            let mut merged: Vec<(&str, String)> = Vec::new();
             for (k, v) in headers {
-                out.push_str(&format!("    {}: {},\n", json(k), json(v)));
+                match merged.iter_mut().find(|(m, _)| m.eq_ignore_ascii_case(k)) {
+                    Some((m, all)) => {
+                        all.push_str(if m.eq_ignore_ascii_case("cookie") {
+                            "; "
+                        } else {
+                            ", "
+                        });
+                        all.push_str(v);
+                    }
+                    None => merged.push((k, v.clone())),
+                }
+            }
+            let mut out = String::from("import requests\n\nheaders = {\n");
+            for (k, v) in merged {
+                // requests encodes str values as Latin-1: bytes carry anything wider.
+                let value = if v.chars().any(|c| u32::from(c) > 0xff) {
+                    format!("{}.encode()", json(&v))
+                } else {
+                    json(&v)
+                };
+                out.push_str(&format!("    {}: {value},\n", json(k)));
             }
             out.push_str("}\n");
             let data = if parsed.body.is_empty() {
@@ -734,29 +763,30 @@ pub(super) fn remove_header(text: &str, index: usize) -> String {
     l.join(&lines, l.body)
 }
 
-/// The request's cookies with `edit` applied, in one `Cookie` header (dropped when empty).
+/// The request's cookies (of every `Cookie` header, in order) with `edit` applied, in one
+/// `Cookie` header at the first one's place (dropped when empty).
 fn edit_cookies(text: &str, edit: impl FnOnce(&mut Vec<(String, String)>)) -> String {
     let l = lines_of(text);
     let mut lines = l.owned();
-    let at = lines
+    let all: Vec<usize> = (1..lines.len())
+        .filter(|&i| is_header(&lines[i].0, "cookie"))
+        .collect();
+    let mut cookies: Vec<(String, String)> = all
         .iter()
-        .skip(1)
-        .position(|(line, _)| is_header(line, "cookie"))
-        .map(|i| i + 1);
-    let mut cookies: Vec<(String, String)> = at
-        .and_then(|i| lines[i].0.split_once(':').map(|(_, v)| v.to_owned()))
-        .map(|v| {
-            v.split(';')
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .map(|c| {
-                    let (k, v) = c.split_once('=').unwrap_or((c, ""));
-                    (k.to_owned(), v.to_owned())
-                })
-                .collect()
+        .filter_map(|&i| lines[i].0.split_once(':').map(|(_, v)| v))
+        .flat_map(|v| v.split(';'))
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| {
+            let (k, v) = c.split_once('=').unwrap_or((c, ""));
+            (k.to_owned(), v.to_owned())
         })
-        .unwrap_or_default();
+        .collect();
     edit(&mut cookies);
+    for &i in all.iter().skip(1).rev() {
+        lines.remove(i);
+    }
+    let at = all.first().copied();
     let value = cookies
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
@@ -981,11 +1011,11 @@ mod tests {
     fn snippets() {
         let text = "POST /p?q=1 HTTP/1.1\nHost: a.test\nX-A: it's\nContent-Length: 3\n\na\r\nb";
         assert_eq!(
-            snippet(text, "https://a.test/p?q=1", Snippet::Curl),
+            snippet(text, "https://a.test/p?q=1", Snippet::Curl, true),
             "curl -i -s -k -X 'POST' -H $'X-A: it\\'s' --data-binary $'a\\r\\nb' \
              'https://a.test/p?q=1'"
         );
-        let python = snippet(text, "https://a.test/p?q=1", Snippet::Python);
+        let python = snippet(text, "https://a.test/p?q=1", Snippet::Python, true);
         assert!(
             python.contains("headers = {\n    \"X-A\": \"it's\",\n}\n"),
             "{python}"
@@ -1005,23 +1035,75 @@ mod tests {
             snippet(
                 "GET / HTTP/1.1\nHost: a.test",
                 "http://a.test/",
-                Snippet::Raw
+                Snippet::Raw,
+                true
             ),
             "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n"
         );
         assert_eq!(
-            snippet("GET / HTTP/1.1", "http://a.test/", Snippet::Curl),
+            snippet("GET / HTTP/1.1", "http://a.test/", Snippet::Curl, true),
             "curl -i -s -k -X 'GET' 'http://a.test/'"
         );
         assert_eq!(
             snippet(
                 "GET / HTTP/1.1\nHost: vhost.test",
                 "http://10.0.0.1/",
-                Snippet::Curl
+                Snippet::Curl,
+                true
             ),
             "curl -i -s -k -X 'GET' -H 'Host: vhost.test' 'http://10.0.0.1/'",
             "a virtual host differing from the URL is kept"
         );
+    }
+
+    #[test]
+    fn mixed_blank_lines_split_head_and_body() {
+        for text in [
+            "GET / HTTP/1.1\nHost: a\n\r\nbody",
+            "GET / HTTP/1.1\r\nHost: a\r\n\nbody",
+        ] {
+            let p = parse(text);
+            assert_eq!(
+                p.headers,
+                vec![("Host".to_owned(), "a".to_owned())],
+                "{text:?}"
+            );
+            assert_eq!(p.body, "body", "{text:?}");
+        }
+    }
+
+    #[test]
+    fn snippet_options() {
+        let text = "POST / HTTP/1.1\nContent-Length: 99\n\nabc";
+        assert!(
+            snippet(text, "http://a.test/", Snippet::Raw, false).contains("Content-Length: 99\r\n")
+        );
+        assert!(
+            snippet(text, "http://a.test/", Snippet::Raw, true).contains("Content-Length: 3\r\n")
+        );
+        let curl = snippet(
+            "GET / HTTP/1.1\nX-Empty:",
+            "http://a.test/",
+            Snippet::Curl,
+            true,
+        );
+        assert!(curl.contains(" -H 'X-Empty;' "), "{curl}");
+        let python = snippet(
+            "GET / HTTP/1.1\nCookie: a=1\nX-Name: Nguyễn\nX-Latin: café\ncookie: b=2",
+            "http://a.test/",
+            Snippet::Python,
+            true,
+        );
+        assert!(
+            python.contains("    \"Cookie\": \"a=1; b=2\",\n"),
+            "{python}"
+        );
+        assert_eq!(python.matches("ookie\"").count(), 1, "{python}");
+        assert!(
+            python.contains("    \"X-Name\": \"Nguyễn\".encode(),\n"),
+            "{python}"
+        );
+        assert!(python.contains("    \"X-Latin\": \"café\",\n"), "{python}");
     }
 
     #[test]
@@ -1104,6 +1186,14 @@ mod edit_tests {
         assert!(set_cookie(CRLF, "b", "9").contains("Cookie: a=1; b=9\r\n"));
         assert!(set_cookie(CRLF, "c", "3").contains("Cookie: a=1; b=2; c=3\r\n"));
         assert!(rename_cookie(CRLF, "a", "z", "0").contains("Cookie: z=0; b=2\r\n"));
+        assert_eq!(
+            set_cookie(
+                "GET / HTTP/1.1\nCookie: a=1\nX: y\nCookie: b=2\n\n",
+                "b",
+                "9"
+            ),
+            "GET / HTTP/1.1\nCookie: a=1; b=9\nX: y\n\n"
+        );
         let none = remove_cookie(&remove_cookie(CRLF, "a"), "b");
         assert!(
             !none.contains("Cookie"),

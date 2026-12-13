@@ -245,10 +245,12 @@ impl CollaboratorView {
         self.last_id = 0;
         self.task = None;
         self.poll_task = None;
+        self.get_task = None;
         self.debounce.cancel();
         self.error = None;
         self.detail.update(cx, |d, cx| d.set_value("", window, cx));
         self.update_table(cx);
+        self.update_probes(cx);
     }
 
     pub(super) fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {

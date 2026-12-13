@@ -728,6 +728,8 @@ pub(super) struct IntruderView {
     wordlists_task: Option<Task<()>>,
     /// Resource pools (`pool.ls`) the Pool choice offers.
     pools: Vec<String>,
+    /// `pool.ls` when the Pool choice opens.
+    pools_task: Option<Task<()>>,
     /// Browser profiles the Fingerprint choice offers (`http.profiles`).
     profiles: Vec<shared::Profile>,
     profiles_task: Option<Task<()>>,
@@ -756,6 +758,7 @@ impl IntruderView {
             wordlists: Vec::new(),
             wordlists_task: None,
             pools: Vec::new(),
+            pools_task: None,
             profiles: Vec::new(),
             profiles_task: None,
             _subscriptions: Vec::new(),
@@ -792,7 +795,7 @@ impl IntruderView {
                             ))
                         })
                         .collect();
-                    view.pools = pools;
+                    view.set_pools(pools);
                 }
                 cx.notify();
             },
@@ -817,6 +820,44 @@ impl IntruderView {
         ));
     }
 
+    /// The pool an attack's Pool choice `ix` names (0 = default: none).
+    fn pool_name(&self, ix: usize) -> Option<&String> {
+        ix.checked_sub(1)
+            .and_then(|i| self.pools.iter().filter(|p| *p != "default").nth(i))
+    }
+
+    /// Replaces the pool list; each attack keeps the pool it named (default when it is gone).
+    fn set_pools(&mut self, pools: Vec<String>) {
+        let named: Vec<Option<String>> = self
+            .attacks
+            .iter()
+            .map(|a| self.pool_name(a.pool).cloned())
+            .collect();
+        self.pools = pools;
+        let choices: Vec<&String> = self.pools.iter().filter(|p| *p != "default").collect();
+        for (a, name) in self.attacks.iter_mut().zip(named) {
+            a.pool = name
+                .and_then(|n| choices.iter().position(|p| **p == n))
+                .map_or(0, |i| i + 1);
+        }
+    }
+
+    /// Reloads the pools (the Pool choice opened).
+    fn reload_pools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pools_task = Some(shared::spawn(
+            window,
+            cx,
+            |mut api| async move { super::identity::names(&mut api, "pool.ls", "name").await },
+            |view: &mut Self, result: Result<Vec<String>, String>, _, cx| {
+                view.pools_task = None;
+                if let Ok(pools) = result {
+                    view.set_pools(pools);
+                    cx.notify();
+                }
+            },
+        ));
+    }
+
     fn attack_mut(&mut self, key: usize) -> Option<&mut Attack> {
         self.attacks.iter_mut().find(|a| a.key == key)
     }
@@ -828,6 +869,7 @@ impl IntruderView {
         self.renaming = None;
         self.hosted.clear();
         self.hosted_task = None;
+        self.pools_task = None;
         self.file_task = None;
         self.debounce.cancel();
         self.job_check = None;
@@ -1347,11 +1389,7 @@ impl IntruderView {
                 .ok_or("RPS must be a number above 0.")?;
             args["rps"] = json!(n);
         }
-        if let Some(pool) = a
-            .pool
-            .checked_sub(1)
-            .and_then(|i| self.pools.iter().filter(|p| *p != "default").nth(i))
-        {
+        if let Some(pool) = self.pool_name(a.pool) {
             args["pool"] = json!(pool);
         }
         Ok(())
@@ -1986,6 +2024,10 @@ impl IntruderView {
         .map(|f| f.read(cx).value().to_string())
         .collect();
         let base_input = a.base_input.read(cx).value().to_string();
+        let handshake = a.handshake.read(cx).value().to_string();
+        let prelude = a.prelude.read(cx).value().to_string();
+        let idle = a.idle.read(cx).value().to_string();
+        let update_length = a.editor.read(cx).update_length();
         let (pool, fingerprint) = (a.pool, a.fingerprint.clone());
         let (mode, attack, persona, url_encode, redirects, ws_from) = (
             a.mode,
@@ -2027,7 +2069,15 @@ impl IntruderView {
             b.extract.clone(),
         );
         let (hops_f, retries_f) = (b.max_hops.clone(), b.retries.clone());
-        editor.update(cx, |e, cx| e.set_text(&text, window, cx));
+        let (handshake_e, prelude_e, idle_f) =
+            (b.handshake.clone(), b.prelude.clone(), b.idle.clone());
+        editor.update(cx, |e, cx| {
+            e.set_update_length(update_length);
+            e.set_text(&text, window, cx)
+        });
+        handshake_e.update(cx, |e, cx| e.set_value(handshake, window, cx));
+        prelude_e.update(cx, |e, cx| e.set_value(prelude, window, cx));
+        fill(&idle_f, idle, window, cx);
         script_e.update(cx, |e, cx| e.set_value(script, window, cx));
         payloads_e.update(cx, |e, cx| e.set_value(script_payloads, window, cx));
         grep_e.update(cx, |e, cx| e.set_value(grep, window, cx));
@@ -2074,6 +2124,8 @@ impl IntruderView {
         let multi = Self::multi(a.attack);
         let set_count = if multi { text_positions.max(1) } else { 1 };
         let position = a.position.min(set_count - 1).min(POSITIONS.len() - 1);
+        // Callbacks resolve the attack by key: the active tab may change before they run.
+        let key = a.key;
         let set = a.sets.get(position);
         let kind = set.map_or(0, |s| s.kind);
         let set_body = match (set, kind) {
@@ -2109,7 +2161,7 @@ impl IntruderView {
                                         .read_from_clipboard()
                                         .and_then(|c| c.text())
                                         .unwrap_or_default();
-                                    view.with_list(position, window, cx, |old| {
+                                    view.with_list(key, position, window, cx, |old| {
                                         format!("{}{text}", with_newline(old))
                                     });
                                 }),
@@ -2123,12 +2175,12 @@ impl IntruderView {
                                             Ok(bytes) => {
                                                 let text =
                                                     String::from_utf8_lossy(&bytes).into_owned();
-                                                view.with_list(position, window, cx, |old| {
+                                                view.with_list(key, position, window, cx, |old| {
                                                     format!("{}{text}", with_newline(old))
                                                 });
                                             }
                                             Err(e) => {
-                                                if let Some(a) = view.attacks.get_mut(view.active) {
+                                                if let Some(a) = view.attack_mut(key) {
                                                     a.error = Some(e);
                                                 }
                                             }
@@ -2140,14 +2192,14 @@ impl IntruderView {
                                 widgets::button("payload-clear", "Clear", cx)
                                     .ghost()
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.with_list(position, window, cx, |_| String::new())
+                                        view.with_list(key, position, window, cx, |_| String::new())
                                     })),
                             )
                             .child(
                                 widgets::button("payload-dedup", "Deduplicate", cx)
                                     .ghost()
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.with_list(position, window, cx, |old| {
+                                        view.with_list(key, position, window, cx, |old| {
                                             let mut seen = std::collections::HashSet::new();
                                             list_items(old)
                                                 .into_iter()
@@ -2294,13 +2346,13 @@ impl IntruderView {
                                             match result {
                                                 Ok(v) => {
                                                     let path = v["path"].as_str().unwrap_or_default().to_owned();
-                                                    if let Some(s) = view.attacks.get(view.active).and_then(|a| a.sets.get(position)) {
+                                                    if let Some(s) = view.attacks.iter().find(|a| a.key == key).and_then(|a| a.sets.get(position)) {
                                                         fill(&s.path, path, window, cx);
                                                     }
                                                     view.load_hosted(window, cx);
                                                 }
                                                 Err(e) => {
-                                                    if let Some(a) = view.attacks.get_mut(view.active) {
+                                                    if let Some(a) = view.attack_mut(key) {
                                                         a.error = Some(e);
                                                     }
                                                 }
@@ -3033,10 +3085,14 @@ impl IntruderView {
                             cx,
                         )))
                         .child(widgets::label("Pool", cx))
-                        .child(widgets::choice_list(
+                        .child(widgets::choice_list_opts(
                             "intruder-pool",
                             pools,
                             a.pool,
+                            false,
+                            Some(Rc::new(|view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                                view.reload_pools(window, cx)
+                            })),
                             cx,
                             |view: &mut Self, i, _, cx| {
                                 if let Some(a) = view.attacks.get_mut(view.active) {
@@ -3049,18 +3105,18 @@ impl IntruderView {
             })
     }
 
-    /// Replaces the payload list of set `position` of the active attack.
+    /// Replaces the payload list of set `position` of attack `key`.
     fn with_list(
         &mut self,
+        key: usize,
         position: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
         f: impl FnOnce(&str) -> String,
     ) {
-        let ix = self.active;
-        if ix >= self.attacks.len() {
+        let Some(ix) = self.attacks.iter().position(|a| a.key == key) else {
             return;
-        }
+        };
         self.ensure_sets(ix, position + 1, window, cx);
         let list = self.attacks[ix].sets[position].list.clone();
         let old = list.read(cx).value().to_string();
@@ -3147,10 +3203,10 @@ impl IntruderView {
     }
 
     fn validate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ix = self.active;
-        let Some(a) = self.attacks.get_mut(ix) else {
+        let Some(a) = self.attacks.get_mut(self.active) else {
             return;
         };
+        let key = a.key;
         let src = a.script.read(cx).value().to_string();
         a.check_task = Some(shared::request(
             window,
@@ -3159,7 +3215,7 @@ impl IntruderView {
             "intruder.check",
             json!({"script": src}),
             move |view: &mut Self, result: Result<Value, String>, _, _| {
-                if let Some(a) = view.attacks.get_mut(ix) {
+                if let Some(a) = view.attack_mut(key) {
                     a.check_task = None;
                     a.checked = Some((src, result.map(|_| ())));
                 }

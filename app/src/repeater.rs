@@ -1837,11 +1837,15 @@ impl RepeaterView {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        // Dropping the group request aborts it.
+        let group = self.group_task.take().is_some();
         if let Some(tab) = self.active_http() {
-            tab.sending = None;
-            tab.summary = Some("Cancelled".into());
-            cx.notify();
+            let single = tab.sending.take().is_some();
+            if single || group {
+                tab.summary = Some("Cancelled".into());
+            }
         }
+        cx.notify();
     }
 
     /// Counts the request values of send `id` in its response, off the UI thread.
@@ -2461,7 +2465,7 @@ impl Render for RepeaterView {
                     .child(
                         widgets::button("repeater-cancel", "Cancel", cx)
                             .ghost()
-                            .disabled(!sending)
+                            .disabled(!sending && self.group_task.is_none())
                             .on_click(cx.listener(|view, _, _, cx| view.cancel(cx))),
                     )
                     .when(!self.tabs[self.active].group.is_empty(), |el| {

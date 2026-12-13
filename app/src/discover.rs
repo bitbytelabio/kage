@@ -185,8 +185,11 @@ pub(super) struct DiscoverView {
     /// The base URL of each content job this view started.
     bases: HashMap<i64, String>,
     control_task: Option<Task<()>>,
-    recurse_task: Option<Task<()>>,
-    child_tasks: Vec<Task<()>>,
+    /// Row reads of finished recursing jobs, by job id: several can finish at once.
+    recurse_tasks: HashMap<i64, Task<()>>,
+    /// Recursion children being started, by [`Self::next_child`] number.
+    child_tasks: HashMap<u64, Task<()>>,
+    next_child: u64,
     /// Recursion children by parent job, shown indented under it.
     children: HashMap<i64, Vec<i64>>,
     base_url: Entity<InputState>,
@@ -305,8 +308,9 @@ impl DiscoverView {
             recursion: HashMap::new(),
             bases: HashMap::new(),
             control_task: None,
-            recurse_task: None,
-            child_tasks: Vec::new(),
+            recurse_tasks: HashMap::new(),
+            child_tasks: HashMap::new(),
+            next_child: 0,
             children: HashMap::new(),
             base_url: field("https://example.com/", window, cx),
             words: cx.new(|cx| {
@@ -405,14 +409,14 @@ impl DiscoverView {
         let Some(base) = self.bases.get(&id).cloned() else {
             return;
         };
-        self.recurse_task = Some(shared::request(
+        let task = shared::request(
             window,
             cx,
             false,
             "job.rows",
             json!({"job": id.to_string(), "sort": "n", "limit": 5000}),
             move |view: &mut Self, result: Result<JobRows, String>, window, cx| {
-                view.recurse_task = None;
+                view.recurse_tasks.remove(&id);
                 let rows = match result {
                     Ok(rows) => rows.items,
                     Err(e) => {
@@ -430,7 +434,8 @@ impl DiscoverView {
                     view.start_child(args, child_base, child, id, window, cx);
                 }
             },
-        ));
+        );
+        self.recurse_tasks.insert(id, task);
     }
 
     /// Starts one recursion child of `parent`.
@@ -444,27 +449,32 @@ impl DiscoverView {
         cx: &mut Context<Self>,
     ) {
         Personas::arg(&mut args, &self.persona);
+        let n = self.next_child;
+        self.next_child += 1;
         let task = shared::request(
             window,
             cx,
             true,
             "job.start",
             args,
-            move |view: &mut Self, result: Result<Value, String>, _, cx| match result {
-                Ok(v) => {
-                    if let Some(id) = v["job"].as_str().and_then(shared::job_number) {
-                        view.bases.insert(id, base.clone());
-                        view.children.entry(parent).or_default().push(id);
-                        if rec.depth_left > 0 {
-                            view.recursion.insert(id, rec.clone());
+            move |view: &mut Self, result: Result<Value, String>, _, cx| {
+                view.child_tasks.remove(&n);
+                match result {
+                    Ok(v) => {
+                        if let Some(id) = v["job"].as_str().and_then(shared::job_number) {
+                            view.bases.insert(id, base.clone());
+                            view.children.entry(parent).or_default().push(id);
+                            if rec.depth_left > 0 {
+                                view.recursion.insert(id, rec.clone());
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
                     }
+                    Err(e) => view.error = Some(format!("Recursion: {e}")),
                 }
-                Err(e) => view.error = Some(format!("Recursion: {e}")),
             },
         );
-        self.child_tasks.push(task);
+        self.child_tasks.insert(n, task);
     }
 
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -475,11 +485,25 @@ impl DiscoverView {
         self.rows.clear();
         self.task = None;
         self.rows_task = None;
+        self.recurse_tasks.clear();
+        self.child_tasks.clear();
+        self.recursion.clear();
+        self.bases.clear();
+        self.children.clear();
+        self.control_task = None;
+        self.file_task = None;
+        self.job_crawl = false;
         self.debounce.cancel();
         self.error = None;
-        for f in [&self.crawl_url, &self.base_url] {
+        for f in [
+            &self.crawl_url,
+            &self.base_url,
+            &self.crawl_from,
+            &self.browser,
+        ] {
             fill(f, "", window, cx);
         }
+        self.words.update(cx, |w, cx| w.set_value("", window, cx));
         self.update_table(cx);
     }
 

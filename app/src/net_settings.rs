@@ -159,6 +159,22 @@ impl NetForms {
     }
 }
 
+impl NetForms {
+    /// Forgets the previous project's listeners and network settings.
+    pub(super) fn clear(&mut self) {
+        self.listeners.clear();
+        self.listen_task = None;
+        self.ls_task = None;
+        self.listen_error = None;
+        self.hint = None;
+        self.net = None;
+        self.net_task = None;
+        self.cert_error = None;
+        self.cert_task = None;
+        self.picker = None;
+    }
+}
+
 fn reverse_kind(kind: &str) -> bool {
     matches!(kind, "reverse" | "tcp_reverse" | "quic_reverse")
 }

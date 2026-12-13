@@ -210,13 +210,23 @@ fn load(file: &Path) -> Result<Loaded, RpcError> {
         i.insert("file".into(), file);
         push(func, Value::Object(i))?;
     }
-    let kinds = desc("job.start")?
+    // `authz_live` never finishes on its own, so a plan would wait on it forever.
+    let kinds: Vec<&str> = desc("job.start")?
         .enums
         .iter()
         .find(|(k, _)| *k == "kind")
         .map(|(_, v)| *v)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .filter(|k| *k != "authz_live")
+        .collect();
     for j in plan.jobs {
+        if j.kind == "authz_live" {
+            return Err(bad(
+                "job kind authz_live runs until cancelled; plans need jobs that finish",
+            ));
+        }
         if !kinds.contains(&j.kind.as_str()) {
             return Err(bad(format!(
                 "job kind must be one of {kinds:?}, got {:?}",
@@ -406,6 +416,9 @@ mod tests {
             e.message,
             "import entry needs exactly one of spec, har, burp or mitm"
         );
-        assert!(plan("kind", "jobs: [{kind: nope}]\n").is_err());
+        let e = plan("kind", "jobs: [{kind: nope}]\n").err().unwrap();
+        assert!(!e.message.contains("authz_live"), "{}", e.message);
+        let e = plan("live", "jobs: [{kind: authz_live}]\n").err().unwrap();
+        assert!(e.message.contains("authz_live"), "{}", e.message);
     }
 }

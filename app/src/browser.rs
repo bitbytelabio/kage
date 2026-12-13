@@ -260,7 +260,7 @@ impl BrowserView {
         let url = field("https://…", window, cx);
         let form_name = field("Profile name", window, cx);
         let subscriptions = vec![
-            cx.subscribe_in(&table, window, |view, table, e: &TableEvent, _, cx| {
+            cx.subscribe_in(&table, window, |view, table, e: &TableEvent, window, cx| {
                 if let TableEvent::SelectRow(ix) = e
                     && let Some(key) = table.read(cx).delegate().key(*ix)
                     && let Some(p) = view.profiles.get(key)
@@ -270,7 +270,10 @@ impl BrowserView {
                     view.selected = Some(p.name.clone());
                     view.form = None;
                     view.confirm_delete = None;
-                    view.clear_inspect();
+                    view.clear_inspect(window, cx);
+                    if SECTIONS.get(view.section) == Some(&"WebAuthn") {
+                        view.load_passkeys(window, cx);
+                    }
                     cx.notify();
                 }
             }),
@@ -350,13 +353,29 @@ impl BrowserView {
     }
 
     /// Drops what the sections showed for the previous profile.
-    fn clear_inspect(&mut self) {
+    fn clear_inspect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.inspect_task = None;
         self.inspect_error = None;
         self.cookies_loaded = false;
         self.cookie_import = None;
+        self.cookie_reveal = false;
+        self.storage_reveal = false;
         self.shot = None;
         self.webauthn_reply = None;
+        self.webauthn = [false; 3];
+        self.passkeys.clear();
+        self.passkeys_task = None;
+        self.cookie_table.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(Vec::new());
+            cx.notify();
+        });
+        for e in [
+            &self.storage_local,
+            &self.storage_session,
+            &self.console_out,
+        ] {
+            e.update(cx, |e, cx| e.set_value("", window, cx));
+        }
     }
 
     /// Runs a section call on the selected profile (`name` is added to `args`).
@@ -662,7 +681,9 @@ impl BrowserView {
         self.form = None;
         self.debounce.cancel();
         self.section = 0;
-        self.clear_inspect();
+        self.clear_inspect(window, cx);
+        self.accounts.clear();
+        self.accounts_task = None;
         self.engine = None;
         self.engine_open = false;
         self.engine_task = None;

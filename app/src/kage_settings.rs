@@ -475,6 +475,7 @@ mod view {
             }
             if let Some((key, e)) = errors.first() {
                 self.settings.page = page_of(key);
+                self.settings.project.recording = None;
                 self.settings.config_error =
                     Some(format!("{key}: {e} — fix it before switching layer"));
                 self.settings.list_errors.extend(errors);

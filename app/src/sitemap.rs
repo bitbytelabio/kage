@@ -9,7 +9,7 @@ use gpui::{
         checkbox::Checkbox,
         h_flex, h_resizable,
         list::ListItem,
-        menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         resizable_panel,
         tree::{TreeItem, TreeState, tree},
         v_flex,
@@ -32,6 +32,9 @@ use super::{
     traffic::Traffic,
     widgets,
 };
+
+/// Exchanges "Active scan this branch…" sends at most.
+const BRANCH_SCAN_MAX: usize = 1000;
 
 const COLS: &[Col] = &[
     Col::N,
@@ -286,16 +289,40 @@ impl SiteMapView {
         ));
     }
 
-    /// The actions on the selected node (toolbar menu and right-click).
-    fn node_menu(view: WeakEntity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+    /// The kind (`host`, `dir`, `endpoint`) of node `key`.
+    fn kind_of(&self, key: &str) -> String {
+        self.nodes
+            .iter()
+            .find(|n| n.key == key)
+            .map(|n| n.k.clone())
+            .unwrap_or_default()
+    }
+
+    /// The exchanges loaded under node `kind`/`key`, newest first (at most [`BRANCH_SCAN_MAX`]).
+    fn branch_ids(&self, kind: &str, key: &str, cx: &App) -> Vec<String> {
+        self.traffic
+            .read(cx)
+            .rows
+            .iter()
+            .rev()
+            .filter(|r| under_node(kind, key, &r.url))
+            .take(BRANCH_SCAN_MAX)
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
+    /// The actions on node `kind`/`key`: the selected one (toolbar) or the row right-clicked.
+    fn node_menu(
+        view: WeakEntity<Self>,
+        kind: String,
+        key: String,
+        menu: PopupMenu,
+        cx: &App,
+    ) -> PopupMenu {
         let Some(this) = view.upgrade() else {
             return menu;
         };
         let v = this.read(cx);
-        let Some(key) = v.selected.clone() else {
-            return menu.item(PopupMenuItem::new("Select a node first").disabled(true));
-        };
-        let kind = v.selected_kind.clone();
         let scheme = v.scheme(&kind, &key, cx);
         let url = node_url(scheme, &key);
         let rule = scope_rule(&kind, scheme, &key);
@@ -316,6 +343,7 @@ impl SiteMapView {
         let (r1, r2) = (rule.clone(), rule);
         let (u1, u2, u3) = (url.clone(), url.clone(), url);
         let (h1, h2, h3) = (host.clone(), host.clone(), host);
+        let (k1, n1) = (kind.clone(), key.clone());
         menu.item(item(
             "Add to scope",
             Box::new(move |v, w, cx| v.call("scope.add", json!({"rule": r1}), w, cx)),
@@ -329,11 +357,25 @@ impl SiteMapView {
         .separator()
         .item(item(
             "Active scan this branch…",
-            Box::new(move |_, _, cx| {
-                cx.emit(ToolEvent::Scan(Box::new(ScanTarget {
-                    host: Some(h1.clone()),
-                    ..ScanTarget::default()
-                })))
+            Box::new(move |v, _, cx| {
+                let target = if k1 == "host" {
+                    ScanTarget {
+                        host: Some(h1.clone()),
+                        ..ScanTarget::default()
+                    }
+                } else {
+                    let ids = v.branch_ids(&k1, &n1, cx);
+                    if ids.is_empty() {
+                        v.error = Some("No loaded exchanges under this branch.".into());
+                        cx.notify();
+                        return;
+                    }
+                    ScanTarget {
+                        ids,
+                        ..ScanTarget::default()
+                    }
+                };
+                cx.emit(ToolEvent::Scan(Box::new(target)))
             }),
         ))
         .item(item(
@@ -384,9 +426,18 @@ impl SiteMapView {
         ))
     }
 
-    /// The issues under the selected node (every issue without one).
-    fn node_issues(&self) -> Vec<&Issue> {
+    /// The issues under the selected node (every issue without one). Below a host, an issue
+    /// matches by the URL of its exchange, when that exchange is loaded.
+    fn node_issues(&self, cx: &App) -> Vec<&Issue> {
         let (key, kind) = (self.selected.as_deref(), self.selected_kind.as_str());
+        let rows = &self.traffic.read(cx).rows;
+        let urls: HashMap<&str, &str> = match key {
+            Some(_) if kind != "host" => rows
+                .iter()
+                .map(|r| (r.id.as_str(), r.url.as_str()))
+                .collect(),
+            _ => HashMap::new(),
+        };
         self.issues
             .iter()
             .filter(|i| match key {
@@ -395,11 +446,9 @@ impl SiteMapView {
                     let host = k.split(':').next().unwrap_or(k);
                     i.host.eq_ignore_ascii_case(host) || i.host.eq_ignore_ascii_case(k)
                 }
-                Some(k) => {
-                    let host = k.split('/').next().unwrap_or(k);
-                    i.host
-                        .eq_ignore_ascii_case(host.split(':').next().unwrap_or(host))
-                }
+                Some(k) => urls
+                    .get(i.x.as_str())
+                    .is_some_and(|url| under_node(kind, k, url)),
             })
             .collect()
     }
@@ -452,6 +501,8 @@ impl SiteMapView {
         self.nodes.clear();
         self.selected = None;
         self.selected_kind.clear();
+        self.issues.clear();
+        self.action_task = None;
         self.error = None;
         self.loaded_revision = 0;
         self.tree.update(cx, |t, cx| t.set_items(Vec::new(), cx));
@@ -463,7 +514,7 @@ impl SiteMapView {
 impl SiteMapView {
     fn issues_pane(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
-        let issues = self.node_issues();
+        let issues = self.node_issues(cx);
         let count = issues.len();
         let rows = issues.into_iter().take(500).map(|i| {
             let id = i.id;
@@ -554,6 +605,16 @@ impl Render for SiteMapView {
                         .child(div().truncate().child(item.label.clone())),
                 )
             })
+            .context_menu({
+                let view = cx.weak_entity();
+                move |_, entry, menu, _, cx| {
+                    let key = entry.item().id.to_string();
+                    let Some(kind) = view.upgrade().map(|v| v.read(cx).kind_of(&key)) else {
+                        return menu;
+                    };
+                    Self::node_menu(view.clone(), kind, key, menu, cx)
+                }
+            })
             .into_any_element()
         };
         widgets::island(cx)
@@ -575,12 +636,23 @@ impl Render for SiteMapView {
                     })
                     .child({
                         let view = cx.weak_entity();
+                        let selected = self
+                            .selected
+                            .clone()
+                            .map(|k| (self.selected_kind.clone(), k));
                         widgets::button("sitemap-actions", "Actions", cx)
                             .ghost()
                             .dropdown_caret(true)
-                            .disabled(self.selected.is_none())
-                            .dropdown_menu(move |menu, _, cx| {
-                                Self::node_menu(view.clone(), menu, cx)
+                            .disabled(selected.is_none())
+                            .dropdown_menu(move |menu, _, cx| match &selected {
+                                Some((kind, key)) => Self::node_menu(
+                                    view.clone(),
+                                    kind.clone(),
+                                    key.clone(),
+                                    menu,
+                                    cx,
+                                ),
+                                None => menu,
                             })
                     }),
             )
@@ -594,17 +666,7 @@ impl Render for SiteMapView {
                             resizable_panel()
                                 .size(width * 0.25)
                                 .size_range(px(180.)..width * 0.5)
-                                .child({
-                                    let view = cx.weak_entity();
-                                    v_flex()
-                                        .id("sitemap-tree")
-                                        .size_full()
-                                        .py_1()
-                                        .child(left)
-                                        .context_menu(move |menu, _, cx| {
-                                            Self::node_menu(view.clone(), menu, cx)
-                                        })
-                                }),
+                                .child(v_flex().id("sitemap-tree").size_full().py_1().child(left)),
                         )
                         .child(
                             resizable_panel().child(

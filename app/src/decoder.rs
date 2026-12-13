@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    highlight,
+    fill, highlight,
     message::{Message, raw_text},
     preferences::Tool,
     shared::{self, Handoff, Items, ToolEvent},
@@ -389,6 +389,11 @@ impl DecoderView {
         self.task = None;
         self.error = None;
         self.examples_error = None;
+        // The new project's recipes load in ready().
+        self.recipes.clear();
+        self.recipe = None;
+        self.last_script.clear();
+        fill(&self.recipe_name, "", window, cx);
         self.panels.clear();
         self.push(Vec::new(), None, Vec::new(), window, cx);
     }

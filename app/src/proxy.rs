@@ -2032,7 +2032,8 @@ impl ProxyView {
                                     return;
                                 };
                                 if let Some((text, url)) = view.read(cx).loaded_request(cx) {
-                                    let curl = httpx::snippet(&text, &url, httpx::Snippet::Curl);
+                                    let curl =
+                                        httpx::snippet(&text, &url, httpx::Snippet::Curl, true);
                                     cx.write_to_clipboard(ClipboardItem::new_string(curl));
                                 }
                             }),

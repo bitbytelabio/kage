@@ -309,7 +309,10 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
         if let Some(name) = local_only(&cli) {
             return Err(remote_refused(name));
         }
-        client::set_remote(addr, remote_token(cli.token_file.as_deref())?);
+        // Registry verbs connect after parsing their trailing globals: `--token-file` may follow.
+        if !matches!(cli.cmd, Cmd::External(_)) {
+            client::set_remote(addr, remote_token(cli.token_file.as_deref())?);
+        }
     }
     let mut data_flag = cli.data.clone();
     if let Some(p) = &cli.project {
@@ -343,20 +346,19 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
                 fmt
             };
             // Trailing `--remote`/`--token-file`/`--project` act like the leading ones.
-            if let Some(addr) = g.remote.filter(|a| !a.is_empty()) {
-                match cli.remote.as_deref().filter(|a| !a.is_empty()) {
-                    Some(r) if r != addr => {
-                        return Err(usage("--remote given twice with different addresses"));
-                    }
-                    Some(_) => {}
-                    None => {
-                        if let Some(name) = local_verb(&words) {
-                            return Err(remote_refused(name));
-                        }
-                        let file = g.token_file.as_deref().or(cli.token_file.as_deref());
-                        client::set_remote(addr, remote_token(file)?);
-                    }
+            let lead = cli.remote.clone().filter(|a| !a.is_empty());
+            let trail = g.remote.filter(|a| !a.is_empty());
+            if let (Some(l), Some(t)) = (&lead, &trail)
+                && l != t
+            {
+                return Err(usage("--remote given twice with different addresses"));
+            }
+            if let Some(addr) = trail.or(lead) {
+                if let Some(name) = local_verb(&words) {
+                    return Err(remote_refused(name));
                 }
+                let file = g.token_file.as_deref().or(cli.token_file.as_deref());
+                client::set_remote(addr, remote_token(file)?);
             }
             let project = g.project.as_deref().or(cli.project.as_deref());
             let trailing = external_data(project, g.data, None)?;

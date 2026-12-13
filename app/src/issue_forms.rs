@@ -131,6 +131,21 @@ impl NewIssueForm {
         }
     }
 
+    /// Forgets the previous project's draft.
+    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [&self.title, &self.cwe, &self.exchange] {
+            fill(input, "", window, cx);
+        }
+        for e in [&self.detail, &self.evidence, &self.remediation] {
+            e.update(cx, |e, cx| e.set_value("", window, cx));
+        }
+        self.severity = 2;
+        self.confidence = 1;
+        self.error = None;
+        self.task = None;
+        cx.notify();
+    }
+
     /// Opens empty, on `exchange` when filed from History.
     pub(super) fn open(
         &mut self,
@@ -324,6 +339,21 @@ impl ReportForm {
             error: None,
             task: None,
         }
+    }
+
+    /// Forgets the previous project's browsers and entries.
+    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        fill(&self.host, "", window, cx);
+        self.format = 0;
+        self.severity = 0;
+        self.state = 0;
+        self.fp = false;
+        self.scope = 0;
+        self.browsers.clear();
+        self.browser = 0;
+        self.error = None;
+        self.task = None;
+        cx.notify();
     }
 
     pub(super) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {

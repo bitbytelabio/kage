@@ -14,7 +14,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 use super::{
-    field, identity,
+    field, fill, identity,
     message::downloads_dir,
     project,
     shared::{self, Shared, ToolEvent},
@@ -96,6 +96,21 @@ impl PackExportForm {
             error: None,
             task: None,
         }
+    }
+
+    /// Forgets the previous project's accounts and entries.
+    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.target = PackTarget::default();
+        self.issues = true;
+        self.scope = true;
+        self.accounts.clear();
+        self.chosen.clear();
+        self.secrets = false;
+        fill(&self.passphrase, "", window, cx);
+        fill(&self.label, "", window, cx);
+        self.error = None;
+        self.task = None;
+        cx.notify();
     }
 
     pub(super) fn open(&mut self, target: PackTarget, window: &mut Window, cx: &mut Context<Self>) {

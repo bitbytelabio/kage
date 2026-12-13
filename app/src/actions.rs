@@ -437,6 +437,8 @@ pub(super) fn dispatch(action: impl Action) -> impl Fn(&ClickEvent, &mut Window,
 impl Desktop {
     pub(super) fn show(&mut self, overlay: Overlay, window: &mut Window, cx: &mut Context<Self>) {
         self.previous = window.focused(cx);
+        // A shortcut being recorded is abandoned once Settings › Shortcuts is no longer shown.
+        self.settings.project.recording = None;
         self.overlay = Some(overlay);
         match overlay {
             Overlay::Launcher => self.start_launcher(window, cx),
@@ -464,6 +466,7 @@ impl Desktop {
     }
 
     pub(super) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.project.recording = None;
         if self.overlay.take() == Some(Overlay::Launcher) {
             self.launcher.close();
             if self.connection.project.is_none() {

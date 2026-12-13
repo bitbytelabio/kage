@@ -84,6 +84,8 @@ pub(super) struct ScanLauncher {
     error: Option<String>,
     load_task: Option<Task<()>>,
     start_task: Option<Task<()>>,
+    /// The checks file picker: apart from `load_task`, which `open` replaces.
+    picker: Option<Task<()>>,
 }
 
 impl EventEmitter<ToolEvent> for ScanLauncher {}
@@ -118,7 +120,39 @@ impl ScanLauncher {
             error: None,
             load_task: None,
             start_task: None,
+            picker: None,
         }
+    }
+
+    /// Forgets the previous project's lists and entries.
+    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for f in [
+            &self.ids,
+            &self.host,
+            &self.checks,
+            &self.rps,
+            &self.pool,
+            &self.label,
+        ] {
+            fill(f, "", window, cx);
+        }
+        fill(&self.limit, "100", window, cx);
+        self.source.update(cx, |e, cx| e.set_value("", window, cx));
+        self.all_builtin = true;
+        self.rules.clear();
+        self.chosen.clear();
+        self.custom = 0;
+        self.strength = 0;
+        self.threshold = 0;
+        self.personas = Personas::default();
+        self.persona.clear();
+        self.browsers.clear();
+        self.browser = 0;
+        self.error = None;
+        self.load_task = None;
+        self.start_task = None;
+        self.picker = None;
+        cx.notify();
     }
 
     /// Opens on `target`, reloading the rule, persona and browser lists.
@@ -126,10 +160,14 @@ impl ScanLauncher {
         self.error = None;
         fill(&self.ids, target.ids.join(", "), window, cx);
         fill(&self.host, target.host.unwrap_or_default(), window, cx);
-        if let Some(source) = target.source {
-            self.custom = 2;
-            self.source
-                .update(cx, |e, cx| e.set_value(source, window, cx));
+        // An inline check opens on Inline source; any other target without custom checks.
+        match target.source {
+            Some(source) => {
+                self.custom = 2;
+                self.source
+                    .update(cx, |e, cx| e.set_value(source, window, cx));
+            }
+            None => self.custom = 0,
         }
         self.personas
             .load(|v: &mut Self| &mut v.personas, window, cx);
@@ -284,7 +322,7 @@ impl ScanLauncher {
             multiple: false,
             prompt: Some("Choose".into()),
         });
-        self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.picker = Some(cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
             };
