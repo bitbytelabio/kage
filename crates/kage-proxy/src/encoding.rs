@@ -166,7 +166,12 @@ pub fn decode_coding(
                 read_whole_bounded(&mut MultiGzDecoder::new(body), limit)
             }
         }
-        "deflate" if is_zlib_header(body) => read_whole_bounded(&mut ZlibDecoder::new(body), limit),
+        // A raw stream can start with bytes that pass the zlib header check, so a zlib
+        // failure retries raw and reports the zlib error only when both fail.
+        "deflate" if is_zlib_header(body) => read_whole_bounded(&mut ZlibDecoder::new(body), limit)
+            .or_else(|zlib| {
+                read_whole_bounded(&mut DeflateDecoder::new(body), limit).map_err(|_| zlib)
+            }),
         "deflate" => read_whole_bounded(&mut DeflateDecoder::new(body), limit),
         "br" => read_whole_bounded(&mut BrotliDecoder::new(body, 4096), limit),
         "zstd" => zstd::stream::read::Decoder::with_buffer(body).and_then(|mut d| {

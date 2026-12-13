@@ -601,11 +601,11 @@ fn combo_tuples(
 ) -> Result<(String, Vec<Vec<String>>), CallError> {
     let mut sets: Vec<Vec<String>> = match a.get("sets") {
         Some(Value::Array(s)) => {
-            let read = super::payloads::file_reader(&cx.d);
+            let (read, failed) = super::payloads::file_reader(&cx.d);
             s.iter()
                 .map(|spec| kage_intruder::payloads::set_of(spec, &read))
                 .collect::<Result<_, _>>()
-                .map_err(CallError::usage)?
+                .map_err(|e| failed.take().unwrap_or_else(|| CallError::usage(e)))?
         }
         Some(_) => return Err(CallError::usage("sets is an array of payload sets")),
         None if payloads.is_empty() => {

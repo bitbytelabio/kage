@@ -38,6 +38,8 @@ fn shape_args(a: &Args<'_>) -> Result<Shape, CallError> {
         path: a.str("path"),
         del_headers: a.strings("del_header"),
         set_headers: super::http::header_list(a, "set_header"),
+        // The probe goes out as `String::into_bytes` (`fns/http.rs`, `raw_verbatim`).
+        utf8: true,
     })
 }
 

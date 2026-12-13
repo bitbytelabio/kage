@@ -69,15 +69,48 @@ impl Default for ScanPolicy {
     }
 }
 
-impl ScanPolicy {
-    /// Checks and compiles `c`; the error names the bad part (`scan filter 1: url: …`).
-    pub fn build(c: &PolicyConfig) -> Result<Self, String> {
-        if c.filters.len() > MAX_FILTERS {
+impl PolicyConfig {
+    /// Checks what an edit may store: the filter, disabled-rule and URL-regex limits, the
+    /// filter actions and URL regexes, and the strength and threshold values. The error
+    /// names the bad part (`scan filter 1: url: …`).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.filters.len() > MAX_FILTERS {
             return Err(format!("at most {MAX_FILTERS} scan filters"));
         }
-        if c.disabled.len() > MAX_DISABLED {
+        if self.disabled.len() > MAX_DISABLED {
             return Err(format!("at most {MAX_DISABLED} disabled rules"));
         }
+        if let Some(i) = self
+            .filters
+            .iter()
+            .position(|f| f.url.len() > MAX_URL_REGEX)
+        {
+            return Err(format!(
+                "scan filter {i}: url: at most {MAX_URL_REGEX} bytes"
+            ));
+        }
+        if !self.strength.is_empty() && !STRENGTHS.contains(&self.strength.as_str()) {
+            return Err(format!(
+                "strength must be low, medium or high, got {:?}",
+                self.strength
+            ));
+        }
+        if !self.threshold.is_empty() && Confidence::parse(&self.threshold).is_none() {
+            return Err(format!(
+                "threshold must be tentative, firm or certain, got {:?}",
+                self.threshold
+            ));
+        }
+        ScanPolicy::build(self).map(|_| ())
+    }
+}
+
+impl ScanPolicy {
+    /// Compiles `c`, refusing only a filter whose action or URL regex is bad; the error
+    /// names it (`scan filter 1: url: …`). An unknown strength reads as `medium` and an
+    /// unknown threshold as `tentative`, so a hand-edited config keeps its rules and
+    /// filters. Edits go through [`PolicyConfig::validate`] first.
+    pub fn build(c: &PolicyConfig) -> Result<Self, String> {
         let mut filters = Vec::with_capacity(c.filters.len());
         for (i, f) in c.filters.iter().enumerate() {
             if !FILTER_ACTIONS.contains(&f.action.as_str()) {
@@ -87,10 +120,6 @@ impl ScanPolicy {
             }
             let re = if f.url.is_empty() {
                 None
-            } else if f.url.len() > MAX_URL_REGEX {
-                return Err(format!(
-                    "scan filter {i}: url: at most {MAX_URL_REGEX} bytes"
-                ));
             } else {
                 Some(
                     RegexBuilder::new(&f.url)
@@ -106,22 +135,16 @@ impl ScanPolicy {
             };
             filters.push((rule.to_owned(), re, f.action.clone()));
         }
-        let strength = match c.strength.as_str() {
-            "" => "medium",
-            s if STRENGTHS.contains(&s) => s,
-            s => return Err(format!("strength must be low, medium or high, got {s:?}")),
-        };
-        let threshold = match c.threshold.as_str() {
-            "" => Confidence::Tentative,
-            s => Confidence::parse(s).ok_or_else(|| {
-                format!("threshold must be tentative, firm or certain, got {s:?}")
-            })?,
+        let strength = if STRENGTHS.contains(&c.strength.as_str()) {
+            c.strength.as_str()
+        } else {
+            "medium"
         };
         Ok(Self {
             disabled: c.disabled.iter().cloned().collect(),
             filters,
             strength: strength.to_owned(),
-            threshold,
+            threshold: Confidence::parse(&c.threshold).unwrap_or(Confidence::Tentative),
         })
     }
 
@@ -202,8 +225,8 @@ mod tests {
     }
 
     #[test]
-    fn build_rejects_bad_parts() {
-        let bad = |c: PolicyConfig| ScanPolicy::build(&c).expect_err("policy must be rejected");
+    fn validate_rejects_bad_parts() {
+        let bad = |c: PolicyConfig| c.validate().expect_err("policy must be rejected");
         assert_eq!(
             bad(PolicyConfig {
                 filters: vec![filter("", "", "false_positive")],
@@ -246,6 +269,19 @@ mod tests {
             }),
             "scan filter 0: url: at most 1024 bytes"
         );
+    }
+
+    #[test]
+    fn build_reads_unknown_strength_and_threshold_as_defaults() {
+        let p = policy(PolicyConfig {
+            strength: "max".into(),
+            threshold: "sure".into(),
+            disabled: vec!["csp".into()],
+            ..PolicyConfig::default()
+        });
+        assert_eq!(p.strength, "medium");
+        assert_eq!(p.threshold, Confidence::Tentative);
+        assert!(p.disabled("csp"));
     }
 
     #[test]

@@ -1,15 +1,17 @@
 //! How an active-scan probe changes a recorded request: its body replaced, a payload written
 //! into one insertion point, the request line rewritten and headers removed or set.
 //!
-//! Requests are wire text: one char per byte up to U+00FF (see [`kage_wire::bytes`]).
+//! Requests are wire text (one char per byte up to U+00FF, see [`kage_wire::bytes`]) unless
+//! [`Shape::utf8`] says the caller sends them as UTF-8.
 
 use std::borrow::Cow;
 
 use crate::{insert_payload, remove_header, set_header, set_request_line};
 
 /// Replaces the body of a raw request, fixing `Content-Length` (and `Content-Type` when
-/// given). `Content-Length` counts the bytes [`kage_wire::bytes::wire_bytes`] sends.
-pub fn with_body(raw: &str, body: &str, content_type: Option<&str>) -> String {
+/// given). `Content-Length` counts the bytes [`kage_wire::bytes::wire_bytes`] sends, or the
+/// UTF-8 bytes when `utf8` is set.
+pub fn with_body(raw: &str, body: &str, content_type: Option<&str>, utf8: bool) -> String {
     let (head, _) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
     let mut out = String::with_capacity(head.len() + body.len() + 64);
     for (i, line) in head.split("\r\n").enumerate() {
@@ -29,7 +31,11 @@ pub fn with_body(raw: &str, body: &str, content_type: Option<&str>) -> String {
     if let Some(ct) = content_type {
         out.push_str(&format!("Content-Type: {ct}\r\n"));
     }
-    let len = kage_wire::bytes::wire_bytes(body).len();
+    let len = if utf8 {
+        body.len()
+    } else {
+        kage_wire::bytes::wire_bytes(body).len()
+    };
     out.push_str(&format!("Content-Length: {len}\r\n\r\n"));
     out.push_str(body);
     out
@@ -56,6 +62,9 @@ pub struct Shape {
     pub del_headers: Vec<String>,
     /// Headers set (replaced or added), in order.
     pub set_headers: Vec<(String, String)>,
+    /// The caller sends the shaped request as UTF-8 (`String::into_bytes`), not as wire
+    /// text, so `Content-Length` counts UTF-8 bytes.
+    pub utf8: bool,
 }
 
 impl Shape {
@@ -201,7 +210,7 @@ fn upsert_cookie(raw: &str, name: &str, val: &str) -> Result<String, String> {
 
 fn shape_inner(raw: &str, s: &Shape, cookie_fallback: bool) -> Result<String, String> {
     let mut out = match &s.body {
-        Some(b) => with_body(raw, b, s.content_type.as_deref()),
+        Some(b) => with_body(raw, b, s.content_type.as_deref(), s.utf8),
         None => raw.to_owned(),
     };
     if !s.point.is_empty() {
@@ -291,16 +300,19 @@ mod tests {
     #[test]
     fn body_replacement_fixes_length_and_type() {
         let raw = "POST /a HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-        let out = with_body(raw, "<x/>", Some("application/xml"));
+        let out = with_body(raw, "<x/>", Some("application/xml"), false);
         assert_eq!(
             out,
             "POST /a HTTP/1.1\r\nHost: h\r\nContent-Type: application/xml\r\nContent-Length: 4\r\n\r\n<x/>"
         );
-        let keep = with_body("GET / HTTP/1.1\r\nHost: h\r\n\r\n", "ab", None);
+        let keep = with_body("GET / HTTP/1.1\r\nHost: h\r\n\r\n", "ab", None, false);
         assert!(keep.ends_with("Content-Length: 2\r\n\r\nab"), "{keep}");
         // Wire text: `é` (U+00E9) goes out as one byte.
-        let latin1 = with_body("POST / HTTP/1.1\r\nHost: h\r\n\r\n", "é", None);
+        let latin1 = with_body("POST / HTTP/1.1\r\nHost: h\r\n\r\n", "é", None, false);
         assert!(latin1.ends_with("Content-Length: 1\r\n\r\né"), "{latin1}");
+        // UTF-8 text: the same `é` is two bytes.
+        let utf8 = with_body("POST / HTTP/1.1\r\nHost: h\r\n\r\n", "é", None, true);
+        assert!(utf8.ends_with("Content-Length: 2\r\n\r\né"), "{utf8}");
     }
 
     const POST: &str = "POST /a?x=1 HTTP/1.1\r\nHost: h\r\nCookie: a=1\r\nX-T: 1\r\nCookie: b=2\r\nContent-Type: application/xml\r\nContent-Length: 16\r\n\r\n<r><a>1</a></r>!";

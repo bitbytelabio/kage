@@ -221,7 +221,7 @@ fn edit_scan(
 ) -> Result<PolicyConfig, CallError> {
     let mut next = d.config.raw().scan;
     f(&mut next.policy)?;
-    ScanPolicy::build(&next.policy).map_err(CallError::usage)?;
+    next.policy.validate().map_err(CallError::usage)?;
     let saved = d.config.update(|c| {
         c.scan = next;
         Ok(())
