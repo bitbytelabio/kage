@@ -3085,22 +3085,39 @@ impl IntruderView {
                             cx,
                         )))
                         .child(widgets::label("Pool", cx))
-                        .child(widgets::choice_list_opts(
-                            "intruder-pool",
-                            pools,
-                            a.pool,
-                            false,
-                            Some(Rc::new(|view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                                view.reload_pools(window, cx)
-                            })),
-                            cx,
-                            |view: &mut Self, i, _, cx| {
-                                if let Some(a) = view.attacks.get_mut(view.active) {
-                                    a.pool = i;
-                                }
-                                cx.notify();
-                            },
-                        ))
+                        .child({
+                            // Opening reloads the pools under the open menu: a pick resolves
+                            // the name it showed against the current list.
+                            let (shown, key) = (pools.clone(), a.key);
+                            widgets::choice_list_opts(
+                                "intruder-pool",
+                                pools,
+                                a.pool,
+                                false,
+                                Some(Rc::new(
+                                    |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                                        view.reload_pools(window, cx)
+                                    },
+                                )),
+                                cx,
+                                move |view: &mut Self, i, _, cx| {
+                                    let pool = shown
+                                        .get(i)
+                                        .filter(|_| i > 0)
+                                        .and_then(|name| {
+                                            view.pools
+                                                .iter()
+                                                .filter(|p| *p != "default")
+                                                .position(|p| p.as_str() == name.as_ref())
+                                        })
+                                        .map_or(0, |ix| ix + 1);
+                                    if let Some(a) = view.attack_mut(key) {
+                                        a.pool = pool;
+                                    }
+                                    cx.notify();
+                                },
+                            )
+                        })
                 })
             })
     }

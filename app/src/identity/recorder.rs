@@ -561,9 +561,13 @@ impl RecorderPanel {
                 let mut args = json!({"key": key, "browser_login": login});
                 // `persona.show reveal` mutates (it reveals secrets), so it needs a read-write
                 // session; a failure must stop the save, or persona.set would drop the data.
-                if super::names(&mut api, "persona.ls", "key")
-                    .await?
-                    .contains(&key)
+                // A listed persona whose file is gone (`missing`) has nothing to keep.
+                let listed: shared::Items<Value> =
+                    super::super::live::call(&mut api, true, "persona.ls", json!({})).await?;
+                if listed
+                    .items
+                    .iter()
+                    .any(|p| p["key"] == key.as_str() && p["missing"] != true)
                 {
                     let current: Value = super::super::live::call(
                         &mut api,

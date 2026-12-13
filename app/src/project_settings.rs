@@ -117,7 +117,8 @@ impl ProjectForms {
                 let app = app.read(cx);
                 (
                     app.settings.project.recording.is_some(),
-                    app.overlay == Some(Overlay::Settings) && app.settings.page == Page::Shortcuts,
+                    app.overlay == Some(Overlay::Settings)
+                        && app.shown_page(cx) == Some(Page::Shortcuts),
                 )
             };
             if !recording {
@@ -167,8 +168,12 @@ impl Desktop {
         self.settings.project.links_load = Some(cx.spawn(async move |this, cx| {
             let links = read.await;
             let _ = this.update(cx, |app, cx| {
-                app.settings.project.links_load = None;
-                app.settings.project.links = links;
+                let f = &mut app.settings.project;
+                f.links_load = None;
+                // A write in flight shows its own result, newer than this read.
+                if f.links_write.is_none() {
+                    f.links = links;
+                }
                 cx.notify();
             });
         }));

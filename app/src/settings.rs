@@ -536,23 +536,36 @@ impl Desktop {
             )
     }
 
-    pub(super) fn settings(&self, cx: &Context<Self>) -> Div {
-        let t = cx.theme();
-        let m = self.metrics;
-        let s = &self.settings;
-        let query = s.search.read(cx).value().to_lowercase();
-        let visible: Vec<usize> = (0..PAGES.len())
+    /// The pages the settings search leaves (indexes into `PAGES`).
+    fn visible_pages(&self, cx: &App) -> Vec<usize> {
+        let query = self.settings.search.read(cx).value().to_lowercase();
+        (0..PAGES.len())
             .filter(|&i| {
                 let (_, title, _, words) = PAGES[i];
                 title.to_lowercase().contains(&query) || words.contains(&query)
             })
-            .collect();
-        // The selected page, or the first one the search leaves.
-        let current = visible
+            .collect()
+    }
+
+    /// The page Settings shows: the selected one, or the first one the search leaves.
+    pub(super) fn shown_page(&self, cx: &App) -> Option<Page> {
+        Self::current_page(&self.visible_pages(cx), self.settings.page)
+    }
+
+    fn current_page(visible: &[usize], page: Page) -> Option<Page> {
+        visible
             .iter()
             .map(|&i| PAGES[i].0)
-            .find(|&p| p == s.page)
-            .or_else(|| visible.first().map(|&i| PAGES[i].0));
+            .find(|&p| p == page)
+            .or_else(|| visible.first().map(|&i| PAGES[i].0))
+    }
+
+    pub(super) fn settings(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let m = self.metrics;
+        let s = &self.settings;
+        let visible = self.visible_pages(cx);
+        let current = Self::current_page(&visible, s.page);
         let mut sidebar = v_flex()
             .w(px(260.))
             .flex_none()
