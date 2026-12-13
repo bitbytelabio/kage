@@ -1,5 +1,6 @@
 use super::*;
 use gpui::component::input;
+use preferences::Preferences;
 
 gpui::actions!(
     kage,
@@ -25,6 +26,9 @@ gpui::actions!(
         SendToRepeater,
         SendToIntruder,
         SendRequest,
+        SelectAllRows,
+        DeleteRows,
+        GlobalSearch,
         ToggleLog,
         ToggleIssues,
         RefreshLive,
@@ -45,8 +49,13 @@ gpui::actions!(
         OpenHelp,
         ReportIssue,
         ImportHar,
+        ImportBurp,
+        ImportMitm,
         ImportSpec,
         ExportHar,
+        ExportReport,
+        ExportPack,
+        NewIssue,
         ToggleIntercept,
         DetachTool,
         Quit
@@ -55,20 +64,6 @@ gpui::actions!(
 
 /// Hosts and issues the palette lists at most.
 const PALETTE_DYNAMIC: usize = 500;
-
-/// ⌘1…⌘9 go to the first nine tools of `Tool::ALL` (the Go menu's order): the keystroke and
-/// the palette's hint.
-const GO_KEYS: [(&str, &str); 9] = [
-    ("cmd-1", "⌘1"),
-    ("cmd-2", "⌘2"),
-    ("cmd-3", "⌘3"),
-    ("cmd-4", "⌘4"),
-    ("cmd-5", "⌘5"),
-    ("cmd-6", "⌘6"),
-    ("cmd-7", "⌘7"),
-    ("cmd-8", "⌘8"),
-    ("cmd-9", "⌘9"),
-];
 
 /// The Go menu's action that shows `tool`.
 fn go_action(tool: Tool) -> Box<dyn Action> {
@@ -91,16 +86,162 @@ fn go_action(tool: Tool) -> Box<dyn Action> {
     }
 }
 
-/// `tool`'s entry in [`GO_KEYS`]; `None` past the ninth tool.
-fn go_keys(tool: Tool) -> Option<(&'static str, &'static str)> {
-    let i = Tool::ALL.iter().position(|&t| t == tool)?;
-    GO_KEYS.get(i).copied()
+/// The default Go keystroke of the tab at `pos` (visible order): ⌘1…⌘9, then ⌘⌥1…⌘⌥6.
+fn go_default(pos: usize) -> Option<String> {
+    match pos {
+        0..9 => Some(format!("cmd-{}", pos + 1)),
+        9..15 => Some(format!("cmd-alt-{}", pos - 8)),
+        _ => None,
+    }
+}
+
+/// A shortcut the Shortcuts page lists: the action, its label and default keystroke.
+pub(super) struct Shortcut {
+    pub action: Box<dyn Action>,
+    pub label: String,
+    pub default: Option<String>,
+}
+
+impl Shortcut {
+    pub(super) fn name(&self) -> &'static str {
+        self.action.name()
+    }
+
+    /// The keystroke in effect: the keymap's (`""`: none), else the default.
+    pub(super) fn keys(
+        &self,
+        keymap: &std::collections::BTreeMap<String, String>,
+    ) -> Option<String> {
+        match keymap.get(self.name()) {
+            Some(k) if k.is_empty() => None,
+            Some(k) => Some(k.clone()),
+            None => self.default.clone(),
+        }
+    }
+}
+
+/// Every rebindable shortcut: Go to each tool (defaults by visible tab order; hidden tabs
+/// none), then the shell's.
+pub(super) fn shortcuts(prefs: &Preferences) -> Vec<Shortcut> {
+    let visible = prefs.visible_tools();
+    let mut out: Vec<Shortcut> = preferences::ordered_tools(&prefs.tool_order)
+        .into_iter()
+        .map(|tool| Shortcut {
+            action: go_action(tool),
+            label: format!("Go to {}", tool.label()),
+            default: visible.iter().position(|&t| t == tool).and_then(go_default),
+        })
+        .collect();
+    let fixed: [(Box<dyn Action>, &str, &str); 9] = [
+        (Box::new(Palette), "Command palette", "cmd-k"),
+        (Box::new(GlobalSearch), "Search everything", "cmd-shift-f"),
+        (Box::new(ToggleIntercept), "Toggle intercept", "cmd-alt-i"),
+        (Box::new(ToggleLog), "Toggle Event log", "cmd-shift-e"),
+        (Box::new(ToggleIssues), "Toggle All issues", "cmd-shift-i"),
+        (Box::new(OpenSettings), "Settings", "cmd-,"),
+        (Box::new(SwitchProject), "Switch project", "cmd-o"),
+        (Box::new(OpenBrowser), "Open browser", "cmd-shift-b"),
+        (
+            Box::new(DetachTool),
+            "Open current tool in new window",
+            "cmd-shift-n",
+        ),
+    ];
+    out.extend(fixed.into_iter().map(|(action, label, keys)| Shortcut {
+        action,
+        label: label.to_owned(),
+        default: Some(keys.to_owned()),
+    }));
+    out
+}
+
+/// A keystroke as the menus show it: `cmd-alt-1` → `⌘⌥1`.
+pub(super) fn hint(keys: &str) -> String {
+    let mut out = String::new();
+    let parts: Vec<&str> = keys.split('-').collect();
+    let (key, mods) = match parts.split_last() {
+        // `cmd--`: the minus key.
+        Some((k, rest)) if k.is_empty() && !rest.is_empty() => ("-", &rest[..rest.len() - 1]),
+        Some((k, rest)) => (*k, rest),
+        None => return String::new(),
+    };
+    for m in mods {
+        out.push_str(match *m {
+            "ctrl" => "⌃",
+            "alt" => "⌥",
+            "shift" => "⇧",
+            "cmd" => "⌘",
+            "fn" => "fn ",
+            other => other,
+        });
+    }
+    out.push_str(&key.to_uppercase());
+    out
+}
+
+/// The palette hint of each bound shortcut, by action name.
+fn shortcut_hints(prefs: &Preferences) -> std::collections::HashMap<&'static str, SharedString> {
+    shortcuts(prefs)
+        .iter()
+        .filter_map(|s| Some((s.name(), SharedString::from(hint(&s.keys(&prefs.keymap)?)))))
+        .collect()
+}
+
+/// Binds the shortcuts in effect (and the fixed per-view keys). Call again after
+/// `cx.clear_key_bindings()` when the keymap or the tab order changes.
+pub(super) fn bind_keys(cx: &mut App, prefs: &Preferences) {
+    let predicate = KeyBindingContextPredicate::parse("KageShell")
+        .ok()
+        .map(Rc::new);
+    let shell = Some("KageShell");
+    // The menu bar shows an action's first binding: ⌘1 before ⌘⇧D for Dashboard.
+    let custom: Vec<KeyBinding> = shortcuts(prefs)
+        .into_iter()
+        .filter_map(|s| {
+            let keys = s.keys(&prefs.keymap)?;
+            KeyBinding::load(&keys, s.action, predicate.clone(), false, None, cx).ok()
+        })
+        .collect();
+    cx.bind_keys(custom);
+    cx.bind_keys([
+        KeyBinding::new("cmd-shift-d", GoDashboard, shell),
+        KeyBinding::new("cmd-r", SendToRepeater, Some("KageHistory")),
+        KeyBinding::new("cmd-i", SendToIntruder, Some("KageHistory")),
+        KeyBinding::new("cmd-a", SelectAllRows, Some("KageHistoryTable")),
+        KeyBinding::new("delete", DeleteRows, Some("KageHistoryTable")),
+        KeyBinding::new("backspace", DeleteRows, Some("KageHistoryTable")),
+        KeyBinding::new("cmd-r", SendToRepeater, Some("KageIntercept")),
+        KeyBinding::new("cmd-i", SendToIntruder, Some("KageIntercept")),
+        KeyBinding::new("cmd-enter", SendRequest, Some("KageRepeater")),
+        KeyBinding::new("cmd-enter", RunScript, Some("KageScripts")),
+        KeyBinding::new("cmd-f", message::FindInEditor, Some("KageMessage")),
+        KeyBinding::new("escape", message::CloseFind, Some("KageFind")),
+        KeyBinding::new("escape", Dismiss, Some("KageDialog")),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
+}
+
+/// Whether `keys` is a keystroke a shortcut can use.
+pub(super) fn valid_keys(keys: &str) -> bool {
+    !keys.is_empty()
+        && keys
+            .split(' ')
+            .all(|k| Keystroke::parse_with_os(k, OperatingSystem::Mac).is_ok())
 }
 
 /// The actions [`Desktop::shell_actions`] handles, except Open Current Tool in New Window: a
 /// tool's own window forwards these to the main window. Keep the two in step.
 pub(super) fn forwarded() -> impl Iterator<Item = Box<dyn Action>> {
-    let shell: [Box<dyn Action>; 17] = [
+    let shell: [Box<dyn Action>; 23] = [
+        Box::new(ExportPack),
+        Box::new(ImportBurp),
+        Box::new(ImportMitm),
+        Box::new(GlobalSearch),
+        Box::new(ExportReport),
+        Box::new(NewIssue),
         Box::new(Palette),
         Box::new(SwitchProject),
         Box::new(OpenSettings),
@@ -150,7 +291,7 @@ pub(super) enum PaletteRun {
 /// A palette row: its label, its shortcut, what it runs.
 pub(super) struct PaletteEntry {
     label: String,
-    keys: Option<&'static str>,
+    keys: Option<SharedString>,
     run: PaletteRun,
 }
 
@@ -171,7 +312,7 @@ fn on_window(cx: &mut App, f: fn(&Window)) {
 /// Items whose action no focused view handles are disabled by GPUI. AppKit adds Enter Full
 /// Screen to View, Dictation and Emoji to Edit, window tiling to Window and the search field
 /// to Help. Send Request (⌘↩) stays out: GPUI turns `enter` into an "E" key equivalent.
-fn menus() -> Vec<Menu> {
+pub(super) fn menus() -> Vec<Menu> {
     vec![
         Menu::new("Kage").items([
             MenuItem::action("About Kage", About),
@@ -193,8 +334,12 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("Open Browser", OpenBrowser),
             MenuItem::separator(),
             MenuItem::action("Import HAR…", ImportHar),
+            MenuItem::action("Import Burp Items…", ImportBurp),
+            MenuItem::action("Import mitmproxy Flows…", ImportMitm),
             MenuItem::action("Import API Definition…", ImportSpec),
             MenuItem::action("Export HAR…", ExportHar),
+            MenuItem::action("Export Report…", ExportReport),
+            MenuItem::action("Export Pack…", ExportPack),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
@@ -253,45 +398,8 @@ fn menus() -> Vec<Menu> {
     ]
 }
 
-pub(super) fn bind(cx: &mut App) {
-    let shell = Some("KageShell");
-    let predicate = KeyBindingContextPredicate::parse("KageShell")
-        .ok()
-        .map(Rc::new);
-    let go: Vec<KeyBinding> = Tool::ALL
-        .into_iter()
-        .zip(GO_KEYS)
-        .map(|(tool, (keys, _))| {
-            KeyBinding::load(keys, go_action(tool), predicate.clone(), false, None, cx)
-                .expect("GO_KEYS holds valid keystrokes")
-        })
-        .collect();
-    // The menu bar shows an action's first binding: ⌘1 before ⌘⇧D for Dashboard.
-    cx.bind_keys(go);
-    cx.bind_keys([
-        KeyBinding::new("cmd-k", Palette, shell),
-        KeyBinding::new("cmd-shift-d", GoDashboard, shell),
-        KeyBinding::new("cmd-alt-i", ToggleIntercept, shell),
-        KeyBinding::new("cmd-r", SendToRepeater, Some("KageHistory")),
-        KeyBinding::new("cmd-i", SendToIntruder, Some("KageHistory")),
-        KeyBinding::new("cmd-r", SendToRepeater, Some("KageIntercept")),
-        KeyBinding::new("cmd-i", SendToIntruder, Some("KageIntercept")),
-        KeyBinding::new("cmd-enter", SendRequest, Some("KageRepeater")),
-        KeyBinding::new("cmd-enter", RunScript, Some("KageScripts")),
-        KeyBinding::new("cmd-f", message::FindInEditor, Some("KageMessage")),
-        KeyBinding::new("escape", message::CloseFind, Some("KageFind")),
-        KeyBinding::new("cmd-shift-e", ToggleLog, shell),
-        KeyBinding::new("cmd-shift-i", ToggleIssues, shell),
-        KeyBinding::new("cmd-,", OpenSettings, shell),
-        KeyBinding::new("cmd-o", SwitchProject, shell),
-        KeyBinding::new("cmd-shift-b", OpenBrowser, shell),
-        KeyBinding::new("cmd-shift-n", DetachTool, shell),
-        KeyBinding::new("escape", Dismiss, Some("KageDialog")),
-        KeyBinding::new("cmd-h", Hide, None),
-        KeyBinding::new("alt-cmd-h", HideOthers, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-        KeyBinding::new("cmd-q", Quit, None),
-    ]);
+pub(super) fn bind(cx: &mut App, prefs: &Preferences) {
+    bind_keys(cx, prefs);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
@@ -319,6 +427,12 @@ impl Desktop {
                     cmd.set_query("", window, cx);
                     cmd.focus(window, cx);
                 });
+            }
+            Overlay::Report => self.report.update(cx, |r, cx| r.open(window, cx)),
+            Overlay::Search => {
+                let issues = self.issues.clone();
+                self.global_search
+                    .update(cx, |s, cx| s.open(issues, window, cx));
             }
             Overlay::Health if self.daemon_task.is_none() => {
                 self.health_notice = None;
@@ -357,6 +471,7 @@ impl Desktop {
         el.key_context("KageShell")
             .track_focus(&self.root)
             .on_action(cx.listener(|app, _: &Palette, w, cx| app.show(Overlay::Palette, w, cx)))
+            .on_action(cx.listener(|app, _: &GlobalSearch, w, cx| app.show(Overlay::Search, w, cx)))
             .on_action(
                 cx.listener(|app, _: &SwitchProject, w, cx| app.show(Overlay::Launcher, w, cx)),
             )
@@ -385,8 +500,19 @@ impl Desktop {
             )
             .on_action(cx.listener(|app, _: &OpenBrowser, w, cx| app.views.open_browser(w, cx)))
             .on_action(cx.listener(|app, _: &ImportHar, w, cx| app.import_har(w, cx)))
+            .on_action(cx.listener(|app, _: &ImportBurp, w, cx| {
+                app.import_traffic("import.burp", "Burp item", w, cx)
+            }))
+            .on_action(cx.listener(|app, _: &ImportMitm, w, cx| {
+                app.import_traffic("import.mitm", "mitmproxy flow", w, cx)
+            }))
             .on_action(cx.listener(|app, _: &ImportSpec, w, cx| app.open_import_spec(w, cx)))
             .on_action(cx.listener(|app, _: &ExportHar, w, cx| app.export_har(None, w, cx)))
+            .on_action(cx.listener(|app, _: &ExportReport, w, cx| app.show(Overlay::Report, w, cx)))
+            .on_action(cx.listener(|app, _: &NewIssue, w, cx| app.open_new_issue(None, w, cx)))
+            .on_action(cx.listener(|app, _: &ExportPack, w, cx| {
+                app.open_export_pack(pack_export::PackTarget::default(), w, cx)
+            }))
             .on_action(cx.listener(|app, _: &ToggleIntercept, w, cx| app.toggle_intercept(w, cx)))
             .on_action(cx.listener(|app, _: &DetachTool, w, cx| {
                 let tool = app.store.prefs.tool;
@@ -409,7 +535,12 @@ impl Desktop {
         self.connection.events.set_open(false);
     }
 
-    fn toggle_drawer(&mut self, drawer: Drawer, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_drawer(
+        &mut self,
+        drawer: Drawer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let open = self.drawer != Some(drawer);
         self.drawer = open.then_some(drawer);
         self.connection
@@ -424,45 +555,45 @@ impl Desktop {
     }
 
     fn commands(&self, cx: &App) -> Vec<PaletteEntry> {
-        let action =
-            |label: &str, keys: Option<&'static str>, action: Box<dyn Action>| PaletteEntry {
-                label: label.to_owned(),
-                keys,
-                run: PaletteRun::Action(action),
-            };
+        let hints = shortcut_hints(&self.store.prefs);
+        let action = |label: &str, action: Box<dyn Action>| PaletteEntry {
+            label: label.to_owned(),
+            keys: hints.get(action.name()).cloned(),
+            run: PaletteRun::Action(action),
+        };
         let mut commands = vec![
-            action("Switch project…", Some("⌘O"), Box::new(SwitchProject)),
-            action("Reconnect", None, Box::new(Reconnect)),
+            action("Switch project…", Box::new(SwitchProject)),
+            action("Reconnect", Box::new(Reconnect)),
         ];
-        commands.extend(Tool::ALL.into_iter().map(|tool| {
-            action(
-                &format!("Go to {}", tool.label()),
-                go_keys(tool).map(|(_, hint)| hint),
-                go_action(tool),
-            )
-        }));
+        commands.extend(
+            Tool::ALL
+                .into_iter()
+                .map(|tool| action(&format!("Go to {}", tool.label()), go_action(tool))),
+        );
         commands.extend([
-            action("Open browser", Some("⌘⇧B"), Box::new(OpenBrowser)),
-            action("Toggle intercept", Some("⌘⌥I"), Box::new(ToggleIntercept)),
-            action("Toggle Event log", Some("⌘⇧E"), Box::new(ToggleLog)),
-            action("Toggle All issues", Some("⌘⇧I"), Box::new(ToggleIssues)),
-            action("Import HAR…", None, Box::new(ImportHar)),
-            action("Import API definition…", None, Box::new(ImportSpec)),
-            action("Export HAR…", None, Box::new(ExportHar)),
-            action(
-                "Open current tool in new window",
-                Some("⌘⇧N"),
-                Box::new(DetachTool),
-            ),
+            action("Search everything…", Box::new(GlobalSearch)),
+            action("Open browser", Box::new(OpenBrowser)),
+            action("Toggle intercept", Box::new(ToggleIntercept)),
+            action("Toggle Event log", Box::new(ToggleLog)),
+            action("Toggle All issues", Box::new(ToggleIssues)),
+            action("Import HAR…", Box::new(ImportHar)),
+            action("Import Burp items…", Box::new(ImportBurp)),
+            action("Import mitmproxy flows…", Box::new(ImportMitm)),
+            action("Import API definition…", Box::new(ImportSpec)),
+            action("Export HAR…", Box::new(ExportHar)),
+            action("Export report…", Box::new(ExportReport)),
+            action("New issue…", Box::new(NewIssue)),
+            action("Export pack…", Box::new(ExportPack)),
+            action("Open current tool in new window", Box::new(DetachTool)),
         ]);
         commands.extend(tools::DETACHABLE.iter().map(|&tool| PaletteEntry {
             label: format!("Open {} in new window", tool.label()),
             keys: None,
             run: PaletteRun::Detach(tool),
         }));
-        commands.push(action("Restart daemon", None, Box::new(RestartDaemon)));
+        commands.push(action("Restart daemon", Box::new(RestartDaemon)));
         if self.temporary.is_none() {
-            commands.push(action("Stop daemon", None, Box::new(StopDaemon)));
+            commands.push(action("Stop daemon", Box::new(StopDaemon)));
         }
         commands.push(PaletteEntry {
             label: "Issue definitions".to_owned(),
@@ -479,8 +610,8 @@ impl Desktop {
                     run: PaletteRun::Scripts(i),
                 }),
         );
-        commands.push(action("Settings", Some("⌘,"), Box::new(OpenSettings)));
-        commands.push(action("About Kage", None, Box::new(About)));
+        commands.push(action("Settings", Box::new(OpenSettings)));
+        commands.push(action("About Kage", Box::new(About)));
         commands.extend(
             self.traffic
                 .read(cx)
@@ -559,16 +690,16 @@ impl Desktop {
             .iter()
             .map(|entry| {
                 let label = SharedString::from(entry.label.clone());
-                let keys = entry.keys;
+                let keys = entry.keys.clone();
                 CommandItem::new()
                     .label(label.clone())
-                    .keywords(keys)
+                    .keywords(keys.clone())
                     .child(move |_, cx| {
                         h_flex()
                             .w_full()
                             .gap_2()
                             .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                            .children(keys.map(|k| shell::meta(cx).child(k)))
+                            .children(keys.clone().map(|k| shell::meta(cx).child(k)))
                     })
             })
             .collect();
@@ -600,6 +731,23 @@ impl Desktop {
             Overlay::Palette => (620., 440., self.palette(cx)),
             Overlay::About => (460., 560., self.about(cx)),
             Overlay::ImportSpec => (560., 380., self.import_spec_view(cx)),
+            Overlay::Search => (
+                860.,
+                620.,
+                div().size_full().child(self.global_search.clone()),
+            ),
+            Overlay::ScanLaunch => (
+                760.,
+                640.,
+                div().size_full().child(self.scan_launch.clone()),
+            ),
+            Overlay::NewIssue => (680., 640., div().size_full().child(self.new_issue.clone())),
+            Overlay::Report => (520., 360., div().size_full().child(self.report.clone())),
+            Overlay::ExportPack => (
+                600.,
+                520.,
+                div().size_full().child(self.pack_export.clone()),
+            ),
             Overlay::Health => (
                 580.,
                 520.,
@@ -946,30 +1094,61 @@ mod tests {
     }
 
     #[test]
-    fn go_shortcuts_follow_the_go_menu() {
-        let numbered = [
-            Tool::Dashboard,
-            Tool::Target,
-            Tool::Proxy,
-            Tool::Browser,
-            Tool::Identity,
-            Tool::Intruder,
-            Tool::Repeater,
-            Tool::Collaborator,
-            Tool::Sequencer,
-        ];
-        assert_eq!(Tool::ALL[..9], numbered);
-        for (i, tool) in numbered.into_iter().enumerate() {
-            let n = i + 1;
-            let (keys, hint) = go_keys(tool).expect("numbered tools have a shortcut");
-            assert_eq!(hint, format!("⌘{n}"));
-            let keystroke = Keystroke::parse(keys).expect("valid keystroke");
-            assert!(keystroke.modifiers.platform);
-            assert_eq!(keystroke.key, n.to_string());
+    fn shortcuts_follow_the_tab_order_and_the_keymap() {
+        assert_eq!(go_default(0).as_deref(), Some("cmd-1"));
+        assert_eq!(go_default(8).as_deref(), Some("cmd-9"));
+        assert_eq!(go_default(9).as_deref(), Some("cmd-alt-1"));
+        assert_eq!(go_default(14).as_deref(), Some("cmd-alt-6"));
+        assert_eq!(go_default(15), None);
+        let mut prefs = Preferences::default();
+        let keys = |prefs: &Preferences, name: &str| -> Option<String> {
+            shortcuts(prefs)
+                .into_iter()
+                .find(|s| s.name() == name)?
+                .keys(&prefs.keymap)
+        };
+        assert_eq!(
+            keys(&prefs, "kage::GoDecoder").as_deref(),
+            Some("cmd-alt-1")
+        );
+        assert_eq!(
+            keys(&prefs, "kage::GoScripts").as_deref(),
+            Some("cmd-alt-6")
+        );
+        prefs.move_tool(Tool::Scripts, isize::MIN);
+        assert_eq!(
+            keys(&prefs, "kage::GoScripts").as_deref(),
+            Some("cmd-1"),
+            "Go keys follow the tabs"
+        );
+        assert_eq!(keys(&prefs, "kage::GoDashboard").as_deref(), Some("cmd-2"));
+        prefs.hidden_tools.push(Tool::Proxy);
+        assert_eq!(
+            keys(&prefs, "kage::GoProxy"),
+            None,
+            "a hidden tab has no Go key"
+        );
+        prefs
+            .keymap
+            .insert("kage::Palette".into(), "cmd-shift-p".into());
+        prefs
+            .keymap
+            .insert("kage::OpenBrowser".into(), String::new());
+        assert_eq!(
+            keys(&prefs, "kage::Palette").as_deref(),
+            Some("cmd-shift-p")
+        );
+        assert_eq!(keys(&prefs, "kage::OpenBrowser"), None, "\"\" unbinds");
+        for s in shortcuts(&Preferences::default()) {
+            let k = s
+                .default
+                .expect("every default tab and shell action has a key");
+            assert!(valid_keys(&k), "{k}");
         }
-        for tool in &Tool::ALL[9..] {
-            assert_eq!(go_keys(*tool), None);
-        }
+        assert_eq!(hint("cmd-alt-1"), "⌘⌥1");
+        assert_eq!(hint("cmd-shift-f"), "⌘⇧F");
+        assert_eq!(hint("cmd-,"), "⌘,");
+        assert!(!valid_keys("cmd-nonsense-key-x"));
         for tool in Tool::ALL {
             assert_eq!(go_action(tool).name(), format!("kage::Go{}", tool.label()));
         }

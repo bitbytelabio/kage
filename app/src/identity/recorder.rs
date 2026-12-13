@@ -47,6 +47,47 @@ fn step_cells(i: usize, step: &Value) -> [String; 4] {
     ]
 }
 
+/// Moves step `i` of `steps` by `by` (−1 up, +1 down) or removes it (`by` 0); false when
+/// there is nothing to do.
+fn edit_steps(steps: &mut Vec<Value>, i: usize, by: isize) -> bool {
+    if i >= steps.len() {
+        return false;
+    }
+    if by == 0 {
+        steps.remove(i);
+        return true;
+    }
+    let Some(j) = i.checked_add_signed(by).filter(|j| *j < steps.len()) else {
+        return false;
+    };
+    steps.swap(i, j);
+    true
+}
+
+/// Writes the edited target and value into `step`, in the keys `step_cells` read them from
+/// (numbers and booleans stay numbers and booleans).
+fn set_step_fields(step: &mut Value, target: &str, value: &str) {
+    if let Some(k) = ["selector", "url", "contains", "key"]
+        .into_iter()
+        .find(|k| step[*k].is_string())
+    {
+        step[k] = json!(target);
+    }
+    if let Some(k) = ["value", "checked", "ms", "timeout_ms"]
+        .into_iter()
+        .find(|k| !step[*k].is_null())
+    {
+        step[k] = match &step[k] {
+            Value::Number(_) => value
+                .trim()
+                .parse::<u64>()
+                .map_or_else(|_| json!(value), |n| json!(n)),
+            Value::Bool(_) => json!(value.trim() == "true"),
+            _ => json!(value),
+        };
+    }
+}
+
 pub(in crate::desktop) struct RecorderPanel {
     profiles: Vec<String>,
     accounts: Vec<String>,
@@ -65,6 +106,10 @@ pub(in crate::desktop) struct RecorderPanel {
     /// The last recording, when it was stopped without a persona.
     result: Entity<EditorState>,
     unsaved: bool,
+    /// That recording's login (`browser.record_stop` login), saved with the edited steps.
+    login: Option<Value>,
+    /// The step being edited: its index, target and value inputs.
+    step_edit: Option<(usize, Entity<InputState>, Entity<InputState>)>,
     list_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
     show_task: Option<Task<()>>,
@@ -102,6 +147,8 @@ impl RecorderPanel {
             ),
             result: cx.new(|cx| EditorState::new(window, cx).line_number(true)),
             unsaved: false,
+            login: None,
+            step_edit: None,
             list_task: None,
             action_task: None,
             show_task: None,
@@ -394,6 +441,7 @@ impl RecorderPanel {
                             view.result
                                 .update(cx, |s, cx| s.set_value(json, window, cx));
                             view.unsaved = true;
+                            view.login = Some(reply["login"].clone());
                             cx.emit(ToolEvent::Info(format!(
                                 "Recorded {n} login steps in {name}"
                             )));
@@ -441,6 +489,108 @@ impl RecorderPanel {
                         view.poll.schedule(window, cx, POLL_MS, Self::show);
                     }
                 }
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Moves step `i` by `by` (−1 up, +1 down), or removes it (`by` 0).
+    fn move_step(&mut self, i: usize, by: isize, cx: &mut Context<Self>) {
+        self.step_edit = None;
+        if !edit_steps(&mut self.steps, i, by) {
+            return;
+        }
+        self.rebuild_table(cx);
+        cx.notify();
+    }
+
+    fn start_step_edit(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.steps.get(i) else {
+            return;
+        };
+        let [_, _, target, value] = step_cells(i, step);
+        let t = field("Target", window, cx);
+        let v = field("Value", window, cx);
+        fill(&t, target, window, cx);
+        fill(&v, value, window, cx);
+        self.step_edit = Some((i, t, v));
+        cx.notify();
+    }
+
+    fn save_step_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((i, t, v)) = self.step_edit.take() else {
+            return;
+        };
+        let (target, value) = (
+            t.read(cx).value().to_string(),
+            v.read(cx).value().to_string(),
+        );
+        if let Some(step) = self.steps.get_mut(i) {
+            set_step_fields(step, &target, &value);
+        }
+        self.rebuild_table(cx);
+        cx.notify();
+    }
+
+    /// Save to persona: the recorded login with the edited steps; the persona's headers, jar
+    /// and indicators stay (read with `persona.show reveal`).
+    fn save_to_persona(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.persona.read(cx).value().trim().to_owned();
+        if !valid_key(&key) {
+            return self.fail("Enter the persona to save to (letters, digits, - _ .).", cx);
+        }
+        let Some(mut login) = self.login.clone() else {
+            return;
+        };
+        login["steps"] = json!(self.steps);
+        for (k, f) in [
+            ("success_url", &self.success_url),
+            ("success_selector", &self.success_selector),
+        ] {
+            let v = f.read(cx).value().trim().to_owned();
+            if !v.is_empty() {
+                login[k] = json!(v);
+            }
+        }
+        let persona = key.clone();
+        self.error = None;
+        self.action_task = Some(shared::spawn(
+            window,
+            cx,
+            move |mut api| async move {
+                let mut args = json!({"key": key, "browser_login": login});
+                if let Ok(current) = super::super::live::call::<Value>(
+                    &mut api,
+                    true,
+                    "persona.show",
+                    json!({"key": key, "reveal": true}),
+                )
+                .await
+                {
+                    args["headers"] = current["headers"].clone();
+                    args["cookies"] = current["jar"].clone();
+                    for k in ["logged_in", "logged_out"] {
+                        if !current["macro"][k].is_null() {
+                            args[k] = current["macro"][k].clone();
+                        }
+                    }
+                }
+                super::super::live::call::<Value>(&mut api, true, "persona.set", args).await
+            },
+            move |view: &mut Self, result: Result<Value, String>, _, cx| {
+                view.action_task = None;
+                match result {
+                    Ok(_) => {
+                        view.unsaved = false;
+                        view.login = None;
+                        cx.emit(ToolEvent::Info(format!(
+                            "Saved {} steps as the login of persona {persona}",
+                            view.steps.len()
+                        )));
+                    }
+                    Err(e) => view.fail(e, cx),
+                }
+                cx.notify();
             },
         ));
         cx.notify();
@@ -608,7 +758,99 @@ impl RecorderPanel {
                             .on_click(cx.listener(|view, _, _, cx| view.copy_result(cx))),
                     ),
             )
-            .child(editor_box(&self.result, "Recorded login", 180., true, cx))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .children(self.steps.iter().enumerate().map(|(i, step)| {
+                        let cells = step_cells(i, step);
+                        let editing = self.step_edit.as_ref().filter(|(j, _, _)| *j == i);
+                        let id = |what: &str| SharedString::from(format!("record-step-{what}-{i}"));
+                        h_flex()
+                            .gap_2()
+                            .child(div().w(px(30.)).child(cells[0].clone()))
+                            .child(div().w(px(80.)).child(cells[1].clone()))
+                            .map(|el| match editing {
+                                Some((_, t, v)) => el
+                                    .child(div().flex_1().child(widgets::input(t, "Target", cx)))
+                                    .child(div().w(px(160.)).child(widgets::input(v, "Value", cx)))
+                                    .child(widgets::button(id("save"), "Save", cx).on_click(
+                                        cx.listener(|view, _, _, cx| view.save_step_edit(cx)),
+                                    )),
+                                None => el
+                                    .child(
+                                        div().flex_1().min_w_0().truncate().child(cells[2].clone()),
+                                    )
+                                    .child(div().w(px(160.)).truncate().child(cells[3].clone()))
+                                    .child(
+                                        widgets::button(id("edit"), "Edit", cx).ghost().on_click(
+                                            cx.listener(move |view, _, window, cx| {
+                                                view.start_step_edit(i, window, cx)
+                                            }),
+                                        ),
+                                    ),
+                            })
+                            .child(
+                                widgets::button(id("up"), "↑", cx)
+                                    .ghost()
+                                    .disabled(i == 0)
+                                    .on_click(
+                                        cx.listener(move |view, _, _, cx| {
+                                            view.move_step(i, -1, cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                widgets::button(id("down"), "↓", cx)
+                                    .ghost()
+                                    .disabled(i + 1 == self.steps.len())
+                                    .on_click(
+                                        cx.listener(move |view, _, _, cx| view.move_step(i, 1, cx)),
+                                    ),
+                            )
+                            .child(widgets::button(id("rm"), "Delete", cx).ghost().on_click(
+                                cx.listener(move |view, _, _, cx| view.move_step(i, 0, cx)),
+                            ))
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_end()
+                    .child(group(
+                        "Persona",
+                        div()
+                            .w(px(200.))
+                            .child(widgets::input(&self.persona, "Persona", cx)),
+                        cx,
+                    ))
+                    .child(group(
+                        "Success URL",
+                        div().w(px(200.)).child(widgets::input(
+                            &self.success_url,
+                            "Success URL",
+                            cx,
+                        )),
+                        cx,
+                    ))
+                    .child(group(
+                        "Success selector",
+                        div().w(px(160.)).child(widgets::input(
+                            &self.success_selector,
+                            "Success selector",
+                            cx,
+                        )),
+                        cx,
+                    ))
+                    .child(
+                        widgets::button("record-save-persona", "Save to persona", cx)
+                            .primary()
+                            .disabled(self.action_task.is_some() || self.login.is_none())
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.save_to_persona(window, cx)),
+                            ),
+                    ),
+            )
+            .child(editor_box(&self.result, "Recorded login", 120., true, cx))
     }
 }
 
@@ -666,6 +908,31 @@ mod tests {
     use super::*;
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
+
+    #[test]
+    fn steps_move_delete_and_edit() {
+        let mut steps = vec![
+            json!({"action": "goto", "url": "a"}),
+            json!({"action": "click", "selector": "#b"}),
+        ];
+        assert!(
+            !edit_steps(&mut steps, 0, -1),
+            "the first step cannot go up"
+        );
+        assert!(edit_steps(&mut steps, 0, 1));
+        assert_eq!(steps[0]["action"], "click");
+        assert!(edit_steps(&mut steps, 1, 0));
+        assert_eq!(steps.len(), 1);
+        let mut wait = json!({"action": "wait_for", "selector": "#x", "timeout_ms": 5000});
+        set_step_fields(&mut wait, "#y", "800");
+        assert_eq!(
+            wait,
+            json!({"action": "wait_for", "selector": "#y", "timeout_ms": 800})
+        );
+        let mut check = json!({"action": "check", "selector": "#r", "checked": true});
+        set_step_fields(&mut check, "#r", "false");
+        assert_eq!(check["checked"], false);
+    }
 
     #[test]
     fn step_cells_show_target_and_value() {

@@ -703,7 +703,8 @@ mod tests {
             let p = dir.join(format!("kage-{i}.kpack"));
             std::fs::write(&p, b"x").expect("write");
             let f = std::fs::File::options().write(true).open(&p).expect("open");
-            f.set_modified(t0 + std::time::Duration::from_secs(i)).expect("mtime");
+            f.set_modified(t0 + std::time::Duration::from_secs(i))
+                .expect("mtime");
         }
         std::fs::write(dir.join("notes.txt"), b"keep me").expect("write");
         assert_eq!(prune_backups(&dir, 2).expect("prune"), 2);

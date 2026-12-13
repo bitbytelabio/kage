@@ -31,6 +31,8 @@ pub(super) enum Step {
 pub(super) struct StartupPlan {
     pub data: PathBuf,
     pub import: Option<PathBuf>,
+    /// The pack's passphrase, for packs with encrypted secrets.
+    pub passphrase: Option<String>,
     pub enforce: bool,
 }
 
@@ -50,6 +52,8 @@ pub(super) struct Launcher {
     folder: Entity<InputState>,
     path: Entity<InputState>,
     pack: Entity<InputState>,
+    /// The pack's passphrase (secrets are imported only with it).
+    pack_passphrase: Entity<InputState>,
     selected: Option<PathBuf>,
     rows: Vec<Row>,
     recent_scroll: ScrollHandle,
@@ -198,6 +202,11 @@ impl Launcher {
             folder,
             path,
             pack,
+            pack_passphrase: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Passphrase, when the pack has secrets")
+                    .masked(true)
+            }),
             selected: None,
             rows: Vec::new(),
             recent_scroll: ScrollHandle::new(),
@@ -337,6 +346,8 @@ impl Desktop {
             .import
             .then(|| PathBuf::from(list.pack.read(cx).value().trim()));
         let enforce = list.enforce;
+        let passphrase = Some(list.pack_passphrase.read(cx).value().to_string())
+            .filter(|p| !p.is_empty() && list.import);
         if !list.import {
             self.store.prefs.startup = list.remember.then_some(StartupChoice {
                 enforce_scope: enforce,
@@ -387,6 +398,7 @@ impl Desktop {
                         app.pending = Some(StartupPlan {
                             data: data.clone(),
                             import,
+                            passphrase,
                             enforce,
                         });
                         if !temporary {
@@ -812,6 +824,17 @@ impl Desktop {
                     )))
                     .child(choose_pack),
             )
+            .when(list.import, |el| {
+                el.child(
+                    div().mt(space.sm).child(
+                        self.labeled(
+                            "Passphrase",
+                            self.input(&list.pack_passphrase, "Pack passphrase")
+                                .mask_toggle(),
+                        ),
+                    ),
+                )
+            })
             .child(div().flex_none().h(px(1.)).my(space.lg).bg(t.border))
             .child(
                 v_flex()

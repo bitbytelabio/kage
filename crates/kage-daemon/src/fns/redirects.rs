@@ -91,7 +91,6 @@ pub(crate) fn redirects_of(
     Ok(Some(kage_intruder::Redirects { max, allow }))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

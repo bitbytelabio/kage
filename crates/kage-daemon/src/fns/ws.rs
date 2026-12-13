@@ -939,7 +939,10 @@ mod tests {
             (v["data"].as_str(), v["clipped"].as_bool()),
             (Some("xxxSECRETyyy"), Some(false))
         );
-        assert!(v.get("event").is_none(), "only SSE events carry event fields");
+        assert!(
+            v.get("event").is_none(),
+            "only SSE events carry event fields"
+        );
         let ev = StreamMessage {
             msg_type: "event".into(),
             event: "tick".into(),
@@ -994,7 +997,11 @@ mod tests {
         let err = filters(&json!({"filter": "f.ws_text.contains("})).expect_err("bad Rhai");
         assert!(err.message.starts_with("filter: "), "{}", err.message);
         assert!(!filters(&json!({})).expect("none").active());
-        assert!(filters(&json!({"type": "event"})).expect("SSE events").active());
+        assert!(
+            filters(&json!({"type": "event"}))
+                .expect("SSE events")
+                .active()
+        );
         let f = filters(&json!({"type": "binary"})).expect("type only");
         assert!(f.active() && !f.reads_content());
         let f = filters(&json!({"regex": "x", "filter": "f.ws_from_client"})).expect("both");

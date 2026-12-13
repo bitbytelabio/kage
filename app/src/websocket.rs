@@ -26,6 +26,10 @@ pub(super) struct WsMsg {
     pub clipped: bool,
     /// Stored cut at 1 MiB.
     pub truncated: bool,
+    /// A server-sent event's `event:`, `id:` and `retry:` fields (`type` "event").
+    pub event: String,
+    pub event_id: String,
+    pub retry: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -78,13 +82,25 @@ pub(super) fn preview(m: &WsMsg) -> String {
     out
 }
 
-/// The Type cell: the message type, marked when kaged stored it cut.
+/// The Type cell: the message type (a server-sent event's name, id and retry), marked when
+/// kaged stored it cut.
 fn type_label(m: &WsMsg) -> String {
-    if m.truncated {
-        format!("{} · truncated", m.kind)
-    } else {
-        m.kind.clone()
+    let mut label = m.kind.clone();
+    if m.kind == "event" {
+        if !m.event.is_empty() {
+            label = format!("event: {}", m.event);
+        }
+        if !m.event_id.is_empty() {
+            label.push_str(&format!(" · id {}", m.event_id));
+        }
+        if let Some(retry) = m.retry {
+            label.push_str(&format!(" · retry {retry}"));
+        }
     }
+    if m.truncated {
+        label.push_str(" · truncated");
+    }
+    label
 }
 
 /// `#`, Direction, Type, Length, Time, Message.
@@ -106,6 +122,21 @@ pub(super) fn grid_row(key: usize, m: &WsMsg) -> GridRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_rows_show_their_fields() {
+        let m: WsMsg = serde_json::from_str(
+            r#"{"seq":1,"dir":"s2c","type":"event","data":"hi","event":"tick","event_id":"7","retry":3000}"#,
+        )
+        .expect("an SSE row");
+        assert_eq!(type_label(&m), "event: tick · id 7 · retry 3000");
+        let plain = WsMsg {
+            kind: "text".into(),
+            truncated: true,
+            ..WsMsg::default()
+        };
+        assert_eq!(type_label(&plain), "text · truncated");
+    }
 
     #[test]
     fn previews_are_one_line_and_marked_when_cut() {

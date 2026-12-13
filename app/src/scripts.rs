@@ -140,6 +140,8 @@ pub(super) struct ScriptsView {
     job_source: Entity<EditorState>,
     job_label: Entity<InputState>,
     job_timeout: Entity<InputState>,
+    /// The job's Rhai operation budget (`max_ops`).
+    job_max_ops: Entity<InputState>,
     jobs: Vec<Job>,
     job_table: Entity<TableState<Grid>>,
     job: Option<i64>,
@@ -341,6 +343,7 @@ impl ScriptsView {
             job_source,
             job_label: field("Label", window, cx),
             job_timeout: field("Timeout s", window, cx),
+            job_max_ops: field("Max ops", window, cx),
             jobs: Vec::new(),
             job_table,
             job: None,
@@ -959,10 +962,19 @@ impl ScriptsView {
         if !label.trim().is_empty() {
             args["label"] = json!(label.trim());
         }
-        match limit::<i64>(&self.job_timeout.read(cx).value(), "Timeout") {
-            Ok(Some(t)) => args["timeout"] = json!(t),
-            Ok(None) => {}
-            Err(e) => {
+        match (
+            limit::<i64>(&self.job_timeout.read(cx).value(), "Timeout"),
+            limit::<u64>(&self.job_max_ops.read(cx).value(), "Max ops"),
+        ) {
+            (Ok(t), Ok(ops)) => {
+                if let Some(t) = t {
+                    args["timeout"] = json!(t);
+                }
+                if let Some(ops) = ops {
+                    args["max_ops"] = json!(ops);
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => {
                 self.error = Some(e);
                 cx.notify();
                 return;
@@ -1318,6 +1330,22 @@ impl ScriptsView {
                             .on_click(cx.listener(|view, _, window, cx| view.cancel(window, cx))),
                     )
                     .child(
+                        widgets::button("exec-scan", "Run as scan check…", cx)
+                            .ghost()
+                            .tooltip(
+                                "Open New scan with this script as an inline check (fn check(ex))",
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let source = view.exec_source.read(cx).value().to_string();
+                                cx.emit(ToolEvent::Scan(Box::new(
+                                    super::scan_launch::ScanTarget {
+                                        source: Some(source),
+                                        ..Default::default()
+                                    },
+                                )));
+                            })),
+                    )
+                    .child(
                         Checkbox::new("exec-reset")
                             .label("Reset session state")
                             .checked(self.reset)
@@ -1396,6 +1424,11 @@ impl ScriptsView {
                     .child(div().w(px(100.)).child(widgets::input(
                         &self.job_timeout,
                         "Timeout seconds",
+                        cx,
+                    )))
+                    .child(div().w(px(110.)).child(widgets::input(
+                        &self.job_max_ops,
+                        "Max ops",
                         cx,
                     )))
                     .child(div().flex_1())

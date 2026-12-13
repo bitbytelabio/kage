@@ -35,7 +35,7 @@ use super::{
     live::ScopeInfo,
     match_replace::MatchReplaceView,
     message::{MessageView, Part},
-    preferences::{InterceptPrefs, InterceptRules, Tool},
+    preferences::{self, FilterPreset, InterceptPrefs, InterceptRules, Tool, ViewPrefs},
     rhai_filter::{self, RhaiFilterChanged, RhaiFilterEditor},
     shared::{self, Debounce, Handoff, Items, ToolEvent},
     traffic::{self, Traffic},
@@ -490,6 +490,10 @@ fn forward_args(item: &HeldItem, text: &str, update_length: bool, reencode: bool
     args
 }
 
+/// The WebSockets history's kinds and their `ws.ls kind`.
+const WS_KINDS: [&str; 3] = ["WS", "SSE", "All"];
+const WS_KIND_ARGS: [&str; 3] = ["ws", "sse", "all"];
+
 /// A `ws.ls` socket.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -503,6 +507,8 @@ struct Socket {
     /// Opened by `ws.open` (a Repeater connection): no client side.
     owned: bool,
     origin: String,
+    /// `ws` or `sse` (a server-sent event stream).
+    kind: String,
 }
 
 impl Socket {
@@ -567,6 +573,10 @@ pub(super) struct ProxyView {
     scope_rev: u64,
     show_only_ext: Entity<InputState>,
     hide_ext: Entity<InputState>,
+    /// The name "Save current as" saves a filter preset under.
+    preset_name: Entity<InputState>,
+    /// The filter preset loaded last (offered for deletion).
+    preset: Option<String>,
     /// The project scope, for "Show only in-scope items".
     scope: Option<Rc<ScopeRules>>,
     /// The Rhai filter dialog and the script it applied.
@@ -650,6 +660,8 @@ pub(super) struct ProxyView {
     /// The sockets list's URL filter and "Live only".
     ws_socket_filter: Entity<InputState>,
     ws_live_only: bool,
+    /// The socket list's kind: WebSockets, event streams or both (`WS_KINDS`).
+    ws_kind: usize,
     ws_msg_selected: Option<i64>,
     ws_msg_view: Entity<MessageView>,
     /// 0 Message, 1 Handshake.
@@ -1126,6 +1138,8 @@ impl ProxyView {
             scope_rev: 0,
             show_only_ext,
             hide_ext,
+            preset_name: field("Preset name", window, cx),
+            preset: None,
             scope: None,
             rhai_filter,
             intercept_on: false,
@@ -1184,6 +1198,7 @@ impl ProxyView {
             ws_rhai,
             ws_socket_filter,
             ws_live_only: false,
+            ws_kind: 0,
             ws_msg_selected: None,
             ws_msg_view,
             ws_pane: 1,
@@ -1290,6 +1305,120 @@ impl ProxyView {
         self.persist_filter(cx);
     }
 
+    /// Loads filter preset `name`: its settings and search text.
+    fn load_preset(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preset) = cx
+            .global::<ViewPrefs>()
+            .filter_presets
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        self.settings = preset.settings;
+        fill(
+            &self.show_only_ext,
+            self.settings.show_only_ext.clone(),
+            window,
+            cx,
+        );
+        fill(&self.hide_ext, self.settings.hide_ext.clone(), window, cx);
+        fill(&self.filter, preset.search, window, cx);
+        fill(&self.preset_name, preset.name.clone(), window, cx);
+        self.preset = Some(preset.name);
+        self.apply_filter(cx);
+        self.persist_filter(cx);
+    }
+
+    /// "Save current as": the filter settings and search text under the typed name (an
+    /// existing preset of that name is replaced).
+    fn save_preset(&mut self, cx: &mut Context<Self>) {
+        let name = self.preset_name.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.filter_error = Some("Name the preset first".into());
+            cx.notify();
+            return;
+        }
+        self.apply_filter(cx);
+        let preset = FilterPreset {
+            name: name.clone(),
+            settings: self.settings.clone(),
+            search: self.filter.read(cx).value().trim().to_owned(),
+        };
+        cx.update_global::<ViewPrefs, _>(|v, _| {
+            preferences::upsert_named(&mut v.filter_presets, preset, |p| &p.name)
+        });
+        self.preset = Some(name);
+        cx.emit(ToolEvent::ViewPrefs);
+        cx.notify();
+    }
+
+    fn delete_preset(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.preset.take() else {
+            return;
+        };
+        cx.update_global::<ViewPrefs, _>(|v, _| v.filter_presets.retain(|p| p.name != name));
+        cx.emit(ToolEvent::ViewPrefs);
+        cx.notify();
+    }
+
+    /// The Presets menu, name input and Save of the filter panel.
+    fn presets_section(&self, cx: &Context<Self>) -> Div {
+        let names: Vec<String> = cx
+            .global::<ViewPrefs>()
+            .filter_presets
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let view = cx.weak_entity();
+        let loaded = self.preset.clone();
+        let menu = widgets::button("filter-presets", "Presets", cx)
+            .ghost()
+            .dropdown_caret(true)
+            .disabled(names.is_empty() && loaded.is_none())
+            .dropdown_menu(move |mut menu, _, _| {
+                for name in &names {
+                    let (view, name) = (view.clone(), name.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(loaded.as_deref() == Some(name.as_str()))
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |v, cx| v.load_preset(&name, window, cx));
+                            }),
+                    );
+                }
+                if let Some(name) = &loaded {
+                    let view = view.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(format!("Delete \"{name}\""))
+                            .danger()
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |v, cx| v.delete_preset(cx));
+                            }),
+                    );
+                }
+                menu
+            });
+        v_flex()
+            .gap_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Presets"))
+            .child(menu)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(140.)).child(widgets::input(
+                        &self.preset_name,
+                        "Preset name",
+                        cx,
+                    )))
+                    .child(
+                        widgets::button("filter-preset-save", "Save current as", cx)
+                            .on_click(cx.listener(|view, _, _, cx| view.save_preset(cx))),
+                    ),
+            )
+    }
+
     fn reset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = FilterSettings::default();
         fill(
@@ -1322,6 +1451,24 @@ impl ProxyView {
     /// Shows Intercept.
     pub(super) fn show_intercept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_tab(INTERCEPT, window, cx);
+    }
+
+    /// Shows HTTP history with exchange `id` selected; false when it is not listed.
+    pub(super) fn reveal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.show_tab(HISTORY, window, cx);
+        self.pane.update(cx, |p, cx| p.reveal(id, cx))
+    }
+
+    /// Shows WebSockets history listing event streams, with stream exchange `id` selected.
+    pub(super) fn open_event_stream(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ws_kind = 1;
+        self.show_tab(WEBSOCKETS, window, cx);
+        self.select_socket(id.to_owned(), window, cx);
     }
 
     /// Shows HTTP history filtered by `text` (the palette's hosts).
@@ -2798,6 +2945,7 @@ impl ProxyView {
                         ),
                     ),
             )
+            .child(self.presets_section(cx))
     }
 
     // MARK: WebSockets history
@@ -2812,6 +2960,7 @@ impl ProxyView {
         if self.ws_live_only {
             args["live"] = json!(true);
         }
+        args["kind"] = json!(WS_KIND_ARGS[self.ws_kind]);
         if let Some(c) = cursor {
             args["cursor"] = json!(c);
         }
@@ -2904,7 +3053,11 @@ impl ProxyView {
                     i,
                     [
                         (i + 1).to_string(),
-                        s.url.clone(),
+                        if s.kind == "sse" {
+                            format!("[SSE] {}", s.url)
+                        } else {
+                            s.url.clone()
+                        },
                         s.messages.to_string(),
                         live.to_owned(),
                         super::events::local_time(s.started, "%H:%M:%S %-d %b %Y"),
@@ -3254,9 +3407,10 @@ impl ProxyView {
                 .ws_msg_selected
                 .and_then(|seq| self.ws_msgs.iter().find(|m| m.seq == seq))
                 .is_some_and(|m| m.truncated);
+        // An event stream has no client side to write to or close.
         let close_id = self
             .selected_socket()
-            .filter(|s| s.live)
+            .filter(|s| s.live && s.kind != "sse")
             .map(|s| s.id().to_owned());
         let detail = v_flex()
             .size_full()
@@ -3354,6 +3508,16 @@ impl ProxyView {
                                                 "Filter sockets (URL)",
                                                 cx,
                                             )))
+                                            .child(widgets::choice(
+                                                "ws-kind",
+                                                &WS_KINDS,
+                                                self.ws_kind,
+                                                cx,
+                                                |view, i, window, cx| {
+                                                    view.ws_kind = i;
+                                                    view.refresh_sockets(window, cx);
+                                                },
+                                            ))
                                             .child(
                                                 Checkbox::new("ws-live-only")
                                                     .label("Live only")

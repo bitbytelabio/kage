@@ -380,9 +380,25 @@ impl SequencerView {
         ));
     }
 
-    /// Save tokens…: every token the capture job collected, one per line.
+    /// Tokens (.txt): every token the capture job collected (else the pasted sample), one per
+    /// line.
     fn save_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(job) = self.job else { return };
+        let Some(job) = self.job else {
+            let text = self.tokens.read(cx).value().to_string();
+            self.save_task = Some(shared::save_as(
+                window,
+                cx,
+                "sequencer-tokens.txt",
+                move |_| async move { Ok(text) },
+                |view: &mut Self, result, _, _| {
+                    view.save_task = None;
+                    if let Err(e) = result {
+                        view.error = Some(format!("Save tokens: {e}"));
+                    }
+                },
+            ));
+            return;
+        };
         self.save_task = Some(shared::save_as(
             window,
             cx,
@@ -888,23 +904,29 @@ impl SequencerView {
                 h_flex()
                     .child(widgets::heading("Summary", cx))
                     .child(div().flex_1())
-                    .child(
-                        widgets::button("seq-save-report", "Save report…", cx)
+                    .child({
+                        use gpui::component::menu::{DropdownMenu, PopupMenuItem};
+                        let (a, b) = (cx.weak_entity(), cx.weak_entity());
+                        widgets::button("seq-export", "Export", cx)
                             .ghost()
+                            .dropdown_caret(true)
                             .disabled(self.save_task.is_some())
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.save_report(window, cx)),
-                            ),
-                    )
-                    .child(
-                        widgets::button("seq-save-tokens", "Save tokens…", cx)
-                            .ghost()
-                            .disabled(self.save_task.is_some() || self.job.is_none())
-                            .tooltip("The tokens the capture job collected, one per line")
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.save_tokens(window, cx)),
-                            ),
-                    ),
+                            .dropdown_menu(move |menu, _, _| {
+                                let (a, b) = (a.clone(), b.clone());
+                                menu.item(PopupMenuItem::new("Tokens (.txt)…").on_click(
+                                    move |_, window, cx| {
+                                        let _ = a.update(cx, |v, cx| v.save_tokens(window, cx));
+                                    },
+                                ))
+                                .item(
+                                    PopupMenuItem::new("Analysis (.json)…").on_click(
+                                        move |_, window, cx| {
+                                            let _ = b.update(cx, |v, cx| v.save_report(window, cx));
+                                        },
+                                    ),
+                                )
+                            })
+                    }),
             )
             .children(rows.into_iter().enumerate().map(|(i, (label, value))| {
                 h_flex()

@@ -24,6 +24,8 @@ mod discover;
 mod events;
 #[path = "find.rs"]
 mod find;
+#[path = "global_search.rs"]
+mod global_search;
 #[path = "grid.rs"]
 mod grid;
 #[path = "highlight.rs"]
@@ -42,6 +44,8 @@ mod inspector;
 mod intruder;
 #[path = "issue_defs.rs"]
 mod issue_defs;
+#[path = "issue_forms.rs"]
+mod issue_forms;
 #[path = "kage_settings.rs"]
 mod kage_settings;
 #[path = "launcher.rs"]
@@ -54,20 +58,28 @@ mod logger;
 mod match_replace;
 #[path = "message.rs"]
 mod message;
+#[path = "net_settings.rs"]
+mod net_settings;
 #[path = "organizer.rs"]
 mod organizer;
+#[path = "pack_export.rs"]
+mod pack_export;
 #[path = "preferences.rs"]
 mod preferences;
 #[path = "pretty.rs"]
 mod pretty;
 #[path = "project.rs"]
 mod project;
+#[path = "project_settings.rs"]
+mod project_settings;
 #[path = "proxy.rs"]
 mod proxy;
 #[path = "repeater.rs"]
 mod repeater;
 #[path = "rhai_filter.rs"]
 mod rhai_filter;
+#[path = "scan_launch.rs"]
+mod scan_launch;
 #[path = "scripts.rs"]
 mod scripts;
 #[path = "sequencer.rs"]
@@ -134,7 +146,7 @@ use events::{Level, now};
 use launcher::{Launcher, StartupPlan};
 use live::{Api, Issue, IssueDetail, Job, LiveUpdate, ScopeInfo};
 use message::{MessageView, Part};
-use preferences::{Store, Tool};
+use preferences::{Store, Tool, ViewPrefs};
 use serde_json::{Value, json};
 use settings::Settings;
 use shared::{Handoff, Shared, ToolEvent};
@@ -179,7 +191,7 @@ pub(super) fn run() -> anyhow::Result<()> {
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::load_fonts(cx);
-            actions::bind(cx);
+            actions::bind(cx, &startup.store.prefs);
             let initial = if matches!(&startup.project, Some((_, Ok(_)))) {
                 size(px(1440.), px(900.))
             } else {
@@ -220,6 +232,11 @@ enum Overlay {
     About,
     Health,
     ImportSpec,
+    Search,
+    ScanLaunch,
+    NewIssue,
+    Report,
+    ExportPack,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -307,6 +324,11 @@ struct Desktop {
     _tool_events: Vec<Subscription>,
     target_tab: TargetTab,
     scope_rule: Entity<InputState>,
+    /// Target › Scope's Test URL input, its verdict, and the recent scope edits.
+    scope_test: Entity<InputState>,
+    scope_verdict: Option<(bool, String)>,
+    scope_audit: Vec<Value>,
+    scope_audit_task: Option<Task<()>>,
     scope_exclude: bool,
     scope_task: Option<Task<()>>,
     scope_error: Option<String>,
@@ -318,6 +340,18 @@ struct Desktop {
     har_import_task: Option<Task<()>>,
     har_export_task: Option<Task<()>>,
     import_spec: transfer::SpecDialog,
+    global_search: Entity<global_search::GlobalSearch>,
+    scan_launch: Entity<scan_launch::ScanLauncher>,
+    new_issue: Entity<issue_forms::NewIssueForm>,
+    report: Entity<issue_forms::ReportForm>,
+    pack_export: Entity<pack_export::PackExportForm>,
+    /// Issue triage (`issue.set`) in flight, and the detail's note input.
+    triage_task: Option<Task<()>>,
+    triage_note: Entity<InputState>,
+    /// Issues ⌘-clicked in the list; "Set state" acts on them.
+    issue_marked: std::collections::BTreeSet<i64>,
+    /// The All issues state filter (`None`: any).
+    issue_state: Option<&'static str>,
     /// Tools open in windows of their own.
     detached: Vec<Detached>,
 }
@@ -389,6 +423,7 @@ impl Desktop {
         let fonts = cx.text_system().all_font_names();
         let metrics = theme::apply(&store.prefs, custom.as_deref(), &fonts, cx);
         // `theme::apply` keeps `metrics` and `ui_size` current from now on.
+        cx.set_global(store.prefs.view.clone());
         cx.set_global(Shared {
             runtime: runtime.clone(),
             api: None,
@@ -497,8 +532,94 @@ impl Desktop {
         })
         .detach();
         let traffic = cx.new(|_| Traffic::default());
-        let (views, tool_events) = Views::new(&traffic, &store.prefs, window, cx);
+        let (views, mut tool_events) = Views::new(&traffic, &store.prefs, window, cx);
+        let global_search = cx.new(|cx| global_search::GlobalSearch::new(window, cx));
+        let scan_launch = cx.new(|cx| scan_launch::ScanLauncher::new(window, cx));
+        let new_issue = cx.new(|cx| issue_forms::NewIssueForm::new(window, cx));
+        let triage_note = field("Note (Enter saves)", window, cx);
+        tool_events.push(cx.subscribe_in(
+            &triage_note,
+            window,
+            |app, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && let Some(id) = app.issue
+                {
+                    let note = input.read(cx).value().to_string();
+                    app.triage(vec![id], json!({"note": note}), window, cx);
+                }
+            },
+        ));
+        let report = cx.new(|cx| issue_forms::ReportForm::new(window, cx));
+        let pack_export = cx.new(|cx| pack_export::PackExportForm::new(window, cx));
+        tool_events.push(cx.subscribe_in(
+            &pack_export,
+            window,
+            |app, _, event: &ToolEvent, window, cx| {
+                app.dismiss(window, cx);
+                app.tool_event(None, event, window, cx)
+            },
+        ));
+        tool_events.push(cx.subscribe_in(
+            &new_issue,
+            window,
+            |app, _, event: &ToolEvent, window, cx| {
+                app.dismiss(window, cx);
+                app.tool_event(None, event, window, cx)
+            },
+        ));
+        tool_events.push(cx.subscribe_in(
+            &report,
+            window,
+            |app, _, event: &ToolEvent, window, cx| {
+                app.dismiss(window, cx);
+                app.tool_event(None, event, window, cx)
+            },
+        ));
+        tool_events.push(cx.subscribe_in(
+            &scan_launch,
+            window,
+            |app, _, event: &ToolEvent, window, cx| {
+                app.dismiss(window, cx);
+                app.tool_event(None, event, window, cx)
+            },
+        ));
+        tool_events.push(cx.subscribe_in(
+            &global_search,
+            window,
+            |app, _, event: &ToolEvent, window, cx| {
+                app.dismiss(window, cx);
+                app.tool_event(None, event, window, cx)
+            },
+        ));
+        tool_events.push(cx.subscribe_in(
+            &global_search,
+            window,
+            |app, _, event: &global_search::SearchEvent, window, cx| {
+                app.dismiss(window, cx);
+                match event {
+                    global_search::SearchEvent::OpenIssue(id) => {
+                        if app.drawer != Some(Drawer::Issues) {
+                            app.toggle_drawer(Drawer::Issues, window, cx);
+                        }
+                        app.select_issue(*id, window, cx);
+                    }
+                    global_search::SearchEvent::ShowOrganizer => {
+                        app.select_tool(Tool::Organizer, window, cx)
+                    }
+                }
+            },
+        ));
         let scope_rule = field("Rule: host, *.suffix, CIDR or URL prefix", window, cx);
+        let scope_test = field("https://host/path to test", window, cx);
+        tool_events.push(cx.subscribe_in(
+            &scope_test,
+            window,
+            |app, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    app.test_scope(window, cx);
+                }
+            },
+        ));
         cx.subscribe_in(&scope_rule, window, |app, _, e: &InputEvent, window, cx| {
             if matches!(e, InputEvent::PressEnter { .. }) {
                 app.add_scope_rule(window, cx);
@@ -589,6 +710,10 @@ impl Desktop {
             _tool_events: tool_events,
             target_tab: TargetTab::default(),
             scope_rule,
+            scope_test,
+            scope_verdict: None,
+            scope_audit: Vec::new(),
+            scope_audit_task: None,
             scope_exclude: false,
             scope_task: None,
             scope_error: None,
@@ -597,6 +722,15 @@ impl Desktop {
             har_import_task: None,
             har_export_task: None,
             import_spec: transfer::SpecDialog::new(window, cx),
+            global_search,
+            scan_launch,
+            new_issue,
+            report,
+            pack_export,
+            triage_task: None,
+            triage_note,
+            issue_marked: std::collections::BTreeSet::new(),
+            issue_state: None,
             detached: Vec::new(),
         };
         app.root.focus(window, cx);
@@ -784,6 +918,36 @@ impl Desktop {
                 self.select_tool(*tool, window, cx);
             }
             ToolEvent::ExportHar { host } => self.export_har(host.clone(), window, cx),
+            ToolEvent::RevealExchange(id) => {
+                window.activate_window();
+                self.select_tool(Tool::Proxy, window, cx);
+                if !self.views.reveal_exchange(id, window, cx) {
+                    self.connection.events.push(
+                        Level::Info,
+                        "desktop",
+                        "Not in the current Proxy view: clear the filter".to_owned(),
+                    );
+                    cx.notify();
+                }
+            }
+            ToolEvent::Scan(target) => self.open_scan((**target).clone(), window, cx),
+            ToolEvent::NewIssue(exchange) => self.open_new_issue(exchange.clone(), window, cx),
+            ToolEvent::ExportPack(target) => self.open_export_pack((**target).clone(), window, cx),
+            ToolEvent::OpenIssue(id) => {
+                if self.drawer != Some(Drawer::Issues) {
+                    self.toggle_drawer(Drawer::Issues, window, cx);
+                }
+                self.select_issue(*id, window, cx);
+            }
+            ToolEvent::OpenEventStream(id) => {
+                window.activate_window();
+                self.select_tool(Tool::Proxy, window, cx);
+                self.views.open_event_stream(id, window, cx);
+            }
+            ToolEvent::ViewPrefs => {
+                self.store.prefs.view = cx.global::<ViewPrefs>().clone();
+                self.store.queue();
+            }
         }
     }
 
@@ -809,6 +973,45 @@ impl Desktop {
 
     /// "Send to …": hands `handoff` to `tool`, then shows it, except for the collecting
     /// tools (Burp keeps the current tab for those).
+    /// Export pack… of `target`.
+    pub(super) fn open_export_pack(
+        &mut self,
+        target: pack_export::PackTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.activate_window();
+        self.show(Overlay::ExportPack, window, cx);
+        self.pack_export
+            .update(cx, |f, cx| f.open(target, window, cx));
+    }
+
+    /// New issue…, on `exchange` when filed from History.
+    pub(super) fn open_new_issue(
+        &mut self,
+        exchange: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.activate_window();
+        self.show(Overlay::NewIssue, window, cx);
+        self.new_issue
+            .update(cx, |f, cx| f.open(exchange, window, cx));
+    }
+
+    /// New scan… on `target`.
+    pub(super) fn open_scan(
+        &mut self,
+        target: scan_launch::ScanTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.activate_window();
+        self.show(Overlay::ScanLaunch, window, cx);
+        self.scan_launch
+            .update(cx, |s, cx| s.open(target, window, cx));
+    }
+
     fn route(&mut self, tool: Tool, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         self.views.deliver(tool, handoff, window, cx);
         window.activate_window();
@@ -1004,15 +1207,20 @@ impl Desktop {
                 .traffic
                 .update(cx, |t, cx| t.push_backlog(rows, older, total, cx)),
             // Deletes and notes from any client (the CLI, an agent, this app's own calls).
-            LiveUpdate::HistoryRemoved { hosts } => self.traffic.update(cx, |t, cx| match &hosts {
-                Some(h) => t.remove_hosts(h, cx),
-                None => t.clear(cx),
-            }),
+            LiveUpdate::HistoryRemoved(removal) => {
+                self.traffic.update(cx, |t, cx| t.remove(removal, cx))
+            }
             LiveUpdate::HistoryAnnotated { ids, hl, note } => self.traffic.update(cx, |t, cx| {
                 t.annotate(&ids, hl.as_deref(), note.as_deref(), cx)
             }),
-            LiveUpdate::Issues(issues) => self.issues = issues,
+            LiveUpdate::Issues(issues) => {
+                self.views
+                    .sitemap
+                    .update(cx, |v, cx| v.set_issues(&issues, cx));
+                self.issues = issues;
+            }
             LiveUpdate::Scope(scope) => {
+                self.load_scope_audit(window, cx);
                 self.views.scope(&scope, cx);
                 self.each_detached(cx, |v, _, cx| v.scope(&scope, cx));
                 self.scope = Some(scope);
@@ -1025,7 +1233,19 @@ impl Desktop {
             } => {
                 self.views.event(&kind, window, cx);
                 self.each_detached(cx, |v, w, cx| v.event(&kind, w, cx));
-                if kind == "oast" && self.store.prefs.tool != Tool::Collaborator {
+                if matches!(kind.as_str(), "listener-started" | "listener-stopped")
+                    && self.overlay == Some(Overlay::Settings)
+                {
+                    self.load_net(window, cx);
+                }
+                let collaborator_open = self
+                    .detached
+                    .iter()
+                    .any(|d| matches!(d.view, tools::ToolEntity::Collaborator(_)));
+                if kind == "oast"
+                    && self.store.prefs.tool != Tool::Collaborator
+                    && !collaborator_open
+                {
                     self.oast_unseen += 1;
                 }
                 self.connection
@@ -1124,6 +1344,7 @@ impl Desktop {
                         if x.is_some() && x != listed {
                             app.load_issue_exchange(x, window, cx);
                         }
+                        fill(&app.triage_note, detail.note.clone(), window, cx);
                         app.issue_detail = Some(detail);
                     }
                     Err(e) => app.connection.events.push(

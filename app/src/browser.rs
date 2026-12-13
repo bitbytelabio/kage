@@ -141,6 +141,8 @@ struct Form {
     /// 0 = a random template of `os`, else the index into its templates plus one.
     device: usize,
     headed: bool,
+    /// 0 = no vault account, else the index into `accounts` plus one.
+    account: usize,
 }
 
 fn type_label(fp: Option<&Fp>) -> &'static str {
@@ -189,6 +191,12 @@ pub(super) struct BrowserView {
     debounce: Debounce,
     /// The detail section shown (`SECTIONS`).
     section: usize,
+    /// Vault accounts the New profile form can link (`account.ls`).
+    accounts: Vec<String>,
+    accounts_task: Option<Task<()>>,
+    /// The passkeys of the selected profile's linked account (WebAuthn section).
+    passkeys: Vec<Value>,
+    passkeys_task: Option<Task<()>>,
     /// The call of a section (cookies, storage, console, screenshot, WebAuthn).
     inspect_task: Option<Task<()>>,
     inspect_error: Option<String>,
@@ -297,6 +305,10 @@ impl BrowserView {
             form: None,
             debounce: Debounce::default(),
             section: 0,
+            accounts: Vec::new(),
+            accounts_task: None,
+            passkeys: Vec::new(),
+            passkeys_task: None,
             inspect_task: None,
             inspect_error: None,
             cookie_domain: field("Domain (optional)", window, cx),
@@ -528,6 +540,34 @@ impl BrowserView {
             window,
             cx,
         );
+    }
+
+    /// The passkeys of the selected profile's linked vault account.
+    fn load_passkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.passkeys.clear();
+        let Some(account) = self
+            .selected
+            .as_ref()
+            .and_then(|n| self.profiles.iter().find(|p| &p.name == n))
+            .map(|p| p.account.clone())
+            .filter(|a| !a.is_empty())
+        else {
+            return;
+        };
+        self.passkeys_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "passkey.ls",
+            json!({"account": account}),
+            |view: &mut Self, result: Result<Items<Value>, String>, _, cx| {
+                view.passkeys_task = None;
+                if let Ok(list) = result {
+                    view.passkeys = list.items;
+                }
+                cx.notify();
+            },
+        ));
     }
 
     fn set_webauthn(&mut self, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -820,7 +860,20 @@ impl BrowserView {
             os: 0,
             device: 0,
             headed: true,
+            account: 0,
         });
+        self.accounts_task = Some(shared::spawn(
+            window,
+            cx,
+            |mut api| async move { super::identity::names(&mut api, "account.ls", "name").await },
+            |view: &mut Self, result: Result<Vec<String>, String>, _, cx| {
+                view.accounts_task = None;
+                if let Ok(names) = result {
+                    view.accounts = names;
+                }
+                cx.notify();
+            },
+        ));
         self.confirm_delete = None;
         fill(&self.form_name, "", window, cx);
         self.form_name.update(cx, |s, cx| s.focus(window, cx));
@@ -869,6 +922,13 @@ impl BrowserView {
             return;
         }
         let mut args = json!({"name": name, "headed": form.headed});
+        if let Some(account) = form
+            .account
+            .checked_sub(1)
+            .and_then(|i| self.accounts.get(i))
+        {
+            args["account"] = json!(account);
+        }
         match form
             .device
             .checked_sub(1)
@@ -1235,9 +1295,12 @@ impl BrowserView {
             self.section,
             true,
             cx,
-            |view: &mut Self, i, _, cx| {
+            |view: &mut Self, i, window, cx| {
                 view.section = i;
                 view.inspect_error = None;
+                if SECTIONS.get(i) == Some(&"WebAuthn") {
+                    view.load_passkeys(window, cx);
+                }
                 cx.notify();
             },
         );
@@ -1516,6 +1579,26 @@ impl BrowserView {
                                     .on_click(cx.listener(|view, _, window, cx| view.set_webauthn(true, window, cx))),
                             ),
                     )
+                    .child(widgets::heading("Account passkeys", cx))
+                    .when(self.passkeys.is_empty(), |el| {
+                        el.child(div().text_color(t.muted_foreground).child(
+                            "No passkeys: link a vault account to the profile (New profile…) and create them in Identity › Passkeys.",
+                        ))
+                    })
+                    .children(self.passkeys.iter().map(|p| {
+                        let text = |k: &str| p[k].as_str().unwrap_or_default().to_owned();
+                        widgets::prop(
+                            "Passkey",
+                            format!(
+                                "{} · {} · {} · sign count {}",
+                                text("rp"),
+                                p["handle"].as_str().and_then(|h| h.strip_prefix("kage://acct/")).and_then(|r| r.split('/').next()).unwrap_or_default(),
+                                text("credential_id"),
+                                p["sign_count"].as_i64().map_or_else(|| "none".to_owned(), |n| n.to_string())
+                            ),
+                            cx,
+                        )
+                    }))
                     .when_some(self.webauthn_reply.as_ref(), |el, r| {
                         let on = |k: &str| if r[k].as_bool() == Some(true) { "on" } else { "off" };
                         el.child(widgets::prop(
@@ -1690,6 +1773,30 @@ impl BrowserView {
             ))
             .when_some(self.templates_error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
+            })
+            .child({
+                let names: Vec<SharedString> = std::iter::once(SharedString::from("No account"))
+                    .chain(self.accounts.iter().map(|a| a.clone().into()))
+                    .collect();
+                h_flex()
+                    .gap_2()
+                    .child(widgets::label("Vault account", cx))
+                    .child(widgets::choice_list(
+                        "browser-account",
+                        names,
+                        form.account,
+                        cx,
+                        |view: &mut Self, i, _, cx| {
+                            if let Some(f) = &mut view.form {
+                                f.account = i;
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(widgets::label(
+                        "Its passkeys answer WebAuthn in this profile",
+                        cx,
+                    ))
             })
             .child(
                 Checkbox::new("browser-headed")

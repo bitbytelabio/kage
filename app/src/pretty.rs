@@ -535,6 +535,175 @@ pub(super) fn format_braces(src: &str, js: bool) -> Option<String> {
     Some(out.trim_end().to_owned())
 }
 
+/// The readable text of an HTML page: no `<script>`, `<style>` or `<noscript>` content,
+/// block elements on their own lines, entities decoded, blank runs collapsed, then each
+/// link's `href` under `Links:`.
+pub(super) fn html_text(html: &str) -> String {
+    const BLOCKS: &[&str] = &[
+        "p",
+        "div",
+        "br",
+        "li",
+        "ul",
+        "ol",
+        "tr",
+        "td",
+        "th",
+        "table",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "nav",
+        "form",
+        "title",
+        "pre",
+        "blockquote",
+        "hr",
+        "option",
+        "label",
+        "main",
+        "aside",
+    ];
+    let lower = html.to_ascii_lowercase();
+    let mut text = String::new();
+    let mut links: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < html.len() {
+        let Some(open) = html[i..].find('<').map(|o| i + o) else {
+            text.push_str(&html[i..]);
+            break;
+        };
+        text.push_str(&html[i..open]);
+        let close = html[open..].find('>').map_or(html.len(), |c| open + c + 1);
+        let tag = &lower[open + 1..close.saturating_sub(1).max(open + 1)];
+        let name: String = tag
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if tag.starts_with("!--") {
+            i = lower[open..]
+                .find("-->")
+                .map_or(html.len(), |e| open + e + 3);
+            continue;
+        }
+        if !tag.starts_with('/') && matches!(name.as_str(), "script" | "style" | "noscript") {
+            let end = format!("</{name}");
+            i = lower[close..]
+                .find(&end)
+                .and_then(|e| lower[close + e..].find('>').map(|g| close + e + g + 1))
+                .unwrap_or(html.len());
+            continue;
+        }
+        if name == "a"
+            && !tag.starts_with('/')
+            && let Some(href) = attr(&html[open..close], "href")
+        {
+            links.push(href);
+        }
+        if BLOCKS.contains(&name.as_str()) {
+            text.push('\n');
+        }
+        i = close;
+    }
+    let decoded = decode_entities(&text);
+    let mut out = String::new();
+    let mut blank = true;
+    for line in decoded.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            if !blank {
+                out.push('\n');
+            }
+            blank = true;
+        } else {
+            out.push_str(&line);
+            out.push('\n');
+            blank = false;
+        }
+    }
+    let mut out = out.trim_end().to_owned();
+    if !links.is_empty() {
+        out.push_str("\n\nLinks:\n");
+        for (n, href) in links.iter().enumerate() {
+            out.push_str(&format!("[{}] {}\n", n + 1, decode_entities(href)));
+        }
+    }
+    out
+}
+
+/// The value of attribute `name` in a start tag.
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(name).map(|a| from + a) {
+        let before = lower[..at].chars().last();
+        let rest = lower[at + name.len()..].trim_start();
+        if before.is_some_and(char::is_whitespace) && rest.starts_with('=') {
+            let start = tag.len() - rest.len() + 1;
+            let v = tag[start..].trim_start();
+            let value = match v.chars().next() {
+                Some(q @ ('"' | '\'')) => v[1..].split(q).next().unwrap_or_default(),
+                _ => v
+                    .split(|c: char| c.is_whitespace() || c == '>')
+                    .next()
+                    .unwrap_or_default(),
+            };
+            return Some(value.to_owned());
+        }
+        from = at + name.len();
+    }
+    None
+}
+
+/// `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&nbsp;` and numeric references decoded.
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let Some(semi) = tail[..tail.len().min(12)].find(';') else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let name = &tail[1..semi];
+        let ch = match name {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" | "#39" => Some('\''),
+            "nbsp" => Some(' '),
+            n if n.starts_with("#x") || n.starts_with("#X") => u32::from_str_radix(&n[2..], 16)
+                .ok()
+                .and_then(char::from_u32),
+            n if n.starts_with('#') => n[1..].parse().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        match ch {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,5 +832,27 @@ mod tests {
             "HTTP/1.1 200 OK\nContent-Type: text/css\n\na {\n  b:c\n}"
         );
         assert_eq!(pretty_message("GET / HTTP/1.1\n\nx"), "GET / HTTP/1.1\n\nx");
+    }
+}
+
+#[cfg(test)]
+mod html_text_tests {
+    use super::*;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn page_text_drops_scripts_and_lists_links() {
+        let page = "<html><head><title>Hi &amp; bye</title><style>p{}</style><script>alert(1)</script></head>\n<body><h1>Head</h1><p>One   two<br>three</p>\n\n\n<noscript>no js</noscript><a href=\"/x?a=1&amp;b=2\">x</a> <A HREF='https://e.test'>e</A><!-- hidden --></body></html>";
+        let text = html_text(page);
+        assert_eq!(
+            text,
+            "Hi & bye\n\nHead\n\nOne two\nthree\n\nx e\n\nLinks:\n[1] /x?a=1&b=2\n[2] https://e.test\n",
+            "blocks on their own lines, blank runs collapsed to one"
+        );
+        assert!(!text.contains("alert") && !text.contains("no js") && !text.contains("hidden"));
+        assert_eq!(
+            html_text("a &lt;b&gt; &#65;&#x42; &bogus; &"),
+            "a <b> AB &bogus; &"
+        );
     }
 }

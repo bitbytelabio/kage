@@ -24,7 +24,13 @@ pub(crate) const KINDS: &[&str] = &[
 ];
 
 /// Kinds of which one runs at a time.
-const SINGLE: &[&str] = &["quic_reverse", "transparent", "transparent_udp", "dns", "socks5"];
+const SINGLE: &[&str] = &[
+    "quic_reverse",
+    "transparent",
+    "transparent_udp",
+    "dns",
+    "socks5",
+];
 
 /// A running listener.
 #[derive(Clone, Debug, Serialize)]
@@ -313,7 +319,10 @@ mod tests {
         );
         assert!(check_add("socks5", "0.0.0.0:1080", "", true).is_ok());
         assert!(check_add("socks5", "[::1]:0", "", false).is_ok());
-        assert_eq!(msg(check_add("reverse", "127.0.0.1:0", "", false)), "reverse needs target");
+        assert_eq!(
+            msg(check_add("reverse", "127.0.0.1:0", "", false)),
+            "reverse needs target"
+        );
         assert!(check_add("reverse", "127.0.0.1:0", "http://127.0.0.1:9000", false).is_ok());
         assert!(check_add("reverse", "127.0.0.1:0", "ftp://x", false).is_err());
         assert!(check_add("quic_reverse", "127.0.0.1:0", "http://x", false).is_err());

@@ -2,7 +2,10 @@ use super::*;
 use gpui::{
     base::SelectableText,
     component::{
-        ResizableState, h_resizable, menu::PopupMenuItem, resizable_panel, switch::Switch,
+        ResizableState, h_resizable,
+        menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+        resizable_panel,
+        switch::Switch,
         v_resizable,
     },
 };
@@ -154,6 +157,35 @@ pub(super) fn island_frame(m: Metrics, cx: &App) -> Div {
         .in_focus(|el| el.border_color(t.ring))
 }
 
+/// A `scope.check` reply as (in scope, the sentence shown).
+fn scope_verdict(v: &Value) -> (bool, String) {
+    let inside = v["in_scope"].as_bool().unwrap_or(false);
+    let rule = |k: &str| v[k].as_str().map(str::to_owned);
+    let why = match (
+        inside,
+        rule("exclude"),
+        rule("include"),
+        v["unset"].as_bool().unwrap_or(false),
+    ) {
+        (_, Some(ex), _, _) => format!("Out of scope: excluded by {ex}"),
+        (true, None, Some(inc), _) => format!("In scope: included by {inc}"),
+        (true, None, None, true) => "In scope: no include rules (everything is)".to_owned(),
+        (true, None, None, false) => "In scope".to_owned(),
+        (false, None, _, _) => "Out of scope: no include rule matches".to_owned(),
+    };
+    (inside, why)
+}
+
+/// The All issues state filter: any, then each triage state.
+const ISSUE_STATE_FILTER: [&str; 6] = [
+    "Any state",
+    "new",
+    "confirmed",
+    "false_positive",
+    "fixed",
+    "reported",
+];
+
 /// Where the issues panel shows: its ids, its close button and its source filter.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IssuesPlace {
@@ -204,6 +236,11 @@ impl Desktop {
                 Overlay::Health => "Daemon details",
                 Overlay::About => "About Kage",
                 Overlay::ImportSpec => "Import API definition",
+                Overlay::Search => "Search",
+                Overlay::ScanLaunch => "New scan",
+                Overlay::NewIssue => "New issue",
+                Overlay::Report => "Export report",
+                Overlay::ExportPack => "Export pack",
             };
             return title.child(
                 div()
@@ -809,7 +846,112 @@ impl Desktop {
             }))
     }
 
-    fn issue_detail(&self, cx: &App) -> Div {
+    /// `issue.set` with `fields` on each issue of `ids`, then reloads the selected one.
+    pub(super) fn triage(
+        &mut self,
+        ids: Vec<i64>,
+        fields: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut api) = self.api.clone() else {
+            return;
+        };
+        let job = self.runtime.spawn(async move {
+            for id in ids {
+                let mut args = fields.clone();
+                args["id"] = json!(id.to_string());
+                live::call::<Value>(&mut api, true, "issue.set", args).await?;
+            }
+            Ok::<(), String>(())
+        });
+        self.triage_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.triage_task = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(id) = app.issue {
+                            app.select_issue(id, window, cx);
+                        }
+                    }
+                    Err(e) => app.connection.events.push(
+                        Level::Error,
+                        "desktop",
+                        format!("Issue triage: {e}"),
+                    ),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// State, severity and confidence dropdowns and the note of the selected issue.
+    fn triage_row(&self, detail: &IssueDetail, cx: &Context<Self>) -> Div {
+        let id = detail.issue.id;
+        let at = |list: &[&str], value: &str| {
+            list.iter()
+                .position(|v| v.eq_ignore_ascii_case(value))
+                .unwrap_or(0)
+        };
+        let pick = |key: &'static str, list: &'static [&'static str]| {
+            move |app: &mut Desktop, i: usize, window: &mut Window, cx: &mut Context<Desktop>| {
+                app.triage(vec![id], json!({ key: list[i] }), window, cx)
+            }
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(widgets::label("State", cx))
+                    .child(widgets::choice(
+                        "triage-state",
+                        &issue_forms::STATES,
+                        at(&issue_forms::STATES, &detail.issue.state),
+                        cx,
+                        pick("state", &issue_forms::STATES),
+                    ))
+                    .child(widgets::label("Severity", cx))
+                    .child(widgets::choice(
+                        "triage-sev",
+                        &issue_forms::SEVERITIES,
+                        at(&issue_forms::SEVERITIES, &detail.issue.sev),
+                        cx,
+                        pick("severity", &issue_forms::SEVERITIES),
+                    ))
+                    .child(widgets::label("Confidence", cx))
+                    .child(widgets::choice(
+                        "triage-conf",
+                        &issue_forms::CONFIDENCES,
+                        at(&issue_forms::CONFIDENCES, &detail.confidence),
+                        cx,
+                        pick("confidence", &issue_forms::CONFIDENCES),
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(self.input(&self.triage_note, "Issue note")),
+                    )
+                    .child(
+                        self.button("triage-note-save", "Save")
+                            .ghost()
+                            .disabled(self.triage_task.is_some())
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                let note = app.triage_note.read(cx).value().to_string();
+                                app.triage(vec![id], json!({"note": note}), window, cx)
+                            })),
+                    ),
+            )
+    }
+
+    fn issue_detail(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let Some(detail) = &self.issue_detail else {
             return v_flex()
@@ -878,12 +1020,12 @@ impl Desktop {
                     .map(|c| format!(" · CWE-{c}"))
                     .unwrap_or_default()
             )))
+            .child(self.triage_row(detail, cx))
             .children(section("URL", &detail.url, true))
             .children(section("Confidence", &detail.confidence, false))
             .children(section("Detail", live::unfence(&detail.detail), false))
             .children(section("Evidence", live::unfence(&detail.evidence), true))
             .children(section("Remediation", &detail.remediation, false))
-            .children(section("Note", &detail.note, false))
     }
 
     /// The exchange the selected issue was filed on.
@@ -968,6 +1110,7 @@ impl Desktop {
             self.severity,
             &self.issue_filter.read(cx).value(),
             (place == IssuesPlace::Dashboard).then_some("passive"),
+            self.issue_state,
         );
         let count = rows.len();
         let owner = cx.entity();
@@ -1044,8 +1187,56 @@ impl Desktop {
                                     .truncate()
                                     .child(issue.cwe.clone().unwrap_or_default()),
                             )
-                            .on_click(move |_, window, cx| {
-                                owner.update(cx, |app, cx| app.select_issue(id, window, cx))
+                            .when(app.issue_marked.contains(&id), |el| {
+                                el.border_l_2().border_color(t.primary)
+                            })
+                            .on_click({
+                                let owner = owner.clone();
+                                move |e, window, cx| {
+                                    if e.modifiers().secondary(cx) {
+                                        owner.update(cx, |app, cx| {
+                                            if !app.issue_marked.remove(&id) {
+                                                app.issue_marked.insert(id);
+                                            }
+                                            cx.notify();
+                                        });
+                                        return;
+                                    }
+                                    owner.update(cx, |app, cx| {
+                                        app.issue_marked.clear();
+                                        app.select_issue(id, window, cx)
+                                    })
+                                }
+                            })
+                            .context_menu(move |menu, window, cx| {
+                                let ids: Vec<i64> = {
+                                    let app = owner.read(cx);
+                                    if app.issue_marked.contains(&id) {
+                                        app.issue_marked.iter().copied().collect()
+                                    } else {
+                                        vec![id]
+                                    }
+                                };
+                                let owner = owner.clone();
+                                let states = PopupMenu::build(window, cx, move |mut sub, _, _| {
+                                    for state in issue_forms::STATES {
+                                        let (owner, ids) = (owner.clone(), ids.clone());
+                                        sub = sub.item(PopupMenuItem::new(state).on_click(
+                                            move |_, window, cx| {
+                                                owner.update(cx, |app, cx| {
+                                                    app.triage(
+                                                        ids.clone(),
+                                                        json!({"state": state}),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                            },
+                                        ));
+                                    }
+                                    sub
+                                });
+                                menu.item(PopupMenuItem::submenu("Set state", states))
                             }),
                     )
                 })
@@ -1147,11 +1338,39 @@ impl Desktop {
                             .child("All issues"),
                     )
                     .children(pills)
+                    .child({
+                        let at = self
+                            .issue_state
+                            .and_then(|s| ISSUE_STATE_FILTER.iter().position(|l| *l == s))
+                            .unwrap_or(0);
+                        widgets::choice(
+                            "issue-state-filter",
+                            &ISSUE_STATE_FILTER,
+                            at,
+                            cx,
+                            |app: &mut Desktop, i, _, cx| {
+                                app.issue_state = (i > 0).then(|| ISSUE_STATE_FILTER[i]);
+                                cx.notify();
+                            },
+                        )
+                    })
                     .child(
                         div().flex_1().min_w_0().child(
                             self.input(&self.issue_filter, "Search issues")
                                 .cleanable(true),
                         ),
+                    )
+                    .child(
+                        self.button("issues-new", "New issue…")
+                            .ghost()
+                            .on_click(cx.listener(|app, _, w, cx| app.open_new_issue(None, w, cx))),
+                    )
+                    .child(
+                        self.button("issues-report", "Export report…")
+                            .ghost()
+                            .on_click(
+                                cx.listener(|app, _, w, cx| app.show(Overlay::Report, w, cx)),
+                            ),
                     )
                     .when(closable, |el| {
                         el.child(
@@ -1464,6 +1683,130 @@ impl Desktop {
                     .child(list("Include", &scope.include, false))
                     .child(list("Exclude", &scope.exclude, true)),
             )
+            .child(self.scope_tools(cx))
+    }
+
+    /// Test URL: `scope.check`, showing the verdict and the rule that decided it.
+    pub(super) fn test_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.scope_test.read(cx).value().trim().to_owned();
+        if url.is_empty() {
+            return;
+        }
+        self.scope_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "scope.check",
+            json!({"url": url}),
+            |app: &mut Self, result: Result<Value, String>, _, cx| {
+                app.scope_task = None;
+                app.scope_verdict = Some(match result {
+                    Ok(v) => scope_verdict(&v),
+                    Err(e) => (false, e),
+                });
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    /// The recent scope edits (`scope.audit`).
+    pub(super) fn load_scope_audit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scope_audit_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "scope.audit",
+            json!({"limit": 100}),
+            |app: &mut Self, result: Result<shared::Items<Value>, String>, _, cx| {
+                app.scope_audit_task = None;
+                if let Ok(items) = result {
+                    app.scope_audit = items.items;
+                }
+                cx.notify();
+            },
+        ));
+    }
+
+    fn scope_tools(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let m = self.metrics;
+        v_flex()
+            .flex_none()
+            .px_3()
+            .pb_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(widgets::label("Test URL", cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(self.input(&self.scope_test, "Test URL")),
+                    )
+                    .child(
+                        self.button("scope-test", "Test")
+                            .ghost()
+                            .on_click(cx.listener(|app, _, w, cx| app.test_scope(w, cx))),
+                    )
+                    .when_some(self.scope_verdict.clone(), |el, (inside, why)| {
+                        el.child(
+                            div()
+                                .text_color(if inside { t.success } else { t.warning })
+                                .child(why),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(widgets::heading("Recent changes", cx))
+                    .child(
+                        self.button("scope-audit-refresh", "Refresh")
+                            .ghost()
+                            .on_click(cx.listener(|app, _, w, cx| app.load_scope_audit(w, cx))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("scope-audit")
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .when(self.scope_audit.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child("No scope edits yet"),
+                        )
+                    })
+                    .children(self.scope_audit.iter().map(|row| {
+                        h_flex()
+                            .h(m.row)
+                            .gap_3()
+                            .child(div().w(px(150.)).child(events::local_time(
+                                row["t"].as_i64().unwrap_or(0),
+                                "%H:%M:%S %-d %b %Y",
+                            )))
+                            .child(
+                                div()
+                                    .w(px(90.))
+                                    .child(row["action"].as_str().unwrap_or_default().to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(t.mono_font_family.clone())
+                                    .child(row["rule"].as_str().unwrap_or_default().to_owned()),
+                            )
+                            .child(widgets::label(
+                                row["session"].as_str().unwrap_or_default().to_owned(),
+                                cx,
+                            ))
+                    })),
+            )
     }
 
     pub(super) fn add_scope_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1557,11 +1900,17 @@ impl Desktop {
             } else {
                 main
             };
-            let labels: Vec<SharedString> = Tool::ALL
+            // A hidden tab shows while it is the selected tool.
+            let mut strip = self.store.prefs.visible_tools();
+            if !strip.contains(&tool) {
+                strip.push(tool);
+            }
+            let labels: Vec<SharedString> = strip
                 .iter()
                 .map(|tool| SharedString::from(tool.label()))
                 .collect();
-            let selected = Tool::ALL.iter().position(|&x| x == tool).unwrap_or(0);
+            let selected = strip.iter().position(|&x| x == tool).unwrap_or(0);
+            let (strip_click, strip_menu) = (strip.clone(), strip.clone());
             el = el
                 .child(
                     h_flex()
@@ -1579,21 +1928,52 @@ impl Desktop {
                                 selected,
                                 false,
                                 cx,
-                                |app: &mut Self, i, window, cx| {
-                                    app.select_tool(Tool::ALL[i], window, cx)
+                                move |app: &mut Self, i, window, cx| {
+                                    if let Some(&tool) = strip_click.get(i) {
+                                        app.select_tool(tool, window, cx)
+                                    }
                                 },
                                 move |i, menu, _, _| {
-                                    let tool = Tool::ALL[i];
-                                    let owner = owner.clone();
+                                    let Some(&tool) = strip_menu.get(i) else {
+                                        return menu;
+                                    };
+                                    let tab = |label: &'static str, f: fn(&mut Desktop, Tool)| {
+                                        let owner = owner.clone();
+                                        PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                            let _ = owner.update(cx, |app, cx| {
+                                                f(app, tool);
+                                                app.rebind(cx);
+                                            });
+                                        })
+                                    };
+                                    let owner_detach = owner.clone();
                                     menu.item(
                                         PopupMenuItem::new("Open in new window")
                                             .disabled(!tools::DETACHABLE.contains(&tool))
                                             .on_click(move |_, window, cx| {
-                                                let _ = owner.update(cx, |app, cx| {
+                                                let _ = owner_detach.update(cx, |app, cx| {
                                                     app.detach(tool, None, window, cx)
                                                 });
                                             }),
                                     )
+                                    .separator()
+                                    .item(tab("Move left", |app, t| {
+                                        app.store.prefs.move_tool(t, -1)
+                                    }))
+                                    .item(tab("Move right", |app, t| {
+                                        app.store.prefs.move_tool(t, 1)
+                                    }))
+                                    .item(tab("Pin to front", |app, t| {
+                                        app.store.prefs.move_tool(t, isize::MIN)
+                                    }))
+                                    .item(tab("Hide tab", |app, t| {
+                                        if !app.store.prefs.hidden_tools.contains(&t) {
+                                            app.store.prefs.hidden_tools.push(t);
+                                        }
+                                    }))
+                                    .item(tab("Show all tabs", |app, _| {
+                                        app.store.prefs.hidden_tools.clear()
+                                    }))
                                 },
                             )
                         }),
@@ -1632,6 +2012,28 @@ impl Render for Desktop {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scope_verdicts_name_the_deciding_rule() {
+        use serde_json::json;
+        let v = |j| super::scope_verdict(&j);
+        assert_eq!(
+            v(json!({"in_scope": true, "include": "*.a.test", "exclude": null, "unset": false})),
+            (true, "In scope: included by *.a.test".to_owned())
+        );
+        assert_eq!(
+            v(json!({"in_scope": false, "include": "*.a.test", "exclude": "https://a.test/logout"})).1,
+            "Out of scope: excluded by https://a.test/logout"
+        );
+        assert_eq!(
+            v(json!({"in_scope": true, "unset": true})).1,
+            "In scope: no include rules (everything is)"
+        );
+        assert_eq!(
+            v(json!({"in_scope": false})).1,
+            "Out of scope: no include rule matches"
+        );
+    }
+
     #[test]
     fn future_start_clamps_to_zero() {
         assert_eq!(super::duration(-1), "00:00:00");

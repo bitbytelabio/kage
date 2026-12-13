@@ -4,10 +4,12 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{
     component::{
-        ActiveTheme, Icon, IconName, Sizable,
+        ActiveTheme, Disableable, Icon, IconName, Sizable,
+        button::ButtonVariants,
         checkbox::Checkbox,
         h_flex, h_resizable,
         list::ListItem,
+        menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
         resizable_panel,
         tree::{TreeItem, TreeState, tree},
         v_flex,
@@ -16,14 +18,17 @@ use gpui::{
     *,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     history::{
         filter::Filter,
         table::{Col, HistoryPane, sender},
     },
-    shared::{self, Debounce, ToolEvent},
+    live::Issue,
+    preferences::Tool,
+    scan_launch::ScanTarget,
+    shared::{self, Debounce, Handoff, ToolEvent},
     traffic::Traffic,
     widgets,
 };
@@ -90,6 +95,23 @@ fn under_node(kind: &str, key: &str, url: &str) -> bool {
         "host" => true,
         "dir" => path.starts_with(key_path),
         _ => path == key_path,
+    }
+}
+
+/// What a site map menu item does to the view.
+type NodeAction = Box<dyn Fn(&mut SiteMapView, &mut Window, &mut Context<SiteMapView>)>;
+
+/// A node's URL (`scheme://key`, `#` dropped) given the scheme its traffic uses.
+fn node_url(scheme: &str, key: &str) -> String {
+    format!("{scheme}://{}", key.trim_end_matches('#'))
+}
+
+/// The scope rule a node adds: its host for a host node, else its URL prefix.
+fn scope_rule(kind: &str, scheme: &str, key: &str) -> String {
+    if kind == "host" {
+        key.split(':').next().unwrap_or(key).to_owned()
+    } else {
+        node_url(scheme, key)
     }
 }
 
@@ -165,6 +187,9 @@ pub(super) struct SiteMapView {
     error: Option<String>,
     loaded_revision: u64,
     debounce: Debounce,
+    /// The project's issues; the Issues pane lists those under the selection.
+    issues: Vec<Issue>,
+    action_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -207,6 +232,8 @@ impl SiteMapView {
             error: None,
             loaded_revision: 0,
             debounce: Debounce::default(),
+            issues: Vec::new(),
+            action_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -219,6 +246,162 @@ impl SiteMapView {
                 cx,
             )
         });
+    }
+
+    /// The project's issues changed.
+    pub(super) fn set_issues(&mut self, issues: &[Issue], cx: &mut Context<Self>) {
+        self.issues = issues.to_vec();
+        cx.notify();
+    }
+
+    /// The scheme the selected node's traffic uses (https when none is loaded).
+    fn scheme(&self, kind: &str, key: &str, cx: &App) -> &'static str {
+        let http = self
+            .traffic
+            .read(cx)
+            .rows
+            .iter()
+            .rev()
+            .find(|r| under_node(kind, key, &r.url))
+            .is_some_and(|r| r.url.starts_with("http://"));
+        if http { "http" } else { "https" }
+    }
+
+    /// Runs a menu action's call; failures show in the banner.
+    fn call(&mut self, f: &'static str, args: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.action_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            f,
+            args,
+            move |view: &mut Self, result: Result<Value, String>, _, cx| {
+                view.action_task = None;
+                match result {
+                    Ok(_) => cx.emit(ToolEvent::Info(format!("{f}: done"))),
+                    Err(e) => view.error = Some(format!("{f}: {e}")),
+                }
+                cx.notify();
+            },
+        ));
+    }
+
+    /// The actions on the selected node (toolbar menu and right-click).
+    fn node_menu(view: WeakEntity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let Some(this) = view.upgrade() else {
+            return menu;
+        };
+        let v = this.read(cx);
+        let Some(key) = v.selected.clone() else {
+            return menu.item(PopupMenuItem::new("Select a node first").disabled(true));
+        };
+        let kind = v.selected_kind.clone();
+        let scheme = v.scheme(&kind, &key, cx);
+        let url = node_url(scheme, &key);
+        let rule = scope_rule(&kind, scheme, &key);
+        let host = key
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let item = |label: &'static str, f: NodeAction| {
+            let view = view.clone();
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                let _ = view.update(cx, |v, cx| f(v, window, cx));
+            })
+        };
+        let (r1, r2) = (rule.clone(), rule);
+        let (u1, u2, u3) = (url.clone(), url.clone(), url);
+        let (h1, h2, h3) = (host.clone(), host.clone(), host);
+        menu.item(item(
+            "Add to scope",
+            Box::new(move |v, w, cx| v.call("scope.add", json!({"rule": r1}), w, cx)),
+        ))
+        .item(item(
+            "Exclude from scope",
+            Box::new(move |v, w, cx| {
+                v.call("scope.add", json!({"rule": r2, "exclude": true}), w, cx)
+            }),
+        ))
+        .separator()
+        .item(item(
+            "Active scan this branch…",
+            Box::new(move |_, _, cx| {
+                cx.emit(ToolEvent::Scan(Box::new(ScanTarget {
+                    host: Some(h1.clone()),
+                    ..ScanTarget::default()
+                })))
+            }),
+        ))
+        .item(item(
+            "Crawl from here",
+            Box::new(move |v, w, cx| {
+                v.call(
+                    "job.start",
+                    json!({"kind": "crawl", "url": u1, "label": format!("discover: crawl {u1}")}),
+                    w,
+                    cx,
+                )
+            }),
+        ))
+        .item(item(
+            "Discover content here",
+            Box::new(move |_, _, cx| {
+                let base = if u2.ends_with('/') {
+                    u2.clone()
+                } else {
+                    format!("{u2}/")
+                };
+                cx.emit(ToolEvent::SendTo(Tool::Discover, Handoff::Text(base)))
+            }),
+        ))
+        .separator()
+        .item(item(
+            "Copy URL",
+            Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(u3.clone()))),
+        ))
+        .item(item(
+            "Export HAR…",
+            Box::new(move |_, _, cx| {
+                cx.emit(ToolEvent::ExportHar {
+                    host: Some(h2.clone()),
+                })
+            }),
+        ))
+        .item(item(
+            "Export host as .kpack…",
+            Box::new(move |_, _, cx| {
+                cx.emit(ToolEvent::ExportPack(Box::new(
+                    super::pack_export::PackTarget {
+                        hosts: vec![h3.clone()],
+                        ids: Vec::new(),
+                    },
+                )))
+            }),
+        ))
+    }
+
+    /// The issues under the selected node (every issue without one).
+    fn node_issues(&self) -> Vec<&Issue> {
+        let (key, kind) = (self.selected.as_deref(), self.selected_kind.as_str());
+        self.issues
+            .iter()
+            .filter(|i| match key {
+                None => true,
+                Some(k) if kind == "host" => {
+                    let host = k.split(':').next().unwrap_or(k);
+                    i.host.eq_ignore_ascii_case(host) || i.host.eq_ignore_ascii_case(k)
+                }
+                Some(k) => {
+                    let host = k.split('/').next().unwrap_or(k);
+                    i.host
+                        .eq_ignore_ascii_case(host.split(':').next().unwrap_or(host))
+                }
+            })
+            .collect()
     }
 
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -274,6 +457,51 @@ impl SiteMapView {
         self.tree.update(cx, |t, cx| t.set_items(Vec::new(), cx));
         self.pane.update(cx, |p, cx| p.clear(window, cx));
         self.apply_filter(cx);
+    }
+}
+
+impl SiteMapView {
+    fn issues_pane(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let issues = self.node_issues();
+        let count = issues.len();
+        let rows = issues.into_iter().take(500).map(|i| {
+            let id = i.id;
+            h_flex()
+                .id(("sitemap-issue", id as u64))
+                .px_2()
+                .py_1()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|s| s.bg(cx.theme().list_hover))
+                .child(
+                    div()
+                        .w(px(56.))
+                        .flex_none()
+                        .text_color(super::shell::severity_color(&i.sev, cx))
+                        .child(i.sev.clone()),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(i.title.clone()))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ToolEvent::OpenIssue(id))))
+        });
+        v_flex()
+            .size_full()
+            .border_l_1()
+            .border_color(t.border)
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .child(widgets::heading(format!("Issues ({count})"), cx)),
+            )
+            .child(
+                v_flex()
+                    .id("sitemap-issues")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
     }
 }
 
@@ -344,6 +572,16 @@ impl Render for SiteMapView {
                     .child(div().flex_1())
                     .when_some(self.selected.clone(), |el, key| {
                         el.child(widgets::label(key.trim_end_matches('#').to_owned(), cx))
+                    })
+                    .child({
+                        let view = cx.weak_entity();
+                        widgets::button("sitemap-actions", "Actions", cx)
+                            .ghost()
+                            .dropdown_caret(true)
+                            .disabled(self.selected.is_none())
+                            .dropdown_menu(move |menu, _, cx| {
+                                Self::node_menu(view.clone(), menu, cx)
+                            })
                     }),
             )
             .when_some(self.error.clone(), |el, e| {
@@ -356,7 +594,17 @@ impl Render for SiteMapView {
                             resizable_panel()
                                 .size(width * 0.25)
                                 .size_range(px(180.)..width * 0.5)
-                                .child(v_flex().size_full().py_1().child(left)),
+                                .child({
+                                    let view = cx.weak_entity();
+                                    v_flex()
+                                        .id("sitemap-tree")
+                                        .size_full()
+                                        .py_1()
+                                        .child(left)
+                                        .context_menu(move |menu, _, cx| {
+                                            Self::node_menu(view.clone(), menu, cx)
+                                        })
+                                }),
                         )
                         .child(
                             resizable_panel().child(
@@ -366,6 +614,12 @@ impl Render for SiteMapView {
                                     .border_color(t.border)
                                     .child(self.pane.clone()),
                             ),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(width * 0.2)
+                                .size_range(px(160.)..width * 0.4)
+                                .child(self.issues_pane(cx)),
                         ),
                 ),
             )
@@ -384,6 +638,19 @@ mod tests {
             key: key.into(),
             ..MapNode::default()
         }
+    }
+
+    #[test]
+    fn node_urls_and_scope_rules() {
+        assert_eq!(
+            node_url("https", "a.test/api/v2/#"),
+            "https://a.test/api/v2/"
+        );
+        assert_eq!(scope_rule("host", "https", "a.test:8443"), "a.test");
+        assert_eq!(
+            scope_rule("dir", "http", "a.test/api/"),
+            "http://a.test/api/"
+        );
     }
 
     #[test]

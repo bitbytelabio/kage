@@ -73,6 +73,9 @@ pub(super) struct RepeaterTab {
     /// replays that exchange's browser fingerprint.
     #[serde(default)]
     pub source: String,
+    /// The tab group (`""`: none); a group's HTTP tabs can be sent together.
+    #[serde(default)]
+    pub group: String,
 }
 
 fn yes() -> bool {
@@ -95,8 +98,13 @@ pub(super) struct SentSummary {
 pub(super) struct SendOptions {
     /// `""` (auto), `"1.1"`, `"2"` or `"3"`.
     pub http: String,
-    /// Sends with `mode: "fingerprint"`.
-    pub fingerprint: bool,
+    /// `""` (off), `"source"` (the browser of the source exchange) or `"profile:<id>"`.
+    #[serde(deserialize_with = "fingerprint_compat")]
+    pub fingerprint: String,
+    /// `""` (never), `"on_site"`, `"in_scope"` or `"always"`.
+    pub follow_redirects: String,
+    /// Hops followed at most, 1..=10.
+    pub max_redirects: u8,
     /// The persona key, `""` for none.
     pub persona: String,
     /// Seconds, 1..=300.
@@ -108,12 +116,78 @@ impl Default for SendOptions {
     fn default() -> Self {
         Self {
             http: String::new(),
-            fingerprint: false,
+            fingerprint: String::new(),
+            follow_redirects: String::new(),
+            max_redirects: 10,
             persona: String::new(),
             timeout: 30,
             hooks: false,
         }
     }
+}
+
+/// A `fingerprint` setting saved as a bool by older versions: `true` is `"source"`.
+pub(super) fn fingerprint_compat<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Old(bool),
+        New(String),
+    }
+    Ok(match Saved::deserialize(d)? {
+        Saved::Old(true) => "source".to_owned(),
+        Saved::Old(false) => String::new(),
+        Saved::New(s) => s,
+    })
+}
+
+/// A browser profile fingerprint mode can present (`http.profiles`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Profile {
+    pub id: String,
+    pub browser: String,
+    pub version: String,
+    pub os: String,
+}
+
+/// The Fingerprint dropdown: its labels and the `fingerprint` value of each; "Source
+/// browser" only when there is a source exchange.
+pub(super) fn fingerprint_choices(
+    profiles: &[Profile],
+    has_source: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut labels = vec!["Fingerprint: off".to_owned()];
+    let mut values = vec![String::new()];
+    if has_source {
+        labels.push("Source browser".to_owned());
+        values.push("source".to_owned());
+    }
+    for p in profiles {
+        labels.push(format!("{} — {} {} {}", p.id, p.browser, p.version, p.os));
+        values.push(format!("profile:{}", p.id));
+    }
+    (labels, values)
+}
+
+/// Fetches `http.profiles` once a view connects; `done` gets them (none when the call failed).
+pub(super) fn load_profiles<V: 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    done: fn(&mut V, Vec<Profile>),
+) -> Task<()> {
+    request(
+        window,
+        cx,
+        false,
+        "http.profiles",
+        serde_json::json!({}),
+        move |view, result: Result<Items<Profile>, String>, _, _| {
+            done(view, result.map(|r| r.items).unwrap_or_default());
+        },
+    )
 }
 
 pub(super) enum ToolEvent {
@@ -141,6 +215,20 @@ pub(super) enum ToolEvent {
     ExportHar {
         host: Option<String>,
     },
+    /// The global `ViewPrefs` changed (persisted).
+    ViewPrefs,
+    /// Shows Proxy's HTTP history with this exchange selected.
+    RevealExchange(String),
+    /// Shows the events of stream exchange `id` in Proxy's WebSockets history.
+    OpenEventStream(String),
+    /// Selects issue `id` in All issues.
+    OpenIssue(i64),
+    /// Opens Export pack… of these hosts and exchanges.
+    ExportPack(Box<super::pack_export::PackTarget>),
+    /// Opens New issue…, on this exchange.
+    NewIssue(Option<String>),
+    /// Opens New scan… on these targets.
+    Scan(Box<super::scan_launch::ScanTarget>),
 }
 
 const OFFLINE: &str = "Not connected to kaged";

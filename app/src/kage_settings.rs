@@ -125,6 +125,9 @@ pub(super) fn list_text(key: &str, v: Option<&Value>) -> String {
         "net.routes" => items(v)
             .map(|r| format!("{} => {}", str_of(r, "host"), str_of(r, "proxy")))
             .collect(),
+        "net.dns_overrides" => items(v)
+            .map(|r| format!("{} => {}", str_of(r, "name"), str_of(r, "ip")))
+            .collect(),
         "scan.filters" => items(v)
             .map(|f| {
                 let mut line = format!("{} {}", str_of(f, "rule"), str_of(f, "action"));
@@ -214,6 +217,19 @@ pub(super) fn parse_list(key: &str, text: &str) -> Result<Value, String> {
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Value::from),
+        "net.dns_overrides" => lines
+            .map(|(n, l)| match l.split_once("=>") {
+                Some((name, ip))
+                    if !name.trim().is_empty() && ip.trim().parse::<std::net::IpAddr>().is_ok() =>
+                {
+                    Ok(json!({"name": name.trim(), "ip": ip.trim()}))
+                }
+                _ => Err(format!(
+                    "line {n}: write name => ip (an IPv4 or IPv6 address)"
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::from),
         "scan.filters" => lines
             .map(|(n, l)| {
                 let mut words = l.split_whitespace();
@@ -272,8 +288,12 @@ pub(super) fn parse_list(key: &str, text: &str) -> Result<Value, String> {
 }
 
 /// Text keys of the Kage pages, with their placeholders.
-pub(super) const TEXT_KEYS: [(&str, &str); 9] = [
+pub(super) const TEXT_KEYS: [(&str, &str); 12] = [
     ("proxy.listen", "127.0.0.1:8080"),
+    (
+        "net.upstream",
+        "http://proxy:3128 | socks5h://…  (empty: kaged's --upstream)",
+    ),
     ("pacer.rps", "10"),
     ("oast.server", "self-hosted Interactsh: host or https://…"),
     ("oast.poll_secs", "5"),
@@ -282,10 +302,19 @@ pub(super) const TEXT_KEYS: [(&str, &str); 9] = [
     ("captcha.api", "https://api.2captcha.com"),
     ("captcha.cap", "50"),
     ("browser.engine", "shardx-cdn"),
+    (
+        "backup.interval_min",
+        "0 (off): minutes between automatic backups",
+    ),
+    ("backup.keep", "10"),
 ];
 
 /// List keys edited as text, with their placeholders.
-pub(super) const LIST_KEYS: [(&str, &str); 7] = [
+pub(super) const LIST_KEYS: [(&str, &str); 8] = [
+    (
+        "net.dns_overrides",
+        "name => ip   (name: host.example or *.example)",
+    ),
     ("net.passthrough", "one host rule per line"),
     (
         "net.intercept_only",
@@ -841,7 +870,6 @@ mod view {
         }
 
         pub(in super::super) fn kage_page(&self, page: Page, cx: &Context<Self>) -> Div {
-            let t = cx.theme();
             let caption = |s: &'static str| Some(SharedString::from(s));
             let (title, rows): (&'static str, Vec<Div>) = match page {
                 Page::Proxy => {
@@ -883,29 +911,42 @@ mod view {
                                 caption("When not empty, only these hosts are decrypted."),
                                 cx,
                             ),
+                            self.listeners_section(cx),
                         ],
                     )
                 }
                 Page::Connections => {
-                    let certs = list_text("net.client_certs", self.shown("net.client_certs"));
+                    let cli = self
+                        .settings
+                        .net
+                        .net
+                        .as_ref()
+                        .and_then(|n| n.upstream_cli.clone())
+                        .filter(|u| !u.is_empty());
+                    let upstream = match cli {
+                        Some(u) => format!("Every host without a route. Empty: kaged's --upstream ({u})."),
+                        None => "Every host without a route. Empty: direct.".to_owned(),
+                    };
                     (
                         "Connections & TLS",
                         vec![
                             self.switch_row("net.verify_upstream", "Verify upstream TLS", None, cx),
                             self.list_row("net.ca_certs", "Extra CA bundles", None, cx),
+                            self.text_row("net.upstream", "Upstream proxy", Some(upstream.into()), cx),
                             self.list_row("net.routes", "Upstream proxies", caption("First match wins."), cx),
-                            self.kage_row(
-                                "net.client_certs",
-                                "Client certificates",
-                                div()
-                                    .font_family(t.mono_font_family.clone())
-                                    .typeset(CAPTION)
-                                    .text_color(t.muted_foreground)
-                                    .child(if certs.is_empty() { "None".to_owned() } else { certs })
-                                    .into_any_element(),
-                                caption("Add or remove with net.cert_add / net.cert_rm."),
+                            self.list_row(
+                                "net.dns_overrides",
+                                "DNS overrides",
+                                caption("DNS mode (a dns listener) answers these names itself; first match wins."),
                                 cx,
                             ),
+                            self.switch_row(
+                                "net.dns_strip_ech",
+                                "Strip ECH in DNS mode",
+                                caption("Removes the ech key from HTTPS/SVCB answers so clients send a plain ClientHello (the authority section is dropped)."),
+                                cx,
+                            ),
+                            self.certs_section(cx),
                         ],
                     )
                 }
@@ -989,7 +1030,24 @@ mod view {
                         self.switch_row("browser.widevine", "Widevine", None, cx),
                     ],
                 ),
-                Page::Appearance | Page::Layout => ("", Vec::new()),
+                Page::Project => (
+                    "Project",
+                    vec![
+                        self.text_row(
+                            "backup.interval_min",
+                            "Backup every",
+                            caption("Minutes between automatic .kpack backups while traffic changes; 0 turns them off."),
+                            cx,
+                        ),
+                        self.text_row(
+                            "backup.keep",
+                            "Backups kept",
+                            caption("The newest backups kept in <project>/backups/."),
+                            cx,
+                        ),
+                    ],
+                ),
+                Page::Appearance | Page::Layout | Page::Shortcuts => ("", Vec::new()),
             };
             v_flex()
                 .gap_1()
@@ -1045,6 +1103,21 @@ mod tests {
         assert_eq!(
             parse_list("scan.filters", &list_text("scan.filters", Some(&filters))).unwrap(),
             filters
+        );
+        let overrides =
+            json!([{"name": "*.a.test", "ip": "10.0.0.1"}, {"name": "b.test", "ip": "::1"}]);
+        assert_eq!(
+            parse_list(
+                "net.dns_overrides",
+                &list_text("net.dns_overrides", Some(&overrides))
+            )
+            .unwrap(),
+            overrides
+        );
+        assert!(
+            parse_list("net.dns_overrides", "a.test => nope")
+                .unwrap_err()
+                .starts_with("line 1")
         );
         assert_eq!(
             parse_list("net.passthrough", " a.com \nb.com").unwrap(),

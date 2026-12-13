@@ -704,8 +704,15 @@ mod tests {
         };
         let h = o.hit(id).expect("read").expect("stored");
         let short = h.json();
-        assert_eq!((short["q_type"].as_str(), short["full_id"].as_str()), (Some("AAAA"), Some("abc.n")));
-        assert_eq!(short["raw"].as_str().map(|r| r.chars().count()), Some(2049), "clipped with …");
+        assert_eq!(
+            (short["q_type"].as_str(), short["full_id"].as_str()),
+            (Some("AAAA"), Some("abc.n"))
+        );
+        assert_eq!(
+            short["raw"].as_str().map(|r| r.chars().count()),
+            Some(2049),
+            "clipped with …"
+        );
         let full = h.full_json();
         assert_eq!(full["raw"].as_str().map(str::len), Some(3000));
         assert_eq!(full["raw_response"], "answer");

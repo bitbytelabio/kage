@@ -18,7 +18,9 @@ use gpui::{
         h_flex, h_resizable,
         input::{InputEvent, InputState},
         menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
-        resizable_panel, v_flex,
+        resizable_panel,
+        tooltip::Tooltip,
+        v_flex,
     },
     prelude::*,
     *,
@@ -47,6 +49,9 @@ use super::{
 /// The Protocol dropdown, and the `http.send` `http` value of each choice.
 const PROTOCOLS: &[&str] = &["Auto", "HTTP/1.1", "HTTP/2", "HTTP/3"];
 const PROTOCOL_VALUES: [&str; 4] = ["", "1.1", "2", "3"];
+/// The Redirects dropdown, and the `http.send` `follow_redirects` value of each choice.
+const REDIRECTS: &[&str] = &["Redirects: never", "On-site", "In-scope", "Always"];
+const REDIRECT_VALUES: [&str; 4] = ["", "on_site", "in_scope", "always"];
 
 /// The saved tabs, under the project's data directory.
 const TABS_FILE: &str = "_desktop/repeater.json";
@@ -71,6 +76,8 @@ struct Sent {
     warning: Option<String>,
     /// The comparison with the `diff` exchange: `status_equal`, `changed`, ….
     diff: Option<Value>,
+    /// With follow_redirects: every hop, the original first.
+    redirects: Vec<Value>,
 }
 
 /// The tabs file: `{"version":1,"active","next","tabs":[…]}`.
@@ -101,6 +108,8 @@ pub(super) struct Named<T> {
     name: String,
     #[serde(default)]
     color: String,
+    #[serde(default)]
+    group: String,
     #[serde(flatten)]
     form: T,
 }
@@ -202,9 +211,20 @@ fn send_args(
     if !opts.http.is_empty() && !opts.hooks {
         args["http"] = json!(opts.http);
     }
-    if opts.fingerprint && !source.is_empty() && !opts.hooks {
-        args["mode"] = json!("fingerprint");
-        args["from"] = json!(source);
+    // Hooks send through the proxy, which presents its own TLS hello.
+    if !opts.hooks {
+        match opts.fingerprint.as_str() {
+            "source" if !source.is_empty() => {
+                args["fingerprint"] = json!("source");
+                args["from"] = json!(source);
+            }
+            f if f.starts_with("profile:") => args["fingerprint"] = json!(f),
+            _ => {}
+        }
+    }
+    if !opts.follow_redirects.is_empty() {
+        args["follow_redirects"] = json!(opts.follow_redirects);
+        args["max_redirects"] = json!(opts.max_redirects.clamp(1, 10));
     }
     if !opts.persona.is_empty() {
         args["persona"] = json!(opts.persona);
@@ -542,6 +562,8 @@ struct Tab {
     name: String,
     /// A `widgets::HIGHLIGHTS` name, `""` for none.
     color: String,
+    /// The tab group, `""` for none; a group's tabs sit together in the strip.
+    group: String,
     body: Body,
     /// Saves the tabs when a client tab's form changes.
     _edited: Option<Subscription>,
@@ -609,6 +631,7 @@ impl HttpTab {
             at: self.at,
             opts: self.opts.clone(),
             source: self.source.clone(),
+            group: String::new(),
         }
     }
 }
@@ -619,22 +642,90 @@ fn saved_tab(tab: &Tab, cx: &App) -> SavedTab {
         Named {
             name: tab.name.clone(),
             color: tab.color.clone(),
+            group: tab.group.clone(),
             form,
         }
     }
     match &tab.body {
-        Body::Http(http) => SavedTab::Http(http.state(&tab.name, &tab.color, cx)),
+        Body::Http(http) => SavedTab::Http(RepeaterTab {
+            group: tab.group.clone(),
+            ..http.state(&tab.name, &tab.color, cx)
+        }),
         Body::Ws(ws) => SavedTab::Ws(named(tab, ws.read(cx).form(cx))),
         Body::Grpc(c) => SavedTab::Grpc(named(tab, c.read(cx).form(cx))),
         Body::Graphql(c) => SavedTab::Graphql(named(tab, c.read(cx).form(cx))),
     }
 }
 
-/// The tab whose name is being edited.
+/// The tab whose name (or, with `group`, new group name) is being edited.
 struct Rename {
     key: usize,
     input: Entity<InputState>,
+    group: bool,
     _subscription: Subscription,
+}
+
+/// A Repeater tab being dragged to a new place in the strip.
+#[derive(Clone)]
+struct DraggedTab {
+    key: usize,
+    name: SharedString,
+}
+
+/// What follows the pointer while a tab is dragged.
+struct DragLabel(SharedString);
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded(px(6.))
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(self.0.clone())
+    }
+}
+
+/// `http.send_group` modes, as the Send group menu names them.
+const GROUP_MODES: [(&str, &str); 3] = [
+    ("Sequence", "sequence"),
+    ("Parallel", "parallel"),
+    ("Single packet", "single_packet"),
+];
+
+/// One `http.send_group` item.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct GroupItem {
+    i: usize,
+    id: String,
+    s: i64,
+    ms: i64,
+    len: i64,
+    error: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct GroupSent {
+    items: Vec<GroupItem>,
+}
+
+/// `tabs` reordered so each group's tabs are contiguous, at its first tab's place; ungrouped
+/// tabs keep their order. Returns the new order as indexes into `groups`.
+fn grouped_order(groups: &[&str]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    let first = |i: usize| {
+        if groups[i].is_empty() {
+            i
+        } else {
+            groups.iter().position(|g| *g == groups[i]).unwrap_or(i)
+        }
+    };
+    order.sort_by_key(|&i| (first(i), i));
+    order
 }
 
 pub(super) struct RepeaterView {
@@ -647,6 +738,9 @@ pub(super) struct RepeaterView {
     /// The Persona dropdown's keys (`persona.ls`).
     personas: Vec<String>,
     personas_task: Option<Task<()>>,
+    /// Browser profiles the Fingerprint dropdown lists (`http.profiles`).
+    profiles: Vec<shared::Profile>,
+    profiles_task: Option<Task<()>>,
     /// Saves the tabs with the project (the main window's Repeater).
     persist: bool,
     /// The tabs file the tabs were loaded from and are saved to.
@@ -665,6 +759,11 @@ pub(super) struct RepeaterView {
     /// Tabs of Repeater windows closed with no window to show them in (quit, project
     /// switch): saved after the shown tabs.
     adopted: Vec<SavedTab>,
+    /// Groups whose tabs the strip hides.
+    collapsed: HashSet<String>,
+    group_mode: usize,
+    group_task: Option<Task<()>>,
+    group_error: Option<String>,
 }
 
 impl EventEmitter<ToolEvent> for RepeaterView {}
@@ -679,6 +778,8 @@ impl RepeaterView {
             renaming: None,
             personas: Vec::new(),
             personas_task: None,
+            profiles: Vec::new(),
+            profiles_task: None,
             persist: false,
             file: None,
             dirty: false,
@@ -689,6 +790,10 @@ impl RepeaterView {
             written: Arc::new(Mutex::new(0)),
             notice: None,
             adopted: Vec::new(),
+            collapsed: HashSet::new(),
+            group_mode: 0,
+            group_task: None,
+            group_error: None,
         }
     }
 
@@ -701,6 +806,12 @@ impl RepeaterView {
     /// Once the daemon answers: the persona keys, then the project's saved tabs.
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_personas(window, cx);
+        if self.profiles.is_empty() {
+            self.profiles_task = Some(shared::load_profiles(window, cx, |view: &mut Self, p| {
+                view.profiles_task = None;
+                view.profiles = p;
+            }));
+        }
         if self.persist {
             self.load(window, cx);
         }
@@ -789,25 +900,43 @@ impl RepeaterView {
             SavedTab::Http(state) => {
                 self.restore_http(state, window, cx);
             }
-            SavedTab::Ws(Named { name, color, form }) => {
+            SavedTab::Ws(Named {
+                name,
+                color,
+                group,
+                form,
+            }) => {
                 let ws = cx.new(|cx| WsRepeater::restored(form, window, cx));
-                self.push_tab(name, color, Body::Ws(ws), window, cx);
+                let ix = self.push_tab(name, color, Body::Ws(ws), window, cx);
+                self.tabs[ix].group = group;
             }
-            SavedTab::Grpc(Named { name, color, form }) => {
+            SavedTab::Grpc(Named {
+                name,
+                color,
+                group,
+                form,
+            }) => {
                 let client = cx.new(|cx| {
                     let mut client = GrpcClient::new(window, cx);
                     client.restore(form, window, cx);
                     client
                 });
-                self.push_tab(name, color, Body::Grpc(client), window, cx);
+                let ix = self.push_tab(name, color, Body::Grpc(client), window, cx);
+                self.tabs[ix].group = group;
             }
-            SavedTab::Graphql(Named { name, color, form }) => {
+            SavedTab::Graphql(Named {
+                name,
+                color,
+                group,
+                form,
+            }) => {
                 let client = cx.new(|cx| {
                     let mut client = GraphqlClient::new(window, cx);
                     client.restore(form, window, cx);
                     client
                 });
-                self.push_tab(name, color, Body::Graphql(client), window, cx);
+                let ix = self.push_tab(name, color, Body::Graphql(client), window, cx);
+                self.tabs[ix].group = group;
             }
         }
     }
@@ -828,6 +957,7 @@ impl RepeaterView {
             window,
             cx,
         );
+        self.tabs[ix].group = state.group;
         if let Some(Tab {
             body: Body::Http(tab),
             ..
@@ -1036,6 +1166,7 @@ impl RepeaterView {
             key: self.next_key,
             name,
             color,
+            group: String::new(),
             body,
             _edited: edited,
         });
@@ -1250,8 +1381,233 @@ impl RepeaterView {
         self.renaming = Some(Rename {
             key,
             input,
+            group: false,
             _subscription: subscription,
         });
+        cx.notify();
+    }
+
+    /// Asks for a new group name for tab `ix` in place of its label.
+    fn start_new_group(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let key = tab.key;
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Group name"));
+        input.update(cx, |s, cx| s.focus(window, cx));
+        let subscription =
+            cx.subscribe_in(&input, window, |view, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    view.finish_rename(true, window, cx);
+                }
+            });
+        self.renaming = Some(Rename {
+            key,
+            input,
+            group: true,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Puts tab `ix` in `group` (`""`: none), beside the group's other tabs.
+    fn set_group(&mut self, ix: usize, group: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        tab.group = group.to_owned();
+        self.regroup();
+        self.changed(window, cx);
+        cx.notify();
+    }
+
+    /// Keeps each group's tabs together; the shown tab stays shown.
+    fn regroup(&mut self) {
+        let active = self.tabs.get(self.active).map(|t| t.key);
+        let order = {
+            let groups: Vec<&str> = self.tabs.iter().map(|t| t.group.as_str()).collect();
+            grouped_order(&groups)
+        };
+        let mut old: Vec<Option<Tab>> = std::mem::take(&mut self.tabs)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.tabs = order.into_iter().filter_map(|i| old[i].take()).collect();
+        if let Some(key) = active {
+            self.active = self.tabs.iter().position(|t| t.key == key).unwrap_or(0);
+        }
+    }
+
+    /// The groups the tabs use, in strip order.
+    fn groups(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for t in &self.tabs {
+            if !t.group.is_empty() && !out.contains(&t.group) {
+                out.push(t.group.clone());
+            }
+        }
+        out
+    }
+
+    /// Drops dragged tab `key` at tab `to`'s place, taking `to`'s group.
+    fn drop_tab(&mut self, key: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(from) = self.tabs.iter().position(|t| t.key == key) else {
+            return;
+        };
+        let Some(target_key) = self.tabs.get(to).map(|t| t.key) else {
+            return;
+        };
+        if target_key == key {
+            return;
+        }
+        let active = self.tabs.get(self.active).map(|t| t.key);
+        let mut tab = self.tabs.remove(from);
+        tab.group = self
+            .tabs
+            .iter()
+            .find(|t| t.key == target_key)
+            .map(|t| t.group.clone())
+            .unwrap_or_default();
+        let at = self
+            .tabs
+            .iter()
+            .position(|t| t.key == target_key)
+            .unwrap_or(self.tabs.len());
+        let at = if from <= at { at + 1 } else { at };
+        self.tabs.insert(at.min(self.tabs.len()), tab);
+        self.regroup();
+        if let Some(k) = active {
+            self.active = self.tabs.iter().position(|t| t.key == k).unwrap_or(0);
+        }
+        self.changed(window, cx);
+        cx.notify();
+    }
+
+    /// Shows or hides the tabs of `group` in the strip.
+    fn toggle_group(&mut self, group: String, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(&group) {
+            self.collapsed.insert(group);
+        }
+        cx.notify();
+    }
+
+    /// Sends the HTTP tabs of the shown tab's group together (`mode`: `http.send_group`'s).
+    fn send_group(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(group) = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.group.clone())
+            .filter(|g| !g.is_empty())
+        else {
+            return;
+        };
+        if self.group_task.is_some() {
+            return;
+        }
+        let mut keys = Vec::new();
+        let mut requests = Vec::new();
+        let mut opts = None;
+        for tab in &self.tabs {
+            let Body::Http(http) = &tab.body else {
+                continue;
+            };
+            if tab.group != group {
+                continue;
+            }
+            let target = http.target.read(cx).value().trim().to_owned();
+            if !target.starts_with("http://") && !target.starts_with("https://") {
+                self.group_error = Some(format!(
+                    "{}: enter the target as http(s)://host[:port].",
+                    tab.name
+                ));
+                cx.notify();
+                return;
+            }
+            let request = http.request.read(cx);
+            let raw = httpx::to_wire_with(&request.text(cx), request.update_length());
+            let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
+            requests.push(json!({"raw": raw, "url": url}));
+            keys.push(tab.key);
+            if self.tabs.get(self.active).is_some_and(|a| a.key == tab.key) || opts.is_none() {
+                opts = Some(http.opts.clone());
+            }
+        }
+        if requests.len() < 2 {
+            self.group_error = Some(format!("Group {group} needs at least 2 HTTP tabs."));
+            cx.notify();
+            return;
+        }
+        let opts = opts.unwrap_or_default();
+        let mut args = json!({"requests": requests, "mode": mode, "timeout": opts.timeout});
+        if !opts.http.is_empty() {
+            args["http"] = json!(opts.http);
+        }
+        if !opts.persona.is_empty() {
+            args["persona"] = json!(opts.persona);
+        }
+        self.group_error = None;
+        self.group_task = Some(shared::request_abortable(
+            window,
+            cx,
+            true,
+            "http.send_group",
+            args,
+            move |view: &mut Self, result: Result<GroupSent, String>, window, cx| {
+                view.group_task = None;
+                let sent = match result {
+                    Ok(s) => s,
+                    Err(e) => {
+                        view.group_error = Some(e);
+                        cx.notify();
+                        return;
+                    }
+                };
+                for item in sent.items {
+                    let Some(&key) = keys.get(item.i) else {
+                        continue;
+                    };
+                    let Some(tab) = view.http_mut(key) else {
+                        continue;
+                    };
+                    if let Some(e) = item.error.filter(|e| !e.is_empty()) {
+                        tab.error = Some(e);
+                        continue;
+                    }
+                    if item.id.is_empty() {
+                        continue;
+                    }
+                    let summary = SentSummary {
+                        id: item.id.clone(),
+                        s: u16::try_from(item.s).unwrap_or_default(),
+                        len: u64::try_from(item.len).unwrap_or_default(),
+                        ms: u64::try_from(item.ms).unwrap_or_default(),
+                        t: events::now(),
+                    };
+                    tab.error = None;
+                    tab.summary = Some(send_summary(&summary));
+                    tab.history.push(summary);
+                    tab.at = tab.history.len() - 1;
+                    tab.pending = true;
+                }
+                // The shown tab loads its new response now; the others when shown.
+                if let Some(Tab {
+                    key,
+                    body: Body::Http(tab),
+                    ..
+                }) = view.tabs.get_mut(view.active)
+                    && tab.pending
+                    && let Some(id) = tab.history.get(tab.at).map(|s| s.id.clone())
+                {
+                    let key = *key;
+                    tab.pending = false;
+                    tab.response
+                        .update(cx, |r, cx| r.load(Some(id.clone()), window, cx));
+                    view.reflect(key, id, window, cx);
+                }
+                view.changed(window, cx);
+                cx.notify();
+            },
+        ));
         cx.notify();
     }
 
@@ -1262,6 +1618,16 @@ impl RepeaterView {
         };
         let wanted = rename.input.read(cx).value().trim().to_owned();
         let ix = self.tabs.iter().position(|t| t.key == rename.key);
+        if rename.group {
+            if let Some(ix) = ix
+                && commit
+                && !wanted.is_empty()
+            {
+                self.set_group(ix, &wanted, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(ix) = ix
             && commit
             && !wanted.is_empty()
@@ -1444,7 +1810,10 @@ impl RepeaterView {
                     ms: u64::try_from(sent.ms).unwrap_or_default(),
                     t: events::now(),
                 };
-                tab.summary = Some(send_summary(&summary));
+                tab.summary = Some(match sent.redirects.len() {
+                    0 | 1 => send_summary(&summary),
+                    n => format!("↪ {} redirects · {}", n - 1, send_summary(&summary)),
+                });
                 tab.history.push(summary);
                 tab.at = tab.history.len() - 1;
                 tab.pending = false;
@@ -1698,17 +2067,48 @@ impl RepeaterView {
         }
     }
 
-    /// The tab strip: colour dots, the name being edited, and each tab's menu.
+    /// The tab strip: group chips (click to fold a group), colour dots, the name being
+    /// edited, each tab's menu; tabs drag to a new place (and into the group dropped on).
     fn strip_tabs(&self, cx: &Context<Self>) -> Div {
         let m = widgets::metrics(cx);
         let t = cx.theme();
         let count = self.tabs.len();
-        h_flex()
-            .flex_none()
-            .gap_1()
-            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                if let Some(rename) = self.renaming.as_ref().filter(|r| r.key == tab.key) {
-                    return div()
+        let groups = self.groups();
+        let mut items: Vec<AnyElement> = Vec::new();
+        let mut last_group = String::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if !tab.group.is_empty() && tab.group != last_group {
+                let group = tab.group.clone();
+                let folded = self.collapsed.contains(&group);
+                let n = self.tabs.iter().filter(|x| x.group == group).count();
+                items.push(
+                    Button::new(ElementId::Name(format!("repeater-group-{group}").into()))
+                        .ghost()
+                        .xsmall()
+                        .icon(if folded {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .label(format!("{group} ({n})"))
+                        .tooltip(if folded {
+                            "Show this group's tabs"
+                        } else {
+                            "Hide this group's tabs"
+                        })
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.toggle_group(group.clone(), cx)),
+                        )
+                        .into_any_element(),
+                );
+            }
+            last_group = tab.group.clone();
+            if i != self.active && !tab.group.is_empty() && self.collapsed.contains(&tab.group) {
+                continue;
+            }
+            if let Some(rename) = self.renaming.as_ref().filter(|r| r.key == tab.key) {
+                items.push(
+                    div()
                         .id(("repeater-rename", tab.key))
                         .w(px(160.))
                         .capture_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| {
@@ -1717,59 +2117,90 @@ impl RepeaterView {
                                 view.finish_rename(false, window, cx);
                             }
                         }))
-                        .child(widgets::input(&rename.input, "Tab name", cx))
-                        .into_any_element();
-                }
-                let active = i == self.active;
-                let label = SharedString::from(tab.name.clone());
-                let dot = widgets::highlight_color(&tab.color);
-                let button = Button::new(("repeater-tab", tab.key))
-                    .ghost()
-                    .small()
-                    .h(m.control)
-                    .px_3()
-                    .rounded(px(6.))
-                    .accessibility_label(label.clone())
-                    .selected(active)
-                    // Every tab has the border, so selecting one never shifts its neighbours.
-                    .border_1()
-                    .when(active, |b| {
-                        b.bg(m.tab_active)
-                            .border_color(m.tab_active_border)
-                            .text_color(t.accent_foreground)
-                    })
-                    .when(!active, |b| {
-                        b.border_color(transparent_black())
-                            .text_color(t.muted_foreground)
-                    })
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .when_some(dot, |el, color| {
-                                el.child(div().flex_none().size(px(8.)).rounded_full().bg(color))
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(widgets::ui_size(cx)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(label),
-                            ),
-                    )
-                    .on_click(cx.listener(move |view, _, window, cx| view.activate(i, window, cx)));
-                let view = cx.weak_entity();
-                let facts = TabFacts {
-                    i,
-                    count,
-                    http: matches!(tab.body, Body::Http(_)),
-                    color: tab.color.clone(),
-                };
+                        .child(widgets::input(
+                            &rename.input,
+                            if rename.group {
+                                "Group name"
+                            } else {
+                                "Tab name"
+                            },
+                            cx,
+                        ))
+                        .into_any_element(),
+                );
+                continue;
+            }
+            let active = i == self.active;
+            let label = SharedString::from(tab.name.clone());
+            let dot = widgets::highlight_color(&tab.color);
+            let button = Button::new(("repeater-tab", tab.key))
+                .ghost()
+                .small()
+                .h(m.control)
+                .px_3()
+                .rounded(px(6.))
+                .accessibility_label(label.clone())
+                .selected(active)
+                // Every tab has the border, so selecting one never shifts its neighbours.
+                .border_1()
+                .when(active, |b| {
+                    b.bg(m.tab_active)
+                        .border_color(m.tab_active_border)
+                        .text_color(t.accent_foreground)
+                })
+                .when(!active, |b| {
+                    b.border_color(transparent_black())
+                        .text_color(t.muted_foreground)
+                })
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .when_some(dot, |el, color| {
+                            el.child(div().flex_none().size(px(8.)).rounded_full().bg(color))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(widgets::ui_size(cx)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label.clone()),
+                        ),
+                )
+                .on_click(cx.listener(move |view, _, window, cx| view.activate(i, window, cx)));
+            let view = cx.weak_entity();
+            let facts = TabFacts {
+                i,
+                count,
+                http: matches!(tab.body, Body::Http(_)),
+                color: tab.color.clone(),
+                group: tab.group.clone(),
+                groups: groups.clone(),
+            };
+            let drop_view = cx.weak_entity();
+            let accent = t.primary;
+            items.push(
                 div()
                     .id(("repeater-tab-menu", tab.key))
+                    .rounded(px(6.))
+                    .border_l_2()
+                    .border_color(transparent_black())
                     .child(button)
+                    .on_drag(
+                        DraggedTab {
+                            key: tab.key,
+                            name: label,
+                        },
+                        |drag, _, _, cx| cx.new(|_| DragLabel(drag.name.clone())),
+                    )
+                    .drag_over::<DraggedTab>(move |style, _, _, _| style.border_color(accent))
+                    .on_drop(move |drag: &DraggedTab, window, cx| {
+                        let _ = drop_view.update(cx, |v, cx| v.drop_tab(drag.key, i, window, cx));
+                    })
                     .context_menu(move |menu, window, cx| tab_menu(&view, &facts, menu, window, cx))
-                    .into_any_element()
-            }))
+                    .into_any_element(),
+            );
+        }
+        h_flex().flex_none().gap_1().children(items)
     }
 }
 
@@ -1780,6 +2211,9 @@ struct TabFacts {
     /// It can be duplicated (HTTP tabs).
     http: bool,
     color: String,
+    /// The tab's group and every group in use.
+    group: String,
+    groups: Vec<String>,
 }
 
 fn tab_menu(
@@ -1801,7 +2235,30 @@ fn tab_menu(
     };
     let colors = view.clone();
     let current = facts.color.clone();
+    let grouping = view.clone();
+    let (group, groups) = (facts.group.clone(), facts.groups.clone());
     menu.item(item("Rename…", false, RepeaterView::start_rename))
+        .submenu("Group", window, cx, move |mut menu, _, _| {
+            let pick = |label: String, name: String, checked: bool| {
+                let view = grouping.clone();
+                PopupMenuItem::new(label)
+                    .checked(checked)
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |v, cx| v.set_group(i, &name, window, cx));
+                    })
+            };
+            menu = menu.item(pick("None".into(), String::new(), group.is_empty()));
+            for g in &groups {
+                menu = menu.item(pick(g.clone(), g.clone(), *g == group));
+            }
+            let view = grouping.clone();
+            menu.separator()
+                .item(
+                    PopupMenuItem::new("New group…").on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |v, cx| v.start_new_group(i, window, cx));
+                    }),
+                )
+        })
         .submenu("Color", window, cx, move |mut menu, _, _| {
             let none = std::iter::once(("", "None"));
             for (name, label) in none.chain(HIGHLIGHTS) {
@@ -2006,6 +2463,48 @@ impl Render for RepeaterView {
                             .disabled(!sending)
                             .on_click(cx.listener(|view, _, _, cx| view.cancel(cx))),
                     )
+                    .when(!self.tabs[self.active].group.is_empty(), |el| {
+                        let mode = self.group_mode;
+                        let view = cx.weak_entity();
+                        el.child(widgets::split_button(
+                            "repeater-send-group",
+                            widgets::button(
+                                "repeater-send-group-main",
+                                format!("Send group: {}", GROUP_MODES[mode].0),
+                                cx,
+                            )
+                            .loading(self.group_task.is_some())
+                            .tooltip("Send every HTTP tab of this tab's group together")
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.send_group(GROUP_MODES[mode].1, window, cx)
+                                },
+                            )),
+                            false,
+                            "Send group mode",
+                            self.group_task.is_some(),
+                            move |mut menu, _, _| {
+                                for (i, (label, value)) in GROUP_MODES.iter().enumerate() {
+                                    let view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(*label).checked(i == mode).on_click(
+                                            move |_, window, cx| {
+                                                let _ = view.update(cx, |v, cx| {
+                                                    v.group_mode = i;
+                                                    v.send_group(value, window, cx);
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            },
+                            cx,
+                        ))
+                    })
+                    .when_some(self.group_error.clone(), |el, e| {
+                        el.child(div().min_w_0().truncate().text_color(t.danger).child(e))
+                    })
                     .child(
                         Button::new("repeater-back")
                             .ghost()
@@ -2102,22 +2601,48 @@ impl Render for RepeaterView {
                     .when(opts.hooks, |el| {
                         el.child(widgets::label("Protocol: set by the proxy (Hooks)", cx))
                     })
-                    .child(
-                        Checkbox::new("repeater-fingerprint")
-                            .label("Browser fingerprint")
-                            .checked(opts.fingerprint && !tab.source.is_empty())
-                            .disabled(tab.source.is_empty() || opts.hooks)
-                            .tooltip(if tab.source.is_empty() {
-                                "Needs a request sent here from a recorded exchange"
-                            } else {
-                                "Send with the TLS and HTTP/2 fingerprint of the browser that \
-                                 made the recorded exchange"
+                    .child({
+                        let (labels, values) =
+                            shared::fingerprint_choices(&self.profiles, !tab.source.is_empty());
+                        let selected = values
+                            .iter()
+                            .position(|v| *v == opts.fingerprint)
+                            .unwrap_or(0);
+                        div()
+                            .id("repeater-fingerprint-box")
+                            .when(opts.hooks, |el| el.opacity(0.5))
+                            .tooltip(|w, cx| {
+                                Tooltip::new(
+                                    "Send with a browser's TLS ClientHello and HTTP/2 start: the \
+                                     source exchange's browser or a profile (not with Hooks)",
+                                )
+                                .build(w, cx)
                             })
-                            .on_click(cx.listener(|view, on: &bool, window, cx| {
-                                let on = *on;
-                                view.set_option(window, cx, |o| o.fingerprint = on)
-                            })),
-                    )
+                            .child(widgets::choice_list(
+                                "repeater-fingerprint",
+                                labels.into_iter().map(SharedString::from).collect(),
+                                selected,
+                                cx,
+                                move |view: &mut Self, i, window, cx| {
+                                    let value = values.get(i).cloned().unwrap_or_default();
+                                    view.set_option(window, cx, |o| o.fingerprint = value)
+                                },
+                            ))
+                    })
+                    .child(widgets::choice(
+                        "repeater-redirects",
+                        REDIRECTS,
+                        REDIRECT_VALUES
+                            .iter()
+                            .position(|&v| v == opts.follow_redirects)
+                            .unwrap_or(0),
+                        cx,
+                        |view: &mut Self, i, window, cx| {
+                            view.set_option(window, cx, |o| {
+                                o.follow_redirects = REDIRECT_VALUES[i].to_owned()
+                            })
+                        },
+                    ))
                     .child(persona_menu(
                         "repeater-persona",
                         &self.personas,
@@ -2268,6 +2793,7 @@ mod tests {
         RepeaterTab {
             name: "Login".into(),
             color: "red".into(),
+            group: "auth".into(),
             target: "https://example.com".into(),
             request: "POST /login HTTP/1.1\nHost: example.com\n\na=1\n".into(),
             update_length: false,
@@ -2281,13 +2807,24 @@ mod tests {
             at: 0,
             opts: SendOptions {
                 http: "2".into(),
-                fingerprint: true,
+                fingerprint: "source".into(),
+                follow_redirects: "on_site".into(),
+                max_redirects: 3,
                 persona: "alice".into(),
                 timeout: 90,
                 hooks: true,
             },
             source: "1764999999-1".into(),
         }
+    }
+
+    #[test]
+    fn groups_stay_together_in_first_seen_order() {
+        assert_eq!(
+            grouped_order(&["", "a", "", "b", "a", "b", ""]),
+            [0, 1, 4, 2, 3, 5, 6]
+        );
+        assert_eq!(grouped_order(&[]), Vec::<usize>::new());
     }
 
     #[test]
@@ -2305,6 +2842,13 @@ mod tests {
         assert!(bare.update_length);
         assert_eq!(bare.opts.timeout, 30);
         assert!(bare.sends.is_empty());
+        // Tabs saved before the Fingerprint dropdown held a bool.
+        let old: RepeaterTab = serde_json::from_str(
+            r#"{"name":"1","target":"","request":"","opts":{"fingerprint":true}}"#,
+        )
+        .expect("old tab");
+        assert_eq!(old.opts.fingerprint, "source");
+        assert_eq!(old.opts.max_redirects, 10);
     }
 
     #[test]
@@ -2318,6 +2862,7 @@ mod tests {
                 SavedTab::Ws(Named {
                     name: "WS 3".into(),
                     color: String::new(),
+                    group: "auth".into(),
                     form: WsForm {
                         url: "wss://example.com/ws".into(),
                         headers: "Cookie: a=1".into(),
@@ -2327,12 +2872,13 @@ mod tests {
                         to_server: false,
                         persona: "bob".into(),
                         hooks: true,
-                        fingerprint: true,
+                        fingerprint: "source".into(),
                     },
                 }),
                 SavedTab::Grpc(Named {
                     name: "gRPC 4".into(),
                     color: "blue".into(),
+                    group: String::new(),
                     form: GrpcForm {
                         endpoint: "https://api:443".into(),
                         method: "pkg.Svc/Get".into(),
@@ -2347,6 +2893,7 @@ mod tests {
                 SavedTab::Graphql(Named {
                     name: "GraphQL 5".into(),
                     color: String::new(),
+                    group: String::new(),
                     form: GraphqlForm {
                         url: "https://api/graphql".into(),
                         transport: "get".into(),
@@ -2538,7 +3085,11 @@ mod tests {
         assert_eq!(args["set_header"], json!(["X-A: 1"]));
         assert_eq!(args["body"], "hi");
         assert_eq!(args["hooks"], true);
-        assert_eq!(args.get("mode"), None, "proxy mode wins over a fingerprint");
+        assert_eq!(
+            args.get("fingerprint"),
+            None,
+            "proxy mode wins over a fingerprint"
+        );
         assert_eq!(args.get("http"), None, "the proxy picks the protocol");
         assert_eq!(args["persona"], "alice");
         assert_eq!(args["timeout"], 90);
@@ -2547,13 +3098,25 @@ mod tests {
         let args = send_args(raw.into(), "https://x/a?b=1".into(), &opts, "ex1", None);
         assert_eq!(args["raw"], raw);
         assert_eq!(args["http"], "2");
-        assert_eq!(args["mode"], "fingerprint");
+        assert_eq!(args["fingerprint"], "source");
         assert_eq!(
             args["from"], "ex1",
             "the fingerprint is the source exchange's"
         );
+        assert_eq!(
+            (&args["follow_redirects"], &args["max_redirects"]),
+            (&json!("on_site"), &json!(3))
+        );
         let args = send_args(raw.into(), "https://x/a?b=1".into(), &opts, "", None);
-        assert_eq!(args.get("mode"), None, "no source, no fingerprint");
+        assert_eq!(
+            args.get("fingerprint"),
+            None,
+            "no source, no source fingerprint"
+        );
+        opts.fingerprint = "profile:chrome-133-macos".into();
+        let args = send_args(raw.into(), "https://x/a?b=1".into(), &opts, "", None);
+        assert_eq!(args["fingerprint"], "profile:chrome-133-macos");
+        assert_eq!(args.get("from"), None, "a profile needs no source");
         let plain = send_args(
             String::new(),
             String::new(),

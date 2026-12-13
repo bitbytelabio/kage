@@ -30,10 +30,31 @@ pub(super) struct Traffic {
     pub last_annotated: Vec<u64>,
     /// What the last `annotate` wrote, for views listing rows not loaded here.
     pub last_mark: Mark,
-    /// Bumped by every `remove_hosts` and `clear`.
+    /// Bumped by every `remove_hosts`, `remove_ids` and `clear`.
     pub removed: u64,
-    /// The hosts the last removal dropped (`None`: every row).
-    pub last_removed: Option<Vec<String>>,
+    /// What the last removal dropped.
+    pub last_removed: Removal,
+}
+
+/// What a `history.rm` deleted.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum Removal {
+    #[default]
+    All,
+    /// Every exchange of these host names (`hostname`).
+    Hosts(Vec<String>),
+    Ids(Vec<String>),
+}
+
+impl Removal {
+    /// Whether the removal deleted row `r`.
+    pub(super) fn drops(&self, r: &Row) -> bool {
+        match self {
+            Removal::All => true,
+            Removal::Hosts(hosts) => hosts.contains(&hostname(&r.url)),
+            Removal::Ids(ids) => ids.contains(&r.id),
+        }
+    }
 }
 
 /// One `history.annotate` write: the ids and the fields it set (`None`: left alone).
@@ -187,7 +208,7 @@ impl Traffic {
         self.older = None;
         self.revision += 1;
         self.removed += 1;
-        self.last_removed = None;
+        self.last_removed = Removal::All;
         cx.notify();
     }
 
@@ -231,19 +252,36 @@ impl Traffic {
         };
     }
 
-    /// Drops the rows of these host names (`hostname`), after `history.rm` deleted them.
-    pub(super) fn remove_hosts(&mut self, hosts: &[String], cx: &mut Context<Self>) {
-        self.drop_hosts(hosts);
+    /// Drops the rows `history.rm` deleted.
+    pub(super) fn remove(&mut self, removal: Removal, cx: &mut Context<Self>) {
+        match &removal {
+            Removal::All => return self.clear(cx),
+            Removal::Hosts(hosts) => self.drop_hosts(hosts),
+            Removal::Ids(ids) => self.drop_ids(ids),
+        }
         self.removed += 1;
-        self.last_removed = Some(hosts.to_vec());
+        self.last_removed = removal;
         cx.notify();
+    }
+
+    fn drop_hosts(&mut self, hosts: &[String]) {
+        self.drop_where(|r| hosts.contains(&hostname(&r.url)));
+    }
+
+    fn drop_ids(&mut self, ids: &[String]) {
+        if ids.len() > 16 {
+            let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            self.drop_where(|r| ids.contains(r.id.as_str()));
+        } else {
+            self.drop_where(|r| ids.contains(&r.id));
+        }
     }
 
     /// Survivors keep their numbers: views holding numbers (a frozen Logger) still name the
     /// same exchanges.
-    fn drop_hosts(&mut self, hosts: &[String]) {
+    fn drop_where(&mut self, gone: impl Fn(&Row) -> bool) {
         let before = self.rows.len();
-        self.rows.retain(|r| !hosts.contains(&hostname(&r.url)));
+        self.rows.retain(|r| !gone(r));
         let removed = before - self.rows.len();
         if removed == 0 {
             return;
@@ -511,5 +549,16 @@ mod tests {
         assert!(t.rows.is_empty());
         t.add(vec![at("f", "http://c.test/")]);
         assert_eq!(t.rows[0].n, 12);
+        t.add(vec![at("g", "http://c.test/"), at("h", "http://d.test/")]);
+        t.drop_ids(&["f".into(), "h".into(), "missing".into()]);
+        let ids: Vec<(&str, u64)> = t.rows.iter().map(|r| (r.id.as_str(), r.n)).collect();
+        assert_eq!(
+            ids,
+            [("g", 14)],
+            "ids drop exactly those rows, numbers kept"
+        );
+        assert_eq!(t.hosts(), ["c.test"]);
+        assert!(Removal::Ids(vec!["g".into()]).drops(&t.rows[0]));
+        assert!(!Removal::Hosts(vec!["d.test".into()]).drops(&t.rows[0]));
     }
 }

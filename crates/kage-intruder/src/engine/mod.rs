@@ -442,7 +442,10 @@ pub(crate) struct EngineCore {
     upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
     /// The TLS hello HTTPS connections present and the policy they verify with.
     #[cfg(feature = "browser-fingerprint")]
-    fingerprint: Option<(Arc<kage_engine::ClientFingerprint>, kage_engine::UpstreamTlsPolicy)>,
+    fingerprint: Option<(
+        Arc<kage_engine::ClientFingerprint>,
+        kage_engine::UpstreamTlsPolicy,
+    )>,
 }
 
 impl EngineCore {

@@ -47,7 +47,9 @@ pub(super) struct WsForm {
     pub to_server: bool,
     pub persona: String,
     pub hooks: bool,
-    pub fingerprint: bool,
+    /// `""`, `"source"` (the browser of `from`) or `"profile:<id>"`.
+    #[serde(deserialize_with = "shared::fingerprint_compat")]
+    pub fingerprint: String,
 }
 
 impl Default for WsForm {
@@ -61,7 +63,7 @@ impl Default for WsForm {
             to_server: true,
             persona: String::new(),
             hooks: false,
-            fingerprint: false,
+            fingerprint: String::new(),
         }
     }
 }
@@ -136,9 +138,12 @@ fn open_args(form: &WsForm) -> Result<Value, String> {
         }
     } else {
         args["from"] = json!(form.from);
-        if form.fingerprint {
+        if form.fingerprint == "source" {
             args["fingerprint"] = json!("source");
         }
+    }
+    if form.fingerprint.starts_with("profile:") {
+        args["fingerprint"] = json!(form.fingerprint);
     }
     if !form.persona.is_empty() {
         args["persona"] = json!(form.persona);
@@ -194,7 +199,10 @@ pub(super) struct WsRepeater {
     personas: Vec<String>,
     personas_task: Option<Task<()>>,
     hooks: bool,
-    fingerprint: bool,
+    fingerprint: String,
+    /// Browser profiles the Fingerprint dropdown lists.
+    profiles: Vec<shared::Profile>,
+    profiles_task: Option<Task<()>>,
     editor: Entity<MessageView>,
     to_server: bool,
     /// Index into [`FRAMES`]; Binary: the editor holds base64.
@@ -328,6 +336,11 @@ impl WsRepeater {
             personas_task: None,
             hooks: form.hooks,
             fingerprint: form.fingerprint,
+            profiles: Vec::new(),
+            profiles_task: Some(shared::load_profiles(window, cx, |v: &mut Self, p| {
+                v.profiles_task = None;
+                v.profiles = p;
+            })),
             editor,
             to_server: form.to_server,
             frame,
@@ -764,7 +777,7 @@ impl WsRepeater {
             to_server: self.to_server,
             persona: self.persona.clone(),
             hooks: self.hooks,
-            fingerprint: self.fingerprint,
+            fingerprint: self.fingerprint.clone(),
         }
     }
 
@@ -964,20 +977,25 @@ impl Render for WsRepeater {
                         cx.notify();
                     })),
             )
-            .child(
-                Checkbox::new("wsr-fingerprint")
-                    .label("Browser fingerprint")
-                    .tooltip(
-                        "Use the TLS fingerprint of the browser that made the recorded connection",
-                    )
-                    .checked(self.fingerprint && !self.from.is_empty())
-                    .disabled(self.from.is_empty())
-                    .on_click(cx.listener(|view, on: &bool, _, cx| {
-                        view.fingerprint = *on;
+            .child({
+                let (labels, values) =
+                    shared::fingerprint_choices(&self.profiles, !self.from.is_empty());
+                let selected = values
+                    .iter()
+                    .position(|v| *v == self.fingerprint)
+                    .unwrap_or(0);
+                widgets::choice_list(
+                    "wsr-fingerprint",
+                    labels.into_iter().map(SharedString::from).collect(),
+                    selected,
+                    cx,
+                    move |view: &mut Self, i, _, cx| {
+                        view.fingerprint = values.get(i).cloned().unwrap_or_default();
                         cx.emit(Edited);
                         cx.notify();
-                    })),
-            );
+                    },
+                )
+            });
         let row2 = widgets::toolbar(cx)
             .flex_wrap()
             .py_1()
@@ -1112,7 +1130,7 @@ mod tests {
         let own = WsForm {
             url: " wss://example.com/ws ".into(),
             headers: "Cookie: a=1\n\n".into(),
-            fingerprint: true,
+            fingerprint: "source".into(),
             ..WsForm::default()
         };
         assert_eq!(
@@ -1125,7 +1143,7 @@ mod tests {
             from: "1765000000-1".into(),
             persona: "bob".into(),
             hooks: true,
-            fingerprint: true,
+            fingerprint: "source".into(),
             ..WsForm::default()
         };
         assert_eq!(

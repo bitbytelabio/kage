@@ -14,23 +14,25 @@ pub(super) enum Page {
     Collaborator,
     MailCaptcha,
     Browser,
+    Project,
     Appearance,
     Layout,
+    Shortcuts,
 }
 
 /// (page, title, group, search words: the row labels and keys on it)
-const PAGES: [(Page, &str, &str, &str); 9] = [
+const PAGES: [(Page, &str, &str, &str); 11] = [
     (
         Page::Proxy,
         "Proxy listener",
         "Kage",
-        "listener port proxy.listen invisible pass-through passthrough decrypt intercept_only",
+        "listener port proxy.listen invisible pass-through passthrough decrypt intercept_only listeners reverse socks5 transparent dns",
     ),
     (
         Page::Connections,
         "Connections & TLS",
         "Kage",
-        "verify upstream tls ca bundles routes upstream proxy client certificates mtls",
+        "verify upstream tls ca bundles routes upstream proxy client certificates mtls pkcs11 pkcs12 dns overrides ech",
     ),
     (
         Page::Pools,
@@ -63,6 +65,12 @@ const PAGES: [(Page, &str, &str, &str); 9] = [
         "browser engine shardx widevine",
     ),
     (
+        Page::Project,
+        "Project",
+        "Kage",
+        "backup interval keep back up now linked projects links save temporary project",
+    ),
+    (
         Page::Appearance,
         "Appearance",
         "User interface",
@@ -73,6 +81,12 @@ const PAGES: [(Page, &str, &str, &str); 9] = [
         "Layout & startup",
         "User interface",
         "event log height reset layout",
+    ),
+    (
+        Page::Shortcuts,
+        "Shortcuts",
+        "User interface",
+        "keyboard shortcuts hotkeys keymap keys go to palette record",
     ),
 ];
 
@@ -99,6 +113,10 @@ pub(super) struct Settings {
     pub(super) lists: Vec<(&'static str, Entity<EditorState>)>,
     /// Parse errors of list editors, by key.
     pub(super) list_errors: HashMap<&'static str, String>,
+    /// Listeners and client certificates.
+    pub(super) net: net_settings::NetForms,
+    /// Backups, links, Save temporary project as…, and shortcut recording.
+    pub(super) project: project_settings::ProjectForms,
 }
 
 impl Settings {
@@ -159,6 +177,8 @@ impl Settings {
             fields,
             lists,
             list_errors: HashMap::new(),
+            net: net_settings::NetForms::new(window, cx),
+            project: project_settings::ProjectForms::new(window, cx),
         }
     }
 }
@@ -166,8 +186,9 @@ impl Settings {
 /// The page that edits Kage setting `key`.
 pub(super) fn page_of(key: &str) -> Page {
     match key {
-        "net.ca_certs" | "net.routes" => Page::Connections,
+        "net.ca_certs" | "net.routes" | "net.dns_overrides" | "net.upstream" => Page::Connections,
         "pools" => Page::Pools,
+        "backup.interval_min" | "backup.keep" => Page::Project,
         "scan.disabled" | "scan.filters" => Page::Scanner,
         _ => Page::Proxy,
     }
@@ -198,6 +219,9 @@ impl Desktop {
         s.search.focus_handle(cx).focus(window, cx);
         self.sync_fields(window, cx);
         self.load_config(window, cx);
+        self.load_net(window, cx);
+        self.load_links();
+        self.settings.project.recording = None;
     }
 
     fn sync_fields(&self, window: &mut Window, cx: &mut App) {
@@ -590,10 +614,19 @@ impl Desktop {
             None => div().child("No matching settings"),
             Some(Page::Appearance) => self.appearance(cx),
             Some(Page::Layout) => self.layout_page(cx),
+            Some(Page::Shortcuts) => self.shortcuts_page(cx),
+            Some(Page::Project) => v_flex()
+                .child(self.kage_page(Page::Project, cx))
+                .child(self.project_extras(cx)),
             Some(page) => self.kage_page(page, cx),
         };
         v_flex()
             .size_full()
+            .on_key_down(cx.listener(|app, e: &KeyDownEvent, _, cx| {
+                if app.recorded(&e.keystroke, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 h_flex()
                     .h(px(44.))
@@ -676,6 +709,7 @@ mod tests {
             ("net.intercept_only", Page::Proxy),
             ("net.ca_certs", Page::Connections),
             ("net.routes", Page::Connections),
+            ("net.dns_overrides", Page::Connections),
             ("scan.disabled", Page::Scanner),
             ("scan.filters", Page::Scanner),
             ("pools", Page::Pools),

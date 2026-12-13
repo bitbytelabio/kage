@@ -80,7 +80,10 @@ const PAYLOAD_TYPES: &[&str] = &[
     "Runtime file",
     "Dates",
     "Brute forcer",
+    "Bundled wordlist",
 ];
+/// Index of "Bundled wordlist" in [`PAYLOAD_TYPES`].
+const WORDLIST_KIND: usize = 8;
 /// Brute forcer sets larger than this are refused before the attack starts.
 const MAX_BRUTE: u64 = 1_000_000;
 const REDIRECT_MODES: &[&str] = &["Never", "On-site only", "In-scope only", "Always"];
@@ -355,6 +358,8 @@ struct PayloadSet {
     width: Entity<InputState>,
     /// This set's processing rules, in order.
     process: Vec<String>,
+    /// Bundled wordlist: its name (`intruder.wordlists`).
+    wordlist: String,
 }
 
 /// The `xss:` generator for the picked category, browser (0 = any) and interaction filter.
@@ -411,6 +416,7 @@ impl PayloadSet {
             length: number("Length", "4", window, cx),
             width: number("Width", "0", window, cx),
             process: Vec::new(),
+            wordlist: String::new(),
         }
     }
 
@@ -446,6 +452,7 @@ impl PayloadSet {
         out.xss_browser = self.xss_browser;
         out.xss_no_interaction = self.xss_no_interaction;
         out.process = self.process.clone();
+        out.wordlist = self.wordlist.clone();
         out
     }
 
@@ -519,6 +526,12 @@ impl PayloadSet {
                     return Err("Pick a file.".into());
                 }
                 Ok(json!(format!("file:{path}")))
+            }
+            WORDLIST_KIND => {
+                if self.wordlist.is_empty() {
+                    return Err("Pick a bundled wordlist.".into());
+                }
+                Ok(json!(format!("wordlist:{}", self.wordlist)))
             }
             6 => {
                 let text = |f: &Entity<InputState>| f.read(cx).value().trim().to_owned();
@@ -597,6 +610,21 @@ struct Attack {
     redirects: usize,
     max_hops: Entity<InputState>,
     retries: Entity<InputState>,
+    /// Request cap (HTTP modes), Turbo Script time and operation budgets, connections, pacing,
+    /// resource pool (index into the view's pools + 1; 0 = default) and TLS fingerprint.
+    max_requests: Entity<InputState>,
+    timeout: Entity<InputState>,
+    max_ops: Entity<InputState>,
+    concurrency: Entity<InputState>,
+    rps: Entity<InputState>,
+    pool: usize,
+    fingerprint: String,
+    /// Turbo Script: `target.base_input`, and whether its editor shows.
+    base_input: Entity<EditorState>,
+    base_open: bool,
+    /// The job's log (`job.show` result.log) and error.
+    log: Entity<EditorState>,
+    log_task: Option<Task<()>>,
     settings_open: bool,
     job: Option<i64>,
     job_state: String,
@@ -669,6 +697,14 @@ pub(super) struct IntruderView {
     examples_task: Option<Task<()>>,
     examples_error: Option<String>,
     personas: Personas,
+    /// Bundled wordlists (`intruder.wordlists`): name and entry count.
+    wordlists: Vec<(String, i64)>,
+    wordlists_task: Option<Task<()>>,
+    /// Resource pools (`pool.ls`) the Pool choice offers.
+    pools: Vec<String>,
+    /// Browser profiles the Fingerprint choice offers (`http.profiles`).
+    profiles: Vec<shared::Profile>,
+    profiles_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -691,6 +727,11 @@ impl IntruderView {
             examples_task: None,
             examples_error: None,
             personas: Personas::default(),
+            wordlists: Vec::new(),
+            wordlists_task: None,
+            pools: Vec::new(),
+            profiles: Vec::new(),
+            profiles_task: None,
             _subscriptions: Vec::new(),
         }
     }
@@ -700,6 +741,36 @@ impl IntruderView {
         self.personas
             .load(|v: &mut Self| &mut v.personas, window, cx);
         self.load_hosted(window, cx);
+        self.profiles_task = Some(shared::load_profiles(window, cx, |view: &mut Self, p| {
+            view.profiles_task = None;
+            view.profiles = p;
+        }));
+        self.wordlists_task = Some(shared::spawn(
+            window,
+            cx,
+            |mut api| async move {
+                let lists: Items<Value> =
+                    live::call(&mut api, false, "intruder.wordlists", json!({})).await?;
+                let pools = super::identity::names(&mut api, "pool.ls", "name").await?;
+                Ok((lists.items, pools))
+            },
+            |view: &mut Self, result: Result<(Vec<Value>, Vec<String>), String>, _, cx| {
+                view.wordlists_task = None;
+                if let Ok((lists, pools)) = result {
+                    view.wordlists = lists
+                        .iter()
+                        .filter_map(|w| {
+                            Some((
+                                w["name"].as_str()?.to_owned(),
+                                w["count"].as_i64().unwrap_or(0),
+                            ))
+                        })
+                        .collect();
+                    view.pools = pools;
+                }
+                cx.notify();
+            },
+        ));
     }
 
     /// Lists the hosted files (Runtime file payloads).
@@ -925,6 +996,25 @@ impl IntruderView {
             redirects: 0,
             max_hops: number("Max hops", "10", window, cx),
             retries: number("Retries", "3", window, cx),
+            max_requests: number("Max requests", "10000", window, cx),
+            timeout: field("Seconds (default 86400)", window, cx),
+            max_ops: field("Operations (default 50000000)", window, cx),
+            concurrency: number("Connections", "5", window, cx),
+            rps: field("RPS", window, cx),
+            pool: 0,
+            fingerprint: String::new(),
+            base_input: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .soft_wrap(true)
+                    .placeholder("target.base_input (optional)")
+            }),
+            base_open: false,
+            log_task: None,
+            log: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .soft_wrap(true)
+                    .placeholder("The job's log shows here")
+            }),
             settings_open: false,
             job: None,
             job_state: String::new(),
@@ -1143,7 +1233,9 @@ impl IntruderView {
             "process": process,
             "label": format!("Intruder {}", a.name),
         });
-        if let Err(e) = Self::settings_args(a, &mut args, true, cx) {
+        if let Err(e) = Self::settings_args(a, &mut args, true, cx)
+            .and_then(|()| self.pacing_args(a, &mut args, cx))
+        {
             self.attacks[ix].error = Some(e);
             cx.notify();
             return;
@@ -1190,8 +1282,51 @@ impl IntruderView {
             args["follow_redirects"] = json!(REDIRECT_KEYS[a.redirects]);
             args["max_redirects"] = json!(int(&a.max_hops, "Max hops", 1..=10)?);
         }
-        if args.get("script").is_none() {
+        let script = args.get("script").is_some();
+        if !script {
             args["retries"] = json!(int(&a.retries, "Retries", 0..=10)?);
+            args["concurrency"] = json!(int(&a.concurrency, "Concurrency", 1..=64)?);
+        }
+        args["max_requests"] = json!(int(&a.max_requests, "Max requests", 1..=10_000_000)?);
+        if script {
+            let optional =
+                |f: &Entity<InputState>, name: &str, range: std::ops::RangeInclusive<i64>| {
+                    if f.read(cx).value().trim().is_empty() {
+                        Ok(None)
+                    } else {
+                        int(f, name, range).map(Some)
+                    }
+                };
+            if let Some(t) = optional(&a.timeout, "Timeout", 1..=86_400)? {
+                args["timeout"] = json!(t);
+            }
+            if let Some(n) = optional(&a.max_ops, "Max ops", 1..=50_000_000)? {
+                args["max_ops"] = json!(n);
+            }
+        }
+        if !a.fingerprint.is_empty() {
+            args["fingerprint"] = json!(a.fingerprint);
+        }
+        Ok(())
+    }
+
+    /// Pacing shared by every mode: `rps` and the resource pool.
+    fn pacing_args(&self, a: &Attack, args: &mut Value, cx: &App) -> Result<(), String> {
+        let rps = a.rps.read(cx).value().trim().to_owned();
+        if !rps.is_empty() {
+            let n: f64 = rps
+                .parse()
+                .ok()
+                .filter(|n: &f64| *n > 0.0)
+                .ok_or("RPS must be a number above 0.")?;
+            args["rps"] = json!(n);
+        }
+        if let Some(pool) = a
+            .pool
+            .checked_sub(1)
+            .and_then(|i| self.pools.iter().filter(|p| *p != "default").nth(i))
+        {
+            args["pool"] = json!(pool);
         }
         Ok(())
     }
@@ -1289,7 +1424,19 @@ impl IntruderView {
         if !prelude.is_empty() {
             args["prelude"] = json!(prelude);
         }
-        if let Err(e) = Self::settings_args(a, &mut args, false, cx) {
+        let ws_concurrency = a
+            .concurrency
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|n| (1..=32).contains(n))
+            .ok_or_else(|| "Concurrency must be 1 to 32 in WebSocket mode.".to_owned());
+        if let Err(e) = Self::settings_args(a, &mut args, false, cx)
+            .and_then(|()| ws_concurrency.map(|n| args["concurrency"] = json!(n)))
+            .and_then(|()| self.pacing_args(a, &mut args, cx))
+        {
             self.attacks[ix].error = Some(e);
             cx.notify();
             return;
@@ -1333,7 +1480,13 @@ impl IntruderView {
         if !payloads.is_empty() {
             args["payloads"] = json!(payloads);
         }
-        if let Err(e) = Self::settings_args(a, &mut args, true, cx) {
+        let base_input = a.base_input.read(cx).value().to_string();
+        if !base_input.trim().is_empty() {
+            args["base_input"] = json!(base_input);
+        }
+        if let Err(e) = Self::settings_args(a, &mut args, true, cx)
+            .and_then(|()| self.pacing_args(a, &mut args, cx))
+        {
             self.attacks[ix].error = Some(e);
             cx.notify();
             return;
@@ -1440,6 +1593,9 @@ impl IntruderView {
             }
             a.job_state = job.state.clone();
             a.job_progress = progress;
+            if !job.error.is_empty() {
+                a.error = Some(job.error.clone());
+            }
             if job.state == "running" {
                 running = true;
             } else {
@@ -1449,6 +1605,7 @@ impl IntruderView {
         }
         for key in reload {
             self.load_rows(key, window, cx);
+            self.refresh_log(key, window, cx);
         }
         if running {
             self.debounce
@@ -1467,6 +1624,29 @@ impl IntruderView {
         cx.notify();
     }
 
+    /// Reads attack `key`'s job log again (the job paused or ended).
+    fn refresh_log(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.attack_mut(key).and_then(|a| a.job) else {
+            return;
+        };
+        let task = shared::request(
+            window,
+            cx,
+            false,
+            "job.show",
+            json!({"job": job.to_string()}),
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                if let (Ok(v), Some(a)) = (result, view.attack_mut(key)) {
+                    let log = job_log(&v);
+                    a.log.update(cx, |e, cx| e.set_value(log, window, cx));
+                }
+            },
+        );
+        if let Some(a) = self.attack_mut(key) {
+            a.log_task = Some(task);
+        }
+    }
+
     /// Reads attack `key`'s job once: a job that ended before its id was known emits no
     /// later job list.
     fn check_job(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1479,8 +1659,15 @@ impl IntruderView {
             false,
             "job.show",
             json!({"job": job.to_string()}),
-            |view: &mut Self, result: Result<Job, String>, window, cx| {
-                if let Ok(job) = result {
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                let Ok(v) = result else {
+                    return;
+                };
+                if let Some(a) = view.attack_mut(key) {
+                    let log = job_log(&v);
+                    a.log.update(cx, |e, cx| e.set_value(log, window, cx));
+                }
+                if let Ok(job) = serde_json::from_value::<Job>(v) {
                     view.jobs(&[job], window, cx);
                 }
             },
@@ -1762,6 +1949,18 @@ impl IntruderView {
         let extract = a.extract.read(cx).value().to_string();
         let hops = a.max_hops.read(cx).value().to_string();
         let retries = a.retries.read(cx).value().to_string();
+        let numbers: Vec<String> = [
+            &a.max_requests,
+            &a.timeout,
+            &a.max_ops,
+            &a.concurrency,
+            &a.rps,
+        ]
+        .iter()
+        .map(|f| f.read(cx).value().to_string())
+        .collect();
+        let base_input = a.base_input.read(cx).value().to_string();
+        let (pool, fingerprint) = (a.pool, a.fingerprint.clone());
         let (mode, attack, persona, url_encode, redirects, ws_from) = (
             a.mode,
             a.attack,
@@ -1784,6 +1983,16 @@ impl IntruderView {
         b.redirects = redirects;
         b.ws_from = ws_from;
         b.sets = sets;
+        b.pool = pool;
+        b.fingerprint = fingerprint;
+        let fields = [
+            b.max_requests.clone(),
+            b.timeout.clone(),
+            b.max_ops.clone(),
+            b.concurrency.clone(),
+            b.rps.clone(),
+        ];
+        let base_e = b.base_input.clone();
         let (editor, script_e, payloads_e, grep_e, extract_e) = (
             b.editor.clone(),
             b.script.clone(),
@@ -1799,6 +2008,10 @@ impl IntruderView {
         extract_e.update(cx, |e, cx| e.set_value(extract, window, cx));
         fill(&hops_f, hops, window, cx);
         fill(&retries_f, retries, window, cx);
+        for (f, v) in fields.iter().zip(numbers) {
+            fill(f, v, window, cx);
+        }
+        base_e.update(cx, |e, cx| e.set_value(base_input, window, cx));
         cx.notify();
     }
 
@@ -2128,7 +2341,37 @@ impl IntruderView {
                     )
                     .into_any_element()
             }
-            (Some(_), 8..) => div().into_any_element(),
+            (Some(set), WORDLIST_KIND) => {
+                let names: Vec<SharedString> = std::iter::once(SharedString::from("Choose a wordlist…"))
+                    .chain(self.wordlists.iter().map(|(n, c)| SharedString::from(format!("{n} ({c})"))))
+                    .collect();
+                let picked = self
+                    .wordlists
+                    .iter()
+                    .position(|(n, _)| *n == set.wordlist)
+                    .map_or(0, |i| i + 1);
+                v_flex()
+                    .gap_2()
+                    .child(widgets::choice_list(
+                        "bundled-wordlist",
+                        names,
+                        picked,
+                        cx,
+                        move |view: &mut Self, i, _, cx| {
+                            let Some(name) = i.checked_sub(1).and_then(|i| view.wordlists.get(i)).map(|(n, _)| n.clone())
+                            else {
+                                return;
+                            };
+                            if let Some(s) = view.attacks.get_mut(view.active).and_then(|a| a.sets.get_mut(position)) {
+                                s.wordlist = name;
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(widgets::label("kaged expands the bundled list when the attack starts.", cx))
+                    .into_any_element()
+            }
+            (Some(_), 9..) => div().into_any_element(),
             (Some(set), _) => v_flex()
                 .gap_2()
                 .child(
@@ -2650,6 +2893,99 @@ impl IntruderView {
                                 ),
                         )
                     })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(widgets::label("Max requests", cx))
+                            .child(div().w(px(80.)).child(widgets::input(
+                                &a.max_requests,
+                                "Max requests",
+                                cx,
+                            )))
+                            .when(a.mode == SCRIPT_MODE, |el| {
+                                el.child(widgets::label("Timeout s", cx))
+                                    .child(div().w(px(80.)).child(widgets::input(
+                                        &a.timeout,
+                                        "Timeout seconds",
+                                        cx,
+                                    )))
+                                    .child(widgets::label("Max ops", cx))
+                                    .child(
+                                        div()
+                                            .w(px(110.))
+                                            .child(widgets::input(&a.max_ops, "Max ops", cx)),
+                                    )
+                            }),
+                    )
+                    .child({
+                        let (labels, values) = shared::fingerprint_choices(&self.profiles, false);
+                        let at = values.iter().position(|v| *v == a.fingerprint).unwrap_or(0);
+                        h_flex()
+                            .gap_2()
+                            .child(widgets::label("TLS fingerprint", cx))
+                            .child(widgets::choice_list(
+                                "intruder-fingerprint",
+                                labels.into_iter().map(SharedString::from).collect(),
+                                at,
+                                cx,
+                                move |view: &mut Self, i, _, cx| {
+                                    if let Some(a) = view.attacks.get_mut(view.active) {
+                                        a.fingerprint = values.get(i).cloned().unwrap_or_default();
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                    })
+                })
+                .child({
+                    let pools: Vec<SharedString> = std::iter::once(SharedString::from("default"))
+                        .chain(
+                            self.pools
+                                .iter()
+                                .filter(|p| *p != "default")
+                                .map(|p| p.clone().into()),
+                        )
+                        .collect();
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .when(a.mode != SCRIPT_MODE, |el| {
+                            el.child(widgets::label(
+                                if ws {
+                                    "Concurrency (1–32)"
+                                } else {
+                                    "Concurrency (1–64)"
+                                },
+                                cx,
+                            ))
+                            .child(
+                                div().w(px(50.)).child(widgets::input(
+                                    &a.concurrency,
+                                    "Concurrency",
+                                    cx,
+                                )),
+                            )
+                        })
+                        .child(widgets::label("RPS", cx))
+                        .child(div().w(px(60.)).child(widgets::input(
+                            &a.rps,
+                            "Requests per second",
+                            cx,
+                        )))
+                        .child(widgets::label("Pool", cx))
+                        .child(widgets::choice_list(
+                            "intruder-pool",
+                            pools,
+                            a.pool,
+                            cx,
+                            |view: &mut Self, i, _, cx| {
+                                if let Some(a) = view.attacks.get_mut(view.active) {
+                                    a.pool = i;
+                                }
+                                cx.notify();
+                            },
+                        ))
                 })
             })
     }
@@ -2963,6 +3299,46 @@ impl IntruderView {
                 )
             })
             .child(
+                h_flex()
+                    .flex_none()
+                    .px_3()
+                    .pt_2()
+                    .gap_2()
+                    .child(
+                        Button::new("script-base-toggle")
+                            .ghost()
+                            .xsmall()
+                            .icon(if a.base_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .accessibility_label(if a.base_open {
+                                "Hide base input"
+                            } else {
+                                "Show base input"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(a) = view.attacks.get_mut(view.active) {
+                                    a.base_open = !a.base_open;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Base input"))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .typeset(CAPTION)
+                            .font_family(t.mono_font_family.clone())
+                            .text_color(t.muted_foreground)
+                            .child("target.base_input"),
+                    ),
+            )
+            .when(a.base_open, |el| {
+                el.child(boxed(&a.base_input, "Base input").flex_none().h(px(80.)).mt_1())
+            })
+            .child(
                 div()
                     .flex_none()
                     .px_3()
@@ -2972,8 +3348,48 @@ impl IntruderView {
                     .truncate()
                     .child("fn queue_requests(target, wordlists) · fn handle_response(req, interesting) · %s = payload slot"),
             )
+            .when(a.job.is_some(), |el| {
+                el.child(div().flex_none().px_3().child(widgets::heading("Log", cx)))
+                    .child(
+                        div()
+                            .mx_3()
+                            .flex_none()
+                            .h(px(100.))
+                            .rounded(t.radius)
+                            .border_1()
+                            .border_color(t.border)
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&a.log)
+                                    .bordered(false)
+                                    .readonly(true)
+                                    .aria_label("Job log")
+                                    .h(relative(1.)),
+                            ),
+                    )
+            })
             .child(div().flex_none().px_3().pb_2().child(self.settings(a, cx)))
     }
+}
+
+/// A `job.show` reply's log lines (`result.log`), the dropped-line note, then its error.
+fn job_log(v: &Value) -> String {
+    let mut out: Vec<String> = v["result"]["log"]
+        .as_array()
+        .map(|lines| {
+            lines
+                .iter()
+                .map(|l| l.as_str().map_or_else(|| l.to_string(), str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(n) = v["result"]["log_dropped"].as_i64().filter(|n| *n > 0) {
+        out.push(format!("… {n} earlier lines dropped"));
+    }
+    if let Some(e) = v["error"].as_str().filter(|e| !e.is_empty()) {
+        out.push(format!("error: {e}"));
+    }
+    out.join("\n")
 }
 
 /// Every row of `job` after row `after` (all with `None`), page by page.
@@ -3498,6 +3914,14 @@ impl Render for IntruderView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_log_lists_lines_drops_and_error() {
+        let v =
+            json!({"error": "boom", "result": {"sent": 2, "log": ["a", "b"], "log_dropped": 3}});
+        assert_eq!(job_log(&v), "a\nb\n… 3 earlier lines dropped\nerror: boom");
+        assert_eq!(job_log(&json!({"result": {"log": []}})), "");
+    }
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
 

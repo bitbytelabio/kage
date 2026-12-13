@@ -133,7 +133,13 @@ impl Traffic {
     /// number of items, for the count skipped at the byte cap.
     pub(crate) fn import_parsed(
         &self,
-        items: impl Iterator<Item = (usize, String, std::result::Result<ParsedHarExchange, String>)>,
+        items: impl Iterator<
+            Item = (
+                usize,
+                String,
+                std::result::Result<ParsedHarExchange, String>,
+            ),
+        >,
         total: usize,
         opts: &HarImportOptions,
     ) -> HarImportResult {

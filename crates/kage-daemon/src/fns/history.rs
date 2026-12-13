@@ -1068,14 +1068,19 @@ fn text_opts(a: &Args<'_>) -> Result<kage_query::TextOpts, CallError> {
 }
 
 /// Whether `query` matches exchange `m` (no annotations; credential headers redacted).
-pub(super) fn query_matches(traffic: &Traffic, query: &kage_query::Query, m: &ExchangeMeta) -> bool {
+pub(super) fn query_matches(
+    traffic: &Traffic,
+    query: &kage_query::Query,
+    m: &ExchangeMeta,
+) -> bool {
     let x = QRow {
         m,
         hl: "",
         note: "",
     };
-    query.eval(&x, &mut |d| Some(deep_hit(traffic, m, &query.deep()[d], true, None)))
-        == kage_query::Tri::Yes
+    query.eval(&x, &mut |d| {
+        Some(deep_hit(traffic, m, &query.deep()[d], true, None))
+    }) == kage_query::Tri::Yes
 }
 
 fn parse_query(a: &Args<'_>, text: &str) -> Result<kage_query::Query, CallError> {
@@ -2251,8 +2256,14 @@ mod tests {
             Remove::Ids(vec!["1-2".to_owned(), "1-3".to_owned()])
         );
         let many: Vec<String> = (0..=MAX_RM_IDS).map(|i| format!("1-{i}")).collect();
-        assert_eq!(usage_of(remove(json!({ "ids": many }))), "ids: at most 10000 at once");
-        assert_eq!(Remove::Ids(vec!["a".into(), "b".into()]).line(1), "ids=2 n=1");
+        assert_eq!(
+            usage_of(remove(json!({ "ids": many }))),
+            "ids: at most 10000 at once"
+        );
+        assert_eq!(
+            Remove::Ids(vec!["a".into(), "b".into()]).line(1),
+            "ids=2 n=1"
+        );
         assert_eq!(Remove::All.line(3), "all n=3");
         assert_eq!(
             Remove::Hosts(vec!["a.test".to_owned(), "b.test".to_owned()]).line(2),
@@ -2290,8 +2301,16 @@ mod tests {
             .write(&s.conn(), 1)
             .expect("annotate");
         let by_id = Remove::Ids(vec![b.clone(), b.clone(), "9-9".to_owned()]);
-        assert_eq!(by_id.run(&tr, &s).expect("rm ids"), 1, "duplicates and unknown ids skipped");
-        assert_eq!(rows(&s.conn(), &[b.as_str()]), [json!({"id": b})], "its annotation went too");
+        assert_eq!(
+            by_id.run(&tr, &s).expect("rm ids"),
+            1,
+            "duplicates and unknown ids skipped"
+        );
+        assert_eq!(
+            rows(&s.conn(), &[b.as_str()]),
+            [json!({"id": b})],
+            "its annotation went too"
+        );
         let hosts = remove(json!({"hosts": ["A.TEST"]})).expect("hosts");
         assert_eq!(
             hosts.run(&tr, &s).expect("rm hosts"),

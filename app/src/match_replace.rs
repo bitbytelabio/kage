@@ -10,6 +10,7 @@ use gpui::{
         checkbox::Checkbox,
         h_flex,
         input::{Editor, EditorState, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
         table::TableState,
         v_flex,
     },
@@ -87,6 +88,11 @@ const REQUEST_TYPES: &[(&str, &str)] = &[
     ("Replace in body", "replace_body"),
     ("Replace in URL", "replace_url"),
     ("Replace in first line", "replace_first_line"),
+    ("Set body", "set_body"),
+    ("Set method", "set_method"),
+    ("Set path and query", "set_path_query"),
+    ("Respond locally (map local)", "respond"),
+    ("Send to another origin (map remote)", "set_target"),
 ];
 
 const RESPONSE_TYPES: &[(&str, &str)] = &[
@@ -96,6 +102,40 @@ const RESPONSE_TYPES: &[(&str, &str)] = &[
     ("Remove header", "delete_header"),
     ("Replace in body", "replace_body"),
     ("Replace in status line", "replace_status_line"),
+    ("Set body", "set_body"),
+    ("Set status", "set_status"),
+];
+
+/// Presets: rules the JSON editor opens with (saved as new rules).
+const PRESETS: &[(&str, &str)] = &[
+    (
+        "Strip CSP",
+        r#"{"name": "Strip CSP", "enabled": true, "phase": "response", "matchers": {}, "actions": [{"type": "delete_header", "name": "Content-Security-Policy"}, {"type": "delete_header", "name": "Content-Security-Policy-Report-Only"}]}"#,
+    ),
+    (
+        "Strip HSTS",
+        r#"{"name": "Strip HSTS", "enabled": true, "phase": "response", "matchers": {}, "actions": [{"type": "delete_header", "name": "Strict-Transport-Security"}]}"#,
+    ),
+    (
+        "Set User-Agent",
+        r#"{"name": "Set User-Agent", "enabled": true, "phase": "request", "matchers": {}, "actions": [{"type": "set_header", "name": "User-Agent", "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"}]}"#,
+    ),
+    (
+        "Disable caching",
+        r#"{"name": "Disable caching", "enabled": true, "phase": "request", "matchers": {}, "actions": [{"type": "delete_header", "name": "If-None-Match"}, {"type": "delete_header", "name": "If-Modified-Since"}, {"type": "set_header", "name": "Cache-Control", "value": "no-cache"}]}"#,
+    ),
+    (
+        "Unhide hidden inputs",
+        r#"{"name": "Unhide hidden inputs", "enabled": true, "phase": "response", "matchers": {"resp_headers": [{"name": "Content-Type", "value_regex": "html"}]}, "actions": [{"type": "replace_body", "regex": "type=[\"']hidden[\"']", "value": "type=\"text\""}]}"#,
+    ),
+    (
+        "Map local (template)",
+        r#"{"name": "Map local", "enabled": false, "phase": "request", "matchers": {"host": "example.com", "url_regex": "^/path$"}, "actions": [{"type": "respond", "value": "{\"status\": 200, \"headers\": [[\"Content-Type\", \"text/plain\"]], \"body_b64\": \"aGVsbG8K\"}"}]}"#,
+    ),
+    (
+        "Map remote (template)",
+        r#"{"name": "Map remote", "enabled": false, "phase": "request", "matchers": {"host": "example.com"}, "actions": [{"type": "set_target", "value": "https://staging.example.com"}]}"#,
+    ),
 ];
 
 const WS_TYPES: &[(&str, &str)] = &[("Replace in message", "replace_body")];
@@ -120,6 +160,50 @@ fn is_header(kind: &str) -> bool {
 
 fn is_replace(kind: &str) -> bool {
     kind.starts_with("replace_")
+}
+
+/// Header matcher lines: `Name` (present) or `Name: regex` (a value matches).
+fn header_matchers(text: &str) -> Vec<Value> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| match l.split_once(':') {
+            Some((name, re)) if !re.trim().is_empty() => {
+                json!({"name": name.trim(), "value_regex": re.trim()})
+            }
+            Some((name, _)) => json!({"name": name.trim()}),
+            None => json!({"name": l}),
+        })
+        .collect()
+}
+
+fn header_lines(matchers: &[Value]) -> String {
+    matchers
+        .iter()
+        .map(|m| {
+            let name = m["name"].as_str().unwrap_or_default();
+            match m["value_regex"].as_str().filter(|r| !r.is_empty()) {
+                Some(re) => format!("{name}: {re}"),
+                None => name.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A `respond` action's value: `{"status", "headers": [[name, value]], "body_b64"}`.
+fn respond_value(status: &str, headers: &str, body_b64: &str) -> String {
+    let headers: Vec<[&str; 2]> = headers
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| [k.trim(), v.trim()])
+        .collect();
+    json!({
+        "status": status.trim().parse::<u16>().unwrap_or(200),
+        "headers": headers,
+        "body_b64": body_b64,
+    })
+    .to_string()
 }
 
 /// A `rewrite.ls` rule.
@@ -185,6 +269,14 @@ struct Form {
     direction: &'static str,
     enabled: bool,
     note: String,
+    /// The value stays out of the API and the trace.
+    sensitive: bool,
+    /// Matchers: request header lines, request body regex, response header lines, response
+    /// body regex.
+    req_headers: String,
+    body_regex: String,
+    resp_headers: String,
+    resp_body_regex: String,
 }
 
 fn label_of(table: &[(&'static str, &'static str)], value: &str) -> &'static str {
@@ -214,7 +306,24 @@ fn rule_json(form: &Form, priority: i64) -> Value {
     if form.kind != "delete_header" {
         action.insert("value".into(), json!(form.value));
     }
+    if form.sensitive {
+        action.insert("sensitive".into(), json!(true));
+    }
     let mut matchers = Map::new();
+    let req_headers = header_matchers(&form.req_headers);
+    if form.phase != "ws_message" && !req_headers.is_empty() {
+        matchers.insert("headers".into(), json!(req_headers));
+    }
+    if form.phase != "ws_message" && !form.body_regex.is_empty() {
+        matchers.insert("body_regex".into(), json!(form.body_regex));
+    }
+    let resp_headers = header_matchers(&form.resp_headers);
+    if form.phase == "response" && !resp_headers.is_empty() {
+        matchers.insert("resp_headers".into(), json!(resp_headers));
+    }
+    if form.phase == "response" && !form.resp_body_regex.is_empty() {
+        matchers.insert("resp_body_regex".into(), json!(form.resp_body_regex));
+    }
     if !form.scope.is_empty() {
         matchers.insert("scope".into(), json!(form.scope));
     }
@@ -261,11 +370,9 @@ fn form_of(rule: &Rule) -> Option<Form> {
     let m = &rule.matchers;
     let phase = static_of(&PHASES, &rule.phase)?;
     let kind = static_of(types_of(phase), &action.r#type)?;
-    let representable = !action.sensitive
-        && m.headers.is_empty()
-        && m.resp_headers.is_empty()
-        && m.body_regex.is_empty()
-        && m.resp_body_regex.is_empty()
+    let representable = (phase != "ws_message"
+        || (m.headers.is_empty() && m.body_regex.is_empty()))
+        && (phase == "response" || (m.resp_headers.is_empty() && m.resp_body_regex.is_empty()))
         && (phase != "response" || m.methods.is_empty())
         && (phase == "response" || m.status.is_empty())
         && (phase == "ws_message" || m.direction.is_empty());
@@ -296,6 +403,11 @@ fn form_of(rule: &Rule) -> Option<Form> {
         direction: static_of(&DIRECTIONS, &m.direction)?,
         enabled: rule.enabled,
         note: rule.note.clone(),
+        sensitive: action.sensitive,
+        req_headers: header_lines(&m.headers),
+        body_regex: m.body_regex.clone(),
+        resp_headers: header_lines(&m.resp_headers),
+        resp_body_regex: m.resp_body_regex.clone(),
     })
 }
 
@@ -335,6 +447,8 @@ fn action_summary(a: &RuleAction) -> String {
         "set_body" => "Set body".to_owned(),
         "set_status" => format!("Set status {value}"),
         "set_method" => format!("Set method {value}"),
+        "set_path_query" => format!("Set path {value}"),
+        "set_target" => format!("Send to {value}"),
         "respond" => "Respond locally".to_owned(),
         other => other.to_owned(),
     }
@@ -424,6 +538,16 @@ pub(super) struct MatchReplaceView {
     status: Entity<InputState>,
     url_regex: Entity<InputState>,
     note: Entity<InputState>,
+    sensitive: bool,
+    req_headers: Entity<InputState>,
+    body_regex: Entity<InputState>,
+    resp_headers: Entity<InputState>,
+    resp_body_regex: Entity<InputState>,
+    /// Respond locally: status, header lines (`;`-separated) and the body file (base64).
+    respond_status: Entity<InputState>,
+    respond_headers: Entity<InputState>,
+    respond_body: Option<(String, String)>,
+    file_task: Option<Task<()>>,
     /// Index into [`PHASES`].
     phase: usize,
     /// Index into the phase's types.
@@ -468,6 +592,15 @@ impl MatchReplaceView {
             status: field("404, 5xx", window, cx),
             url_regex: field("URL regex", window, cx),
             note: field("Comment", window, cx),
+            sensitive: false,
+            req_headers: field("Header or Header: regex (; between)", window, cx),
+            body_regex: field("Request body regex", window, cx),
+            resp_headers: field("Header or Header: regex (; between)", window, cx),
+            resp_body_regex: field("Response body regex", window, cx),
+            respond_status: field("200", window, cx),
+            respond_headers: field("Content-Type: text/html; X-A: 1", window, cx),
+            respond_body: None,
+            file_task: None,
             phase: 0,
             kind: 0,
             regex: false,
@@ -529,7 +662,7 @@ impl MatchReplaceView {
                     Err(e) => Err(format!("Invalid JSON: {e}")),
                 }
             }
-            None => Ok(rule_json(&self.form(cx), 0)),
+            None => Ok(rule_json(&self.form_rule(cx), 0)),
         }
     }
 
@@ -788,9 +921,17 @@ impl MatchReplaceView {
             &self.status,
             &self.url_regex,
             &self.note,
+            &self.req_headers,
+            &self.body_regex,
+            &self.resp_headers,
+            &self.resp_body_regex,
+            &self.respond_status,
+            &self.respond_headers,
         ] {
             fill(input, "", window, cx);
         }
+        self.sensitive = false;
+        self.respond_body = None;
         self.editing = None;
         self.enabled = true;
         self.regex = false;
@@ -830,11 +971,78 @@ impl MatchReplaceView {
             direction: DIRECTIONS[self.direction].1,
             enabled: self.enabled,
             note: text(&self.note),
+            sensitive: self.sensitive,
+            req_headers: text(&self.req_headers).replace(';', "\n"),
+            body_regex: text(&self.body_regex),
+            resp_headers: text(&self.resp_headers).replace(';', "\n"),
+            resp_body_regex: text(&self.resp_body_regex),
         }
     }
 
+    /// The form's rule; Respond locally builds its value from the status, headers and body.
+    fn form_rule(&self, cx: &App) -> Form {
+        let mut form = self.form(cx);
+        if form.kind == "respond" {
+            form.value = respond_value(
+                &self.respond_status.read(cx).value(),
+                &self.respond_headers.read(cx).value().replace(';', "\n"),
+                self.respond_body.as_ref().map_or("", |(_, b)| b.as_str()),
+            );
+        }
+        form
+    }
+
+    /// Opens the JSON editor on preset `i`, saved as a new rule.
+    fn load_preset(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, text)) = PRESETS.get(i) else {
+            return;
+        };
+        let pretty = serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_else(|| (*text).to_owned());
+        let editor = cx.new(|cx| {
+            let mut editor = EditorState::new(window, cx)
+                .line_number(true)
+                .searchable(false)
+                .soft_wrap(true);
+            highlight::install(&mut editor, "json", cx);
+            editor
+        });
+        editor.update(cx, |e, cx| e.set_value(pretty, window, cx));
+        self.json = Some((Value::Null, editor));
+        self.editing = None;
+        cx.notify();
+    }
+
+    /// Respond locally: the body from a picked file.
+    fn pick_respond_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_task = Some(shared::pick_path(
+            window,
+            cx,
+            "Choose",
+            |view: &mut Self, path, _, cx| {
+                match std::fs::read(&path) {
+                    Ok(bytes) if bytes.len() <= 10 << 20 => {
+                        use base64::Engine as _;
+                        let name = path
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        view.respond_body = Some((
+                            name,
+                            base64::engine::general_purpose::STANDARD.encode(bytes),
+                        ));
+                    }
+                    Ok(_) => view.error = Some("The body file is over 10 MiB".into()),
+                    Err(e) => view.error = Some(format!("{}: {e}", path.display())),
+                }
+                cx.notify();
+            },
+        ));
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let form = self.form(cx);
+        let form = self.form_rule(cx);
         if is_header(form.kind) && form.header.is_empty() {
             self.error = Some("Enter the header name".into());
             cx.notify();
@@ -894,6 +1102,32 @@ impl MatchReplaceView {
             .position(|(_, d)| *d == form.direction)
             .unwrap_or(0);
         self.enabled = form.enabled;
+        self.sensitive = form.sensitive;
+        self.respond_body = None;
+        if form.kind == "respond"
+            && let Ok(v) = serde_json::from_str::<Value>(&form.value)
+        {
+            let headers: Vec<String> = v["headers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|h| Some(format!("{}: {}", h[0].as_str()?, h[1].as_str()?)))
+                .collect();
+            fill(&self.respond_status, v["status"].to_string(), window, cx);
+            fill(&self.respond_headers, headers.join("; "), window, cx);
+            if let Some(b) = v["body_b64"].as_str().filter(|b| !b.is_empty()) {
+                self.respond_body = Some(("current body".to_owned(), b.to_owned()));
+            }
+        }
+        let extra = [
+            (&self.req_headers, form.req_headers.replace('\n', "; ")),
+            (&self.body_regex, form.body_regex.clone()),
+            (&self.resp_headers, form.resp_headers.replace('\n', "; ")),
+            (&self.resp_body_regex, form.resp_body_regex.clone()),
+        ];
+        for (input, value) in extra {
+            fill(input, value, window, cx);
+        }
         let values = [
             (&self.name, form.name),
             (&self.header, form.header),
@@ -946,8 +1180,16 @@ impl MatchReplaceView {
         };
         let text = editor.read(cx).value().to_string();
         match serde_json::from_str::<Value>(&text) {
-            Ok(rule) if rule.is_object() => {
-                let call = ("rewrite.set", json!({"id": id, "rule": rule}));
+            Ok(mut rule) if rule.is_object() => {
+                let call = if id.is_null() {
+                    if rule.get("priority").is_none() {
+                        rule["priority"] =
+                            json!(self.rules.iter().map(|r| r.priority).max().unwrap_or(0) + 10);
+                    }
+                    ("rewrite.add", json!({"rule": rule}))
+                } else {
+                    ("rewrite.set", json!({"id": id, "rule": rule}))
+                };
                 self.closes = true;
                 self.run([call], window, cx);
             }
@@ -1050,14 +1292,59 @@ impl MatchReplaceView {
                                     })),
                             )
                     })
-                    .when(kind != "delete_header", |el| {
+                    .when(kind != "delete_header" && kind != "respond", |el| {
                         el.child(widgets::label(value_label, cx)).child(input(
                             &self.value,
                             value_label,
                             200.,
                         ))
+                    })
+                    .when(kind == "respond", |el| {
+                        el.child(widgets::label("Status", cx))
+                            .child(input(&self.respond_status, "Respond status", 60.))
+                            .child(widgets::label("Headers", cx))
+                            .child(input(&self.respond_headers, "Respond headers", 220.))
+                            .child(
+                                widgets::button("mr-respond-body", "Body from file…", cx)
+                                    .ghost()
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.pick_respond_body(window, cx)
+                                    })),
+                            )
+                            .when_some(self.respond_body.as_ref(), |el, (name, _)| {
+                                el.child(widgets::label(name.clone(), cx))
+                            })
+                    })
+                    .when(kind != "delete_header", |el| {
+                        el.child(
+                            Checkbox::new("mr-sensitive")
+                                .label("Sensitive")
+                                .tooltip("Keep the value out of the API, traces and snapshots")
+                                .checked(self.sensitive)
+                                .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                    view.sensitive = *on;
+                                    cx.notify();
+                                })),
+                        )
                     }),
             )
+            .when(phase != "ws_message", |el| {
+                el.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(widgets::label("Request headers", cx))
+                        .child(input(&self.req_headers, "Request header matchers", 200.))
+                        .child(widgets::label("Request body", cx))
+                        .child(input(&self.body_regex, "Request body regex", 160.))
+                        .when(phase == "response", |el| {
+                            el.child(widgets::label("Response headers", cx))
+                                .child(input(&self.resp_headers, "Response header matchers", 200.))
+                                .child(widgets::label("Response body", cx))
+                                .child(input(&self.resp_body_regex, "Response body regex", 160.))
+                        }),
+                )
+            })
             .child(
                 h_flex()
                     .flex_wrap()
@@ -1123,6 +1410,24 @@ impl MatchReplaceView {
                             .flex_1()
                             .child(widgets::input(&self.note, "Comment", cx)),
                     )
+                    .child({
+                        let view = cx.weak_entity();
+                        widgets::button("mr-presets", "Presets", cx)
+                            .ghost()
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for (i, (label, _)) in PRESETS.iter().enumerate() {
+                                    let view = view.clone();
+                                    menu = menu.item(PopupMenuItem::new(*label).on_click(
+                                        move |_, window, cx| {
+                                            let _ = view
+                                                .update(cx, |v, cx| v.load_preset(i, window, cx));
+                                        },
+                                    ));
+                                }
+                                menu
+                            })
+                    })
                     .child(
                         widgets::button(
                             "mr-submit",
@@ -1513,15 +1818,56 @@ mod tests {
         assert_eq!(form_of(&two), None);
         let body = rule_of(json!({"phase": "request", "matchers": {"body_regex": "x"},
             "actions": [{"type": "set_header", "name": "A", "value": "1"}]}));
-        assert_eq!(form_of(&body), None);
         let json = serde_json::to_value(&body.matchers).expect("matchers");
         assert!(
             json.get("headers").is_none() && json.get("resp_headers").is_none(),
             "empty header matchers are left out, not null: {json}"
         );
-        let secret = rule_of(json!({"phase": "request",
+        let ws_body = rule_of(
+            json!({"phase": "ws_message", "matchers": {"body_regex": "x"},
+            "actions": [{"type": "replace_body", "regex": "a", "value": "b"}]}),
+        );
+        assert_eq!(form_of(&ws_body), None);
+    }
+
+    #[test]
+    fn sensitive_values_matchers_and_new_types_stay_in_the_form() {
+        let secret = rule_of(json!({"id": 1, "phase": "request",
             "actions": [{"type": "set_header", "name": "A", "value": "<sensitive>", "sensitive": true}]}));
-        assert_eq!(form_of(&secret), None);
+        let form = form_of(&secret).expect("a sensitive rule is a form");
+        assert!(form.sensitive);
+        assert_eq!(form.value, "<sensitive>", "the placeholder is kept as is");
+        assert_eq!(rule_json(&form, 10)["actions"][0]["sensitive"], true);
+        let matched = Form {
+            name: "st".into(),
+            phase: "response",
+            kind: "set_status",
+            value: "200".into(),
+            req_headers: "Authorization\nX-Role: admin".into(),
+            resp_headers: "Content-Type: json".into(),
+            resp_body_regex: "error".into(),
+            ..Form::default()
+        };
+        let json = rule_json(&matched, 10);
+        assert_eq!(
+            json["matchers"]["headers"],
+            json!([{"name": "Authorization"}, {"name": "X-Role", "value_regex": "admin"}])
+        );
+        let mut with_id = json;
+        with_id["id"] = json!(2);
+        assert_eq!(form_of(&rule_of(with_id)), Some(matched));
+        let respond = respond_value("404", "Content-Type: text/plain", "aGk=");
+        assert_eq!(
+            serde_json::from_str::<Value>(&respond).unwrap(),
+            json!({"status": 404, "headers": [["Content-Type", "text/plain"]], "body_b64": "aGk="})
+        );
+        for (name, text) in PRESETS {
+            let rule: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(
+                rule["actions"].as_array().is_some_and(|a| !a.is_empty()),
+                "{name}"
+            );
+        }
     }
 
     #[test]

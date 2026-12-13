@@ -41,6 +41,12 @@ struct Hit {
     raw: String,
     /// When the daemon stored it (unix seconds).
     t: i64,
+    /// DNS: the query type (A, AAAA, TXT, …).
+    q_type: String,
+    /// The whole interaction id (with any nonce).
+    full_id: String,
+    /// What the server answered (HTTP/SMTP/…); clipped in `oast.poll`, whole in `oast.get`.
+    raw_response: String,
 }
 
 /// An `oast.ls` probe.
@@ -68,7 +74,19 @@ struct Hits {
 
 /// Hits per `oast.poll` page (the daemon's cap).
 const PAGE: usize = 200;
-const KINDS: [&str; 3] = ["HTTP", "DNS", "SMTP"];
+const KINDS: [&str; 6] = ["HTTP", "DNS", "SMTP", "LDAP", "SMB", "FTP"];
+const SIDES: [&str; 2] = ["Request", "Response"];
+
+/// The probe labels the Client choice offers, first-seen order, after "All".
+fn client_labels(probes: &[Probe]) -> Vec<String> {
+    let mut out = vec!["All".to_owned()];
+    for p in probes {
+        if !p.label.is_empty() && !out.contains(&p.label) {
+            out.push(p.label.clone());
+        }
+    }
+    out
+}
 
 /// The domain to copy: whole, or only the subdomain label without the server location.
 fn payload_text(domain: &str, with_location: bool) -> &str {
@@ -97,7 +115,12 @@ pub(super) struct CollaboratorView {
     detail: Entity<EditorState>,
     count: Entity<InputState>,
     search: Entity<InputState>,
-    kinds: [bool; 3],
+    kinds: [bool; 6],
+    /// The Client choice (index into `client_labels`; 0 = All).
+    client: usize,
+    /// The detail shows the request (0) or the response (1).
+    side: usize,
+    get_task: Option<Task<()>>,
     with_location: bool,
     selected: Option<usize>,
     last_id: i64,
@@ -145,14 +168,8 @@ impl CollaboratorView {
                     && view.selected != Some(key)
                 {
                     view.selected = Some(key);
-                    let (raw, lang) = view.hits.get(key).map_or((String::new(), "text"), |h| {
-                        let http = h.protocol.to_ascii_lowercase().starts_with("http");
-                        (h.raw.clone(), if http { "http" } else { "text" })
-                    });
-                    view.detail.update(cx, |d, cx| {
-                        d.set_highlighter(lang, cx);
-                        d.set_value(raw, window, cx);
-                    });
+                    view.show_detail(window, cx);
+                    view.load_whole(key, window, cx);
                     cx.notify();
                 }
             }),
@@ -197,7 +214,10 @@ impl CollaboratorView {
             save_task: None,
             count,
             search,
-            kinds: [true; 3],
+            kinds: [true; 6],
+            client: 0,
+            side: 0,
+            get_task: None,
             with_location: true,
             selected: None,
             last_id: 0,
@@ -237,6 +257,63 @@ impl CollaboratorView {
                 view.load(window, cx);
                 view.load_probes(window, cx);
             });
+    }
+
+    /// The selected hit's request or response in the detail editor.
+    fn show_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let side = self.side;
+        let (text, lang) =
+            self.selected
+                .and_then(|k| self.hits.get(k))
+                .map_or((String::new(), "text"), |h| {
+                    let http = h.protocol.to_ascii_lowercase().starts_with("http");
+                    let text = if side == 1 {
+                        h.raw_response.clone()
+                    } else {
+                        h.raw.clone()
+                    };
+                    (text, if http { "http" } else { "text" })
+                });
+        self.detail.update(cx, |d, cx| {
+            d.set_highlighter(lang, cx);
+            d.set_value(text, window, cx);
+        });
+    }
+
+    /// Reads hit `key` whole (`oast.get`): `oast.poll` clips the request and response.
+    fn load_whole(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.hits.get(key).map(|h| h.id) else {
+            return;
+        };
+        self.get_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "oast.get",
+            json!({"id": id}),
+            move |view: &mut Self, result: Result<Hit, String>, window, cx| {
+                view.get_task = None;
+                if let Ok(mut whole) = result
+                    && let Some(h) = view.hits.get_mut(key).filter(|h| h.id == id)
+                {
+                    whole.t = h.t;
+                    *h = whole;
+                    if view.selected == Some(key) {
+                        view.show_detail(window, cx);
+                    }
+                }
+                cx.notify();
+            },
+        ));
+    }
+
+    /// Client: shows the hits of one label's payloads and labels new payloads with it.
+    fn set_client(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.client = i;
+        if let Some(label) = client_labels(&self.probes).get(i).filter(|_| i > 0) {
+            fill(&self.label, label.clone(), window, cx);
+        }
+        self.update_table(cx);
     }
 
     /// The payloads pane: `oast.ls`, newest first.
@@ -439,6 +516,10 @@ impl CollaboratorView {
 
     fn update_table(&mut self, cx: &mut Context<Self>) {
         let needle = self.search.read(cx).value().trim().to_owned();
+        let client = client_labels(&self.probes)
+            .get(self.client)
+            .filter(|_| self.client > 0)
+            .cloned();
         self.shown = self
             .hits
             .iter()
@@ -450,6 +531,9 @@ impl CollaboratorView {
                 kind.is_none_or(|k| self.kinds[k])
                     && h.id > self.cleared
                     && self.probe_filter.as_ref().is_none_or(|p| &h.probe == p)
+                    && client
+                        .as_ref()
+                        .is_none_or(|c| &self.label_of(&h.probe) == c)
                     && (contains_ci(&h.raw, &needle)
                         || contains_ci(&h.from, &needle)
                         || contains_ci(&h.probe, &needle))
@@ -540,6 +624,8 @@ impl Render for CollaboratorView {
             .map(|h| {
                 vec![
                     ("Type", h.protocol.to_ascii_uppercase()),
+                    ("Query type", h.q_type.clone()),
+                    ("Full id", h.full_id.clone()),
                     ("From", h.from.clone()),
                     ("SMTP From", h.smtp_from.clone()),
                     (
@@ -602,6 +688,18 @@ impl Render for CollaboratorView {
                                     .py_1()
                                     .gap_2()
                                     .child(widgets::heading("Description", cx))
+                                    .child(widgets::tabs(
+                                        "oast-side",
+                                        &SIDES.map(SharedString::from),
+                                        self.side,
+                                        true,
+                                        cx,
+                                        |view: &mut Self, i, window, cx| {
+                                            view.side = i;
+                                            view.show_detail(window, cx);
+                                            cx.notify();
+                                        },
+                                    ))
                                     .child(div().flex_1())
                                     .when(has_exchange, |el| {
                                         el.child(
@@ -714,6 +812,14 @@ impl Render for CollaboratorView {
                     .px_3()
                     .py_1()
                     .gap_2()
+                    .child(widgets::label("Client", cx))
+                    .child(widgets::choice_list(
+                        "oast-client",
+                        client_labels(&self.probes).into_iter().map(SharedString::from).collect(),
+                        self.client,
+                        cx,
+                        |view: &mut Self, i, window, cx| view.set_client(i, window, cx),
+                    ))
                     .children(pills)
                     .child(div().flex_1().min_w_0().child(
                         widgets::input(&self.search, "Search interactions", cx).cleanable(true),
@@ -732,7 +838,7 @@ impl Render for CollaboratorView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hit, payload_text};
+    use super::{Hit, Probe, client_labels, payload_text};
 
     #[test]
     fn payload_without_location_keeps_the_label() {
@@ -750,5 +856,13 @@ mod tests {
         assert_eq!(hit.t, 0, "a daemon from before hit times");
         let back = serde_json::to_value(&hit).unwrap();
         assert_eq!(back["probe"], "kage://oast/n1");
+        let probe = |label: &str| Probe {
+            label: label.into(),
+            ..Probe::default()
+        };
+        assert_eq!(
+            client_labels(&[probe("a"), probe(""), probe("b"), probe("a")]),
+            ["All", "a", "b"]
+        );
     }
 }

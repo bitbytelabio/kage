@@ -105,7 +105,8 @@ impl Traffic {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::clone(&srv));
-        srv.tasks.push(tokio::spawn(serve(Arc::clone(&srv), listener)));
+        srv.tasks
+            .push(tokio::spawn(serve(Arc::clone(&srv), listener)));
         Ok(bound_addr.to_string())
     }
 
@@ -250,7 +251,10 @@ mod tests {
             listen: listen.to_owned(),
             target: "127.0.0.1:9".to_owned(),
         };
-        let bound = tr.start_tcp_reverse(cfg("127.0.0.1:0")).await.expect("start");
+        let bound = tr
+            .start_tcp_reverse(cfg("127.0.0.1:0"))
+            .await
+            .expect("start");
         assert!(!tr.stop_tcp_reverse("127.0.0.1:1").await, "unknown address");
         assert!(tr.stop_tcp_reverse(&bound).await);
         let again = tr

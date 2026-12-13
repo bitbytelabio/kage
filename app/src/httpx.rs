@@ -530,6 +530,276 @@ pub(super) fn markers_to_placeholders(text: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// A message's head lines (each with its line end), the blank line ending the head and the
+/// body, so an edit keeps every other byte and the CRLF/LF style.
+struct Lines<'a> {
+    lines: Vec<(&'a str, &'a str)>,
+    sep: &'a str,
+    body: &'a str,
+}
+
+fn lines_of(text: &str) -> Lines<'_> {
+    let mut lines = Vec::new();
+    let mut at = 0;
+    for piece in text.split_inclusive('\n') {
+        let content = piece.trim_end_matches(['\r', '\n']);
+        let eol = &piece[content.len()..];
+        if content.is_empty() && !lines.is_empty() {
+            return Lines {
+                lines,
+                sep: piece,
+                body: &text[at + piece.len()..],
+            };
+        }
+        lines.push((content, eol));
+        at += piece.len();
+    }
+    Lines {
+        lines,
+        sep: "",
+        body: "",
+    }
+}
+
+impl Lines<'_> {
+    /// The line end new lines take: the first line's, else `\n`.
+    fn eol(&self) -> &str {
+        self.lines
+            .first()
+            .map(|(_, e)| *e)
+            .filter(|e| !e.is_empty())
+            .unwrap_or("\n")
+    }
+
+    fn join(&self, lines: &[(String, String)], body: &str) -> String {
+        let mut out = String::new();
+        for (l, e) in lines {
+            out.push_str(l);
+            out.push_str(e);
+        }
+        let sep = if self.sep.is_empty() && !body.is_empty() {
+            self.eol()
+        } else {
+            self.sep
+        };
+        // The head's last line needs its end before the blank line.
+        if let Some((_, e)) = lines.last()
+            && e.is_empty()
+            && (!sep.is_empty() || !body.is_empty())
+        {
+            out.push_str(self.eol());
+        }
+        out.push_str(sep);
+        out.push_str(body);
+        out
+    }
+
+    fn owned(&self) -> Vec<(String, String)> {
+        self.lines
+            .iter()
+            .map(|(l, e)| ((*l).to_owned(), (*e).to_owned()))
+            .collect()
+    }
+}
+
+/// Percent-encoding of a query or form name or value (unreserved characters kept).
+const FORM: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+fn form_pair(name: &str, value: &str) -> String {
+    format!(
+        "{}={}",
+        percent_encoding::utf8_percent_encode(name, FORM),
+        percent_encoding::utf8_percent_encode(value, FORM)
+    )
+}
+
+/// `pairs` (`a=1&b=2`, empty pieces dropped as the Inspector lists them) with `edit` applied.
+fn edit_pairs(pairs: &str, edit: impl FnOnce(&mut Vec<String>)) -> String {
+    let mut items: Vec<String> = pairs
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    edit(&mut items);
+    items.join("&")
+}
+
+/// `text` with its request target's query replaced by `edit` of its parameters.
+fn edit_query(text: &str, edit: impl FnOnce(&mut Vec<String>)) -> String {
+    let l = lines_of(text);
+    let mut lines = l.owned();
+    let Some((start, _)) = lines.first_mut() else {
+        return text.to_owned();
+    };
+    let mut parts: Vec<&str> = start.splitn(3, ' ').collect();
+    let Some(target) = parts.get(1).copied() else {
+        return text.to_owned();
+    };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let query = edit_pairs(query, edit);
+    let new_target = if query.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{query}")
+    };
+    parts[1] = &new_target;
+    *start = parts.join(" ");
+    l.join(&lines, l.body)
+}
+
+/// Query parameter `index` set to `name=value`.
+pub(super) fn set_query_param(text: &str, index: usize, name: &str, value: &str) -> String {
+    edit_query(text, |p| {
+        if let Some(x) = p.get_mut(index) {
+            *x = form_pair(name, value);
+        }
+    })
+}
+
+pub(super) fn add_query_param(text: &str, name: &str, value: &str) -> String {
+    edit_query(text, |p| p.push(form_pair(name, value)))
+}
+
+pub(super) fn remove_query_param(text: &str, index: usize) -> String {
+    edit_query(text, |p| {
+        if index < p.len() {
+            p.remove(index);
+        }
+    })
+}
+
+/// `text` with its `application/x-www-form-urlencoded` body replaced by `edit` of its
+/// parameters.
+fn edit_form(text: &str, edit: impl FnOnce(&mut Vec<String>)) -> String {
+    let l = lines_of(text);
+    let trimmed = l.body.trim_end_matches(['\r', '\n']);
+    let tail = &l.body[trimmed.len()..];
+    let body = format!("{}{tail}", edit_pairs(trimmed, edit));
+    l.join(&l.owned(), &body)
+}
+
+pub(super) fn set_form_param(text: &str, index: usize, name: &str, value: &str) -> String {
+    edit_form(text, |p| {
+        if let Some(x) = p.get_mut(index) {
+            *x = form_pair(name, value);
+        }
+    })
+}
+
+pub(super) fn add_form_param(text: &str, name: &str, value: &str) -> String {
+    edit_form(text, |p| p.push(form_pair(name, value)))
+}
+
+pub(super) fn remove_form_param(text: &str, index: usize) -> String {
+    edit_form(text, |p| {
+        if index < p.len() {
+            p.remove(index);
+        }
+    })
+}
+
+/// Header line `index` (0: the first after the start line) set to `name: value`.
+pub(super) fn set_header(text: &str, index: usize, name: &str, value: &str) -> String {
+    let l = lines_of(text);
+    let mut lines = l.owned();
+    if let Some((line, _)) = lines.get_mut(index + 1) {
+        *line = format!("{name}: {value}");
+    }
+    l.join(&lines, l.body)
+}
+
+pub(super) fn add_header(text: &str, name: &str, value: &str) -> String {
+    let l = lines_of(text);
+    let mut lines = l.owned();
+    let eol = l.eol().to_owned();
+    if let Some((_, e)) = lines.last_mut()
+        && e.is_empty()
+    {
+        e.clone_from(&eol);
+    }
+    lines.push((format!("{name}: {value}"), eol));
+    l.join(&lines, l.body)
+}
+
+pub(super) fn remove_header(text: &str, index: usize) -> String {
+    let l = lines_of(text);
+    let mut lines = l.owned();
+    if index + 1 < lines.len() {
+        lines.remove(index + 1);
+    }
+    l.join(&lines, l.body)
+}
+
+/// The request's cookies with `edit` applied, in one `Cookie` header (dropped when empty).
+fn edit_cookies(text: &str, edit: impl FnOnce(&mut Vec<(String, String)>)) -> String {
+    let l = lines_of(text);
+    let mut lines = l.owned();
+    let at = lines
+        .iter()
+        .skip(1)
+        .position(|(line, _)| is_header(line, "cookie"))
+        .map(|i| i + 1);
+    let mut cookies: Vec<(String, String)> = at
+        .and_then(|i| lines[i].0.split_once(':').map(|(_, v)| v.to_owned()))
+        .map(|v| {
+            v.split(';')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(|c| {
+                    let (k, v) = c.split_once('=').unwrap_or((c, ""));
+                    (k.to_owned(), v.to_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    edit(&mut cookies);
+    let value = cookies
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    match (at, value.is_empty()) {
+        (Some(i), true) => {
+            lines.remove(i);
+        }
+        (Some(i), false) => {
+            let name = lines[i]
+                .0
+                .split_once(':')
+                .map_or("Cookie", |(k, _)| k)
+                .to_owned();
+            lines[i].0 = format!("{name}: {value}");
+        }
+        (None, false) => return add_header(text, "Cookie", &value),
+        (None, true) => {}
+    }
+    l.join(&lines, l.body)
+}
+
+/// Cookie `name` set to `value` (added when missing).
+pub(super) fn set_cookie(text: &str, name: &str, value: &str) -> String {
+    edit_cookies(text, |c| match c.iter_mut().find(|(k, _)| k == name) {
+        Some(x) => x.1 = value.to_owned(),
+        None => c.push((name.to_owned(), value.to_owned())),
+    })
+}
+
+/// Cookie `name` renamed to `new` with `value`.
+pub(super) fn rename_cookie(text: &str, name: &str, new: &str, value: &str) -> String {
+    edit_cookies(text, |c| match c.iter_mut().find(|(k, _)| k == name) {
+        Some(x) => *x = (new.to_owned(), value.to_owned()),
+        None => c.push((new.to_owned(), value.to_owned())),
+    })
+}
+
+pub(super) fn remove_cookie(text: &str, name: &str) -> String {
+    edit_cookies(text, |c| c.retain(|(k, _)| k != name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,5 +1048,70 @@ mod tests {
             Ok("q=%s&r=%s".to_owned())
         );
         assert!(markers_to_placeholders("§x").is_err());
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use std::prelude::v1::test;
+
+    const CRLF: &str = "POST /a?x=1&y=2 HTTP/1.1\r\nHost: h\r\nCookie: a=1; b=2\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\np=1&q=2";
+    const LF: &str = "GET /p HTTP/1.1\nHost: h\nX-A: 1\nX-A: 2\n\n";
+
+    #[test]
+    fn query_edits_target_one_parameter_and_keep_crlf() {
+        let t = set_query_param(CRLF, 1, "y", "a b&c");
+        assert!(
+            t.starts_with("POST /a?x=1&y=a%20b%26c HTTP/1.1\r\nHost: h\r\n"),
+            "{t}"
+        );
+        assert!(t.ends_with("\r\n\r\np=1&q=2"), "body kept: {t:?}");
+        assert!(remove_query_param(CRLF, 0).starts_with("POST /a?y=2 HTTP/1.1\r\n"));
+        let only = remove_query_param(&remove_query_param(CRLF, 0), 0);
+        assert!(only.starts_with("POST /a HTTP/1.1\r\n"), "{only}");
+        assert!(add_query_param(LF, "n", "v").starts_with("GET /p?n=v HTTP/1.1\n"));
+    }
+
+    #[test]
+    fn header_edits_target_an_index_among_duplicates() {
+        assert_eq!(
+            set_header(LF, 2, "X-A", "9"),
+            "GET /p HTTP/1.1\nHost: h\nX-A: 1\nX-A: 9\n\n"
+        );
+        assert_eq!(remove_header(LF, 1), "GET /p HTTP/1.1\nHost: h\nX-A: 2\n\n");
+        assert_eq!(
+            add_header(LF, "X-B", "3"),
+            "GET /p HTTP/1.1\nHost: h\nX-A: 1\nX-A: 2\nX-B: 3\n\n"
+        );
+        let crlf = add_header(CRLF, "X-B", "3");
+        assert!(
+            crlf.contains("form-urlencoded\r\nX-B: 3\r\n\r\np=1&q=2"),
+            "{crlf:?}"
+        );
+        // A head without its blank line gains no body.
+        assert_eq!(
+            add_header("GET / HTTP/1.1", "X", "1"),
+            "GET / HTTP/1.1\nX: 1\n"
+        );
+    }
+
+    #[test]
+    fn form_and_cookie_edits() {
+        assert!(set_form_param(CRLF, 0, "p", "z z").ends_with("\r\n\r\np=z%20z&q=2"));
+        assert!(remove_form_param(CRLF, 1).ends_with("\r\n\r\np=1"));
+        assert!(add_form_param(CRLF, "r", "3").ends_with("p=1&q=2&r=3"));
+        assert!(set_cookie(CRLF, "b", "9").contains("Cookie: a=1; b=9\r\n"));
+        assert!(set_cookie(CRLF, "c", "3").contains("Cookie: a=1; b=2; c=3\r\n"));
+        assert!(rename_cookie(CRLF, "a", "z", "0").contains("Cookie: z=0; b=2\r\n"));
+        let none = remove_cookie(&remove_cookie(CRLF, "a"), "b");
+        assert!(
+            !none.contains("Cookie"),
+            "an empty Cookie header goes: {none:?}"
+        );
+        assert_eq!(
+            set_cookie(LF, "s", "1"),
+            "GET /p HTTP/1.1\nHost: h\nX-A: 1\nX-A: 2\nCookie: s=1\n\n"
+        );
     }
 }

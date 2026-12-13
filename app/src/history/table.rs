@@ -15,7 +15,7 @@ use gpui::{
         button::{Button, ButtonVariants},
         h_flex, h_resizable,
         input::{InputEvent, InputState},
-        menu::{PopupMenu, PopupMenuItem},
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         resizable_panel,
         table::{Column, ColumnSort, TableDelegate, TableEvent, TableState},
         v_flex, v_resizable,
@@ -27,15 +27,15 @@ use gpui::{
 use kage_query::{TextOpts, Tri};
 
 use super::super::{
-    actions::{SendToIntruder, SendToRepeater},
+    actions::{DeleteRows, SelectAllRows, SendToIntruder, SendToRepeater},
     events, field, fill,
     grid::{self, Grid, GridRow},
     httpx::Snippet,
     live::{self, Page, Row},
     message::{MessageView, Part},
-    preferences::Tool,
+    preferences::{Tool, ViewPrefs},
     shared::{self, Handoff, ToolEvent},
-    traffic::{self, Traffic},
+    traffic::{self, Removal, Traffic},
     widgets,
 };
 use super::filter::Filter;
@@ -100,6 +100,11 @@ enum Key {
 }
 
 impl Col {
+    /// The column of header `name` among `cols`.
+    fn named(cols: &[Col], name: &str) -> Option<Col> {
+        cols.iter().copied().find(|c| c.name() == name)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Col::N => "#",
@@ -359,7 +364,10 @@ pub(in crate::desktop) struct HistoryTable {
     traffic: Entity<Traffic>,
     /// Row numbers (`Row::n`) in display order.
     rows: Vec<u64>,
-    cols: &'static [Col],
+    /// The columns shown, in order.
+    cols: Vec<Col>,
+    /// Every column the table offers, in default order.
+    all_cols: &'static [Col],
     sort: Option<(usize, ColumnSort)>,
     send: SendFn,
     /// Older exchanges can load (set by the pane).
@@ -377,14 +385,16 @@ pub(in crate::desktop) struct HistoryTable {
 impl HistoryTable {
     fn new(
         traffic: Entity<Traffic>,
-        cols: &'static [Col],
+        all_cols: &'static [Col],
+        shown: Option<&[String]>,
         send: SendFn,
         pane: WeakEntity<HistoryPane>,
     ) -> Self {
         Self {
             traffic,
             rows: Vec::new(),
-            cols,
+            cols: shown_cols(all_cols, shown),
+            all_cols,
             sort: None,
             send,
             can_load: Rc::default(),
@@ -547,6 +557,62 @@ impl HistoryTable {
             .collect()
     }
 
+    /// Marks every shown row (⌘A).
+    fn mark_all(&mut self, cx: &App) {
+        let src = self.src(cx);
+        self.marked = self
+            .rows
+            .iter()
+            .filter_map(|&n| src.get(n))
+            .map(|r| r.id.clone())
+            .collect();
+    }
+
+    /// The ids Delete acts on: the marked rows, else the `selected` one.
+    fn delete_ids(&self, selected: Option<usize>, cx: &App) -> Vec<String> {
+        if !self.marked.is_empty() {
+            let src = self.src(cx);
+            return self
+                .rows
+                .iter()
+                .filter_map(|&n| src.get(n))
+                .filter(|r| self.marked.contains(&r.id))
+                .map(|r| r.id.clone())
+                .collect();
+        }
+        selected
+            .and_then(|ix| self.id_at(ix, cx))
+            .into_iter()
+            .collect()
+    }
+
+    /// Shows or hides column `col` (one column always stays).
+    fn toggle_col(&mut self, col: Col) {
+        let sorted = self.sort.map(|(ix, s)| (self.cols[ix], s));
+        match self.cols.iter().position(|&c| c == col) {
+            Some(_) if self.cols.len() == 1 => return,
+            Some(i) => {
+                self.cols.remove(i);
+            }
+            None => {
+                // Back at its default place among the shown columns.
+                let rank = |c: Col| self.all_cols.iter().position(|&x| x == c);
+                let at = self
+                    .cols
+                    .iter()
+                    .position(|&c| rank(c) > rank(col))
+                    .unwrap_or(self.cols.len());
+                self.cols.insert(at, col);
+            }
+        }
+        self.sort = sorted.and_then(|(c, s)| Some((self.cols.iter().position(|&x| x == c)?, s)));
+    }
+
+    /// The shown column names, as persisted.
+    fn col_names(&self) -> Vec<String> {
+        self.cols.iter().map(|c| c.name().to_owned()).collect()
+    }
+
     /// The context menu over `targets`; `clicked_host` is the right-clicked row's host.
     fn menu(
         &self,
@@ -575,6 +641,45 @@ impl HistoryTable {
             .iter()
             .map(|&tool| (tool, format!("Send to {}", tool.label())))
             .chain([(Tool::Identity, "Send to Authz".to_owned())]);
+        {
+            let send = self.send.clone();
+            let ids = ids.to_vec();
+            let pack = self.send.clone();
+            let pack_ids = ids.to_vec();
+            menu = menu.item(PopupMenuItem::new("Export selection as .kpack…").on_click(
+                move |_, window, cx| {
+                    pack(
+                        ToolEvent::ExportPack(Box::new(super::super::pack_export::PackTarget {
+                            hosts: Vec::new(),
+                            ids: pack_ids.clone(),
+                        })),
+                        window,
+                        cx,
+                    )
+                },
+            ));
+            let report = self.send.clone();
+            let first = ids[0].clone();
+            menu = menu.item(
+                PopupMenuItem::new("Report issue…")
+                    .disabled(!single)
+                    .on_click(move |_, window, cx| {
+                        report(ToolEvent::NewIssue(Some(first.clone())), window, cx)
+                    }),
+            );
+            menu = menu.item(
+                PopupMenuItem::new("Active scan…").on_click(move |_, window, cx| {
+                    send(
+                        ToolEvent::Scan(Box::new(super::super::scan_launch::ScanTarget {
+                            ids: ids.clone(),
+                            ..Default::default()
+                        })),
+                        window,
+                        cx,
+                    )
+                }),
+            );
+        }
         for (tool, label) in sends {
             let send = self.send.clone();
             let exchanges = exchanges.clone();
@@ -681,6 +786,11 @@ impl HistoryTable {
         let send = self.send.clone();
         let (pane, delete) = (self.pane.clone(), hosts.clone());
         let clear = self.pane.clone();
+        let (by_id, delete_ids) = (self.pane.clone(), ids.clone());
+        let ids_label = match ids.len() {
+            1 => "Delete exchange…".to_owned(),
+            n => format!("Delete {n} exchanges…"),
+        };
         let delete_label = match hosts.len() {
             1 => "Delete host's history…".to_owned(),
             n => format!("Delete {n} hosts' history…"),
@@ -696,6 +806,14 @@ impl HistoryTable {
                         cx,
                     )
                 }),
+            )
+            .item(
+                PopupMenuItem::new(ids_label)
+                    .danger()
+                    .on_click(move |_, _, cx| {
+                        let ids = delete_ids.to_vec();
+                        let _ = by_id.update(cx, |p, cx| p.ask(Confirm::Ids(ids), cx));
+                    }),
             )
             .item(
                 PopupMenuItem::new(delete_label)
@@ -741,6 +859,23 @@ impl TableDelegate for HistoryTable {
     ) {
         self.sort = Some((col_ix, sort));
         self.apply_sort(cx);
+    }
+
+    fn move_column(
+        &mut self,
+        col_ix: usize,
+        to_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        if col_ix >= self.cols.len() || to_ix >= self.cols.len() {
+            return;
+        }
+        let sorted = self.sort.map(|(ix, s)| (self.cols[ix], s));
+        let col = self.cols.remove(col_ix);
+        self.cols.insert(to_ix, col);
+        self.sort = sorted.and_then(|(c, s)| Some((self.cols.iter().position(|&x| x == c)?, s)));
+        let _ = self.pane.update(cx, |p, cx| p.columns_changed(cx));
     }
 
     fn render_tr(
@@ -1035,6 +1170,7 @@ enum Update {
 /// A history delete waiting for the user to confirm it.
 enum Confirm {
     Hosts(Vec<String>),
+    Ids(Vec<String>),
     All,
 }
 
@@ -1140,12 +1276,19 @@ impl HistoryPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let delegate = HistoryTable::new(traffic.clone(), cols, send.clone(), cx.weak_entity());
+        let shown = cx.global::<ViewPrefs>().columns.get(id).cloned();
+        let delegate = HistoryTable::new(
+            traffic.clone(),
+            cols,
+            shown.as_deref(),
+            send.clone(),
+            cx.weak_entity(),
+        );
         let can_load = delegate.can_load.clone();
         // The table marks rows itself on ⌘/Shift-click (`HistoryTable::click`).
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
-                .col_movable(false)
+                .col_movable(true)
                 .select_on_modifier_click(false)
         });
         let note = field("Note on this exchange (Enter saves)", window, cx);
@@ -1697,9 +1840,9 @@ impl HistoryPane {
         cx.notify();
     }
 
-    /// Hosts were deleted (or everything): drops them from "All history" rows.
+    /// Exchanges were deleted: drops them from "All history" rows.
     fn follow_removals(&mut self, cx: &mut Context<Self>) {
-        let (removed, hosts) = {
+        let (removed, removal) = {
             let t = self.traffic.read(cx);
             (t.removed, t.last_removed.clone())
         };
@@ -1715,7 +1858,7 @@ impl HistoryPane {
             let RowSource::Server(rows) = &mut d.source else {
                 return;
             };
-            prune_server_rows(rows, hosts.as_deref());
+            prune_server_rows(rows, &removal);
             let ns: Vec<u64> = (1..=rows.len() as u64).collect();
             d.set_rows(ns, cx);
             cx.notify();
@@ -2264,8 +2407,94 @@ impl HistoryPane {
 
     /// Asks to confirm a delete.
     fn ask(&mut self, confirm: Confirm, cx: &mut Context<Self>) {
+        if matches!(&confirm, Confirm::Ids(ids) if ids.is_empty()) {
+            return;
+        }
         self.confirm = Some(confirm);
         cx.notify();
+    }
+
+    /// The table's columns moved or were shown/hidden: persisted per pane.
+    fn columns_changed(&mut self, cx: &mut Context<Self>) {
+        let names = self.table.read(cx).delegate().col_names();
+        let id = self.id;
+        cx.update_global::<ViewPrefs, _>(|v, _| {
+            v.columns.insert(id.to_owned(), names);
+        });
+        let send = self.send.clone();
+        cx.defer(move |cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, cx| send(ToolEvent::ViewPrefs, window, cx));
+            }
+        });
+        cx.notify();
+    }
+
+    fn toggle_col(&mut self, col: Col, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().toggle_col(col);
+            t.refresh(cx);
+            cx.notify();
+        });
+        self.columns_changed(cx);
+    }
+
+    /// The Columns menu: a check per column the table offers.
+    fn columns_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let d = self.table.read(cx).delegate();
+        let items: Vec<(Col, bool)> = d
+            .all_cols
+            .iter()
+            .map(|&c| (c, d.cols.contains(&c)))
+            .collect();
+        let pane = cx.weak_entity();
+        widgets::button((self.id, 6usize), "Columns", cx)
+            .ghost()
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                for &(col, on) in &items {
+                    let pane = pane.clone();
+                    menu = menu.item(PopupMenuItem::new(col.name()).checked(on).on_click(
+                        move |_, _, cx| {
+                            let _ = pane.update(cx, |p, cx| p.toggle_col(col, cx));
+                        },
+                    ));
+                }
+                menu
+            })
+    }
+
+    /// Selects and scrolls to exchange `id`; false when the table does not list it.
+    pub(in crate::desktop) fn reveal(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let ix = {
+            let d = self.table.read(cx).delegate();
+            let src = d.src(cx);
+            src.find(id).and_then(|r| d.index_of(r.n))
+        };
+        let Some(ix) = ix else {
+            return false;
+        };
+        self.table.update(cx, |t, cx| {
+            t.set_selected_row(ix, cx);
+            t.scroll_to_row(ix, cx);
+        });
+        true
+    }
+
+    /// ⌘A: marks every shown row.
+    fn select_all_rows(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().mark_all(cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Delete/Backspace: asks to delete the marked rows (or the selected one).
+    fn delete_rows(&mut self, cx: &mut Context<Self>) {
+        let table = self.table.read(cx);
+        let ids = table.delegate().delete_ids(table.selected_row(), cx);
+        self.ask(Confirm::Ids(ids), cx);
     }
 
     /// Runs the confirmed delete (`history.rm`), then drops the rows here.
@@ -2280,6 +2509,7 @@ impl HistoryPane {
         self.error = None;
         let args = match &confirm {
             Confirm::Hosts(hosts) => json!({"hosts": hosts}),
+            Confirm::Ids(ids) => json!({"ids": ids}),
             Confirm::All => json!({"all": true}),
         };
         self.delete_task = Some(shared::request(
@@ -2293,7 +2523,14 @@ impl HistoryPane {
                 match (result, confirm) {
                     // The `Traffic` observer forgets a deleted selection.
                     (Ok(_), Confirm::Hosts(hosts)) => {
-                        pane.traffic.update(cx, |t, cx| t.remove_hosts(&hosts, cx));
+                        pane.traffic
+                            .update(cx, |t, cx| t.remove(Removal::Hosts(hosts), cx));
+                    }
+                    (Ok(_), Confirm::Ids(ids)) => {
+                        pane.table
+                            .update(cx, |t, _| t.delegate_mut().marked.clear());
+                        pane.traffic
+                            .update(cx, |t, cx| t.remove(Removal::Ids(ids), cx));
                     }
                     (Ok(_), Confirm::All) => {
                         pane.traffic.update(cx, |t, cx| t.clear(cx));
@@ -2312,6 +2549,10 @@ impl HistoryPane {
             Confirm::Hosts(hosts) => {
                 format!("Delete every recorded exchange of {}?", host_list(hosts))
             }
+            Confirm::Ids(ids) => match ids.len() {
+                1 => "Delete this exchange?".to_owned(),
+                n => format!("Delete {} exchanges?", group(n as u64)),
+            },
             Confirm::All => "Delete every recorded exchange in this project?".to_owned(),
         };
         let t = cx.theme();
@@ -2443,6 +2684,7 @@ impl HistoryPane {
                         d.child(widgets::label("Deleting…", cx))
                     })
                     .when(loading, |d| d.child(widgets::label("Loading…", cx)))
+                    .child(self.columns_menu(cx))
                     .child(
                         widgets::button((self.id, 2usize), "Load older", cx)
                             .ghost()
@@ -2459,6 +2701,10 @@ impl HistoryPane {
     /// The selected exchange's note input and "Save note".
     fn note_strip(&self, cx: &mut Context<Self>) -> Div {
         let selected = self.selected.is_some();
+        let stream = self
+            .selected_row(cx)
+            .filter(|r| r.ct.to_ascii_lowercase().contains("text/event-stream"))
+            .map(|r| r.id);
         widgets::toolbar(cx)
             .border_b_1()
             .border_color(cx.theme().border)
@@ -2475,6 +2721,16 @@ impl HistoryPane {
                     .disabled(!selected || self.note_task.is_some())
                     .on_click(cx.listener(|pane, _, window, cx| pane.save_note(window, cx))),
             )
+            .when_some(stream, |el, id| {
+                el.child(
+                    widgets::button((self.id, 7usize), "Open event stream", cx)
+                        .ghost()
+                        .tooltip("Show this stream's events in Proxy › WebSockets history")
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            (pane.send)(ToolEvent::OpenEventStream(id.clone()), window, cx)
+                        })),
+                )
+            })
     }
 
     /// "Rewrite trace (n)" over the selected exchange's rule and hook lines, collapsed by
@@ -2577,6 +2833,8 @@ impl Render for HistoryPane {
             .on_action(cx.listener(|pane, _: &SendToRepeater, window, cx| {
                 pane.send_selected(Tool::Repeater, window, cx)
             }))
+            .on_action(cx.listener(|pane, _: &SelectAllRows, _, cx| pane.select_all_rows(cx)))
+            .on_action(cx.listener(|pane, _: &DeleteRows, _, cx| pane.delete_rows(cx)))
             .on_action(cx.listener(|pane, _: &SendToIntruder, window, cx| {
                 pane.send_selected(Tool::Intruder, window, cx)
             }))
@@ -2591,10 +2849,14 @@ impl Render for HistoryPane {
                                     .size_full()
                                     .min_h_0()
                                     .child(
-                                        div().flex_1().min_h_0().child(
-                                            grid::table(&self.table, cx)
-                                                .accessibility_label("HTTP history"),
-                                        ),
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .key_context("KageHistoryTable")
+                                            .child(
+                                                grid::table(&self.table, cx)
+                                                    .accessibility_label("HTTP history"),
+                                            ),
                                     )
                                     .child(self.footer(cx)),
                             ),
@@ -2604,17 +2866,26 @@ impl Render for HistoryPane {
     }
 }
 
-/// Whether the note input should show the row's note `row`: it changed from the one shown and
-/// the input still holds that one (nothing typed over it).
-/// Drops "All history" rows of deleted hosts (`None`: every host) and renumbers the rest
-/// (row `n` is result `n`).
-fn prune_server_rows(rows: &mut Vec<Row>, hosts: Option<&[String]>) {
-    rows.retain(|r| hosts.is_some_and(|h| !h.contains(&traffic::hostname(&r.url))));
+/// Drops the deleted "All history" rows and renumbers the rest (row `n` is result `n`).
+fn prune_server_rows(rows: &mut Vec<Row>, removal: &Removal) {
+    rows.retain(|r| !removal.drops(r));
     for (i, r) in rows.iter_mut().enumerate() {
         r.n = i as u64 + 1;
     }
 }
 
+/// The columns shown: the persisted names (unknown ones dropped), else every column.
+fn shown_cols(all: &[Col], shown: Option<&[String]>) -> Vec<Col> {
+    let cols: Vec<Col> = shown
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|n| Col::named(all, n))
+        .collect();
+    if cols.is_empty() { all.to_vec() } else { cols }
+}
+
+/// Whether the note input should show the row's note `row`: it changed from the one shown and
+/// the input still holds that one (nothing typed over it).
 fn note_refill(shown: &str, typed: &str, row: &str) -> bool {
     row != shown && typed.trim() == shown
 }
@@ -2628,15 +2899,36 @@ mod tests {
     #[test]
     fn server_rows_drop_deleted_hosts_and_renumber() {
         let mut rs = rows(1, 8);
-        prune_server_rows(&mut rs, Some(&["h1.test".to_owned(), "h3.test".to_owned()]));
+        prune_server_rows(
+            &mut rs,
+            &Removal::Hosts(vec!["h1.test".to_owned(), "h3.test".to_owned()]),
+        );
         assert!(rs.iter().all(|r| {
             let h = traffic::hostname(&r.url);
             h != "h1.test" && h != "h3.test"
         }));
         assert_eq!(rs.len(), 4);
         assert_eq!(rs.iter().map(|r| r.n).collect::<Vec<_>>(), [1, 2, 3, 4]);
-        prune_server_rows(&mut rs, None);
+        let gone = rs[1].id.clone();
+        prune_server_rows(&mut rs, &Removal::Ids(vec![gone.clone()]));
+        assert_eq!(rs.len(), 3);
+        assert!(rs.iter().all(|r| r.id != gone));
+        assert_eq!(rs.iter().map(|r| r.n).collect::<Vec<_>>(), [1, 2, 3]);
+        prune_server_rows(&mut rs, &Removal::All);
         assert!(rs.is_empty(), "everything deleted");
+    }
+
+    #[test]
+    fn columns_persist_by_name() {
+        let all = [Col::N, Col::Host, Col::Method, Col::Url];
+        assert_eq!(shown_cols(&all, None), all);
+        let saved = ["URL".to_owned(), "Gone".to_owned(), "#".to_owned()];
+        assert_eq!(shown_cols(&all, Some(&saved)), [Col::Url, Col::N]);
+        assert_eq!(
+            shown_cols(&all, Some(&["Gone".to_owned()])),
+            all,
+            "nothing known: all"
+        );
     }
 
     #[test]

@@ -228,7 +228,11 @@ mod tests {
                 let mut recipe = lead;
                 recipe.push(serde_json::Value::Array(step));
                 if let Err(e) = run_recipe(b"a=1", &serde_json::Value::Array(recipe), false) {
-                    assert!(!e.contains("unknown operation"), "{} with {n} args: {e}", op.name);
+                    assert!(
+                        !e.contains("unknown operation"),
+                        "{} with {n} args: {e}",
+                        op.name
+                    );
                 }
             }
         }

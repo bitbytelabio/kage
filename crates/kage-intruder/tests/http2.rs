@@ -96,14 +96,16 @@ async fn target_reqs_go_out_behind_one_gate() {
         .iter()
         .map(|r| {
             let resp = r.response.as_deref().expect("response");
-            (r.label.clone(), resp.rsplit("\r\n").next().unwrap_or_default().to_owned())
+            (
+                r.label.clone(),
+                resp.rsplit("\r\n").next().unwrap_or_default().to_owned(),
+            )
         })
         .collect();
     got.sort();
     assert_eq!(
         got,
-        [("0", "/a"), ("1", "/b%s"), ("2", "/c")]
-            .map(|(l, p)| (l.to_owned(), p.to_owned())),
+        [("0", "/a"), ("1", "/b%s"), ("2", "/c")].map(|(l, p)| (l.to_owned(), p.to_owned())),
         "each request sent as written (literal %s), labelled by its index"
     );
 }

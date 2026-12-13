@@ -4961,14 +4961,18 @@ async fn websocket_page_lists_recorded_sockets() {
     assert!(next.is_none());
     assert_eq!(rows[0].messages, 2);
     assert_eq!(rows[0].tag, "t1");
-    let (rows, _) = tr.websocket_page("ws", "ALPHA", None, None, 10).expect("page");
+    let (rows, _) = tr
+        .websocket_page("ws", "ALPHA", None, None, 10)
+        .expect("page");
     assert_eq!(
         rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         [a.as_str()]
     );
     let live: std::collections::HashSet<String> =
         tr.websockets().into_iter().map(|w| w.exchange_id).collect();
-    let (rows, _) = tr.websocket_page("ws", "", Some(&live), None, 10).expect("page");
+    let (rows, _) = tr
+        .websocket_page("ws", "", Some(&live), None, 10)
+        .expect("page");
     assert_eq!(
         rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         [b.as_str()]
@@ -4993,7 +4997,10 @@ async fn websocket_page_lists_event_streams_by_kind() {
             method: "GET".into(),
             url: "https://h/events".into(),
             status: 200,
-            response_headers: vec![("Content-Type".into(), "text/event-stream; charset=utf-8".into())],
+            response_headers: vec![(
+                "Content-Type".into(),
+                "text/event-stream; charset=utf-8".into(),
+            )],
             response_body: b"data: hi\n\n".to_vec(),
             ..RawExchange::default()
         })
@@ -5008,12 +5015,16 @@ async fn websocket_page_lists_event_streams_by_kind() {
     .expect("record html");
     let (rows, _) = tr.websocket_page("sse", "", None, None, 10).expect("page");
     assert_eq!(
-        rows.iter().map(|r| (r.id.as_str(), r.kind.as_str())).collect::<Vec<_>>(),
+        rows.iter()
+            .map(|r| (r.id.as_str(), r.kind.as_str()))
+            .collect::<Vec<_>>(),
         [(sse.as_str(), "sse")]
     );
     let (rows, _) = tr.websocket_page("ws", "", None, None, 10).expect("page");
     assert!(rows.is_empty(), "no WebSocket recorded: {rows:?}");
-    let (rows, _) = tr.websocket_page("all", "events", None, None, 10).expect("page");
+    let (rows, _) = tr
+        .websocket_page("all", "events", None, None, 10)
+        .expect("page");
     assert_eq!(rows.len(), 1);
     tr.close().expect("close");
 }

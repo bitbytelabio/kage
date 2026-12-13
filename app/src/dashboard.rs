@@ -287,6 +287,14 @@ impl Desktop {
                             .child("Tasks"),
                     )
                     .child(
+                        self.button("new-scan", "New scan…")
+                            .ghost()
+                            .tooltip("Start an active scan")
+                            .on_click(cx.listener(|app, _, w, cx| {
+                                app.open_scan(super::scan_launch::ScanTarget::default(), w, cx)
+                            })),
+                    )
+                    .child(
                         self.button("refresh-live", "Refresh")
                             .ghost()
                             .icon(IconName::RefreshCw)

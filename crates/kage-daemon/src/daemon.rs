@@ -657,7 +657,14 @@ async fn start_listeners(
             .await
             .map_err(|e| RpcError::new("start", e, exit::RUNTIME))?;
         let arrow = match c.kind.as_str() {
-            "dns" => format!(" (udp+tcp) → {}", if c.upstream.is_empty() { "system resolver" } else { &c.upstream }),
+            "dns" => format!(
+                " (udp+tcp) → {}",
+                if c.upstream.is_empty() {
+                    "system resolver"
+                } else {
+                    &c.upstream
+                }
+            ),
             _ if !c.target.is_empty() => format!(" → {}", c.target),
             _ => String::new(),
         };
@@ -665,7 +672,12 @@ async fn start_listeners(
         if let Some(h) = &s.hint {
             eprintln!("{h}");
         }
-        started.push(crate::fns::listen::Listener::new(format!("c{}", i + 1), &c, s, "cli"));
+        started.push(crate::fns::listen::Listener::new(
+            format!("c{}", i + 1),
+            &c,
+            s,
+            "cli",
+        ));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(spec) = &l.tun {

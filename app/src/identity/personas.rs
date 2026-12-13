@@ -68,10 +68,99 @@ struct Lists {
     profiles: Vec<String>,
 }
 
-/// The New persona form.
+/// The New persona / Edit form.
 struct Form {
     /// 0 = learn from no traffic, else the browser profile index plus one.
     tag: usize,
+    /// Edit: the persona's key (the name is fixed; `persona.set` replaces it).
+    edit: Option<String>,
+    /// Edit: the whole cookie jar, sent back unless Cookies is filled.
+    jar: Option<Value>,
+    /// Edit: a browser login macro, kept as is (the Login recorder edits it).
+    browser_login: Option<Value>,
+}
+
+/// A logged-in/out indicator from its fields; all empty: none.
+fn indicator(status: &str, body: &str, header: &str, url: &str) -> Result<Option<Value>, String> {
+    let statuses: Vec<u16> = csv(status)
+        .iter()
+        .map(|s| {
+            s.parse()
+                .map_err(|_| format!("Indicator status {s:?}: enter numbers like 200, 302."))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut v = json!({});
+    if !statuses.is_empty() {
+        v["status"] = json!(statuses);
+    }
+    for (k, text) in [
+        ("body", body.trim()),
+        ("header", header.trim()),
+        ("url_contains", url.trim()),
+    ] {
+        if !text.is_empty() {
+            v[k] = json!(text);
+        }
+    }
+    Ok(v.as_object().is_some_and(|m| !m.is_empty()).then_some(v))
+}
+
+/// The login macro options of the form: `steps` and `extract` (JSON arrays) with
+/// `refresh_from`, or the kept browser login; then the indicators.
+fn macro_options(
+    refresh_from: &str,
+    steps: &str,
+    extract: &str,
+    browser_login: Option<&Value>,
+    indicators: [Option<Value>; 2],
+) -> Result<Value, String> {
+    let array = |text: &str, name: &str| -> Result<Option<Value>, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        match serde_json::from_str::<Value>(text) {
+            Ok(Value::Array(items)) => Ok((!items.is_empty()).then_some(Value::Array(items))),
+            Ok(_) => Err(format!("{name}: a JSON array")),
+            Err(e) => Err(format!("{name}: {e}")),
+        }
+    };
+    let mut out = json!({});
+    let steps = array(steps, "Steps")?;
+    let extract = array(extract, "Extract")?;
+    match (browser_login, refresh_from.trim(), &steps) {
+        (Some(b), "", None) => out["browser_login"] = b.clone(),
+        (_, from, _) => {
+            if !from.is_empty() {
+                out["refresh_from"] = json!(from);
+            }
+            if let Some(s) = steps {
+                out["steps"] = s;
+            }
+            if let Some(e) = extract {
+                out["extract"] = e;
+            }
+        }
+    }
+    let [logged_in, logged_out] = indicators;
+    if let Some(i) = logged_in {
+        out["logged_in"] = i;
+    }
+    if let Some(o) = logged_out {
+        out["logged_out"] = o;
+    }
+    Ok(out)
+}
+
+/// `steps` with a step replaying exchange `from` appended.
+fn add_step(steps: &str, from: &str) -> Result<String, String> {
+    let mut list: Vec<Value> = if steps.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(steps).map_err(|e| format!("Steps: {e}"))?
+    };
+    list.push(json!({"from": from, "set_header": [], "capture": []}));
+    serde_json::to_string_pretty(&list).map_err(|e| e.to_string())
 }
 
 /// How the persona logs in again.
@@ -139,6 +228,14 @@ pub(in crate::desktop) struct PersonasPanel {
     form_cookies: Entity<InputState>,
     form_domain: Entity<InputState>,
     form_refresh_on: Entity<InputState>,
+    /// The login macro: the replayed exchange, the steps and extraction rules (JSON), the
+    /// exchange "Add step" appends, and the indicators (status, body, header, URL; in then
+    /// out).
+    form_refresh_from: Entity<InputState>,
+    form_steps: Entity<EditorState>,
+    form_extract: Entity<EditorState>,
+    form_step_from: Entity<InputState>,
+    form_indicators: Vec<Entity<InputState>>,
     /// The account "Log in" uses (index into `accounts`).
     login_account: usize,
     login_from: Entity<InputState>,
@@ -213,6 +310,31 @@ impl PersonasPanel {
             form_cookies: field("a=b; c=d", window, cx),
             form_domain: field("Cookie domain", window, cx),
             form_refresh_on: field("401, 419, 440", window, cx),
+            form_refresh_from: field("Login exchange id (one-step macro)", window, cx),
+            form_steps: cx.new(|cx| {
+                EditorState::new(window, cx).soft_wrap(true).placeholder(
+                    r#"[{"from": "EXCHANGE", "url": "…{{var:csrf}}", "set_header": ["X-CSRF: {{var:csrf}}"], "capture": [{"name": "csrf", "from": {"kind": "body_regex", "pattern": "csrf=(\w+)"}}]}]"#,
+                )
+            }),
+            form_extract: cx.new(|cx| {
+                EditorState::new(window, cx).soft_wrap(true).placeholder(
+                    r#"[{"from": {"kind": "json_pointer", "pointer": "/token"}, "to": {"kind": "header", "name": "Authorization", "template": "Bearer {}"}}]"#,
+                )
+            }),
+            form_step_from: field("Exchange id", window, cx),
+            form_indicators: [
+                "Logged in: statuses",
+                "Logged in: body regex",
+                "Logged in: header regex",
+                "Logged in: URL contains",
+                "Logged out: statuses",
+                "Logged out: body regex",
+                "Logged out: header regex",
+                "Logged out: URL contains",
+            ]
+            .into_iter()
+            .map(|p| field(p, window, cx))
+            .collect(),
             login_account: 0,
             login_from,
             login_body: cx.new(|cx| {
@@ -479,20 +601,140 @@ impl PersonasPanel {
     // MARK: New persona
 
     fn new_persona(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.form = Some(Form { tag: 0 });
+        self.form = Some(Form {
+            tag: 0,
+            edit: None,
+            jar: None,
+            browser_login: None,
+        });
         self.confirm_delete = None;
-        for f in [
-            &self.form_name,
-            &self.form_cookies,
-            &self.form_domain,
-            &self.form_refresh_on,
-        ] {
-            fill(f, "", window, cx);
-        }
-        self.form_headers
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.clear_form(window, cx);
         self.form_name.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
+    }
+
+    fn clear_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut inputs = vec![
+            self.form_name.clone(),
+            self.form_cookies.clone(),
+            self.form_domain.clone(),
+            self.form_refresh_on.clone(),
+            self.form_refresh_from.clone(),
+            self.form_step_from.clone(),
+        ];
+        inputs.extend(self.form_indicators.iter().cloned());
+        for f in &inputs {
+            fill(f, "", window, cx);
+        }
+        for e in [&self.form_headers, &self.form_steps, &self.form_extract] {
+            e.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    /// Edit…: fills the form from `persona.show reveal` (audited): headers, the jar, the login
+    /// macro and the indicators.
+    fn edit_persona(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        self.action_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "persona.show",
+            json!({"key": key, "reveal": true}),
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.action_task = None;
+                let v = match result {
+                    Ok(v) => v,
+                    Err(e) => return view.fail(e, cx),
+                };
+                view.clear_form(window, cx);
+                let key = v["key"].as_str().unwrap_or_default().to_owned();
+                fill(&view.form_name, key.clone(), window, cx);
+                let headers: Vec<String> = v["headers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|h| Some(format!("{}: {}", h[0].as_str()?, h[1].as_str()?)))
+                    .collect();
+                view.form_headers
+                    .update(cx, |s, cx| s.set_value(headers.join("\n"), window, cx));
+                let m = &v["macro"];
+                fill(
+                    &view.form_refresh_from,
+                    m["refresh_from"].as_str().unwrap_or_default().to_owned(),
+                    window,
+                    cx,
+                );
+                let pretty = |x: &Value| {
+                    if x.as_array().is_some_and(|a| !a.is_empty()) {
+                        serde_json::to_string_pretty(x).unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                };
+                let (steps, extract) = (pretty(&m["steps"]), pretty(&m["extract"]));
+                view.form_steps
+                    .update(cx, |s, cx| s.set_value(steps, window, cx));
+                view.form_extract
+                    .update(cx, |s, cx| s.set_value(extract, window, cx));
+                for (half, key) in [(0, "logged_in"), (4, "logged_out")] {
+                    let i = &m[key];
+                    let statuses: Vec<String> = i["status"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(Value::to_string)
+                        .collect();
+                    let values = [
+                        statuses.join(", "),
+                        i["body"].as_str().unwrap_or_default().to_owned(),
+                        i["header"].as_str().unwrap_or_default().to_owned(),
+                        i["url_contains"].as_str().unwrap_or_default().to_owned(),
+                    ];
+                    for (j, value) in values.into_iter().enumerate() {
+                        let input = view.form_indicators[half + j].clone();
+                        fill(&input, value, window, cx);
+                    }
+                }
+                view.form = Some(Form {
+                    tag: 0,
+                    edit: Some(key),
+                    jar: v.get("jar").cloned(),
+                    browser_login: m.get("browser_login").cloned(),
+                });
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    /// The form's login macro options.
+    fn form_macro(&self, form: &Form, cx: &App) -> Result<Value, String> {
+        let text = |i: usize| self.form_indicators[i].read(cx).value().to_string();
+        let logged_in = indicator(&text(0), &text(1), &text(2), &text(3))?;
+        let logged_out = indicator(&text(4), &text(5), &text(6), &text(7))?;
+        macro_options(
+            &self.form_refresh_from.read(cx).value(),
+            &self.form_steps.read(cx).value(),
+            &self.form_extract.read(cx).value(),
+            form.browser_login.as_ref(),
+            [logged_in, logged_out],
+        )
+    }
+
+    fn add_macro_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.form_step_from.read(cx).value().trim().to_owned();
+        if from.is_empty() {
+            return self.fail("Enter the exchange id of the step.", cx);
+        }
+        match add_step(&self.form_steps.read(cx).value(), &from) {
+            Ok(text) => {
+                self.form_steps
+                    .update(cx, |s, cx| s.set_value(text, window, cx));
+                fill(&self.form_step_from, "", window, cx);
+            }
+            Err(e) => self.fail(e, cx),
+        }
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -505,7 +747,7 @@ impl PersonasPanel {
         if !valid_key(&name) {
             return self.fail("Persona names use letters, digits, - _ . (≤ 64).", cx);
         }
-        if self.personas.iter().any(|p| p.key == name) {
+        if form.edit.is_none() && self.personas.iter().any(|p| p.key == name) {
             return self.fail(
                 format!(
                     "Persona {name} exists. Delete it first: saving replaces its jar and login macro."
@@ -521,21 +763,41 @@ impl PersonasPanel {
             .checked_sub(1)
             .and_then(|i| self.profiles.get(i))
             .map(|p| format!("profile-{p}"));
-        let args = set_args(
+        let cookies = self.form_cookies.read(cx).value().to_string();
+        let mut args = set_args(
             &name,
             &headers,
-            &self.form_cookies.read(cx).value(),
+            &cookies,
             &self.form_domain.read(cx).value(),
             tag.as_deref(),
             &self.form_refresh_on.read(cx).value(),
         );
+        if cookies.trim().is_empty()
+            && let Some(jar) = &form.jar
+        {
+            args["cookies"] = jar.clone();
+        }
+        match self.form_macro(form, cx) {
+            Ok(Value::Object(m)) => {
+                for (k, v) in m {
+                    args[k] = v;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => return self.fail(e, cx),
+        }
+        let verb = if form.edit.is_some() {
+            "Saved"
+        } else {
+            "Created"
+        };
         self.action(
             "persona.set",
             args,
             move |view, _, cx| {
                 view.form = None;
                 view.selected = Some(name.clone());
-                cx.emit(ToolEvent::Info(format!("Created persona {name}")));
+                cx.emit(ToolEvent::Info(format!("{verb} persona {name}")));
             },
             window,
             cx,
@@ -624,9 +886,18 @@ impl PersonasPanel {
                 )
             }));
         let (refresh, reveal, delete) = (p.key.clone(), p.key.clone(), p.key.clone());
+        let edit = p.key.clone();
         let actions = h_flex()
             .flex_wrap()
             .gap_2()
+            .child(
+                widgets::button("persona-edit", "Edit…", cx)
+                    .disabled(busy || p.missing)
+                    .tooltip("Reveals the values (audited) to edit them")
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.edit_persona(edit.clone(), window, cx)
+                    })),
+            )
             .child(
                 widgets::button("persona-refresh-login", "Refresh login", cx)
                     .icon(IconName::RefreshCw)
@@ -749,12 +1020,13 @@ impl PersonasPanel {
                 .iter()
                 .map(|p| SharedString::from(format!("profile-{p}"))),
         );
+        let editing = form.edit.is_some();
         v_flex()
             .gap_4()
-            .child(widgets::heading("New persona", cx))
+            .child(widgets::heading(if editing { "Edit persona" } else { "New persona" }, cx))
             .child(group(
                 "Name",
-                widgets::input(&self.form_name, "Persona name", cx),
+                widgets::input(&self.form_name, "Persona name", cx).disabled(editing),
                 cx,
             ))
             .child(group(
@@ -793,13 +1065,54 @@ impl PersonasPanel {
                 widgets::input(&self.form_refresh_on, "Refresh on statuses", cx),
                 cx,
             ))
+            .when(editing && form.jar.is_some(), |el| {
+                el.child(widgets::label("Cookies empty: the current jar is kept.", cx))
+            })
+            .child(widgets::heading("Login macro", cx))
+            .when(form.browser_login.is_some(), |el| {
+                el.child(widgets::label(
+                    "A browser login is kept as recorded (edit it in Login recorder); steps below replace it.",
+                    cx,
+                ))
+            })
+            .child(group(
+                "Refresh from",
+                widgets::input(&self.form_refresh_from, "Refresh from exchange", cx),
+                cx,
+            ))
+            .child(group(
+                "Steps (JSON)",
+                editor_box(&self.form_steps, "Macro steps", 120., false, cx),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(widgets::input(&self.form_step_from, "Step exchange", cx)))
+                    .child(
+                        widgets::button("persona-add-step", "Add step", cx)
+                            .ghost()
+                            .on_click(cx.listener(|view, _, window, cx| view.add_macro_step(window, cx))),
+                    ),
+            )
+            .child(group(
+                "Extract (JSON)",
+                editor_box(&self.form_extract, "Macro extract", 80., false, cx),
+                cx,
+            ))
+            .child(widgets::heading("Session indicators", cx))
+            .children(self.form_indicators.iter().map(|f| widgets::input(f, "Indicator", cx)))
             .child(
                 h_flex()
                     .gap_2()
                     .child(
                         widgets::button(
                             "persona-create",
-                            if busy { "Creating…" } else { "Create" },
+                            match (busy, editing) {
+                                (true, _) => "Saving…",
+                                (false, true) => "Save",
+                                (false, false) => "Create",
+                            },
                             cx,
                         )
                         .primary()
@@ -888,6 +1201,36 @@ mod tests {
             b.steps = 1;
         }
         assert_eq!(macro_label(&p), "Browser · desktop · 1 step");
+    }
+
+    #[test]
+    fn macro_options_and_indicators() {
+        assert_eq!(indicator("", " ", "", "").unwrap(), None);
+        assert_eq!(
+            indicator("200, 302", "Sign out", "", "/account").unwrap(),
+            Some(json!({"status": [200, 302], "body": "Sign out", "url_contains": "/account"}))
+        );
+        assert!(indicator("ok", "", "", "").is_err());
+        let browser = json!({"profile": "p", "steps": []});
+        assert_eq!(
+            macro_options("", "", "", Some(&browser), [None, None]).unwrap(),
+            json!({"browser_login": browser}),
+            "an untouched browser login is kept"
+        );
+        let steps = add_step("", "e1").unwrap();
+        let out = macro_options(
+            "e2",
+            &steps,
+            "[]",
+            Some(&browser),
+            [Some(json!({"status": [200]})), None],
+        )
+        .unwrap();
+        assert_eq!(out["refresh_from"], "e2");
+        assert_eq!(out["steps"][0]["from"], "e1");
+        assert!(out.get("extract").is_none() && out.get("browser_login").is_none());
+        assert_eq!(out["logged_in"], json!({"status": [200]}));
+        assert!(macro_options("", "{}", "", None, [None, None]).is_err());
     }
 
     #[test]

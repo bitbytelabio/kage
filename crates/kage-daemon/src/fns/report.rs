@@ -359,7 +359,10 @@ fn report_rows(cx: &Cx, a: &Args<'_>) -> Result<Vec<IssueRow>, CallError> {
         min_severity: a.str("severity"),
         state: a.str("state"),
         source: a.str("source"),
-        in_scope: a.str("scope").map_or_else(|| cx.s.setting("scope").as_deref() != Some("all"), |s| s != "all"),
+        in_scope: a.str("scope").map_or_else(
+            || cx.s.setting("scope").as_deref() != Some("all"),
+            |s| s != "all",
+        ),
         after: 0,
         limit: 100_000,
     };
@@ -367,7 +370,11 @@ fn report_rows(cx: &Cx, a: &Args<'_>) -> Result<Vec<IssueRow>, CallError> {
     if !a.bool("fp")? && q.state.as_deref() != Some("false_positive") {
         rows.retain(|i| i.state != "false_positive");
     }
-    rows.sort_by(|x, y| severity_rank(&y.severity).cmp(&severity_rank(&x.severity)).then(x.id.cmp(&y.id)));
+    rows.sort_by(|x, y| {
+        severity_rank(&y.severity)
+            .cmp(&severity_rank(&x.severity))
+            .then(x.id.cmp(&y.id))
+    });
     Ok(rows)
 }
 
@@ -377,10 +384,19 @@ async fn render_pdf(cx: &Cx, profile: &str, html: &str) -> Result<Vec<u8>, CallE
     let run = super::browser::start(cx, profile, Some(false), Some(false), false).await?;
     let ctx = super::browser_login::BrowserCtx::open(&run).await?;
     let printed = async {
-        let tree = run.call(Some(&ctx.sid), "Page.getFrameTree", json!({})).await?;
-        let frame = tree["frameTree"]["frame"]["id"].as_str().unwrap_or_default().to_owned();
-        run.call(Some(&ctx.sid), "Page.setDocumentContent", json!({"frameId": frame, "html": html}))
+        let tree = run
+            .call(Some(&ctx.sid), "Page.getFrameTree", json!({}))
             .await?;
+        let frame = tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        run.call(
+            Some(&ctx.sid),
+            "Page.setDocumentContent",
+            json!({"frameId": frame, "html": html}),
+        )
+        .await?;
         run.call(
             Some(&ctx.sid),
             "Page.printToPDF",

@@ -67,6 +67,38 @@ pub(super) fn stage(data: &Path, src: &Path) -> io::Result<(PathBuf, bool)> {
     Ok((copy, true))
 }
 
+/// Runs `call` with a staged path under `data/exports/<stamp>.<ext>` that kaged writes, then
+/// copies that file to `dest`; the staged file is removed either way.
+pub(super) async fn export_staged<T, Fut>(
+    data: PathBuf,
+    ext: &str,
+    dest: PathBuf,
+    call: impl FnOnce(String) -> Fut,
+) -> Result<T, String>
+where
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let dir = data.join("exports");
+    let staged = dir.join(format!("{}.{ext}", unique_stamp()));
+    tokio::task::spawn_blocking(move || private_dir(&dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let result = call(staged.display().to_string()).await;
+    let from = staged.clone();
+    let copied = match &result {
+        Ok(_) => tokio::task::spawn_blocking(move || fs::copy(&from, &dest).map(|_| ()))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string())),
+        Err(_) => Ok(()),
+    };
+    let _ = tokio::task::spawn_blocking(move || fs::remove_file(staged)).await;
+    let r = result?;
+    copied?;
+    Ok(r)
+}
+
 /// `<unix seconds>-<pid>-<n>`: distinct for transfers started in the same second.
 fn unique_stamp() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -167,6 +199,17 @@ impl Desktop {
     }
 
     pub(super) fn import_har(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_traffic("import.har", "HAR", window, cx);
+    }
+
+    /// Import Burp items… / Import mitmproxy flows…: like HAR, through `f`.
+    pub(super) fn import_traffic(
+        &mut self,
+        f: &'static str,
+        what: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((data, api)) = self.transfer_target(cx) else {
             return;
         };
@@ -194,7 +237,7 @@ impl Desktop {
                     .map_err(|e| e.to_string())?;
                 let mut api = api;
                 let args = json!({"file": file.display().to_string()});
-                let result = live::call::<HarImport>(&mut api, false, "import.har", args).await;
+                let result = live::call::<HarImport>(&mut api, false, f, args).await;
                 if copied {
                     let _ = tokio::task::spawn_blocking(move || fs::remove_file(file)).await;
                 }
@@ -217,7 +260,7 @@ impl Desktop {
                             events.push(
                                 Level::Warning,
                                 "desktop",
-                                format!("HAR entry {} {}: {}", e.index, e.url, e.reason),
+                                format!("{what} entry {} {}: {}", e.index, e.url, e.reason),
                             );
                         }
                     }

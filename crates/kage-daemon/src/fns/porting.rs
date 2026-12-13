@@ -140,7 +140,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             "import.burp",
             "Imports a Burp Suite items export (Proxy history or Target \"Save selected items\", XML with raw or base64 requests and responses) as exchanges (origin import; duplicates skipped). Returns {imported, skipped, failed, truncated, errors}.",
             kage_proxy::MAX_BURP,
-            Traffic::import_burp as fn(&Traffic, &[u8], HarImportOptions) -> kage_proxy::Result<kage_proxy::HarImportResult>,
+            Traffic::import_burp
+                as fn(
+                    &Traffic,
+                    &[u8],
+                    HarImportOptions,
+                ) -> kage_proxy::Result<kage_proxy::HarImportResult>,
         ),
         (
             "import.mitm",
@@ -158,9 +163,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             move |cx: Cx, v| {
                 blocking(cx, move |cx| {
                     let a = Args::new(name, &v);
-                    let (_, raw) = crate::confine::read_confined(&cx.d, &a.req_str("file")?, cap as u64, "file")?;
+                    let (_, raw) = crate::confine::read_confined(
+                        &cx.d,
+                        &a.req_str("file")?,
+                        cap as u64,
+                        "file",
+                    )?;
                     let opts = HarImportOptions {
-                        max_entries: usize::try_from(a.i64_or("max", 20_000)?.clamp(1, 1_000_000)).unwrap_or(20_000),
+                        max_entries: usize::try_from(a.i64_or("max", 20_000)?.clamp(1, 1_000_000))
+                            .unwrap_or(20_000),
                         ..HarImportOptions::default()
                     };
                     let res = run(&cx.d.traffic, &raw, opts).map_err(proxy_err)?;

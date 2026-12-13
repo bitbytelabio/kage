@@ -191,6 +191,24 @@ fn summary(d: &Daemon, key: &str, reveal: bool) -> Value {
         }
     };
     let mac = d.traffic.sessions().refresh_macro(key);
+    let mut out = summary_json(key, generation, &state, mac.as_ref(), &show);
+    if reveal {
+        // What `persona.set` takes back unchanged: the whole jar and the login macro.
+        out["jar"] = json!(state.cookies);
+        if let Some(m) = &mac {
+            out["macro"] = macro_args(m);
+        }
+    }
+    out
+}
+
+fn summary_json(
+    key: &str,
+    generation: u64,
+    state: &PersonaState,
+    mac: Option<&RefreshMacro>,
+    show: &dyn Fn(&str) -> String,
+) -> Value {
     json!({
         "key": key,
         "generation": generation,
@@ -202,6 +220,45 @@ fn summary(d: &Daemon, key: &str, reveal: bool) -> Value {
         "logged_in": mac.as_ref().and_then(|m| m.logged_in.clone()),
         "logged_out": mac.as_ref().and_then(|m| m.logged_out.clone()),
     })
+}
+
+/// A login macro as the `persona.set` options that recreate it: `browser_login`, or
+/// `refresh_from` + `extract` with `steps`, and the indicators.
+fn macro_args(m: &RefreshMacro) -> Value {
+    let mut out = json!({});
+    if let Some(b) = &m.browser {
+        out["browser_login"] = json!(b);
+    } else {
+        out["refresh_from"] = json!(m.exchange_id);
+        out["extract"] = json!(m.extract);
+        if !m.steps.is_empty() {
+            out["steps"] = json!(m
+                .steps
+                .iter()
+                .map(|s| {
+                    let mut step = json!({
+                        "from": s.exchange_id,
+                        "set_header": s.set_headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>(),
+                        "capture": s.capture,
+                        "extract": s.extract,
+                    });
+                    if let Some(u) = &s.url {
+                        step["url"] = json!(u);
+                    }
+                    if let Some(b) = &s.body {
+                        step["body"] = json!(b);
+                    }
+                    step
+                })
+                .collect::<Vec<_>>());
+        }
+    }
+    for (k, i) in [("logged_in", &m.logged_in), ("logged_out", &m.logged_out)] {
+        if let Some(i) = i {
+            out[k] = json!(i);
+        }
+    }
+    out
 }
 
 fn headers_arg(a: &Args<'_>) -> Vec<(String, String)> {
@@ -391,7 +448,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("persona.show", Effect::Reads)
-            .doc("One persona (values redacted unless reveal).")
+            .doc("One persona (values redacted unless reveal). With reveal: `jar` (every cookie) and `macro` (the login macro as the persona.set options that recreate it).")
             .arg("key", "string", "persona name")
             .returns("map")
             .opts(&[("reveal", "bool", "show values")])

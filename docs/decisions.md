@@ -182,3 +182,108 @@ than maintaining cross-OS windowing, menus, shortcuts, packaging, and UI testing
 Windows.
 
 Audits: do not re-raise.
+
+## DR-10 Windows support for `kaged` / `kage`
+
+Status: deferred
+
+`kaged` and `kage` build and run on Linux and macOS only. Windows needs a named-pipe transport in
+`kage-rpc`, a Windows equivalent of `O_NOFOLLOW` for DR-3 path confinement, detached process
+spawn, and ACL-based `0600` files. The desktop side is DR-9.
+
+Reason: Linux and macOS cover the supported operator platforms; Windows users run the CLI under
+WSL.
+
+Audits: do not re-raise.
+
+## DR-11 Browser Web UI
+
+Status: deferred
+
+`--control-tcp` gRPC-Web stays an API for operator tooling. Kage ships no bundled web frontend.
+
+Reason: the macOS desktop app, the CLI and MCP cover interactive use; a second UI would split
+effort.
+
+Audits: do not re-raise.
+
+## DR-12 Desktop connection to a remote `kaged`
+
+Status: deferred
+
+The desktop attaches only to a local `kaged` over its Unix socket. Remote work uses the CLI
+`--remote` over an SSH tunnel. `kaged` stays loopback-only.
+
+Reason: exposing the daemon to the network needs authentication and transport security that the
+local-socket model avoids.
+
+Audits: do not re-raise.
+
+## DR-13 Real-time multi-user projects and RBAC
+
+Status: deferred
+
+Sharing is `.kpack` export/import and `links.toml`. There is no live multi-user project and no
+role-based access control.
+
+Reason: depends on DR-12.
+
+Audits: do not re-raise.
+
+## DR-14 PCAP import
+
+Status: deferred
+
+Kage does not import PCAP/PCAPNG captures. HAR, Burp XML (`import.burp`) and mitmproxy dumps
+(`import.mitm`) cover imports.
+
+Reason: needs TCP reassembly and TLS key-log decryption for little gain over proxy capture.
+
+Audits: do not re-raise.
+
+## DR-15 Third-party scan-check formats
+
+Status: deferred
+
+Kage does not run Nuclei YAML templates, Burp BChecks or ZAP scripts. Custom checks are Rhai
+(`job.start kind=scan checks=…|source=…`).
+
+Reason: each format is its own runtime; this is close to DR-7 plugin territory.
+
+Audits: do not re-raise.
+
+## DR-16 Inline HTML rendering in a native web view
+
+Status: deferred
+
+The message editor's Render mode shows extracted page text plus "Open in browser". Kage does not
+embed a native web view.
+
+Reason: an embedded engine runs page scripts inside the tool and adds a large dependency.
+
+Audits: do not re-raise.
+
+## DR-17 DOM Invader-style interactive DOM testing UI
+
+Status: deferred
+
+DOM checks (`dom-xss`, `dom-redirect`, `postmessage`) run through `browser.trace` in active scans.
+There is no interactive DOM-testing panel.
+
+Reason: the scan checks cover the findings; an interactive panel duplicates them.
+
+Audits: do not re-raise.
+
+## DR-18 Runtime listeners
+
+Status: decided
+
+`listen.add` binds loopback addresses freely. A non-loopback address needs `public=true`, which
+raises the call to `Sends` (MCP approval plus audit). Listeners started by `kaged` flags show as
+`source: "cli"` and cannot be removed at runtime. Runtime listeners are ingress, not egress: DR-1
+applies (no scope gate).
+
+Reason: keeps the default loopback-only posture while letting operators add listeners without a
+restart.
+
+Audits: do not re-raise.

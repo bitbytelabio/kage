@@ -98,6 +98,10 @@ pub(in crate::desktop) struct SecretsPanel {
     error: Option<String>,
     list_error: Option<String>,
     confirm_delete: Option<String>,
+    /// The selected secret's revealed value (`secret.get reveal`), by label.
+    revealed: Option<(String, String)>,
+    /// The key file `vault.seal` reported.
+    key_file: Option<String>,
     debounce: Debounce,
     _subscriptions: Vec<Subscription>,
 }
@@ -182,6 +186,8 @@ impl SecretsPanel {
             error: None,
             list_error: None,
             confirm_delete: None,
+            revealed: None,
+            key_file: None,
             debounce: Debounce::default(),
             _subscriptions: subscriptions,
         }
@@ -405,6 +411,63 @@ impl SecretsPanel {
         );
     }
 
+    /// Reveal (audited) or Copy: `secret.get reveal`; `copy` puts it on the clipboard instead.
+    fn reveal(&mut self, label: String, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let args = self.account_arg(json!({"label": label, "reveal": true}));
+        self.error = None;
+        self.action_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "secret.get",
+            args,
+            move |view: &mut Self, result: Result<Value, String>, _, cx| {
+                view.action_task = None;
+                match result {
+                    Ok(v) => {
+                        let value = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+                        if copy {
+                            cx.write_to_clipboard(ClipboardItem::new_string(value));
+                            cx.emit(ToolEvent::Info(format!("Copied secret {label}")));
+                        } else {
+                            view.revealed = Some((label.clone(), value));
+                        }
+                    }
+                    // `reveal_denied` and the rest: the daemon's message.
+                    Err(e) => view.error = Some(e),
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Seal or Unseal the vault.
+    fn toggle_seal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let seal = !self.status.as_ref().is_some_and(|s| s.sealed);
+        let f = if seal { "vault.seal" } else { "vault.unseal" };
+        self.error = None;
+        self.action_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            f,
+            json!({}),
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.action_task = None;
+                match result {
+                    Ok(v) => {
+                        view.key_file = v["key_file"].as_str().map(str::to_owned);
+                        view.refresh(window, cx);
+                    }
+                    Err(e) => view.error = Some(e),
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
     fn delete(&mut self, label: String, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_delete = None;
         let args = self.account_arg(json!({"label": label}));
@@ -441,6 +504,19 @@ impl SecretsPanel {
                     .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
             )
             .child(div().flex_1())
+            .when_some(self.status.as_ref(), |el, s| {
+                el.child(
+                    widgets::button("vault-seal", if s.sealed { "Unseal" } else { "Seal" }, cx)
+                        .ghost()
+                        .tooltip(if s.sealed {
+                            "Store values in plaintext again"
+                        } else {
+                            "Encrypt secrets, OTP seeds and passkey keys at rest (AES-256-GCM)"
+                        })
+                        .disabled(self.action_task.is_some())
+                        .on_click(cx.listener(|view, _, window, cx| view.toggle_seal(window, cx))),
+                )
+            })
             .when_some(self.status.as_ref(), |el, s| {
                 let path = s.path.clone();
                 el.child(
@@ -539,6 +615,34 @@ impl SecretsPanel {
                         cx,
                     )),
             )
+            .when_some(
+                self.revealed.as_ref().filter(|(l, _)| *l == s.label),
+                |el, (_, value)| el.child(widgets::prop("Revealed", value.clone(), cx)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child({
+                        let label = s.label.clone();
+                        widgets::button("secret-reveal", "Reveal", cx)
+                            .ghost()
+                            .tooltip("Show the value (audited)")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.reveal(label.clone(), false, window, cx)
+                            }))
+                    })
+                    .child({
+                        let label = s.label.clone();
+                        widgets::button("secret-copy", "Copy", cx)
+                            .ghost()
+                            .tooltip("Copy the value (audited)")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.reveal(label.clone(), true, window, cx)
+                            }))
+                    }),
+            )
             .child(
                 h_flex().child(
                     widgets::button("secret-delete", "Delete…", cx)
@@ -591,6 +695,14 @@ impl Render for SecretsPanel {
             })
             .when_some(self.error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
+            })
+            .when_some(self.key_file.clone(), |el, f| {
+                el.child(widgets::banner(
+                    format!(
+                        "Vault sealed. Key file: {f} (keep it: values cannot be read without it)"
+                    ),
+                    t.warning,
+                ))
             })
             .child(
                 div().flex_1().min_h_0().child(

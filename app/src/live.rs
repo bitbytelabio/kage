@@ -19,7 +19,7 @@ use tokio::{
 };
 use tonic::transport::Channel;
 
-use super::{events::Level, launcher::StartupPlan};
+use super::{events::Level, launcher::StartupPlan, traffic::Removal};
 
 /// How often the job list is refetched without an event asking for it.
 const JOB_POLL: Duration = Duration::from_secs(5);
@@ -208,10 +208,8 @@ pub(super) enum LiveUpdate {
     Jobs(Vec<Job>),
     Issues(Vec<Issue>),
     Scope(ScopeInfo),
-    /// `history.rm` deleted the exchanges of `hosts` (`None`: every exchange).
-    HistoryRemoved {
-        hosts: Option<Vec<String>>,
-    },
+    /// `history.rm` deleted exchanges.
+    HistoryRemoved(Removal),
     /// `history.annotate` wrote `hl`/`note` (`None`: left as it was, `""`: cleared) on `ids`.
     HistoryAnnotated {
         ids: Vec<String>,
@@ -272,13 +270,14 @@ pub(super) fn unfence(text: &str) -> &str {
         .trim_end_matches('\n')
 }
 
-/// Indexes of the issues of `severity` and `source` (any when `None`) whose title or host
-/// contains `search` (case-insensitive).
+/// Indexes of the issues of `severity`, `source` and `state` (any when `None`) whose title or
+/// host contains `search` (case-insensitive).
 pub(super) fn filter_issues(
     issues: &[Issue],
     severity: Option<&str>,
     search: &str,
     source: Option<&str>,
+    state: Option<&str>,
 ) -> Vec<usize> {
     let needle = search.trim().to_lowercase();
     issues
@@ -287,6 +286,7 @@ pub(super) fn filter_issues(
         .filter(|(_, i)| {
             severity.is_none_or(|s| i.sev.eq_ignore_ascii_case(s))
                 && source.is_none_or(|s| i.source == s)
+                && state.is_none_or(|s| i.state == s)
                 && (needle.is_empty()
                     || i.title.to_lowercase().contains(&needle)
                     || i.host.to_lowercase().contains(&needle))
@@ -313,7 +313,7 @@ impl Dirty {
     fn mark(&mut self, kind: &str) -> bool {
         match kind {
             "job-progress" | "job-done" | "job-paused" | "job-resumed" => self.jobs = true,
-            "issue" => self.issues = true,
+            "issue" | "issue-set" => self.issues = true,
             "scope-edit" => self.scope = true,
             _ => return false,
         }
@@ -564,7 +564,25 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
     }
 }
 
-async fn import(api: &mut Api, data: &Path, pack: &Path) -> Result<Value, String> {
+/// The `pack.import` options: the scope rules, and the passphrase for a pack with secrets
+/// (`pack.show` manifest.secrets); without one such a pack's secrets are refused.
+fn import_options(manifest: &Value, passphrase: Option<&str>) -> Result<Value, String> {
+    let mut args = json!({"scope": true});
+    if manifest["manifest"]["secrets"].as_bool() == Some(true) {
+        match passphrase {
+            Some(p) => args["passphrase"] = json!(p),
+            None => return Err("This pack has encrypted secrets: enter its passphrase.".into()),
+        }
+    }
+    Ok(args)
+}
+
+async fn import(
+    api: &mut Api,
+    data: &Path,
+    pack: &Path,
+    passphrase: Option<&str>,
+) -> Result<Value, String> {
     if pack.file_name().is_none() {
         return Err("Choose an existing .kpack file.".into());
     }
@@ -575,26 +593,42 @@ async fn import(api: &mut Api, data: &Path, pack: &Path) -> Result<Value, String
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let first = call(
+    let shown = call::<Value>(
         api,
         false,
-        "pack.import",
-        json!({"file": file.display().to_string(), "scope": true}),
+        "pack.show",
+        json!({"file": file.display().to_string()}),
     )
     .await;
+    let options = match &shown {
+        Ok(m) => import_options(m, passphrase),
+        // Read whole below (a pack outside the project): its secrets need the passphrase too.
+        Err(_) => Ok(passphrase.map_or_else(
+            || json!({"scope": true}),
+            |p| json!({"scope": true, "passphrase": p}),
+        )),
+    };
+    let options = match options {
+        Ok(o) => o,
+        Err(e) => {
+            if copied {
+                let _ = spawn_blocking(move || fs::remove_file(file)).await;
+            }
+            return Err(e);
+        }
+    };
+    let mut args = options.clone();
+    args["file"] = json!(file.display().to_string());
+    let first = call(api, false, "pack.import", args).await;
     let result = match first {
         Err(e) if e.contains("outside") || e.contains("confin") => {
             let pack = pack.to_owned();
             match spawn_blocking(move || fs::read(pack)).await {
                 Ok(Ok(bytes)) => {
                     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-                    call(
-                        api,
-                        false,
-                        "pack.import",
-                        json!({"data": data, "scope": true}),
-                    )
-                    .await
+                    let mut args = options;
+                    args["data"] = json!(data);
+                    call(api, false, "pack.import", args).await
                 }
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(e) => Err(e.to_string()),
@@ -628,18 +662,20 @@ pub(super) async fn startup(plan: StartupPlan, mut api: Api) -> Vec<(Level, Stri
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        out.push(match import(&mut api, &plan.data, &pack).await {
-            Ok(report) => (
-                Level::Info,
-                format!(
-                    "Imported {name}: {} exchanges, {} issues, {} scope rules",
-                    count(&report, "exchanges"),
-                    count(&report, "issues"),
-                    count(&report, "scope_rules"),
+        out.push(
+            match import(&mut api, &plan.data, &pack, plan.passphrase.as_deref()).await {
+                Ok(report) => (
+                    Level::Info,
+                    format!(
+                        "Imported {name}: {} exchanges, {} issues, {} scope rules",
+                        count(&report, "exchanges"),
+                        count(&report, "issues"),
+                        count(&report, "scope_rules"),
+                    ),
                 ),
-            ),
-            Err(e) => (Level::Error, format!("Import failed: {e}")),
-        });
+                Err(e) => (Level::Error, format!("Import failed: {e}")),
+            },
+        );
     }
     out
 }
@@ -679,6 +715,8 @@ fn history_update(kind: &str, json: &str) -> Option<LiveUpdate> {
     #[derive(Deserialize)]
     struct Removed {
         hosts: Option<Vec<String>>,
+        #[serde(default)]
+        ids: Option<Vec<String>>,
     }
     #[derive(Deserialize)]
     struct Annotated {
@@ -689,7 +727,11 @@ fn history_update(kind: &str, json: &str) -> Option<LiveUpdate> {
     match kind {
         "history-rm" => {
             let r: Removed = serde_json::from_str(json).ok()?;
-            Some(LiveUpdate::HistoryRemoved { hosts: r.hosts })
+            Some(LiveUpdate::HistoryRemoved(match (r.hosts, r.ids) {
+                (Some(hosts), _) => Removal::Hosts(hosts),
+                (None, Some(ids)) => Removal::Ids(ids),
+                (None, None) => Removal::All,
+            }))
         }
         "history-annotate" => {
             let a: Annotated = serde_json::from_str(json).ok()?;
@@ -708,15 +750,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packs_with_secrets_need_their_passphrase() {
+        let plain = json!({"manifest": {"secrets": false}});
+        assert_eq!(
+            import_options(&plain, None).unwrap(),
+            json!({"scope": true})
+        );
+        let sealed = json!({"manifest": {"secrets": true}});
+        assert!(import_options(&sealed, None).is_err());
+        assert_eq!(
+            import_options(&sealed, Some("pw")).unwrap(),
+            json!({"scope": true, "passphrase": "pw"})
+        );
+    }
+
+    #[test]
+    fn triage_events_refresh_the_issue_list() {
+        let mut d = Dirty::default();
+        assert!(d.mark("issue-set"));
+        assert!(d.issues && !d.jobs && !d.scope);
+    }
+
+    #[test]
     fn history_events_parse() {
         let removed = |json| match history_update("history-rm", json) {
-            Some(LiveUpdate::HistoryRemoved { hosts }) => hosts,
+            Some(LiveUpdate::HistoryRemoved(r)) => r,
             _ => panic!("not a removal: {json}"),
         };
-        assert_eq!(removed(r#"{"hosts":null,"all":true,"deleted":3}"#), None);
+        assert_eq!(
+            removed(r#"{"hosts":null,"ids":null,"all":true,"deleted":3}"#),
+            Removal::All
+        );
         assert_eq!(
             removed(r#"{"hosts":["a.test"]}"#),
-            Some(vec!["a.test".to_owned()])
+            Removal::Hosts(vec!["a.test".to_owned()])
+        );
+        assert_eq!(
+            removed(r#"{"hosts":null,"ids":["1-a","1-b"],"all":false,"deleted":2}"#),
+            Removal::Ids(vec!["1-a".to_owned(), "1-b".to_owned()])
         );
         let Some(LiveUpdate::HistoryAnnotated { ids, hl, note }) = history_update(
             "history-annotate",
@@ -764,11 +835,25 @@ mod tests {
         assert_eq!(detail.issue.title, "T");
         assert_eq!(detail.detail, "D");
         assert_eq!(detail.remediation, "R");
-        assert_eq!(filter_issues(&issues.items, Some("HIGH"), "", None), [0]);
-        assert_eq!(filter_issues(&issues.items, None, "A.TEST", None), [0]);
-        assert_eq!(filter_issues(&issues.items, None, "u", None), [1]);
-        assert!(filter_issues(&issues.items, Some("critical"), "", None).is_empty());
-        assert_eq!(filter_issues(&issues.items, None, "", Some("passive")), [1]);
+        assert_eq!(
+            filter_issues(&issues.items, Some("HIGH"), "", None, None),
+            [0]
+        );
+        assert_eq!(
+            filter_issues(&issues.items, None, "A.TEST", None, None),
+            [0]
+        );
+        assert_eq!(filter_issues(&issues.items, None, "u", None, None), [1]);
+        assert!(filter_issues(&issues.items, Some("critical"), "", None, None).is_empty());
+        assert_eq!(
+            filter_issues(&issues.items, None, "", Some("passive"), None),
+            [1]
+        );
+        assert_eq!(
+            filter_issues(&issues.items, None, "", None, Some("new")),
+            [0, 1]
+        );
+        assert!(filter_issues(&issues.items, None, "", None, Some("fixed")).is_empty());
         assert_eq!(
             unfence("<<<kage:untrusted detail 1>>>\nline 1\nline 2\n<<<end>>>\n"),
             "line 1\nline 2"

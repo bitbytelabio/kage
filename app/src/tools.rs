@@ -321,6 +321,7 @@ impl ToolEntity {
             Self::Sequencer(v) => v.update(cx, |v, cx| v.add(handoff, window, cx)),
             Self::Decoder(v) => v.update(cx, |v, cx| v.add(handoff, window, cx)),
             Self::Identity(v) => v.update(cx, |v, cx| v.open_authz(handoff, window, cx)),
+            Self::Discover(v) => v.update(cx, |v, cx| v.open(handoff, window, cx)),
             _ => (),
         }
     }
@@ -483,6 +484,17 @@ impl Views {
         cx: &mut App,
     ) {
         ToolEntity::Proxy(self.proxy.clone()).intercept_changed(from, window, cx);
+    }
+
+    /// Selects exchange `id` in Proxy's HTTP history; false when the view does not list it.
+    pub(super) fn reveal_exchange(&self, id: &str, window: &mut Window, cx: &mut App) -> bool {
+        self.proxy.update(cx, |v, cx| v.reveal(id, window, cx))
+    }
+
+    /// Shows stream exchange `id`'s events in Proxy's WebSockets history.
+    pub(super) fn open_event_stream(&self, id: &str, window: &mut Window, cx: &mut App) {
+        self.proxy
+            .update(cx, |v, cx| v.open_event_stream(id, window, cx));
     }
 
     /// Proxy's HTTP history filtered by `text`.

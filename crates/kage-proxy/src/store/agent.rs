@@ -1089,13 +1089,29 @@ mod tests {
             })
             .expect("add")
             .expect("new");
-        assert!(tr.issue_set(id, None, None, Some("firm"), None).expect("set"));
+        assert!(
+            tr.issue_set(id, None, None, Some("firm"), None)
+                .expect("set")
+        );
         let i = tr.issue(id).expect("read").expect("exists");
-        assert_eq!((i.confidence.as_str(), i.severity.as_str(), i.state.as_str()), ("firm", "low", "new"));
-        assert!(tr.issue_set(id, Some("confirmed"), None, None, None).expect("set"));
+        assert_eq!(
+            (i.confidence.as_str(), i.severity.as_str(), i.state.as_str()),
+            ("firm", "low", "new")
+        );
+        assert!(
+            tr.issue_set(id, Some("confirmed"), None, None, None)
+                .expect("set")
+        );
         let i = tr.issue(id).expect("read").expect("exists");
-        assert_eq!((i.confidence.as_str(), i.state.as_str()), ("firm", "confirmed"));
-        assert!(!tr.issue_set(id + 99, None, None, Some("firm"), None).expect("set"), "unknown issue");
+        assert_eq!(
+            (i.confidence.as_str(), i.state.as_str()),
+            ("firm", "confirmed")
+        );
+        assert!(
+            !tr.issue_set(id + 99, None, None, Some("firm"), None)
+                .expect("set"),
+            "unknown issue"
+        );
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }

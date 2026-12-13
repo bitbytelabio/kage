@@ -46,7 +46,10 @@ mod tests {
 
     #[test]
     fn wordlists_are_sorted_and_found_by_name() {
-        assert!(WORDLISTS.windows(2).all(|w| w[0].0 < w[1].0), "sorted by name");
+        assert!(
+            WORDLISTS.windows(2).all(|w| w[0].0 < w[1].0),
+            "sorted by name"
+        );
         assert!(WORDLISTS.iter().all(|(n, t)| wordlist(n) == Some(*t)));
         assert_eq!(wordlist("nope"), None);
     }

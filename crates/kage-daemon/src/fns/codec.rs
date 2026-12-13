@@ -160,8 +160,14 @@ mod tests {
         let op = |n: &str| ops.iter().find(|o| o.name == n).copied().expect("listed");
         assert_eq!(op("base58_encode").data_arg, 0);
         assert_eq!(op("aes_cbc_encrypt").data_arg, 2);
-        assert_eq!(op("aes_cbc_encrypt").params, &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]);
-        assert_eq!((op("hex_encode").min_args, op("hex_encode").params.len()), (1, 2));
+        assert_eq!(
+            op("aes_cbc_encrypt").params,
+            &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]
+        );
+        assert_eq!(
+            (op("hex_encode").min_args, op("hex_encode").params.len()),
+            (1, 2)
+        );
     }
 
     #[test]

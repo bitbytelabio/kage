@@ -5,6 +5,7 @@ pub(super) mod accounts;
 pub(super) mod authz;
 pub(super) mod captcha;
 pub(super) mod mail;
+pub(super) mod passkeys;
 pub(super) mod personas;
 pub(super) mod recorder;
 pub(super) mod secrets;
@@ -26,11 +27,12 @@ use super::{
     widgets,
 };
 
-const TABS: [&str; 7] = [
+const TABS: [&str; 8] = [
     "Personas",
     "Login recorder",
     "Accounts",
     "Secrets",
+    "Passkeys",
     "Mail",
     "Captcha",
     "Authz",
@@ -170,6 +172,7 @@ pub(super) struct IdentityView {
     pub(super) recorder: Entity<recorder::RecorderPanel>,
     pub(super) accounts: Entity<accounts::AccountsPanel>,
     pub(super) secrets: Entity<secrets::SecretsPanel>,
+    pub(super) passkeys: Entity<passkeys::PasskeysPanel>,
     pub(super) mail: Entity<mail::MailPanel>,
     pub(super) captcha: Entity<captcha::CaptchaPanel>,
     pub(super) authz: Entity<authz::AuthzPanel>,
@@ -203,6 +206,7 @@ impl IdentityView {
             recorder: cx.new(|cx| recorder::RecorderPanel::new(window, cx)),
             accounts: cx.new(|cx| accounts::AccountsPanel::new(window, cx)),
             secrets: cx.new(|cx| secrets::SecretsPanel::new(window, cx)),
+            passkeys: cx.new(|cx| passkeys::PasskeysPanel::new(window, cx)),
             mail: cx.new(|cx| mail::MailPanel::new(window, cx)),
             captcha,
             authz,
@@ -215,6 +219,7 @@ impl IdentityView {
         self.recorder.update(cx, |v, cx| v.ready(window, cx));
         self.accounts.update(cx, |v, cx| v.ready(window, cx));
         self.secrets.update(cx, |v, cx| v.ready(window, cx));
+        self.passkeys.update(cx, |v, cx| v.ready(window, cx));
         self.mail.update(cx, |v, cx| v.ready(window, cx));
         self.captcha.update(cx, |v, cx| v.ready(window, cx));
         self.authz.update(cx, |v, cx| v.ready(window, cx));
@@ -225,6 +230,7 @@ impl IdentityView {
         self.recorder.update(cx, |v, cx| v.reset(window, cx));
         self.accounts.update(cx, |v, cx| v.reset(window, cx));
         self.secrets.update(cx, |v, cx| v.reset(window, cx));
+        self.passkeys.update(cx, |v, cx| v.reset(window, cx));
         self.mail.update(cx, |v, cx| v.reset(window, cx));
         self.captcha.update(cx, |v, cx| v.reset(window, cx));
         self.authz.update(cx, |v, cx| v.reset(window, cx));
@@ -247,6 +253,7 @@ impl IdentityView {
             // Accounts list their passkeys.
             "passkey" => {
                 self.secrets.update(cx, |v, cx| v.changed(window, cx));
+                self.passkeys.update(cx, |v, cx| v.changed(window, cx));
                 self.accounts.update(cx, |v, cx| v.changed(window, cx));
             }
             "mail" => self.mail.update(cx, |v, cx| v.changed(window, cx)),
@@ -269,7 +276,7 @@ impl IdentityView {
         cx: &mut Context<Self>,
     ) {
         if let Handoff::Exchange { id, .. } = handoff {
-            self.select(6, window, cx);
+            self.select(7, window, cx);
             self.authz
                 .update(cx, |v, cx| v.add_exchange(id, window, cx));
         }
@@ -283,8 +290,9 @@ impl IdentityView {
             1 => self.recorder.update(cx, |v, cx| v.changed(window, cx)),
             2 => self.accounts.update(cx, |v, cx| v.changed(window, cx)),
             3 => self.secrets.update(cx, |v, cx| v.changed(window, cx)),
-            4 => self.mail.update(cx, |v, cx| v.changed(window, cx)),
-            5 => self.captcha.update(cx, |v, cx| v.changed(window, cx)),
+            4 => self.passkeys.update(cx, |v, cx| v.changed(window, cx)),
+            5 => self.mail.update(cx, |v, cx| v.changed(window, cx)),
+            6 => self.captcha.update(cx, |v, cx| v.changed(window, cx)),
             _ => self.authz.update(cx, |v, cx| v.changed(window, cx)),
         }
         cx.notify();
@@ -299,8 +307,9 @@ impl Render for IdentityView {
             1 => self.recorder.clone().into_any_element(),
             2 => self.accounts.clone().into_any_element(),
             3 => self.secrets.clone().into_any_element(),
-            4 => self.mail.clone().into_any_element(),
-            5 => self.captcha.clone().into_any_element(),
+            4 => self.passkeys.clone().into_any_element(),
+            5 => self.mail.clone().into_any_element(),
+            6 => self.captcha.clone().into_any_element(),
             _ => self.authz.clone().into_any_element(),
         };
         widgets::island(cx)

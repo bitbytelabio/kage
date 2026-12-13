@@ -9,10 +9,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{
     component::{
         ActiveTheme, Disableable, IconName, Sizable,
-        button::ButtonVariants,
+        button::{Button, ButtonVariants},
         h_flex, h_resizable,
         input::{
-            Editor, EditorState, InlayHintProvider, InputEvent, Rope, RopeExt, default_context_menu,
+            Editor, EditorState, InlayHintProvider, InputEvent, InputState, Rope, RopeExt,
+            default_context_menu,
         },
         native_menu::NativeMenu,
         resizable_panel,
@@ -84,9 +85,72 @@ enum Mode {
     Pretty,
     Raw,
     Hex,
+    /// An HTML page's text and links (no page scripts run).
+    Render,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Pretty => "Pretty",
+            Mode::Raw => "Raw",
+            Mode::Hex => "Hex",
+            Mode::Render => "Render",
+        }
+    }
 }
 
 const MODES: [Mode; 3] = [Mode::Pretty, Mode::Raw, Mode::Hex];
+
+/// `bytes` as space-separated hex pairs, 16 per line (the editable Hex view).
+pub(super) fn hex_pairs(bytes: &[u8]) -> String {
+    bytes
+        .chunks(16)
+        .map(|line| {
+            line.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The bytes of edited hex pairs (whitespace ignored); an error naming the first bad digit
+/// (0-based byte index) or an odd digit count.
+pub(super) fn parse_hex_pairs(text: &str) -> Result<Vec<u8>, String> {
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if let Some(at) = digits.iter().position(|b| !b.is_ascii_hexdigit()) {
+        return Err(format!("hex: invalid digit at byte {}", at / 2));
+    }
+    if digits.len() % 2 == 1 {
+        return Err("hex: odd number of digits".to_owned());
+    }
+    Ok(digits
+        .chunks(2)
+        .map(|p| {
+            let v = |c: u8| char::from(c).to_digit(16).unwrap_or(0) as u8;
+            v(p[0]) << 4 | v(p[1])
+        })
+        .collect())
+}
+
+/// Edited hex as the request editor's text.
+pub(super) fn hex_to_text(text: &str) -> Result<String, String> {
+    String::from_utf8(parse_hex_pairs(text)?)
+        .map_err(|_| "the edited bytes are not UTF-8; the request editor holds text".to_owned())
+}
+
+/// An Inspector row being edited, or (`index: None`) added.
+struct RowEdit {
+    key: &'static str,
+    index: Option<usize>,
+    /// The row's name before the edit (cookies are found by name).
+    old_name: String,
+    name: Entity<InputState>,
+    value: Entity<InputState>,
+    _subscriptions: [Subscription; 2],
+}
 
 /// `history.message`.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -238,6 +302,8 @@ pub(super) struct MessageView {
     selection_task: Option<Task<()>>,
     /// Convert, Copy as, Send to lookups, Load full, Save body.
     action: Option<Task<()>>,
+    /// The Inspector row being edited (editable views).
+    row_edit: Option<RowEdit>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -369,6 +435,7 @@ fn view_text(msg: &Message, mode: Mode, opts: ViewOpts) -> (String, bool) {
     let total = msg.body_total.max(msg.body.len() as u64);
     let (body, cut) = match mode {
         Mode::Hex => return (hex_text(&msg.head, msg.body.as_bytes(), total, opts), false),
+        Mode::Render => return (pretty::html_text(&msg.body), false),
         Mode::Raw | Mode::Pretty if msg.binary => (binary_note(msg), false),
         Mode::Raw => capped(&msg.body, total as usize, opts),
         Mode::Pretty => match pretty::pretty_body(content_type_of(&msg.headers), &msg.body) {
@@ -406,9 +473,9 @@ fn frame_text(msg: &Message, bytes: &[u8], mode: Mode, opts: ViewOpts) -> (Strin
             }
             return (text, false);
         }
-        Mode::Pretty if msg.binary => (frame_binary_note(total), false),
+        Mode::Pretty | Mode::Render if msg.binary => (frame_binary_note(total), false),
         Mode::Raw => capped(&msg.body, msg.body.len(), opts),
-        Mode::Pretty => match pretty::pretty_body("application/json", &msg.body) {
+        Mode::Pretty | Mode::Render => match pretty::pretty_body("application/json", &msg.body) {
             Some(body) => {
                 let total = body.len();
                 capped(&body, total, opts)
@@ -543,6 +610,7 @@ impl MessageView {
             selection_debounce: Debounce::default(),
             selection_task: None,
             action: None,
+            row_edit: None,
             _subscriptions: subscriptions,
         }
     }
@@ -822,6 +890,170 @@ impl MessageView {
         self.editable && self.mode == Mode::Raw
     }
 
+    /// The Hex view of an editable HTTP message takes edits, applied with Apply.
+    fn hex_editing(&self) -> bool {
+        self.editable && self.mode == Mode::Hex && !self.frame && self.language == "http"
+    }
+
+    /// Whether the message is an HTML page (Render is offered).
+    fn is_html(&self, cx: &App) -> bool {
+        let ct = match &self.msg {
+            Some(msg) => content_type_of(&msg.headers).to_ascii_lowercase(),
+            None if self.editable && !self.frame => {
+                let text = self.text(cx);
+                let head = &text[..text.find("\n\n").unwrap_or(text.len())];
+                content_type_of(&httpx::parse(head).headers).to_ascii_lowercase()
+            }
+            None => String::new(),
+        };
+        ct.contains("text/html") || ct.contains("application/xhtml")
+    }
+
+    /// The modes the header offers: Render only for an HTML page.
+    fn modes(&self, cx: &App) -> Vec<Mode> {
+        let mut modes = MODES.to_vec();
+        if !self.frame && self.is_html(cx) {
+            modes.push(Mode::Render);
+        }
+        modes
+    }
+
+    /// Replaces the edited text as one undoable edit (previews, facts and owners follow).
+    fn apply_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor.clone();
+        let len = editor.read(cx).value().len();
+        editor.update(cx, |e, cx| {
+            e.set_selected_range(0..len, cx);
+            e.replace(text, window, cx);
+        });
+        cx.emit(Edited);
+        cx.notify();
+    }
+
+    /// The Hex view's edited bytes become the request text.
+    fn apply_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preview) = self.preview.clone() else {
+            return;
+        };
+        match hex_to_text(&preview.read(cx).value()) {
+            Ok(text) => {
+                self.status = None;
+                self.apply_text(text, window, cx);
+                self.render_text(window, cx);
+            }
+            Err(e) => {
+                self.status = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Writes the body to a temporary file and opens it in the default browser.
+    fn open_in_browser(&mut self, cx: &mut Context<Self>) {
+        let body = match &self.msg {
+            Some(msg) => msg.body.clone(),
+            None => httpx::parse(&self.text(cx)).body,
+        };
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let path = std::env::temp_dir().join(format!("kage-render-{millis}.html"));
+        match std::fs::write(&path, body) {
+            Ok(()) => cx.open_url(&format!("file://{}", path.display())),
+            Err(e) => {
+                self.status = Some(format!("Couldn't write {}: {e}", path.display()));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Opens Inspector row `index` of section `key` (`None`: a new row) for editing.
+    fn start_row_edit(
+        &mut self,
+        key: &'static str,
+        index: Option<usize>,
+        name: String,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        let value_in = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
+        super::fill(&name_in, name.clone(), window, cx);
+        super::fill(&value_in, value, window, cx);
+        let focus = if index.is_some() { &value_in } else { &name_in };
+        focus.update(cx, |s, cx| s.focus(window, cx));
+        let commit = |view: &mut Self,
+                      _: &Entity<InputState>,
+                      e: &InputEvent,
+                      window: &mut Window,
+                      cx: &mut Context<Self>| {
+            if matches!(e, InputEvent::PressEnter { .. }) {
+                view.commit_row_edit(window, cx);
+            }
+        };
+        self.row_edit = Some(RowEdit {
+            key,
+            index,
+            old_name: name,
+            _subscriptions: [
+                cx.subscribe_in(&name_in, window, commit),
+                cx.subscribe_in(&value_in, window, commit),
+            ],
+            name: name_in,
+            value: value_in,
+        });
+        cx.notify();
+    }
+
+    fn commit_row_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.row_edit.take() else {
+            return;
+        };
+        let name = edit.name.read(cx).value().trim().to_owned();
+        let value = edit.value.read(cx).value().to_string();
+        if name.is_empty() {
+            cx.notify();
+            return;
+        }
+        let text = self.text(cx);
+        let next = match (edit.key, edit.index) {
+            ("query", Some(i)) => httpx::set_query_param(&text, i, &name, &value),
+            ("query", None) => httpx::add_query_param(&text, &name, &value),
+            ("body", Some(i)) => httpx::set_form_param(&text, i, &name, &value),
+            ("body", None) => httpx::add_form_param(&text, &name, &value),
+            ("cookies", Some(_)) => httpx::rename_cookie(&text, &edit.old_name, &name, &value),
+            ("cookies", None) => httpx::set_cookie(&text, &name, &value),
+            ("headers", Some(i)) => httpx::set_header(&text, i, &name, &value),
+            ("headers", None) => httpx::add_header(&text, &name, &value),
+            _ => text.clone(),
+        };
+        if next != text {
+            self.apply_text(next, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn remove_row(
+        &mut self,
+        key: &'static str,
+        index: usize,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.text(cx);
+        let next = match key {
+            "query" => httpx::remove_query_param(&text, index),
+            "body" => httpx::remove_form_param(&text, index),
+            "cookies" => httpx::remove_cookie(&text, &name),
+            "headers" => httpx::remove_header(&text, index),
+            _ => return,
+        };
+        self.row_edit = None;
+        self.apply_text(next, window, cx);
+    }
+
     /// The message as text: the loaded exchange's, else the editor's.
     fn message_text(&self, cx: &App) -> String {
         match &self.msg {
@@ -967,13 +1199,14 @@ impl MessageView {
             self.render = None;
             return;
         }
-        let lang = if self.mode == Mode::Hex {
+        let lang = if matches!(self.mode, Mode::Hex | Mode::Render) {
             "text"
         } else {
             self.language
         };
         let invisibles = self.invisibles;
         let hex = self.mode == Mode::Hex;
+        let render = self.mode == Mode::Render;
         let preview = match &self.preview {
             Some(preview) => preview.clone(),
             None => {
@@ -997,7 +1230,9 @@ impl MessageView {
         let json = self.language == "json";
         let binary_frame = self.frame && self.frame_binary;
         let job = cx.global::<Shared>().runtime.spawn_blocking(move || {
-            if hex && binary_frame {
+            if render {
+                pretty::html_text(&httpx::parse(&text).body)
+            } else if hex && binary_frame {
                 // A binary frame is typed as base64: its decoded bytes.
                 match STANDARD.decode(text.trim()) {
                     Ok(bytes) => widgets::hexdump(&bytes),
@@ -1007,7 +1242,7 @@ impl MessageView {
                 // A JSON message (WebSocket) has no HTTP head to rebuild: its bytes as they are.
                 widgets::hexdump(text.as_bytes())
             } else if hex {
-                widgets::hexdump(httpx::to_wire_with(&text, update_length).as_bytes())
+                hex_pairs(httpx::to_wire_with(&text, update_length).as_bytes())
             } else if json {
                 pretty::pretty_body("application/json", &text).unwrap_or(text)
             } else {
@@ -1033,7 +1268,7 @@ impl MessageView {
         }
         self.mode = mode;
         if !self.editable {
-            let lang = if mode == Mode::Hex {
+            let lang = if matches!(mode, Mode::Hex | Mode::Render) {
                 "text"
             } else {
                 self.language
@@ -1631,7 +1866,17 @@ impl MessageView {
                 ));
             }
             for (key, title, rows) in groups {
-                sections.push(self.section(key, title, rows, cx).into_any_element());
+                let editable = self.editing()
+                    && match key {
+                        "query" | "headers" => f.request || !f.frame,
+                        "cookies" => f.request,
+                        "body" => f.body_kind == "Form",
+                        _ => false,
+                    };
+                sections.push(
+                    self.section(key, title, rows, editable, cx)
+                        .into_any_element(),
+                );
             }
         }
         div()
@@ -1669,36 +1914,118 @@ impl MessageView {
         key: &'static str,
         title: String,
         rows: &[(String, String)],
+        editable: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let open = !self.collapsed.contains(key);
         let muted = cx.theme().muted_foreground;
+        let editing = self.row_edit.as_ref().filter(|e| e.key == key);
+        let edit_row =
+            |edit: &RowEdit, cx: &mut Context<Self>| {
+                h_flex()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .flex_none()
+                            .child(widgets::input(&edit.name, "Name", cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(widgets::input(&edit.value, "Value", cx)),
+                    )
+                    .child(widgets::button("row-save", "Save", cx).xsmall().on_click(
+                        cx.listener(|view, _, window, cx| view.commit_row_edit(window, cx)),
+                    ))
+                    .child(
+                        widgets::button("row-cancel", "Cancel", cx)
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.row_edit = None;
+                                cx.notify();
+                            })),
+                    )
+            };
+        let mut items: Vec<AnyElement> = Vec::new();
+        for (i, (name, value)) in rows.iter().enumerate() {
+            if let Some(edit) = editing.filter(|e| e.index == Some(i)) {
+                items.push(edit_row(edit, cx).into_any_element());
+                continue;
+            }
+            let full = SharedString::from(format!("{name}: {value}"));
+            let copy = value.clone();
+            let mut row = h_flex()
+                .id((key, i))
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(110.))
+                        .truncate()
+                        .text_color(muted)
+                        .child(name.clone()),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(value.clone()))
+                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                });
+            if editable {
+                let (n, v) = (name.clone(), value.clone());
+                let rm = name.clone();
+                row = row
+                    .child(
+                        widgets::button(
+                            ElementId::Name(format!("{key}-edit-{i}").into()),
+                            "Edit",
+                            cx,
+                        )
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.start_row_edit(key, Some(i), n.clone(), v.clone(), window, cx)
+                            },
+                        )),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("{key}-rm-{i}").into()))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("Remove")
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.remove_row(key, i, rm.clone(), window, cx)
+                            })),
+                    );
+            }
+            items.push(row.into_any_element());
+        }
+        if editable {
+            match editing.filter(|e| e.index.is_none()) {
+                Some(edit) => items.push(edit_row(edit, cx).into_any_element()),
+                None => items.push(
+                    widgets::button(ElementId::Name(format!("{key}-add").into()), "Add", cx)
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.start_row_edit(key, None, String::new(), String::new(), window, cx)
+                        }))
+                        .into_any_element(),
+                ),
+            }
+        }
         v_flex()
             .gap_1()
             .child(self.section_header(key, title, cx))
-            .when(open, |el| {
-                el.children(rows.iter().enumerate().map(|(i, (name, value))| {
-                    let full = SharedString::from(format!("{name}: {value}"));
-                    let copy = value.clone();
-                    h_flex()
-                        .id((key, i))
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(110.))
-                                .truncate()
-                                .text_color(muted)
-                                .child(name.clone()),
-                        )
-                        .child(div().flex_1().min_w_0().truncate().child(value.clone()))
-                        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                        })
-                }))
-            })
+            .when(open, |el| el.children(items))
     }
 
     fn selection_section(&self, cx: &mut Context<Self>) -> Div {
@@ -1776,10 +2103,12 @@ impl MessageView {
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let t = cx.theme();
         let m = cx.global::<Shared>().metrics;
-        let labels: Vec<SharedString> = ["Pretty", "Raw", "Hex"].map(SharedString::from).into();
-        let selected = MODES.iter().position(|&x| x == self.mode).unwrap_or(0);
+        let modes = self.modes(cx);
+        let labels: Vec<SharedString> = modes.iter().map(|m| m.label().into()).collect();
+        let selected = modes.iter().position(|&x| x == self.mode).unwrap_or(0);
+        let hex_editing = self.hex_editing();
         let status = self.status.clone().or_else(|| {
-            (self.editable && self.mode != Mode::Raw)
+            (self.editable && self.mode != Mode::Raw && !hex_editing)
                 .then(|| "Preview — switch to Raw to edit".to_owned())
         });
         let status_color = match self.status.as_deref() {
@@ -1875,6 +2204,20 @@ impl MessageView {
                         cx.listener(|view, _: &bool, window, cx| view.toggle_inspector(window, cx)),
                     ),
             )
+            .when(hex_editing, |el| {
+                el.child(
+                    widgets::button("hex-apply", "Apply", cx)
+                        .tooltip("Replace the request with the edited bytes")
+                        .on_click(cx.listener(|view, _, window, cx| view.apply_hex(window, cx))),
+                )
+            })
+            .when(self.mode == Mode::Render, |el| {
+                el.child(
+                    widgets::button("render-open", "Open in browser (runs page scripts)", cx)
+                        .ghost()
+                        .on_click(cx.listener(|view, _, _, cx| view.open_in_browser(cx))),
+                )
+            })
             .when(can_load_full, |el| {
                 el.child(
                     widgets::button("load-full", "Load full", cx)
@@ -1904,7 +2247,11 @@ impl MessageView {
                 selected,
                 true,
                 cx,
-                |view: &mut Self, i, window, cx| view.set_mode(MODES[i], window, cx),
+                move |view: &mut Self, i, window, cx| {
+                    if let Some(&mode) = modes.get(i) {
+                        view.set_mode(mode, window, cx)
+                    }
+                },
             ))
             .child(controls)
     }
@@ -1965,7 +2312,7 @@ impl MessageView {
 impl Render for MessageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.shown_editor().clone();
-        let readonly = !self.editing();
+        let readonly = !self.editing() && !self.hex_editing();
         let view = cx.weak_entity();
         let editor = Editor::new(&shown)
             .bordered(false)
@@ -2034,6 +2381,29 @@ mod tests {
             )
             .0,
             "HTTP/1.1 200 OK␍␊\nA: b␍␊\n␍␊\nhi"
+        );
+    }
+
+    #[test]
+    fn hex_edits_parse_or_say_why_not() {
+        let text = "GET / HTTP/1.1\r\n\r\n";
+        assert_eq!(
+            hex_to_text(&hex_pairs(text.as_bytes())).expect("round trip"),
+            text
+        );
+        assert!(hex_pairs(&[0; 17]).lines().count() == 2, "16 bytes a line");
+        assert_eq!(parse_hex_pairs(" 41\n4 2 ").expect("spaces ignored"), b"AB");
+        assert_eq!(
+            parse_hex_pairs("41 4g").unwrap_err(),
+            "hex: invalid digit at byte 1"
+        );
+        assert_eq!(
+            parse_hex_pairs("414").unwrap_err(),
+            "hex: odd number of digits"
+        );
+        assert_eq!(
+            hex_to_text("ff fe").unwrap_err(),
+            "the edited bytes are not UTF-8; the request editor holds text"
         );
     }
 

@@ -283,9 +283,16 @@ fn burp_time(t: &str) -> Option<i64> {
     Some(date.with_time(t).assume_utc().unix_timestamp())
 }
 
-fn burp_item(it: roxmltree::Node<'_, '_>) -> (String, std::result::Result<ParsedHarExchange, String>) {
+fn burp_item(
+    it: roxmltree::Node<'_, '_>,
+) -> (String, std::result::Result<ParsedHarExchange, String>) {
     let child = |name: &str| it.children().find(|n| n.has_tag_name(name));
-    let text = |name: &str| child(name).and_then(|n| n.text()).unwrap_or_default().trim();
+    let text = |name: &str| {
+        child(name)
+            .and_then(|n| n.text())
+            .unwrap_or_default()
+            .trim()
+    };
     let url = text("url").to_owned();
     let bytes = |name: &str| -> std::result::Result<Option<Vec<u8>>, String> {
         let Some(n) = child(name) else {
@@ -306,10 +313,22 @@ fn burp_item(it: roxmltree::Node<'_, '_>) -> (String, std::result::Result<Parsed
         let req = bytes("request")?.ok_or("missing request")?;
         let resp = bytes("response")?;
         let scheme = text("protocol").to_ascii_lowercase();
-        let scheme = if scheme.is_empty() { "https".to_owned() } else { scheme };
+        let scheme = if scheme.is_empty() {
+            "https".to_owned()
+        } else {
+            scheme
+        };
         let port = text("port").parse().unwrap_or(0);
         let ts = burp_time(text("time"));
-        from_raw(&scheme, text("host"), port, ts, &req, resp.as_deref(), "burp")
+        from_raw(
+            &scheme,
+            text("host"),
+            port,
+            ts,
+            &req,
+            resp.as_deref(),
+            "burp",
+        )
     })();
     (url, parsed)
 }
@@ -337,7 +356,8 @@ impl TNet {
     }
 
     fn text(&self) -> Option<String> {
-        self.bytes().map(|b| String::from_utf8_lossy(b).into_owned())
+        self.bytes()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
     }
 
     fn get(&self, key: &str) -> Option<&TNet> {
@@ -455,17 +475,20 @@ fn mitm_flow(f: &TNet) -> (String, std::result::Result<ParsedHarExchange, String
         headers: mitm_headers(req.get("headers")),
         body: mitm_body(req),
     };
-    let resp = f.get("response").filter(|r| **r != TNet::Null).map(|r| Side {
-        first: (
-            r.get("status_code")
-                .and_then(TNet::number)
-                .map_or_else(String::new, |c| (c as i64).to_string()),
-            s(r, "reason"),
-        ),
-        proto: s(r, "http_version"),
-        headers: mitm_headers(r.get("headers")),
-        body: mitm_body(r),
-    });
+    let resp = f
+        .get("response")
+        .filter(|r| **r != TNet::Null)
+        .map(|r| Side {
+            first: (
+                r.get("status_code")
+                    .and_then(TNet::number)
+                    .map_or_else(String::new, |c| (c as i64).to_string()),
+                s(r, "reason"),
+            ),
+            proto: s(r, "http_version"),
+            headers: mitm_headers(r.get("headers")),
+            body: mitm_body(r),
+        });
     let parsed = build("mitm", ts, &side.first.0, &url, &side, resp.as_ref());
     (url, parsed)
 }
@@ -557,7 +580,10 @@ mod tests {
             TNet::Null => (Vec::new(), b'~'),
             TNet::List(items) => (items.iter().flat_map(enc).collect(), b']'),
             TNet::Dict(items) => (
-                items.iter().flat_map(|(k, v)| [enc(k), enc(v)].concat()).collect(),
+                items
+                    .iter()
+                    .flat_map(|(k, v)| [enc(k), enc(v)].concat())
+                    .collect(),
                 b'}',
             ),
         };
@@ -578,7 +604,12 @@ mod tests {
     /// A mitmproxy flow `GET https://m.test/p?q=1` answered 200.
     fn flow(path: &str) -> TNet {
         let headers = |pairs: &[(&str, &str)]| {
-            TNet::List(pairs.iter().map(|(k, v)| TNet::List(vec![b(k), b(v)])).collect())
+            TNet::List(
+                pairs
+                    .iter()
+                    .map(|(k, v)| TNet::List(vec![b(k), b(v)]))
+                    .collect(),
+            )
         };
         dict(&[
             ("type", TNet::Str("http".into())),
@@ -615,14 +646,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
         let dump = [enc(&flow("/a")), enc(&flow("/b"))].concat();
-        let first = tr.import_mitm(&dump, HarImportOptions::default()).expect("mitm");
+        let first = tr
+            .import_mitm(&dump, HarImportOptions::default())
+            .expect("mitm");
         assert_eq!((first.imported, first.skipped), (2, 0));
-        let again = tr.import_mitm(&dump, HarImportOptions::default()).expect("mitm again");
-        assert_eq!((again.imported, again.skipped), (0, 2), "same flows are skipped");
+        let again = tr
+            .import_mitm(&dump, HarImportOptions::default())
+            .expect("mitm again");
+        assert_eq!(
+            (again.imported, again.skipped),
+            (0, 2),
+            "same flows are skipped"
+        );
         let xml = "<items><item><url>https://b.test/</url><host>b.test</host><port>443</port><protocol>https</protocol><request>GET / HTTP/1.1\nHost: b.test\n\n</request></item></items>";
-        let burp = tr.import_burp(xml.as_bytes(), HarImportOptions::default()).expect("burp");
+        let burp = tr
+            .import_burp(xml.as_bytes(), HarImportOptions::default())
+            .expect("burp");
         assert_eq!(burp.imported, 1);
-        let dup = tr.import_burp(xml.as_bytes(), HarImportOptions::default()).expect("burp again");
+        let dup = tr
+            .import_burp(xml.as_bytes(), HarImportOptions::default())
+            .expect("burp again");
         assert_eq!((dup.imported, dup.skipped), (0, 1));
         assert_eq!(tr.count().expect("count"), 3);
         let err = tr
@@ -662,10 +705,18 @@ mod tests {
         let (url, p) = mitm_flow(&f);
         assert_eq!(url, "https://m.test/p?q=1");
         let p = p.expect("valid flow");
-        assert_eq!((p.method.as_str(), p.status, p.ts), ("GET", 200, 1_700_000_000));
+        assert_eq!(
+            (p.method.as_str(), p.status, p.ts),
+            ("GET", 200, 1_700_000_000)
+        );
         assert_eq!(p.resp_body, b"hello");
         assert!(p.id.starts_with("mitm-"), "{}", p.id);
-        assert!(p.req_head.starts_with("GET /p?q=1 HTTP/1.1\nHost: m.test\n"), "{}", p.req_head);
+        assert!(
+            p.req_head
+                .starts_with("GET /p?q=1 HTTP/1.1\nHost: m.test\n"),
+            "{}",
+            p.req_head
+        );
         assert_eq!(p.resp_ct, "text/plain");
     }
 
@@ -699,14 +750,26 @@ Location: /home
             },
         )
         .expect("xml");
-        let items: Vec<_> = doc.root_element().children().filter(|n| n.has_tag_name("item")).collect();
+        let items: Vec<_> = doc
+            .root_element()
+            .children()
+            .filter(|n| n.has_tag_name("item"))
+            .collect();
         let (url, p) = burp_item(items[0]);
         assert_eq!(url, "https://b.test/login");
         let p = p.expect("valid item");
         assert_eq!(p.raw_url, "https://b.test:8443/login");
         assert_eq!((p.status, p.ts), (302, 1_704_104_430));
         assert_eq!(p.req_body, b"a=1", "de-chunked");
-        assert!(p.resp_head.starts_with("HTTP/1.1 302 Found\nLocation: /home\n"), "{}", p.resp_head);
-        assert_eq!(burp_item(items[1]).1.err().as_deref(), Some("missing request"));
+        assert!(
+            p.resp_head
+                .starts_with("HTTP/1.1 302 Found\nLocation: /home\n"),
+            "{}",
+            p.resp_head
+        );
+        assert_eq!(
+            burp_item(items[1]).1.err().as_deref(),
+            Some("missing request")
+        );
     }
 }

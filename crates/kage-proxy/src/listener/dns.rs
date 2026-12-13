@@ -276,7 +276,18 @@ pub(crate) fn local_answer(query: &[u8], r: &DnsRules) -> Option<Vec<u8>> {
     let rd = query[2] & 0x01;
     let mut out = Vec::with_capacity(12 + question.len() + 28);
     out.extend_from_slice(&query[..2]);
-    out.extend_from_slice(&[0x80 | rd, 0x80, 0, 1, 0, u8::from(rdata.is_some()), 0, 0, 0, 0]);
+    out.extend_from_slice(&[
+        0x80 | rd,
+        0x80,
+        0,
+        1,
+        0,
+        u8::from(rdata.is_some()),
+        0,
+        0,
+        0,
+        0,
+    ]);
     out.extend_from_slice(question);
     if let Some((t, data)) = rdata {
         out.extend_from_slice(&[0xc0, 0x0c]);
@@ -702,14 +713,11 @@ impl Traffic {
                 ("X-Dns-Transport".to_owned(), transport.to_owned()),
             ],
             request_body: format!("{name} {qtype}").into_bytes(),
-            response_headers: [
-                ("Content-Type", "text/plain"),
-                ("X-Dns-Rcode", rcode),
-            ]
-            .into_iter()
-            .chain(note.map(|n| ("X-Kage-Dns", n)))
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect(),
+            response_headers: [("Content-Type", "text/plain"), ("X-Dns-Rcode", rcode)]
+                .into_iter()
+                .chain(note.map(|n| ("X-Kage-Dns", n)))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
             response_body: body.into_bytes(),
             origin: crate::origin::DNS.to_owned(),
             tag: "dns".to_owned(),
@@ -920,16 +928,28 @@ mod tests {
         assert_eq!(s.answers, ["A.Test 60 A 10.1.2.3"]);
         assert_eq!(a[2] & 0x81, 0x81, "QR set and RD copied");
         // Wrong family and HTTPS: NOERROR, no answers.
-        for (name, t) in [("a.test", 28), ("a.test", 65), ("x.b.test", 1), ("x.b.test", 64)] {
+        for (name, t) in [
+            ("a.test", 28),
+            ("a.test", 65),
+            ("x.b.test", 1),
+            ("x.b.test", 64),
+        ] {
             let s = summarize(&local_answer(&query(name, t), &r).expect("hit")).expect("parses");
             assert!(s.rcode == 0 && s.answers.is_empty(), "{name} {t}: {s:?}");
         }
-        let s = summarize(&local_answer(&query("deep.x.b.test", 28), &r).expect("hit")).expect("ok");
+        let s =
+            summarize(&local_answer(&query("deep.x.b.test", 28), &r).expect("hit")).expect("ok");
         assert_eq!(s.answers, ["deep.x.b.test 60 AAAA ::1"]);
-        assert!(local_answer(&query("b.test", 1), &r).is_none(), "*.b.test is subdomains only");
+        assert!(
+            local_answer(&query("b.test", 1), &r).is_none(),
+            "*.b.test is subdomains only"
+        );
         assert!(local_answer(&query("c.test", 1), &r).is_none());
         let (_, reply) = messages();
-        assert!(local_answer(&reply, &r).is_none(), "a response is not a query");
+        assert!(
+            local_answer(&reply, &r).is_none(),
+            "a response is not a query"
+        );
     }
 
     #[test]
@@ -976,13 +996,23 @@ mod tests {
     fn ech_is_stripped_from_https_answers() {
         let out = strip_ech(&https_reply()).expect("changed");
         assert_eq!(u16_at(&out, 6), Some(1), "one answer");
-        assert_eq!((u16_at(&out, 8), u16_at(&out, 10)), (Some(0), Some(1)), "NS dropped, OPT kept");
+        assert_eq!(
+            (u16_at(&out, 8), u16_at(&out, 10)),
+            (Some(0), Some(1)),
+            "NS dropped, OPT kept"
+        );
         let s = summarize(&out).expect("parses");
         let rdata = s.answers[0].rsplit(' ').next().expect("rdata");
         assert!(!rdata.contains(&hex("ECHCONFIG")), "{rdata}");
         // mandatory now lists 1 only; alpn and ipv6hint stay.
-        assert!(rdata.starts_with("000100000000020001000100030268320006"), "{rdata}");
-        assert_eq!(out[out.len() - 11..], [0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+        assert!(
+            rdata.starts_with("000100000000020001000100030268320006"),
+            "{rdata}"
+        );
+        assert_eq!(
+            out[out.len() - 11..],
+            [0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]
+        );
         assert!(strip_ech(&out).is_none(), "nothing left to strip");
         let (_, plain) = messages();
         assert!(strip_ech(&plain).is_none(), "no HTTPS record");
@@ -1108,9 +1138,14 @@ mod tests {
             .expect("recv");
         assert_eq!(&b[..n], &r[..]);
 
-        tr.set_dns_rules(&[("override.test".to_owned(), "10.9.8.7".to_owned())], false)
-            .expect("rules");
-        c.send_to(&query("override.test", 1), &bound).await.expect("send");
+        tr.set_dns_rules(
+            &[("override.test".to_owned(), "10.9.8.7".to_owned())],
+            false,
+        )
+        .expect("rules");
+        c.send_to(&query("override.test", 1), &bound)
+            .await
+            .expect("send");
         let n = tokio::time::timeout(Duration::from_secs(5), c.recv(&mut b))
             .await
             .expect("reply")

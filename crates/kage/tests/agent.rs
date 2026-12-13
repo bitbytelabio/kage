@@ -223,11 +223,20 @@ fn repeater_follows_redirects() {
     });
     let out = p.json(
         "t",
-        &["send", "--url", &app.url("/redir"), "--follow-redirects", "always"],
+        &[
+            "send",
+            "--url",
+            &app.url("/redir"),
+            "--follow-redirects",
+            "always",
+        ],
     );
     let hops = out["redirects"].as_array().expect("redirects listed");
     assert_eq!(hops.len(), 2, "{out}");
-    assert_eq!((hops[0]["s"].as_i64(), hops[1]["s"].as_i64()), (Some(302), Some(200)));
+    assert_eq!(
+        (hops[0]["s"].as_i64(), hops[1]["s"].as_i64()),
+        (Some(302), Some(200))
+    );
     assert_eq!(out["s"], 200, "the final hop's response: {out}");
     assert_eq!(out["fp"]["title"], "Item");
     let plain = p.json("t", &["send", "--url", &app.url("/redir")]);

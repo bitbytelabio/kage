@@ -27,6 +27,7 @@ use super::{
     highlight,
     rhai_filter::{self, RHAI_HINT},
     shared::{self, Debounce, Items},
+    theme::{CAPTION, Typeset},
     widgets,
 };
 
@@ -45,7 +46,37 @@ fn template(phase: &str) -> &'static str {
         "ws_message" => {
             "fn on_ws_message(req, msg) {\n    // if msg.direction == \"c2s\" { let t = msg.body_text; t.replace(\"a\", \"b\"); msg.body_text = t; }\n}\n"
         }
-        _ => "fn on_request(req) {\n    // req.set_header(\"X-Kage\", \"1\");\n}\n",
+        _ => {
+            "fn on_request(req) {\n    // req.set_header(\"X-Kage\", \"1\");\n    // With kaged --hook-rpc: let sig = local_rpc(\"sign\", req.body_text); req.set_header(\"X-Sig\", sig);\n}\n"
+        }
+    }
+}
+
+/// `hook.ls`: the hooks and whether the `--hook-rpc` bridge is on (DR-5: shown, never set).
+#[derive(Deserialize)]
+struct HookList {
+    items: Vec<Hook>,
+    #[serde(default)]
+    meta: HookMeta,
+}
+
+#[derive(Default, Deserialize)]
+struct HookMeta {
+    #[serde(default)]
+    local_rpc: Option<LocalRpc>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+struct LocalRpc {
+    #[serde(default)]
+    socket: String,
+}
+
+/// The status line of the `local_rpc` bridge.
+fn local_rpc_line(rpc: Option<&LocalRpc>) -> String {
+    match rpc {
+        Some(r) => format!("local_rpc: on ({})", r.socket),
+        None => "local_rpc: off — start kaged with --hook-rpc unix:///PATH".to_owned(),
     }
 }
 
@@ -72,11 +103,78 @@ struct HookMatchers {
     host: String,
     url_regex: String,
     status: Vec<String>,
+    scope: String,
+    direction: String,
+    headers: Vec<Value>,
+    body_regex: String,
+    resp_headers: Vec<Value>,
+    resp_body_regex: String,
+}
+
+/// Header matchers as the `Name` / `Name: regex` lines `hook.add` takes.
+fn header_lines(matchers: &[Value]) -> Vec<String> {
+    matchers
+        .iter()
+        .map(|m| {
+            let name = m["name"].as_str().unwrap_or_default();
+            match m["value_regex"].as_str().filter(|r| !r.is_empty()) {
+                Some(re) => format!("{name}: {re}"),
+                None => name.to_owned(),
+            }
+        })
+        .collect()
+}
+
+const HOOK_SCOPES: [(&str, &str); 3] = [("Any", ""), ("In scope", "in"), ("Out of scope", "out")];
+const HOOK_DIRECTIONS: [(&str, &str); 3] =
+    [("Both", ""), ("To server", "c2s"), ("To client", "s2c")];
+
+/// The matcher fields of the hook editor.
+#[derive(Clone, Debug, Default)]
+struct MatcherArgs {
+    host: String,
+    methods: Vec<String>,
+    url_regex: String,
+    status: Vec<String>,
+    scope: &'static str,
+    direction: &'static str,
+    headers: Vec<String>,
+    body_regex: String,
+    resp_header: Vec<String>,
+    resp_body_regex: String,
 }
 
 impl HookMatchers {
     fn summary(&self) -> String {
         let mut parts = Vec::new();
+        match self.scope.as_str() {
+            "in" => parts.push("in scope".to_owned()),
+            "out" => parts.push("out of scope".to_owned()),
+            _ => (),
+        }
+        match self.direction.as_str() {
+            "c2s" => parts.push("to server".to_owned()),
+            "s2c" => parts.push("to client".to_owned()),
+            _ => (),
+        }
+        if !self.headers.is_empty() {
+            parts.push(format!(
+                "headers {}",
+                header_lines(&self.headers).join(", ")
+            ));
+        }
+        if !self.body_regex.is_empty() {
+            parts.push(format!("body /{}/", self.body_regex));
+        }
+        if !self.resp_headers.is_empty() {
+            parts.push(format!(
+                "response headers {}",
+                header_lines(&self.resp_headers).join(", ")
+            ));
+        }
+        if !self.resp_body_regex.is_empty() {
+            parts.push(format!("response body /{}/", self.resp_body_regex));
+        }
         if !self.host.is_empty() {
             parts.push(format!("host {}", self.host));
         }
@@ -128,10 +226,7 @@ fn hook_args(
     priority: i64,
     enabled: bool,
     note: &str,
-    host: &str,
-    methods: &[String],
-    url_regex: &str,
-    status: &[String],
+    m: &MatcherArgs,
     update: bool,
 ) -> Value {
     let mut args = json!({
@@ -142,22 +237,73 @@ fn hook_args(
         "disabled": !enabled,
         "note": note,
     });
-    if update || !host.is_empty() {
-        args["host"] = json!(host);
-    }
-    if update || !methods.is_empty() {
-        args["methods"] = json!(methods);
-    }
-    if update || !url_regex.is_empty() {
-        args["url_regex"] = json!(url_regex);
-    }
-    if phase == "response" && (update || !status.is_empty()) {
-        args["status"] = json!(status);
-    } else if update {
-        // A hook moved off the response phase drops its status matcher.
-        args["status"] = json!([]);
-    }
+    let text = |args: &mut Value, key: &str, v: &str| {
+        if update || !v.is_empty() {
+            args[key] = json!(v);
+        }
+    };
+    let many = |args: &mut Value, key: &str, v: &[String], applies: bool| {
+        if applies && (update || !v.is_empty()) {
+            args[key] = json!(v);
+        } else if update {
+            // A hook moved to a phase without this matcher drops it.
+            args[key] = json!([]);
+        }
+    };
+    text(&mut args, "host", &m.host);
+    many(&mut args, "methods", &m.methods, true);
+    text(&mut args, "url_regex", &m.url_regex);
+    many(&mut args, "status", &m.status, phase == "response");
+    text(&mut args, "scope", m.scope);
+    text(
+        &mut args,
+        "direction",
+        if phase == "ws_message" {
+            m.direction
+        } else {
+            ""
+        },
+    );
+    many(&mut args, "header", &m.headers, true);
+    text(&mut args, "body_regex", &m.body_regex);
+    many(
+        &mut args,
+        "resp_header",
+        &m.resp_header,
+        phase == "response",
+    );
+    text(
+        &mut args,
+        "resp_body_regex",
+        if phase == "response" {
+            &m.resp_body_regex
+        } else {
+            ""
+        },
+    );
     args
+}
+
+/// A `hook.test` reply's headline: changed, dropped (a WebSocket message) and the new message.
+fn test_summary(v: &Value) -> String {
+    let mut parts = vec![
+        if v["changed"].as_bool() == Some(true) {
+            "Changed"
+        } else {
+            "No change"
+        }
+        .to_owned(),
+    ];
+    if v["dropped"].as_bool() == Some(true) {
+        parts.push("message dropped".to_owned());
+    }
+    if let Some(m) = v["message"].as_str() {
+        parts.push(format!(
+            "message: {}",
+            m.chars().take(200).collect::<String>()
+        ));
+    }
+    parts.join(" · ")
 }
 
 pub(super) struct HooksView {
@@ -175,6 +321,15 @@ pub(super) struct HooksView {
     url_regex: Entity<InputState>,
     status: Entity<InputState>,
     note: Entity<InputState>,
+    /// Matchers: scope and direction (indexes), header lines, body regexes.
+    hook_scope: usize,
+    hook_direction: usize,
+    req_headers: Entity<InputState>,
+    body_regex: Entity<InputState>,
+    resp_headers: Entity<InputState>,
+    resp_body_regex: Entity<InputState>,
+    test_seq: Entity<InputState>,
+    test_summary: Option<String>,
     enabled: bool,
     source: Entity<EditorState>,
     test_open: bool,
@@ -194,6 +349,8 @@ pub(super) struct HooksView {
     test_task: Option<Task<()>>,
     taps_debounce: Debounce,
     error: Option<String>,
+    /// `hook.ls` meta: the `--hook-rpc` bridge, once read.
+    local_rpc: Option<Option<LocalRpc>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -283,6 +440,14 @@ impl HooksView {
             url_regex: field("URL regex", window, cx),
             status: field("404, 5xx", window, cx),
             note: field("Comment", window, cx),
+            hook_scope: 0,
+            hook_direction: 0,
+            req_headers: field("Header or Header: regex (; between)", window, cx),
+            body_regex: field("Request body regex", window, cx),
+            resp_headers: field("Header or Header: regex (; between)", window, cx),
+            resp_body_regex: field("Response body regex", window, cx),
+            test_seq: field("Message seq", window, cx),
+            test_summary: None,
             enabled: true,
             source,
             test_open: false,
@@ -301,6 +466,7 @@ impl HooksView {
             test_task: None,
             taps_debounce: Debounce::default(),
             error: None,
+            local_rpc: None,
             _subscriptions: subscriptions,
         }
     }
@@ -338,10 +504,13 @@ impl HooksView {
             false,
             "hook.ls",
             json!({"source": true}),
-            |view: &mut Self, result: Result<Items<Hook>, String>, _, cx| {
+            |view: &mut Self, result: Result<HookList, String>, _, cx| {
                 view.task = None;
                 match result {
-                    Ok(list) => view.hooks = list.items,
+                    Ok(list) => {
+                        view.hooks = list.items;
+                        view.local_rpc = Some(list.meta.local_rpc);
+                    }
                     Err(e) => view.error = Some(e),
                 }
                 view.update_tables(cx);
@@ -453,6 +622,8 @@ impl HooksView {
         self.editing = None;
         self.phase = 0;
         self.enabled = true;
+        self.hook_scope = 0;
+        self.hook_direction = 0;
         for input in [
             &self.name,
             &self.host,
@@ -460,6 +631,10 @@ impl HooksView {
             &self.url_regex,
             &self.status,
             &self.note,
+            &self.req_headers,
+            &self.body_regex,
+            &self.resp_headers,
+            &self.resp_body_regex,
         ] {
             fill(input, "", window, cx);
         }
@@ -488,7 +663,25 @@ impl HooksView {
             (&self.url_regex, h.matchers.url_regex.clone()),
             (&self.status, h.matchers.status.join(", ")),
             (&self.note, h.note.clone()),
+            (
+                &self.req_headers,
+                header_lines(&h.matchers.headers).join("; "),
+            ),
+            (&self.body_regex, h.matchers.body_regex.clone()),
+            (
+                &self.resp_headers,
+                header_lines(&h.matchers.resp_headers).join("; "),
+            ),
+            (&self.resp_body_regex, h.matchers.resp_body_regex.clone()),
         ];
+        self.hook_scope = HOOK_SCOPES
+            .iter()
+            .position(|(_, s)| *s == h.matchers.scope)
+            .unwrap_or(0);
+        self.hook_direction = HOOK_DIRECTIONS
+            .iter()
+            .position(|(_, d)| *d == h.matchers.direction)
+            .unwrap_or(0);
         for (input, value) in values {
             fill(input, value, window, cx);
         }
@@ -552,6 +745,26 @@ impl HooksView {
             .collect();
         let status = list(&text(&self.status));
         let source = self.source.read(cx).value().to_string();
+        let lines = |input: &Entity<InputState>| -> Vec<String> {
+            text(input)
+                .split(';')
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let matchers = MatcherArgs {
+            host: text(&self.host),
+            methods,
+            url_regex: text(&self.url_regex),
+            status,
+            scope: HOOK_SCOPES[self.hook_scope].1,
+            direction: HOOK_DIRECTIONS[self.hook_direction].1,
+            headers: lines(&self.req_headers),
+            body_regex: text(&self.body_regex),
+            resp_header: lines(&self.resp_headers),
+            resp_body_regex: text(&self.resp_body_regex),
+        };
         let mut args = hook_args(
             &name,
             self.phase_value(),
@@ -559,10 +772,7 @@ impl HooksView {
             priority,
             self.enabled,
             &text(&self.note),
-            &text(&self.host),
-            &methods,
-            &text(&self.url_regex),
-            &status,
+            &matchers,
             self.editing.is_some(),
         );
         let f = match self.editing {
@@ -595,9 +805,20 @@ impl HooksView {
             "source": self.source.read(cx).value().to_string(),
         });
         if phase == "ws_message" {
-            args["message"] = json!(self.test_message.read(cx).value().to_string());
+            match self.test_seq.read(cx).value().trim() {
+                "" => args["message"] = json!(self.test_message.read(cx).value().to_string()),
+                seq => match seq.parse::<i64>() {
+                    Ok(n) => args["seq"] = json!(n),
+                    Err(_) => {
+                        self.error = Some("Seq must be a whole number".into());
+                        cx.notify();
+                        return;
+                    }
+                },
+            }
             args["from_server"] = json!(self.test_from_server);
         }
+        self.test_summary = None;
         self.error = None;
         self.test_result
             .update(cx, |e, cx| e.set_value("Running…", window, cx));
@@ -610,7 +831,10 @@ impl HooksView {
             |view: &mut Self, result: Result<Value, String>, window, cx| {
                 view.test_task = None;
                 let text = match result {
-                    Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
+                    Ok(v) => {
+                        view.test_summary = Some(test_summary(&v));
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    }
                     Err(e) => e,
                 };
                 view.test_result
@@ -751,6 +975,50 @@ impl HooksView {
                         el.child(row("Status", &self.status, 120.))
                     })
                     .child(
+                        h_flex()
+                            .gap_2()
+                            .child(widgets::prop_label("Scope", cx))
+                            .child(widgets::choice_list(
+                                "hook-scope",
+                                HOOK_SCOPES
+                                    .iter()
+                                    .map(|(l, _)| SharedString::from(*l))
+                                    .collect(),
+                                self.hook_scope,
+                                cx,
+                                |v: &mut Self, i, _, cx| {
+                                    v.hook_scope = i;
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .when(phase == "ws_message", |el| {
+                        el.child(
+                            h_flex()
+                                .gap_2()
+                                .child(widgets::prop_label("Direction", cx))
+                                .child(widgets::choice_list(
+                                    "hook-direction",
+                                    HOOK_DIRECTIONS
+                                        .iter()
+                                        .map(|(l, _)| SharedString::from(*l))
+                                        .collect(),
+                                    self.hook_direction,
+                                    cx,
+                                    |v: &mut Self, i, _, cx| {
+                                        v.hook_direction = i;
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                    })
+                    .child(row("Headers", &self.req_headers, 220.))
+                    .child(row("Body regex", &self.body_regex, 160.))
+                    .when(phase == "response", |el| {
+                        el.child(row("Response headers", &self.resp_headers, 220.))
+                            .child(row("Response body regex", &self.resp_body_regex, 160.))
+                    })
+                    .child(
                         Checkbox::new("hook-enabled")
                             .label("Enabled")
                             .checked(self.enabled)
@@ -792,21 +1060,26 @@ impl HooksView {
                         .gap_2()
                         .child(row("Exchange", &self.test_exchange, 220.))
                         .when(phase == "ws_message", |el| {
-                            el.child(row("Message", &self.test_message, 220.)).child(
-                                Checkbox::new("hook-test-server")
-                                    .label("From server")
-                                    .checked(self.test_from_server)
-                                    .on_click(cx.listener(|v, on: &bool, _, cx| {
-                                        v.test_from_server = *on;
-                                        cx.notify();
-                                    })),
-                            )
+                            el.child(row("Seq", &self.test_seq, 80.))
+                                .child(row("Message", &self.test_message, 220.))
+                                .child(
+                                    Checkbox::new("hook-test-server")
+                                        .label("From server")
+                                        .checked(self.test_from_server)
+                                        .on_click(cx.listener(|v, on: &bool, _, cx| {
+                                            v.test_from_server = *on;
+                                            cx.notify();
+                                        })),
+                                )
                         })
                         .child(
                             widgets::button("hook-test-run", "Run test", cx)
                                 .disabled(self.test_task.is_some())
                                 .on_click(cx.listener(|v, _, window, cx| v.run_test(window, cx))),
-                        ),
+                        )
+                        .when_some(self.test_summary.clone(), |el, s| {
+                            el.child(widgets::label(s, cx))
+                        }),
                 )
                 .child(
                     div()
@@ -945,19 +1218,42 @@ impl Render for HooksView {
             self.taps_tab(cx)
         };
         let danger = cx.theme().danger;
+        let rpc = self.local_rpc.as_ref().map(|r| {
+            let on = r.is_some();
+            div()
+                .px_2()
+                .rounded_full()
+                .typeset(CAPTION)
+                .text_color(if on {
+                    cx.theme().success
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .bg(cx.theme().secondary)
+                .child(local_rpc_line(r.as_ref()))
+        });
         v_flex()
             .size_full()
-            .child(h_flex().flex_none().px_2().py_1().child(widgets::tabs(
-                "hooks-tab",
-                &labels,
-                self.tab,
-                true,
-                cx,
-                |v: &mut Self, i, _, cx| {
-                    v.tab = i;
-                    cx.notify();
-                },
-            )))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .child(widgets::tabs(
+                        "hooks-tab",
+                        &labels,
+                        self.tab,
+                        true,
+                        cx,
+                        |v: &mut Self, i, _, cx| {
+                            v.tab = i;
+                            cx.notify();
+                        },
+                    ))
+                    .child(div().flex_1())
+                    .children(rpc),
+            )
             .when_some(self.error.clone(), |el, e| {
                 el.child(widgets::banner(e, danger))
             })
@@ -973,42 +1269,64 @@ mod tests {
 
     #[test]
     fn hook_arguments() {
-        let add = hook_args("h", "request", "src", 5, false, "", "", &[], "", &[], false);
-        assert_eq!(add["disabled"], true);
-        assert_eq!(add["priority"], 5);
-        for key in ["host", "methods", "url_regex", "status"] {
-            assert!(add.get(key).is_none(), "{key} left out of a new hook");
-        }
-        let set = hook_args(
-            "h",
-            "response",
-            "src",
-            0,
-            true,
-            "n",
-            "a.test",
-            &["GET".to_owned()],
-            "",
-            &["5xx".to_owned()],
-            true,
-        );
-        assert_eq!(set["host"], "a.test");
-        assert_eq!(set["url_regex"], "", "an update clears an emptied matcher");
-        assert_eq!(set["status"], json!(["5xx"]));
-        let moved = hook_args(
+        let add = hook_args(
             "h",
             "request",
             "src",
-            0,
-            true,
+            5,
+            false,
             "",
-            "",
-            &[],
-            "",
-            &["5xx".to_owned()],
-            true,
+            &MatcherArgs::default(),
+            false,
         );
+        assert_eq!(add["disabled"], true);
+        assert_eq!(add["priority"], 5);
+        for key in [
+            "host",
+            "methods",
+            "url_regex",
+            "status",
+            "scope",
+            "header",
+            "body_regex",
+        ] {
+            assert!(add.get(key).is_none(), "{key} left out of a new hook");
+        }
+        let m = MatcherArgs {
+            host: "a.test".into(),
+            methods: vec!["GET".into()],
+            status: vec!["5xx".into()],
+            scope: "in",
+            headers: vec!["Authorization".into(), "X-Role: admin".into()],
+            resp_header: vec!["Content-Type: json".into()],
+            resp_body_regex: "err".into(),
+            ..MatcherArgs::default()
+        };
+        let set = hook_args("h", "response", "src", 0, true, "n", &m, true);
+        assert_eq!(set["host"], "a.test");
+        assert_eq!(set["url_regex"], "", "an update clears an emptied matcher");
+        assert_eq!(set["status"], json!(["5xx"]));
+        assert_eq!(set["scope"], "in");
+        assert_eq!(set["header"], json!(["Authorization", "X-Role: admin"]));
+        assert_eq!(set["resp_header"], json!(["Content-Type: json"]));
+        assert_eq!(
+            set["direction"], "",
+            "only WebSocket hooks have a direction"
+        );
+        let moved = hook_args("h", "request", "src", 0, true, "", &m, true);
         assert_eq!(moved["status"], json!([]), "a request hook keeps no status");
+        assert_eq!(moved["resp_header"], json!([]));
+        assert_eq!(moved["resp_body_regex"], "");
+        let h: HookMatchers = serde_json::from_value(
+            json!({"headers": [{"name": "A"}, {"name": "B", "value_regex": "x"}], "scope": "out"}),
+        )
+        .unwrap();
+        assert_eq!(header_lines(&h.headers), ["A", "B: x"]);
+        assert_eq!(h.summary(), "out of scope · headers A, B: x");
+        assert_eq!(
+            test_summary(&json!({"changed": true, "dropped": true, "message": "hi"})),
+            "Changed · message dropped · message: hi"
+        );
         assert!(template("ws_message").starts_with("fn on_ws_message(req, msg)"));
     }
 }

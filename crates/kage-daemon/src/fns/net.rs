@@ -328,9 +328,10 @@ fn show(d: &Daemon, n: &NetConfig) -> Value {
 
 /// The `--hook-rpc` bridge (DR-5: read-only), or null when off.
 pub(crate) fn local_rpc() -> Value {
-    kage_hook::local_rpc_config().map_or(Value::Null, |c| {
-        json!({"socket": c.socket, "timeout_s": c.timeout.as_secs()})
-    })
+    kage_hook::local_rpc_config().map_or(
+        Value::Null,
+        |c| json!({"socket": c.socket, "timeout_s": c.timeout.as_secs()}),
+    )
 }
 
 fn add_unique(list: &mut Vec<String>, v: String) {

@@ -108,6 +108,10 @@ impl Desktop {
             }
             return;
         };
+        if tool == Tool::Collaborator {
+            // Its window shows the interactions: the tab's badge counts none of them.
+            self.oast_unseen = 0;
+        }
         let traffic = self.traffic.clone();
         let prefs = self.store.prefs.clone();
         let connected = self.api.is_some();

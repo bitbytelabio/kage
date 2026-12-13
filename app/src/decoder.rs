@@ -111,6 +111,104 @@ fn step_args(text: &str) -> Result<Vec<Value>, String> {
         .collect())
 }
 
+/// A step parameter's value from its field: text for bytes and strings, a number, a switch,
+/// or JSON for a map. `None`: an optional field left empty.
+fn param_value(kind: &str, text: &str, on: bool) -> Result<Option<Value>, String> {
+    match kind {
+        "bool" => Ok(Some(json!(on))),
+        _ if text.trim().is_empty() => Ok(None),
+        "int" => text
+            .trim()
+            .parse::<i64>()
+            .map(|n| Some(json!(n)))
+            .map_err(|_| format!("{text:?} is not a whole number")),
+        "map" => serde_json::from_str::<Value>(text)
+            .ok()
+            .filter(Value::is_object)
+            .map(Some)
+            .ok_or_else(|| "a map is a JSON object: {\"k\": \"v\"}".to_owned()),
+        _ => Ok(Some(json!(text))),
+    }
+}
+
+/// A step's arguments from its fields in parameter order, stopping at the first optional
+/// field left empty; the first `required` must be filled.
+fn form_args(
+    fields: &[(String, String, String, bool)],
+    required: usize,
+) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for (i, (name, kind, text, on)) in fields.iter().enumerate() {
+        match param_value(kind, text, *on).map_err(|e| format!("{name}: {e}"))? {
+            Some(v) => out.push(v),
+            None if i < required => return Err(format!("Fill {name}.")),
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+/// A saved recipe (`<data>/_desktop/recipes.json`).
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
+struct Recipe {
+    name: String,
+    steps: Vec<RecipeStep>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
+struct RecipeStep {
+    op: String,
+    #[serde(default)]
+    args: Vec<Value>,
+}
+
+impl RecipeStep {
+    /// The step as `codec.bake` takes it: a name, or `[name, args…]`.
+    fn bake(&self) -> Value {
+        if self.args.is_empty() {
+            json!(self.op)
+        } else {
+            let mut s = vec![json!(self.op)];
+            s.extend(self.args.iter().cloned());
+            Value::Array(s)
+        }
+    }
+
+    fn of(step: &Value) -> Option<Self> {
+        match step {
+            Value::String(op) => Some(Self {
+                op: op.clone(),
+                args: Vec::new(),
+            }),
+            Value::Array(items) => Some(Self {
+                op: items.first()?.as_str()?.to_owned(),
+                args: items[1..].to_vec(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn recipes_path(data: &std::path::Path) -> std::path::PathBuf {
+    data.join("_desktop").join("recipes.json")
+}
+
+fn read_recipes(data: &std::path::Path) -> Vec<Recipe> {
+    std::fs::read(recipes_path(data))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn write_recipes(data: &std::path::Path, recipes: &[Recipe]) -> Result<(), String> {
+    let path = recipes_path(data);
+    if let Some(dir) = path.parent() {
+        kage_rpc::paths::create_dir_0700(dir).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_vec_pretty(recipes).map_err(|e| e.to_string())?;
+    kage_rpc::paths::write_atomic_0600(&path, &text).map_err(|e| e.to_string())
+}
+
 /// The bytes of a codec result: text, or `{"$b64": …}` for binary output.
 pub(super) fn result_bytes(data: &Value) -> Result<Vec<u8>, String> {
     match data {
@@ -140,7 +238,16 @@ struct Panel {
     origin: Option<String>,
     /// The open Rhai script box under the panel, and its change subscription.
     script: Option<(Entity<EditorState>, Subscription)>,
+    /// The labelled argument fields of the operation picked for the next step.
+    op_form: Option<OpForm>,
     _subscription: Subscription,
+}
+
+/// An operation's argument fields: (name, kind, input, switch).
+struct OpForm {
+    op: String,
+    required: usize,
+    fields: Vec<(String, String, Entity<InputState>, bool)>,
 }
 
 /// One step from a panel to the next.
@@ -151,6 +258,10 @@ enum Step {
     Script(String),
     /// The recipe that made the panel, backwards.
     Unbake(Vec<Value>),
+    /// A recipe step with its arguments (from the operation's fields).
+    WithArgs(String, Vec<Value>),
+    /// A saved recipe, whole.
+    Bake(String, Vec<Value>),
 }
 
 /// A `codec.script_examples` item.
@@ -172,7 +283,14 @@ pub(super) struct DecoderView {
     examples_error: Option<String>,
     /// `codec.ops`: every recipe helper and its data argument position.
     ops: Vec<(String, usize)>,
+    /// `codec.ops` params of each helper: (name, kind) without `data`, and how many must be
+    /// given.
+    op_params: Vec<(Vec<(String, String)>, usize)>,
     ops_task: Option<Task<()>>,
+    /// Saved recipes, the name "Save recipe as…" uses, and the one loaded last.
+    recipes: Vec<Recipe>,
+    recipe_name: Entity<InputState>,
+    recipe: Option<String>,
 }
 
 /// A `codec.ops` item.
@@ -180,6 +298,16 @@ pub(super) struct DecoderView {
 struct Op {
     name: String,
     data_arg: usize,
+    #[serde(default)]
+    params: Vec<Param>,
+    #[serde(default)]
+    min_args: usize,
+}
+
+#[derive(Deserialize)]
+struct Param {
+    name: String,
+    kind: String,
 }
 
 impl EventEmitter<ToolEvent> for DecoderView {}
@@ -195,7 +323,11 @@ impl DecoderView {
             examples_task: None,
             examples_error: None,
             ops: Vec::new(),
+            op_params: Vec::new(),
             ops_task: None,
+            recipes: Vec::new(),
+            recipe_name: cx.new(|cx| InputState::new(window, cx).placeholder("Recipe name")),
+            recipe: None,
         };
         view.push(Vec::new(), None, Vec::new(), window, cx);
         view
@@ -203,6 +335,9 @@ impl DecoderView {
 
     /// Loads the recipe helpers once the daemon answers.
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(data) = cx.global::<shared::Shared>().data.clone() {
+            self.recipes = read_recipes(&data);
+        }
         if !self.ops.is_empty() {
             return;
         }
@@ -215,7 +350,22 @@ impl DecoderView {
             |view: &mut Self, result: Result<Items<Op>, String>, _, cx| {
                 view.ops_task = None;
                 match result {
-                    Ok(r) => view.ops = r.items.into_iter().map(|o| (o.name, o.data_arg)).collect(),
+                    Ok(r) => {
+                        view.op_params = r
+                            .items
+                            .iter()
+                            .map(|o| {
+                                let params: Vec<(String, String)> = o
+                                    .params
+                                    .iter()
+                                    .filter(|p| p.name != "data")
+                                    .map(|p| (p.name.clone(), p.kind.clone()))
+                                    .collect();
+                                (params, o.min_args.saturating_sub(1))
+                            })
+                            .collect();
+                        view.ops = r.items.into_iter().map(|o| (o.name, o.data_arg)).collect();
+                    }
                     Err(e) => view.error = Some(e),
                 }
                 cx.notify();
@@ -290,6 +440,7 @@ impl DecoderView {
             status: None,
             origin,
             script: None,
+            op_form: None,
             _subscription: subscription,
         });
         cx.notify();
@@ -418,6 +569,31 @@ impl DecoderView {
                 Some("Re-encoded".to_owned()),
                 Some(Vec::new()),
             ),
+            Step::WithArgs(name, args) => {
+                let step = RecipeStep {
+                    op: name.clone(),
+                    args,
+                }
+                .bake();
+                let mut chain = base.clone();
+                chain.push(step.clone());
+                (
+                    "codec.bake",
+                    json!({"data": data, "b64": true, "recipe": [step]}),
+                    Some(label(&name)),
+                    Some(chain),
+                )
+            }
+            Step::Bake(name, steps) => {
+                let mut chain = base.clone();
+                chain.extend(steps.iter().cloned());
+                (
+                    "codec.bake",
+                    json!({"data": data, "b64": true, "recipe": steps}),
+                    Some(format!("Recipe {name}")),
+                    Some(chain),
+                )
+            }
         };
         self.error = None;
         self.task = Some(shared::request(
@@ -531,6 +707,9 @@ impl DecoderView {
             )
             .when(panel.args_open, |el| {
                 el.child(widgets::input(&panel.args, "Step arguments", cx))
+            })
+            .when_some(panel.op_form.as_ref(), |el, form| {
+                el.child(self.op_form_view(ix, form, cx))
             })
             .child(
                 widgets::button(("script", ix), "Rhai script…", cx)
@@ -761,6 +940,246 @@ impl DecoderView {
             )
     }
 
+    /// Picks operation `name` for panel `ix`: one taking arguments opens its fields, else it
+    /// runs.
+    fn pick_op(&mut self, ix: usize, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.ops.iter().position(|(n, _)| *n == name);
+        let params = at.and_then(|i| self.op_params.get(i)).cloned();
+        let typed = self
+            .panels
+            .get(ix)
+            .is_some_and(|p| !p.args.read(cx).value().trim().is_empty());
+        match params {
+            // Args… typed by hand go as they are.
+            Some((params, required)) if required > 0 && !typed => {
+                let fields = params
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (pname, kind))| {
+                        let hint = if i < required {
+                            pname.clone()
+                        } else {
+                            format!("{pname} (optional)")
+                        };
+                        let input = cx.new(|cx| {
+                            InputState::new(window, cx).placeholder(format!("{hint} · {kind}"))
+                        });
+                        (pname, kind, input, false)
+                    })
+                    .collect();
+                if let Some(p) = self.panels.get_mut(ix) {
+                    p.op_form = Some(OpForm {
+                        op: name,
+                        required,
+                        fields,
+                    });
+                }
+                cx.notify();
+            }
+            _ => self.run(ix, Step::Recipe(name), window, cx),
+        }
+    }
+
+    /// Runs the operation of panel `ix`'s argument fields.
+    fn run_op_form(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.panels.get(ix).and_then(|p| p.op_form.as_ref()) else {
+            return;
+        };
+        let values: Vec<(String, String, String, bool)> = form
+            .fields
+            .iter()
+            .map(|(n, k, i, on)| (n.clone(), k.clone(), i.read(cx).value().to_string(), *on))
+            .collect();
+        let (op, required) = (form.op.clone(), form.required);
+        match form_args(&values, required) {
+            Ok(args) => {
+                if let Some(p) = self.panels.get_mut(ix) {
+                    p.op_form = None;
+                }
+                self.run(ix, Step::WithArgs(op, args), window, cx);
+            }
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    fn op_form_view(&self, ix: usize, form: &OpForm, cx: &Context<Self>) -> Div {
+        v_flex()
+            .gap_1()
+            .child(widgets::label(format!("{}:", label(&form.op)), cx))
+            .children(
+                form.fields
+                    .iter()
+                    .enumerate()
+                    .map(|(f, (name, kind, input, on))| {
+                        if kind == "bool" {
+                            gpui::component::checkbox::Checkbox::new((
+                                "decoder-param",
+                                ix * 100 + f,
+                            ))
+                            .label(name.clone())
+                            .checked(*on)
+                            .on_click(cx.listener(move |view, on: &bool, _, cx| {
+                                if let Some(field) = view
+                                    .panels
+                                    .get_mut(ix)
+                                    .and_then(|p| p.op_form.as_mut())
+                                    .and_then(|form| form.fields.get_mut(f))
+                                {
+                                    field.3 = *on;
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                        } else {
+                            widgets::input(input, "Step parameter", cx).into_any_element()
+                        }
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        widgets::button(("decoder-op-run", ix), "Run", cx)
+                            .small()
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.run_op_form(ix, window, cx)
+                            })),
+                    )
+                    .child(
+                        widgets::button(("decoder-op-cancel", ix), "Cancel", cx)
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if let Some(p) = view.panels.get_mut(ix) {
+                                    p.op_form = None;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    /// Save recipe as…: the steps that made the last panel, under the typed name.
+    fn save_recipe(&mut self, cx: &mut Context<Self>) {
+        let name = self.recipe_name.read(cx).value().trim().to_owned();
+        let Some(data) = cx.global::<shared::Shared>().data.clone() else {
+            return;
+        };
+        let steps: Vec<RecipeStep> = self
+            .panels
+            .last()
+            .map(|p| p.recipe.iter().filter_map(RecipeStep::of).collect())
+            .unwrap_or_default();
+        if name.is_empty() || steps.is_empty() {
+            self.error = Some("Name the recipe, and run at least one operation first.".into());
+            cx.notify();
+            return;
+        }
+        let mut recipes = self.recipes.clone();
+        super::preferences::upsert_named(
+            &mut recipes,
+            Recipe {
+                name: name.clone(),
+                steps,
+            },
+            |r| &r.name,
+        );
+        match write_recipes(&data, &recipes) {
+            Ok(()) => {
+                self.recipes = recipes;
+                self.recipe = Some(name);
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("Save recipe: {e}")),
+        }
+        cx.notify();
+    }
+
+    fn load_recipe(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.recipes.iter().find(|r| r.name == name).cloned() else {
+            return;
+        };
+        self.recipe = Some(r.name.clone());
+        let steps: Vec<Value> = r.steps.iter().map(RecipeStep::bake).collect();
+        self.panels.truncate(1);
+        self.run(0, Step::Bake(r.name, steps), window, cx);
+    }
+
+    fn delete_recipe(&mut self, cx: &mut Context<Self>) {
+        let (Some(name), Some(data)) = (
+            self.recipe.take(),
+            cx.global::<shared::Shared>().data.clone(),
+        ) else {
+            return;
+        };
+        let recipes: Vec<Recipe> = self
+            .recipes
+            .iter()
+            .filter(|r| r.name != name)
+            .cloned()
+            .collect();
+        match write_recipes(&data, &recipes) {
+            Ok(()) => self.recipes = recipes,
+            Err(e) => self.error = Some(format!("Delete recipe: {e}")),
+        }
+        cx.notify();
+    }
+
+    fn recipes_bar(&self, cx: &Context<Self>) -> Div {
+        use gpui::component::menu::{DropdownMenu, PopupMenuItem};
+        let view = cx.weak_entity();
+        let names: Vec<String> = self.recipes.iter().map(|r| r.name.clone()).collect();
+        let loaded = self.recipe.clone();
+        h_flex()
+            .flex_none()
+            .px_3()
+            .pt_2()
+            .gap_2()
+            .child(
+                widgets::button("decoder-recipes", "Recipes", cx)
+                    .ghost()
+                    .dropdown_caret(true)
+                    .disabled(names.is_empty() && loaded.is_none())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for name in &names {
+                            let (view, name) = (view.clone(), name.clone());
+                            menu = menu.item(
+                                PopupMenuItem::new(name.clone())
+                                    .checked(loaded.as_deref() == Some(name.as_str()))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = view
+                                            .update(cx, |v, cx| v.load_recipe(&name, window, cx));
+                                    }),
+                            );
+                        }
+                        if let Some(name) = &loaded {
+                            let view = view.clone();
+                            menu = menu.separator().item(
+                                PopupMenuItem::new(format!("Delete \"{name}\""))
+                                    .danger()
+                                    .on_click(move |_, _, cx| {
+                                        let _ = view.update(cx, |v, cx| v.delete_recipe(cx));
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(160.))
+                    .child(widgets::input(&self.recipe_name, "Recipe name", cx)),
+            )
+            .child(
+                widgets::button("decoder-recipe-save", "Save recipe as", cx)
+                    .ghost()
+                    .on_click(cx.listener(|view, _, _, cx| view.save_recipe(cx))),
+            )
+    }
+
     /// The recipe helpers of `codec.ops`, grouped (Decode, Encode, Hash, Crypto, …).
     fn ops_menu(&self, ix: usize, cx: &Context<Self>) -> impl IntoElement {
         use gpui::component::menu::{DropdownMenu, PopupMenuItem};
@@ -785,9 +1204,8 @@ impl DecoderView {
                             sub = sub.item(PopupMenuItem::new(label(&name)).on_click(
                                 move |_, window, cx| {
                                     let name = name.clone();
-                                    let _ = view.update(cx, |v, cx| {
-                                        v.run(ix, Step::Recipe(name), window, cx)
-                                    });
+                                    let _ =
+                                        view.update(cx, |v, cx| v.pick_op(ix, name, window, cx));
                                 },
                             ));
                         }
@@ -806,6 +1224,7 @@ impl Render for DecoderView {
             .map(|ix| self.panel(ix, cx))
             .collect();
         widgets::island(cx)
+            .child(self.recipes_bar(cx))
             .when_some(self.error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
             })
@@ -827,6 +1246,58 @@ mod tests {
     use super::*;
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
+
+    #[test]
+    fn op_fields_and_recipes() {
+        let f =
+            |n: &str, k: &str, t: &str, on: bool| (n.to_owned(), k.to_owned(), t.to_owned(), on);
+        assert_eq!(
+            form_args(
+                &[
+                    f("key", "bytes", "k", false),
+                    f("n", "int", "16", false),
+                    f("raw", "bool", "", true)
+                ],
+                1
+            )
+            .unwrap(),
+            [json!("k"), json!(16), json!(true)]
+        );
+        assert_eq!(
+            form_args(&[f("key", "bytes", "", false)], 1).unwrap_err(),
+            "Fill key."
+        );
+        assert_eq!(
+            form_args(
+                &[
+                    f("key", "bytes", "k", false),
+                    f("iv", "bytes", "", false),
+                    f("n", "int", "3", false)
+                ],
+                1
+            )
+            .unwrap(),
+            [json!("k")],
+            "an empty optional field ends the arguments"
+        );
+        assert!(form_args(&[f("n", "int", "x", false)], 1).is_err());
+        assert!(form_args(&[f("o", "map", "[1]", false)], 1).is_err());
+        let step = RecipeStep::of(&json!(["aes_cbc_decrypt", "k", "iv"])).unwrap();
+        assert_eq!(step.op, "aes_cbc_decrypt");
+        assert_eq!(step.bake(), json!(["aes_cbc_decrypt", "k", "iv"]));
+        assert_eq!(
+            RecipeStep::of(&json!("base64_decode")).unwrap().bake(),
+            json!("base64_decode")
+        );
+        let dir = std::env::temp_dir().join(format!("kage-recipes-{}", std::process::id()));
+        let recipes = vec![Recipe {
+            name: "jwt".into(),
+            steps: vec![step],
+        }];
+        write_recipes(&dir, &recipes).unwrap();
+        assert_eq!(read_recipes(&dir), recipes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn groups_and_args() {

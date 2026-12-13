@@ -56,10 +56,16 @@ pub(crate) const RECIPE_OPS: &[(&str, &[(&str, &str)])] = &[
     ("query_parse", &[("data", "bytes")]),
     ("query_encode", &[("data", "map")]),
     ("html_encode", &[("data", "bytes")]),
-    ("html_encode_all", &[("data", "bytes"), ("format", "string")]),
+    (
+        "html_encode_all",
+        &[("data", "bytes"), ("format", "string")],
+    ),
     ("html_decode", &[("data", "bytes")]),
     ("unicode_escape", &[("data", "bytes"), ("prefix", "string")]),
-    ("unicode_escape_all", &[("data", "bytes"), ("prefix", "string")]),
+    (
+        "unicode_escape_all",
+        &[("data", "bytes"), ("prefix", "string")],
+    ),
     ("unicode_unescape", &[("data", "bytes")]),
     ("string_escape", &[("data", "bytes")]),
     ("string_unescape", &[("data", "bytes")]),
@@ -98,36 +104,137 @@ pub(crate) const RECIPE_OPS: &[(&str, &[(&str, &str)])] = &[
     ("hmac_sha256_hex", &[("key", "bytes"), ("data", "bytes")]),
     ("hmac_sha512", &[("key", "bytes"), ("data", "bytes")]),
     ("hmac_sha512_hex", &[("key", "bytes"), ("data", "bytes")]),
-    ("hmac", &[("key", "bytes"), ("data", "bytes"), ("alg", "string")]),
-    ("hkdf", &[("data", "bytes"), ("salt", "bytes"), ("info", "bytes"), ("len", "int"), ("alg", "string")]),
-    ("aes_gcm_encrypt", &[("key", "bytes"), ("nonce", "bytes"), ("data", "bytes"), ("aad", "bytes")]),
-    ("aes_gcm_decrypt", &[("key", "bytes"), ("nonce", "bytes"), ("data", "bytes"), ("aad", "bytes")]),
-    ("aes_cbc_encrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
-    ("aes_cbc_decrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
+    (
+        "hmac",
+        &[("key", "bytes"), ("data", "bytes"), ("alg", "string")],
+    ),
+    (
+        "hkdf",
+        &[
+            ("data", "bytes"),
+            ("salt", "bytes"),
+            ("info", "bytes"),
+            ("len", "int"),
+            ("alg", "string"),
+        ],
+    ),
+    (
+        "aes_gcm_encrypt",
+        &[
+            ("key", "bytes"),
+            ("nonce", "bytes"),
+            ("data", "bytes"),
+            ("aad", "bytes"),
+        ],
+    ),
+    (
+        "aes_gcm_decrypt",
+        &[
+            ("key", "bytes"),
+            ("nonce", "bytes"),
+            ("data", "bytes"),
+            ("aad", "bytes"),
+        ],
+    ),
+    (
+        "aes_cbc_encrypt",
+        &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")],
+    ),
+    (
+        "aes_cbc_decrypt",
+        &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")],
+    ),
     ("aes_ecb_encrypt", &[("key", "bytes"), ("data", "bytes")]),
     ("aes_ecb_decrypt", &[("key", "bytes"), ("data", "bytes")]),
-    ("aes_ctr_encrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
-    ("aes_ctr_decrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
-    ("aes_cfb_encrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
-    ("aes_cfb_decrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
-    ("des_cbc_encrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
-    ("des_cbc_decrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
+    (
+        "aes_ctr_encrypt",
+        &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")],
+    ),
+    (
+        "aes_ctr_decrypt",
+        &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")],
+    ),
+    (
+        "aes_cfb_encrypt",
+        &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")],
+    ),
+    (
+        "aes_cfb_decrypt",
+        &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")],
+    ),
+    (
+        "des_cbc_encrypt",
+        &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")],
+    ),
+    (
+        "des_cbc_decrypt",
+        &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")],
+    ),
     ("des_ecb_encrypt", &[("key", "bytes"), ("data", "bytes")]),
     ("des_ecb_decrypt", &[("key", "bytes"), ("data", "bytes")]),
-    ("chacha20_poly1305_encrypt", &[("key", "bytes"), ("nonce", "bytes"), ("data", "bytes"), ("aad", "bytes")]),
-    ("chacha20_poly1305_decrypt", &[("key", "bytes"), ("nonce", "bytes"), ("data", "bytes"), ("aad", "bytes")]),
+    (
+        "chacha20_poly1305_encrypt",
+        &[
+            ("key", "bytes"),
+            ("nonce", "bytes"),
+            ("data", "bytes"),
+            ("aad", "bytes"),
+        ],
+    ),
+    (
+        "chacha20_poly1305_decrypt",
+        &[
+            ("key", "bytes"),
+            ("nonce", "bytes"),
+            ("data", "bytes"),
+            ("aad", "bytes"),
+        ],
+    ),
     ("rc4", &[("key", "bytes"), ("data", "bytes")]),
     ("xor", &[("key", "bytes"), ("data", "bytes")]),
-    ("rsa_encrypt", &[("key", "bytes"), ("data", "bytes"), ("opts", "map")]),
-    ("rsa_verify", &[("key", "bytes"), ("data", "bytes"), ("sig", "bytes"), ("opts", "map")]),
-    ("ecdsa_sign", &[("key", "bytes"), ("data", "bytes"), ("opts", "map")]),
+    (
+        "rsa_encrypt",
+        &[("key", "bytes"), ("data", "bytes"), ("opts", "map")],
+    ),
+    (
+        "rsa_verify",
+        &[
+            ("key", "bytes"),
+            ("data", "bytes"),
+            ("sig", "bytes"),
+            ("opts", "map"),
+        ],
+    ),
+    (
+        "ecdsa_sign",
+        &[("key", "bytes"), ("data", "bytes"), ("opts", "map")],
+    ),
     ("ed25519_sign", &[("key", "bytes"), ("data", "bytes")]),
-    ("jwt_sign", &[("data", "map"), ("payload", "map"), ("key", "bytes")]),
-    ("regex_is_match", &[("pattern", "string"), ("data", "string")]),
+    (
+        "jwt_sign",
+        &[("data", "map"), ("payload", "map"), ("key", "bytes")],
+    ),
+    (
+        "regex_is_match",
+        &[("pattern", "string"), ("data", "string")],
+    ),
     ("regex_find", &[("pattern", "string"), ("data", "string")]),
-    ("regex_find_all", &[("pattern", "string"), ("data", "string")]),
-    ("regex_captures_all", &[("pattern", "string"), ("data", "string")]),
-    ("regex_replace_all", &[("pattern", "string"), ("data", "string"), ("replacement", "string")]),
+    (
+        "regex_find_all",
+        &[("pattern", "string"), ("data", "string")],
+    ),
+    (
+        "regex_captures_all",
+        &[("pattern", "string"), ("data", "string")],
+    ),
+    (
+        "regex_replace_all",
+        &[
+            ("pattern", "string"),
+            ("data", "string"),
+            ("replacement", "string"),
+        ],
+    ),
 ];
 
 /// Recipe helpers that also take fewer arguments than [`RECIPE_OPS`] lists: (name, least).

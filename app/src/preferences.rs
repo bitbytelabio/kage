@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -211,6 +212,62 @@ pub(super) struct Preferences {
     pub intercept: InterceptPrefs,
     /// Proxy's HTTP history filter settings.
     pub history_filter: FilterSettings,
+    /// Filter presets, table columns and the Logger capture filter.
+    pub view: ViewPrefs,
+    /// Keystrokes by action name (`kage::Palette`) overriding the defaults; `""` unbinds.
+    pub keymap: BTreeMap<String, String>,
+    /// The tool tabs' order (tools missing here follow in their default order) and the
+    /// hidden ones.
+    pub tool_order: Vec<Tool>,
+    pub hidden_tools: Vec<Tool>,
+}
+
+/// A named Proxy history filter: its settings and search text.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct FilterPreset {
+    pub name: String,
+    pub settings: FilterSettings,
+    pub search: String,
+}
+
+/// A named Logger search.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct QueryPreset {
+    pub name: String,
+    pub query: String,
+}
+
+/// What the Logger lists at all: exchanges from these tools (origins; empty: every tool)
+/// matching this query (empty: every exchange).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct LoggerCapture {
+    pub tools: Vec<String>,
+    pub query: String,
+}
+
+/// View state the tool views read and change themselves (a global copy; the Desktop
+/// persists it on `ToolEvent::ViewPrefs`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct ViewPrefs {
+    pub filter_presets: Vec<FilterPreset>,
+    pub logger_presets: Vec<QueryPreset>,
+    /// History table columns by pane id: the shown column names, in order.
+    pub columns: BTreeMap<String, Vec<String>>,
+    pub logger_capture: LoggerCapture,
+}
+
+impl gpui::Global for ViewPrefs {}
+
+/// Puts `item` in `list`, replacing the one with the same name.
+pub(super) fn upsert_named<T>(list: &mut Vec<T>, item: T, name: impl Fn(&T) -> &str) {
+    match list.iter().position(|x| name(x) == name(&item)) {
+        Some(i) => list[i] = item,
+        None => list.push(item),
+    }
 }
 
 impl Default for Preferences {
@@ -231,6 +288,10 @@ impl Default for Preferences {
             default_browser: super::browser::BROWSER_PROFILE.into(),
             intercept: InterceptPrefs::default(),
             history_filter: FilterSettings::default(),
+            view: ViewPrefs::default(),
+            keymap: BTreeMap::new(),
+            tool_order: Vec::new(),
+            hidden_tools: Vec::new(),
         }
     }
 }
@@ -243,7 +304,42 @@ pub(super) fn hex(value: &str) -> Option<u32> {
     u32::from_str_radix(digits, 16).ok()
 }
 
+/// Every tool in tab order: `order` first (each once), then the rest in default order.
+pub(super) fn ordered_tools(order: &[Tool]) -> Vec<Tool> {
+    let mut out: Vec<Tool> = Vec::with_capacity(Tool::ALL.len());
+    for &t in order.iter().chain(Tool::ALL.iter()) {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
 impl Preferences {
+    /// The tabs shown, in order (hidden ones left out).
+    pub(super) fn visible_tools(&self) -> Vec<Tool> {
+        ordered_tools(&self.tool_order)
+            .into_iter()
+            .filter(|t| !self.hidden_tools.contains(t))
+            .collect()
+    }
+
+    /// Moves `tool` by `by` places among the tabs (`isize::MIN`: to the front).
+    pub(super) fn move_tool(&mut self, tool: Tool, by: isize) {
+        let mut order = ordered_tools(&self.tool_order);
+        let Some(i) = order.iter().position(|&t| t == tool) else {
+            return;
+        };
+        let to = if by == isize::MIN {
+            0
+        } else {
+            i.saturating_add_signed(by).min(order.len() - 1)
+        };
+        let t = order.remove(i);
+        order.insert(to, t);
+        self.tool_order = order;
+    }
+
     pub(super) fn set_accent(&mut self, value: &str) -> Result<(), &'static str> {
         hex(value).ok_or("Use #RRGGBB, for example #3574F0.")?;
         self.accent = Some(value.to_ascii_uppercase());
@@ -381,6 +477,36 @@ impl Store {
 
     pub(super) fn close(&mut self) {
         self.sender.take();
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn tabs_reorder_hide_and_pin() {
+        let mut p = Preferences::default();
+        assert_eq!(p.visible_tools(), Tool::ALL);
+        p.move_tool(Tool::Scripts, isize::MIN);
+        assert_eq!(p.visible_tools()[0], Tool::Scripts);
+        p.move_tool(Tool::Scripts, 1);
+        assert_eq!(p.visible_tools()[..2], [Tool::Dashboard, Tool::Scripts]);
+        p.move_tool(Tool::Dashboard, -1);
+        assert_eq!(
+            p.visible_tools()[0],
+            Tool::Dashboard,
+            "the first tab stays first"
+        );
+        p.hidden_tools.push(Tool::Logger);
+        assert!(!p.visible_tools().contains(&Tool::Logger));
+        assert_eq!(p.visible_tools().len(), Tool::ALL.len() - 1);
+        assert_eq!(
+            ordered_tools(&[Tool::Proxy, Tool::Proxy])[..2],
+            [Tool::Proxy, Tool::Dashboard],
+            "each tool once"
+        );
     }
 }
 

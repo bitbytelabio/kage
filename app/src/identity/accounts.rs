@@ -194,8 +194,59 @@ pub(in crate::desktop) struct AccountsPanel {
     f_notes: Entity<EditorState>,
     otp: Entity<InputState>,
     recovery: Entity<InputState>,
+    /// Edit OTP: open, and its inputs (`OTP_FIELDS` order).
+    otp_edit: bool,
+    otp_fields: Vec<Entity<InputState>>,
+    /// Import FUJIN: open, its file fields (`FUJIN_FILES` order), key and task.
+    fujin: bool,
+    fujin_files: Vec<Entity<InputState>>,
+    fujin_key: Entity<InputState>,
+    fujin_task: Entity<InputState>,
+    file_task: Option<Task<()>>,
     debounce: Debounce,
     _subscriptions: Vec<Subscription>,
+}
+
+/// `account.otp_set` fields: (key, label, integer).
+const OTP_FIELDS: [(&str, &str, bool); 7] = [
+    ("counter", "Counter", true),
+    ("period", "Period s", true),
+    ("digits", "Digits", true),
+    ("algorithm", "SHA1, SHA256, SHA512", false),
+    ("t0", "T0 (epoch)", true),
+    ("kind", "totp, hotp, steam", false),
+    ("secret", "New base32 secret", false),
+];
+
+/// `vault.import from=fujin` file fields: (key, label).
+const FUJIN_FILES: [(&str, &str); 3] = [
+    ("accounts", "test_accounts.csv *"),
+    ("task_accounts", "task_accounts.csv"),
+    ("mailboxes", "mailboxes.csv"),
+];
+
+/// `account.otp_set` arguments from the filled fields, or which one is not a number.
+fn otp_set_args(name: &str, values: &[String]) -> Result<Value, String> {
+    let mut args = json!({"name": name});
+    for ((key, label, int), value) in OTP_FIELDS.iter().zip(values) {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        args[*key] = if *int {
+            json!(
+                value
+                    .parse::<i64>()
+                    .map_err(|_| format!("{label}: enter a whole number."))?
+            )
+        } else {
+            json!(value)
+        };
+    }
+    if args.as_object().is_some_and(|m| m.len() == 1) {
+        return Err("Change at least one OTP field.".to_owned());
+    }
+    Ok(args)
 }
 
 impl EventEmitter<ToolEvent> for AccountsPanel {}
@@ -275,6 +326,23 @@ impl AccountsPanel {
             }),
             otp,
             recovery,
+            otp_edit: false,
+            otp_fields: OTP_FIELDS
+                .iter()
+                .map(|(_, label, _)| field(label, window, cx))
+                .collect(),
+            fujin: false,
+            fujin_files: FUJIN_FILES
+                .iter()
+                .map(|(_, label)| field(label, window, cx))
+                .collect(),
+            fujin_key: secret_field(
+                "secret.key path or the key (default FUJIN_SECRET_KEY)",
+                window,
+                cx,
+            ),
+            fujin_task: field("Only this FUJIN task id", window, cx),
+            file_task: None,
             debounce: Debounce::default(),
             _subscriptions: subscriptions,
         }
@@ -563,6 +631,243 @@ impl AccountsPanel {
         );
     }
 
+    /// From QR image…: reads the picked image here and sends it as base64.
+    fn add_otp_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.selected.clone() else {
+            return;
+        };
+        self.file_task = Some(shared::pick_file(
+            window,
+            cx,
+            move |view: &mut Self, result, window, cx| {
+                view.file_task = None;
+                match result {
+                    Ok(bytes) => {
+                        use base64::Engine as _;
+                        let qr = base64::engine::general_purpose::STANDARD.encode(bytes);
+                        let account = name.clone();
+                        view.action(
+                            "account.otp_add",
+                            json!({"name": name, "qr": qr}),
+                            move |_, _, _, cx| {
+                                cx.emit(ToolEvent::Info(format!(
+                                    "Added OTP to {account} from a QR image"
+                                )))
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(e) => view.fail(e, cx),
+                }
+            },
+        ));
+    }
+
+    /// Opens Edit OTP filled from the account's OTP parameters.
+    fn open_otp_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(o) = self.detail.as_ref().and_then(|a| a.otp.clone()) else {
+            return;
+        };
+        let values = [
+            o.counter.to_string(),
+            o.period.to_string(),
+            o.digits.to_string(),
+            o.algorithm.clone(),
+            String::new(),
+            o.kind.clone(),
+            String::new(),
+        ];
+        for (f, v) in self.otp_fields.clone().iter().zip(values) {
+            fill(f, v, window, cx);
+        }
+        self.otp_edit = true;
+        cx.notify();
+    }
+
+    fn save_otp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.selected.clone() else {
+            return;
+        };
+        let values: Vec<String> = self
+            .otp_fields
+            .iter()
+            .map(|f| f.read(cx).value().to_string())
+            .collect();
+        match otp_set_args(&name, &values) {
+            Ok(args) => self.action(
+                "account.otp_set",
+                args,
+                move |view, _, _, cx| {
+                    view.otp_edit = false;
+                    cx.emit(ToolEvent::Info(format!("Saved OTP of {name}")));
+                },
+                window,
+                cx,
+            ),
+            Err(e) => self.fail(e, cx),
+        }
+    }
+
+    /// Picks a FUJIN CSV inside the project (DR-3) into file field `i`.
+    fn pick_fujin(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(data) = cx.global::<shared::Shared>().data.clone() else {
+            return;
+        };
+        let root = super::super::net_settings::project_root(&data);
+        self.file_task = Some(shared::pick_path(
+            window,
+            cx,
+            "Choose",
+            move |view: &mut Self, path, window, cx| {
+                view.file_task = None;
+                match super::super::net_settings::project_relative(&root, &path) {
+                    Ok(rel) => {
+                        if let Some(f) = view.fujin_files.get(i) {
+                            fill(f, rel, window, cx);
+                        }
+                    }
+                    Err(e) => view.fail(e, cx),
+                }
+            },
+        ));
+    }
+
+    fn import_fujin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut args = json!({"from": "fujin"});
+        for ((key, _), f) in FUJIN_FILES.iter().zip(&self.fujin_files) {
+            let v = f.read(cx).value().trim().to_owned();
+            if !v.is_empty() {
+                args[*key] = json!(v);
+            }
+        }
+        if args.get("accounts").is_none() {
+            return self.fail("Choose test_accounts.csv.", cx);
+        }
+        let key = self.fujin_key.read(cx).value().trim().to_owned();
+        if !key.is_empty() {
+            args["key"] = json!(key);
+        }
+        let task = self.fujin_task.read(cx).value().trim().to_owned();
+        if !task.is_empty() {
+            match task.parse::<i64>() {
+                Ok(n) => args["task"] = json!(n),
+                Err(_) => return self.fail("Task: enter a whole number.", cx),
+            }
+        }
+        self.action(
+            "vault.import",
+            args,
+            |view, reply, _, cx| {
+                view.fujin = false;
+                cx.emit(ToolEvent::Info(format!("FUJIN import: {reply}")));
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn fujin_panel(&self, cx: &Context<Self>) -> Div {
+        let busy = self.action_task.is_some();
+        v_flex()
+            .gap_3()
+            .child(widgets::heading("Import FUJIN accounts", cx))
+            .children(FUJIN_FILES.iter().zip(&self.fujin_files).enumerate().map(
+                |(i, ((_, label), f))| {
+                    group(
+                        label,
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(widgets::input(f, label, cx)))
+                            .child(
+                                widgets::button(("fujin-pick", i), "Choose…", cx)
+                                    .ghost()
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.pick_fujin(i, window, cx)
+                                    })),
+                            ),
+                        cx,
+                    )
+                },
+            ))
+            .child(group(
+                "Key",
+                widgets::input(&self.fujin_key, "FUJIN key", cx).mask_toggle(),
+                cx,
+            ))
+            .child(group(
+                "Task",
+                widgets::input(&self.fujin_task, "FUJIN task", cx),
+                cx,
+            ))
+            .child(widgets::label(
+                "Files must be inside the project folder. Existing account names are skipped.",
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        widgets::button("fujin-import", "Import", cx)
+                            .primary()
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.import_fujin(window, cx)),
+                            ),
+                    )
+                    .child(
+                        widgets::button("fujin-cancel", "Cancel", cx).on_click(cx.listener(
+                            |view, _, _, cx| {
+                                view.fujin = false;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+    }
+
+    fn otp_panel(&self, cx: &Context<Self>) -> Div {
+        let busy = self.action_task.is_some();
+        v_flex()
+            .gap_2()
+            .child(widgets::heading("Edit OTP", cx))
+            .children(
+                OTP_FIELDS
+                    .iter()
+                    .zip(&self.otp_fields)
+                    .map(|((key, label, _), f)| {
+                        let input = widgets::input(f, label, cx);
+                        group(
+                            label,
+                            if *key == "secret" {
+                                input.mask_toggle()
+                            } else {
+                                input
+                            },
+                            cx,
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        widgets::button("otp-save", "Save OTP", cx)
+                            .primary()
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, window, cx| view.save_otp(window, cx))),
+                    )
+                    .child(
+                        widgets::button("otp-cancel", "Cancel", cx).on_click(cx.listener(
+                            |view, _, _, cx| {
+                                view.otp_edit = false;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+    }
+
     fn add_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.selected.clone() else {
             return;
@@ -756,6 +1061,14 @@ impl AccountsPanel {
                     .disabled(self.list_task.is_some())
                     .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
             )
+            .child(
+                widgets::button("account-fujin", "Import FUJIN…", cx)
+                    .ghost()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.fujin = !view.fujin;
+                        cx.notify();
+                    })),
+            )
             .child(div().flex_1())
             .child(widgets::label(summary, cx))
     }
@@ -934,6 +1247,29 @@ impl AccountsPanel {
                 "account-otp-add",
                 Self::add_otp,
             ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        widgets::button("account-otp-qr", "From QR image…", cx)
+                            .ghost()
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.add_otp_qr(window, cx)),
+                            ),
+                    )
+                    .when(a.otp.is_some(), |el| {
+                        el.child(
+                            widgets::button("account-otp-edit", "Edit OTP…", cx)
+                                .ghost()
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.open_otp_edit(window, cx)
+                                })),
+                        )
+                    }),
+            )
+            .when(self.otp_edit, |el| el.child(self.otp_panel(cx)))
             .child(row(
                 "Add recovery codes",
                 widgets::input(&self.recovery, "Add recovery codes", cx).mask_toggle(),
@@ -1066,6 +1402,7 @@ impl Render for AccountsPanel {
             .as_ref()
             .filter(|d| self.selected.as_ref() == Some(&d.name));
         let side_content = match (&self.form, detail) {
+            _ if self.fujin => self.fujin_panel(cx),
             (Some(form), _) => self.form(form, cx),
             (None, Some(a)) => self.detail(a, cx),
             (None, None) => {
@@ -1135,6 +1472,23 @@ mod tests {
             mailbox,
             notes: "",
         }
+    }
+
+    #[test]
+    fn otp_set_takes_filled_fields() {
+        let mut values = vec![String::new(); OTP_FIELDS.len()];
+        assert!(otp_set_args("a", &values).is_err(), "nothing to change");
+        values[0] = "7".into();
+        values[3] = "SHA256".into();
+        assert_eq!(
+            otp_set_args("a", &values).unwrap(),
+            json!({"name": "a", "counter": 7, "algorithm": "SHA256"})
+        );
+        values[1] = "x".into();
+        assert_eq!(
+            otp_set_args("a", &values).unwrap_err(),
+            "Period s: enter a whole number."
+        );
     }
 
     #[test]

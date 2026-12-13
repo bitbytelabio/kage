@@ -460,6 +460,16 @@ impl IssueDefsView {
                     .when(r.kind == "active", |el| {
                         el.child(section("Scope", r.scope.clone()))
                             .child(section("Files rules", r.rules.join(", ")))
+                            .when(
+                                super::scan_launch::DOM_CHECKS.contains(&r.id.as_str()),
+                                |el| {
+                                    el.child(section(
+                                        "Requirements",
+                                        "Needs a browser profile (scan Browser field / --browser)"
+                                            .to_owned(),
+                                    ))
+                                },
+                            )
                     }),
             )
             .into_any_element()

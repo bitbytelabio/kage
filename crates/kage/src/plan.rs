@@ -205,9 +205,8 @@ fn load(file: &Path) -> Result<Loaded, RpcError> {
         .into_iter()
         .filter_map(|(k, f)| i.remove(k).map(|v| (f, v)))
         .collect();
-        let [(func, file)] = <[_; 1]>::try_from(given).map_err(|_| {
-            bad("import entry needs exactly one of spec, har, burp or mitm")
-        })?;
+        let [(func, file)] = <[_; 1]>::try_from(given)
+            .map_err(|_| bad("import entry needs exactly one of spec, har, burp or mitm"))?;
         i.insert("file".into(), file);
         push(func, Value::Object(i))?;
     }
@@ -403,7 +402,10 @@ mod tests {
                 .any(|c| c.func == "job.start" && c.args["kind"] == "authz")
         );
         let e = plan("empty", "import: [{}]\n").err().unwrap();
-        assert_eq!(e.message, "import entry needs exactly one of spec, har, burp or mitm");
+        assert_eq!(
+            e.message,
+            "import entry needs exactly one of spec, har, burp or mitm"
+        );
         assert!(plan("kind", "jobs: [{kind: nope}]\n").is_err());
     }
 }

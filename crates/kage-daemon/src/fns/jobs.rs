@@ -493,7 +493,8 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
     tokio::task::spawn_blocking(move || {
         let out = kage_intruder::run(cfg, rt);
         let n = sent.load(Ordering::Relaxed).min(cap);
-        let (lines, dropped) = std::mem::take(&mut *log_lines.lock().unwrap_or_else(|e| e.into_inner()));
+        let (lines, dropped) =
+            std::mem::take(&mut *log_lines.lock().unwrap_or_else(|e| e.into_inner()));
         // The stored row outlives the session's reveal setting: always masked.
         let mut result = json!({"sent": n, "log": lines, "log_dropped": dropped});
         crate::daemon::mask_json(&mut result, &pairs);
@@ -543,7 +544,9 @@ fn intruder_fingerprint(
         .map_err(crate::util::proxy_err)?
         .map(Some)
         .ok_or_else(|| {
-            CallError::not_found(format!("exchange {parent} has no recorded client fingerprint"))
+            CallError::not_found(format!(
+                "exchange {parent} has no recorded client fingerprint"
+            ))
         })
 }
 
@@ -1706,115 +1709,113 @@ async fn probe_owner(
 ) -> AuthzOutcome {
     let mut out = AuthzOutcome::default();
     let d = Arc::clone(&cx.d);
-        let Ok(meta) = d.traffic.meta(ex_id) else {
+    let Ok(meta) = d.traffic.meta(ex_id) else {
+        return out;
+    };
+    let draft = {
+        let cx3 = cx.clone();
+        let v = json!({"from": ex_id});
+        tokio::task::spawn_blocking(move || build_draft(&cx3, &Args::new("authz", &v))).await
+    };
+    let Ok(Ok(base)) = draft else { return out };
+    let had_creds = base
+        .headers
+        .iter()
+        .any(|(k, _)| CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
+    let mut none_same = false;
+    for ident in who {
+        if live.cancel.is_cancelled() {
+            out.stop = true;
             return out;
-        };
-        let draft = {
-            let cx3 = cx.clone();
-            let v = json!({"from": ex_id});
-            tokio::task::spawn_blocking(move || build_draft(&cx3, &Args::new("authz", &v)))
-                .await
-        };
-        let Ok(Ok(base)) = draft else { return out };
-        let had_creds = base
-            .headers
-            .iter()
-            .any(|(k, _)| CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
-        let mut none_same = false;
-        for ident in who {
-            if live.cancel.is_cancelled() {
-                out.stop = true;
-                return out;
-            }
-            let key = format!("{ex_id} as {ident}");
-            if done.contains(&key) {
-                // A resumed job: the unauthenticated verdict still marks what is public.
-                if ident == "none" {
-                    let d2 = Arc::clone(&d);
-                    let label = tokio::task::spawn_blocking(move || {
-                        jobs::row_label(&d2.state, id, &key)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    none_same = matches!(label.as_deref(), Some("public" | "unauth-same"));
-                }
-                continue;
-            }
-            let mut dr = base.clone();
-            // Credentials of the recorded identity never leak into another identity's probe.
-            dr.headers
-                .retain(|(k, _)| !CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
-            let persona = (ident != "none").then(|| ident.clone());
-            let res = send_draft(
-                cx,
-                dr,
-                SendOpts {
-                    persona,
-                    mode: ReplayMode::Proxy,
-                    http: None,
-                    hooks: false,
-                    origin: kage_proxy::origin::AUTHZ.to_owned(),
-                    timeout: Duration::from_secs(30),
-                    rps: Some(rate),
-                    after_persona: None,
-                    raw_verbatim: false,
-                    refresh: true,
-                    profile: None,
-                },
-            )
-            .await;
-            let (status, x, sim, err) = match res {
-                Ok((r, _, _)) => {
-                    let cx3 = cx.clone();
-                    let (a2, b2) = (ex_id.to_owned(), r.exchange_id.clone());
-                    let sim = tokio::task::spawn_blocking(move || diff_ids(&cx3, &a2, &b2))
+        }
+        let key = format!("{ex_id} as {ident}");
+        if done.contains(&key) {
+            // A resumed job: the unauthenticated verdict still marks what is public.
+            if ident == "none" {
+                let d2 = Arc::clone(&d);
+                let label =
+                    tokio::task::spawn_blocking(move || jobs::row_label(&d2.state, id, &key))
                         .await
                         .ok()
-                        .and_then(Result::ok)
-                        .and_then(|v| v.get("similarity").and_then(Value::as_f64))
-                        .unwrap_or(0.0);
-                    (i64::from(r.status), r.exchange_id, sim, String::new())
-                }
-                Err(e) => {
-                    if e.code == "budget" && out.error.is_none() {
-                        out.error = Some(e.clone());
-                    }
-                    (0, String::new(), 0.0, e.message)
-                }
-            };
-            out.sends += 1;
-            if !err.is_empty() && live.cancel.is_cancelled() {
-                // Cut short by a cancel or shutdown: probed again on resume.
-                out.stop = true;
-                return out;
+                        .flatten();
+                none_same = matches!(label.as_deref(), Some("public" | "unauth-same"));
             }
-            let same = (200..300).contains(&status) && sim >= BYPASS_FROM;
-            let verdict = match status {
-                401 | 403 => "denied",
-                0 => "error",
-                _ if same && ident == "none" => {
-                    none_same = true;
-                    if had_creds { "unauth-same" } else { "public" }
+            continue;
+        }
+        let mut dr = base.clone();
+        // Credentials of the recorded identity never leak into another identity's probe.
+        dr.headers
+            .retain(|(k, _)| !CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
+        let persona = (ident != "none").then(|| ident.clone());
+        let res = send_draft(
+            cx,
+            dr,
+            SendOpts {
+                persona,
+                mode: ReplayMode::Proxy,
+                http: None,
+                hooks: false,
+                origin: kage_proxy::origin::AUTHZ.to_owned(),
+                timeout: Duration::from_secs(30),
+                rps: Some(rate),
+                after_persona: None,
+                raw_verbatim: false,
+                refresh: true,
+                profile: None,
+            },
+        )
+        .await;
+        let (status, x, sim, err) = match res {
+            Ok((r, _, _)) => {
+                let cx3 = cx.clone();
+                let (a2, b2) = (ex_id.to_owned(), r.exchange_id.clone());
+                let sim = tokio::task::spawn_blocking(move || diff_ids(&cx3, &a2, &b2))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|v| v.get("similarity").and_then(Value::as_f64))
+                    .unwrap_or(0.0);
+                (i64::from(r.status), r.exchange_id, sim, String::new())
+            }
+            Err(e) => {
+                if e.code == "budget" && out.error.is_none() {
+                    out.error = Some(e.clone());
                 }
-                _ if same && none_same => "public",
-                _ if same => "same",
-                _ => "differs",
+                (0, String::new(), 0.0, e.message)
+            }
+        };
+        out.sends += 1;
+        if !err.is_empty() && live.cancel.is_cancelled() {
+            // Cut short by a cancel or shutdown: probed again on resume.
+            out.stop = true;
+            return out;
+        }
+        let same = (200..300).contains(&status) && sim >= BYPASS_FROM;
+        let verdict = match status {
+            401 | 403 => "denied",
+            0 => "error",
+            _ if same && ident == "none" => {
+                none_same = true;
+                if had_creds { "unauth-same" } else { "public" }
+            }
+            _ if same && none_same => "public",
+            _ if same => "same",
+            _ => "differs",
+        };
+        let finding = matches!(verdict, "same" | "unauth-same") && had_creds;
+        if finding {
+            let title = if ident == "none" {
+                format!(
+                    "Unauthenticated access: {} {}",
+                    meta.method, meta.url_template
+                )
+            } else {
+                format!(
+                    "Authorization bypass: {ident} reads {} {}",
+                    meta.method, meta.url_template
+                )
             };
-            let finding = matches!(verdict, "same" | "unauth-same") && had_creds;
-            if finding {
-                let title = if ident == "none" {
-                    format!(
-                        "Unauthenticated access: {} {}",
-                        meta.method, meta.url_template
-                    )
-                } else {
-                    format!(
-                        "Authorization bypass: {ident} reads {} {}",
-                        meta.method, meta.url_template
-                    )
-                };
-                let issue = NewIssue {
+            let issue = NewIssue {
                     source: "authz".to_owned(),
                     rule: "authz-matrix".to_owned(),
                     severity: "high".to_owned(),
@@ -1830,13 +1831,13 @@ async fn probe_owner(
                     cwe: "639,285".to_owned(),
                     remediation: "Check on the server, for every object access, that the authenticated principal owns or may act on that object; do not rely on unguessable identifiers.".to_owned(),
                 };
-                if let Ok(Some(iid)) = super::issues::file(&d, issue) {
-                    out.findings += 1;
-                    super::issues::announce(&d, iid);
-                }
+            if let Ok(Some(iid)) = super::issues::file(&d, issue) {
+                out.findings += 1;
+                super::issues::announce(&d, iid);
             }
-            let d2 = Arc::clone(&d);
-            let row = Row {
+        }
+        let d2 = Arc::clone(&d);
+        let row = Row {
                 words: format!("{ex_id} as {ident}"),
                 label: verdict.to_owned(),
                 status,
@@ -1845,9 +1846,8 @@ async fn probe_owner(
                 extra: json!({"identity": ident, "owner": ex_id, "similarity": (sim * 1000.0).round() / 1000.0, "verdict": verdict}).to_string(),
                 ..Row::default()
             };
-            let _ =
-                tokio::task::spawn_blocking(move || jobs::add_row(&d2.state, id, &row)).await;
-        }
+        let _ = tokio::task::spawn_blocking(move || jobs::add_row(&d2.state, id, &row)).await;
+    }
     out
 }
 
@@ -1945,7 +1945,12 @@ fn live_wanted(
 /// the job runs.
 fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, CallError> {
     let who = identities(cx, a)?;
-    let mut methods: Vec<String> = a.strings("methods").iter().map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty()).collect();
+    let mut methods: Vec<String> = a
+        .strings("methods")
+        .iter()
+        .map(|m| m.trim().to_ascii_uppercase())
+        .filter(|m| !m.is_empty())
+        .collect();
     if methods.is_empty() {
         methods = LIVE_METHODS.iter().map(|m| (*m).to_owned()).collect();
     }
@@ -1969,7 +1974,15 @@ fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Val
     let rate = rps(cx, a)?;
     let spec = json!({"identities": who, "filter": {"host": filter.hosts, "methods": filter.methods, "q": q, "include_static": filter.include_static}});
     let job = Resume::or_new(resume, || {
-        cx.d.jobs.create(&cx.d.state, "authz_live", &cx.s.id, &a.str_or("label", ""), 0, &spec, &pool_of(cx, a)?)
+        cx.d.jobs.create(
+            &cx.d.state,
+            "authz_live",
+            &cx.s.id,
+            &a.str_or("label", ""),
+            0,
+            &spec,
+            &pool_of(cx, a)?,
+        )
     })?;
     let (id, live) = (job.id, job.live);
     let mut seen: HashSet<String> = job
@@ -1977,7 +1990,12 @@ fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Val
         .as_ref()
         .and_then(|c| c.get("seen"))
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     let mut cx2 = cx.clone();
     cx2.job = Some(Arc::clone(&live.ctl));
@@ -2025,7 +2043,9 @@ fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Val
             if let Some(q) = &query {
                 let (d2, q2, ex) = (Arc::clone(&d), q.clone(), ev.id.clone());
                 let hit = tokio::task::spawn_blocking(move || {
-                    d2.traffic.meta(&ex).is_ok_and(|m| super::history::query_matches(&d2.traffic, &q2, &m))
+                    d2.traffic
+                        .meta(&ex)
+                        .is_ok_and(|m| super::history::query_matches(&d2.traffic, &q2, &m))
                 })
                 .await
                 .unwrap_or(false);
@@ -2035,8 +2055,13 @@ fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Val
             }
             if seen.len() < LIVE_SEEN {
                 seen.insert(key);
-                let (d2, cursor) = (Arc::clone(&d), json!({"seen": seen.iter().collect::<Vec<_>>()}));
-                let _ = tokio::task::spawn_blocking(move || jobs::set_cursor(&d2.state, id, &cursor)).await;
+                let (d2, cursor) = (
+                    Arc::clone(&d),
+                    json!({"seen": seen.iter().collect::<Vec<_>>()}),
+                );
+                let _ =
+                    tokio::task::spawn_blocking(move || jobs::set_cursor(&d2.state, id, &cursor))
+                        .await;
             }
             let o = probe_owner(&cx2, id, &live, &ev.id, &who, rate, &none).await;
             findings += o.findings;
@@ -2058,7 +2083,8 @@ fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Val
         let result = json!({"findings": findings, "probed": probed, "dropped": dropped.load(Ordering::Relaxed)});
         let sid = cx2.s.id.clone();
         let (state, err) = ending;
-        let _ = tokio::task::spawn_blocking(move || finish(&d, id, &sid, state, &err, result)).await;
+        let _ =
+            tokio::task::spawn_blocking(move || finish(&d, id, &sid, state, &err, result)).await;
     });
     Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": 0}))
 }
@@ -2367,9 +2393,11 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                 "authz_live" => {
                     let cx2 = cx.clone();
                     let v2 = v.clone();
-                    let who = tokio::task::spawn_blocking(move || identities(&cx2, &Args::new("job.start", &v2)))
-                        .await
-                        .map_err(|e| CallError::runtime(e.to_string()))??;
+                    let who = tokio::task::spawn_blocking(move || {
+                        identities(&cx2, &Args::new("job.start", &v2))
+                    })
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))??;
                     for p in who.iter().filter(|p| *p != "none") {
                         if cx.d.traffic.sessions().snapshot(p).is_none() {
                             return Err(CallError::not_found(format!("persona {p}")));
@@ -2878,37 +2906,111 @@ mod tests {
 
     #[test]
     fn live_authz_replays_new_proxied_endpoints_once() {
-        let ev = |origin: &str, method: &str, status: i32, ct: &str, url: &str| kage_proxy::ExchangeEvent {
-            origin: origin.into(),
-            method: method.into(),
-            status,
-            content_type: ct.into(),
-            url: url.into(),
-            url_template: "/api/items/{id}".into(),
-            host: "a.test".into(),
-            ..kage_proxy::ExchangeEvent::default()
+        let ev = |origin: &str, method: &str, status: i32, ct: &str, url: &str| {
+            kage_proxy::ExchangeEvent {
+                origin: origin.into(),
+                method: method.into(),
+                status,
+                content_type: ct.into(),
+                url: url.into(),
+                url_template: "/api/items/{id}".into(),
+                host: "a.test".into(),
+                ..kage_proxy::ExchangeEvent::default()
+            }
         };
         let f = LiveFilter {
             methods: LIVE_METHODS.iter().map(|m| (*m).to_owned()).collect(),
             ..LiveFilter::default()
         };
         let none = HashSet::new();
-        let api = ev("proxy", "get", 200, "application/json", "https://a.test/api/items/1");
-        assert_eq!(live_wanted(&api, &f, true, &none).as_deref(), Some("GET /api/items/{id}"));
+        let api = ev(
+            "proxy",
+            "get",
+            200,
+            "application/json",
+            "https://a.test/api/items/1",
+        );
+        assert_eq!(
+            live_wanted(&api, &f, true, &none).as_deref(),
+            Some("GET /api/items/{id}")
+        );
         assert_eq!(live_wanted(&api, &f, false, &none), None, "out of scope");
-        assert_eq!(live_wanted(&ev("authz", "GET", 200, "", "https://a.test/x"), &f, true, &none), None, "own probes");
-        assert_eq!(live_wanted(&ev("proxy", "GET", 302, "", "https://a.test/x"), &f, true, &none), None, "non-2xx");
-        assert_eq!(live_wanted(&ev("proxy", "GET", 200, "text/css", "https://a.test/s.css"), &f, true, &none), None, "static");
-        let with_static = LiveFilter { include_static: true, ..LiveFilter { methods: f.methods.clone(), ..LiveFilter::default() } };
-        assert!(live_wanted(&ev("proxy", "GET", 200, "image/png", "https://a.test/i.png"), &with_static, true, &none).is_some());
-        assert_eq!(live_wanted(&ev("proxy", "OPTIONS", 200, "", "https://a.test/x"), &f, true, &none), None, "method filter");
+        assert_eq!(
+            live_wanted(
+                &ev("authz", "GET", 200, "", "https://a.test/x"),
+                &f,
+                true,
+                &none
+            ),
+            None,
+            "own probes"
+        );
+        assert_eq!(
+            live_wanted(
+                &ev("proxy", "GET", 302, "", "https://a.test/x"),
+                &f,
+                true,
+                &none
+            ),
+            None,
+            "non-2xx"
+        );
+        assert_eq!(
+            live_wanted(
+                &ev("proxy", "GET", 200, "text/css", "https://a.test/s.css"),
+                &f,
+                true,
+                &none
+            ),
+            None,
+            "static"
+        );
+        let with_static = LiveFilter {
+            include_static: true,
+            ..LiveFilter {
+                methods: f.methods.clone(),
+                ..LiveFilter::default()
+            }
+        };
+        assert!(
+            live_wanted(
+                &ev("proxy", "GET", 200, "image/png", "https://a.test/i.png"),
+                &with_static,
+                true,
+                &none
+            )
+            .is_some()
+        );
+        assert_eq!(
+            live_wanted(
+                &ev("proxy", "OPTIONS", 200, "", "https://a.test/x"),
+                &f,
+                true,
+                &none
+            ),
+            None,
+            "method filter"
+        );
         let seen: HashSet<String> = ["GET /api/items/{id}".to_owned()].into();
-        let other_id = ev("proxy", "GET", 200, "application/json", "https://a.test/api/items/2");
-        assert_eq!(live_wanted(&other_id, &f, true, &seen), None, "same method and template");
-        let hosts = LiveFilter { hosts: vec!["b.test".into()], methods: f.methods.clone(), ..LiveFilter::default() };
+        let other_id = ev(
+            "proxy",
+            "GET",
+            200,
+            "application/json",
+            "https://a.test/api/items/2",
+        );
+        assert_eq!(
+            live_wanted(&other_id, &f, true, &seen),
+            None,
+            "same method and template"
+        );
+        let hosts = LiveFilter {
+            hosts: vec!["b.test".into()],
+            methods: f.methods.clone(),
+            ..LiveFilter::default()
+        };
         assert_eq!(live_wanted(&api, &hosts, true, &none), None, "other host");
     }
-
 
     #[test]
     fn sequencer_words_are_redacted_unless_raw() {

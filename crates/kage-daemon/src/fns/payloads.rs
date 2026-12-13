@@ -58,9 +58,9 @@ pub(super) fn set_of(
 
 fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
     let bad = |m: &str| CallError::usage(format!("payload set {spec:?}: {m}"));
-    let (kind, rest) = spec
-        .split_once(':')
-        .ok_or_else(|| bad("expected KIND:ARGS (num, date, null, file, list, chars, url, xss, wordlist)"))?;
+    let (kind, rest) = spec.split_once(':').ok_or_else(|| {
+        bad("expected KIND:ARGS (num, date, null, file, list, chars, url, xss, wordlist)")
+    })?;
     match kind {
         "wordlist" => {
             let text = kage_intruder::wordlist(rest.trim()).ok_or_else(|| {
@@ -583,7 +583,10 @@ mod tests {
             "bundled lines, without blanks or comments"
         );
         let err = set_of(&json!("wordlist:nope")).unwrap_err().message;
-        assert!(err.starts_with("unknown wordlist nope; available: "), "{err}");
+        assert!(
+            err.starts_with("unknown wordlist nope; available: "),
+            "{err}"
+        );
         assert!(err.contains("common"), "{err}");
         assert_eq!(
             set_of(&json!("chars:ab:2")).unwrap(),

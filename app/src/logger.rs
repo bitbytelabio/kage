@@ -27,6 +27,7 @@ use super::{
         table::{Col, HistoryPane, sender},
     },
     live::Row,
+    preferences::{self, LoggerCapture, QueryPreset, ViewPrefs},
     proxy::{count_label, rhai_notes},
     rhai_filter::{self, RhaiFilterChanged, RhaiFilterEditor},
     shared::{self, Debounce, ToolEvent},
@@ -116,6 +117,22 @@ fn origin_clause(tools: &[bool; 11]) -> String {
     }
 }
 
+/// The query the Logger filters with: the capture query (parenthesised) ANDed with the
+/// search text.
+fn logger_query(capture: &LoggerCapture, needle: &str) -> String {
+    let gate = capture.query.trim();
+    if gate.is_empty() {
+        needle.to_owned()
+    } else {
+        filter::combine(&format!("({gate})"), needle)
+    }
+}
+
+/// Whether the capture filter keeps exchanges from tool `origin`.
+fn captures(capture: &LoggerCapture, origin: &str) -> bool {
+    capture.tools.is_empty() || capture.tools.iter().any(|t| t == origin)
+}
+
 /// An `audit.ls` row.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -183,6 +200,13 @@ pub(super) struct LoggerView {
     tools: [bool; 11],
     /// Clear: rows up to this time are hidden (view only); `Show all` resets it.
     cleared_t: i64,
+    /// The name "Save current as" saves a query preset under.
+    preset_name: Entity<InputState>,
+    /// The query preset loaded last (offered for deletion).
+    preset: Option<String>,
+    /// The Capture panel is open.
+    capture_open: bool,
+    capture_query: Entity<InputState>,
     save_task: Option<Task<()>>,
     /// The audit log instead of exchanges.
     audit: bool,
@@ -255,6 +279,19 @@ impl LoggerView {
             all_history: false,
             tools: [true; 11],
             cleared_t: 0,
+            preset_name: field("Preset name", window, cx),
+            preset: None,
+            capture_open: false,
+            capture_query: {
+                let q = field("Capture only: host:api.test -status:404 …", window, cx);
+                fill(
+                    &q,
+                    cx.global::<ViewPrefs>().logger_capture.query.clone(),
+                    window,
+                    cx,
+                );
+                q
+            },
             save_task: None,
             audit: false,
             audit_rows: Vec::new(),
@@ -269,11 +306,15 @@ impl LoggerView {
     }
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
-        let needle = self.search.read(cx).value().trim().to_owned();
+        let capture = cx.global::<ViewPrefs>().logger_capture.clone();
+        let needle = logger_query(&capture, self.search.read(cx).value().trim());
         match filter::build_text(&needle) {
             Ok(f) => {
                 self.search_error = None;
-                let tools = self.tools;
+                let mut tools = self.tools;
+                for (on, t) in tools.iter_mut().zip(TOOLS) {
+                    *on &= captures(&capture, t);
+                }
                 let cleared = self.cleared_t;
                 let gate = f.and_gate(move |r| {
                     let origin = if r.o.is_empty() {
@@ -285,7 +326,7 @@ impl LoggerView {
                 });
                 let server = self.all_history.then(|| {
                     (
-                        filter::combine(&origin_clause(&self.tools), &needle),
+                        filter::combine(&origin_clause(&tools), &needle),
                         TextOpts::default(),
                         false,
                         0,
@@ -299,6 +340,113 @@ impl LoggerView {
             Err(e) => self.search_error = Some(e),
         }
         cx.notify();
+    }
+
+    fn load_preset(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(query) = cx
+            .global::<ViewPrefs>()
+            .logger_presets
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.query.clone())
+        else {
+            return;
+        };
+        fill(&self.search, query, window, cx);
+        fill(&self.preset_name, name.to_owned(), window, cx);
+        self.preset = Some(name.to_owned());
+        self.apply_filter(cx);
+    }
+
+    fn save_preset(&mut self, cx: &mut Context<Self>) {
+        let name = self.preset_name.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.error = Some("Name the preset first".into());
+            cx.notify();
+            return;
+        }
+        let preset = QueryPreset {
+            name: name.clone(),
+            query: self.search.read(cx).value().trim().to_owned(),
+        };
+        cx.update_global::<ViewPrefs, _>(|v, _| {
+            preferences::upsert_named(&mut v.logger_presets, preset, |p| &p.name)
+        });
+        self.preset = Some(name);
+        self.error = None;
+        cx.emit(ToolEvent::ViewPrefs);
+        cx.notify();
+    }
+
+    fn delete_preset(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.preset.take() else {
+            return;
+        };
+        cx.update_global::<ViewPrefs, _>(|v, _| v.logger_presets.retain(|p| p.name != name));
+        cx.emit(ToolEvent::ViewPrefs);
+        cx.notify();
+    }
+
+    /// Changes the persisted capture filter and re-applies it.
+    fn set_capture(&mut self, f: impl FnOnce(&mut LoggerCapture), cx: &mut Context<Self>) {
+        cx.update_global::<ViewPrefs, _>(|v, _| f(&mut v.logger_capture));
+        cx.emit(ToolEvent::ViewPrefs);
+        self.apply_filter(cx);
+    }
+
+    /// The Capture panel: tools and a query every listed exchange must match.
+    fn capture_panel(&self, cx: &Context<Self>) -> Div {
+        let capture = cx.global::<ViewPrefs>().logger_capture.clone();
+        let t = cx.theme();
+        h_flex()
+            .flex_none()
+            .flex_wrap()
+            .gap_3()
+            .p_2()
+            .bg(t.secondary)
+            .border_b_1()
+            .border_color(t.border)
+            .child(widgets::label("Capture only:", cx))
+            .children(TOOLS.iter().enumerate().map(|(i, tool)| {
+                let on = capture.tools.iter().any(|t| t == tool);
+                Checkbox::new(("logger-capture-tool", i))
+                    .label(*tool)
+                    .checked(on)
+                    .on_click(cx.listener(move |view, on: &bool, _, cx| {
+                        let on = *on;
+                        view.set_capture(
+                            |c| {
+                                c.tools.retain(|t| t != tool);
+                                if on {
+                                    c.tools.push((*tool).to_owned());
+                                }
+                            },
+                            cx,
+                        )
+                    }))
+            }))
+            .child(div().w(px(320.)).child(widgets::input(
+                &self.capture_query,
+                "Capture query",
+                cx,
+            )))
+            .child(
+                widgets::button("logger-capture-apply", "Apply", cx).on_click(cx.listener(
+                    |view, _, _, cx| {
+                        let query = view.capture_query.read(cx).value().trim().to_owned();
+                        if let Err(e) = filter::build_text(&query) {
+                            view.search_error = Some(format!("Capture: {e}"));
+                            cx.notify();
+                            return;
+                        }
+                        view.set_capture(|c| c.query = query, cx);
+                    },
+                )),
+            )
+            .child(widgets::label(
+                "No tool checked: every tool. Exchanges outside the capture are never listed.",
+                cx,
+            ))
     }
 
     /// Export CSV… / Export JSON…: the rows shown.
@@ -458,6 +606,42 @@ impl Render for LoggerView {
             }
             menu
         });
+        let names: Vec<String> = cx
+            .global::<ViewPrefs>()
+            .logger_presets
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let capture_on = cx.global::<ViewPrefs>().logger_capture != LoggerCapture::default();
+        let loaded = self.preset.clone();
+        let preset_view = cx.weak_entity();
+        let presets = widgets::button("logger-presets", "Presets", cx)
+            .ghost()
+            .dropdown_caret(true)
+            .disabled(names.is_empty() && loaded.is_none())
+            .dropdown_menu(move |mut menu, _, _| {
+                for name in &names {
+                    let (view, name) = (preset_view.clone(), name.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(loaded.as_deref() == Some(name.as_str()))
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |v, cx| v.load_preset(&name, window, cx));
+                            }),
+                    );
+                }
+                if let Some(name) = &loaded {
+                    let view = preset_view.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(format!("Delete \"{name}\""))
+                            .danger()
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |v, cx| v.delete_preset(cx));
+                            }),
+                    );
+                }
+                menu
+            });
         let export_view = cx.weak_entity();
         let export = widgets::button("logger-export", "Export", cx)
             .ghost()
@@ -551,6 +735,26 @@ impl Render for LoggerView {
                         })),
                 )
                 .child(tools_menu)
+                .child(presets)
+                .child(div().w(px(110.)).child(widgets::input(
+                    &self.preset_name,
+                    "Preset name",
+                    cx,
+                )))
+                .child(
+                    widgets::button("logger-preset-save", "Save current as", cx)
+                        .ghost()
+                        .on_click(cx.listener(|view, _, _, cx| view.save_preset(cx))),
+                )
+                .child(
+                    widgets::toggle("logger-capture", capture_on || self.capture_open, cx)
+                        .label("Capture")
+                        .tooltip("Which exchanges the Logger lists at all (kept across restarts)")
+                        .on_click(cx.listener(|view, _: &bool, _, cx| {
+                            view.capture_open = !view.capture_open;
+                            cx.notify();
+                        })),
+                )
                 .child(
                     widgets::toggle("logger-rhai", applied.is_some(), cx)
                         .label("Rhai")
@@ -619,6 +823,9 @@ impl Render for LoggerView {
         widgets::island(cx)
             .relative()
             .child(toolbar)
+            .when(self.capture_open && !self.audit, |el| {
+                el.child(self.capture_panel(cx))
+            })
             .when_some(self.search_error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
             })
@@ -644,6 +851,22 @@ mod tests {
     use super::*;
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
+
+    #[test]
+    fn capture_gates_query_and_tools() {
+        let mut c = LoggerCapture::default();
+        assert_eq!(logger_query(&c, "x"), "x");
+        assert!(captures(&c, "proxy"), "no tool chosen: every tool");
+        c.query = "host:a OR host:b".into();
+        c.tools = vec!["repeater".into()];
+        assert_eq!(
+            logger_query(&c, "status:200"),
+            "(host:a OR host:b) (status:200)"
+        );
+        assert_eq!(logger_query(&c, ""), "(host:a OR host:b)");
+        assert!(captures(&c, "repeater") && !captures(&c, "proxy"));
+        assert!(filter::build_text(&logger_query(&c, "status:200")).is_ok());
+    }
 
     #[test]
     fn tool_clause_and_exports() {

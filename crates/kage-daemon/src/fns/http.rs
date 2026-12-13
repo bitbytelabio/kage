@@ -1489,10 +1489,13 @@ mod tests {
             }],
             ..ReplayResult::default()
         };
-        assert_eq!(response_head(&r), "HTTP/1.1 302 x\r\nLocation: /next\r\n\r\n");
+        assert_eq!(
+            response_head(&r),
+            "HTTP/1.1 302 x\r\nLocation: /next\r\n\r\n"
+        );
         let req = "GET /a HTTP/1.1\r\nHost: h\r\n\r\n";
-        let (url, next) = kage_intruder::redirect(req, &response_head(&r), "https://h:443")
-            .expect("a redirect");
+        let (url, next) =
+            kage_intruder::redirect(req, &response_head(&r), "https://h:443").expect("a redirect");
         assert_eq!(url, "https://h/next");
         assert!(next.starts_with("GET /next HTTP/1.1\r\n"), "{next}");
     }

@@ -270,13 +270,14 @@ mod tests {
                 super::super::live::LiveUpdate::Event { .. }
                 | super::super::live::LiveUpdate::History { .. }
                 | super::super::live::LiveUpdate::Backlog { .. }
-                | super::super::live::LiveUpdate::HistoryRemoved { .. }
+                | super::super::live::LiveUpdate::HistoryRemoved(_)
                 | super::super::live::LiveUpdate::HistoryAnnotated { .. } => (),
             }
         }
         let plan = super::super::launcher::StartupPlan {
             data: dir.clone(),
             import: None,
+            passphrase: None,
             enforce: true,
         };
         let lines = super::super::live::startup(plan, api.clone().expect("Ready first")).await;
@@ -324,7 +325,7 @@ mod tests {
         let applied = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match rx.recv().await.expect("feed update").1 {
-                    super::super::live::LiveUpdate::HistoryRemoved { .. } => break true,
+                    super::super::live::LiveUpdate::HistoryRemoved(_) => break true,
                     super::super::live::LiveUpdate::Event { kind, .. } if kind == "history-rm" => {
                         break false;
                     }
@@ -341,16 +342,16 @@ mod tests {
                 .unwrap();
         let hosts = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let super::super::live::LiveUpdate::HistoryRemoved { hosts } =
+                if let super::super::live::LiveUpdate::HistoryRemoved(removal) =
                     rx.recv().await.expect("feed update").1
                 {
-                    break hosts;
+                    break removal;
                 }
             }
         })
         .await
         .expect("a live delete reaches the feed");
-        assert_eq!(hosts, None, "delete all");
+        assert_eq!(hosts, super::super::traffic::Removal::All, "delete all");
         replay.abort();
         let outside = project::Fixture::new("pack");
         let pack = outside.0.join("x.kpack");
@@ -358,6 +359,7 @@ mod tests {
         let plan = super::super::launcher::StartupPlan {
             data: dir.clone(),
             import: Some(pack),
+            passphrase: None,
             enforce: false,
         };
         let lines = super::super::live::startup(plan, api).await;

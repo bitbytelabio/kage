@@ -1,7 +1,7 @@
 //! Authz: authorization matrix jobs. Each exchange is replayed as every chosen identity and
 //! compared with its owner's response.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use gpui::{
     component::{
@@ -20,6 +20,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 use super::super::{
+    comparer::{DiffView, diff_lines, diff_view},
     field, fill,
     grid::{self, Grid, GridRow},
     live::Job,
@@ -55,6 +56,39 @@ fn extra_str<'row>(row: &'row JobRow, key: &str) -> &'row str {
     row.extra[key].as_str().unwrap_or_default()
 }
 
+/// Rows one `job.rows` page brings.
+const ROWS_PAGE: i64 = 5000;
+
+/// A job's rows as a matrix: owners and identities (first-seen order) and the row of each
+/// (owner, identity) cell.
+struct Matrix {
+    owners: Vec<String>,
+    identities: Vec<String>,
+    cells: HashMap<(usize, usize), usize>,
+}
+
+fn matrix(rows: &[JobRow]) -> Matrix {
+    let (mut owners, mut identities): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut cells = HashMap::new();
+    let index = |list: &mut Vec<String>, v: &str| match list.iter().position(|x| x == v) {
+        Some(i) => i,
+        None => {
+            list.push(v.to_owned());
+            list.len() - 1
+        }
+    };
+    for (i, r) in rows.iter().enumerate() {
+        let o = index(&mut owners, extra_str(r, "owner"));
+        let id = index(&mut identities, extra_str(r, "identity"));
+        cells.insert((o, id), i);
+    }
+    Matrix {
+        owners,
+        identities,
+        cells,
+    }
+}
+
 /// Which exchange of a row to open.
 #[derive(Clone, Copy)]
 enum Open {
@@ -65,6 +99,23 @@ enum Open {
 pub(in crate::desktop) struct AuthzPanel {
     personas: Vec<String>,
     checked: BTreeSet<String>,
+    /// Vault accounts (their linked persona) to test as.
+    accounts: Vec<String>,
+    checked_accounts: BTreeSet<String>,
+    /// The `job.rows` cursor (last row number) of the next page, when there is one.
+    next_after: Option<i64>,
+    /// Matrix view instead of the row list.
+    matrix: bool,
+    /// The owner-vs-probe diff of the clicked matrix cell.
+    diff: Option<DiffView>,
+    diff_task: Option<Task<()>>,
+    /// The running `authz_live` job, when Live is on.
+    live_job: Option<i64>,
+    live_task: Option<Task<()>>,
+    /// Live: the methods replayed, a kage-query filter, and whether static files are too.
+    live_methods: Entity<InputState>,
+    live_q: Entity<InputState>,
+    include_static: bool,
     include_none: bool,
     /// An index into `TARGETS`.
     mode: usize,
@@ -128,6 +179,17 @@ impl AuthzPanel {
         Self {
             personas: Vec::new(),
             checked: BTreeSet::new(),
+            accounts: Vec::new(),
+            checked_accounts: BTreeSet::new(),
+            next_after: None,
+            matrix: false,
+            diff: None,
+            diff_task: None,
+            live_job: None,
+            live_task: None,
+            live_methods: field("GET, POST, PUT, PATCH, DELETE", window, cx),
+            live_q: field("Filter, e.g. path:/api status:2xx", window, cx),
+            include_static: false,
             include_none: true,
             mode: 0,
             host: field("t.com", window, cx),
@@ -206,14 +268,21 @@ impl AuthzPanel {
         self.list_task = Some(shared::spawn(
             window,
             cx,
-            |mut api| async move { names(&mut api, "persona.ls", "key").await },
-            |view: &mut Self, result: Result<Vec<String>, String>, _, cx| {
+            |mut api| async move {
+                Ok((
+                    names(&mut api, "persona.ls", "key").await?,
+                    names(&mut api, "account.ls", "name").await?,
+                ))
+            },
+            |view: &mut Self, result: Result<(Vec<String>, Vec<String>), String>, _, cx| {
                 view.list_task = None;
                 match result {
-                    Ok(personas) => {
+                    Ok((personas, accounts)) => {
                         view.list_error = None;
                         view.checked.retain(|p| personas.contains(p));
                         view.personas = personas;
+                        view.checked_accounts.retain(|a| accounts.contains(a));
+                        view.accounts = accounts;
                     }
                     Err(e) => view.list_error = Some(e),
                 }
@@ -224,7 +293,16 @@ impl AuthzPanel {
 
     /// The job list changed (progress, state).
     pub(super) fn jobs(&mut self, jobs: &[Job], window: &mut Window, cx: &mut Context<Self>) {
-        let mine: Vec<Job> = jobs.iter().filter(|j| j.kind == "authz").cloned().collect();
+        let mine: Vec<Job> = jobs
+            .iter()
+            .filter(|j| j.kind == "authz" || j.kind == "authz_live")
+            .cloned()
+            .collect();
+        // A live job running (this session's or one from before a reconnect) keeps Live on.
+        self.live_job = mine
+            .iter()
+            .find(|j| j.kind == "authz_live" && j.state == "running")
+            .map(|j| j.id);
         self.apply_jobs(mine, window, cx);
     }
 
@@ -284,18 +362,29 @@ impl AuthzPanel {
         self.job = Some(id);
         self.rows.clear();
         self.selected = None;
+        self.diff = None;
         self.update_table(cx);
         self.load_rows(window, cx);
     }
 
+    /// The first page of the job's rows again.
     fn load_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fetch_rows(None, window, cx);
+    }
+
+    /// A page of rows after row `after` (`None`: the first page, replacing the rows).
+    fn fetch_rows(&mut self, after: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(job) = self.job else { return };
+        let mut args = json!({"job": job.to_string(), "sort": "n", "limit": ROWS_PAGE});
+        if let Some(a) = after {
+            args["after"] = json!(a);
+        }
         self.rows_task = Some(shared::request(
             window,
             cx,
             false,
             "job.rows",
-            json!({"job": job.to_string(), "sort": "n", "limit": 5000}),
+            args,
             move |view: &mut Self, result: Result<JobRows, String>, _, cx| {
                 view.rows_task = None;
                 if view.job != Some(job) {
@@ -303,13 +392,145 @@ impl AuthzPanel {
                 }
                 match result {
                     Ok(rows) => {
-                        view.rows = rows.items;
+                        let full = rows.items.len() as i64 >= ROWS_PAGE;
+                        if after.is_none() {
+                            view.rows = rows.items;
+                        } else {
+                            view.rows.extend(rows.items);
+                        }
+                        view.next_after = full.then(|| view.rows.last().map(|r| r.n)).flatten();
                         view.update_table(cx);
                     }
                     Err(e) => view.error = Some(e),
                 }
             },
         ));
+    }
+
+    /// The clicked matrix cell's probe against its owner's response.
+    fn cell_diff(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(row);
+        self.diff = None;
+        let Some(r) = self.rows.get(row) else { return };
+        let (owner, x) = (extra_str(r, "owner").to_owned(), r.x.clone());
+        if owner.is_empty() || x.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.diff_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "diff",
+            json!({"a": owner, "b": x, "side": "res", "text_diff": "line", "context": 3}),
+            |view: &mut Self, result: Result<Value, String>, _, cx| {
+                view.diff_task = None;
+                match result {
+                    Ok(v) => view.diff = Some(diff_view(&v)),
+                    Err(e) => view.error = Some(e),
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Live on: an `authz_live` job replays new exchanges as the chosen identities; off: it
+    /// is cancelled.
+    fn toggle_live(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !on {
+            let Some(id) = self.live_job else { return };
+            self.live_task = Some(shared::request(
+                window,
+                cx,
+                true,
+                "job.cancel",
+                json!({"job": id.to_string()}),
+                move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                    view.live_task = None;
+                    match result {
+                        Ok(_) => {
+                            view.live_job = None;
+                            view.check_job(id, window, cx);
+                        }
+                        Err(e) => view.error = Some(e),
+                    }
+                    cx.notify();
+                },
+            ));
+            return;
+        }
+        let mut args = match self.identity_args() {
+            Ok(a) => a,
+            Err(e) => return self.fail(e, cx),
+        };
+        args["kind"] = json!("authz_live");
+        let host = self.host.read(cx).value().trim().to_owned();
+        if !host.is_empty() {
+            args["host"] = json!(host);
+        }
+        let methods = csv(&self.live_methods.read(cx).value());
+        if !methods.is_empty() {
+            args["methods"] = json!(methods);
+        }
+        let q = self.live_q.read(cx).value().trim().to_owned();
+        if !q.is_empty() {
+            args["q"] = json!(q);
+        }
+        if self.include_static {
+            args["include_static"] = json!(true);
+        }
+        args["label"] = json!(format!(
+            "authz live: {}",
+            if host.is_empty() { "all hosts" } else { &host }
+        ));
+        self.live_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "job.start",
+            args,
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.live_task = None;
+                match result {
+                    Ok(v) => {
+                        if let Some(id) = v["job"].as_str().and_then(shared::job_number) {
+                            view.live_job = Some(id);
+                            view.select_job(id, window, cx);
+                            view.check_job(id, window, cx);
+                        }
+                    }
+                    Err(e) => view.error = Some(e),
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
+    /// The chosen personas and accounts, and whether to skip the unauthenticated column.
+    fn identity_args(&self) -> Result<Value, String> {
+        let personas: Vec<&String> = self
+            .personas
+            .iter()
+            .filter(|p| self.checked.contains(*p))
+            .collect();
+        let accounts: Vec<&String> = self
+            .accounts
+            .iter()
+            .filter(|a| self.checked_accounts.contains(*a))
+            .collect();
+        if personas.is_empty() && accounts.is_empty() {
+            return Err("Check at least one persona or account.".to_owned());
+        }
+        let mut args = json!({"no_unauth": !self.include_none});
+        if !personas.is_empty() {
+            args["personas"] = json!(personas);
+        }
+        if !accounts.is_empty() {
+            args["accounts"] = json!(accounts);
+        }
+        Ok(args)
     }
 
     fn update_table(&mut self, cx: &mut Context<Self>) {
@@ -367,16 +588,11 @@ impl AuthzPanel {
         if self.start_task.is_some() {
             return;
         }
-        let personas: Vec<&String> = self
-            .personas
-            .iter()
-            .filter(|p| self.checked.contains(*p))
-            .collect();
-        if personas.is_empty() {
-            return self.fail("Check at least one persona.", cx);
-        }
-        let mut args =
-            json!({"kind": "authz", "personas": personas, "no_unauth": !self.include_none});
+        let mut args = match self.identity_args() {
+            Ok(a) => a,
+            Err(e) => return self.fail(e, cx),
+        };
+        args["kind"] = json!("authz");
         let value = |f: &Entity<InputState>| f.read(cx).value().trim().to_owned();
         let label = if self.mode == 0 {
             let host = value(&self.host);
@@ -537,13 +753,141 @@ impl AuthzPanel {
                             .on_click(cx.listener(|view, _, window, cx| view.cancel(window, cx))),
                     )
             })
+            .child(
+                widgets::toggle("authz-matrix", self.matrix, cx)
+                    .label("Matrix")
+                    .tooltip("Owners by identity, one verdict per cell")
+                    .on_click(cx.listener(|view, on: &bool, _, cx| {
+                        view.matrix = *on;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::toggle("authz-live", self.live_job.is_some(), cx)
+                    .label("Live")
+                    .tooltip("Replay new matching exchanges as the chosen identities while on")
+                    .on_click(
+                        cx.listener(|view, on: &bool, window, cx| {
+                            view.toggle_live(*on, window, cx)
+                        }),
+                    ),
+            )
             .child(div().flex_1())
+            .when(self.next_after.is_some(), |el| {
+                el.child(
+                    widgets::button("authz-more", "Load more", cx)
+                        .ghost()
+                        .disabled(self.rows_task.is_some())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            let after = view.next_after;
+                            view.fetch_rows(after, window, cx)
+                        })),
+                )
+            })
             .when(self.job.is_some(), |el| {
                 el.child(widgets::label(
                     format!("{} probes · {bypass} possible bypasses", self.rows.len()),
                     cx,
                 ))
             })
+    }
+
+    /// Owners down, identities across; each cell the verdict, coloured by its tone.
+    fn matrix_view(&self, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let Matrix {
+            owners,
+            identities,
+            cells,
+        } = matrix(&self.rows);
+        let cell_w = px(110.);
+        let header = h_flex()
+            .gap_1()
+            .child(
+                div()
+                    .w(px(160.))
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Owner"),
+            )
+            .children(identities.iter().map(|i| {
+                div()
+                    .w(cell_w)
+                    .flex_none()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(i.clone())
+            }));
+        let body = owners.iter().enumerate().map(|(o, owner)| {
+            h_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .w(px(160.))
+                        .flex_none()
+                        .truncate()
+                        .child(owner.clone()),
+                )
+                .children((0..identities.len()).map(|id| match cells.get(&(o, id)) {
+                    Some(&row) => {
+                        let r = &self.rows[row];
+                        let color = match verdict_tone(&r.label) {
+                            Some(Tone::Bypass) => t.danger,
+                            Some(Tone::Public) => t.warning,
+                            Some(Tone::Denied) => t.success,
+                            None => t.muted_foreground,
+                        };
+                        let active = self.selected == Some(row);
+                        div()
+                            .id(("authz-cell", row))
+                            .w(cell_w)
+                            .flex_none()
+                            .px_1()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .bg(color.alpha(if active { 0.35 } else { 0.15 }))
+                            .text_color(color)
+                            .child(r.label.clone())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.cell_diff(row, window, cx)
+                            }))
+                            .into_any_element()
+                    }
+                    None => div().w(cell_w).flex_none().into_any_element(),
+                }))
+        });
+        v_flex()
+            .size_full()
+            .child(
+                div()
+                    .id("authz-matrix-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .p_2()
+                    .child(v_flex().gap_1().child(header).children(body)),
+            )
+            .when_some(self.diff.as_ref(), |el, d| {
+                el.child(
+                    v_flex()
+                        .h(px(240.))
+                        .flex_none()
+                        .border_t_1()
+                        .border_color(t.border)
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .child(widgets::label(d.header.clone(), cx)),
+                        )
+                        .child(div().flex_1().min_h_0().child(diff_lines(
+                            "authz-diff",
+                            d.lines.clone(),
+                            cx,
+                        ))),
+                )
+            })
+            .into_any_element()
     }
 
     fn form(&self, cx: &Context<Self>) -> Div {
@@ -564,6 +908,24 @@ impl AuthzPanel {
                             view.checked.insert(name.clone());
                         } else {
                             view.checked.remove(&name);
+                        }
+                        cx.notify();
+                    }))
+            }))
+            .child(widgets::prop_label("Accounts", cx))
+            .when(self.accounts.is_empty(), |el| {
+                el.child(widgets::label("No vault accounts.", cx))
+            })
+            .children(self.accounts.iter().enumerate().map(|(i, a)| {
+                let name = a.clone();
+                Checkbox::new(("authz-account", i))
+                    .label(a.clone())
+                    .checked(self.checked_accounts.contains(a))
+                    .on_click(cx.listener(move |view, on: &bool, _, cx| {
+                        if *on {
+                            view.checked_accounts.insert(name.clone());
+                        } else {
+                            view.checked_accounts.remove(&name);
                         }
                         cx.notify();
                     }))
@@ -621,6 +983,19 @@ impl AuthzPanel {
                     .child(widgets::input(&self.rps, "Requests per second", cx)),
                 cx,
             ))
+            .child(widgets::heading("Live replay", cx))
+            .child(widgets::label("Live (toolbar) replays new exchanges of Host (any host when empty) as the identities above.", cx))
+            .child(group("Methods", widgets::input(&self.live_methods, "Live methods", cx), cx))
+            .child(group("Filter", widgets::input(&self.live_q, "Live filter", cx), cx))
+            .child(
+                Checkbox::new("authz-static")
+                    .label("Also replay CSS, images, fonts and scripts")
+                    .checked(self.include_static)
+                    .on_click(cx.listener(|view, on: &bool, _, cx| {
+                        view.include_static = *on;
+                        cx.notify();
+                    })),
+            )
             .child(
                 h_flex().child(
                     widgets::button("authz-run", "Run matrix", cx)
@@ -712,6 +1087,8 @@ impl Render for AuthzPanel {
                                 cx,
                             )
                             .into_any_element()
+                        } else if self.matrix {
+                            self.matrix_view(cx)
                         } else {
                             grid::table(&self.table, cx)
                                 .accessibility_label("Authz probes")
@@ -742,6 +1119,26 @@ mod tests {
         assert_eq!(verdict_tone("denied"), Some(Tone::Denied));
         assert_eq!(verdict_tone("differs"), None);
         assert_eq!(verdict_tone("error"), None);
+    }
+
+    #[test]
+    fn matrix_groups_owners_by_identity() {
+        let row = |owner: &str, identity: &str| -> JobRow {
+            serde_json::from_value(
+                json!({"label": "same", "extra": {"owner": owner, "identity": identity}}),
+            )
+            .unwrap()
+        };
+        let rows = [row("e1", "bob"), row("e1", "none"), row("e2", "bob")];
+        let Matrix {
+            owners,
+            identities,
+            cells,
+        } = matrix(&rows);
+        assert_eq!(owners, ["e1", "e2"]);
+        assert_eq!(identities, ["bob", "none"]);
+        assert_eq!(cells.get(&(1, 0)), Some(&2));
+        assert_eq!(cells.get(&(1, 1)), None);
     }
 
     #[test]

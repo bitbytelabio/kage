@@ -817,10 +817,9 @@ impl ConfigFile {
             "net.upstream" => value.trim().clone_into(&mut c.net.upstream),
             "net.dns_strip_ech" => c.net.dns_strip_ech = b(value)?,
             "backup.interval_min" => {
-                c.backup.interval_min = value
-                    .trim()
-                    .parse()
-                    .map_err(|_| CallError::usage("backup.interval_min must be an integer (0 = off)"))?;
+                c.backup.interval_min = value.trim().parse().map_err(|_| {
+                    CallError::usage("backup.interval_min must be an integer (0 = off)")
+                })?;
             }
             "backup.keep" => {
                 c.backup.keep = value
@@ -1113,7 +1112,10 @@ mod tests {
         )
         .unwrap();
         let o = c.get().net.dns_overrides;
-        assert_eq!((o[0].name.as_str(), o[0].ip.as_str()), ("a.test", "10.1.2.3"));
+        assert_eq!(
+            (o[0].name.as_str(), o[0].ip.as_str()),
+            ("a.test", "10.1.2.3")
+        );
         assert_eq!(o[1].name, "*.b.test");
         assert_eq!(c.get().backup, BackupConfig::default());
         c.set("backup.interval_min", "30").unwrap();
@@ -1144,10 +1146,18 @@ mod tests {
             )
             .is_err()
         );
-        for bad in [json!(["a.test => nope"]), json!(["a.test"]), json!([{"name": "", "ip": "1.2.3.4"}])] {
+        for bad in [
+            json!(["a.test => nope"]),
+            json!(["a.test"]),
+            json!([{"name": "", "ip": "1.2.3.4"}]),
+        ] {
             assert!(
-                c.commit(Layer::Project, "net.dns_overrides", &Edit::Json(bad.clone()))
-                    .is_err(),
+                c.commit(
+                    Layer::Project,
+                    "net.dns_overrides",
+                    &Edit::Json(bad.clone())
+                )
+                .is_err(),
                 "{bad}"
             );
         }
