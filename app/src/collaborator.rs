@@ -42,7 +42,7 @@ struct Hit {
     /// When the daemon stored it (unix seconds).
     t: i64,
     /// DNS: the query type (A, AAAA, TXT, …).
-    q_type: String,
+    q_type: Option<String>,
     /// The whole interaction id (with any nonce).
     full_id: String,
     /// What the server answered (HTTP/SMTP/…); clipped in `oast.poll`, whole in `oast.get`.
@@ -624,7 +624,7 @@ impl Render for CollaboratorView {
             .map(|h| {
                 vec![
                     ("Type", h.protocol.to_ascii_uppercase()),
-                    ("Query type", h.q_type.clone()),
+                    ("Query type", h.q_type.clone().unwrap_or_default()),
                     ("Full id", h.full_id.clone()),
                     ("From", h.from.clone()),
                     ("SMTP From", h.smtp_from.clone()),
