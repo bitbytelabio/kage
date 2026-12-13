@@ -169,7 +169,7 @@ fn literal_tokens(a: &Args<'_>) -> Vec<String> {
 
 /// The report as JSON, with per-position detail trimmed unless `full`.
 pub(crate) fn report_json(tokens: &[String], full: bool) -> Value {
-    let r = kage_diff::token::analyze_tokens(tokens);
+    let r = kage_diff::token::analyze_tokens_with(tokens, full);
     let mut v = serde_json::to_value(&r).unwrap_or_default();
     if !full {
         if let Some(d) = v
@@ -196,10 +196,10 @@ fn redact_report(v: &mut Value) {
     if let Some(o) = v.as_object_mut() {
         o.remove("alphabet");
     }
-    if let Some(d) = v
-        .pointer_mut("/bit_level/failing")
-        .and_then(Value::as_array_mut)
-    {
+    for list in ["/bit_level/failing", "/bit_level/all"] {
+        let Some(d) = v.pointer_mut(list).and_then(Value::as_array_mut) else {
+            continue;
+        };
         for p in d {
             if let Some(o) = p.as_object_mut()
                 && let Some(ones) = o.remove("ones").and_then(|x| x.as_f64())
@@ -417,6 +417,16 @@ mod tests {
         let mut v = report_json(&toks, true);
         redact_report(&mut v);
         assert!(v.get("alphabet").is_none(), "{v}");
+        let all = v["bit_level"]["all"]
+            .as_array()
+            .expect("every bit with full");
+        assert_eq!(all.len() as u64, v["bit_level"]["bits"].as_u64().unwrap());
+        assert!(
+            all.iter()
+                .all(|p| p.get("ones").is_none() && p.get("bias").is_some()),
+            "{v}"
+        );
+        assert!(report_json(&toks, false)["bit_level"].get("all").is_none());
         let failing = v["bit_level"]["failing"].as_array().expect("failing bits");
         assert!(!failing.is_empty(), "{v}");
         for p in failing {

@@ -215,6 +215,51 @@ where
     })
 }
 
+/// Asks where to save `name` (in Downloads by default), then writes what `produce` returns
+/// there off the UI thread; `done` gets the path or why it failed. A cancelled dialog calls
+/// nothing.
+pub(super) fn save_as<V, F, Fut>(
+    window: &Window,
+    cx: &mut Context<V>,
+    name: &str,
+    produce: F,
+    done: impl FnOnce(&mut V, Result<PathBuf, String>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()>
+where
+    V: 'static,
+    F: FnOnce(Api) -> Fut + 'static,
+    Fut: Future<Output = Result<String, String>> + Send + 'static,
+{
+    let choice = cx.prompt_for_new_path(&super::message::downloads_dir(), Some(name));
+    cx.spawn_in(window, async move |this, cx| {
+        let Ok(Ok(Some(path))) = choice.await else {
+            return;
+        };
+        let write = this.update_in(cx, |_, window, cx| {
+            spawn(
+                window,
+                cx,
+                move |api| {
+                    let text = produce(api);
+                    async move {
+                        let text = text.await?;
+                        let dest = path.clone();
+                        tokio::task::spawn_blocking(move || std::fs::write(&dest, text))
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())?;
+                        Ok(path)
+                    }
+                },
+                done,
+            )
+        });
+        if let Ok(write) = write {
+            write.await;
+        }
+    })
+}
+
 /// Calls the daemon function `f` in the read-write session (`rw`) or the read-only one.
 pub(super) fn request<V, T>(
     window: &Window,

@@ -4,6 +4,7 @@ use gpui::{
     component::{
         ActiveTheme, Disableable,
         button::ButtonVariants,
+        chart::BarChart,
         h_flex, h_resizable,
         input::{Editor, EditorState, InputState},
         radio::Radio,
@@ -26,8 +27,16 @@ use super::{
     widgets,
 };
 
-const TABS: [&str; 2] = ["Live capture", "Manual load"];
-const LOCATIONS: [&str; 3] = ["Cookie", "Form field", "Custom location"];
+const TABS: [&str; 3] = ["Live capture", "Manual load", "From history"];
+const LOCATIONS: [&str; 5] = [
+    "Cookie",
+    "Form field",
+    "Header",
+    "JSON pointer",
+    "Custom location",
+];
+/// Pages of sequencer job rows read by Save tokens….
+const ROWS_PAGE: i64 = 1000;
 
 /// The cookie names a response sets.
 fn set_cookie_names(msg: &Message) -> Vec<String> {
@@ -67,7 +76,16 @@ pub(super) struct SequencerView {
     cookies: Vec<String>,
     cookie: usize,
     form_field: Entity<InputState>,
+    /// The cookie name when no selected response lists one (From history).
+    cookie_name: Entity<InputState>,
+    header: Entity<InputState>,
+    pointer: Entity<InputState>,
     custom: Entity<InputState>,
+    /// From history: host and how many recent exchanges.
+    host: Entity<InputState>,
+    limit: Entity<InputState>,
+    control_task: Option<Task<()>>,
+    save_task: Option<Task<()>>,
     count: Entity<InputState>,
     personas: Personas,
     /// The persona key the live capture sends as; "" = none.
@@ -117,7 +135,18 @@ impl SequencerView {
             cookies: Vec::new(),
             cookie: 0,
             form_field: field("Field name", window, cx),
+            cookie_name: field("Cookie name", window, cx),
+            header: field("Header name", window, cx),
+            pointer: field("/token", window, cx),
             custom: field("Regex with one capture group", window, cx),
+            host: field("app.example", window, cx),
+            limit: {
+                let limit = field("200", window, cx);
+                fill(&limit, "200", window, cx);
+                limit
+            },
+            control_task: None,
+            save_task: None,
             count,
             personas: Personas::default(),
             persona: String::new(),
@@ -159,6 +188,8 @@ impl SequencerView {
         self.cookie_task = None;
         self.file_task = None;
         self.job_check = None;
+        self.control_task = None;
+        self.save_task = None;
         self.error = None;
         self.tokens.update(cx, |t, cx| t.set_value("", window, cx));
         self.update_table(cx);
@@ -239,6 +270,154 @@ impl SequencerView {
         ));
     }
 
+    /// The token location as `seq.analyze` / sequencer job arguments, or what is missing.
+    fn extractor(&self, cx: &App) -> Result<serde_json::Map<String, Value>, String> {
+        let text = |f: &Entity<InputState>| f.read(cx).value().trim().to_owned();
+        let need = |v: String, msg: &str| {
+            if v.is_empty() {
+                Err(msg.to_owned())
+            } else {
+                Ok(v)
+            }
+        };
+        let (key, value) = match self.location {
+            0 => match self.cookies.get(self.cookie) {
+                Some(name) => ("cookie", name.clone()),
+                None => (
+                    "cookie",
+                    need(
+                        text(&self.cookie_name),
+                        "The response sets no cookie: enter a cookie name or pick another token location.",
+                    )?,
+                ),
+            },
+            1 => (
+                "regex",
+                form_regex(&need(text(&self.form_field), "Enter the form field name.")?),
+            ),
+            2 => (
+                "header",
+                need(text(&self.header), "Enter the header name.")?,
+            ),
+            3 => (
+                "pointer",
+                need(text(&self.pointer), "Enter a JSON pointer like /token.")?,
+            ),
+            _ => (
+                "regex",
+                need(text(&self.custom), "Enter a regex with one capture group.")?,
+            ),
+        };
+        let mut m = serde_json::Map::new();
+        m.insert(key.to_owned(), json!(value));
+        Ok(m)
+    }
+
+    /// From history: analyze the tokens of recent recorded responses of a host.
+    fn analyze_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.host.read(cx).value().trim().to_owned();
+        if host.is_empty() {
+            self.error = Some("Enter the host whose responses carry the token.".into());
+            cx.notify();
+            return;
+        }
+        let limit = match self.limit.read(cx).value().trim().parse::<i64>() {
+            Ok(n) if (2..=1000).contains(&n) => n,
+            _ => {
+                self.error = Some("Exchanges: enter 2 to 1000.".into());
+                cx.notify();
+                return;
+            }
+        };
+        let mut args = match self.extractor(cx) {
+            Ok(m) => m,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        args.insert("host".into(), json!(host));
+        args.insert("limit".into(), json!(limit));
+        self.analyze(Value::Object(args), window, cx);
+    }
+
+    /// Pause, resume or stop the capture job.
+    fn control(&mut self, f: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.job else { return };
+        self.control_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            f,
+            json!({"job": job.to_string()}),
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.control_task = None;
+                match result {
+                    Ok(_) => view.check_job(window, cx),
+                    Err(e) => view.error = Some(e),
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Save report…: the last report as pretty JSON.
+    fn save_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(report) = &self.report else { return };
+        let text = serde_json::to_string_pretty(report).unwrap_or_default();
+        self.save_task = Some(shared::save_as(
+            window,
+            cx,
+            "sequencer-report.json",
+            move |_| async move { Ok(text) },
+            |view: &mut Self, result, _, _| {
+                view.save_task = None;
+                if let Err(e) = result {
+                    view.error = Some(format!("Save report: {e}"));
+                }
+            },
+        ));
+    }
+
+    /// Save tokens…: every token the capture job collected, one per line.
+    fn save_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.job else { return };
+        self.save_task = Some(shared::save_as(
+            window,
+            cx,
+            &format!("sequencer-{job}-tokens.txt"),
+            move |mut api| async move {
+                let mut out = String::new();
+                let mut after: Option<i64> = None;
+                loop {
+                    let mut args = json!({"job": job.to_string(), "sort": "n", "limit": ROWS_PAGE});
+                    if let Some(c) = after {
+                        args["after"] = json!(c);
+                    }
+                    let page: Value = super::live::call(&mut api, false, "job.rows", args).await?;
+                    let items = page["items"].as_array().cloned().unwrap_or_default();
+                    for row in &items {
+                        if let Some(t) = row["words"].as_str().filter(|t| !t.is_empty()) {
+                            out.push_str(t);
+                            out.push('\n');
+                        }
+                    }
+                    match page["meta"]["next"].as_i64() {
+                        Some(next) if !items.is_empty() => after = Some(next),
+                        _ => return Ok(out),
+                    }
+                }
+            },
+            |view: &mut Self, result, _, _| {
+                view.save_task = None;
+                if let Err(e) = result {
+                    view.error = Some(format!("Save tokens: {e}"));
+                }
+            },
+        ));
+    }
+
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, _)) = self.selected.and_then(|i| self.requests.get(i)).cloned() else {
             self.error = Some("Select a request to capture tokens from.".into());
@@ -256,33 +435,16 @@ impl SequencerView {
         let mut args =
             json!({"kind": "sequencer", "from": id, "count": count, "label": "Sequencer"});
         Personas::arg(&mut args, &self.persona);
-        match self.location {
-            0 => match self.cookies.get(self.cookie) {
-                Some(name) => args["cookie"] = json!(name),
-                None => {
-                    self.error =
-                        Some("The response sets no cookie: pick another token location.".into());
-                    cx.notify();
-                    return;
+        match self.extractor(cx) {
+            Ok(m) => {
+                if let Some(a) = args.as_object_mut() {
+                    a.extend(m);
                 }
-            },
-            1 => {
-                let name = self.form_field.read(cx).value().trim().to_owned();
-                if name.is_empty() {
-                    self.error = Some("Enter the form field name.".into());
-                    cx.notify();
-                    return;
-                }
-                args["regex"] = json!(form_regex(&name));
             }
-            _ => {
-                let regex = self.custom.read(cx).value().trim().to_owned();
-                if regex.is_empty() {
-                    self.error = Some("Enter a regex with one capture group.".into());
-                    cx.notify();
-                    return;
-                }
-                args["regex"] = json!(regex);
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
             }
         }
         self.error = None;
@@ -345,7 +507,9 @@ impl SequencerView {
         cx.notify();
     }
 
-    fn analyze(&mut self, args: Value, window: &mut Window, cx: &mut Context<Self>) {
+    /// `seq.analyze` with `args` and every position (`full`).
+    fn analyze(&mut self, mut args: Value, window: &mut Window, cx: &mut Context<Self>) {
+        args["full"] = json!(true);
         self.error = None;
         self.task = Some(shared::request(
             window,
@@ -364,9 +528,8 @@ impl SequencerView {
         cx.notify();
     }
 
-    fn live(&self, cx: &Context<Self>) -> Div {
-        let busy = self.task.is_some();
-        let running = self.job_state == "running";
+    /// Token location within response: the radios and their inputs.
+    fn locations(&self, cx: &Context<Self>) -> Div {
         let location = |i: usize| {
             Radio::new(("seq-location", i))
                 .label(LOCATIONS[i])
@@ -377,6 +540,51 @@ impl SequencerView {
                 }))
         };
         let cookies: Vec<SharedString> = self.cookies.iter().map(|c| c.clone().into()).collect();
+        let row = |i: usize, input: &Entity<InputState>, label: &'static str, w: Option<f32>| {
+            h_flex().gap_3().child(location(i)).child(
+                div()
+                    .when_some(w, |d, w| d.w(px(w)))
+                    .when(w.is_none(), |d| d.flex_1())
+                    .child(widgets::input(input, label, cx)),
+            )
+        };
+        v_flex()
+            .gap_2()
+            .child(widgets::heading("Token location within response", cx))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(location(0))
+                    .child(if cookies.is_empty() {
+                        div()
+                            .w(px(200.))
+                            .child(widgets::input(&self.cookie_name, "Cookie name", cx))
+                            .into_any_element()
+                    } else {
+                        widgets::choice_list(
+                            "seq-cookie",
+                            cookies,
+                            self.cookie,
+                            cx,
+                            |view: &mut Self, i, _, cx| {
+                                view.cookie = i;
+                                cx.notify();
+                            },
+                        )
+                        .into_any_element()
+                    }),
+            )
+            .child(row(1, &self.form_field, "Form field name", Some(200.)))
+            .child(row(2, &self.header, "Response header name", Some(200.)))
+            .child(row(3, &self.pointer, "JSON pointer", Some(200.)))
+            .child(row(4, &self.custom, "Custom location regex", None))
+    }
+
+    fn live(&self, cx: &Context<Self>) -> Div {
+        let busy = self.task.is_some();
+        let running = self.job_state == "running";
+        let paused = self.job_state == "paused";
+        let controlling = self.control_task.is_some();
         v_flex()
             .size_full()
             .child(
@@ -425,33 +633,7 @@ impl SequencerView {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .child(widgets::heading("Token location within response", cx))
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(location(0))
-                            .child(if cookies.is_empty() {
-                                widgets::label("no Set-Cookie in the response", cx).into_any_element()
-                            } else {
-                                widgets::choice_list("seq-cookie", cookies, self.cookie, cx, |view: &mut Self, i, _, cx| {
-                                    view.cookie = i;
-                                    cx.notify();
-                                })
-                                .into_any_element()
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(location(1))
-                            .child(div().w(px(200.)).child(widgets::input(&self.form_field, "Form field name", cx))),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(location(2))
-                            .child(div().flex_1().child(widgets::input(&self.custom, "Custom location regex", cx))),
-                    )
+                    .child(self.locations(cx))
                     .child(
                         h_flex()
                             .gap_2()
@@ -482,6 +664,74 @@ impl SequencerView {
                                     cx,
                                 ))
                             }),
+                    )
+                    .when(running || paused, |el| {
+                        el.child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    widgets::button("seq-pause", if paused { "Resume" } else { "Pause" }, cx)
+                                        .disabled(controlling)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.control(if paused { "job.resume" } else { "job.pause" }, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    widgets::button("seq-stop", "Stop", cx)
+                                        .ghost()
+                                        .disabled(controlling)
+                                        .on_click(cx.listener(|view, _, window, cx| view.control("job.cancel", window, cx))),
+                                )
+                                .child(
+                                    widgets::button("seq-analyze-now", "Analyze now", cx)
+                                        .disabled(busy)
+                                        .tooltip("Analyze the tokens collected so far")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            if let Some(job) = view.job {
+                                                view.analyze(json!({"job": job.to_string()}), window, cx);
+                                            }
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    fn history(&self, cx: &Context<Self>) -> Div {
+        let busy = self.task.is_some();
+        v_flex()
+            .size_full()
+            .child(widgets::toolbar(cx).child(widgets::heading("Tokens of recorded responses", cx)))
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(widgets::label("Host", cx))
+                            .child(
+                                div()
+                                    .w(px(220.))
+                                    .child(widgets::input(&self.host, "Host", cx)),
+                            )
+                            .child(widgets::label("Recent exchanges", cx))
+                            .child(div().w(px(80.)).child(widgets::input(
+                                &self.limit,
+                                "Recent exchanges",
+                                cx,
+                            ))),
+                    )
+                    .child(self.locations(cx))
+                    .child(
+                        h_flex().child(
+                            widgets::button("seq-history", "Analyze history", cx)
+                                .primary()
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.analyze_history(window, cx)
+                                })),
+                        ),
                     ),
             )
     }
@@ -578,6 +828,7 @@ impl SequencerView {
                     .collect()
             })
             .unwrap_or_default();
+        let lengths = &r["lengths"];
         let rows = [
             ("Rating", num(&r["rating"])),
             (
@@ -588,18 +839,73 @@ impl SequencerView {
             ("Duplicates", num(&r["duplicates"])),
             ("Encoding", num(&r["encoding"])),
             (
+                "Lengths",
+                format!(
+                    "{}–{} ({} distinct)",
+                    num(&lengths["min"]),
+                    num(&lengths["max"]),
+                    num(&lengths["distinct"])
+                ),
+            ),
+            ("Alphabet size", num(&r["alphabet_size"])),
+            ("Numeric pattern", numeric(&r["numeric"])),
+            (
                 "Character-level entropy",
                 format!("{} bits", num(&r["char_level"]["entropy_bits"])),
             ),
             ("FIPS 140-2", fips),
         ];
+        let chars = char_bars(r);
+        let bits = bit_bars(r);
+        let fips_rows = fips_rows(&r["fips"]);
+        let (ok, bad) = (t.success, t.danger);
+        let chart = |id: &'static str, title: String, data: Vec<Bar>| {
+            v_flex()
+                .gap_1()
+                .mt_2()
+                .child(widgets::heading(title, cx))
+                .child(
+                    div().h(px(150.)).w_full().child(
+                        BarChart::new(data)
+                            .id(id)
+                            .band(|b: &Bar| b.0.clone())
+                            .value(|b: &Bar| b.1)
+                            .fill(move |b: &Bar, _, _, _| if b.2 { ok } else { bad })
+                            .tooltip_title(|b: &Bar| {
+                                SharedString::from(format!("position {}", b.0))
+                            })
+                            .tick_margin(8),
+                    ),
+                )
+        };
         let scroll = v_flex()
             .id("seq-report")
             .size_full()
             .overflow_y_scroll()
             .p_3()
             .gap_1()
-            .child(widgets::heading("Summary", cx))
+            .child(
+                h_flex()
+                    .child(widgets::heading("Summary", cx))
+                    .child(div().flex_1())
+                    .child(
+                        widgets::button("seq-save-report", "Save report…", cx)
+                            .ghost()
+                            .disabled(self.save_task.is_some())
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.save_report(window, cx)),
+                            ),
+                    )
+                    .child(
+                        widgets::button("seq-save-tokens", "Save tokens…", cx)
+                            .ghost()
+                            .disabled(self.save_task.is_some() || self.job.is_none())
+                            .tooltip("The tokens the capture job collected, one per line")
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.save_tokens(window, cx)),
+                            ),
+                    ),
+            )
             .children(rows.into_iter().enumerate().map(|(i, (label, value))| {
                 h_flex()
                     .h(m.row)
@@ -615,6 +921,54 @@ impl SequencerView {
                             .child(value),
                     )
             }))
+            .when(!chars.is_empty(), |el| {
+                el.child(chart(
+                    "seq-char-chart",
+                    "Character entropy per position (bits)".into(),
+                    chars,
+                ))
+            })
+            .when(!bits.is_empty(), |el| {
+                el.child(chart(
+                    "seq-bit-chart",
+                    "Bit count test per bit position (p-value)".into(),
+                    bits,
+                ))
+            })
+            .when(!fips_rows.is_empty(), |el| {
+                el.child(div().mt_2().child(widgets::heading("FIPS 140-2 tests", cx)))
+                    .child(
+                        h_flex()
+                            .h(m.row)
+                            .px_2()
+                            .text_color(t.muted_foreground)
+                            .children(
+                                ["Test", "Passed", "First block statistic"]
+                                    .map(|h| div().flex_1().child(h)),
+                            ),
+                    )
+                    .children(fips_rows.into_iter().enumerate().map(
+                        |(i, [name, passed, first, pass])| {
+                            h_flex()
+                                .h(m.row)
+                                .px_2()
+                                .when(i % 2 == 1, |el| el.bg(t.table_even))
+                                .child(div().flex_1().child(name))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_color(if pass == "1" { t.success } else { t.danger })
+                                        .child(passed),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .font_family(t.mono_font_family.clone())
+                                        .child(first),
+                                )
+                        },
+                    ))
+            })
             .when(!warnings.is_empty(), |el| {
                 el.child(div().mt_2().child(widgets::heading("Warnings", cx)))
                     .children(
@@ -627,15 +981,112 @@ impl SequencerView {
     }
 }
 
+/// One chart bar: position label, value, passed.
+type Bar = (String, f64, bool);
+
+/// `char_level.detail`: entropy bits per position, in position order.
+fn char_bars(r: &Value) -> Vec<Bar> {
+    let mut bars: Vec<(u64, Bar)> = r["char_level"]["detail"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let pos = p["pos"].as_u64().unwrap_or(0);
+            (
+                pos,
+                (
+                    pos.to_string(),
+                    p["entropy_bits"].as_f64().unwrap_or(0.),
+                    p["pass"].as_bool().unwrap_or(false),
+                ),
+            )
+        })
+        .collect();
+    bars.sort_by_key(|(pos, _)| *pos);
+    bars.into_iter().map(|(_, b)| b).collect()
+}
+
+/// `bit_level.all` (else `failing`): the count test's p-value per bit; a bit passes at 1 %.
+fn bit_bars(r: &Value) -> Vec<Bar> {
+    let bl = &r["bit_level"];
+    let list = bl["all"].as_array().or_else(|| bl["failing"].as_array());
+    list.into_iter()
+        .flatten()
+        .map(|p| {
+            let pc = p["p_count"].as_f64().unwrap_or(0.);
+            let pt = p["p_transitions"].as_f64().unwrap_or(0.);
+            (
+                p["pos"].as_u64().unwrap_or(0).to_string(),
+                pc,
+                pc >= 0.01 && pt >= 0.01,
+            )
+        })
+        .collect()
+}
+
+/// FIPS 140-2 rows: name, `passed/blocks`, first block statistic, "1" when every block passed.
+fn fips_rows(f: &Value) -> Vec<[String; 4]> {
+    if f.is_null() {
+        return Vec::new();
+    }
+    [
+        ("Monobit", "monobit"),
+        ("Poker", "poker"),
+        ("Runs", "runs"),
+        ("Long run", "long_run"),
+    ]
+    .into_iter()
+    .map(|(name, key)| {
+        let t = &f[key];
+        let (passed, blocks) = (
+            t["passed"].as_u64().unwrap_or(0),
+            t["blocks"].as_u64().unwrap_or(0),
+        );
+        [
+            name.to_owned(),
+            format!("{passed}/{blocks}"),
+            t["first"]
+                .as_f64()
+                .map_or_else(|| "—".into(), |x| format!("{x:.2}")),
+            if blocks > 0 && passed == blocks {
+                "1"
+            } else {
+                "0"
+            }
+            .to_owned(),
+        ]
+    })
+    .collect()
+}
+
+/// The numeric pattern of the tokens: increasing, constant step, or none.
+fn numeric(v: &Value) -> String {
+    if v.is_null() {
+        return "—".into();
+    }
+    let mut parts = Vec::new();
+    if v["increasing"].as_bool() == Some(true) {
+        parts.push("increasing".to_owned());
+    }
+    if let Some(d) = v["constant_delta"].as_i64() {
+        parts.push(format!("constant step {d}"));
+    }
+    if parts.is_empty() {
+        "numeric, no pattern".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
 impl Render for SequencerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let width = window.viewport_size().width;
         let labels: Vec<SharedString> = TABS.map(SharedString::from).into();
-        let left = if self.tab == 0 {
-            self.live(cx)
-        } else {
-            self.manual(cx)
+        let left = match self.tab {
+            0 => self.live(cx),
+            1 => self.manual(cx),
+            _ => self.history(cx),
         };
         widgets::island(cx)
             .child(h_flex().flex_none().px_2().py_1().child(widgets::tabs(
@@ -687,6 +1138,26 @@ mod tests {
             ..Message::default()
         };
         assert_eq!(set_cookie_names(&msg), ["sid", "csrf"]);
+        let r = json!({
+            "char_level": {"detail": [{"pos": 1, "entropy_bits": 3.5, "pass": false}, {"pos": 0, "entropy_bits": 4.0, "pass": true}]},
+            "bit_level": {"failing": [{"pos": 3, "p_count": 0.0, "p_transitions": 0.5}],
+                          "all": [{"pos": 0, "p_count": 0.5, "p_transitions": 0.5}, {"pos": 3, "p_count": 0.0, "p_transitions": 0.5}]},
+            "fips": {"monobit": {"passed": 2, "blocks": 2, "first": 9999.0}, "poker": {"passed": 1, "blocks": 2, "first": 2.16}}
+        });
+        assert_eq!(
+            char_bars(&r),
+            [("0".into(), 4.0, true), ("1".into(), 3.5, false)]
+        );
+        assert_eq!(bit_bars(&r).len(), 2, "every bit when listed");
+        assert!(!bit_bars(&r)[1].2);
+        let f = fips_rows(&r["fips"]);
+        assert_eq!(f[0][1], "2/2");
+        assert_eq!(f[0][3], "1");
+        assert_eq!(f[1][3], "0");
+        assert_eq!(
+            numeric(&json!({"increasing": true, "constant_delta": 1})),
+            "increasing · constant step 1"
+        );
         assert_eq!(
             form_regex("csrf.token"),
             r#"name="csrf\.token"[^>]*value="([^"]*)""#

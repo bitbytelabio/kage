@@ -94,7 +94,7 @@ pub struct CharLevel {
     pub detail: Vec<CharPosition>,
 }
 
-/// One bit position that failed.
+/// One bit position (in `failing`, one that failed).
 #[derive(Debug, Clone, Serialize)]
 pub struct BitPosition {
     pub pos: usize,
@@ -115,6 +115,9 @@ pub struct BitLevel {
     pub exact: bool,
     /// Failing positions (at most 128).
     pub failing: Vec<BitPosition>,
+    /// Every position, when asked for ([`analyze_tokens_with`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub all: Vec<BitPosition>,
 }
 
 /// One FIPS 140-2 test over every block.
@@ -178,6 +181,12 @@ const B64_URL: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234
 /// Analyses `tokens` (empty strings are skipped).
 #[must_use]
 pub fn analyze_tokens<S: AsRef<str>>(tokens: &[S]) -> TokenReport {
+    analyze_tokens_with(tokens, false)
+}
+
+/// [`analyze_tokens`], listing every bit position in `bit_level.all` when `all_bits`.
+#[must_use]
+pub fn analyze_tokens_with<S: AsRef<str>>(tokens: &[S], all_bits: bool) -> TokenReport {
     let mut warnings = Vec::new();
     let toks: Vec<Vec<char>> = tokens
         .iter()
@@ -205,7 +214,7 @@ pub fn analyze_tokens<S: AsRef<str>>(tokens: &[S]) -> TokenReport {
     let alphabet_vec: Vec<char> = alphabet.iter().copied().collect();
 
     let char_level = char_level(&toks, &alphabet_vec);
-    let (bit_level, stream) = bit_level(&toks, encoding, &alphabet_vec);
+    let (bit_level, stream) = bit_level(&toks, encoding, &alphabet_vec, all_bits);
     let fips = (stream.len() >= FIPS_BLOCK_BITS).then(|| fips(&stream));
     let numeric = (encoding == Encoding::Decimal)
         .then(|| numeric(&toks))
@@ -475,7 +484,12 @@ fn bits_for(k: usize) -> u32 {
     }
 }
 
-fn bit_level(toks: &[Vec<char>], enc: Encoding, alphabet: &[char]) -> (BitLevel, Vec<bool>) {
+fn bit_level(
+    toks: &[Vec<char>],
+    enc: Encoding,
+    alphabet: &[char],
+    all_bits: bool,
+) -> (BitLevel, Vec<bool>) {
     let cap = FIPS_BLOCK_BITS * MAX_FIPS_BLOCKS;
     let mut stream: Vec<bool> = Vec::new();
     let mut ones: Vec<usize> = Vec::new();
@@ -513,18 +527,27 @@ fn bit_level(toks: &[Vec<char>], enc: Encoding, alphabet: &[char]) -> (BitLevel,
     let n = toks.len();
     let mut effective = 0;
     let mut failing = Vec::new();
+    let mut all = Vec::with_capacity(if all_bits { width } else { 0 });
     for pos in 0..width {
         let p_count = binomial_p(ones[pos], n);
         let p_trans = binomial_p(flips[pos], n.saturating_sub(1));
-        if p_count >= SIGNIFICANCE && p_trans >= SIGNIFICANCE {
+        let pass = p_count >= SIGNIFICANCE && p_trans >= SIGNIFICANCE;
+        if pass {
             effective += 1;
-        } else if failing.len() < MAX_LISTED {
-            failing.push(BitPosition {
+        }
+        if all_bits || (!pass && failing.len() < MAX_LISTED) {
+            let p = BitPosition {
                 pos,
                 ones: round3(ones[pos] as f64 / n.max(1) as f64),
                 p_count: round_p(p_count),
                 p_transitions: round_p(p_trans),
-            });
+            };
+            if !pass && failing.len() < MAX_LISTED {
+                failing.push(p.clone());
+            }
+            if all_bits {
+                all.push(p);
+            }
         }
     }
     (
@@ -533,6 +556,7 @@ fn bit_level(toks: &[Vec<char>], enc: Encoding, alphabet: &[char]) -> (BitLevel,
             effective_bits: effective,
             exact: enc.exact(alphabet.len()),
             failing,
+            all,
         },
         stream,
     )
@@ -828,6 +852,10 @@ mod tests {
             r.bit_level.effective_bits
         );
         assert!(r.bit_level.failing.iter().any(|p| p.pos == 0));
+        assert!(r.bit_level.all.is_empty(), "every position only when asked");
+        let full = analyze_tokens_with(&toks, true);
+        assert_eq!(full.bit_level.all.len(), full.bit_level.bits);
+        assert!(full.bit_level.all.iter().any(|p| p.pos == 0));
         assert_eq!(r.char_level.detail[0].pos, 0);
         assert!(!r.char_level.detail[0].pass);
 
