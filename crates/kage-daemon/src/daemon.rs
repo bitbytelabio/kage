@@ -97,6 +97,8 @@ pub(crate) struct Cx {
     pub rps: Option<f64>,
     /// Confidence threshold of an active scan job (persisted on OAST probes for blind hits).
     pub scan_threshold: Option<kage_scan::Confidence>,
+    /// The browser profile an active scan job traces DOM checks in (`--browser`).
+    pub browser: Option<Arc<str>>,
 }
 
 /// Everything `kaged` owns.
@@ -791,7 +793,9 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         net_lock: std::sync::Mutex::new(()),
         masks: std::sync::Mutex::new((
             u64::MAX,
-            std::time::Instant::now() - Duration::from_secs(60),
+            // Generation `u64::MAX` forces the first load; subtracting from `now` can underflow
+            // the monotonic clock shortly after boot.
+            std::time::Instant::now(),
             Arc::new(Vec::new()),
         )),
     });

@@ -683,6 +683,7 @@ impl Registry {
         let now = now_unix();
         let mut state = slot.state.write().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
         for (n, v) in headers {
             if n.eq_ignore_ascii_case("authorization") {
                 changed |= set_header(&mut state.headers, "Authorization", v);
@@ -692,44 +693,52 @@ impl Registry {
                         continue;
                     };
                     let name = name.trim();
-                    if name.is_empty() {
-                        continue;
+                    if !name.is_empty() {
+                        pairs.push((name, value.trim()));
                     }
-                    let value = value.trim();
-                    // Update an existing matching jar cookie in place (longest matching path)
-                    // instead of creating a duplicate host-only cookie that sends twice.
-                    let existing_idx = state
-                        .cookies
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| {
-                            c.name == name
-                                && domain_matches(c, &host)
-                                && path_matches(&c.path, req_path)
-                                && (!c.secure || https)
-                                && c.expires.is_none_or(|e| e > now)
-                        })
-                        .max_by_key(|(_, c)| c.path.len())
-                        .map(|(i, _)| i);
-                    if let Some(idx) = existing_idx {
-                        if state.cookies[idx].value != value {
-                            state.cookies[idx].value = value.to_owned();
-                            changed = true;
-                        }
-                    } else {
-                        changed |= put_cookie(
-                            &mut state.cookies,
-                            SessionCookie {
-                                name: name.to_owned(),
-                                value: value.to_owned(),
-                                domain: host.clone(),
-                                host_only: true,
-                                path: "/".to_owned(),
-                                secure: false,
-                                expires: None,
-                            },
-                        );
-                    }
+                }
+            }
+        }
+        // `cookie_header` order (longest path first, jar order on ties): the k-th `name=` pair
+        // of the request is the k-th sendable jar cookie of that name. Existing cookies are
+        // updated in place instead of gaining a host-only duplicate that sends twice.
+        let mut done: Vec<&str> = Vec::new();
+        for (i, &(name, first)) in pairs.iter().enumerate() {
+            if done.contains(&name) {
+                continue;
+            }
+            done.push(name);
+            let mut idxs: Vec<usize> = (0..state.cookies.len())
+                .filter(|&j| {
+                    let c = &state.cookies[j];
+                    c.name == name && sendable(c, &host, req_path, https, now)
+                })
+                .collect();
+            if idxs.is_empty() {
+                changed |= put_cookie(
+                    &mut state.cookies,
+                    SessionCookie {
+                        name: name.to_owned(),
+                        value: first.to_owned(),
+                        domain: host.clone(),
+                        host_only: true,
+                        path: "/".to_owned(),
+                        secure: false,
+                        expires: None,
+                    },
+                );
+                continue;
+            }
+            // Stable: jar order stays on equal path lengths, as in `cookie_header`.
+            idxs.sort_by_key(|&j| std::cmp::Reverse(state.cookies[j].path.len()));
+            let values = pairs[i..]
+                .iter()
+                .filter(|(n, _)| *n == name)
+                .map(|(_, v)| *v);
+            for (j, value) in idxs.into_iter().zip(values) {
+                if state.cookies[j].value != value {
+                    state.cookies[j].value = value.to_owned();
+                    changed = true;
                 }
             }
         }
@@ -1129,6 +1138,14 @@ fn path_matches(cookie_path: &str, request_path: &str) -> bool {
         && (cookie_path.ends_with('/') || request_path[cookie_path.len()..].starts_with('/'))
 }
 
+/// Whether `c` is sent on a request to `host`/`path` (RFC 6265 §5.4 retrieval).
+fn sendable(c: &SessionCookie, host: &str, path: &str, https: bool, now: i64) -> bool {
+    domain_matches(c, host)
+        && path_matches(&c.path, path)
+        && (!c.secure || https)
+        && c.expires.is_none_or(|e| e > now)
+}
+
 /// The `Cookie` header value for `url`: matching, unexpired cookies, longest path first.
 fn cookie_header(jar: &[SessionCookie], url: &Url) -> Option<String> {
     let host = url.host_str()?.to_ascii_lowercase();
@@ -1136,12 +1153,7 @@ fn cookie_header(jar: &[SessionCookie], url: &Url) -> Option<String> {
     let now = now_unix();
     let mut sent: Vec<&SessionCookie> = jar
         .iter()
-        .filter(|c| {
-            domain_matches(c, &host)
-                && path_matches(&c.path, url.path())
-                && (!c.secure || https)
-                && c.expires.is_none_or(|e| e > now)
-        })
+        .filter(|c| sendable(c, &host, url.path(), https, now))
         .collect();
     if sent.is_empty() {
         return None;
@@ -1547,6 +1559,72 @@ mod tests {
         let out = reg.apply_raw_h1("k", "https", raw).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Cookie: sid=v2\r\n"), "{text}");
+    }
+
+    #[test]
+    fn learn_request_matches_same_name_cookies_one_to_one() {
+        let reg = Registry::new();
+        let jar = |cookies: &[(&str, &str)]| {
+            reg.upsert(Persona {
+                key: "k".into(),
+                ..Persona::default()
+            });
+            let u = url("https://app.test/");
+            for (path, value) in cookies {
+                reg.learn_response("k", &u, &[&format!("sid={value}; Path={path}")]);
+            }
+        };
+        let values = || -> Vec<(String, String)> {
+            let mut v: Vec<_> = reg
+                .snapshot("k")
+                .unwrap()
+                .0
+                .cookies
+                .iter()
+                .map(|c| (c.path.clone(), c.value.clone()))
+                .collect();
+            v.sort();
+            v
+        };
+        let api = url("https://app.test/api/x");
+        jar(&[("/api", "a"), ("/", "r")]);
+        reg.learn_request(
+            "k",
+            &api,
+            &[("Cookie".into(), "sid=api_new; sid=root_new".into())],
+        );
+        assert_eq!(
+            values(),
+            [
+                ("/".to_owned(), "root_new".to_owned()),
+                ("/api".to_owned(), "api_new".to_owned())
+            ]
+        );
+        reg.learn_request(
+            "k",
+            &api,
+            &[
+                ("Cookie".into(), "sid=a2".into()),
+                ("Cookie".into(), "sid=r2".into()),
+            ],
+        );
+        assert_eq!(
+            values(),
+            [
+                ("/".to_owned(), "r2".to_owned()),
+                ("/api".to_owned(), "a2".to_owned())
+            ]
+        );
+
+        let reg2 = Registry::new();
+        reg2.upsert(Persona {
+            key: "k".into(),
+            ..Persona::default()
+        });
+        reg2.learn_request("k", &api, &[("Cookie".into(), "sid=x; sid=y".into())]);
+        let st = reg2.snapshot("k").unwrap().0;
+        assert_eq!(st.cookies.len(), 1);
+        assert_eq!(st.cookies[0].value, "x");
     }
 
     #[test]

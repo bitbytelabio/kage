@@ -202,6 +202,21 @@ fn upsert_cookie(raw: &str, name: &str, val: &str) -> Result<String, String> {
     kage_intruder::set_header(raw, "Cookie", &combined)
 }
 
+/// The [`Shape`] `scan.probe`'s arguments ask for; `body: ""` empties the body.
+fn shape_args(a: &Args<'_>) -> Result<Shape, CallError> {
+    Ok(Shape {
+        body: a.text("body"),
+        content_type: a.str("content_type"),
+        point: a.str_or("point", ""),
+        payload: a.str_or("payload", ""),
+        raw: a.bool("raw")?,
+        method: a.str("method"),
+        path: a.str("path"),
+        del_headers: a.strings("del_header"),
+        set_headers: super::http::header_list(a, "set_header"),
+    })
+}
+
 fn shape_inner(raw: &str, s: &Shape, cookie_fallback: bool) -> Result<String, String> {
     let mut out = match &s.body {
         Some(b) => with_body(raw, b, s.content_type.as_deref()),
@@ -376,33 +391,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("scan.probe", &v);
             let ex = a.req_str("ex")?;
-            let point = a.str_or("point", "");
-            let payload = a.str_or("payload", "");
-            let raw_mode = a.bool("raw")?;
-            let body = a.str("body");
-            let content_type = a.str("content_type");
-            let method = a.str("method");
-            let path = a.str("path");
-            let set_headers = super::http::header_list(&a, "set_header");
-            let del_headers = a.strings("del_header");
-            let credential_shape = (point.clone(), set_headers.clone(), del_headers.clone());
+            let mut s = shape_args(&a)?;
+            let credential_shape = (s.point.clone(), s.set_headers.clone(), s.del_headers.clone());
             let persona = a.str("persona").or_else(|| cx.persona.as_deref().map(str::to_owned));
             let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
             let cx2 = cx.clone();
             let (mut draft, raw) = tokio::task::spawn_blocking(move || base(&cx2, &ex))
                 .await
                 .map_err(|e| CallError::runtime(e.to_string()))??;
-            let mut s = Shape {
-                body,
-                content_type,
-                point,
-                payload,
-                raw: raw_mode,
-                method,
-                path,
-                del_headers,
-                set_headers,
-            };
             // Placeholders ({{oast}}, {{mail:…}}) in what the probe writes expand first: before
             // the payload is encoded into its place (or `{` `}` would be percent-encoded and
             // never recognised) and before `Content-Length` is counted. The recorded request
@@ -666,6 +662,16 @@ mod tests {
     }
 
     const POST: &str = "POST /a?x=1 HTTP/1.1\r\nHost: h\r\nCookie: a=1\r\nX-T: 1\r\nCookie: b=2\r\nContent-Type: application/xml\r\nContent-Length: 16\r\n\r\n<r><a>1</a></r>!";
+
+    #[test]
+    fn empty_body_arg_drops_the_post_body_on_get() {
+        let v = json!({"ex": "1", "method": "GET", "path": "/x", "body": "", "del_header": ["Content-Type"]});
+        let s = shape_args(&Args::new("scan.probe", &v)).expect("args");
+        assert_eq!(
+            shape(POST, &s).expect("shape"),
+            "GET /x HTTP/1.1\r\nHost: h\r\nCookie: a=1\r\nX-T: 1\r\nCookie: b=2\r\n\r\n"
+        );
+    }
 
     #[test]
     fn shape_replaces_request_line_and_headers() {

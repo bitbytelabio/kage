@@ -3757,3 +3757,147 @@ async fn reverse_listener_accepts_h2c_upgrade() {
     let _ = reverse_task.await;
     origin_task.abort();
 }
+
+/// Counts `client_disconnected` calls.
+struct DisconnectCounter {
+    n: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl Addon for DisconnectCounter {
+    fn client_disconnected(&self, _client: &ClientConn) {
+        self.n.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Adds a [`DisconnectCounter`] to `proxy`; its count and notifier.
+fn count_disconnects(proxy: &Proxy) -> (Arc<AtomicUsize>, Arc<Notify>) {
+    let n = Arc::new(AtomicUsize::new(0));
+    let notify = Arc::new(Notify::new());
+    proxy.add_addon(Arc::new(DisconnectCounter {
+        n: Arc::clone(&n),
+        notify: Arc::clone(&notify),
+    }));
+    (n, notify)
+}
+
+/// Sends one echo over `ws`, checks the client still counts as connected, drops the socket and
+/// waits for `client_disconnected`.
+async fn ws_keeps_client_connected<S>(
+    mut ws: tokio_tungstenite::WebSocketStream<S>,
+    n: &AtomicUsize,
+    notify: &Notify,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    ws.send(WsMessage::Text("hi".into())).await.expect("send");
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("reply in time")
+        .expect("a message")
+        .expect("ok message");
+    assert_eq!(reply.to_text().unwrap(), "echo:hi");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        n.load(Ordering::SeqCst),
+        0,
+        "client_disconnected must not fire while the WebSocket is open"
+    );
+    drop(ws);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while n.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        let _ = tokio::time::timeout_at(deadline, notify.notified()).await;
+    }
+    assert_eq!(
+        n.load(Ordering::SeqCst),
+        1,
+        "client_disconnected fires once the WebSocket closes"
+    );
+}
+
+#[tokio::test]
+async fn wss_inside_mitm_holds_client_disconnect_until_ws_closes() {
+    let tmp = TempDirGuard(unique_temp_dir("wss-guard"));
+    let (origin_tls, _) = make_self_signed_origin_tls("localhost", &[b"http/1.1"]);
+    let origin_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_ln.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(origin_tls);
+        while let Ok((tcp, _)) = origin_ln.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else {
+                    return;
+                };
+                while let Some(Ok(msg)) = ws.next().await {
+                    if msg.is_text() {
+                        let reply = format!("echo:{}", msg.to_text().unwrap());
+                        let _ = ws.send(WsMessage::Text(reply.into())).await;
+                    } else if msg.is_close() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ca_root_path: Some(tmp.0.clone()),
+        ssl_insecure: true,
+        ..ProxyOptions::default()
+    })
+    .unwrap();
+    let (n, notify) = count_disconnects(&proxy);
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+
+    let authority = format!("localhost:{}", origin_addr.port());
+    let (tcp, head) = connect_tunnel(proxy_addr, &authority).await;
+    assert!(head.starts_with("HTTP/1.1 200"));
+    let tls_cfg = tls_client_config_for_ca_pem(proxy.ca().root_cert_pem().as_bytes());
+    let tls = TlsConnector::from(tls_cfg)
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .expect("tls handshake");
+    let (ws, _) = tokio_tungstenite::client_async(format!("wss://{authority}/chat"), tls)
+        .await
+        .expect("wss handshake inside the MITM tunnel");
+    ws_keeps_client_connected(ws, &n, &notify).await;
+
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}
+
+#[tokio::test]
+async fn reverse_ws_upgrade_holds_client_disconnect_until_ws_closes() {
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let (n, notify) = count_disconnects(&proxy);
+    let (_proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let (ws_origin, ws_task) = spawn_ws_origin(false).await;
+    let rl = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reverse");
+    let ws_rev = rl.local_addr().expect("reverse addr");
+    let target = kage_engine::ReverseTarget::parse(&format!("http://{ws_origin}")).expect("target");
+    let p = Arc::clone(&proxy);
+    let rev_task = tokio::spawn(async move {
+        let _ = p.serve_reverse(rl, target).await;
+    });
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{ws_rev}/chat"))
+        .await
+        .expect("ws handshake through the reverse listener");
+    ws_keeps_client_connected(ws, &n, &notify).await;
+
+    rev_task.abort();
+    proxy.close();
+    let _ = proxy_task.await;
+    ws_task.abort();
+}

@@ -506,15 +506,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     Ok(e.text)
                 };
                 let body = match a.str("body") {
-                    Some(b) => mine(b)?,
-                    None => String::from_utf8_lossy(&cx2.d.traffic.read_body(&from.id, kage_proxy::BodySide::Req, false, 0, 0).map_err(crate::util::proxy_err)?.data).into_owned(),
+                    Some(b) => mine(b)?.into_bytes(),
+                    None => cx2.d.traffic.read_body(&from.id, kage_proxy::BodySide::Req, false, 0, 0).map_err(crate::util::proxy_err)?.data,
                 };
                 let mut headers: Vec<(String, String)> = parts
                     .req_head
                     .lines()
                     .skip(1)
                     .filter_map(|l| l.split_once(':'))
-                    .filter(|(k, _)| !["host", "cookie", "proxy-connection", "content-length"].contains(&k.trim().to_ascii_lowercase().as_str()))
+                    .filter(|(k, _)| !["host", "cookie", "proxy-connection", "content-length", "transfer-encoding"].contains(&k.trim().to_ascii_lowercase().as_str()))
                     .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
                     .collect();
                 for l in a.strings("set_header") {

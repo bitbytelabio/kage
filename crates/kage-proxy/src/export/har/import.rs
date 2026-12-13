@@ -1,10 +1,10 @@
 //! HAR import: decodes a HAR document and records its entries as exchanges.
 
-use crate::natural_key::template_path;
 use base64::Engine as _;
 use http::Uri;
 use http::uri::Authority;
 use kage_engine::uri_hostname;
+use kage_query::url::template_path;
 use kage_rewrite as rewrite;
 use rusqlite::params;
 use sha2::{Digest, Sha256};

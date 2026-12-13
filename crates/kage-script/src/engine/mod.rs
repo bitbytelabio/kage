@@ -130,12 +130,16 @@ fn secret_policy(
         ))));
     }
     if effect != Effect::Reads && !desc.takes_secrets {
-        return Err(rhai_err(CallError::usage(format!(
-            "{}: a Secret cannot be passed here: it would be stored or run as plaintext; use a {{{{secret:…}}}} / {{{{acct:…}}}} placeholder, or reveal() it",
-            desc.name
-        ))));
+        return Err(secret_refused(&desc.name));
     }
     Ok(effect != Effect::Sends)
+}
+
+/// The refusal of a Secret handed to `name`, which neither takes nor taints them.
+pub(super) fn secret_refused(name: &str) -> Box<EvalAltResult> {
+    rhai_err(CallError::usage(format!(
+        "{name}: a Secret cannot be passed here: it would be stored or run as plaintext; use a {{{{secret:…}}}} / {{{{acct:…}}}} placeholder, or reveal() it"
+    )))
 }
 
 /// Default operation budget of one exec.

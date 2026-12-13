@@ -245,6 +245,11 @@ fn load(file: &Path) -> Result<Loaded, RpcError> {
     })
 }
 
+/// The idempotency key of plan step `step` under the invocation's key `base` (`""`: none).
+fn step_key(base: Option<&str>, step: usize) -> String {
+    base.map(|b| format!("{b}:{step}")).unwrap_or_default()
+}
+
 pub(crate) async fn run(data: &Path, session: String, cmd: PlanCmd) -> Result<u8, RpcError> {
     let file = match cmd {
         PlanCmd::Check { file } => {
@@ -263,17 +268,23 @@ pub(crate) async fn run(data: &Path, session: String, cmd: PlanCmd) -> Result<u8
     let mut jobs = Vec::new();
     let mut report = Value::Null;
     let mut failed = false;
-    for call in plan.calls {
+    // Each step its own key (`<key>:<step>`): one key for every call would answer each step
+    // with the first step's stored result. Polls carry none.
+    let base = client::idempotency_key();
+    for (i, call) in plan.calls.into_iter().enumerate() {
+        let key = step_key(base, i);
         match call.func {
             "job.start" => {
                 let kind = call.args["kind"].as_str().unwrap_or_default().to_owned();
-                let started = c.call("job.start", call.args).await?;
+                let started = c.call_idempotent("job.start", call.args, key).await?;
                 let job = started["job"].as_str().unwrap_or_default().to_owned();
                 eprintln!("plan: {kind} {job} started");
                 let done = loop {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        let _ = c.call("job.cancel", json!({"job": job})).await;
+                        let _ = c
+                            .call_idempotent("job.cancel", json!({"job": job}), String::new())
+                            .await;
                         eprintln!("plan: deadline passed, {job} cancelled");
                         return Err(RpcError::new(
                             "cancelled",
@@ -283,7 +294,11 @@ pub(crate) async fn run(data: &Path, session: String, cmd: PlanCmd) -> Result<u8
                     }
                     let secs = left.as_secs().clamp(1, 50);
                     let v = c
-                        .call("job.wait", json!({"job": job, "timeout": secs}))
+                        .call_idempotent(
+                            "job.wait",
+                            json!({"job": job, "timeout": secs}),
+                            String::new(),
+                        )
                         .await?;
                     if v.get("pending").and_then(Value::as_bool) != Some(true) {
                         break v;
@@ -296,11 +311,11 @@ pub(crate) async fn run(data: &Path, session: String, cmd: PlanCmd) -> Result<u8
                 jobs.push(json!({"id": job, "kind": kind, "state": state, "error": done["error"]}));
             }
             "issue.report" => {
-                report = c.call(call.func, call.args).await?;
+                report = c.call_idempotent(call.func, call.args, key).await?;
                 eprintln!("plan: report written");
             }
             "issue.ls" => {
-                let v = c.call(call.func, call.args).await?;
+                let v = c.call_idempotent(call.func, call.args, key).await?;
                 let found = v["items"].as_array().is_some_and(|a| !a.is_empty());
                 if found {
                     eprintln!("plan: findings at or above {} in scope", plan.fail_on);
@@ -308,7 +323,7 @@ pub(crate) async fn run(data: &Path, session: String, cmd: PlanCmd) -> Result<u8
                 failed |= found;
             }
             func => {
-                c.call(func, call.args).await?;
+                c.call_idempotent(func, call.args, key).await?;
                 eprintln!("plan: {func} ok");
             }
         }

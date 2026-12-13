@@ -350,11 +350,12 @@ fn start_line(line: &str, base: usize, out: &mut Vec<Span>) {
         })
         .filter(|(_, w)| !w.is_empty())
         .collect();
-    let Some(&(_, head)) = words.first() else {
+    let Some(&(s0, head)) = words.first() else {
         return;
     };
+    // `s0`: leading spaces before the first word.
     if head.starts_with("HTTP/") {
-        push(out, base..base + head.len(), "comment");
+        push(out, base + s0..base + s0 + head.len(), "comment");
         if let Some(&(s, code)) = words.get(1)
             && code.bytes().all(|b| b.is_ascii_digit())
         {
@@ -363,7 +364,7 @@ fn start_line(line: &str, base: usize, out: &mut Vec<Span>) {
         return;
     }
     if head.bytes().all(|b| b.is_ascii_alphabetic()) {
-        push(out, base..base + head.len(), "keyword");
+        push(out, base + s0..base + s0 + head.len(), "keyword");
     }
     if let Some(&(s, target)) = words.get(1)
         && let Some(q) = target.find('?')
@@ -1126,6 +1127,18 @@ mod tests {
                 ("\"v\"", "string"),
             ],
         );
+    }
+
+    #[test]
+    fn start_line_keeps_leading_space_offsets() {
+        let text = "  GET / HTTP/1.1\nHost: h\n\n";
+        let spans = lex(Lang::Http, text);
+        assert_sorted(text, &spans);
+        assert!(spans.contains(&(2..5, "keyword")), "{spans:?}");
+        let text = " HTTP/1.1é 200\n\n";
+        let spans = lex(Lang::Http, text);
+        assert_sorted(text, &spans);
+        assert_has(text, &spans, &[("HTTP/1.1é", "comment"), ("200", "number")]);
     }
 
     #[test]

@@ -2,14 +2,6 @@
 // sink or a navigation. The host's `browser.trace` delivers canary messages from a foreign
 // origin to the page; skipped when the host has no browser.
 
-fn kg_trace(url, tok, post_message) {
-    try {
-        return browser.trace(url, tok, post_message);
-    } catch {
-        return ();
-    }
-}
-
 fn pm_sinks() {
     ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval", "Function", "setTimeout", "setInterval", "srcdoc", "script.src", "jQuery.html", "jQuery.globalEval"]
 }
@@ -23,8 +15,7 @@ fn check(ex) {
     let found = [];
     let tok = kg_token();
     // The page itself when it is HTML (its listeners), else the origin's root page.
-    let ct = ex.content_type;
-    let html = type_of(ct) == "string" && ct.to_lower().contains("html");
+    let html = ex.ct.to_lower().contains("html");
     let url = if html { ex.url } else { kg_origin(ex) + "/" };
     let markup = "<img src=x data-c=" + tok;
     let r = kg_trace(url, tok, true);

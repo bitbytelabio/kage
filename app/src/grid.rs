@@ -69,11 +69,17 @@ pub(super) struct Grid {
     on_more: Option<MoreFn>,
 }
 
-/// Numbers compare as numbers, everything else as text.
+/// Finite numbers compare as numbers and sort before everything else (NaN, inf, text), which
+/// compares as text. A total order: `slice::sort_by` panics on one that is not.
 pub(super) fn compare_cells(a: &str, b: &str) -> Ordering {
-    match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-        _ => a.cmp(b),
+    fn num(s: &str) -> Option<f64> {
+        s.parse::<f64>().ok().filter(|x| x.is_finite())
+    }
+    match (num(a), num(b)) {
+        (Some(x), Some(y)) => x.total_cmp(&y).then_with(|| a.cmp(b)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.cmp(b),
     }
 }
 
@@ -116,9 +122,12 @@ impl Grid {
 
     fn apply_sort(&mut self) {
         let Some((col, sort)) = self.sort else { return };
+        // Keyed rows sort before unkeyed ones: mixing the two orders must stay total.
         let compare = |a: &GridRow, b: &GridRow| match (a.key_of(col), b.key_of(col)) {
             (Some(x), Some(y)) => x.cmp(&y),
-            _ => compare_cells(
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => compare_cells(
                 a.cells.get(col).map_or("", SharedString::as_ref),
                 b.cells.get(col).map_or("", SharedString::as_ref),
             ),
@@ -260,5 +269,47 @@ mod tests {
             GridRow::new(1, ["23:00"]).sort_key(0, 100),
         ]);
         assert_eq!(g.key(0), Some(1));
+    }
+
+    #[test]
+    fn mixed_cells_sort_totally() {
+        for (a, b) in [("2", "10"), ("10", "1a"), ("2", "1a"), ("1", "1.0")] {
+            assert_eq!(compare_cells(a, b), Ordering::Less, "{a} < {b}");
+            assert_eq!(compare_cells(b, a), Ordering::Greater, "{b} > {a}");
+        }
+        for x in ["NaN", "inf", "-inf"] {
+            assert_eq!(compare_cells(x, "1"), Ordering::Greater, "{x}");
+        }
+        let cells = [
+            "2", "10", "1a", "NaN", "inf", "-1", "", "b", "1e3", "-inf", "0.5",
+        ];
+        let mut g = Grid::new(&[("A", 10.)]);
+        let rows = || -> Vec<GridRow> {
+            (0..300)
+                .map(|i| GridRow::new(i, [cells[i % cells.len()]]))
+                .collect()
+        };
+        for sort in [ColumnSort::Ascending, ColumnSort::Descending] {
+            g.set_rows(rows());
+            g.sort = Some((0, sort));
+            g.apply_sort();
+            let shown: Vec<&str> = g.rows.iter().map(|r| r.cells[0].as_ref()).collect();
+            for w in shown.windows(2) {
+                let o = compare_cells(w[0], w[1]);
+                let ok = if matches!(sort, ColumnSort::Ascending) {
+                    o != Ordering::Greater
+                } else {
+                    o != Ordering::Less
+                };
+                assert!(ok, "{w:?} out of order");
+            }
+        }
+        g.set_rows(vec![
+            GridRow::new(0, ["x"]),
+            GridRow::new(1, ["y"]).sort_key(0, 5),
+        ]);
+        g.sort = Some((0, ColumnSort::Ascending));
+        g.apply_sort();
+        assert_eq!(g.key(0), Some(1), "keyed rows first");
     }
 }

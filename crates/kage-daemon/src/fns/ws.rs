@@ -51,16 +51,30 @@ pub(super) fn http_form(url: &str) -> String {
     }
 }
 
+/// Recorded headers (verbatim, `false`) overridden by `set_header` lines (caller-written, `true`).
+fn merge_handshake(
+    recorded: Vec<(String, String)>,
+    set: Vec<(String, String)>,
+) -> Vec<(String, String, bool)> {
+    let mut out: Vec<_> = recorded.into_iter().map(|(k, v)| (k, v, false)).collect();
+    for (k, v) in set {
+        out.retain(|(n, _, _)| !n.eq_ignore_ascii_case(&k));
+        out.push((k, v, true));
+    }
+    out
+}
+
 /// A WebSocket handshake for `url` from `ws.open`/`http.ws` arguments: every request header
 /// of `from` (but the client-set ones), overridden by `set_header`; placeholders expanded in
-/// the URL and the values; the persona's credentials applied. Returns the expanded URL, the
+/// the URL and the `set_header` values (a recorded value is the target's text: never filled
+/// in); the persona's credentials applied. Returns the expanded URL, the
 /// headers and the parent exchange id (`""` without `from`).
 pub(super) async fn handshake_headers(
     cx: &Cx,
     a: &Args<'_>,
     url: &str,
 ) -> Result<(String, Vec<ReplayHeader>, String), CallError> {
-    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut recorded: Vec<(String, String)> = Vec::new();
     let mut parent = String::new();
     if a.get("from").is_some() {
         let h = ex_id(a, "from")?;
@@ -80,16 +94,13 @@ pub(super) async fn handshake_headers(
             if NOT_COPIED.contains(&k.to_ascii_lowercase().as_str()) {
                 continue;
             }
-            headers.push((k.to_owned(), v.trim().to_owned()));
+            recorded.push((k.to_owned(), v.trim().to_owned()));
         }
     }
-    for (k, v) in header_list(a, "set_header") {
-        headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&k));
-        headers.push((k, v));
-    }
+    let headers = merge_handshake(recorded, header_list(a, "set_header"));
     let probes = {
         let texts: Vec<&str> = std::iter::once(url)
-            .chain(headers.iter().map(|(_, v)| v.as_str()))
+            .chain(headers.iter().filter(|h| h.2).map(|(_, v, _)| v.as_str()))
             .collect();
         oast_probes(cx, &texts).await?
     };
@@ -104,7 +115,13 @@ pub(super) async fn handshake_headers(
             let url = ex(&raw_url)?;
             let headers = headers
                 .into_iter()
-                .map(|(k, v)| ex(&v).map(|v| (k, v)))
+                .map(|(k, v, mine)| {
+                    if mine {
+                        ex(&v).map(|v| (k, v))
+                    } else {
+                        Ok((k, v))
+                    }
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok((url, headers))
         },
@@ -377,13 +394,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let fingerprint = fingerprint_arg(&a)?;
             let timeout_ms = open_timeout(&a)?;
             let hooks = a.bool("hooks")?;
-            let (url, headers, parent) = handshake_headers(&cx, &a, &raw_url).await?;
-            crate::egress::check(&cx, &http_form(&url)).await?;
+            // Before the handshake is built: building it creates OAST probes.
             if owned_open(&cx.d, &cx.s.id) >= OWNED_MAX {
                 return Err(CallError::usage(format!(
                     "too many open WebSockets in this session ({OWNED_MAX}): close one with ws.close"
                 )));
             }
+            let (url, headers, parent) = handshake_headers(&cx, &a, &raw_url).await?;
+            crate::egress::check(&cx, &http_form(&url)).await?;
             spend_async(&cx, 1).await?;
             let res = cx
                 .d
@@ -656,6 +674,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     )));
                 }
             };
+            // A socket that is gone fails before its message creates OAST probes.
+            if !cx.d.traffic.websockets().iter().any(|w| w.exchange_id == id) {
+                return Err(not_live(kage_proxy::WsSendError::NotLive));
+            }
             let content = if binary || kind == "binary" {
                 base64::engine::general_purpose::STANDARD
                     .decode(raw.trim())
@@ -862,6 +884,22 @@ fn close_args(a: &Args<'_>) -> Result<(u16, String), CallError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_handshake_headers_stay_verbatim() {
+        let owned = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let merged = merge_handshake(
+            vec![owned("Referer", "{{secret:k}}"), owned("X-A", "old")],
+            vec![owned("x-a", "{{oast}}")],
+        );
+        assert_eq!(
+            merged,
+            [
+                ("Referer".to_owned(), "{{secret:k}}".to_owned(), false),
+                ("x-a".to_owned(), "{{oast}}".to_owned(), true),
+            ]
+        );
+    }
 
     #[test]
     fn clipped_messages_mask_a_value_cut_by_the_clip() {

@@ -204,13 +204,48 @@ pub(crate) struct OpenReq {
 }
 
 pub(crate) struct Sessions {
+    /// Lock order: `save_mu`, then `map`, then a session's `settings`.
     map: Mutex<HashMap<String, Arc<Session>>>,
     ttl: Duration,
     file: PathBuf,
+    /// Serializes `save`: each write holds a snapshot no older than the previous one's.
+    save_mu: Mutex<()>,
 }
 
 fn key_id(key: &str) -> String {
     hex::encode(&Sha256::digest(key.as_bytes())[..4])
+}
+
+/// [`Sessions::resolve`] on a held map: id or handle, then the key's own id, then the oldest
+/// session with that key.
+fn resolve_in(map: &HashMap<String, Arc<Session>>, r: &str) -> Option<Arc<Session>> {
+    let r = r.trim();
+    if r.is_empty() {
+        return None;
+    }
+    let id = Handle::id_of(r, Kind::Session)
+        .map(|h| h.id)
+        .unwrap_or_default();
+    if let Some(s) = map.get(&id) {
+        return Some(Arc::clone(s));
+    }
+    if let Some(s) = map.get(&key_id(r)).filter(|s| s.key == r) {
+        return Some(Arc::clone(s));
+    }
+    map.values()
+        .filter(|s| s.key == r)
+        .min_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)))
+        .cloned()
+}
+
+/// A random session id not in `map`.
+fn fresh_id(map: &HashMap<String, Arc<Session>>) -> String {
+    loop {
+        let id = rand_hex(4);
+        if !map.contains_key(&id) {
+            return id;
+        }
+    }
 }
 
 impl Sessions {
@@ -229,6 +264,7 @@ impl Sessions {
             map: Mutex::new(map),
             ttl,
             file,
+            save_mu: Mutex::new(()),
         }
     }
 
@@ -237,6 +273,7 @@ impl Sessions {
     }
 
     pub(crate) fn save(&self) {
+        let _one = self.save_mu.lock().unwrap_or_else(|e| e.into_inner());
         let list: Vec<Persisted> = self.lock().values().map(|s| s.persisted()).collect();
         if let Ok(raw) = serde_json::to_vec(&list) {
             let _ = kage_rpc::paths::write_atomic_0600(&self.file, &raw);
@@ -245,18 +282,7 @@ impl Sessions {
 
     /// Finds a live session by handle, id or key.
     pub(crate) fn resolve(&self, r: &str) -> Option<Arc<Session>> {
-        let r = r.trim();
-        if r.is_empty() {
-            return None;
-        }
-        let map = self.lock();
-        let id = Handle::id_of(r, Kind::Session)
-            .map(|h| h.id)
-            .unwrap_or_default();
-        if let Some(s) = map.get(&id) {
-            return Some(Arc::clone(s));
-        }
-        map.values().find(|s| s.key == r).cloned()
+        resolve_in(&self.lock(), r)
     }
 
     /// The live ancestors of `session_id`, nearest first (bounded at 256 hops).
@@ -298,14 +324,15 @@ impl Sessions {
 
     /// Opens a session; with `reuse`, returns the live session `key` names instead.
     pub(crate) fn open(&self, req: OpenReq) -> Result<(Arc<Session>, bool), String> {
+        let k = req.key.trim();
+        // One lock from the lookups to the insert: two opens of one key never both create it.
+        let mut map = self.lock();
         // `<handle>#ro` (a linked project's read-only view of a session): a read-only child of
         // that live session, never a session of its own.
-        let ro_view = req
-            .key
-            .trim()
+        let ro_view = k
             .strip_suffix("#ro")
             .filter(|base| base.starts_with("kage://") && req.ro && req.parent.trim().is_empty())
-            .and_then(|base| self.resolve(base));
+            .and_then(|base| resolve_in(&map, base));
         let is_ro_view = ro_view.is_some();
         let parent = if let Some(base) = ro_view {
             Some(base)
@@ -313,14 +340,14 @@ impl Sessions {
             None
         } else {
             Some(
-                self.resolve(&req.parent)
+                resolve_in(&map, &req.parent)
                     .ok_or_else(|| format!("parent session {} not found", req.parent))?,
             )
         };
         // A child of a read-only session is read-only.
         let ro = req.ro || parent.as_ref().is_some_and(|p| p.ro);
         if req.reuse
-            && let Some(s) = self.resolve(&req.key)
+            && let Some(s) = resolve_in(&map, k)
         {
             if ro && !s.ro {
                 return Err(format!(
@@ -342,10 +369,9 @@ impl Sessions {
         }
         // A handle names a session kage opened with its own parent, read-only flag and
         // settings: recreating it under that name would drop all three.
-        if req.key.trim_start().starts_with("kage://") && !is_ro_view {
+        if k.starts_with("kage://") && !is_ro_view {
             return Err(format!(
-                "session {} is closed or expired: open a new session",
-                req.key.trim()
+                "session {k} is closed or expired: open a new session"
             ));
         }
         let mut settings = parent
@@ -362,21 +388,23 @@ impl Sessions {
         if ro {
             settings.remove("vault.reveal");
         }
-        let mut map = self.lock();
+        // A new session never replaces a live one: a taken id gets a random one.
         let (id, key) = match &parent {
-            None if !req.key.is_empty() => {
-                let mut id = key_id(&req.key);
-                if map.get(&id).is_some_and(|s| s.key != req.key) {
-                    id = rand_hex(4);
-                }
-                (id, req.key.clone())
+            None if !k.is_empty() => {
+                let id = key_id(k);
+                let id = if map.contains_key(&id) {
+                    fresh_id(&map)
+                } else {
+                    id
+                };
+                (id, k.to_owned())
             }
             _ => {
-                let id = rand_hex(4);
-                let key = if req.key.is_empty() {
+                let id = fresh_id(&map);
+                let key = if k.is_empty() {
                     format!("kage://s/{id}")
                 } else {
-                    req.key.clone()
+                    k.to_owned()
                 };
                 (id, key)
             }
@@ -423,8 +451,12 @@ impl Sessions {
     }
 
     pub(crate) fn close(&self, r: &str) -> Option<Arc<Session>> {
-        let s = self.resolve(r)?;
-        self.lock().remove(&s.id);
+        let s = {
+            let mut map = self.lock();
+            let s = resolve_in(&map, r)?;
+            map.remove(&s.id);
+            s
+        };
         self.save();
         Some(s)
     }
@@ -469,6 +501,80 @@ mod tests {
             std::env::temp_dir().join(format!("kaged-sess-{}-{}", std::process::id(), rand_hex(3)));
         std::fs::create_dir_all(&d).unwrap();
         d.join("sessions.json")
+    }
+
+    fn keyed(key: &str, reuse: bool) -> OpenReq {
+        OpenReq {
+            key: key.into(),
+            reuse,
+            ..OpenReq::default()
+        }
+    }
+
+    #[test]
+    fn reuse_false_opens_a_second_session_for_the_same_key() {
+        let ss = Sessions::load(tmp(), Duration::from_secs(60));
+        let (a, _) = ss.open(keyed("k", true)).unwrap();
+        a.settings
+            .lock()
+            .unwrap()
+            .insert("persona".into(), "alice".into());
+        let (b, created) = ss.open(keyed("k", false)).unwrap();
+        assert!(created);
+        assert_ne!(a.id, b.id, "the live session is not replaced");
+        let a2 = ss.resolve(&a.handle()).expect("a is still live");
+        assert_eq!(
+            a2.settings
+                .lock()
+                .unwrap()
+                .get("persona")
+                .map(String::as_str),
+            Some("alice")
+        );
+        assert_eq!(ss.live().len(), 2);
+        let (again, created) = ss.open(keyed(" k ", true)).unwrap();
+        assert!(!created);
+        assert_eq!(again.id, a.id, "reuse finds the oldest session of the key");
+    }
+
+    #[test]
+    fn concurrent_reuse_opens_share_one_session() {
+        let ss = Sessions::load(tmp(), Duration::from_secs(60));
+        let results: Vec<(String, bool)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    s.spawn(|| {
+                        let (sess, created) = ss.open(keyed("omp:race", true)).unwrap();
+                        (sess.id.clone(), created)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            results.iter().all(|(id, _)| *id == results[0].0),
+            "{results:?}"
+        );
+        assert_eq!(results.iter().filter(|(_, c)| *c).count(), 1);
+        assert_eq!(ss.live().len(), 1);
+    }
+
+    #[test]
+    fn concurrent_opens_persist_every_session() {
+        let f = tmp();
+        let ss = Sessions::load(f.clone(), Duration::from_secs(60));
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let ss = &ss;
+                s.spawn(move || {
+                    for i in 0..16 {
+                        ss.open(keyed(&format!("k-{t}-{i}"), false)).unwrap();
+                    }
+                });
+            }
+        });
+        let reloaded = Sessions::load(f, Duration::from_secs(60));
+        assert_eq!(reloaded.live().len(), 128);
     }
 
     #[test]

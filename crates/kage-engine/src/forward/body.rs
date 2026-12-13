@@ -133,6 +133,58 @@ impl HyperBody for FullWithTrailers {
     }
 }
 
+/// `body` without a size hint. On HTTP/1.1 hyper then frames it by the `Content-Length`
+/// header (an Intercept edit's typed length), or chunked without one (room for trailers);
+/// an exact hint would make hyper frame it by the byte count and drop trailers.
+pub(crate) fn unsized_body(body: HttpBody) -> HttpBody {
+    Unsized(body).boxed_unsync()
+}
+
+struct Unsized(HttpBody);
+
+impl HyperBody for Unsized {
+    type Data = Bytes;
+    type Error = ProxyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, ProxyError>>> {
+        Pin::new(&mut self.0).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+}
+
+/// Lists in `Trailer` every name in `names` it does not list yet: hyper's chunked encoder
+/// writes only declared trailer fields.
+pub(super) fn declare_trailers<'a>(
+    headers: &mut HeaderMap,
+    names: impl IntoIterator<Item = &'a str>,
+) {
+    let declared: Vec<String> = headers
+        .get_all(http::header::TRAILER)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .collect();
+    let mut missing: Vec<String> = Vec::new();
+    for n in names {
+        let n = n.to_ascii_lowercase();
+        if !declared.contains(&n) && !missing.contains(&n) {
+            missing.push(n);
+        }
+    }
+    if !missing.is_empty()
+        && let Ok(v) = http::HeaderValue::from_str(&missing.join(", "))
+    {
+        headers.append(http::header::TRAILER, v);
+    }
+}
+
 pub(super) enum BufferedOrStream {
     Buffered {
         body: Vec<u8>,
@@ -302,4 +354,44 @@ pub(super) fn stream_to_http_body_with_trailers(
         _done_guard: done_guard,
     }
     .boxed_unsync()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsized_body_hides_the_length_but_keeps_trailers() {
+        let mut t = HeaderMap::new();
+        t.insert("x-checksum", http::HeaderValue::from_static("1"));
+        let sized = full_body_with_trailers(b"abc".to_vec(), Some(t.clone()));
+        assert_eq!(sized.size_hint().exact(), Some(3), "HTTP/2 still counts it");
+        let body = unsized_body(full_body_with_trailers(b"abc".to_vec(), Some(t)));
+        assert_eq!(body.size_hint().exact(), None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        let collected = rt.block_on(body.collect()).expect("body");
+        assert_eq!(
+            collected.trailers().and_then(|t| t.get("x-checksum")),
+            Some(&http::HeaderValue::from_static("1"))
+        );
+        assert_eq!(collected.to_bytes(), &b"abc"[..]);
+    }
+
+    #[test]
+    fn declare_trailers_adds_only_missing_names() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            http::header::TRAILER,
+            http::HeaderValue::from_static("X-Checksum"),
+        );
+        declare_trailers(&mut h, ["x-checksum", "grpc-status", "Grpc-Status"]);
+        let values: Vec<&str> = h
+            .get_all(http::header::TRAILER)
+            .iter()
+            .map(|v| v.to_str().expect("ascii"))
+            .collect();
+        assert_eq!(values, ["X-Checksum", "grpc-status"]);
+    }
 }

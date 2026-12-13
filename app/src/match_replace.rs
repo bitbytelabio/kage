@@ -11,7 +11,6 @@ use gpui::{
         h_flex,
         input::{Editor, EditorState, InputState},
         table::TableState,
-        tooltip::Tooltip,
         v_flex,
     },
     prelude::*,
@@ -165,17 +164,6 @@ struct RuleAction {
     value: String,
     literal: bool,
     sensitive: bool,
-}
-
-impl RuleAction {
-    /// `rewrite.ls` replaced the value with a placeholder (sensitive, or a large `respond`
-    /// body): saving it back would store the placeholder.
-    fn hidden(&self) -> bool {
-        self.sensitive
-            || (self.r#type == "respond"
-                && self.value.starts_with('<')
-                && self.value.ends_with(" bytes>"))
-    }
 }
 
 /// What the form edits: one action and the simple conditions.
@@ -1231,7 +1219,6 @@ impl Render for MatchReplaceView {
                 .map(|(i, rule)| {
                     let id = rule.id.clone();
                     let rm_id = id.clone();
-                    let sensitive = rule.actions.iter().flatten().any(RuleAction::hidden);
                     let what = rule
                         .actions
                         .iter()
@@ -1294,23 +1281,15 @@ impl Render for MatchReplaceView {
                                 .child(error),
                         )
                         .child(
-                            div()
-                                .id(("rule-edit-tip", i))
-                                .flex_none()
-                                .child(
-                                    widgets::button(("rule-edit", i), "Edit", cx)
-                                        .ghost()
-                                        .disabled(busy || sensitive)
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.edit(i, window, cx)
-                                        })),
-                                )
-                                .when(sensitive, |d| {
-                                    d.tooltip(|window, cx| {
-                                        Tooltip::new("Sensitive rule — edit it with the kage CLI")
-                                            .build(window, cx)
-                                    })
-                                }),
+                            div().id(("rule-edit-tip", i)).flex_none().child(
+                                widgets::button(("rule-edit", i), "Edit", cx)
+                                    .ghost()
+                                    // kaged keeps the values its placeholders stand for.
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.edit(i, window, cx)
+                                    })),
+                            ),
                         )
                         .child(
                             widgets::button(("rule-up", i), "↑", cx)
@@ -1540,9 +1519,6 @@ mod tests {
             json.get("headers").is_none() && json.get("resp_headers").is_none(),
             "empty header matchers are left out, not null: {json}"
         );
-        let large = rule_of(json!({"phase": "request",
-            "actions": [{"type": "respond", "value": "<2048 bytes>"}]}));
-        assert!(large.actions.iter().flatten().any(RuleAction::hidden));
         let secret = rule_of(json!({"phase": "request",
             "actions": [{"type": "set_header", "name": "A", "value": "<sensitive>", "sensitive": true}]}));
         assert_eq!(form_of(&secret), None);

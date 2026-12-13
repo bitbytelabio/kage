@@ -1746,9 +1746,13 @@ fn check_archive(archive: &Path) -> Result<()> {
     let mut zip = zip::ZipArchive::new(fs::File::open(archive)?)?;
     zip.validate_header_consistency()
         .context("zip headers disagree")?;
-    // Symlink entry (relative path) → target, as `unzip` will create them.
+    // Symlink entry (relative path, case-folded) → target, as `unzip` will create them.
     let mut links: HashMap<PathBuf, String> = HashMap::new();
     let mut names: Vec<(PathBuf, String)> = Vec::new();
+    // Every path once: a later entry of the same path (`./a` after `a`, or `A` after `a` on a
+    // case-insensitive volume) replaces what `unzip` wrote, and the check below would see
+    // only one of them.
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i)?;
         let name = f.name()?.into_owned();
@@ -1757,6 +1761,9 @@ fn check_archive(archive: &Path) -> Result<()> {
             Some(rel) if !name.starts_with(['/', '\\']) => rel,
             _ => anyhow::bail!("archive entry {name:?} leaves the folder it unpacks into"),
         };
+        if !seen.insert(fold_case(&rel)) {
+            anyhow::bail!("archive entry {name:?} repeats another entry's path");
+        }
         if f.is_symlink() {
             // `enclosed_name` splits on `\` as well, `unzip` on Unix does not: the depth it counts
             // would not be the depth the link lands at.
@@ -1769,26 +1776,32 @@ fn check_archive(archive: &Path) -> Result<()> {
                 anyhow::bail!("archive symlink {name:?} has an oversized target");
             }
             let target = String::from_utf8_lossy(&buf).into_owned();
-            links.insert(rel.clone(), target.clone());
+            links.insert(fold_case(&rel), target);
             names.push((rel, name));
         }
     }
     // Each link resolved through the archive's other links: two links that each stay inside
     // can still combine (`a/up -> ..`, `a/x -> up/..`) into one that leaves.
     for (rel, name) in &names {
-        if !link_stays_inside(&links, rel, &links[rel]) {
+        if !link_stays_inside(&links, rel, &links[&fold_case(rel)]) {
             anyhow::bail!("archive symlink {name:?} points outside the archive");
         }
     }
     Ok(())
 }
 
+/// `p` lowercased: archive paths compare as a case-insensitive volume (macOS, Windows)
+/// resolves them, so `D/up` reaches the link `d/up`.
+fn fold_case(p: &Path) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().to_lowercase())
+}
+
 /// Links followed while resolving one symlink (as the kernel's `MAXSYMLINKS`).
 const MAX_LINK_HOPS: usize = 40;
 
 /// Whether a symlink at `entry` (relative to the unpack folder) pointing at `target` resolves
-/// inside that folder, following the archive's own `links` on the way (at most
-/// [`MAX_LINK_HOPS`]).
+/// inside that folder, following the archive's own `links` (keyed by [`fold_case`]) on the
+/// way (at most [`MAX_LINK_HOPS`]).
 fn link_stays_inside(links: &HashMap<PathBuf, String>, entry: &Path, target: &str) -> bool {
     use std::collections::VecDeque;
     use std::path::Component;
@@ -1844,7 +1857,7 @@ fn link_stays_inside(links: &HashMap<PathBuf, String>, entry: &Path, target: &st
             }
             Step::Name(n) => {
                 at.push(n);
-                if let Some(t) = links.get(&at) {
+                if let Some(t) = links.get(&fold_case(&at)) {
                     hops += 1;
                     // The link is replaced by its target, relative to the link's folder.
                     at.pop();
@@ -3074,6 +3087,33 @@ mod archive_check_tests {
         ));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn link_names_compare_case_insensitively() {
+        let err = check(&build(|w| {
+            w.add_symlink("d/up", "..", opts()).unwrap();
+            w.add_symlink("l", "D/up/../..", opts()).unwrap();
+        }))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("points outside"), "{err:#}");
+        let err = check(&build(|w| {
+            file(w, "a", "x");
+            file(w, "A", "y");
+        }))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("repeats"), "{err:#}");
+    }
+
+    #[test]
+    fn refuses_a_symlink_path_given_twice() {
+        let err = check(&build(|w| {
+            w.add_symlink("a", "../../outside", opts()).unwrap();
+            file(w, "a/pwn", "x");
+            w.add_symlink("./a", "safe", opts()).unwrap();
+        }))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("repeats"), "{err:#}");
     }
 
     #[test]

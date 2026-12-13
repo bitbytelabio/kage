@@ -305,6 +305,46 @@ fn boxes(d: &Daemon) -> Result<Vec<Value>, CallError> {
     rows.collect::<rusqlite::Result<_>>().map_err(db_err)
 }
 
+/// Refuses a mailbox id with no `mail_boxes` row (`all`, the fumi catch-all, always exists).
+fn box_exists(d: &Daemon, id: &str) -> Result<(), CallError> {
+    if id == "all" {
+        return Ok(());
+    }
+    d.state
+        .conn()
+        .query_row("SELECT 1 FROM mail_boxes WHERE id=?", params![id], |_| {
+            Ok(())
+        })
+        .optional()
+        .map_err(db_err)?
+        .ok_or_else(|| CallError::not_found(format!("no mailbox {id}")))
+}
+
+/// Rows `messages` returns per page.
+const PAGE: usize = 500;
+
+/// Pages `id > after` [`PAGE`] at a time until a row `hit` accepts or the end; returns it and
+/// the last id scanned (the next scan starts there).
+fn scan_pages(
+    mut page: impl FnMut(i64) -> Result<Vec<Value>, CallError>,
+    mut after: i64,
+    hit: impl Fn(&Value) -> bool,
+) -> Result<(Option<Value>, i64), CallError> {
+    loop {
+        let rows = page(after)?;
+        if let Some(m) = rows.iter().find(|m| hit(m)) {
+            return Ok((Some(m.clone()), after));
+        }
+        let Some(last) = rows.last().and_then(|m| m["id"].as_i64()) else {
+            return Ok((None, after));
+        };
+        after = last;
+        if rows.len() < PAGE {
+            return Ok((None, after));
+        }
+    }
+}
+
 fn messages(d: &Daemon, box_id: &str, after: i64, limit: usize) -> Result<Vec<Value>, CallError> {
     let c = d.state.conn();
     let mut stmt = c
@@ -406,7 +446,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if a.bool("all")? {
                 if !cached && !cx.s.ro {
                     super::http::spend_async(&cx, 1).await?;
-                    let _ = fetch_fumi(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await;
+                    fetch_fumi(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await?;
                 }
                 return Ok(json!({"items": messages(&cx.d, "all", a.i64_or("after", 0)?, limit)?}));
             }
@@ -414,9 +454,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 None => Ok(json!({"items": boxes(&cx.d)?})),
                 Some(b) => {
                     let (id, _) = box_of(&b)?;
+                    box_exists(&cx.d, &id)?;
                     if !cached && !cx.s.ro {
                         super::http::spend_async(&cx, 1).await?;
-                        let _ = poll_box(&cx, &id).await;
+                        poll_box(&cx, &id).await?;
                     }
                     Ok(json!({"items": messages(&cx.d, &id, a.i64_or("after", 0)?, limit)?}))
                 }
@@ -485,18 +526,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             } else {
                 Instant::now() + Duration::from_secs(u64::try_from(a.i64_or("timeout", 50)?.clamp(0, 55)).unwrap_or(50))
             };
+            box_exists(&cx.d, &id)?;
             // One wait call (however many polls) is one request of the session's budget.
             if !cached && !cx.s.ro {
                 super::http::spend_async(&cx, 1).await?;
             }
+            // Where the scan resumes: rows up to it did not match, however many there were.
+            let mut scan = after;
             loop {
                 if !cached && !cx.s.ro {
-                    let _ = poll_box(&cx, &id).await;
+                    poll_box(&cx, &id).await?;
                 }
-                let found = messages(&cx.d, &id, after, 500)?.into_iter().find(|m| {
-                    from_re.as_ref().is_none_or(|r| r.is_match(m["from"].as_str().unwrap_or_default()))
-                        && subj_re.as_ref().is_none_or(|r| r.is_match(m["subject"].as_str().unwrap_or_default()))
-                });
+                let (found, next) = scan_pages(
+                    |a| messages(&cx.d, &id, a, PAGE),
+                    scan,
+                    |m| {
+                        from_re.as_ref().is_none_or(|r| r.is_match(m["from"].as_str().unwrap_or_default()))
+                            && subj_re.as_ref().is_none_or(|r| r.is_match(m["subject"].as_str().unwrap_or_default()))
+                    },
+                )?;
+                scan = next;
                 if let Some(m) = found {
                     if !cached && !cx.s.ro {
                         cx.d.state.kv_set(&seen_key, &m["id"].as_i64().unwrap_or(0).to_string())?;
@@ -706,5 +755,18 @@ mod tests {
         let (stored, last, err) = store_batch(msgs(&[7, 5, 6]), |_| Ok(()));
         assert_eq!((stored, last), (3, Some(7)));
         assert!(err.is_none());
+    }
+
+    #[test]
+    fn wait_scans_past_500_unmatched() {
+        let page = |a: i64| -> Result<Vec<Value>, CallError> {
+            Ok((a + 1..=(a + 500).min(600))
+                .map(|id| json!({"id": id, "subject": if id == 600 { "code" } else { "" }}))
+                .collect())
+        };
+        let (m, _) = scan_pages(page, 0, |m| m["subject"] == "code").expect("scan");
+        assert_eq!(m.expect("found")["id"], 600);
+        let (m, last) = scan_pages(page, 0, |_| false).expect("scan");
+        assert_eq!((m, last), (None, 600));
     }
 }

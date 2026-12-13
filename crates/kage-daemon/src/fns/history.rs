@@ -2,7 +2,6 @@
 //! (highlight colour, note) and deleting it.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kage_api::grpc::schema::DescriptorPool;
@@ -1561,7 +1560,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.request", Effect::Reads)
-            .doc("An exchange's request as an editable Request {method, url, headers, body, parent} (Host is taken from the URL when sent). Credential headers as recorded in scripts, redacted when called directly (CLI/MCP); a field holding a vault value is sent as recorded and reads back masked.")
+            .doc("An exchange's request as an editable Request {method, url, headers, body, body_base64?, parent} (Host is taken from the URL when sent; Content-Length and Transfer-Encoding are left out: the sender frames the body; a body that is not UTF-8 text is base64 with body_base64: true). Credential headers as recorded in scripts, redacted when called directly (CLI/MCP); a field holding a vault value is sent as recorded and reads back masked.")
             .arg("id", "string", "exchange id or handle")
             .returns("Request"),
         |cx: Cx, v| {
@@ -1575,22 +1574,29 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let raw_script = cx.exec && !cx.s.reveal_never();
                 let headers: Vec<Value> = headers_of(&message_head(parts.req_head.clone(), raw_script))
                     .into_iter()
-                    .filter(|h| !h[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case("host")))
+                    .filter(|h| h[0].as_str().is_some_and(super::http::replayed_header))
                     .map(|h| {
                         let v = h[1].as_str().unwrap_or_default().to_owned();
                         json!([h[0], script_text(&cx, v)])
                     })
                     .collect();
                 let body = cx.d.traffic.read_body(&h.id, BodySide::Req, false, 0, 0).map_err(proxy_err)?;
-                let body_text = script_text(&cx, String::from_utf8_lossy(&body.data).into_owned());
-                Ok(json!({
+                let mut out = json!({
                     "method": parts.meta.method,
                     "url": script_text(&cx, parts.meta.url.clone()),
                     "headers": headers,
-                    "body": body_text,
                     "parent": h.id,
                     "recorded": true,
-                }))
+                });
+                match String::from_utf8(body.data) {
+                    Ok(text) => out["body"] = script_text(&cx, text),
+                    Err(e) => {
+                        use base64::Engine as _;
+                        out["body"] = json!(base64::engine::general_purpose::STANDARD.encode(e.as_bytes()));
+                        out["body_base64"] = json!(true);
+                    }
+                }
+                Ok(out)
             })
         },
     );
@@ -1854,37 +1860,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.map", &v);
+                let view = scope_of(&cx, &a)?;
+                // Filtered by the per-exchange scope index: a rule's scheme, port and path
+                // apply to each recorded request as the history list applies them.
                 let map = cx
                     .d
                     .traffic
                     .sitemap(&SiteMapQuery {
                         host: a.str_or("host", ""),
+                        scope: view,
                         ..SiteMapQuery::default()
                     })
                     .map_err(proxy_err)?;
-                let view = scope_of(&cx, &a)?;
-                let rules = Arc::new(cx.d.scope.rules());
-                let active = rules.has_includes() && view != ScopeFilter::All;
                 let prefix = a.str_or("prefix", "");
-                let mut hidden_hosts: Vec<String> = Vec::new();
                 let mut nodes = Vec::new();
                 for n in map.nodes {
-                    if active {
-                        let inside = match rules.host_verdict(&n.host) {
-                            kage_scope::HostVerdict::In => true,
-                            kage_scope::HostVerdict::Out => false,
-                            kage_scope::HostVerdict::Mixed => n.kind == "host"
-                                || rules.url_in(&format!("https://{}{}", n.host, n.path))
-                                || rules.url_in(&format!("http://{}{}", n.host, n.path)),
-                        };
-                        let keep = if view == ScopeFilter::In { inside } else { !inside };
-                        if !keep {
-                            if n.kind == "host" && hidden_hosts.len() < 50 {
-                                hidden_hosts.push(n.host.clone());
-                            }
-                            continue;
-                        }
-                    }
                     if !prefix.is_empty() && n.kind != "host" && !n.path.starts_with(&prefix) {
                         continue;
                     }
@@ -1900,7 +1890,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     }
                     nodes.push(o);
                 }
-                Ok(json!({"nodes": nodes, "meta": {"truncated": map.truncated, "hidden": hidden_hosts.len(), "hidden_hosts": hidden_hosts.into_iter().take(5).collect::<Vec<_>>(), "scope": if rules.has_includes() { view.as_str() } else { "unset" }}}))
+                let scope = if cx.d.scope.rules().has_includes() { view.as_str() } else { "unset" };
+                Ok(json!({"nodes": nodes, "meta": {"truncated": map.truncated, "hidden": map.hidden_hosts.len(), "hidden_hosts": map.hidden_hosts.iter().take(5).collect::<Vec<_>>(), "scope": scope}}))
             })
         },
     );
@@ -2044,6 +2035,8 @@ fn view_window(mut text: Vec<u8>, range: Option<(u64, u64)>) -> (u64, Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use kage_proxy::{RawExchange, TrafficOptions};
 

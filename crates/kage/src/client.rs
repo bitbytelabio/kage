@@ -338,6 +338,14 @@ pub(crate) fn set_idempotency_key(k: String) {
     let _ = IDEMPOTENCY_KEY.set(k);
 }
 
+/// The invocation's `--idempotency-key` / `KAGE_IDEMPOTENCY_KEY`, if set.
+pub(crate) fn idempotency_key() -> Option<&'static str> {
+    IDEMPOTENCY_KEY
+        .get()
+        .map(String::as_str)
+        .filter(|k| !k.is_empty())
+}
+
 impl Conn {
     /// The local daemon's files, or the usage error of `what` over `--remote`.
     pub(crate) fn local_paths(&self, what: &str) -> Result<&DaemonPaths, RpcError> {

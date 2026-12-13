@@ -4,11 +4,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::natural_key::template_path;
 use base64::Engine as _;
 use http::Uri;
 use http::uri::Authority;
 use kage_engine::{Flow, Headers, SseData, WebSocketData, uri_host_port, uri_hostname};
+use kage_query::url::template_path;
 use kage_rewrite::{self as rewrite, TraceLine};
 use rusqlite::{ToSql, params};
 use serde::{Deserialize, Serialize};

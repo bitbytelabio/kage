@@ -3,8 +3,8 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::natural_key::template_path;
 use kage_engine::{Flow, uri_hostname};
+use kage_query::url::template_path;
 use kage_rewrite::{self as rewrite, TraceLine};
 use rusqlite::params;
 use sha2::{Digest, Sha256};

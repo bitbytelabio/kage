@@ -403,7 +403,9 @@ async fn forward_udp(
         ([0u16; 8], 0).into()
     };
     let sock = UdpSocket::bind(bind).await.ok()?;
-    bind_upstream(&sock).ok()?;
+    if crate::net_rules::binds_to_tun_if(upstream) {
+        bind_upstream(&sock).ok()?;
+    }
     sock.connect(upstream).await.ok()?;
     sock.send(query).await.ok()?;
     let mut buf = vec![0u8; MAX_MESSAGE];
@@ -604,6 +606,22 @@ mod tests {
         );
         assert_eq!((a, b), (None, None));
         assert!(start.elapsed() < Duration::from_secs(6));
+    }
+
+    #[tokio::test]
+    async fn forward_udp_skips_interface_bind_for_loopback() {
+        let (q, r) = messages();
+        let up = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let up_addr = up.local_addr().expect("addr");
+        let reply = r.clone();
+        tokio::spawn(async move {
+            let mut b = [0u8; 512];
+            while let Ok((_, from)) = up.recv_from(&mut b).await {
+                let _ = up.send_to(&reply, from).await;
+            }
+        });
+        let got = forward_udp(&|_| Err(std::io::Error::other("bound")), &q, up_addr).await;
+        assert_eq!(got, Some(r));
     }
 
     #[tokio::test]

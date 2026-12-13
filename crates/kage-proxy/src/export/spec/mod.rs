@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::error::{Result, SpecError};
 use crate::export::har::ParsedHarExchange;
-use crate::natural_key::template_path;
 use crate::store::{Traffic, sha256_hex, unix_now, valid_header_name};
+use kage_query::url::template_path;
 
 /// Operations imported per document when [`SpecImportOptions::max_operations`] is 0.
 pub const DEFAULT_SPEC_MAX_OPERATIONS: usize = 2000;

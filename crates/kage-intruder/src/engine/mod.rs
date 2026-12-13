@@ -111,18 +111,30 @@ fn option(key: &str, value: &Dynamic, kind: &str) -> Result<Opt, String> {
     }
 }
 
+/// Largest `timeout` option, in seconds (an Intruder run's own ceiling): deadlines are
+/// `now + timeout`.
+const MAX_TIMEOUT_SECS: i64 = 86_400;
+/// Largest `read_size` option: every connection allocates one read buffer this size.
+const MAX_READ_SIZE: i64 = 1 << 20;
+
 impl EngineConfig {
     /// `max_concurrent_connections` caps `concurrent_connections` (`0` = no cap).
     pub(crate) fn from_map(
         opts: &Map,
         max_concurrent_connections: usize,
     ) -> Result<EngineConfig, String> {
-        let int = |key: &str, default: i64, min: i64| -> Result<i64, String> {
+        let int = |key: &str, default: i64, min: i64, max: i64| -> Result<i64, String> {
             match opts.get(key) {
                 None => Ok(default),
                 Some(v) => match option(key, v, "int")? {
-                    Opt::Int(i) if i >= min => Ok(i),
-                    _ => Err(format!("request_engine: option '{key}' must be >= {min}")),
+                    Opt::Int(i) if i < min => {
+                        Err(format!("request_engine: option '{key}' must be >= {min}"))
+                    }
+                    Opt::Int(i) if i > max => {
+                        Err(format!("request_engine: option '{key}' must be <= {max}"))
+                    }
+                    Opt::Int(i) => Ok(i),
+                    _ => unreachable!("option() returns the requested kind"),
                 },
             }
         };
@@ -191,7 +203,7 @@ impl EngineConfig {
                 _ => unreachable!("option() returns the requested kind"),
             },
         };
-        let requests_per_connection = int("requests_per_connection", 100, 1)? as usize;
+        let requests_per_connection = int("requests_per_connection", 100, 1, i64::MAX)? as usize;
         let read_freq = match opts.get("pipeline") {
             None => 1,
             Some(v) => match (v.as_bool(), v.as_int()) {
@@ -213,7 +225,8 @@ impl EngineConfig {
         // Rejected, never clamped: the threaded gate check in `queue` compares against it.
         let cap = max_concurrent_connections;
         let default_conns = if cap == 0 { 50 } else { cap.min(50) as i64 };
-        let concurrent_connections = int("concurrent_connections", default_conns, 1)? as usize;
+        let concurrent_connections =
+            int("concurrent_connections", default_conns, 1, i64::MAX)? as usize;
         if cap > 0 && concurrent_connections > cap {
             return Err(format!(
                 "request_engine: option 'concurrent_connections' must be <= {cap}"
@@ -225,16 +238,17 @@ impl EngineConfig {
             concurrent_connections,
             requests_per_connection,
             read_freq,
-            max_queue_size: int("max_queue_size", 100, 0)? as usize,
-            timeout: Duration::from_secs(int("timeout", 10, 1)? as u64),
-            max_retries: u32::try_from(int("max_retries_per_request", 3, 0)?).unwrap_or(u32::MAX),
-            idle_timeout: Duration::from_secs(int("idle_timeout", 0, 0)? as u64),
+            max_queue_size: int("max_queue_size", 100, 0, i64::MAX)? as usize,
+            timeout: Duration::from_secs(int("timeout", 10, 1, MAX_TIMEOUT_SECS)? as u64),
+            max_retries: u32::try_from(int("max_retries_per_request", 3, 0, i64::MAX)?)
+                .unwrap_or(u32::MAX),
+            idle_timeout: Duration::from_secs(int("idle_timeout", 0, 0, i64::MAX)? as u64),
             callback: match func("callback")? {
                 Some(f) => f,
                 None => FnPtr::new("handle_response").map_err(|e| e.to_string())?,
             },
             read_callback,
-            read_size: int("read_size", 1024, 1)? as usize,
+            read_size: int("read_size", 1024, 1, MAX_READ_SIZE)? as usize,
             resume_ssl: boolean("resume_ssl", true)?,
             auto_start: boolean("auto_start", true)?,
             explode_on_early_read: boolean("explode_on_early_read", false)?,

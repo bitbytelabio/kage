@@ -50,7 +50,7 @@ pub use fingerprint::profiles::{BrowserProfileInfo, browser_profiles, profile_fi
 #[cfg(feature = "browser-fingerprint")]
 pub use fingerprint::public::{
     ClientFingerprint, QuicFingerprint, connect_fingerprinted_tls, connect_fingerprinted_tls_h1,
-    fingerprinted_h2_send, fingerprinted_h3_send, h3_fingerprint,
+    connect_fingerprinted_tls_h2, fingerprinted_h2_send, fingerprinted_h3_send, h3_fingerprint,
 };
 pub use flow::{
     Flow, FlowDone, FlowRequest, FlowResponse, Headers, RawRequestInfo, SseData, SseEvent,

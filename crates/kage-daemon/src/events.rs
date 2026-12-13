@@ -29,6 +29,9 @@ pub(crate) struct BusEvent {
 pub(crate) struct EventBus {
     traffic: Arc<Traffic>,
     tx: broadcast::Sender<BusEvent>,
+    /// Held from persisting an event to broadcasting it: watchers get events in `seq` order,
+    /// and a subscription sees exactly the events persisted after its head.
+    order: std::sync::Mutex<()>,
 }
 
 /// Kinds a `scope=in` watcher still sees when they concern out-of-scope traffic.
@@ -74,11 +77,25 @@ impl BusEvent {
 impl EventBus {
     pub(crate) fn new(traffic: Arc<Traffic>) -> Self {
         let (tx, _) = broadcast::channel(BUS_CAPACITY);
-        Self { traffic, tx }
+        Self {
+            traffic,
+            tx,
+            order: std::sync::Mutex::new(()),
+        }
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<BusEvent> {
         self.tx.subscribe()
+    }
+
+    /// Subscribes and returns the newest persisted seq at that instant: every later persisted
+    /// event reaches the receiver, no earlier one does.
+    pub(crate) fn subscribe_from_head(&self) -> (broadcast::Receiver<BusEvent>, i64) {
+        let _order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            self.tx.subscribe(),
+            self.traffic.last_event_seq().unwrap_or(0),
+        )
     }
 
     /// Persists and broadcasts `KAGE-EVENT <kind> <text>`; `data` is the JSON payload (its
@@ -94,6 +111,7 @@ impl EventBus {
         }
         let body = data.to_string();
         let base = format!("KAGE-EVENT {kind} {text}");
+        let _order = self.order.lock().unwrap_or_else(|e| e.into_inner());
         let seq = match self.traffic.append_event(kind, session, &base, &body) {
             Ok(seq) => seq,
             Err(err) => {
@@ -151,6 +169,49 @@ mod tests {
             ts: 0,
             scope_out: false,
         }
+    }
+
+    fn bus(name: &str) -> (EventBus, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kaged-bus-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let traffic =
+            Traffic::open(&dir, kage_proxy::TrafficOptions::new("127.0.0.1:0")).expect("traffic");
+        (EventBus::new(traffic), dir)
+    }
+
+    #[test]
+    fn emit_broadcasts_in_seq_order() {
+        let (b, dir) = bus("order");
+        let mut rx = b.subscribe();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let b = &b;
+                s.spawn(move || {
+                    for i in 0..50 {
+                        b.emit("job", "", &format!("{t}-{i}"), json!({}));
+                    }
+                });
+            }
+        });
+        let mut seqs = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            seqs.push(e.seq);
+        }
+        assert_eq!(seqs.len(), 400);
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn subscribe_from_head_starts_at_the_newest_event() {
+        let (b, dir) = bus("head");
+        let first = b.emit("job", "", "a", json!({}));
+        let (mut rx, head) = b.subscribe_from_head();
+        assert_eq!(head, first);
+        assert!(rx.try_recv().is_err(), "nothing before the head arrives");
+        let next = b.emit("job", "", "b", json!({}));
+        assert_eq!(rx.try_recv().expect("the next event").seq, next);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

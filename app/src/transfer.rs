@@ -525,6 +525,21 @@ mod tests {
     }
 
     #[test]
+    fn staging_a_file_already_in_imports_keeps_it() {
+        let root = std::env::temp_dir().join(format!("kage-stage-in-{}", std::process::id()));
+        let data = root.join("data");
+        fs::create_dir_all(data.join("imports")).expect("imports dir");
+        let pack = data.join("imports").join("p.kpack");
+        fs::write(&pack, b"PACK-BYTES").expect("pack");
+        let (path, copied) = stage(&data, &pack).expect("stage");
+        assert!(!copied, "read in place");
+        assert_eq!(path, fs::canonicalize(&pack).expect("canonical"));
+        assert_eq!(fs::read(&pack).expect("pack"), b"PACK-BYTES");
+        assert_eq!(fs::read_dir(data.join("imports")).expect("dir").count(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn csv_quotes_only_what_needs_it() {
         assert_eq!(
             csv_line(&["a", "b,c", "d\"e", "x\ny"]),

@@ -288,6 +288,7 @@ impl LoggerView {
                         filter::combine(&origin_clause(&self.tools), &needle),
                         TextOpts::default(),
                         false,
+                        0,
                     )
                 });
                 self.pane.update(cx, |p, cx| {

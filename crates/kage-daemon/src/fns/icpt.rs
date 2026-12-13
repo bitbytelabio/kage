@@ -316,6 +316,58 @@ fn annotate_error(e: kage_proxy::AnnotateError, id: u64) -> CallError {
     }
 }
 
+/// The `headers` edit of `icpt.fwd`: `[name, value]` pairs or `"Name: value"` lines (one string
+/// is one line); `[]` forwards none. A malformed element is refused: dropping it would replace
+/// every header.
+fn fwd_headers(v: Option<&Value>) -> Result<Option<Vec<(String, String)>>, CallError> {
+    let one = |h: &Value| {
+        super::http::header_pair(h).ok_or_else(|| {
+            CallError::usage(format!(
+                "headers: {h} is not [name, value] or \"Name: value\""
+            ))
+        })
+    };
+    match v {
+        None => Ok(None),
+        Some(Value::Array(hs)) => hs.iter().map(one).collect::<Result<_, _>>().map(Some),
+        Some(line @ Value::String(_)) => one(line).map(|h| Some(vec![h])),
+        Some(other) => Err(CallError::usage(format!(
+            "headers must be an array, got {other}"
+        ))),
+    }
+}
+
+/// The placeholders an `icpt.fwd` edit may fill in: those in `edited` that no `held` text
+/// (the held message as its sender wrote it) holds already.
+fn edit_placeholders(held: &[&str], edited: &[&str]) -> Vec<String> {
+    let theirs: BTreeSet<&str> = held
+        .iter()
+        .flat_map(|t| kage_vault::template::placeholders(t))
+        .collect();
+    let mut mine: Vec<String> = Vec::new();
+    for p in edited
+        .iter()
+        .flat_map(|t| kage_vault::template::placeholders(t))
+    {
+        if !theirs.contains(p) && !mine.iter().any(|m| m == p) {
+            mine.push(p.to_owned());
+        }
+    }
+    mine
+}
+
+/// The `status` edit of `icpt.fwd`: any three-digit code (odd codes are deliberate edits).
+fn fwd_status(a: &Args<'_>) -> Result<Option<u16>, CallError> {
+    a.i64("status")?
+        .map(|s| {
+            u16::try_from(s)
+                .ok()
+                .filter(|c| (100..=999).contains(c))
+                .ok_or_else(|| CallError::usage(format!("status must be 100 to 999, got {s}")))
+        })
+        .transpose()
+}
+
 fn find(cx: &Cx, a: &Args<'_>) -> Result<std::sync::Arc<InterceptItem>, CallError> {
     let raw = a.req_str("id")?;
     let id: u64 = Handle::id_of(&raw, Kind::Intercept)
@@ -648,7 +700,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("Forwards a held item, optionally edited: method, url (requests), status (responses), headers (replaces all, [[name, value]]), body. A WebSocket message takes body (body_base64 for binary) only. Placeholders expand.")
             .arg("id", "string", "item id or handle")
             .returns("map")
-            .opts(&[("method", "string", ""), ("url", "string", ""), ("status", "int", ""), ("headers", "array", "[[name, value]] (replaces all)"), ("body", "string", ""), ("body_base64", "bool", "body is base64"), ("intercept_response", "bool", "a held request: also hold its response for this session, even when responses are not held"), ("keep_length", "bool", "keep the Content-Length you typed (else kaged sets it to the body)"), ("reencode", "bool", "compress an edited body with its original Content-Encoding (else it goes out decoded)")]),
+            .opts(&[("method", "string", ""), ("url", "string", ""), ("status", "int", ""), ("headers", "array", "[[name, value]] or \"Name: value\" lines (replaces all; [] sends none)"), ("body", "string", ""), ("body_base64", "bool", "body is base64"), ("intercept_response", "bool", "a held request: also hold its response for this session, even when responses are not held"), ("keep_length", "bool", "keep the Content-Length you typed (else kaged sets it to the body)"), ("reencode", "bool", "compress an edited body with its original Content-Encoding (else it goes out decoded)")]),
         |cx: Cx, v| async move {
             let a = Args::new("icpt.fwd", &v);
             let i = find(&cx, &a)?;
@@ -679,32 +731,38 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 return Err(CallError::usage("keep_length and reencode apply to HTTP messages"));
             }
             let edited = ["method", "url", "status", "headers", "body"].iter().any(|k| a.get(k).is_some());
+            let mut made = Vec::new();
             let edit = if edited {
                 let method = a.str("method");
-                let status = a.i64("status")?.map(|s| u16::try_from(s).unwrap_or(0));
+                let status = fwd_status(&a)?;
                 let body_base64 = a.bool("body_base64")?;
-                let raw_headers: Option<Vec<(String, String)>> = match a.get("headers") {
-                    Some(Value::Array(hs)) => Some(
-                        hs.iter()
-                            .filter_map(|h| {
-                                h.as_array().filter(|kv| kv.len() == 2).map(|kv| {
-                                    (
-                                        kv[0].as_str().unwrap_or_default().to_owned(),
-                                        kv[1].as_str().unwrap_or_default().to_owned(),
-                                    )
-                                })
-                            })
-                            .collect(),
-                    ),
-                    _ => None,
-                };
-                let raw_body = a.str("body");
+                let raw_headers = fwd_headers(a.get("headers"))?;
+                let raw_body = a.text("body");
                 if body_base64 && let Some(b) = &raw_body {
                     base64::engine::general_purpose::STANDARD
                         .decode(b.trim())
                         .map_err(|_| CallError::usage("body is not valid base64"))?;
                 }
                 let raw_url = a.str("url");
+                let mut texts: Vec<&str> = raw_url.iter().map(String::as_str).collect();
+                if !body_base64 {
+                    texts.extend(raw_body.as_deref());
+                }
+                if let Some(hs) = &raw_headers {
+                    texts.extend(hs.iter().map(|(_, v)| v.as_str()));
+                }
+                // A client sends the whole message back with its edit: what the held message
+                // already says is its sender's text, never filled in (a target's
+                // `{{secret:…}}` must not get the vault value, nor its `{{oast}}` probes).
+                let mut held: Vec<&str> = vec![&i.url];
+                if !i.body_base64 {
+                    held.push(&i.body);
+                }
+                held.extend(i.headers.iter().map(|(_, v)| v.as_str()));
+                let mine = edit_placeholders(&held, &texts);
+                let mine_refs: Vec<&str> = mine.iter().map(String::as_str).collect();
+                let probes = super::expand::oast_probes(&cx, &mine_refs).await?;
+                made = probes.made.clone();
                 // Offload sync vault/SQLite placeholder expansion off Tokio workers.
                 let cx2 = cx.clone();
                 type ExpandedEdit = (
@@ -714,9 +772,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 );
                 let (headers, body, url) = tokio::task::spawn_blocking(
                     move || -> Result<ExpandedEdit, CallError> {
-                        let probes = super::expand::Probes::default();
                         let ex = |t: &str| -> Result<String, CallError> {
-                            let e = super::expand::expand_text(&cx2, t, &probes)?;
+                            let e = super::expand::expand_kinds(
+                                &cx2,
+                                t,
+                                &probes,
+                                super::expand::Kinds::Only(&mine),
+                            )?;
                             cx2.s.remember_secrets(&e.secrets);
                             Ok(e.text)
                         };
@@ -786,7 +848,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 None => ic.forward(i.id, edit),
             }
             .map_err(|e| CallError::usage(e.to_string()))?;
-            Ok(json!({"forwarded": i.id, "edited": edited, "intercept_response": intercept_response}))
+            let mut out = json!({"forwarded": i.id, "edited": edited, "intercept_response": intercept_response});
+            if !made.is_empty() {
+                out["oast"] = super::expand::Probes { made }.handles();
+            }
+            Ok(out)
         },
     );
     r.register(
@@ -989,6 +1055,63 @@ mod tests {
         assert_eq!(j["response_rules"]["scope"], "in");
         assert_eq!(j["ws_rules"], Value::Null);
         assert_eq!(j["sources"], json!(["agent"]));
+    }
+
+    #[test]
+    fn fwd_headers_take_pairs_and_lines_and_refuse_the_rest() {
+        let pairs = |v: Value| fwd_headers(Some(&v));
+        let owned = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        assert_eq!(
+            pairs(json!([["Host", "a.test"], "X-Test: 1", ["X-N", 1]])).expect("valid"),
+            Some(vec![
+                owned("Host", "a.test"),
+                owned("X-Test", "1"),
+                owned("X-N", "1")
+            ])
+        );
+        assert_eq!(
+            pairs(json!("X-A: b, c")).expect("one line"),
+            Some(vec![owned("X-A", "b, c")])
+        );
+        assert_eq!(pairs(json!([])).expect("none"), Some(vec![]));
+        assert_eq!(fwd_headers(None).expect("absent"), None);
+        assert_eq!(
+            pairs(json!(["no colon"])).expect_err("no colon").code,
+            "usage"
+        );
+        assert_eq!(
+            pairs(json!([["A"]])).expect_err("one element").code,
+            "usage"
+        );
+    }
+
+    #[test]
+    fn fwd_fills_only_placeholders_the_edit_added() {
+        let held = ["https://t/", "{\"k\":\"{{secret:api_key}}\"} {{oast}}", "a"];
+        let edited = [
+            "https://t/",
+            "{\"k\":\"{{secret:api_key}}\"} {{oast}}",
+            "{{oast:mine}}",
+            "{{acct:alice.password}}",
+        ];
+        assert_eq!(
+            edit_placeholders(&held, &edited),
+            ["{{oast:mine}}", "{{acct:alice.password}}"]
+        );
+    }
+
+    #[test]
+    fn fwd_status_refuses_out_of_range_codes() {
+        let status = |v: Value| fwd_status(&Args::new("icpt.fwd", &v));
+        assert_eq!(status(json!({"status": 404})).expect("valid"), Some(404));
+        assert_eq!(status(json!({"status": "999"})).expect("valid"), Some(999));
+        assert_eq!(status(json!({})).expect("absent"), None);
+        assert_eq!(
+            status(json!({"status": -1})).expect_err("negative").message,
+            "status must be 100 to 999, got -1"
+        );
+        assert!(status(json!({"status": 70000})).is_err());
+        assert!(status(json!({"status": 99})).is_err());
     }
 
     #[test]

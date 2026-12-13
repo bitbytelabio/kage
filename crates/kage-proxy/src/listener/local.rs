@@ -78,6 +78,9 @@ impl LocalServer {
     async fn drain_and_close(self: &Arc<Self>, t: &Weak<Traffic>, id: u64) {
         if self.draining.swap(true, Ordering::AcqRel) {
             let notified = self.done.notified();
+            tokio::pin!(notified);
+            // Registered before the check: `close` wakes only waiters already registered.
+            notified.as_mut().enable();
             if !self.closed.load(Ordering::Acquire) {
                 notified.await;
             }

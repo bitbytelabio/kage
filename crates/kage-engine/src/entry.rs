@@ -542,10 +542,10 @@ where
         for addon in core.addons_snapshot() {
             addon.client_connected(&client_conn);
         }
-        let _disconnect_guard = ClientDisconnectGuard {
+        let disconnect_guard = Arc::new(ClientDisconnectGuard {
             core: Arc::clone(&core),
             client: client_conn,
-        };
+        });
         run_connect_hooks(
             &core,
             &conn_ctx,
@@ -564,7 +564,16 @@ where
             addr: cert_target(&core, &authority, match_target),
         };
         let prefixed = PrefixedStream::new(initial, client);
-        handle_https_mitm(core, conn_ctx, authority, prefixed, upstream, target).await;
+        handle_https_mitm(
+            core,
+            conn_ctx,
+            authority,
+            prefixed,
+            upstream,
+            target,
+            disconnect_guard,
+        )
+        .await;
         return TunnelOutcome::Handled;
     }
 
@@ -1324,7 +1333,7 @@ async fn handle_connect(
     tokio::spawn(async move {
         // Hold the disconnect guard for the full lifetime of the upgraded tunnel so
         // `Addon::client_disconnected` does not fire prematurely on CONNECT upgrade.
-        let _disconnect_guard = disconnect_guard;
+        let disconnect_guard = disconnect_guard;
         // A client that never completes the upgrade must not hold the dialed upstream forever.
         let upgraded = match tokio::time::timeout(PEEK_HELLO_TIMEOUT, on_upgrade).await {
             Ok(Ok(u)) => u,
@@ -1400,7 +1409,16 @@ async fn handle_connect(
                 proxy_url,
                 addr: target_addr,
             };
-            handle_https_mitm(core, conn_ctx, authority, prefixed, upstream, target).await;
+            handle_https_mitm(
+                core,
+                conn_ctx,
+                authority,
+                prefixed,
+                upstream,
+                target,
+                disconnect_guard,
+            )
+            .await;
             return;
         }
 

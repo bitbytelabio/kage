@@ -122,6 +122,10 @@ impl StackHost for TunServer {
     #[cfg(target_os = "macos")]
     fn bind_udp(&self, s: &tokio::net::UdpSocket) -> io::Result<()> {
         use std::os::fd::AsFd as _;
+        // The device carries IPv4 only: an IPv6 socket keeps the system route.
+        if s.local_addr()?.is_ipv6() {
+            return Ok(());
+        }
         // A stale lookup is redone in the background: this runs on async workers.
         let idx = current_bound_if(&self.bound_if, &self.tun_name, true)?;
         match kage_sys::route::bind_ipv4_to_ifindex(s.as_fd(), idx) {
@@ -257,7 +261,7 @@ async fn connect_bound_v4(
     let all: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
     let (addrs, plain): (Vec<SocketAddr>, Vec<SocketAddr>) = all
         .into_iter()
-        .partition(|a| a.is_ipv4() && !a.ip().is_loopback());
+        .partition(|&a| crate::net_rules::binds_to_tun_if(a));
     if addrs.is_empty() {
         let mut last = io::Error::new(io::ErrorKind::NotFound, format!("dial {addr}: no address"));
         for a in plain {

@@ -101,6 +101,26 @@ pub async fn connect_fingerprinted_tls_h1(
     Ok((Box::new(tls), alpn))
 }
 
+/// [`connect_fingerprinted_tls`] for an explicit HTTP/2 request: `fp`'s own ALPN list when it
+/// offers `h2` (the hello stays identical), else only `h2`.
+pub async fn connect_fingerprinted_tls_h2(
+    io: crate::BoxUpstreamIo,
+    fp: &ClientFingerprint,
+    host: &str,
+    policy: &crate::UpstreamTlsPolicy,
+) -> Result<(crate::BoxUpstreamIo, Option<Vec<u8>>), crate::ProxyError> {
+    let (spec, _) = tcp_side(fp)?;
+    let h2_only = [b"h2".to_vec()];
+    let alpn: &[Vec<u8>] = if spec.alpn.iter().any(|p| p == b"h2") {
+        &spec.alpn
+    } else {
+        &h2_only
+    };
+    let tls = super::tls::connect(io, &spec, host, alpn, policy).await?;
+    let alpn = tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
+    Ok((Box::new(tls), alpn))
+}
+
 /// Sends `req` over HTTP/2 on `io` with `fp`'s HTTP/2 connection settings (Chrome's when it
 /// has none) and reads at most `max_response` body bytes. Returns the response head, the body
 /// and whether it was cut. HTTP/1 connection-specific headers, which HTTP/2 forbids, are

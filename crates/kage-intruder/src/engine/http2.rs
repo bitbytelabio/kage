@@ -322,28 +322,27 @@ impl ConnShared {
     }
 
     /// Sends one request on stream `id`; a request that can't be translated fails at once.
-    async fn send_request(&self, id: u32, job: Job) -> io::Result<()> {
+    /// Opens stream `id` for `job`. `Ok(false)`: the connection closed or got GOAWAY before
+    /// the stream opened, and the job went back to the queue.
+    async fn send_request(&self, id: u32, job: Job) -> io::Result<bool> {
         let req = match to_h2(&job.bytes, &self.core.cfg.endpoint, job.kettled) {
             Ok(r) => r,
             Err(e) => {
                 self.core.fail_permanently(job, e);
-                return Ok(());
+                return Ok(true);
             }
         };
         let block = hpack::encode(&req.headers);
         let max_frame = lock(&self.state).max_frame;
         if !self.register(id, job, 0, FinalFrame::Streamed) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "connection closing",
-            ));
+            return Ok(false);
         }
         self.write(&frame::headers(id, &block, req.body.is_empty(), max_frame))
             .await?;
         self.send_body(id, &req.body).await?;
         self.core.sent.fetch_add(1, Ordering::Relaxed);
         self.mark_sent(id, Instant::now());
-        Ok(())
+        Ok(true)
     }
 
     fn check_timeouts(&self) -> Vec<u32> {
@@ -709,9 +708,14 @@ async fn run(core: Arc<EngineCore>) {
             let id = next_id;
             next_id += 2;
             opened += 1;
-            if let Err(e) = shared.send_request(id, job).await {
-                shared.fail_all(&format!("write: {e}"));
-                break;
+            match shared.send_request(id, job).await {
+                Ok(true) => {}
+                // GOAWAY or closure won the race: the accepted streams drain below.
+                Ok(false) => break,
+                Err(e) => {
+                    shared.fail_all(&format!("write: {e}"));
+                    break;
+                }
             }
         }
         if let Some(job) = held {
@@ -834,6 +838,82 @@ mod tests {
             }
         }
         body
+    }
+
+    /// A job for an engine test: one GET, no callback.
+    fn plain_job() -> super::super::Job {
+        super::super::Job {
+            record: Arc::default(),
+            bytes: Arc::from(&b"GET / HTTP/1.1\r\nHost: t\r\n\r\n"[..]),
+            callback: super::super::Callback::Sync(Arc::default()),
+            gate: None,
+            gate_reached: false,
+            pause_before: 0,
+            pause_time_ms: 0,
+            pause_markers: Vec::new(),
+            delay_ms: 0,
+            attempts: 0,
+            head_request: false,
+            kettled: false,
+            slot: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn send_request_after_goaway_keeps_accepted_streams() {
+        // A server that answers the preface with empty SETTINGS and then only reads.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let mut preface = [0u8; 24];
+            if tcp.read_exact(&mut preface).await.is_err() {
+                return;
+            }
+            let _ = tcp.write_all(&frame::settings(&[])).await;
+            let mut sink = vec![0u8; 4096];
+            while matches!(tcp.read(&mut sink).await, Ok(n) if n > 0) {}
+        });
+        let mut opts = rhai::Map::new();
+        opts.insert("endpoint".into(), format!("http://{addr}").into());
+        opts.insert("engine".into(), "http2".into());
+        let cfg = super::super::EngineConfig::from_map(&opts, 0).expect("config");
+        let (events, _rx) = std::sync::mpsc::channel();
+        let core = Arc::new(
+            super::super::EngineCore::new(
+                cfg,
+                events,
+                tokio::runtime::Handle::current(),
+                crate::log::Log(None),
+                None,
+                None,
+                super::super::RunHooks::default(),
+            )
+            .expect("engine"),
+        );
+        let conn = super::H2Conn::open(&core).await.expect("connect");
+        let shared = &conn.shared;
+        assert!(shared.register(1, plain_job(), 0, super::FinalFrame::Streamed));
+        super::lock(&shared.state).goaway = true;
+        let opened = shared
+            .send_request(3, plain_job())
+            .await
+            .expect("no write error");
+        assert!(!opened, "GOAWAY won the race: the stream never opened");
+        {
+            let st = super::lock(&shared.state);
+            assert!(!st.closed, "the connection is not failed");
+            assert!(
+                st.streams.contains_key(&1),
+                "the accepted stream still drains"
+            );
+        }
+        assert!(
+            core.queue.try_next().is_some(),
+            "the job went back to the queue"
+        );
     }
 
     /// An h2c (prior knowledge) front-end that downgrades every stream to HTTP/1.1 for

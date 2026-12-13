@@ -747,15 +747,26 @@ impl<'a> Args<'a> {
         self.map.get(k).filter(|v| !v.is_null())
     }
 
-    /// A string, or a number rendered as one; `None` when absent or empty.
-    pub fn str(&self, k: &str) -> Option<String> {
+    /// A string as given, `""` included (a body, a byte buffer, a field being cleared), or a
+    /// number/boolean rendered as text; `None` when absent, null or not a scalar.
+    pub fn text(&self, k: &str) -> Option<String> {
         match self.get(k)? {
-            Value::String(s) if s.is_empty() => None,
             Value::String(s) => Some(s.clone()),
             Value::Number(n) => Some(n.to_string()),
             Value::Bool(b) => Some(b.to_string()),
             _ => None,
         }
+    }
+
+    /// [`Self::text`], required.
+    pub fn req_text(&self, k: &str) -> Result<String, CallError> {
+        self.text(k)
+            .ok_or_else(|| CallError::usage(format!("{}: missing argument `{k}`", self.func)))
+    }
+
+    /// A string, or a number rendered as one; `None` when absent or empty.
+    pub fn str(&self, k: &str) -> Option<String> {
+        self.text(k).filter(|s| !s.is_empty())
     }
 
     pub fn str_or(&self, k: &str, d: &str) -> String {
@@ -1019,5 +1030,21 @@ mod tests {
         assert_eq!(a.strings("l"), ["a", "b"]);
         assert_eq!(a.str("s").as_deref(), Some("3"));
         assert!(a.req_str("missing").is_err());
+    }
+
+    #[test]
+    fn args_text_keeps_empty_strings() {
+        let v = json!({"e": "", "n": 3, "z": null, "o": {}});
+        let a = Args::new("f", &v);
+        assert_eq!(a.text("e").as_deref(), Some(""));
+        assert_eq!(a.str("e"), None);
+        assert_eq!(a.text("n").as_deref(), Some("3"));
+        assert_eq!(a.text("z"), None);
+        assert_eq!(a.text("o"), None);
+        assert_eq!(a.req_text("e").unwrap(), "");
+        assert_eq!(
+            a.req_text("missing").unwrap_err().message,
+            "f: missing argument `missing`"
+        );
     }
 }

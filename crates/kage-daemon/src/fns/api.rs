@@ -64,7 +64,7 @@ impl Transport for DaemonTransport {
                 method: req.method,
                 url: req.url,
                 headers: req.headers,
-                body: String::from_utf8_lossy(&req.body).into_owned(),
+                body: req.body,
                 ..Draft::default()
             };
             let opts = SendOpts {
@@ -624,7 +624,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             use base64::Engine as _;
             let a = Args::new("grpc.decode", &v);
-            let raw = match (a.str("base64"), a.str("hex")) {
+            let raw = match (a.text("base64"), a.text("hex")) {
                 (Some(b), None) => kage_api::grpc::frame::text_decode(b.as_bytes()).or_else(|_| {
                     base64::engine::general_purpose::STANDARD
                         .decode(b.trim())

@@ -322,16 +322,31 @@ pub fn gen_password(len: usize) -> Result<String> {
     const SYM: &[u8] = b"!#%+-=?@_";
     let len = len.clamp(4, 256);
     let all: Vec<u8> = [LOWER, UPPER, DIGIT, SYM].concat();
-    let mut rnd = vec![0u8; len * 2];
-    getrandom::fill(&mut rnd).map_err(|e| VaultError::Invalid(format!("random: {e}")))?;
-    let mut out: Vec<u8> = rnd[..len]
-        .iter()
-        .map(|r| all[usize::from(*r) % all.len()])
-        .collect();
-    for (i, class) in [LOWER, UPPER, DIGIT, SYM].iter().enumerate() {
-        out[usize::from(rnd[len + i]) % len] = class[usize::from(rnd[len + 4 + i]) % class.len()];
+    let mut out = Vec::with_capacity(len);
+    for class in [LOWER, UPPER, DIGIT, SYM] {
+        out.push(class[rand_below(class.len())?]);
+    }
+    while out.len() < len {
+        out.push(all[rand_below(all.len())?]);
+    }
+    // Fisher–Yates: the four class characters end up anywhere.
+    for i in (1..len).rev() {
+        out.swap(i, rand_below(i + 1)?);
     }
     Ok(String::from_utf8(out).expect("ASCII alphabet"))
+}
+
+/// A uniform index in `0..n` (`1 <= n <= 2^32`): rejection sampling, so no index is favoured.
+fn rand_below(n: usize) -> Result<usize> {
+    let n = u64::try_from(n).expect("usize fits u64");
+    let zone = (1u64 << 32) / n * n;
+    loop {
+        let r =
+            u64::from(getrandom::u32().map_err(|e| VaultError::Invalid(format!("random: {e}")))?);
+        if r < zone {
+            return Ok(usize::try_from(r % n).expect("below n"));
+        }
+    }
 }
 
 /// Random bytes.
@@ -646,18 +661,32 @@ impl Vault {
         if label.trim().is_empty() {
             return Err(VaultError::Invalid("secret label is empty".to_owned()));
         }
+        // Derived values are only written by `derived_put` (and never listed or read back).
+        if kind == DERIVED_KIND {
+            return Err(VaultError::Invalid(format!(
+                "secret kind {DERIVED_KIND:?} is reserved"
+            )));
+        }
         let c = self.db();
         let aid = match account {
             Some(a) => Self::account_id(&c, a)?,
             None => 0,
         };
-        self.secret_put(&c, aid, kind, label, value, meta)?;
+        // The row as written: a concurrent writer of the same label cannot swap it.
+        let (id, created, updated, last_revealed) =
+            self.secret_put(&c, aid, kind, label, value, meta)?;
         drop(c);
-        Ok(self
-            .secret_ls(account)?
-            .into_iter()
-            .find(|s| s.kind == kind && s.label == label)
-            .expect("just written"))
+        Ok(SecretInfo {
+            id,
+            account: account.map(str::to_owned),
+            kind: kind.to_owned(),
+            label: label.to_owned(),
+            masked: mask(kind, value),
+            meta: meta.clone(),
+            created,
+            updated,
+            last_revealed,
+        })
     }
 
     /// Keeps `value`, derived from a secret, as a [`DERIVED_KIND`] secret labelled `label` so
@@ -686,7 +715,8 @@ impl Vault {
         Ok(n)
     }
 
-    /// Inserts or replaces one secret row (sealed when the vault is).
+    /// Inserts or replaces one secret row (sealed when the vault is); returns its `id`,
+    /// `created`, `updated` and `last_revealed`.
     fn secret_put(
         &self,
         c: &Connection,
@@ -695,16 +725,18 @@ impl Vault {
         label: &str,
         value: &[u8],
         meta: &Value,
-    ) -> Result<()> {
+    ) -> Result<(i64, i64, i64, Option<i64>)> {
         let stored = self.put(c, "secrets.value", value)?;
         let t = now();
-        c.execute(
+        let row = c.query_row(
             "INSERT INTO secrets(account_id,kind,label,value,meta,created,updated) VALUES(?,?,?,?,?,?,?)
-             ON CONFLICT(account_id,kind,label) DO UPDATE SET value=excluded.value, meta=excluded.meta, updated=excluded.updated",
+             ON CONFLICT(account_id,kind,label) DO UPDATE SET value=excluded.value, meta=excluded.meta, updated=excluded.updated
+             RETURNING id,created,updated,last_revealed",
             params![aid, kind, label, stored, meta.to_string(), t, t],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         self.bump();
-        Ok(())
+        Ok(row)
     }
 
     fn secret_row(
@@ -861,7 +893,7 @@ impl Vault {
             None => 0,
         };
         if c.execute(
-            "DELETE FROM secrets WHERE account_id=? AND label=?",
+            "DELETE FROM secrets WHERE account_id=? AND label=? AND kind<>'derived'",
             params![aid, label],
         )? == 0
         {
@@ -1467,6 +1499,66 @@ mod tests {
         let g1 = v.mask_generation();
         v.secret_rm(None, "t1").unwrap();
         assert!(v.mask_generation() > g1);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn gen_password_holds_every_class_at_every_length() {
+        let classes: [&[u8]; 4] = [
+            b"abcdefghijkmnopqrstuvwxyz",
+            b"ABCDEFGHJKLMNPQRSTUVWXYZ",
+            b"23456789",
+            b"!#%+-=?@_",
+        ];
+        for len in [0, 1, 4, 5, 6, 7, 8, 9, 16, 24, 256, 300] {
+            for _ in 0..200 {
+                let pw = gen_password(len).expect("random");
+                assert_eq!(pw.len(), len.clamp(4, 256), "{pw}");
+                for class in classes {
+                    assert!(pw.bytes().any(|b| class.contains(&b)), "{pw} lacks a class");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secret_set_refuses_the_derived_kind() {
+        let (d, v) = vault("derived-kind");
+        assert!(matches!(
+            v.secret_set(None, DERIVED_KIND, "d1", b"abcdefgh", &json!({})),
+            Err(VaultError::Invalid(_))
+        ));
+        assert_eq!(v.derived_clear().unwrap(), 0);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn secret_rm_leaves_derived_values() {
+        let (d, v) = vault("derived-rm");
+        assert!(v.derived_put("d1", b"abcdefgh", 10).unwrap());
+        assert!(matches!(
+            v.secret_rm(None, "d1"),
+            Err(VaultError::NotFound(_))
+        ));
+        assert_eq!(v.derived_clear().unwrap(), 1);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn secret_set_returns_the_stored_row() {
+        let (d, v) = vault("secret-row");
+        let first = v
+            .secret_set(None, "token", "t", b"first-value", &json!({}))
+            .unwrap();
+        let second = v
+            .secret_set(None, "token", "t", b"second-value-longer", &json!({"k": 1}))
+            .unwrap();
+        assert_eq!(first.id, second.id);
+        assert_eq!(second.masked, mask("token", b"second-value-longer"));
+        assert_eq!(second.meta, json!({"k": 1}));
+        assert!(second.updated >= second.created);
+        let listed = v.secret_ls(None).unwrap();
+        assert_eq!(listed, [second]);
         let _ = fs::remove_dir_all(d);
     }
 

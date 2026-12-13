@@ -563,6 +563,8 @@ pub(super) struct ProxyView {
     filter_debounce: Debounce,
     /// "All history": kaged searches every recorded exchange instead of the loaded rows.
     all_history: bool,
+    /// Bumped on every scope change: an in-scope "All history" search runs again.
+    scope_rev: u64,
     show_only_ext: Entity<InputState>,
     hide_ext: Entity<InputState>,
     /// The project scope, for "Show only in-scope items".
@@ -1121,6 +1123,7 @@ impl ProxyView {
             filter_error: None,
             filter_debounce: Debounce::default(),
             all_history: false,
+            scope_rev: 0,
             show_only_ext,
             hide_ext,
             scope: None,
@@ -1213,6 +1216,11 @@ impl ProxyView {
                         ),
                         self.settings.text_opts(),
                         self.settings.in_scope,
+                        if self.settings.in_scope {
+                            self.scope_rev
+                        } else {
+                            0
+                        },
                     )
                 });
                 self.pane.update(cx, |p, cx| {
@@ -1234,6 +1242,7 @@ impl ProxyView {
         })
         .ok()
         .map(Rc::new);
+        self.scope_rev = self.scope_rev.wrapping_add(1);
         self.apply_filter(cx);
     }
 
@@ -1329,6 +1338,7 @@ impl ProxyView {
 
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.adopt_settings = true;
+        self.pane.update(cx, |p, cx| p.retry_server(cx));
         self.refresh_held(window, cx);
         self.refresh_profiles(window, cx);
         self.refresh_sockets(window, cx);
@@ -1340,6 +1350,9 @@ impl ProxyView {
         fill(&self.filter, "", window, cx);
         self.filter_open = false;
         self.scope = None;
+        // "All history" belongs to the project it searched.
+        self.all_history = false;
+        self.scope_rev = self.scope_rev.wrapping_add(1);
         self.rhai_filter.update(cx, |r, cx| r.clear(window, cx));
         self.apply_filter(cx);
         self.push_rhai(window, cx);

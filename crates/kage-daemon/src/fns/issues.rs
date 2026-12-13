@@ -567,7 +567,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 {
                     return Err(CallError::usage(format!("severity must be one of {SEVERITIES:?}")));
                 }
-                if !cx.d.traffic.issue_set(id, state.as_deref(), sev.as_deref(), a.str("note").as_deref()).map_err(proxy_err)? {
+                if !cx.d.traffic.issue_set(id, state.as_deref(), sev.as_deref(), a.text("note").as_deref()).map_err(proxy_err)? {
                     return Err(CallError::not_found(format!("no issue {id}")));
                 }
                 let i = cx.d.traffic.issue(id).map_err(proxy_err)?.unwrap_or_default();

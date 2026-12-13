@@ -291,13 +291,19 @@ pub(super) fn origin(url: &str) -> &str {
     &url[..scheme + 3 + end]
 }
 
-/// The URL a request line targets: an absolute target as is, else `origin` + the path.
+/// The URL a request line targets: an absolute target as is, else `origin` + the path; any
+/// other target (`*`, `?q`, a relative or malformed token) goes after a `/`, so it can never
+/// change the origin's host, port or user info.
 pub(super) fn target_url(origin: &str, start_line: &str) -> String {
     let target = start_line.split_whitespace().nth(1).unwrap_or("/");
     if target.starts_with("http://") || target.starts_with("https://") {
-        target.to_owned()
-    } else {
-        format!("{}{target}", origin.trim_end_matches('/'))
+        return target.to_owned();
+    }
+    let origin = origin.trim_end_matches('/');
+    match target {
+        "*" => format!("{origin}/"),
+        t if t.starts_with('/') => format!("{origin}{t}"),
+        t => format!("{origin}/{t}"),
     }
 }
 
@@ -527,6 +533,25 @@ pub(super) fn markers_to_placeholders(text: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_url_never_changes_the_origin() {
+        let o = "https://a.test";
+        for (line, want) in [
+            ("OPTIONS * HTTP/1.1", "https://a.test/"),
+            ("GET @evil.com HTTP/1.1", "https://a.test/@evil.com"),
+            ("GET :8080/x HTTP/1.1", "https://a.test/:8080/x"),
+            ("GET .evil.com/ HTTP/1.1", "https://a.test/.evil.com/"),
+            ("GET ?q=1 HTTP/1.1", "https://a.test/?q=1"),
+            ("GET http://b.test/x HTTP/1.1", "http://b.test/x"),
+        ] {
+            assert_eq!(target_url(o, line), want, "{line}");
+        }
+        assert_eq!(
+            target_url("https://a.test/", "GET /p HTTP/1.1"),
+            "https://a.test/p"
+        );
+    }
 
     #[test]
     fn line_ends_mark_head_crlf_and_body_as_typed() {

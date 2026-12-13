@@ -1259,3 +1259,53 @@ async fn redirects_follow_on_site_only_when_asked() {
         "an off-site Location is delivered as is"
     );
 }
+
+/// The script error of a run whose `queue_requests` body is `body`.
+async fn script_error(body: &str) -> Option<String> {
+    let srv = serve(Opts::default()).await;
+    let script = format!(
+        "fn queue_requests(target, wordlists) {{ {body} }}\nfn handle_response(req, interesting) {{ table.add(req); }}"
+    );
+    run_with(&script, srv.endpoint("http"), RunConfig::default())
+        .await
+        .unwrap()
+        .script_error
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_engine_rejects_oversized_options() {
+    let err = script_error("request_engine(#{ endpoint: target.endpoint, read_size: 1048577 });")
+        .await
+        .expect("read_size refused");
+    assert!(
+        err.contains("request_engine: option 'read_size' must be <= 1048576"),
+        "{err}"
+    );
+    let err = script_error("request_engine(#{ endpoint: target.endpoint, timeout: 86401 });")
+        .await
+        .expect("timeout refused");
+    assert!(
+        err.contains("request_engine: option 'timeout' must be <= 86400"),
+        "{err}"
+    );
+    assert_eq!(
+        script_error(
+            "request_engine(#{ endpoint: target.endpoint, read_size: 1048576, timeout: 86400 });"
+        )
+        .await,
+        None
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_rejects_delay_over_an_hour() {
+    let err = script_error(
+        "let e = request_engine(#{ endpoint: target.endpoint, engine: \"http2\" }); e.queue(target.req, \"x\", #{ delay: 3600001 });",
+    )
+    .await
+    .expect("delay refused");
+    assert!(
+        err.contains("option 'delay' must be an int from 0 to 3600000"),
+        "{err}"
+    );
+}

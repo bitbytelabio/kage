@@ -165,6 +165,9 @@ struct Shared {
     main_error: Option<String>,
     /// `METHOD url` of XHR/fetch requests since the last take.
     requests: Vec<String>,
+    /// Main-frame document URLs requested since the last load (server redirects left out):
+    /// the page's own navigations.
+    navigations: Vec<String>,
     /// XHR/fetch requests in flight, as `session \u{1f} requestId`.
     inflight: HashSet<String>,
     last_change: Option<Instant>,
@@ -261,7 +264,7 @@ impl CrawlPage {
     }
 
     /// Waits until no XHR/fetch has been in flight for 500 ms (≤ 5 s).
-    async fn settle(&self) {
+    pub(super) async fn settle(&self) {
         let (cap, p0) = (Instant::now() + SETTLE_CAP, self.paused_for());
         loop {
             let quiet = {
@@ -302,6 +305,7 @@ impl CrawlPage {
             s.main_status = None;
             s.main_error = None;
             s.requests.clear();
+            s.navigations.clear();
             s.reset_inflight();
         }
         let job = self.job.clone();
@@ -378,6 +382,28 @@ impl CrawlPage {
             }
         }
         out
+    }
+
+    /// Runs `js` in every document the page loads from now on, before the document's scripts.
+    pub(super) async fn add_init_script(&self, js: &str) -> Result<(), String> {
+        for (method, params) in [
+            ("Page.enable", json!({})),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"source": js}),
+            ),
+        ] {
+            self.run
+                .call(Some(&self.ctx.sid), method, params)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The main-frame navigations since the last load or take (the first is the load itself).
+    pub(super) fn take_navigations(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.shared).navigations)
     }
 
     /// Evaluates `js` in the page.
@@ -800,6 +826,21 @@ async fn paused(
     let raw_url = p["request"]["url"].as_str().unwrap_or_default().to_owned();
     let kind = p["resourceType"].as_str().unwrap_or_default();
     let main = top && kind == "Document" && p["frameId"].as_str() == Some(main_frame.as_str());
+    // Noted before it is decided: a navigation refused for leaving the target is still one
+    // the page tried (a DOM redirect).
+    if main
+        && p["redirectedRequestId"].is_null()
+        && matches!(
+            raw_url.split_once(':').map_or("", |(s, _)| s),
+            "http" | "https"
+        )
+    {
+        let mut s = lock(&shared);
+        // A page navigating in a loop keeps only the first ones, each clipped.
+        if s.navigations.len() < MAX_NAVIGATIONS {
+            s.navigations.push(clip(&raw_url, MAX_NAVIGATION_URL));
+        }
+    }
     // A redirect pauses again under its request's network id: the slot of the hop before goes
     // back first, whatever is decided for this one (refusal, pause, out of scope).
     let net_key = p["networkId"]
@@ -966,9 +1007,180 @@ async fn release_stuck(cx: Cx, run: Arc<Running>, top: String, sessions: Vec<Str
     }
 }
 
+/// Longest `browser.trace` (load, linger, messages and collection).
+const TRACE_DEADLINE: Duration = Duration::from_secs(45);
+/// Time timers get after the load before the hooks are read.
+const TRACE_LINGER: Duration = Duration::from_millis(1500);
+/// Sink hits a trace keeps.
+const MAX_HITS: usize = 200;
+/// Characters of a sink argument a hit keeps.
+const MAX_HIT_ARG: usize = 300;
+/// Main-frame navigations a page records between loads.
+const MAX_NAVIGATIONS: usize = 200;
+/// Characters of a recorded navigation URL.
+const MAX_NAVIGATION_URL: usize = 2048;
+
+/// Hooks DOM sinks before any page script runs; `__KG_TOK__` is the canary (a JSON string).
+/// Hits go to `window["__kg_trace_" + TOK]`: `{sink, arg (≤ 300 chars), tainted}`.
+const TRACE_INIT_JS: &str = r#"(() => { const TOK = __KG_TOK__, KEY = '__kg_trace_' + TOK; if (window[KEY]) return;
+ const hits = []; Object.defineProperty(window, KEY, {value: hits});
+ const rec = (sink, v) => { try { const a = String(v); if (hits.length < 200) hits.push({sink, arg: a.slice(0, 300), tainted: a.includes(TOK)}); } catch (e) {} };
+ const setter = (P, prop, sink) => { const d = Object.getOwnPropertyDescriptor(P, prop); if (d && d.set) Object.defineProperty(P, prop, {...d, set(v) { rec(sink, v); return d.set.call(this, v); }}); };
+ setter(Element.prototype, 'innerHTML', 'innerHTML'); setter(ShadowRoot.prototype, 'innerHTML', 'innerHTML');
+ setter(Element.prototype, 'outerHTML', 'outerHTML'); setter(HTMLIFrameElement.prototype, 'srcdoc', 'srcdoc');
+ setter(HTMLScriptElement.prototype, 'src', 'script.src');
+ const wrap = (o, n, sink, pick = (a) => a[0]) => { const f = o[n]; if (typeof f === 'function') o[n] = function (...a) { rec(sink, pick(a)); return f.apply(this, a); }; };
+ wrap(Element.prototype, 'insertAdjacentHTML', 'insertAdjacentHTML', (a) => a[1]);
+ wrap(Document.prototype, 'write', 'document.write', (a) => a.join('')); wrap(Document.prototype, 'writeln', 'document.write', (a) => a.join(''));
+ wrap(window, 'eval', 'eval'); wrap(window, 'open', 'window.open');
+ for (const n of ['setTimeout', 'setInterval']) { const f = window[n]; window[n] = function (h, ...r) { if (typeof h === 'string') rec(n, h); return f.call(this, h, ...r); }; }
+ window.Function = new Proxy(Function, {apply(t, s, a) { rec('Function', a.join(',')); return Reflect.apply(t, s, a); }, construct(t, a, nt) { rec('Function', a.join(',')); return Reflect.construct(t, a, nt); }});
+ const jq = (j) => { if (j && j.fn && !j.fn.__kg) { j.fn.__kg = 1; const h = j.fn.html; j.fn.html = function (v) { if (arguments.length && typeof v === 'string') rec('jQuery.html', v); return h.apply(this, arguments); }; wrap(j, 'globalEval', 'jQuery.globalEval'); } return j; };
+ for (const n of ['jQuery', '$']) { let cur; Object.defineProperty(window, n, {configurable: true, get() { return cur; }, set(v) { cur = jq(v); }}); }
+})()"#;
+
+/// Delivers canary messages (HTML and a redirect URL, as text, JSON and an object) from a
+/// foreign origin; `__KG_TOK__` is the canary (a JSON string).
+const TRACE_PM_JS: &str = r#"(() => { const T = __KG_TOK__, html = '<img src=x data-c=' + T + '>', url = 'https://kage-redirect.example/' + T;
+ const o = {html, url, message: html, data: html, content: html, href: url, redirect: url, location: url};
+ for (const data of [html, url, JSON.stringify(o), o]) { try { window.dispatchEvent(new MessageEvent('message', {data, origin: 'https://kage-attacker.example', source: null})); } catch (e) {} }
+ return true; })()"#;
+
+/// The browser profile `browser.trace` loads pages in: the call's own, else the scan job's
+/// (`--browser`).
+pub(super) fn trace_profile(opt: Option<String>, job: Option<&str>) -> Result<String, CallError> {
+    opt.or_else(|| job.map(str::to_owned)).ok_or_else(|| {
+        CallError::new(
+            "browser_unconfigured",
+            "browser.trace needs a browser profile: start the scan with --browser PROFILE (or pass profile)",
+            2,
+        )
+        .with_hint("kage browser new scan; kage job start scan --browser scan …")
+    })
+}
+
+/// Refuses a canary that is not 4-64 ASCII letters or digits (it is written into scripts).
+pub(super) fn valid_trace_token(tok: &str) -> Result<(), CallError> {
+    if (4..=64).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Ok(())
+    } else {
+        Err(CallError::usage("tok must be 4-64 letters or digits"))
+    }
+}
+
+/// `s`, at most `n` characters.
+fn clip(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// Loads `url` in a fresh context of `profile` with DOM sink hooks; the page never leaves
+/// the URL's host. Returns `{url, hits, navigations, error?}` (see `browser.trace`). The page
+/// closes however the trace ends (the deadline included).
+pub(super) async fn dom_trace(
+    cx: &Cx,
+    profile: &str,
+    url: &str,
+    tok: &str,
+    post_message: bool,
+) -> Result<Value, CallError> {
+    let host = Url::parse(url)
+        .map_err(|e| CallError::usage(format!("url: {e}")))?
+        .host_str()
+        .unwrap_or_default()
+        .to_owned();
+    let allowed: Allowed = Arc::new(move |u: &Url| u.host_str() == Some(host.as_str()));
+    let persona = cx.persona.as_deref().map(str::to_owned);
+    let page = CrawlPage::open(cx, profile, allowed, cx.rps, persona).await?;
+    let traced =
+        tokio::time::timeout(TRACE_DEADLINE, trace_page(&page, url, tok, post_message)).await;
+    page.close().await;
+    traced.map_err(|_| CallError::runtime("browser.trace timed out after 45s"))?
+}
+
+/// The trace of `url` in an open page (see [`dom_trace`]).
+async fn trace_page(
+    page: &CrawlPage,
+    url: &str,
+    tok: &str,
+    post_message: bool,
+) -> Result<Value, CallError> {
+    let tok_js = serde_json::to_string(tok).map_err(|e| CallError::runtime(e.to_string()))?;
+    page.add_init_script(&TRACE_INIT_JS.replace("__KG_TOK__", &tok_js))
+        .await
+        .map_err(CallError::runtime)?;
+    let load = page.load(url).await;
+    let navs = page.take_navigations();
+    if let Err(e) = load
+        && navs.len() <= 1
+    {
+        return Ok(json!({"url": url, "hits": [], "navigations": navs, "error": e}));
+    }
+    // A refused navigation away from the target (the load "failed") is the finding itself.
+    tokio::time::sleep(TRACE_LINGER).await;
+    if post_message {
+        let _ = page.eval(&TRACE_PM_JS.replace("__KG_TOK__", &tok_js)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        page.settle().await;
+    }
+    let key = serde_json::to_string(&format!("__kg_trace_{tok}"))
+        .map_err(|e| CallError::runtime(e.to_string()))?;
+    // The page can reach its hits too: only `{sink, arg}` is kept, cut and judged here.
+    let raw: Vec<Value> = page
+        .eval(&format!("JSON.stringify(window[{key}] || [])"))
+        .await
+        .ok()
+        .and_then(|v| v.as_str().and_then(|s| serde_json::from_str(s).ok()))
+        .unwrap_or_default();
+    let mut hits: Vec<Value> = raw
+        .iter()
+        .take(MAX_HITS)
+        .filter_map(|h| {
+            let sink = clip(h["sink"].as_str()?, 32);
+            let arg = clip(h["arg"].as_str()?, MAX_HIT_ARG);
+            let tainted = arg.contains(tok);
+            Some(json!({"sink": sink, "arg": arg, "tainted": tainted}))
+        })
+        .collect();
+    let mut navs = navs;
+    navs.extend(page.take_navigations());
+    for u in navs.iter().skip(1) {
+        hits.push(
+            json!({"sink": "navigate", "arg": clip(u, MAX_HIT_ARG), "tainted": u.contains(tok)}),
+        );
+    }
+    hits.truncate(MAX_HITS);
+    let final_url = page
+        .eval("location.href")
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| url.to_owned());
+    Ok(json!({"url": final_url, "hits": hits, "navigations": navs}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_profile_prefers_the_argument_then_the_job() {
+        assert_eq!(
+            trace_profile(Some("p".into()), Some("job")).expect("arg"),
+            "p"
+        );
+        assert_eq!(trace_profile(None, Some("job")).expect("job"), "job");
+        let e = trace_profile(None, None).expect_err("none");
+        assert_eq!((e.code.as_str(), e.exit), ("browser_unconfigured", 2));
+    }
+
+    #[test]
+    fn trace_token_must_be_alnum_4_to_64() {
+        assert!(valid_trace_token("kg12ab34").is_ok());
+        assert!(valid_trace_token(&"a".repeat(64)).is_ok());
+        for bad in ["abc", "kg-12", "kg'1", &"a".repeat(65)] {
+            assert!(valid_trace_token(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_detached_session_leaves_nothing_in_flight() {

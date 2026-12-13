@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::natural_key::template_path;
 use http::Uri;
 use kage_engine::uri_hostname;
+use kage_query::url::template_path;
 use kage_rewrite as rewrite;
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -49,8 +49,10 @@ pub struct RawExchange {
     /// The exchange this one was derived from; empty if none.
     pub parent_id: String,
     /// The request head exactly as sent (request line plus header lines). When set it is
-    /// stored verbatim instead of one rebuilt from `request_headers`, which then skip the
-    /// line-break check (a raw replay may send malformed headers on purpose).
+    /// stored verbatim instead of one rebuilt from `request_headers`, and the exchange is
+    /// recorded as observed: no method or header-name checks, status 0 kept, CR/LF/NUL in
+    /// header names and values stored escaped (a raw replay may send or receive malformed
+    /// messages on purpose).
     pub request_head_raw: Option<String>,
 }
 
@@ -91,14 +93,16 @@ impl Traffic {
         if method.is_empty() {
             return Err(Error::EmptyMethod { url: e.url });
         }
-        if !valid_header_name(&method) {
-            return Err(Error::InvalidMethod { method: e.method });
-        }
-        if e.request_head_raw.is_none() {
+        // A raw replay records what was sent and received, malformed or not.
+        let raw = e.request_head_raw.is_some();
+        if !raw {
+            if !valid_header_name(&method) {
+                return Err(Error::InvalidMethod { method: e.method });
+            }
             validate_external_headers(&e.request_headers)?;
+            validate_external_headers(&e.response_headers)?;
         }
-        validate_external_headers(&e.response_headers)?;
-        let status = if e.status == 0 { 200 } else { e.status };
+        let status = if e.status == 0 && !raw { 200 } else { e.status };
         let req_headers = to_header_map(&e.request_headers);
         let resp_headers = to_header_map(&e.response_headers);
 
@@ -200,7 +204,26 @@ fn validate_external_headers(h: &[(String, String)]) -> Result<()> {
 fn to_header_map(pairs: &[(String, String)]) -> BTreeMap<String, Vec<String>> {
     let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (k, v) in pairs {
-        m.entry(k.to_ascii_lowercase()).or_default().push(v.clone());
+        m.entry(head_safe(k).to_ascii_lowercase())
+            .or_default()
+            .push(head_safe(v).into_owned());
     }
     m
+}
+
+/// `s` with CR, LF and NUL spelled `\r`, `\n`, `\0`: a stored head holds one header per line.
+fn head_safe(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(['\r', '\n', '\0']) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        match c {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\0' => out.push_str("\\0"),
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }

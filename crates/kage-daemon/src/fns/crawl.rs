@@ -392,7 +392,7 @@ impl Crawl {
                     "Content-Type".to_owned(),
                     "application/x-www-form-urlencoded".to_owned(),
                 )],
-                body: body.to_owned(),
+                body: body.as_bytes().to_vec(),
                 // Found on the target's pages: its `{{…}}` is not ours to fill in.
                 recorded: true,
                 ..Draft::default()

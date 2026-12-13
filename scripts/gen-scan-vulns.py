@@ -39,7 +39,7 @@ VERSION_RE = r"([0-9][0-9a-z._\-]+?)"
 VERSION_GREEDY = r"([0-9][0-9a-z._\-]+)"
 VERSION_END = r"(?:[^0-9a-z._\-]|$)"
 OPTIONAL_GROUP = re.compile(r"\(\?:[^()|]*\)\?")
-FIXED_LITERAL = re.compile(r"(?:\\[^dDwWSbBpP]|[^\\.\[\]()|?*+{}^$])(?![?*]|\{0)")
+FIXED_LITERAL = re.compile(r"\.?(?:\\[^dDwWSbBpP]|[^\\.\[\]()|?*+{}^$])(?![?*]|\{0)")
 MAX_PATTERN = 1000
 MAX_BOUND = 500
 CHUNK_COST = 1000
@@ -79,7 +79,8 @@ def bounds(p: str) -> list[int]:
 def lazy_ok(rest: str) -> bool:
     """Whether a lazy version group followed by `rest` still captures the whole version.
 
-    True when, after optional groups such as `(?:\\.min)?`, a mandatory literal follows: the lazy
+    True when, after optional groups such as `(?:\\.min)?`, a mandatory literal follows (possibly
+    after one `.` wildcard, as in `(?:.min)?.js`): the lazy
     group then grows until that literal matches, and stops before suffixes like `.min.js` that a
     greedy group would swallow. Wildcards, classes, groups or optional literals let the lazy group
     stop after one character, so those get the greedy form.

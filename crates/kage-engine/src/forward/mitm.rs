@@ -29,6 +29,7 @@ use super::{
 };
 use crate::connection::{ConnContext, ServerConn};
 use crate::detect::split_host_port;
+use crate::entry::ClientDisconnectGuard;
 use crate::error::ProxyError;
 use crate::flow::{Flow, FlowResponse, Headers};
 #[cfg(feature = "browser-fingerprint")]
@@ -71,6 +72,7 @@ pub(crate) async fn handle_https_mitm<C>(
     client_io: C,
     upstream_tcp: BoxUpstreamIo,
     target: UpstreamTarget,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
 ) where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -122,6 +124,7 @@ pub(crate) async fn handle_https_mitm<C>(
             upstream_tcp,
             target,
             dump,
+            disconnect_guard,
         )
         .await;
         return;
@@ -134,10 +137,12 @@ pub(crate) async fn handle_https_mitm<C>(
         upstream_tcp,
         target,
         None,
+        disconnect_guard,
     )
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mitm_tunnel<C>(
     core: Arc<ProxyCore>,
     conn_ctx: Arc<ConnContext>,
@@ -146,6 +151,7 @@ async fn mitm_tunnel<C>(
     upstream_tcp: BoxUpstreamIo,
     target: UpstreamTarget,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] dump: DumpSlot,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
 ) where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -298,6 +304,7 @@ async fn mitm_tunnel<C>(
             client_tls,
             transport,
             &dump,
+            disconnect_guard,
         )
         .await;
         return;
@@ -348,7 +355,15 @@ async fn mitm_tunnel<C>(
             let transport =
                 UpstreamTransport::MitmH2Mirror(Arc::new(H2Upstream::new(sender, dial)));
             let client_io = PrefixedStream::new(tapped, client_tls);
-            serve_client_h2(core, conn_ctx, connect_authority, client_io, transport).await;
+            serve_client_h2(
+                core,
+                conn_ctx,
+                connect_authority,
+                client_io,
+                transport,
+                disconnect_guard,
+            )
+            .await;
             return;
         }
 
@@ -367,7 +382,15 @@ async fn mitm_tunnel<C>(
             })
         });
         let transport = UpstreamTransport::MitmH2(Arc::new(H2Upstream::new(sender, dial)));
-        serve_client_h2(core, conn_ctx, connect_authority, client_tls, transport).await;
+        serve_client_h2(
+            core,
+            conn_ctx,
+            connect_authority,
+            client_tls,
+            transport,
+            disconnect_guard,
+        )
+        .await;
     } else if !negotiated_str.is_empty()
         && negotiated_str != "http/1.1"
         && negotiated_str != "http/1.0"
@@ -415,7 +438,13 @@ async fn mitm_tunnel<C>(
             })
         });
         let transport = UpstreamTransport::MitmH1(Arc::new(H1Upstream::new(sender, Some(h1_dial))));
-        let service = mitm_service(core, conn_ctx, connect_authority, transport);
+        let service = mitm_service(
+            core,
+            conn_ctx,
+            connect_authority,
+            transport,
+            disconnect_guard,
+        );
         let mut h1_builder = hyper::server::conn::http1::Builder::new();
         h1_builder
             .title_case_headers(true)
@@ -510,6 +539,7 @@ async fn serve_client<I>(
     client_tls: tokio_rustls::server::TlsStream<I>,
     transport: UpstreamTransport,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] dump: &DumpSlot,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
 ) where
     I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -530,13 +560,35 @@ async fn serve_client<I>(
                     .set((serde_json::to_string(s).unwrap_or_default(), s.akamai()));
             }
             let client_io = PrefixedStream::new(tapped, client_tls);
-            serve_client_h2(core, conn_ctx, connect_authority, client_io, transport).await;
+            serve_client_h2(
+                core,
+                conn_ctx,
+                connect_authority,
+                client_io,
+                transport,
+                disconnect_guard,
+            )
+            .await;
             return;
         }
-        serve_client_h2(core, conn_ctx, connect_authority, client_tls, transport).await;
+        serve_client_h2(
+            core,
+            conn_ctx,
+            connect_authority,
+            client_tls,
+            transport,
+            disconnect_guard,
+        )
+        .await;
         return;
     }
-    let service = mitm_service(core, conn_ctx, connect_authority, transport);
+    let service = mitm_service(
+        core,
+        conn_ctx,
+        connect_authority,
+        transport,
+        disconnect_guard,
+    );
     let mut h1_builder = hyper::server::conn::http1::Builder::new();
     h1_builder
         .title_case_headers(true)
@@ -761,6 +813,7 @@ fn mitm_service(
     conn_ctx: Arc<ConnContext>,
     connect_authority: String,
     transport: UpstreamTransport,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
 ) -> impl hyper::service::Service<
     Request<Incoming>,
     Response = Response<HttpBody>,
@@ -772,9 +825,10 @@ fn mitm_service(
         let ctx = Arc::clone(&conn_ctx);
         let transport = transport.clone();
         let auth = connect_authority.clone();
+        let guard = Arc::clone(&disconnect_guard);
         async move {
             Ok::<Response<HttpBody>, Infallible>(
-                serve_mitm_http(core, ctx, transport, auth, true, req).await,
+                serve_mitm_http(core, ctx, transport, auth, true, guard, req).await,
             )
         }
     })
@@ -787,10 +841,17 @@ async fn serve_client_h2<I>(
     connect_authority: String,
     client_io: I,
     transport: UpstreamTransport,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
 ) where
     I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let service = mitm_service(core, conn_ctx, connect_authority, transport);
+    let service = mitm_service(
+        core,
+        conn_ctx,
+        connect_authority,
+        transport,
+        disconnect_guard,
+    );
     let mut h2_builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
     h2_builder.max_concurrent_streams(100);
     if let Err(err) = h2_builder
@@ -808,10 +869,19 @@ async fn serve_mitm_http(
     transport: UpstreamTransport,
     connect_authority: String,
     is_https: bool,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
     req: Request<Incoming>,
 ) -> Response<HttpBody> {
     if is_https && is_ws_upgrade(req.headers(), req.version()) {
-        return upgrade_websocket(core, conn_ctx, &connect_authority, true, req).await;
+        return upgrade_websocket(
+            core,
+            conn_ctx,
+            &connect_authority,
+            true,
+            disconnect_guard,
+            req,
+        )
+        .await;
     }
     let default_scheme = if is_https { "https" } else { "http" };
     forward_flow(
@@ -829,11 +899,13 @@ async fn serve_mitm_http(
 /// listener): runs the request hooks, dials the upstream `wss://` (`tls`) or `ws://` before
 /// upgrading the client, then relays messages on a new flow. A failed upstream dial is a
 /// request error and answers `502` (`407` when the upstream proxy wants credentials).
+/// `disconnect_guard` is held until the relay ends: the client is connected while it runs.
 pub(crate) async fn upgrade_websocket(
     core: Arc<ProxyCore>,
     conn_ctx: Arc<ConnContext>,
     authority: &str,
     tls: bool,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
     mut req: Request<Incoming>,
 ) -> Response<HttpBody> {
     let scheme = if tls { "https" } else { "http" };
@@ -896,6 +968,7 @@ pub(crate) async fn upgrade_websocket(
     let on_upgrade = hyper::upgrade::on(&mut req);
     let breakpoint = core.breakpoint_snapshot();
     tokio::spawn(async move {
+        let _disconnect_guard = disconnect_guard;
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, on_upgrade).await {
             Ok(Ok(upgraded)) => {
                 let _ = run_upgraded_wss(

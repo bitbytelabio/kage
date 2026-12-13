@@ -180,8 +180,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if !cached && !cx.s.ro {
                     poll_and_emit(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await?;
                 }
-                let hits = cx.d.oast.hits(nonce.as_deref(), after, 200)?;
-                let hits: Vec<_> = hits.iter().filter(|h| h.purpose == "probe").map(super::super::oast::Hit::json).collect();
+                let hits = cx.d.oast.hits(nonce.as_deref(), "probe", after, 200)?;
+                let hits: Vec<_> = hits.iter().map(super::super::oast::Hit::json).collect();
                 if !hits.is_empty() || Instant::now() >= deadline {
                     let mut out = json!({"items": hits, "meta": {"total": hits.len()}});
                     if hits.is_empty() && !wait.is_zero() {

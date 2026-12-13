@@ -273,3 +273,58 @@ fn kg_under(origin, url) {
     let rest = url.sub_string(origin.len());
     rest == "" || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#")
 }
+
+// `browser.trace(url, tok, post_message)`: () when the job has no browser (--browser), so the
+// DOM checks skip; any other failure stops the check.
+fn kg_trace(url, tok, post_message) {
+    try {
+        return browser.trace(url, tok, post_message);
+    } catch (e) {
+        if type_of(e) == "map" && e.code == "browser_unconfigured" {
+            return ();
+        }
+        throw e;
+    }
+}
+
+// Whether raw query key `k` names decoded parameter `name`.
+fn kg_key_is(k, name) {
+    if k == name {
+        return true;
+    }
+    try { url_decode(k) == name } catch { false }
+}
+
+// `v` safe as one query value: `%`, `&`, `#`, `+` and space escaped; the rest raw.
+fn kg_query_value(v) {
+    v.replace("%", "%25");
+    v.replace("&", "%26");
+    v.replace("#", "%23");
+    v.replace("+", "%2B");
+    v.replace(" ", "%20");
+    v
+}
+
+// The exchange URL with query parameter `name` set to `value` (escaped; appended when absent).
+fn kg_set_query(ex, name, value) {
+    let pairs = [];
+    let seen = false;
+    let q = kg_query(ex);
+    let value = kg_query_value(value);
+    if q != "" {
+        for pair in q.split("&") {
+            let i = pair.index_of("=");
+            let k = if i < 0 { pair } else { pair.sub_string(0, i) };
+            if !seen && kg_key_is(k, name) {
+                pairs.push(k + "=" + value);
+                seen = true;
+            } else {
+                pairs.push(pair);
+            }
+        }
+    }
+    if !seen {
+        pairs.push(kg_query_value(name) + "=" + value);
+    }
+    kg_origin(ex) + kg_path(ex) + "?" + kg_join(pairs, "&")
+}

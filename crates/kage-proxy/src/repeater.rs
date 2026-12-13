@@ -1289,7 +1289,7 @@ impl Traffic {
                 .max(Duration::from_millis(1))
         };
         let body = &wire.bytes[wire.head_end..];
-        let sent_fp = stored_fp(fp.as_ref(), req.http_version == Some(ReplayHttp::Http3));
+        let mut sent_fp = stored_fp(fp.as_ref(), req.http_version == Some(ReplayHttp::Http3));
         if req.http_version == Some(ReplayHttp::Http3) {
             if scheme != "https" {
                 return Err(InvalidReplay::Http3NeedsHttps.into());
@@ -1388,12 +1388,18 @@ impl Traffic {
                 // The mirroring stack presents no client certificate.
                 Some(fp) if policy.client_cert(&tls_target).is_none() => {
                     ja4 = fp_ja4(fp);
-                    tokio::time::timeout(remaining(), fp_tls(io, fp, &host, &policy))
-                        .await
-                        .map_err(|_| fail(ReplayFailure::Timeout))?
-                        .map_err(|e| fail(ReplayFailure::Wire(e)))?
+                    tokio::time::timeout(
+                        remaining(),
+                        fp_tls(io, fp, &host, &policy, req.http_version),
+                    )
+                    .await
+                    .map_err(|_| fail(ReplayFailure::Timeout))?
+                    .map_err(|e| fail(ReplayFailure::Wire(e)))?
                 }
                 _ => {
+                    // Without the mirrored hello (none, or a client certificate is needed) the
+                    // exchange records no fingerprint.
+                    sent_fp = None;
                     let alpn: &[&[u8]] = if want_h2 { &[b"h2"] } else { &[b"http/1.1"] };
                     tokio::time::timeout(
                         remaining(),
@@ -1869,16 +1875,27 @@ fn fp_ja4(fp: &StoredClientFp) -> String {
     match *fp {}
 }
 
+/// The mirrored TLS hello of `fp`, its ALPN narrowed to an explicit `http` version.
 #[cfg(feature = "browser-fingerprint")]
 async fn fp_tls(
     io: kage_engine::BoxUpstreamIo,
     fp: &StoredClientFp,
     host: &str,
     policy: &kage_engine::UpstreamTlsPolicy,
+    http: Option<ReplayHttp>,
 ) -> Result<(kage_engine::BoxUpstreamIo, Option<Vec<u8>>), String> {
-    kage_engine::connect_fingerprinted_tls(io, fp, host, policy)
-        .await
-        .map_err(|e| e.to_string())
+    match http {
+        Some(ReplayHttp::Http1) => {
+            kage_engine::connect_fingerprinted_tls_h1(io, fp, host, policy).await
+        }
+        Some(ReplayHttp::Http2) => {
+            kage_engine::connect_fingerprinted_tls_h2(io, fp, host, policy).await
+        }
+        Some(ReplayHttp::Http3) | None => {
+            kage_engine::connect_fingerprinted_tls(io, fp, host, policy).await
+        }
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// [`fp_tls`] offering only `http/1.1` (a WebSocket upgrade).
@@ -1911,6 +1928,7 @@ async fn fp_tls(
     fp: &StoredClientFp,
     _host: &str,
     _policy: &kage_engine::UpstreamTlsPolicy,
+    _http: Option<ReplayHttp>,
 ) -> Result<(kage_engine::BoxUpstreamIo, Option<Vec<u8>>), String> {
     match *fp {}
 }

@@ -439,9 +439,15 @@ impl Running {
         }
         let (start, p0) = (tokio::time::Instant::now(), paused());
         let loaded = loop {
-            let deadline = (start + wait + paused().saturating_sub(p0))
-                .max(tokio::time::Instant::now() + cdp::PAUSED_POLL);
-            match tokio::time::timeout_at(deadline, ev.recv()).await {
+            let now = tokio::time::Instant::now();
+            let end = start + wait + paused().saturating_sub(p0);
+            // Checked here, not only on a timeout: unrelated events may never let one fire.
+            if now >= end {
+                break false;
+            }
+            // A paused job moves `end` as fast as the clock: wait at least PAUSED_POLL, then
+            // re-read it.
+            match tokio::time::timeout_at(end.max(now + cdp::PAUSED_POLL), ev.recv()).await {
                 Ok(Ok(e))
                     if e.method == "Page.loadEventFired"
                         && e.session_id.as_deref() == Some(sid) =>
@@ -457,11 +463,8 @@ impl Running {
                     }
                 }
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break false,
-                // Paused meanwhile: the deadline moved.
-                Err(_)
-                    if tokio::time::Instant::now() < start + wait + paused().saturating_sub(p0) => {
-                }
-                Err(_) => break false,
+                // Timed out: the loop head decides (a pause meanwhile moved `end`).
+                Err(_) => {}
             }
         };
         let href = self
@@ -652,8 +655,56 @@ mod tests {
         format!("ws://{addr}/devtools/browser/x")
     }
 
+    /// A fake browser whose page never loads (`document.readyState` stays `loading`) while
+    /// unrelated events arrive every 20 ms.
+    async fn chatty() -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = l.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.expect("accept");
+            let ws = tokio_tungstenite::accept_async(s).await.expect("ws");
+            let (mut tx, mut rx) = ws.split();
+            let (out, mut queued) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let ticker = out.clone();
+            tokio::spawn(async move {
+                let mut i = 0u64;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    i += 1;
+                    let junk = json!({"method": "Network.dataReceived", "params": {"i": i}, "sessionId": "S2"});
+                    if ticker.send(junk.to_string()).is_err() {
+                        return;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(t) = queued.recv().await {
+                    if tx.send(Message::Text(t.into())).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            while let Some(Ok(Message::Text(t))) = rx.next().await {
+                let v: Value = serde_json::from_str(t.as_str()).expect("json");
+                let result = match v["method"].as_str().unwrap_or_default() {
+                    "Page.navigate" => json!({"frameId": "F"}),
+                    "Runtime.evaluate" => json!({"result": {"value": "loading"}}),
+                    _ => json!({}),
+                };
+                let _ = out.send(json!({"id": v["id"], "result": result}).to_string());
+            }
+        });
+        format!("ws://{addr}/devtools/browser/x")
+    }
+
     async fn running() -> Running {
-        let cdp = CdpClient::connect(&fake().await, Duration::from_secs(5))
+        running_with(fake().await).await
+    }
+
+    async fn running_with(ws: String) -> Running {
+        let cdp = CdpClient::connect(&ws, Duration::from_secs(5))
             .await
             .expect("connect");
         Running {
@@ -683,6 +734,19 @@ mod tests {
             .await
             .expect("goto");
         assert_eq!(out["loaded"], true, "{out}");
+    }
+
+    #[tokio::test]
+    async fn goto_times_out_while_unrelated_events_keep_coming() {
+        let r = running_with(chatty().await).await;
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            r.goto_session("S2", "https://t.test/", Duration::from_millis(300)),
+        )
+        .await
+        .expect("goto returns once its wait is over")
+        .expect("goto");
+        assert_eq!(out["loaded"], false, "{out}");
     }
 
     #[test]

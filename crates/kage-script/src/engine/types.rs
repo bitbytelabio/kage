@@ -51,6 +51,8 @@ pub struct Request {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// `body` is the base64 of a body that is not UTF-8 text (sent decoded).
+    pub body_base64: bool,
     /// The exchange it derives from.
     pub parent: String,
     /// Derived from a recorded exchange: vault placeholders in its fields stay unexpanded.
@@ -191,6 +193,10 @@ impl Request {
             url,
             headers,
             body,
+            body_base64: m
+                .get("body_base64")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             parent: s_of(m, &["parent", "parent_id"]),
             recorded: m.get("recorded").and_then(Value::as_bool).unwrap_or(false),
             secrets: Vec::new(),
@@ -323,6 +329,9 @@ impl Request {
             "body": self.body,
             "parent": self.parent,
         });
+        if self.body_base64 {
+            v["body_base64"] = json!(true);
+        }
         if self.recorded {
             v["recorded"] = json!(true);
             if !self.placeholders.is_empty() {
@@ -396,7 +405,18 @@ impl Request {
         Ok(())
     }
 
-    fn form_set(&mut self, k: &str, v: &str) {
+    /// Refuses a text edit of a binary (`body_base64`) body.
+    fn text_body(&self, f: &str) -> RResult<()> {
+        if self.body_base64 {
+            return Err(usage(format!(
+                "{f}: the body is binary (body_base64); replace it with .body(...) first"
+            )));
+        }
+        Ok(())
+    }
+
+    fn form_set(&mut self, k: &str, v: &str) -> RResult<()> {
+        self.text_body("form_set")?;
         self.opaque_body |= !self.secrets.is_empty();
         let mut pairs: Vec<(String, String)> = form_urlencoded::parse(self.body.as_bytes())
             .map(|(a, b)| (a.into_owned(), b.into_owned()))
@@ -409,9 +429,11 @@ impl Request {
         if self.header("content-type").is_empty() {
             self.set_header("Content-Type", "application/x-www-form-urlencoded");
         }
+        Ok(())
     }
 
     fn json_set(&mut self, path: &str, v: Value) -> RResult<()> {
+        self.text_body("json_set")?;
         self.opaque_body |= !self.secrets.is_empty();
         let mut doc: Value = if self.body.trim().is_empty() {
             Value::Object(Map::new())
@@ -460,7 +482,8 @@ impl Request {
         Ok(())
     }
 
-    fn raw(&self) -> String {
+    fn raw(&self) -> RResult<String> {
+        self.text_body("raw")?;
         let (target, host) = match url::Url::parse(&self.url) {
             Ok(u) => {
                 let mut t = u.path().to_owned();
@@ -479,9 +502,16 @@ impl Request {
         for (k, v) in &self.headers {
             out.push_str(&format!("{k}: {v}\r\n"));
         }
+        // Raw text is sent as written: it states the length of the body it carries.
+        if !self.body.is_empty()
+            && self.header("content-length").is_empty()
+            && self.header("transfer-encoding").is_empty()
+        {
+            out.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
+        }
         out.push_str("\r\n");
         out.push_str(&self.body);
-        out
+        Ok(out)
     }
 }
 
@@ -509,6 +539,13 @@ pub(crate) fn secret_forms(plain: &str, mask: &str) -> Vec<(String, String)> {
 /// The mask of a value that may hold a secret in any form (no length: see `taint_json`).
 fn opaque(_text: &str) -> String {
     "‹derived›".to_owned()
+}
+
+/// Whether `v` holds a [`Secret`] anywhere (arrays, maps and requests included).
+fn holds_secret(v: &Dynamic) -> bool {
+    let mut found = Vec::new();
+    collect_secrets(v, &mut found);
+    !found.is_empty()
 }
 
 pub(crate) fn collect_secrets(v: &Dynamic, out: &mut Vec<(String, String)>) {
@@ -628,7 +665,12 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
         Ok(from_json(v.get("items").cloned().unwrap_or(Value::Null)))
     });
     let c = Arc::clone(caller);
+    // Profile methods call the registry directly, past the engine's secret policy: a Secret
+    // would reach the browser as plaintext.
     engine.register_fn("set_cookies", move |p: &mut Profile, v: Array| {
+        if v.iter().any(holds_secret) {
+            return Err(super::secret_refused("browser.set_cookies"));
+        }
         let arr = Value::Array(v.iter().map(|d| to_json(d, Mode::Arg)).collect());
         call(
             &c,
@@ -650,7 +692,11 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     });
     let c = Arc::clone(caller);
     engine.register_fn("cdp", move |p: &mut Profile, method: &str, params: RMap| {
-        let params = to_json(&Dynamic::from_map(params), Mode::Arg);
+        let params = Dynamic::from_map(params);
+        if holds_secret(&params) {
+            return Err(super::secret_refused("browser.cdp"));
+        }
+        let params = to_json(&params, Mode::Arg);
         call(
             &c,
             "browser.cdp",
@@ -813,6 +859,7 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
         r.read_field(&r.body, r.opaque_body)
     });
     engine.register_get("parent", |r: &mut Request| r.masked(&r.parent));
+    engine.register_get("body_base64", |r: &mut Request| r.body_base64);
     engine.register_get("headers", |r: &mut Request| {
         Dynamic::from_array(
             r.headers
@@ -871,13 +918,17 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
             Ok(r.clone())
         },
     );
-    engine.register_fn("form_set", |r: &mut Request, k: &str, v: Dynamic| {
-        r.taint(&v);
-        let t = value_text(&v);
-        r.own(&t);
-        r.form_set(k, &t);
-        r.clone()
-    });
+    engine.register_fn(
+        "form_set",
+        |r: &mut Request, k: &str, v: Dynamic| -> RResult<Request> {
+            r.text_body("form_set")?;
+            r.taint(&v);
+            let t = value_text(&v);
+            r.own(&t);
+            r.form_set(k, &t)?;
+            Ok(r.clone())
+        },
+    );
     engine.register_fn(
         "json_set",
         |r: &mut Request, path: &str, v: Dynamic| -> RResult<Request> {
@@ -891,13 +942,14 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     engine.register_fn("body", |r: &mut Request, b: Dynamic| {
         r.taint(&b);
         r.body = value_text(&b);
+        r.body_base64 = false;
         let t = r.body.clone();
         r.own(&t);
         r.clone()
     });
     // A request carrying secrets is a Secret as raw text: sendable, printed masked.
     engine.register_fn("raw", |r: &mut Request| -> RResult<Dynamic> {
-        let raw = r.raw();
+        let raw = r.raw()?;
         // Raw text loses which placeholders are the target's: one it wrote would be filled in.
         if let Some(p) = r.foreign_placeholder(&raw) {
             return Err(usage(format!(
@@ -1011,8 +1063,40 @@ mod tests {
         );
         assert!(
             r.raw()
+                .expect("text body")
                 .starts_with("GET /api/users/7?y=2 HTTP/1.1\r\nHost: a.t\r\n")
         );
+    }
+
+    #[test]
+    fn raw_states_body_length() {
+        let mut r = Request {
+            method: "POST".into(),
+            url: "https://a.t/p".into(),
+            body: "abc".into(),
+            ..Request::default()
+        };
+        assert!(r.raw().expect("text").contains("Content-Length: 3\r\n"));
+        r.body.clear();
+        assert!(!r.raw().expect("text").contains("Content-Length"));
+        r.set_header("Content-Length", "9");
+        r.body = "abc".into();
+        assert_eq!(r.raw().expect("text").matches("Content-Length").count(), 1);
+    }
+
+    #[test]
+    fn request_body_base64_round_trips() {
+        let m =
+            json!({"method": "POST", "url": "https://a.t/", "body": "H4sI", "body_base64": true});
+        let mut r = Request::from_json(m.as_object().expect("map"));
+        assert!(r.body_base64);
+        assert_eq!(r.to_json()["body_base64"], json!(true));
+        assert!(r.raw().is_err(), "a binary body has no raw text");
+        assert!(r.json_set("a", json!(1)).is_err());
+        assert!(r.form_set("a", "1").is_err());
+        r.body = "x".into();
+        r.body_base64 = false;
+        assert!(r.to_json().get("body_base64").is_none());
     }
 
     #[test]

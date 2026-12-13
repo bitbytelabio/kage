@@ -422,6 +422,36 @@ fn scan_policy_disables_filters_and_scales_strength() {
 }
 
 #[test]
+fn ci_plan_steps_get_their_own_idempotency_keys() {
+    let p = Project::new("p2-plan-idem");
+    let file = p.root.join("proj/idem.yaml");
+    std::fs::write(
+        &file,
+        "scope:\n  include: [\"a.test\", \"b.test\"]\n  exclude: [\"c.test\"]\nfail_on: none\ntimeout: 1m\n",
+    )
+    .unwrap();
+    for run in 0..2 {
+        let out = p.kage(
+            "t",
+            &[
+                "--idempotency-key",
+                "ci-1",
+                "plan",
+                "run",
+                file.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "run {run}: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
 fn ci_plan_runs_jobs_reports_and_fails_on_findings() {
     let p = Project::new("p2-plan");
     let app = Target::start(|r| {

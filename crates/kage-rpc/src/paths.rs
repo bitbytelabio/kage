@@ -13,6 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -151,10 +152,28 @@ impl Record {
     }
 }
 
-/// Writes `bytes` to `path` through a 0600 temp file and a rename.
+/// Temp-file names of [`write_atomic_0600`] taken by this process.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `bytes` to `path` through a 0600 temp file and a rename. Every call has its own
+/// temp file, so concurrent writers never interleave; a failed write leaves none behind.
 pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    {
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write_atomic_0600: path has no file name",
+            )
+        })?
+        .to_os_string();
+    name.push(format!(
+        ".tmp{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = path.with_file_name(name);
+    let res = (|| {
         let mut f = OpenOptions::new()
             .write(true)
             .create(true)
@@ -162,9 +181,13 @@ pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .mode(0o600)
             .open(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        f.sync_all()
+    })()
+    .and_then(|()| fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path)
+    res
 }
 
 /// Creates `dir` (and parents) and sets it to 0700.
@@ -187,6 +210,37 @@ pub fn open_lock(path: &Path) -> io::Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_atomic_0600_parallel_writers_never_collide() {
+        let dir = std::env::temp_dir().join(format!("kage-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.json");
+        std::thread::scope(|s| {
+            for t in 0..8u8 {
+                let path = &path;
+                s.spawn(move || {
+                    let body = vec![b'a' + t; 64 * 1024];
+                    for _ in 0..32 {
+                        write_atomic_0600(path, &body).expect("write");
+                    }
+                });
+            }
+        });
+        let got = fs::read(&path).unwrap();
+        assert_eq!(got.len(), 64 * 1024);
+        assert!(
+            got.iter().all(|&b| b == got[0]),
+            "one writer's bytes, whole"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp file left");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn socket_path_fits_sun_path() {

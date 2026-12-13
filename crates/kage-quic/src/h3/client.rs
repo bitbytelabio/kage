@@ -540,7 +540,10 @@ impl SendRequest {
             fields.push((p.as_bytes().to_vec(), v));
         }
         for (n, v) in &parts.headers {
-            if n == http::header::HOST || body::is_connection_specific(n.as_str(), v.as_bytes()) {
+            // A `host` that differs from `:authority` is a deliberate edit: it goes out as is.
+            if (n == http::header::HOST && v.as_bytes() == authority.as_slice())
+                || body::is_connection_specific(n.as_str(), v.as_bytes())
+            {
                 continue;
             }
             fields.push((n.as_str().as_bytes().to_vec(), v.as_bytes().to_vec()));

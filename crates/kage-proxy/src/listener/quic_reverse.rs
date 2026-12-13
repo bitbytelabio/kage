@@ -263,7 +263,7 @@ pub(crate) async fn relay_opaque(
     let Ok(up) = UdpSocket::bind(local).await else {
         return;
     };
-    if bind(&up).is_err() {
+    if crate::net_rules::binds_to_tun_if(target) && bind(&up).is_err() {
         return;
     }
     if up.connect(target).await.is_err() {

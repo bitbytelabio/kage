@@ -10,7 +10,7 @@ use hyper::body::Body as HyperBody;
 use hyper_util::rt::TokioIo;
 use tokio_rustls::TlsConnector;
 
-use super::body::{HttpBody, RecvBody, full_body_with_trailers};
+use super::body::{HttpBody, RecvBody, declare_trailers, full_body_with_trailers, unsized_body};
 use super::response::is_upstream_close;
 use super::{H2Upstream, HyperH2Sender, ProxyCore, UpstreamTransport};
 use crate::connection::{ConnContext, ServerConn};
@@ -113,9 +113,30 @@ pub(super) fn build_outgoing_request(
             req.raw.host.as_str()
         }
     };
+    // An edited Host (Intercept, rewrite rule, hook) on HTTP/2 and HTTP/3: a valid authority
+    // becomes :authority; anything else goes out as a literal `host` field beside it.
+    let url_authority = req.url.authority().map_or("", Authority::as_str);
+    let host_edit = (use_h2
+        && !host_from_header.is_empty()
+        && !host_from_header.eq_ignore_ascii_case(url_authority))
+    .then_some(host_from_header.as_str());
+    let edit_authority = host_edit.and_then(|h| h.parse::<Authority>().ok());
+    let raw_host_field = host_edit.is_some() && edit_authority.is_none();
     let uri = if use_h2 {
         if req.url.scheme().is_some() {
-            req.url.clone()
+            match edit_authority {
+                Some(auth) => {
+                    let mut parts = req.url.clone().into_parts();
+                    parts.authority = Some(auth);
+                    Uri::from_parts(parts).map_err(|e| {
+                        ProxyError::Other(format!(
+                            "invalid target uri {:?}: {e}",
+                            req.url.to_string()
+                        ))
+                    })?
+                }
+                None => req.url.clone(),
+            }
         } else if req.url.path_and_query().is_some_and(|p| p.as_str() == "*") {
             // OPTIONS * on HTTP/2: preserve asterisk path and pass authority via Host header.
             http::Uri::from_static("*")
@@ -147,6 +168,13 @@ pub(super) fn build_outgoing_request(
     let mut builder = Request::builder().method(method).uri(uri);
     builder = builder.version(if use_h2 { version } else { Version::HTTP_11 });
 
+    // HTTP/1.1 trailers ride on chunked coding: a sized body would be framed by its length.
+    let has_req_trailers = req.trailers.as_ref().is_some_and(|t| !t.is_empty());
+    let body = if has_req_trailers && !use_h2 {
+        unsized_body(body)
+    } else {
+        body
+    };
     let mut out_req = builder
         .body(body)
         .map_err(|e| ProxyError::Other(format!("build upstream request: {e}")))?;
@@ -160,6 +188,11 @@ pub(super) fn build_outgoing_request(
     if (!use_h2 || is_asterisk_uri)
         && !host_str.is_empty()
         && let Ok(hv) = HeaderValue::from_str(host_str)
+    {
+        headers.insert(http::header::HOST, hv);
+    } else if raw_host_field
+        && let Some(v) = req.header.values("Host").first()
+        && let Ok(hv) = HeaderValue::from_bytes(v)
     {
         headers.insert(http::header::HOST, hv);
     }
@@ -178,7 +211,6 @@ pub(super) fn build_outgoing_request(
     // For buffered bodies on POST/PUT/PATCH, ensure Content-Length is set (even if 0); it keeps
     // the client's position when the client sent one. Skip Content-Length on HTTP/1.1 when
     // request trailers are present so hyper uses chunked encoding.
-    let has_req_trailers = req.trailers.as_ref().is_some_and(|t| !t.is_empty());
     // An Intercept edit may keep the Content-Length it typed.
     let typed_length = match req.header.values("Content-Length").first() {
         Some(v) if req.keep_length => {
@@ -241,6 +273,12 @@ pub(super) fn build_outgoing_request(
 
     if let Some(cl) = content_length.filter(|_| content_length_pending) {
         headers.insert(http::header::CONTENT_LENGTH, cl);
+    }
+    if has_req_trailers && !use_h2 {
+        declare_trailers(
+            headers,
+            req.trailers.iter().flat_map(|t| t.iter().map(|(k, _)| k)),
+        );
     }
     if use_h2 {
         // HTTP/2 and HTTP/3 forbid connection-specific headers and require lowercase "trailers"
@@ -603,4 +641,90 @@ async fn send_h1(
         .await
         .map(|r| r.map(RecvBody::Hyper))
         .map_err(|e| map_hyper_error(&e, is_head))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forward::body::full_body;
+
+    fn flow(url: &str, host: &str) -> FlowRequest {
+        let mut header = Headers::new();
+        header.set("Host", host.as_bytes().to_vec());
+        FlowRequest::new(
+            "GET".to_owned(),
+            url.parse().expect("url"),
+            "HTTP/2.0".to_owned(),
+            header,
+            host.to_owned(),
+        )
+    }
+
+    fn build(req: &FlowRequest, version: Version) -> Request<HttpBody> {
+        build_outgoing_request(req, full_body(Vec::new()), version).expect("request")
+    }
+
+    #[test]
+    fn h2_edited_host_becomes_authority() {
+        let out = build(
+            &flow("https://a.example/x", "b.example:8443"),
+            Version::HTTP_2,
+        );
+        assert_eq!(out.uri().to_string(), "https://b.example:8443/x");
+        assert!(out.headers().get(http::header::HOST).is_none());
+    }
+
+    #[test]
+    fn h3_edited_host_becomes_authority() {
+        let out = build(
+            &flow("https://a.example/x", "b.example:8443"),
+            Version::HTTP_3,
+        );
+        assert_eq!(out.uri().to_string(), "https://b.example:8443/x");
+        assert!(out.headers().get(http::header::HOST).is_none());
+    }
+
+    #[test]
+    fn h2_invalid_host_payload_sent_as_host_field() {
+        let out = build(
+            &flow("https://a.example/x", "evil.example/x"),
+            Version::HTTP_2,
+        );
+        assert_eq!(out.uri().to_string(), "https://a.example/x");
+        assert_eq!(out.headers()[http::header::HOST], "evil.example/x");
+    }
+
+    #[test]
+    fn h2_unedited_host_sends_no_host_field() {
+        let out = build(&flow("https://a.example/x", "A.example"), Version::HTTP_2);
+        assert_eq!(out.uri().to_string(), "https://a.example/x");
+        assert!(out.headers().get(http::header::HOST).is_none());
+    }
+
+    #[test]
+    fn http1_request_trailers_are_chunked_and_declared() {
+        let mut req = flow("https://a.example/x", "a.example");
+        req.method = "POST".to_owned();
+        let mut trailers = Headers::new();
+        trailers.set("x-checksum", b"1".to_vec());
+        let body = full_body_with_trailers(b"hello".to_vec(), Some(trailers.to_http_headers()));
+        req.trailers = Some(trailers);
+        let out = build_outgoing_request(&req, body, Version::HTTP_11).expect("request");
+        assert!(out.headers().get(http::header::CONTENT_LENGTH).is_none());
+        assert_eq!(out.headers()[http::header::TRAILER], "x-checksum");
+        assert_eq!(out.body().size_hint().exact(), None);
+    }
+
+    #[test]
+    fn h2_request_trailers_keep_content_length() {
+        let mut req = flow("https://a.example/x", "a.example");
+        req.method = "POST".to_owned();
+        let mut trailers = Headers::new();
+        trailers.set("x-checksum", b"1".to_vec());
+        let body = full_body_with_trailers(b"hello".to_vec(), Some(trailers.to_http_headers()));
+        req.trailers = Some(trailers);
+        let out = build_outgoing_request(&req, body, Version::HTTP_2).expect("request");
+        assert_eq!(out.headers()[http::header::CONTENT_LENGTH], "5");
+        assert!(out.headers().get(http::header::TRAILER).is_none());
+    }
 }

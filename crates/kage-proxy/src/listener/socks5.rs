@@ -832,29 +832,61 @@ where
     let last_active = Arc::new(Mutex::new(Instant::now()));
     let c2s_last = Arc::clone(&last_active);
     let s2c_last = Arc::clone(&last_active);
+    // A half that fails or idles out ends the other one too: its peer is gone, and the other
+    // half would otherwise wait out a long idle timeout on a dead connection.
+    let (abort_tx, abort_rx) = watch::channel(false);
+    let (mut c2s_abort, mut s2c_abort) = (abort_rx.clone(), abort_rx);
     let c2s_fut = async {
         let mut stop = c2s_stop;
-        let (cap, eof) =
-            relay_half_shared(&mut up_w, &mut cli_r, max_bytes, idle, &mut stop, &c2s_last).await;
-        if eof && !*stop.borrow() {
-            tokio::select! {
-                biased;
-                _ = wait_stop(&mut stop) => {}
-                _ = tokio::time::timeout(Duration::from_secs(2), up_w.shutdown()) => {}
+        let (cap, end) = relay_half_shared(
+            &mut up_w,
+            &mut cli_r,
+            max_bytes,
+            idle,
+            &mut stop,
+            &mut c2s_abort,
+            &c2s_last,
+        )
+        .await;
+        match end {
+            HalfEnd::Eof if !*stop.borrow() => {
+                tokio::select! {
+                    biased;
+                    _ = wait_stop(&mut stop) => {}
+                    _ = tokio::time::timeout(Duration::from_secs(2), up_w.shutdown()) => {}
+                }
             }
+            HalfEnd::Error | HalfEnd::Idle => {
+                let _ = abort_tx.send(true);
+            }
+            _ => {}
         }
         cap
     };
     let s2c_fut = async {
         let mut stop = s2c_stop;
-        let (cap, eof) =
-            relay_half_shared(&mut cli_w, &mut up_r, max_bytes, idle, &mut stop, &s2c_last).await;
-        if eof && !*stop.borrow() {
-            tokio::select! {
-                biased;
-                _ = wait_stop(&mut stop) => {}
-                _ = tokio::time::timeout(Duration::from_secs(2), cli_w.shutdown()) => {}
+        let (cap, end) = relay_half_shared(
+            &mut cli_w,
+            &mut up_r,
+            max_bytes,
+            idle,
+            &mut stop,
+            &mut s2c_abort,
+            &s2c_last,
+        )
+        .await;
+        match end {
+            HalfEnd::Eof if !*stop.borrow() => {
+                tokio::select! {
+                    biased;
+                    _ = wait_stop(&mut stop) => {}
+                    _ = tokio::time::timeout(Duration::from_secs(2), cli_w.shutdown()) => {}
+                }
             }
+            HalfEnd::Error | HalfEnd::Idle => {
+                let _ = abort_tx.send(true);
+            }
+            _ => {}
         }
         cap
     };
@@ -874,9 +906,31 @@ where
     R: AsyncRead + Unpin,
 {
     let last_active = Mutex::new(Instant::now());
-    relay_half_shared(dst, src, max_bytes, idle, &mut stop_rx, &last_active)
-        .await
-        .0
+    let (_keep, mut never) = watch::channel(false);
+    relay_half_shared(
+        dst,
+        src,
+        max_bytes,
+        idle,
+        &mut stop_rx,
+        &mut never,
+        &last_active,
+    )
+    .await
+    .0
+}
+
+/// How one relay direction ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HalfEnd {
+    /// The source closed cleanly (half-close: the other direction may go on).
+    Eof,
+    /// A read or write failed or timed out.
+    Error,
+    /// No byte moved in either direction for the idle timeout.
+    Idle,
+    /// The listener stopped or the other direction aborted.
+    Stopped,
 }
 
 async fn relay_half_shared<W, R>(
@@ -885,8 +939,9 @@ async fn relay_half_shared<W, R>(
     max_bytes: i64,
     idle: Duration,
     stop_rx: &mut watch::Receiver<bool>,
+    abort_rx: &mut watch::Receiver<bool>,
     last_active: &Mutex<Instant>,
-) -> (LimitedCapture, bool)
+) -> (LimitedCapture, HalfEnd)
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -895,13 +950,14 @@ where
     let mut buf = vec![0u8; 32 * 1024];
     loop {
         if *stop_rx.borrow() {
-            return (cap, false);
+            return (cap, HalfEnd::Stopped);
         }
         let read_res = loop {
             if idle.is_zero() {
                 break tokio::select! {
                     biased;
-                    _ = wait_stop(stop_rx) => return (cap, false),
+                    _ = wait_stop(stop_rx) => return (cap, HalfEnd::Stopped),
+                    _ = wait_stop(abort_rx) => return (cap, HalfEnd::Stopped),
                     r = src.read(&mut buf) => r,
                 };
             }
@@ -910,12 +966,13 @@ where
                 .unwrap_or_else(|e| e.into_inner())
                 .elapsed();
             if elapsed >= idle {
-                return (cap, false);
+                return (cap, HalfEnd::Idle);
             }
             let rem = idle - elapsed;
             tokio::select! {
                 biased;
-                _ = wait_stop(stop_rx) => return (cap, false),
+                _ = wait_stop(stop_rx) => return (cap, HalfEnd::Stopped),
+                _ = wait_stop(abort_rx) => return (cap, HalfEnd::Stopped),
                 r = src.read(&mut buf) => break r,
                 () = tokio::time::sleep(rem) => {
                     if last_active
@@ -924,15 +981,15 @@ where
                         .elapsed()
                         >= idle
                     {
-                        return (cap, false);
+                        return (cap, HalfEnd::Idle);
                     }
                 }
             }
         };
         let n = match read_res {
-            Ok(0) => return (cap, true),
+            Ok(0) => return (cap, HalfEnd::Eof),
             Ok(n) => n,
-            Err(_) => return (cap, false),
+            Err(_) => return (cap, HalfEnd::Error),
         };
         *last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         let chunk = &buf[..n];
@@ -949,11 +1006,12 @@ where
         };
         let write_res = tokio::select! {
             biased;
-            _ = wait_stop(stop_rx) => return (cap, false),
+            _ = wait_stop(stop_rx) => return (cap, HalfEnd::Stopped),
+            _ = wait_stop(abort_rx) => return (cap, HalfEnd::Stopped),
             r = write_fut => r,
         };
         if write_res.is_err() {
-            return (cap, false);
+            return (cap, HalfEnd::Error);
         }
         *last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
@@ -964,5 +1022,64 @@ pub(crate) fn ip_to_v4(ip: IpAddr) -> Option<Ipv4Addr> {
     match ip {
         IpAddr::V4(v4) => Some(v4),
         IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// An upstream whose reads fail with a reset and whose writes succeed.
+    struct ResetIo;
+
+    impl AsyncRead for ResetIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+
+    impl AsyncWrite for ResetIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_pair_ends_both_halves_when_one_side_resets() {
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let relay = Relay {
+            max_bytes: 1024,
+            idle: Duration::from_secs(120),
+            stops: [stop_rx.clone(), stop_rx],
+        };
+        tokio::time::timeout(Duration::from_secs(5), relay_pair(client, ResetIo, relay))
+            .await
+            .expect("the client half ends with the upstream");
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut buf))
+            .await
+            .expect("peer sees the close")
+            .expect("read");
+        assert_eq!(n, 0, "the client gets EOF");
     }
 }

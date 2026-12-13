@@ -1603,6 +1603,100 @@ async fn client_fingerprints_dedupe_and_fingerprint_replay() {
     tr.close().expect("close");
 }
 
+/// A TLS origin offering `h2` and `http/1.1` that serves HTTP/1.1 and reports the ALPN each
+/// connection negotiated.
+#[cfg(feature = "browser-fingerprint")]
+async fn spawn_alpn_origin() -> (
+    SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut cfg = (*make_localhost_tls()).clone();
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = ln.local_addr().expect("origin addr");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            let (acc, tx) = (acceptor.clone(), tx.clone());
+            tokio::spawn(async move {
+                let Ok(s) = acc.accept(tcp).await else {
+                    return;
+                };
+                let alpn = s.get_ref().1.alpn_protocol().unwrap_or_default().to_vec();
+                let _ = tx.send(alpn);
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(build_resp(
+                        "text/plain",
+                        None,
+                        Bytes::from_static(b"ok"),
+                    ))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(s), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, rx, task)
+}
+
+#[cfg(feature = "browser-fingerprint")]
+#[tokio::test]
+async fn fingerprint_replay_honors_explicit_http1() {
+    let tmp = TempDir::new("fp-http1");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    // Recorded against an HTTP/1.1-only origin: the client's hello (and its ALPN list) is kept.
+    let (rec_addr, rec_task) = spawn_origin(Some(TlsAcceptor::from(make_localhost_tls()))).await;
+    timeout(
+        TEST_TIMEOUT,
+        proxy_client(&tr)
+            .get(format!("https://localhost:{}/a", rec_addr.port()))
+            .send(),
+    )
+    .await
+    .expect("request timeout")
+    .expect("request");
+    tr.flush();
+    let conn = Connection::open(tmp.path().join("_index/index.sqlite")).expect("open sqlite");
+    let parent: String = conn
+        .query_row(
+            "SELECT id FROM exchanges WHERE fp_id<>'' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("a fingerprinted exchange");
+    drop(conn);
+
+    let (addr, mut alpns, origin_task) = spawn_alpn_origin().await;
+    let res = tr
+        .replay(
+            ReplayRequest {
+                method: "GET".into(),
+                url: format!("https://localhost:{}/b", addr.port()),
+                mode: ReplayMode::Fingerprint,
+                parent_id: parent,
+                http_version: Some(ReplayHttp::Http1),
+                ..Default::default()
+            },
+            Some(tokio::time::Instant::now() + TEST_TIMEOUT),
+        )
+        .await
+        .expect("fingerprint replay");
+    assert_eq!(res.http_version, ReplayHttp::Http1);
+    assert_eq!(res.body, b"ok");
+    assert_eq!(
+        alpns.recv().await.expect("origin saw a connection"),
+        b"http/1.1"
+    );
+
+    origin_task.abort();
+    rec_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
 // ---------------------------------------------------------------- 8. HAR 1.2 & Archive v1/v2
 
 #[test]

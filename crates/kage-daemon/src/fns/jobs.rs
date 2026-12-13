@@ -79,22 +79,33 @@ pub(crate) fn raw_request(d: &Draft) -> Result<(String, String), CallError> {
         Some(p) => format!("{}:{p}", u.host_str().unwrap_or_default()),
         None => u.host_str().unwrap_or_default().to_owned(),
     };
-    let mut s = format!("{} {target} HTTP/1.1\r\nHost: {host}\r\n", d.method);
-    let mut has_len = false;
+    let body = std::str::from_utf8(&d.body).map_err(|_| {
+        CallError::usage(
+            "request body is not UTF-8 text: this job templates a text request (pass body or raw)",
+        )
+    })?;
+    // One Host (the draft's own, which may hold a payload marker, else the URL's) and the
+    // length of the body actually sent: duplicates or a stale length desync the server.
+    let host_line = d
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map_or(host.as_str(), |(_, v)| v.as_str());
+    let mut s = format!("{} {target} HTTP/1.1\r\nHost: {host_line}\r\n", d.method);
     for (k, v) in &d.headers {
-        if k.eq_ignore_ascii_case("content-length") {
-            has_len = true;
-        }
-        if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("transfer-encoding") {
+        if ["host", "content-length", "connection", "transfer-encoding"]
+            .iter()
+            .any(|h| k.eq_ignore_ascii_case(h))
+        {
             continue;
         }
         s.push_str(&format!("{k}: {v}\r\n"));
     }
-    if !has_len && !d.body.is_empty() {
-        s.push_str(&format!("Content-Length: {}\r\n", d.body.len()));
+    if !body.is_empty() {
+        s.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     s.push_str("\r\n");
-    s.push_str(&d.body);
+    s.push_str(body);
     Ok((s, endpoint_of(&u)))
 }
 
@@ -668,7 +679,7 @@ fn fill(template: &str, words: &[String]) -> String {
 async fn start_ws_intruder(cx: &Cx, v: &Value, resume: Option<Resume>) -> Result<Value, CallError> {
     let a = Args::new("job.start", v);
     let raw_url = a.req_str("url")?;
-    let mut message = a.req_str("message")?;
+    let mut message = a.req_text("message")?;
     let payloads: Vec<String> = a.strings("payloads");
     let max = a.i64_or("max_requests", DEFAULT_MAX_REQUESTS)?.max(1);
     let at = positions(&message, &a, "message")?;
@@ -1334,7 +1345,13 @@ fn start_scan(
         })
         .sum();
     let planned = planned as i64;
-    let spec = json!({"targets": ids.len(), "checks": checks.iter().map(|c| &c.name).collect::<Vec<_>>(), "persona": persona});
+    let browser = a.str("browser");
+    let spec = json!({"targets": ids.len(), "checks": checks.iter().map(|c| &c.name).collect::<Vec<_>>(), "persona": persona, "browser": browser});
+    // The DOM checks trace pages in a browser: without one they skip, said at the start.
+    let dom_skipped = browser.is_none()
+        && checks
+            .iter()
+            .any(|c| ["dom-xss", "dom-redirect", "postmessage"].contains(&c.name.as_str()));
     let rate = rps(cx, a)?;
     let job = Resume::or_new(resume, || {
         cx.d.jobs.create(
@@ -1356,6 +1373,7 @@ fn start_scan(
     cx2.job = Some(Arc::clone(&live.ctl));
     cx2.rps = Some(rate);
     cx2.scan_threshold = Some(threshold);
+    cx2.browser = browser.map(Arc::from);
     tokio::task::spawn_blocking(move || {
         let d = Arc::clone(&cx2.d);
         let mut filed = 0;
@@ -1449,7 +1467,14 @@ fn start_scan(
             json!({"issues": filed, "errors": errors}),
         );
     });
-    Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
+    let mut out =
+        json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned});
+    if dom_skipped {
+        out["warnings"] = json!([
+            "dom-xss, dom-redirect and postmessage need a browser: start the scan with --browser PROFILE; they were skipped"
+        ]);
+    }
+    Ok(out)
 }
 
 fn start_script(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, CallError> {
@@ -1738,6 +1763,52 @@ fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, C
 }
 
 /// Waits ≤ `secs` for a job; `{pending: true}` when it is still running.
+/// A row's payload words as shown: a sequencer row's words are the token it sampled, redacted
+/// unless `raw`.
+fn shown_words(kind: &str, words: &str, raw: bool) -> String {
+    if kind == "sequencer" && !raw && !words.is_empty() {
+        kage_view::redact_value(words)
+    } else {
+        words.to_owned()
+    }
+}
+
+/// Redacts a sequencer job's stored report (its alphabet and bit values spell out the tokens)
+/// unless `raw`.
+fn redact_job(out: &mut Value, raw: bool) {
+    if out["kind"] == "sequencer"
+        && !raw
+        && let Some(r) = out.pointer_mut("/result/report")
+    {
+        super::seq::redact_report(r);
+    }
+}
+
+/// Whether a job read shows sequencer tokens as sampled: scripts, or `reveal` (audited) on a
+/// direct call; never when the session forbids reveals.
+async fn job_reveal(cx: &Cx, a: &Args<'_>, id: i64) -> Result<bool, CallError> {
+    let reveal = a.bool("reveal")?;
+    if reveal && !cx.exec {
+        let (cx2, obj) = (
+            cx.clone(),
+            Handle::new(Kind::Job, id.to_string()).to_string(),
+        );
+        tokio::task::spawn_blocking(move || super::vault::audit_reveal(&cx2, &obj))
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))?;
+    }
+    Ok((cx.exec || reveal) && !cx.s.reveal_never())
+}
+
+/// Shows each item's `words` as [`shown_words`] does.
+fn show_words(items: &mut [Value], kind: &str, raw: bool) {
+    for it in items {
+        if let Some(w) = it["words"].as_str() {
+            it["words"] = json!(shown_words(kind, w, raw));
+        }
+    }
+}
+
 async fn wait(cx: &Cx, id: i64, secs: u64) -> Result<Value, CallError> {
     if let Some(mut live) = cx.d.jobs.live(id) {
         let _ = tokio::time::timeout(Duration::from_secs(secs), live.done.wait_for(|d| *d)).await;
@@ -1807,7 +1878,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("base_input", "string", "intruder: target.base_input of the script"),
                 ("max_pages", "int", "crawl: pages fetched (default 200)"),
                 ("max_depth", "int", "crawl: link depth from the seeds (default 5)"),
-                ("browser", "string", "crawl: load pages in this browser profile (DOM links, XHR captured) instead of fetching them"),
+                ("browser", "string", "crawl: load pages in this browser profile (DOM links, XHR captured) instead of fetching them; scan: the profile the DOM checks (dom-xss, dom-redirect, postmessage) trace pages in"),
                 ("spa", "bool", "crawl: with --browser, explore app states: click buttons, submit forms, follow client-side routes (rows via spa list the XHR/fetch endpoints each action called)"),
                 ("submit_forms", "bool", "crawl: also POST the forms found with default values (spa: submit non-GET forms)"),
                 ("avoid", "string", "crawl: regex of element texts never clicked (default: logout, sign out, delete, remove, destroy, unsubscribe, deactivate, cancel)"),
@@ -1883,7 +1954,8 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                     .map_err(|e| CallError::runtime(e.to_string()))??;
                     crate::egress::check(cx, &draft.url).await?;
                     let mut v3 = v.clone();
-                    v3["req"] = json!({"method": draft.method, "url": draft.url, "headers": draft.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(), "body": draft.body, "parent": draft.parent});
+                    v3["req"] = json!({"method": draft.method, "url": draft.url, "headers": draft.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(), "parent": draft.parent});
+                    super::http::body_fields(&draft.body, &mut v3["req"]);
                     if let Some(raw) = draft.raw {
                         v3["req"]["raw"] = json!(raw);
                     }
@@ -1942,6 +2014,9 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                         && cx.d.traffic.sessions().snapshot(p).is_none()
                     {
                         return Err(CallError::not_found(format!("persona {p}")));
+                    }
+                    if let Some(b) = a.str("browser") {
+                        super::browser::profile_of(&cx.d, &b)?;
                     }
                     start_scan(cx, &a, ids, origins, checks, threshold, persona, resume)
                 }
@@ -2016,18 +2091,25 @@ fn page_start(rows: &[jobs::Ranked], sort: &str, n: i64, key: Option<i64>) -> us
 fn register_more(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.show", Effect::Reads)
-            .doc("A job: state, progress, error, result, row and anomaly counts and its top 5 anomalies.")
+            .doc("A job: state, progress, error, result, row and anomaly counts and its top 5 anomalies. A sequencer job's tokens and report are redacted unless reveal (audited).")
             .arg("job", "string", "job id or kage://job/ handle")
-            .returns("map"),
+            .returns("map")
+            .opts(&[("reveal", "bool", "sequencer tokens and report unredacted (audited)")])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("job.show", &v);
             let id = job_id(&a.req_str("job")?)?;
             let mut out = jobs::get(&cx.d.state, id)?.ok_or_else(|| CallError::not_found(format!("no job {id}")))?;
+            let raw = job_reveal(&cx, &a, id).await?;
+            let kind = out["kind"].as_str().unwrap_or_default().to_owned();
             let mut r = ranked_async(&cx, id).await?;
             out["rows"] = json!(r.len());
             out["anomalies"] = json!(r.iter().filter(|x| x.anomaly >= ANOMALY_AT).count());
             r.sort_by(|x, y| y.anomaly.total_cmp(&x.anomaly));
-            out["top"] = Value::Array(r.iter().take(5).filter(|x| x.anomaly > 0.0).map(jobs::ranked_json).collect());
+            let mut top: Vec<Value> = r.iter().take(5).filter(|x| x.anomaly > 0.0).map(jobs::ranked_json).collect();
+            show_words(&mut top, &kind, raw);
+            out["top"] = Value::Array(top);
+            redact_job(&mut out, raw);
             Ok(out)
         },
     );
@@ -2043,10 +2125,18 @@ fn register_more(r: &mut Registry<Cx>) {
                 ("after", "int", "cursor: rows after the row with this n in this order (meta.next of the previous page; stable while a job adds rows)"),
                 ("status", "int", "only this status"),
                 ("min_anomaly", "float", "only rows scoring at least this"),
-            ]),
+                ("reveal", "bool", "sequencer tokens and report unredacted (audited)"),
+            ])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("job.rows", &v);
             let id = job_id(&a.req_str("job")?)?;
+            let kind = jobs::get(&cx.d.state, id)?
+                .ok_or_else(|| CallError::not_found(format!("no job {id}")))?["kind"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let raw = job_reveal(&cx, &a, id).await?;
             let sort = a.str_or("sort", "n");
             if !["n", "anomaly", "status", "len", "length", "time"].contains(&sort.as_str()) {
                 return Err(CallError::usage(format!("sort must be n, anomaly, status, len or time, got {sort:?}")));
@@ -2077,7 +2167,8 @@ fn register_more(r: &mut Registry<Cx>) {
                 Some((n, key)) => page_start(&r, &sort, n, key),
                 None => offset,
             };
-            let items: Vec<Value> = r.iter().skip(start).take(limit).map(jobs::ranked_json).collect();
+            let mut items: Vec<Value> = r.iter().skip(start).take(limit).map(jobs::ranked_json).collect();
+            show_words(&mut items, &kind, raw);
             let shown = items.len();
             let mut meta = json!({"total": total, "matched": matched, "offset": start, "shown": shown});
             if total == jobs::MAX_RANKED {
@@ -2091,15 +2182,19 @@ fn register_more(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("job.wait", Effect::Reads)
-            .doc("Waits up to `timeout` seconds (≤ 55, default 50) for a job to end; still running → {pending: true} (CLI exit 5: wait again).")
+            .doc("Waits up to `timeout` seconds (≤ 55, default 50) for a job to end; still running → {pending: true} (CLI exit 5: wait again). A sequencer job's report is redacted unless reveal (audited).")
             .arg("job", "string", "job id or handle")
             .returns("map")
-            .opts(&[("timeout", "int", "seconds (default 50)")]),
+            .opts(&[("timeout", "int", "seconds (default 50)"), ("reveal", "bool", "sequencer tokens and report unredacted (audited)")])
+            .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("job.wait", &v);
             let id = job_id(&a.req_str("job")?)?;
             let secs = u64::try_from(a.i64_or("timeout", 50)?.clamp(0, 55)).unwrap_or(50);
-            wait(&cx, id, secs).await
+            let raw = job_reveal(&cx, &a, id).await?;
+            let mut out = wait(&cx, id, secs).await?;
+            redact_job(&mut out, raw);
+            Ok(out)
         },
     );
     r.register(
@@ -2135,7 +2230,9 @@ fn register_more(r: &mut Registry<Cx>) {
                     }
                 }
             }
-            wait(&cx, id, 10).await
+            let mut out = wait(&cx, id, 10).await?;
+            redact_job(&mut out, cx.exec && !cx.s.reveal_never());
+            Ok(out)
         },
     );
     r.register(
@@ -2450,6 +2547,47 @@ fn marker_positions(request: &str, markers: &[String]) -> Result<Vec<(usize, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_request_one_host_canonical_length() {
+        let d = Draft {
+            method: "POST".into(),
+            url: "https://10.0.0.1/p".into(),
+            headers: vec![
+                ("Host".into(), "FUZZ".into()),
+                ("content-length".into(), "3".into()),
+            ],
+            body: b"abcdef".to_vec(),
+            ..Draft::default()
+        };
+        let (raw, endpoint) = raw_request(&d).expect("text body");
+        assert_eq!(
+            raw,
+            "POST /p HTTP/1.1\r\nHost: FUZZ\r\nContent-Length: 6\r\n\r\nabcdef"
+        );
+        assert_eq!(endpoint, "https://10.0.0.1:443");
+    }
+
+    #[test]
+    fn raw_request_refuses_binary_body() {
+        let d = Draft {
+            method: "POST".into(),
+            url: "https://a.test/".into(),
+            body: vec![0xff],
+            ..Draft::default()
+        };
+        assert_eq!(raw_request(&d).expect_err("binary").code, "usage");
+    }
+
+    #[test]
+    fn sequencer_words_are_redacted_unless_raw() {
+        let tok = "abcdefghijkl";
+        let shown = shown_words("sequencer", tok, false);
+        assert_eq!(shown, kage_view::redact_value(tok));
+        assert_ne!(shown, tok);
+        assert_eq!(shown_words("sequencer", tok, true), tok);
+        assert_eq!(shown_words("intruder", tok, false), tok);
+    }
 
     #[test]
     fn repeated_markers_take_successive_occurrences() {

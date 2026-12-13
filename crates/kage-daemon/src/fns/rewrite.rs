@@ -267,7 +267,7 @@ fn ws_test_input(a: &Args<'_>, ws: bool) -> Result<Option<WsInput>, CallError> {
     if let Some(seq) = a.i64("seq")? {
         return Ok(Some(WsInput::Recorded(seq)));
     }
-    let message = a.str("message").ok_or_else(|| {
+    let message = a.text("message").ok_or_else(|| {
         CallError::usage("a ws_message rule needs seq (a recorded message) or message")
     })?;
     Ok(Some(WsInput::Typed {
@@ -315,7 +315,7 @@ fn actions_of(a: &Args<'_>, read: ReadLocal<'_>) -> Result<Vec<Action>, CallErro
     for n in a.strings("del_header") {
         out.push(act(kage_rewrite::ACTION_DELETE_HEADER, n.trim(), "", ""));
     }
-    if let Some(v) = a.str("set_body") {
+    if let Some(v) = a.text("set_body") {
         out.push(act(kage_rewrite::ACTION_SET_BODY, "", "", &v));
     }
     if let Some(v) = a.str("set_status") {
@@ -344,7 +344,7 @@ fn actions_of(a: &Args<'_>, read: ReadLocal<'_>) -> Result<Vec<Action>, CallErro
         };
         out.push(x);
     }
-    let canned = match (a.str("map_local"), a.str("respond_body")) {
+    let canned = match (a.str("map_local"), a.text("respond_body")) {
         (Some(_), Some(_)) => {
             return Err(CallError::usage("map_local and respond_body are exclusive"));
         }
@@ -430,20 +430,73 @@ fn rule_of(a: &Args<'_>, read: ReadLocal<'_>) -> Result<RewriteRule, CallError> 
     })
 }
 
-fn rule_json(d: &Daemon, r: &RewriteRule, load_err: Option<&String>) -> Value {
+/// Respond bodies `rewrite.ls` shows in full: a longer one is a `<N bytes>` placeholder.
+const SHOWN_RESPOND: usize = 1024;
+
+/// The placeholder `rewrite.ls` shows instead of `act`'s value, when it hides it.
+fn redacted(act: &Action) -> Option<String> {
+    if act.sensitive {
+        Some("<sensitive>".to_owned())
+    } else if act.typ == kage_rewrite::ACTION_RESPOND && act.value.len() > SHOWN_RESPOND {
+        Some(format!("<{} bytes>", act.value.len()))
+    } else {
+        None
+    }
+}
+
+/// `new` (a replacement from a client that read `rewrite.ls`) with each placeholder value
+/// given its stored value back where nothing else about the action changed: the stored action
+/// at the same index equals it but for the value, and for a sensitive one the rule's phase and
+/// matchers are unchanged too (the secret goes where it went, never elsewhere or in the clear).
+fn restore_redacted(new: &mut RewriteRule, old: &RewriteRule) {
+    let same_route = new.phase == old.phase && new.matchers == old.matchers;
+    let (Some(acts), Some(prev)) = (new.actions.as_mut(), old.actions.as_ref()) else {
+        return;
+    };
+    for (act, p) in acts.iter_mut().zip(prev) {
+        let same = Action {
+            value: String::new(),
+            ..act.clone()
+        } == Action {
+            value: String::new(),
+            ..p.clone()
+        };
+        if same
+            && (!p.sensitive || same_route)
+            && redacted(p).as_deref() == Some(act.value.as_str())
+        {
+            act.value.clone_from(&p.value);
+        }
+    }
+}
+
+/// The index of an inline action still holding a `rewrite.ls` placeholder.
+fn placeholder_action(rule: &RewriteRule) -> Option<usize> {
+    rule.actions.iter().flatten().position(|a| {
+        a.value == "<sensitive>"
+            || (a.typ == kage_rewrite::ACTION_RESPOND
+                && a.value
+                    .strip_prefix('<')
+                    .and_then(|v| v.strip_suffix(" bytes>"))
+                    .is_some_and(|n| n.parse::<usize>().is_ok()))
+    })
+}
+
+/// `r` as `rewrite.ls` shows it: hidden values replaced by their placeholders.
+fn shown_rule(r: &RewriteRule) -> Value {
     let mut v = serde_json::to_value(r).unwrap_or_default();
     if let Some(acts) = v.get_mut("actions").and_then(Value::as_array_mut) {
-        for x in acts {
-            if x.get("sensitive") == Some(&json!(true)) {
-                x["value"] = json!("<sensitive>");
-            } else if x.get("type").and_then(Value::as_str) == Some(kage_rewrite::ACTION_RESPOND)
-                && let Some(n) = x.get("value").and_then(Value::as_str).map(str::len)
-                && n > 1024
-            {
-                x["value"] = json!(format!("<{n} bytes>"));
+        for (x, act) in acts.iter_mut().zip(r.actions.iter().flatten()) {
+            if let Some(p) = redacted(act) {
+                x["value"] = json!(p);
             }
         }
     }
+    v
+}
+
+fn rule_json(d: &Daemon, r: &RewriteRule, load_err: Option<&String>) -> Value {
+    let mut v = shown_rule(r);
     if let Some(e) = d.rewrite_errors.get(r.id) {
         v["last_error"] = json!(e);
     }
@@ -670,7 +723,7 @@ fn hook_from_args(a: &Args<'_>, base: Option<HookDef>) -> Result<HookDef, CallEr
     if a.get("disabled").is_some() {
         h.enabled = !a.bool("disabled")?;
     }
-    if let Some(n) = a.str("note") {
+    if let Some(n) = a.text("note") {
         h.note = n;
     }
     merge_matchers(&mut h.matchers, a);
@@ -784,7 +837,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("rewrite.ls", Effect::Reads)
-            .doc("Match/replace rules on live proxied traffic (and `http.send --hooks`), in execution order, with each rule's last run-time error and load error. Sensitive action values are hidden.")
+            .doc("Match/replace rules on live proxied traffic (and `http.send --hooks`), in execution order, with each rule's last run-time error and load error. Sensitive action values and respond bodies over 1 KiB are shown as placeholders.")
             .returns("map"),
         |cx: Cx, _v| async move {
             blocking(cx, |cx| {
@@ -827,7 +880,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("rewrite.set", Effect::Mutates)
             .idempotent()
-            .doc("Edits a rule: enable/disable it, change its priority, name or note, or replace it whole with --rule JSON.")
+            .doc("Edits a rule: enable/disable it, change its priority, name or note, or replace it whole with --rule JSON (a `<sensitive>`/`<N bytes>` value kept from rewrite.ls keeps the stored value).")
             .arg("id", "int", "rule id")
             .returns("map")
             .opts(&[("enabled", "bool", ""), ("priority", "int", ""), ("name", "string", ""), ("note", "string", ""), ("rule", "map", "replacement rule")]),
@@ -837,8 +890,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let id = id_arg(&a)?;
                 let mut rule = load_rules(&cx.d)?.into_iter().find(|r| r.id == id).ok_or_else(|| CallError::not_found(format!("no rule {id}")))?;
                 if let Some(r) = a.get("rule") {
-                    rule = serde_json::from_value(r.clone()).map_err(|e| CallError::usage(format!("rule: {e}")))?;
-                    rule.id = id;
+                    let mut new: RewriteRule = serde_json::from_value(r.clone()).map_err(|e| CallError::usage(format!("rule: {e}")))?;
+                    // An edit of what rewrite.ls showed keeps the values it hid.
+                    restore_redacted(&mut new, &rule);
+                    if let Some(i) = placeholder_action(&new) {
+                        return Err(CallError::usage(format!(
+                            "rule: actions[{i}] holds the placeholder rewrite.ls shows, and the action or where it applies changed: re-enter its value"
+                        )));
+                    }
+                    new.id = id;
+                    rule = new;
                 }
                 if a.get("enabled").is_some() {
                     rule.enabled = a.bool("enabled")?;
@@ -849,7 +910,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if let Some(n) = a.str("name") {
                     rule.name = n;
                 }
-                if let Some(n) = a.str("note") {
+                if let Some(n) = a.text("note") {
                     rule.note = n;
                 }
                 kage_rewrite::validate(&rule).map_err(|e| CallError::usage(format!("invalid rule: {e}")))?;
@@ -909,7 +970,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     if v2.get("name").is_none() && v2.get("rule").is_none() {
                         v2["name"] = json!("test");
                     }
-                    rule_of(&Args::new("rewrite.test", &v2), &local_reader(&cx.d))?
+                    let rule = rule_of(&Args::new("rewrite.test", &v2), &local_reader(&cx.d))?;
+                    if let Some(i) = placeholder_action(&rule) {
+                        return Err(CallError::usage(format!(
+                            "rule: actions[{i}] holds the placeholder rewrite.ls shows, not its value; pass id to test the stored rule"
+                        )));
+                    }
+                    rule
                 };
                 rule.enabled = true;
                 kage_rewrite::validate(&rule).map_err(|e| CallError::usage(format!("invalid rule: {e}")))?;
@@ -1194,6 +1261,135 @@ mod tests {
         .unwrap();
         assert_eq!(h.matchers.methods, ["POST"]);
         assert_eq!(h.matchers.host, "b.com");
+    }
+
+    #[test]
+    fn set_keeps_values_behind_ls_placeholders() {
+        let act = |typ: &str, name: &str, value: &str, sensitive: bool| Action {
+            typ: typ.to_owned(),
+            name: name.to_owned(),
+            value: value.to_owned(),
+            sensitive,
+            ..Action::default()
+        };
+        let body = json!({"status": 200, "headers": [], "body_b64": "x".repeat(2000)}).to_string();
+        let stored = RewriteRule {
+            id: 7,
+            name: "auth".into(),
+            enabled: true,
+            phase: PHASE_REQUEST.into(),
+            actions: Some(vec![
+                act(
+                    kage_rewrite::ACTION_SET_HEADER,
+                    "Authorization",
+                    "Bearer s3cr3t",
+                    true,
+                ),
+                act(kage_rewrite::ACTION_RESPOND, "", &body, false),
+            ]),
+            ..RewriteRule::default()
+        };
+        // What rewrite.ls showed, renamed by the client.
+        let shown: RewriteRule = serde_json::from_value(shown_rule(&stored)).expect("rule");
+        assert_eq!(placeholder_action(&shown), Some(0));
+        let mut edited = RewriteRule {
+            name: "auth-renamed".into(),
+            ..shown.clone()
+        };
+        restore_redacted(&mut edited, &stored);
+        assert_eq!(edited.name, "auth-renamed");
+        assert_eq!(edited.actions, stored.actions);
+        assert_eq!(placeholder_action(&edited), None);
+        assert!(kage_rewrite::validate(&edited).is_ok());
+
+        // A real new value stays; a placeholder under another type or byte count does not
+        // stand for the stored value.
+        let mut changed = shown.clone();
+        changed.actions.as_mut().expect("actions")[0].value = "Bearer new".into();
+        restore_redacted(&mut changed, &stored);
+        assert_eq!(
+            changed.actions.as_ref().expect("actions")[0].value,
+            "Bearer new"
+        );
+        let mut retyped = shown.clone();
+        retyped.actions.as_mut().expect("actions")[0].typ = kage_rewrite::ACTION_ADD_HEADER.into();
+        restore_redacted(&mut retyped, &stored);
+        assert_eq!(
+            retyped.actions.as_ref().expect("actions")[0].value,
+            "<sensitive>"
+        );
+        let mut miscount = shown.clone();
+        miscount.actions.as_mut().expect("actions")[1].value = "<12 bytes>".into();
+        restore_redacted(&mut miscount, &stored);
+        assert_eq!(
+            miscount.actions.as_ref().expect("actions")[1].value,
+            "<12 bytes>"
+        );
+        // The first action removed: another header at its index never gets its value.
+        let mut other = shown.clone();
+        other.actions.as_mut().expect("actions")[0].name = "Cookie".into();
+        restore_redacted(&mut other, &stored);
+        assert_eq!(
+            other.actions.as_ref().expect("actions")[0].value,
+            "<sensitive>"
+        );
+        // Not sensitive any more (rewrite.ls would show it), or sent elsewhere: no secret.
+        let mut exposed = shown.clone();
+        exposed.actions.as_mut().expect("actions")[0].sensitive = false;
+        restore_redacted(&mut exposed, &stored);
+        assert_eq!(
+            exposed.actions.as_ref().expect("actions")[0].value,
+            "<sensitive>"
+        );
+        assert_eq!(placeholder_action(&exposed), Some(0));
+        let mut moved = shown;
+        moved.matchers.host = "evil.test".into();
+        restore_redacted(&mut moved, &stored);
+        assert_eq!(
+            moved.actions.as_ref().expect("actions")[0].value,
+            "<sensitive>"
+        );
+        assert_eq!(
+            placeholder_action(&moved),
+            Some(0),
+            "rewrite.set refuses it"
+        );
+    }
+
+    #[test]
+    fn empty_strings_set_blank_bodies_and_clear_notes() {
+        let r = rule_of(
+            &Args::new("rewrite.add", &json!({"name": "x", "set_body": ""})),
+            &no_files,
+        )
+        .expect("set_body");
+        let acts = r.actions.as_ref().expect("actions");
+        assert_eq!(
+            (acts[0].typ.as_str(), acts[0].value.as_str()),
+            (kage_rewrite::ACTION_SET_BODY, "")
+        );
+        let r = rule_of(
+            &Args::new("rewrite.add", &json!({"name": "x", "respond_body": ""})),
+            &no_files,
+        )
+        .expect("respond_body");
+        assert_eq!(
+            r.actions.as_ref().expect("actions")[0].typ,
+            kage_rewrite::ACTION_RESPOND
+        );
+        let base = HookDef {
+            id: 1,
+            name: "x".into(),
+            enabled: true,
+            phase: PHASE_REQUEST.into(),
+            version: 1,
+            source: "fn on_request(req) {}".into(),
+            note: "old".into(),
+            ..HookDef::default()
+        };
+        let h = hook_from_args(&Args::new("hook.set", &json!({"note": ""})), Some(base))
+            .expect("hook.set");
+        assert_eq!(h.note, "");
     }
 
     #[test]

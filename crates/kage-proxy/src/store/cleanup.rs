@@ -111,6 +111,9 @@ impl<'a> HostDeleteStage<'a> {
                 restore_res,
             ));
         }
+        if self.deleted > 0 {
+            self.traffic.scope_rows_deleted();
+        }
         if let Some(sd) = self.stage_dir.take() {
             self.traffic.reap_stage(sd);
         }
@@ -151,6 +154,9 @@ impl Traffic {
                 restore_trees(stage_dir.as_deref(), &moves),
             ));
         }
+        if n > 0 {
+            self.scope_rows_deleted();
+        }
         if let Some(sd) = stage_dir {
             self.reap_stage(sd);
         }
@@ -181,6 +187,7 @@ impl Traffic {
                 restore_trees(stage_dir.as_deref(), &moves),
             ));
         }
+        self.scope_rows_deleted();
         if let Some(sd) = stage_dir {
             self.reap_stage(sd);
         }
@@ -443,6 +450,7 @@ impl Traffic {
             self.delete_where(&mut tx, "lower(host)=?", &[&norm as &dyn ToSql])?;
         }
         tx.commit()?;
+        self.scope_rows_deleted();
         Ok(())
     }
 
@@ -496,6 +504,13 @@ impl Traffic {
             args,
         )
         .map_err(|source| CleanupError::DeleteBlobRefs { source })?;
+        tx.exec(
+            &format!(
+                "DELETE FROM scope_ex WHERE id IN (SELECT id FROM exchanges WHERE {where_clause})"
+            ),
+            args,
+        )
+        .map_err(|source| CleanupError::DeleteScopeRows { source })?;
         let n = tx
             .exec(&format!("DELETE FROM exchanges WHERE {where_clause}"), args)
             .map_err(|source| CleanupError::DeleteIndexRows { source })?;

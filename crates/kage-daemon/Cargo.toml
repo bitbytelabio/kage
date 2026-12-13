@@ -31,6 +31,7 @@ zip = { workspace = true }
 tonic-web = { workspace = true }
 tower-http = { workspace = true, features = ["cors"] }
 http = { workspace = true }
+percent-encoding = { workspace = true }
 kage-session = { workspace = true }
 url = { workspace = true }
 kage-vault = { workspace = true, features = ["store"] }

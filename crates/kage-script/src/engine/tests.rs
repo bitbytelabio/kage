@@ -5,6 +5,9 @@ use serde_json::json;
 use super::*;
 use crate::registry::{Effect, FnDesc};
 
+/// Calls that reached `browser.cdp` / `browser.set_cookies` of the test registry.
+static BROWSER_CALLS: AtomicUsize = AtomicUsize::new(0);
+
 fn registry() -> Arc<Registry<Arc<AtomicUsize>>> {
     let mut r: Registry<Arc<AtomicUsize>> = Registry::new();
     r.register(
@@ -76,6 +79,28 @@ fn registry() -> Arc<Registry<Arc<AtomicUsize>>> {
     r.register(FnDesc::new("budget.burn", Effect::Sends), |_, _| async {
         Err(CallError::budget("request budget exhausted"))
     });
+    r.register(
+        FnDesc::new("browser.profile", Effect::Reads)
+            .arg("name", "string", "profile")
+            .returns("Profile"),
+        |_, v| async move { Ok(json!({"name": v["name"]})) },
+    );
+    for (name, effect) in [
+        ("browser.cdp", Effect::Sends),
+        ("browser.set_cookies", Effect::Mutates),
+    ] {
+        let desc = FnDesc::new(name, effect).opts(&[
+            ("name", "string", "profile"),
+            ("method", "string", "CDP method"),
+            ("params", "map", "CDP params"),
+            ("page", "bool", "page session"),
+            ("cookies", "array", "cookies"),
+        ]);
+        r.register(desc, |_, _| async {
+            BROWSER_CALLS.fetch_add(1, Ordering::Relaxed);
+            Ok(json!({}))
+        });
+    }
     Arc::new(r)
 }
 
@@ -430,4 +455,51 @@ fn a_secret_is_not_compressed() {
         &ExecOptions::default(),
     );
     assert!(ok.is_ok(), "{ok:?}");
+}
+
+#[test]
+fn profile_methods_refuse_secrets() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let o = ExecOptions::default();
+    let before = BROWSER_CALLS.load(Ordering::Relaxed);
+    let err = run(
+        &e,
+        &mut st,
+        r#"browser.profile("p").cdp("Runtime.evaluate", #{expression: vault.secret("t")})"#,
+        &o,
+    )
+    .expect_err("a Secret in CDP params");
+    assert!(
+        err.message
+            .contains("browser.cdp: a Secret cannot be passed here"),
+        "{}",
+        err.message
+    );
+    let err = run(
+        &e,
+        &mut st,
+        r#"browser.profile("p").set_cookies([#{name: "sid", value: vault.secret("t")}])"#,
+        &o,
+    )
+    .expect_err("a Secret in a cookie");
+    assert!(
+        err.message
+            .contains("browser.set_cookies: a Secret cannot be passed here"),
+        "{}",
+        err.message
+    );
+    assert_eq!(
+        BROWSER_CALLS.load(Ordering::Relaxed),
+        before,
+        "no call reached the browser"
+    );
+    run(
+        &e,
+        &mut st,
+        r#"browser.profile("p").cdp("Runtime.evaluate", #{expression: "1"})"#,
+        &o,
+    )
+    .expect("plain params go through");
+    assert_eq!(BROWSER_CALLS.load(Ordering::Relaxed), before + 1);
 }

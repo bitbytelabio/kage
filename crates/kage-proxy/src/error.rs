@@ -537,6 +537,8 @@ pub enum CleanupError {
     DeleteRewriteTrace { source: DbError },
     #[error("delete blob references: {source}")]
     DeleteBlobRefs { source: DbError },
+    #[error("delete scope view rows: {source}")]
+    DeleteScopeRows { source: DbError },
     #[error("delete index rows: {source}")]
     DeleteIndexRows { source: DbError },
     #[error("roll back traffic index: {source}")]

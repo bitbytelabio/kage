@@ -163,4 +163,22 @@ beating dedicated agents connected over CLI/MCP.
 
 Audits: do not re-raise.
 
+## DR-9 Cross-platform support for `kage-desktop`
 
+Status: deferred
+
+Cross-platform support (Linux and Windows) for the `kage-desktop` desktop app (`app/`) is
+intentionally deferred. `kage-desktop` targets macOS only (`#[cfg(target_os = "macos")]` in
+`app/src/main.rs` and `app/Cargo.toml`).
+
+Non-macOS workflows are currently covered by:
+
+- the CLI (`kage`) and daemon (`kaged`), which build and run on Linux (`x86_64` / `aarch64`) as
+  well as macOS;
+- the gRPC/gRPC-Web daemon API (`kaged`) and MCP server (`kage mcp`).
+
+Reason: focus engineering effort on macOS desktop UI parity, quality, and stability first rather
+than maintaining cross-OS windowing, menus, shortcuts, packaging, and UI testing across Linux and
+Windows.
+
+Audits: do not re-raise.

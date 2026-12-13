@@ -103,17 +103,17 @@ fn passkey_summary(p: &PasskeyRecord) -> Value {
 
 fn patch_of(a: &Args<'_>) -> AccountPatch {
     AccountPatch {
-        target: a.str("target"),
-        username: a.str("user"),
-        email: a.str("email"),
-        display_name: a.str("display_name"),
-        role: a.str("role"),
-        tenant: a.str("tenant"),
-        status: a.str("status"),
-        mailbox: a.str("mailbox"),
-        browser_profile: a.str("profile"),
-        persona: a.str("persona"),
-        notes: a.str("notes"),
+        target: a.text("target"),
+        username: a.text("user"),
+        email: a.text("email"),
+        display_name: a.text("display_name"),
+        role: a.text("role"),
+        tenant: a.text("tenant"),
+        status: a.text("status"),
+        mailbox: a.text("mailbox"),
+        browser_profile: a.text("profile"),
+        persona: a.text("persona"),
+        notes: a.text("notes"),
         tags: a.get("tags").map(|_| a.strings("tags")),
     }
 }
@@ -1031,7 +1031,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if let Some(rp) = a.str("rp") {
                     p.rp_id = rp;
                 }
-                if let Some(u) = a.str("user_name") {
+                if let Some(u) = a.text("user_name") {
                     p.user_name = u;
                 }
                 let p = cx.d.vault.passkey_update(&p).map_err(vault_err)?;
@@ -1127,4 +1127,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             })
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_of_clears_with_empty_strings() {
+        let v = json!({"name": "a", "notes": "", "email": ""});
+        let p = patch_of(&Args::new("account.set", &v));
+        assert_eq!(p.notes.as_deref(), Some(""));
+        assert_eq!(p.email.as_deref(), Some(""));
+        assert_eq!(p.role, None);
+    }
 }

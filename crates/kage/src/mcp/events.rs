@@ -126,6 +126,58 @@ fn changed(kind: &str, data: &Value) -> Vec<String> {
     }
 }
 
+/// Leading-edge throttle with a trailing flush: the first change in a quiet window notifies
+/// now, later ones in the window notify once when it ends.
+struct Throttle {
+    every: Duration,
+    last: Option<Instant>,
+    pending: bool,
+}
+
+impl Throttle {
+    fn new(every: Duration) -> Self {
+        Self {
+            every,
+            last: None,
+            pending: false,
+        }
+    }
+
+    /// A change at `now`: whether to notify now (otherwise one is pending).
+    fn hit(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_none_or(|t| now.duration_since(t) >= self.every)
+        {
+            self.last = Some(now);
+            self.pending = false;
+            true
+        } else {
+            self.pending = true;
+            false
+        }
+    }
+
+    /// When the pending notification is due.
+    fn due(&self) -> Option<Instant> {
+        self.last.filter(|_| self.pending).map(|t| t + self.every)
+    }
+
+    /// The pending notification went out at `now`.
+    fn flushed(&mut self, now: Instant) {
+        self.pending = false;
+        self.last = Some(now);
+    }
+}
+
+/// Notifies `uri`; `false` once the listen stream is gone.
+async fn notify(ctx: &SubscriptionContext, uri: String) -> bool {
+    match ctx.sink().notify_resource_updated(uri).await {
+        Ok(()) | Err(SubscriptionSendError::NotificationNotAccepted(_)) => true,
+        Err(_) => false,
+    }
+}
+
 /// The session's live watch stream (no replay).
 async fn watch(sh: &Inner) -> Option<tonic::Streaming<Event>> {
     let c = connect(&sh.data, sh.key.clone(), true).await.ok()?;
@@ -146,7 +198,8 @@ async fn watch(sh: &Inner) -> Option<tonic::Streaming<Event>> {
 
 /// Serves one `subscriptions/listen` stream until the client cancels it.
 pub(super) async fn listen(sh: &Inner, ctx: SubscriptionContext) -> Result<(), McpError> {
-    let mut last_events: Option<Instant> = None;
+    // A burst's last event still notifies: the client re-reads after the burst, not mid-way.
+    let mut events = Throttle::new(EVENTS_EVERY);
     loop {
         let Some(mut stream) = watch(sh).await else {
             tokio::select! {
@@ -155,8 +208,16 @@ pub(super) async fn listen(sh: &Inner, ctx: SubscriptionContext) -> Result<(), M
             }
         };
         loop {
+            let due = events.due();
             let ev = tokio::select! {
                 () = ctx.cancelled() => return Ok(()),
+                () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                    events.flushed(Instant::now());
+                    if !notify(&ctx, "kage://events".to_owned()).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 ev = stream.next() => ev,
             };
             let Some(Ok(ev)) = ev else {
@@ -167,15 +228,20 @@ pub(super) async fn listen(sh: &Inner, ctx: SubscriptionContext) -> Result<(), M
             }
             let data: Value = serde_json::from_str(&ev.json).unwrap_or(Value::Null);
             let mut uris = changed(&ev.kind, &data);
-            if last_events.is_none_or(|t| t.elapsed() >= EVENTS_EVERY) {
-                last_events = Some(Instant::now());
+            if events.hit(Instant::now()) {
                 uris.push("kage://events".to_owned());
             }
             for uri in uris {
-                match ctx.sink().notify_resource_updated(uri).await {
-                    Ok(()) | Err(SubscriptionSendError::NotificationNotAccepted(_)) => {}
-                    Err(_) => return Ok(()),
+                if !notify(&ctx, uri).await {
+                    return Ok(());
                 }
+            }
+        }
+        // The stream ended: a pending update goes out before the reconnect wait.
+        if events.due().is_some() {
+            events.flushed(Instant::now());
+            if !notify(&ctx, "kage://events".to_owned()).await {
+                return Ok(());
             }
         }
         tokio::select! {
@@ -263,6 +329,23 @@ mod tests {
         let s = v.to_string();
         assert!(!s.contains("sekret"), "{s}");
         assert_eq!(v["n"], 1);
+    }
+
+    #[test]
+    fn events_throttle_flushes_a_trailing_update() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut t = Throttle::new(ms(500));
+        assert!(t.hit(t0));
+        assert_eq!(t.due(), None);
+        assert!(!t.hit(t0 + ms(50)));
+        assert_eq!(t.due(), Some(t0 + ms(500)));
+        t.flushed(t0 + ms(500));
+        assert_eq!(t.due(), None);
+        assert!(!t.hit(t0 + ms(600)));
+        assert_eq!(t.due(), Some(t0 + ms(1000)));
+        assert!(t.hit(t0 + Duration::from_secs(2)));
+        assert_eq!(t.due(), None);
     }
 
     #[test]

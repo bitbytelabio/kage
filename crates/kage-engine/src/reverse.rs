@@ -117,10 +117,10 @@ async fn reverse_conn(
     for addon in core.addons_snapshot() {
         addon.client_connected(&client_conn);
     }
-    let guard = ClientDisconnectGuard {
+    let disconnect_guard = Arc::new(ClientDisconnectGuard {
         core: Arc::clone(&core),
         client: client_conn,
-    };
+    });
     let mut first = [0u8; 1];
     let tls = match tokio::time::timeout(PEEK_HELLO_TIMEOUT, stream.peek(&mut first)).await {
         Ok(Ok(1)) => first[0] == 0x16,
@@ -129,8 +129,7 @@ async fn reverse_conn(
         Err(_) => return,
     };
     if !tls {
-        serve(core, conn_ctx, stream, target, true).await;
-        drop(guard);
+        serve(core, conn_ctx, stream, target, true, disconnect_guard).await;
         return;
     }
     let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
@@ -197,8 +196,7 @@ async fn reverse_conn(
     conn_ctx
         .client_conn
         .set_negotiated_protocol(String::from_utf8_lossy(&proto).into_owned());
-    serve(core, conn_ctx, tls, target, false).await;
-    drop(guard);
+    serve(core, conn_ctx, tls, target, false, disconnect_guard).await;
 }
 
 /// Per-connection state of the reverse service.
@@ -212,6 +210,9 @@ struct ReverseConn {
     target: Arc<ReverseTarget>,
     /// Cleartext client connection: `Upgrade: h2c` is honoured.
     plain: bool,
+    /// Held by every request and upgraded connection: the client is connected until the last
+    /// one ends.
+    disconnect_guard: Arc<ClientDisconnectGuard>,
 }
 
 impl ReverseConn {
@@ -241,6 +242,7 @@ impl ReverseConn {
             h2,
             target,
             plain,
+            disconnect_guard,
         } = self.clone();
         if plain
             && let Some(settings) = crate::h2c::wants_upgrade(&req)
@@ -256,7 +258,9 @@ impl ReverseConn {
         let req = retarget(req, &target);
         let tls = target.scheme == "https";
         if is_ws_upgrade(req.headers(), req.version()) {
-            return Ok(upgrade_websocket(core, ctx, &target.authority, tls, req).await);
+            return Ok(
+                upgrade_websocket(core, ctx, &target.authority, tls, disconnect_guard, req).await,
+            );
         }
         // gRPC needs HTTP/2 end to end (trailers); a plain target gets h2c only for it.
         let wants_h2 = req.version() == Version::HTTP_2 && (tls || is_grpc(req.headers()));
@@ -297,6 +301,7 @@ async fn serve<C>(
     io: C,
     target: Arc<ReverseTarget>,
     plain: bool,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
 ) where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -307,6 +312,7 @@ async fn serve<C>(
         h2: Arc::default(),
         target,
         plain,
+        disconnect_guard,
     }
     .service();
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());

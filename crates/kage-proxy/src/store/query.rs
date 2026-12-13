@@ -549,17 +549,17 @@ impl Traffic {
         if q.match_none {
             return Ok(SiteMap::default());
         }
-        let mut sql = String::from(
-            "SELECT host,url_template,method,status,ts,url FROM exchanges WHERE origin NOT IN ('intruder','authz','sequencer','scanner')",
-        );
+        // The per-exchange scope index (recorded scheme and port included) decides the view.
+        self.scope_sync()?;
+        let mut base = String::from("origin NOT IN ('intruder','authz','sequencer','scanner')");
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         let h = q.host.trim();
         if !h.is_empty() {
-            sql.push_str(" AND host LIKE ? ESCAPE '\\'");
+            base.push_str(" AND host LIKE ? ESCAPE '\\'");
             args.push(Box::new(format!("%{}%", escape_like(h))));
         }
         if !q.hosts.is_empty() {
-            sql.push_str(&format!(
+            base.push_str(&format!(
                 " AND lower(host) IN ({})",
                 vec!["?"; q.hosts.len()].join(",")
             ));
@@ -568,6 +568,20 @@ impl Traffic {
                     .iter()
                     .map(|x| Box::new(x.trim().to_ascii_lowercase()) as Box<dyn ToSql>),
             );
+        }
+        let pred = if self.scope_active() {
+            match q.scope {
+                ScopeFilter::All => None,
+                ScopeFilter::In => Some(IN_SCOPE_SQL.to_owned()),
+                ScopeFilter::Out => Some(format!("NOT {IN_SCOPE_SQL}")),
+            }
+        } else {
+            None
+        };
+        let mut sql =
+            format!("SELECT host,url_template,method,status,ts,url FROM exchanges WHERE {base}");
+        if let Some(p) = &pred {
+            sql.push_str(&format!(" AND {p}"));
         }
         sql.push_str(&format!(
             " ORDER BY host, url_template LIMIT {SITEMAP_MAX_ROWS}"
@@ -591,9 +605,24 @@ impl Traffic {
             }
             Ok(n)
         })?;
+        let hidden_hosts = match &pred {
+            Some(p) => self.db.with_conn(|c| {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT host FROM exchanges WHERE {base} GROUP BY host HAVING SUM(CASE WHEN {p} THEN 1 ELSE 0 END)=0 ORDER BY host LIMIT {SITEMAP_HIDDEN_HOSTS}"
+                ))?;
+                let mut rows = stmt.query(refs.as_slice())?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    out.push(row_string(r, 0)?);
+                }
+                Ok(out)
+            })?,
+            None => Vec::new(),
+        };
         Ok(SiteMap {
             nodes: map.finish(),
             truncated: rows >= SITEMAP_MAX_ROWS,
+            hidden_hosts,
         })
     }
 
@@ -790,6 +819,8 @@ fn zstd_content_size(f: &mut File) -> Result<i64> {
 
 /// Exchange rows a site map reads at most.
 const SITEMAP_MAX_ROWS: usize = 100_000;
+/// Hosts `sitemap` lists as hidden by the scope view.
+const SITEMAP_HIDDEN_HOSTS: i64 = 50;
 /// Query parameter names kept per endpoint.
 const SITEMAP_MAX_PARAMS: usize = 50;
 

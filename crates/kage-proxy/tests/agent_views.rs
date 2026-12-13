@@ -2,7 +2,9 @@
 
 use std::io::Write;
 
-use kage_proxy::{BodySide, PageQuery, RawExchange, ScopeFilter, Traffic, TrafficOptions};
+use kage_proxy::{
+    BodySide, PageQuery, RawExchange, ScopeFilter, SiteMapQuery, Traffic, TrafficOptions,
+};
 use kage_scope::{ScopeFile, ScopeRules};
 
 fn open(dir: &std::path::Path) -> std::sync::Arc<Traffic> {
@@ -246,6 +248,183 @@ fn latest_probe_response_reports_location() {
         .unwrap();
     assert_eq!(p.status, 302);
     assert_eq!(p.location, "https://r.t/next");
+    tr.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn scope_of(include: &[&str], exclude: &[&str]) -> ScopeRules {
+    ScopeRules::parse(&ScopeFile {
+        include: include.iter().map(|s| (*s).to_owned()).collect(),
+        exclude: exclude.iter().map(|s| (*s).to_owned()).collect(),
+        locked: false,
+        enforce: false,
+    })
+    .unwrap()
+}
+
+fn in_scope_total(tr: &Traffic) -> i64 {
+    let q = PageQuery {
+        scope: ScopeFilter::In,
+        ..PageQuery::default()
+    };
+    tr.list(&q, None, 50).unwrap().total
+}
+
+#[test]
+fn scope_view_indexes_traffic_recorded_after_deletions() {
+    let dir = tmp("scope-delete");
+    let tr = open(&dir);
+    rec(&tr, "https://a.target.test/1", "");
+    rec(&tr, "https://mixed.target.test/a", "");
+    rec(&tr, "https://b.other.test/3", "");
+    tr.set_scope(Some(scope_of(
+        &["*.target.test"],
+        &["https://mixed.target.test/logout"],
+    )))
+    .unwrap();
+    assert_eq!(in_scope_total(&tr), 2);
+    // The deleted row had the highest rowid: SQLite hands it out again.
+    tr.delete_host("other.test").unwrap();
+    rec(&tr, "https://new.target.test/x", "");
+    assert_eq!(
+        in_scope_total(&tr),
+        3,
+        "traffic after a deletion is indexed"
+    );
+    tr.delete_all().unwrap();
+    let db = rusqlite::Connection::open(dir.join("_index").join("index.sqlite")).unwrap();
+    let rows: i64 = db
+        .query_row("SELECT COUNT(*) FROM scope_ex", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0, "deleted exchanges leave no scope rows");
+    let id = rec(&tr, "https://mixed.target.test/ok", "");
+    assert_eq!(tr.exchange_in_scope(&id).unwrap(), Some(true));
+    assert_eq!(in_scope_total(&tr), 1);
+    tr.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn raw_replay_records_malformed_response_heads() {
+    let dir = tmp("raw-malformed");
+    let tr = open(&dir);
+    let raw = |head: Option<&str>, headers: Vec<(String, String)>| RawExchange {
+        method: "G@T".into(),
+        url: "https://a.test/x".into(),
+        status: 0,
+        response_headers: headers,
+        request_head_raw: head.map(str::to_owned),
+        ..RawExchange::default()
+    };
+    let bad = vec![
+        ("Bad Header".to_owned(), "1".to_owned()),
+        ("x".to_owned(), "a\r\nInjected: y".to_owned()),
+    ];
+    let id = tr
+        .record_raw(raw(
+            Some("G@T /x HTTP/1.1\r\nHost: a.test\r\n"),
+            bad.clone(),
+        ))
+        .expect("a raw replay records what it saw");
+    let parts = tr.exchange_parts(&id).unwrap();
+    assert_eq!(parts.meta.status, 0);
+    assert!(
+        parts.resp_head.contains("bad header: 1"),
+        "{}",
+        parts.resp_head
+    );
+    assert!(
+        parts.resp_head.contains("x: a\\r\\nInjected: y"),
+        "{}",
+        parts.resp_head
+    );
+    assert!(
+        !parts
+            .resp_head
+            .lines()
+            .any(|l| l.to_ascii_lowercase().starts_with("injected")),
+        "{}",
+        parts.resp_head
+    );
+    assert!(tr.record_raw(raw(None, bad)).is_err());
+    let ok = RawExchange {
+        method: "GET".into(),
+        ..raw(None, vec![("X".into(), "1".into())])
+    };
+    let id = tr.record_raw(ok).unwrap();
+    assert_eq!(tr.exchange_parts(&id).unwrap().meta.status, 200);
+    tr.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sitemap_scope_view_uses_recorded_scheme_and_port() {
+    let dir = tmp("sitemap-scope");
+    let tr = open(&dir);
+    for url in [
+        "http://localhost:8080/api/users",
+        "http://localhost:3000/admin",
+        "https://app.test/api/items",
+        "https://app.test/admin",
+        "http://app.test/api/orders",
+        "https://cdn.other.net/x.js",
+    ] {
+        rec(&tr, url, "");
+    }
+    tr.set_scope(Some(scope_of(
+        &["http://localhost:8080", "https://app.test/api"],
+        &[],
+    )))
+    .unwrap();
+    let map = |scope: ScopeFilter| {
+        tr.sitemap(&SiteMapQuery {
+            scope,
+            ..SiteMapQuery::default()
+        })
+        .unwrap()
+    };
+    let endpoints = |m: &kage_proxy::SiteMap| -> Vec<(String, String)> {
+        let mut v: Vec<_> = m
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "endpoint")
+            .map(|n| (n.host.clone(), n.path.clone()))
+            .collect();
+        v.sort();
+        v
+    };
+    let inside = map(ScopeFilter::In);
+    assert_eq!(
+        endpoints(&inside),
+        [
+            ("app.test".to_owned(), "/api/items".to_owned()),
+            ("localhost".to_owned(), "/api/users".to_owned())
+        ]
+    );
+    assert_eq!(inside.hidden_hosts, ["cdn.other.net"]);
+    let outside = map(ScopeFilter::Out);
+    let out_eps = endpoints(&outside);
+    for (h, p) in [
+        ("localhost", "/admin"),
+        ("app.test", "/admin"),
+        ("app.test", "/api/orders"),
+        ("cdn.other.net", "/x.js"),
+    ] {
+        assert!(
+            out_eps.contains(&(h.to_owned(), p.to_owned())),
+            "{h}{p} in {out_eps:?}"
+        );
+    }
+    let keys: Vec<&str> = outside.nodes.iter().map(|n| n.key.as_str()).collect();
+    assert!(
+        outside
+            .nodes
+            .iter()
+            .all(|n| n.parent.is_empty() || keys.contains(&n.parent.as_str())),
+        "{keys:?}"
+    );
+    assert!(outside.hidden_hosts.is_empty());
+    assert_eq!(endpoints(&map(ScopeFilter::All)).len(), 6);
     tr.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

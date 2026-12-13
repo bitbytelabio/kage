@@ -96,49 +96,61 @@ pub(crate) fn page(fmt: Fmt, v: &Value, columns: &[(&str, &str)]) {
             s.push_str(&json!({"meta": meta}).to_string());
             raw_line(&s);
         }
-        Fmt::Text => {
-            let mut rows: Vec<Vec<String>> =
-                vec![columns.iter().map(|(_, h)| (*h).to_owned()).collect()];
-            for it in &items {
-                rows.push(
-                    columns
-                        .iter()
-                        .map(|(k, _)| match it.get(*k) {
-                            Some(Value::String(s)) => {
-                                clip_str(s, if *k == "url" { 100 } else { 60 })
-                            }
-                            Some(Value::Null) | None => String::new(),
-                            Some(other) => clip_str(&other.to_string(), 60),
-                        })
-                        .collect(),
-                );
+        Fmt::Text => out(&page_text(&items, &meta, columns)),
+    }
+}
+
+/// A page as text: a table of `columns` (or, without columns, one item per line: a string
+/// as is, anything else as JSON), then the `-- k=v` meta line.
+fn page_text(items: &[Value], meta: &Value, columns: &[(&str, &str)]) -> String {
+    let mut s = String::new();
+    if columns.is_empty() {
+        for it in items {
+            match it {
+                Value::String(v) => s.push_str(v),
+                other => s.push_str(&other.to_string()),
             }
-            let widths: Vec<usize> = (0..columns.len())
-                .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
-                .collect();
-            let mut s = String::new();
-            for r in rows {
-                let line: Vec<String> = r
+            s.push('\n');
+        }
+    } else {
+        let mut rows: Vec<Vec<String>> =
+            vec![columns.iter().map(|(_, h)| (*h).to_owned()).collect()];
+        for it in items {
+            rows.push(
+                columns
                     .iter()
-                    .enumerate()
-                    .map(|(i, cell)| format!("{cell:<w$}", w = widths[i]))
-                    .collect();
-                s.push_str(line.join("  ").trim_end());
-                s.push('\n');
-            }
-            let mut m = Vec::new();
-            if let Some(obj) = meta.as_object() {
-                for (k, v) in obj {
-                    m.push(format!(
-                        "{k}={}",
-                        v.as_str().map_or_else(|| v.to_string(), str::to_owned)
-                    ));
-                }
-            }
-            s.push_str(&format!("-- {}\n", m.join(" ")));
-            out(&s);
+                    .map(|(k, _)| match it.get(*k) {
+                        Some(Value::String(s)) => clip_str(s, if *k == "url" { 100 } else { 60 }),
+                        Some(Value::Null) | None => String::new(),
+                        Some(other) => clip_str(&other.to_string(), 60),
+                    })
+                    .collect(),
+            );
+        }
+        let widths: Vec<usize> = (0..columns.len())
+            .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
+            .collect();
+        for r in rows {
+            let line: Vec<String> = r
+                .iter()
+                .enumerate()
+                .map(|(i, cell)| format!("{cell:<w$}", w = widths[i]))
+                .collect();
+            s.push_str(line.join("  ").trim_end());
+            s.push('\n');
         }
     }
+    let mut m = Vec::new();
+    if let Some(obj) = meta.as_object() {
+        for (k, v) in obj {
+            m.push(format!(
+                "{k}={}",
+                v.as_str().map_or_else(|| v.to_string(), str::to_owned)
+            ));
+        }
+    }
+    s.push_str(&format!("-- {}\n", m.join(" ")));
+    s
 }
 
 /// Prints an error (stderr line, plus the JSON error line on stdout in JSON mode) and returns
@@ -160,6 +172,23 @@ pub(crate) fn error(fmt: Fmt, e: &RpcError) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_items_print_one_per_line() {
+        let meta = json!({"checked": 2, "missing": 0});
+        assert_eq!(
+            page_text(&[json!("ab12"), json!("cd34")], &meta, &[]),
+            "ab12\ncd34\n-- checked=2 missing=0\n"
+        );
+        assert_eq!(
+            page_text(
+                &[json!({"id": "a", "s": 200}), json!({"id": "bb", "s": 404})],
+                &json!({"total": 2}),
+                &[("id", "ID"), ("s", "S")]
+            ),
+            "ID  S\na   200\nbb  404\n-- total=2\n"
+        );
+    }
 
     #[test]
     fn json_values_are_one_line_however_long() {

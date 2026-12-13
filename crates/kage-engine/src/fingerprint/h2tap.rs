@@ -32,6 +32,15 @@ const FLAG_ACK: u8 = 0x1;
 const FLAG_PADDED: u8 = 0x8;
 const FLAG_PRIORITY: u8 = 0x20;
 
+/// Highest PRIORITY stream id mirrored: the first request then opens at most `StreamId::MAX`.
+const MAX_PRIORITY_STREAM: u32 = (1 << 31) - 3;
+
+/// First client stream after PRIORITY frames up to `max_id` (odd, `>= max_id + 2`): a stream a
+/// PRIORITY frame named is idle-but-used, and opening one below it is a protocol error.
+fn first_stream_after(max_id: u32) -> u32 {
+    (max_id + 2) | 1
+}
+
 /// Default connection-level window before any WINDOW_UPDATE (RFC 9113 §6.9.2).
 const DEFAULT_CONN_WINDOW: u32 = 65_535;
 /// Largest flow-control window (RFC 9113 §6.9.1).
@@ -132,12 +141,18 @@ impl H2Spec {
                     .min(MAX_WINDOW),
             );
         }
-        if !self.priorities.is_empty() {
-            let frames = self
-                .priorities
+        let kept: Vec<(u32, WirePriority)> = self
+            .priorities
+            .iter()
+            .copied()
+            .filter(|&(id, _)| id != 0 && id <= MAX_PRIORITY_STREAM)
+            .collect();
+        if let Some(max_id) = kept.iter().map(|&(id, _)| id).max() {
+            let frames = kept
                 .iter()
                 .map(|&(id, p)| Priority::new(StreamId::from(id), stream_dependency(p)));
             b.priorities(Priorities::builder().extend(frames).build());
+            b.initial_stream_id(first_stream_after(max_id));
         }
         if let Some(p) = self.headers_priority {
             b.headers_stream_dependency(stream_dependency(p));
@@ -361,6 +376,66 @@ mod tests {
         let (io, _peer) = tokio::io::duplex(1 << 16);
         let handshake = rt.block_on(spec.client_builder().handshake::<_, bytes::Bytes>(io));
         assert!(handshake.is_ok());
+    }
+
+    /// The stream id of the first request a client built from `priorities` opens.
+    fn first_stream(priorities: Vec<(u32, WirePriority)>) -> u32 {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let spec = H2Spec {
+            priorities,
+            ..H2Spec::default()
+        };
+        let (io, _peer) = tokio::io::duplex(1 << 16);
+        rt.block_on(async {
+            let (mut client, conn) = spec
+                .client_builder()
+                .handshake::<_, bytes::Bytes>(io)
+                .await
+                .expect("handshake");
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = http::Request::get("https://a.test/")
+                .body(())
+                .expect("request");
+            let (resp, _send) = client.send_request(req, true).expect("send");
+            resp.stream_id().as_u32()
+        })
+    }
+
+    fn prio(dependency: u32, weight: u8) -> WirePriority {
+        WirePriority {
+            dependency,
+            weight,
+            exclusive: false,
+        }
+    }
+
+    #[test]
+    fn priority_frames_move_first_request_past_them() {
+        let p0 = prio(0, 200);
+        let got = first_stream(vec![
+            (3, p0),
+            (5, p0),
+            (7, p0),
+            (9, prio(7, 0)),
+            (11, prio(3, 0)),
+            (13, p0),
+        ]);
+        assert_eq!(got, 15);
+    }
+
+    #[test]
+    fn even_priority_stream_rounds_to_next_odd() {
+        assert_eq!(first_stream(vec![(12, prio(0, 1))]), 15);
+    }
+
+    #[test]
+    fn priority_near_stream_id_limit_is_dropped() {
+        assert_eq!(first_stream(vec![((1 << 31) - 2, prio(0, 1))]), 1);
     }
 
     #[test]

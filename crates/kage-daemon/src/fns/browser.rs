@@ -56,7 +56,7 @@ async fn engine(d: &Daemon) -> Result<&Engine, CallError> {
 }
 
 #[derive(Debug, Clone)]
-struct Profile {
+pub(super) struct Profile {
     name: String,
     shardx_id: String,
     account: String,
@@ -66,7 +66,7 @@ struct Profile {
     created: i64,
 }
 
-fn profile(d: &Daemon, name: &str) -> Result<Profile, CallError> {
+pub(super) fn profile_of(d: &Daemon, name: &str) -> Result<Profile, CallError> {
     d.state
         .conn()
         .query_row("SELECT name,shardx_id,account,tag,headless,template,created FROM profiles WHERE name=?", params![name], |r| {
@@ -452,7 +452,7 @@ pub(crate) async fn start(
     if let Some(r) = running(&cx.d, name) {
         return Ok(r);
     }
-    let p = profile(&cx.d, name)?;
+    let p = profile_of(&cx.d, name)?;
     let enforced = crate::egress::enforced(&cx.d, &cx.s);
     let geo_auto = geo_auto.unwrap_or(!enforced);
     let headless = headed.map_or(p.headless, |h| !h);
@@ -637,7 +637,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("browser.new", &v);
             let name = a.req_str("name")?;
             valid_name(&name)?;
-            if profile(&cx.d, &name).is_ok() {
+            if profile_of(&cx.d, &name).is_ok() {
                 return Err(CallError::new("exists", format!("profile {name} exists"), 2));
             }
             let template = a.str("template");
@@ -674,7 +674,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .example(r#"let p = browser.profile("alice"); p.open("https://t.com/login"); p.js("document.title")"#),
         |cx: Cx, v| async move {
             let a = Args::new("browser.profile", &v);
-            let p = profile(&cx.d, &a.req_str("name")?)?;
+            let p = profile_of(&cx.d, &a.req_str("name")?)?;
             Ok(json!({"name": p.name, "account": p.account, "tag": p.tag}))
         },
     );
@@ -778,7 +778,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("browser.rm", &v);
             let name = a.req_str("name")?;
             let _start_guard = cx.d.browser_start.lock().await;
-            let p = profile(&cx.d, &name)?;
+            let p = profile_of(&cx.d, &name)?;
             super::browser_login::end_recording_daemon(&cx.d, &name).await;
             let r =
                 cx.d.browsers
@@ -830,6 +830,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let (_, r) = need(&cx, &a).await?;
             let out = r.eval(&a.req_str("js")?).await.map_err(browser_err)?;
             Ok(json!({"value": out}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.trace", Effect::Sends)
+            .doc("Loads url in a fresh context of a browser profile with DOM sink hooks (innerHTML, document.write, eval, setTimeout strings, srcdoc, script.src, jQuery, window.open) and records navigations; with post_message, delivers canary messages from https://kage-attacker.example. Returns {url, hits: [{sink, arg, tainted}], navigations, error?}; tainted = arg contains tok. Requests go through the session's scope, budget, pool and persona; the page never leaves url's host.")
+            .arg("url", "string", "http(s) URL to load")
+            .arg("tok", "string", "canary token (4-64 letters/digits)")
+            .opt_arg("post_message", "bool", "also deliver canary postMessages")
+            .returns("map")
+            .opts(&[("profile", "string", "browser profile (default: the scan job's --browser)")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("browser.trace", &v);
+            let (url, tok) = (a.req_str("url")?, a.req_str("tok")?);
+            super::crawl_browser::valid_trace_token(&tok)?;
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(CallError::usage("browser.trace loads http(s) URLs"));
+            }
+            let profile = super::crawl_browser::trace_profile(a.str("profile"), cx.browser.as_deref())?;
+            crate::egress::check(&cx, &url).await?;
+            super::crawl_browser::dom_trace(&cx, &profile, &url, &tok, a.bool("post_message")?).await
         },
     );
     r.register(

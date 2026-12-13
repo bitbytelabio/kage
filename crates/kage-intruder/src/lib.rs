@@ -26,12 +26,13 @@
 //! `requests_per_connection`, `pipeline`, `max_queue_size`, `timeout`,
 //! `max_retries_per_request`, `idle_timeout`, `callback`, `read_callback` (threaded),
 //! `read_size`, `resume_ssl`, `auto_start`, `explode_on_early_read`, `warm_local_connection`,
-//! `fat_packet` and `verify_certificates`. An engine has:
+//! `fat_packet` and `verify_certificates` (`timeout` 1–86400 s, `read_size` 1–1048576 bytes).
+//! An engine has:
 //!
 //! - `queue(template)`, `queue(template, payloads)`, `queue(template, payloads, opts)`: each
 //!   `%s` in `template` takes one payload, and `$randomplz` a fresh random value. Options:
 //!   `learn`, `callback`, `gate`, `label`, `pause_before`, `pause_time`, `pause_marker`
-//!   (threaded), `delay` (gated HTTP/2), `fix_content_length` and `kettled` (HTTP/2, Turbo
+//!   (threaded), `delay` (gated HTTP/2, max 3600000 ms), `fix_content_length` and `kettled` (HTTP/2, Turbo
 //!   Intruder's `kettled=True`: keeps connection-specific fields such as `transfer-encoding`,
 //!   lets `:method`/`:path`/`:scheme`/`:authority` lines replace the implied pseudo-headers,
 //!   and decodes `^~` (CR LF), `^r`, `^n`, `^0`, `^s` (space), `^xNN` and `^^` in field names
@@ -80,7 +81,9 @@
 //! `http_insertion_points(req)` lists the insertion points of a request (`#{id, kind, name,
 //! value}`: path ids, query, headers, cookies, form, JSON leaves, multipart, and JSON or
 //! base64 JSON nested in them) and `http_insert(req, id, payload[, raw])` writes a payload into
-//! one, encoded for its place unless `raw`. A queue option `literal: true` sends the template
+//! one, encoded for its place unless `raw` (on a nested point `raw` writes the payload as-is
+//! into the innermost leaf; the enclosing document, base64 and root value stay encoded). A
+//! queue option `literal: true` sends the template
 //! as-is (no `%s` markers), for requests built with `http_insert`.
 //!
 //! With a [`RunPersona`], `persona_learn(req)` stores the `Set-Cookie` values of `req`'s

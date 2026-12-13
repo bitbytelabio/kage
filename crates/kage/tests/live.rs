@@ -1400,6 +1400,64 @@ fn login_app() -> Target {
 
 #[test]
 #[ignore = "needs the browser engine (kage browser engine check)"]
+fn dom_xss_check_traces_in_the_scan_browser() {
+    let p = Project::new("dom-xss");
+    let app = Target::start(|_| {
+        (
+            200,
+            "text/html",
+            "<html><body><div id=o></div><script>document.getElementById('o').innerHTML = new URLSearchParams(location.search).get('q');</script></body></html>".to_owned(),
+        )
+    });
+    let tag = p.json("t", &["session", "info"])["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fetch(&p.proxy(), &tag, &app.url("/p?q=1"));
+    let ex = eventually(10, || {
+        lines(&p.ok("t", &["ls"]))
+            .into_iter()
+            .find(|r| r["url"].as_str().is_some_and(|u| u.contains("/p?q=1")))
+            .and_then(|r| r["id"].as_str().map(str::to_owned))
+    });
+    p.ok("t", &["browser", "new", "t"]);
+    let job = p.json(
+        "t",
+        &[
+            "job",
+            "start",
+            "scan",
+            "--from",
+            &ex,
+            "--builtin",
+            "dom-xss",
+            "--browser",
+            "t",
+        ],
+    );
+    let done: Value = eventually(180, || {
+        let v = p.json(
+            "t",
+            &[
+                "job",
+                "wait",
+                job["job"].as_str().unwrap(),
+                "--timeout",
+                "30",
+            ],
+        );
+        (v["state"] != "running").then_some(v)
+    });
+    assert_eq!(done["state"], "done", "{done}");
+    let issues = rows(&p.ok("t", &["issue", "ls", "--limit", "50"]));
+    let dom: Vec<&Value> = issues.iter().filter(|i| i["rule"] == "dom-xss").collect();
+    assert_eq!(dom.len(), 1, "{issues:?}");
+    let shown = p.json("t", &["issue", "show", &dom[0]["id"].to_string()]);
+    assert_eq!(shown["cwe"], "79", "{shown}");
+}
+
+#[test]
+#[ignore = "needs the browser engine (kage browser engine check)"]
 fn browser_login_refreshes_persona() {
     let p = Project::new("browser-login");
     let app = login_app();

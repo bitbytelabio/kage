@@ -1991,6 +1991,17 @@ mod tests {
     }
 
     #[test]
+    fn vulnjs_min_suffix_is_not_a_version() {
+        let page = html(
+            H,
+            b"<script src=\"https://cdn.test/js/marked-0.3.0.min.js\"></script>",
+        );
+        let h = hit(&page, "vuln.js_library");
+        assert!(h.title.starts_with("marked 0.3.0 has "), "{}", h.title);
+        assert_eq!(h.dedup_key, "marked@0.3.0");
+    }
+
+    #[test]
     fn vuln_version_order() {
         let scripts = builtin_scripts();
         for (a, b, want) in [
@@ -2550,6 +2561,243 @@ mod tests {
             "host-header"
         );
         assert!(check_of_rule("nope").is_none());
+    }
+
+    /// The stub `browser.trace` of a DOM check test: `(url, tok, post_message)` to its result.
+    type TraceStub = std::sync::Arc<
+        dyn Fn(String, String, bool) -> Result<rhai::Dynamic, Box<rhai::EvalAltResult>>
+            + Send
+            + Sync,
+    >;
+
+    #[derive(Clone)]
+    struct Br(TraceStub);
+
+    #[derive(Clone)]
+    struct Sc;
+
+    /// `name`'s check over the prelude with stub `browser` (`trace`) and `scan` (`points`: one
+    /// query parameter `q`) namespaces and the hook stdlib.
+    fn dom_check(name: &str, trace: TraceStub) -> (rhai::Engine, rhai::AST) {
+        let (mut engine, ast) = check_ast(name);
+        kage_hook::register_stdlib(&mut engine);
+        engine.register_type::<Br>();
+        engine.register_fn("trace", |b: &mut Br, url: String, tok: String, pm: bool| {
+            (b.0)(url, tok, pm)
+        });
+        engine.register_type::<Sc>();
+        engine.register_fn("points", |_: &mut Sc, _id: String| -> rhai::Dynamic {
+            let mut p = rhai::Map::new();
+            for (k, v) in [
+                ("id", "query:q"),
+                ("kind", "query"),
+                ("name", "q"),
+                ("value", "1"),
+            ] {
+                p.insert(k.into(), v.into());
+            }
+            let mut m = rhai::Map::new();
+            m.insert("items".into(), vec![rhai::Dynamic::from_map(p)].into());
+            rhai::Dynamic::from_map(m)
+        });
+        #[allow(deprecated)] // volatile upstream, not deprecated: how the namespaces resolve
+        engine.on_var(move |var, _, _| match var {
+            "browser" => Ok(Some(rhai::Dynamic::from(Br(std::sync::Arc::clone(&trace))))),
+            "scan" => Ok(Some(rhai::Dynamic::from(Sc))),
+            _ => Ok(None),
+        });
+        (engine, ast)
+    }
+
+    fn ex_map(url: &str, ct: &str) -> rhai::Map {
+        let mut ex = rhai::Map::new();
+        for (k, v) in [("id", "1-a"), ("m", "GET"), ("url", url), ("ct", ct)] {
+            ex.insert(k.into(), v.into());
+        }
+        ex
+    }
+
+    fn run_check(
+        engine: &rhai::Engine,
+        ast: &rhai::AST,
+        ex: rhai::Map,
+    ) -> Result<Vec<rhai::Map>, String> {
+        engine
+            .call_fn::<rhai::Array>(&mut rhai::Scope::new(), ast, "check", (ex,))
+            .map(|a| a.into_iter().map(|d| d.cast::<rhai::Map>()).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    fn field(m: &rhai::Map, k: &str) -> String {
+        m.get(k).map(ToString::to_string).unwrap_or_default()
+    }
+
+    /// A trace result with one hit per `(sink, arg)` (tainted when the arg holds `tok`).
+    fn traced(url: &str, tok: &str, hits: &[(&str, String)]) -> rhai::Dynamic {
+        let hits: rhai::Array = hits
+            .iter()
+            .map(|(sink, arg)| {
+                let mut h = rhai::Map::new();
+                h.insert("sink".into(), (*sink).into());
+                h.insert("arg".into(), arg.clone().into());
+                h.insert("tainted".into(), arg.contains(tok).into());
+                rhai::Dynamic::from_map(h)
+            })
+            .collect();
+        let mut m = rhai::Map::new();
+        m.insert("url".into(), url.into());
+        m.insert("hits".into(), hits.into());
+        m.insert("navigations".into(), rhai::Array::new().into());
+        rhai::Dynamic::from_map(m)
+    }
+
+    fn call_error(code: &str) -> Box<rhai::EvalAltResult> {
+        let mut m = rhai::Map::new();
+        m.insert("code".into(), code.into());
+        m.insert("message".into(), format!("{code} error").into());
+        Box::new(rhai::EvalAltResult::ErrorRuntime(
+            rhai::Dynamic::from_map(m),
+            rhai::Position::NONE,
+        ))
+    }
+
+    #[test]
+    fn set_query_matches_encoded_keys_and_escapes_values() {
+        let (engine, ast) = dom_check("", std::sync::Arc::new(|_, _, _| Ok(rhai::Dynamic::UNIT)));
+        let set = |url: &str, name: &str, value: &str| {
+            let mut ex = rhai::Map::new();
+            ex.insert("url".into(), url.into());
+            engine
+                .call_fn::<String>(
+                    &mut rhai::Scope::new(),
+                    &ast,
+                    "kg_set_query",
+                    (ex, name.to_owned(), value.to_owned()),
+                )
+                .expect("kg_set_query")
+        };
+        assert_eq!(
+            set("https://a.test/p?a%5Bb%5D=1&x=2", "a[b]", "v&w#z"),
+            "https://a.test/p?a%5Bb%5D=v%26w%23z&x=2"
+        );
+        assert_eq!(
+            set("https://a.test/p", "q", "<x>"),
+            "https://a.test/p?q=<x>"
+        );
+    }
+
+    #[test]
+    fn dom_xss_files_query_and_fragment_hits() {
+        let (engine, ast) = dom_check(
+            "dom-xss",
+            std::sync::Arc::new(|url: String, tok: String, _| {
+                Ok(traced(&url, &tok, &[("innerHTML", url.clone())]))
+            }),
+        );
+        let found =
+            run_check(&engine, &ast, ex_map("https://a.test/p?q=1", "text/html")).expect("check");
+        assert_eq!(found.len(), 2, "{found:?}");
+        for f in &found {
+            assert_eq!(field(f, "rule"), "dom-xss");
+            assert_eq!(field(f, "url"), "https://a.test/p");
+            assert!(
+                field(f, "detail").starts_with("Proof: https://a.test/p"),
+                "{f:?}"
+            );
+        }
+        assert_eq!(field(&found[0], "title"), "DOM XSS in query parameter q");
+        assert_eq!(field(&found[1], "title"), "DOM XSS in the URL fragment");
+    }
+
+    #[test]
+    fn dom_xss_ignores_encoded_html_sink_values() {
+        let (engine, ast) = dom_check(
+            "dom-xss",
+            std::sync::Arc::new(|url: String, tok: String, _| {
+                let encoded = format!("&lt;fjdx{tok}&gt;");
+                Ok(traced(&url, &tok, &[("innerHTML", encoded)]))
+            }),
+        );
+        let found =
+            run_check(&engine, &ast, ex_map("https://a.test/p?q=1", "text/html")).expect("check");
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn dom_redirect_probes_the_fragment() {
+        let (engine, ast) = dom_check(
+            "dom-redirect",
+            std::sync::Arc::new(|url: String, tok: String, _| {
+                let hits = match url.split_once('#') {
+                    Some((_, target)) => vec![("navigate", target.to_owned())],
+                    None => Vec::new(),
+                };
+                Ok(traced(&url, &tok, &hits))
+            }),
+        );
+        let found =
+            run_check(&engine, &ast, ex_map("https://a.test/p?q=1", "text/html")).expect("check");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(field(&found[0], "rule"), "dom-open-redirect");
+        assert_eq!(
+            field(&found[0], "title"),
+            "DOM-based open redirect via the URL fragment"
+        );
+        assert!(
+            field(&found[0], "evidence").starts_with("location.hash → navigate"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn postmessage_traces_the_html_page_itself() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+        let log = std::sync::Arc::clone(&seen);
+        let (engine, ast) = dom_check(
+            "postmessage",
+            std::sync::Arc::new(move |url: String, tok: String, pm| {
+                log.lock().unwrap().push((url.clone(), pm));
+                Ok(traced(&url, &tok, &[]))
+            }),
+        );
+        run_check(
+            &engine,
+            &ast,
+            ex_map("https://a.test/app", "text/html; charset=utf-8"),
+        )
+        .expect("html");
+        run_check(
+            &engine,
+            &ast,
+            ex_map("https://a.test/api", "application/json"),
+        )
+        .expect("json");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("https://a.test/app".to_owned(), true),
+                ("https://a.test/".to_owned(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn dom_checks_skip_without_a_browser_and_raise_other_errors() {
+        for name in ["dom-xss", "dom-redirect", "postmessage"] {
+            let (engine, ast) = dom_check(
+                name,
+                std::sync::Arc::new(|_, _, _| Err(call_error("browser_unconfigured"))),
+            );
+            let found = run_check(&engine, &ast, ex_map("https://a.test/p?q=1", "text/html"));
+            assert_eq!(found.expect(name).len(), 0, "{name}");
+            let (engine, ast) = dom_check(
+                name,
+                std::sync::Arc::new(|_, _, _| Err(call_error("runtime"))),
+            );
+            let err = run_check(&engine, &ast, ex_map("https://a.test/p?q=1", "text/html"))
+                .expect_err(name);
+            assert!(err.contains("runtime"), "{name}: {err}");
+        }
     }
 
     #[test]

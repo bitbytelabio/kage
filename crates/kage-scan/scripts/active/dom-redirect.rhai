@@ -2,36 +2,6 @@
 // navigates in the browser (location, window.open). Traced by the host's `browser.trace`;
 // skipped when the host has no browser.
 
-fn kg_trace(url, tok, post_message) {
-    try {
-        return browser.trace(url, tok, post_message);
-    } catch {
-        return ();
-    }
-}
-
-fn redirect_url(ex, name, value) {
-    let pairs = [];
-    let seen = false;
-    let q = kg_query(ex);
-    if q != "" {
-        for pair in q.split("&") {
-            let i = pair.index_of("=");
-            let k = if i < 0 { pair } else { pair.sub_string(0, i) };
-            if k == name && !seen {
-                pairs.push(k + "=" + value);
-                seen = true;
-            } else {
-                pairs.push(pair);
-            }
-        }
-    }
-    if !seen {
-        pairs.push(name + "=" + value);
-    }
-    kg_origin(ex) + kg_path(ex) + "?" + kg_join(pairs, "&")
-}
-
 // The first navigation to the probe host, or ().
 fn redirect_hit(r) {
     if type_of(r) != "map" {
@@ -50,23 +20,34 @@ fn check(ex) {
     if ex.m != "GET" {
         return found;
     }
+    let page = kg_origin(ex) + kg_path(ex);
     for p in kg_points(ex, 10) {
         if p.kind != "query" {
             continue;
         }
         let tok = kg_token();
-        let url = redirect_url(ex, p.name, "https://kage-redirect.example/" + tok);
+        let url = kg_set_query(ex, p.name, "https://kage-redirect.example/" + tok);
         let r = kg_trace(url, tok, false);
         if type_of(r) != "map" {
+            // No browser for this job.
             return found;
         }
         let h = redirect_hit(r);
         if h != () {
-            found.push(kg_url_issue("dom-open-redirect", "DOM-based open redirect", "medium", "firm", #{x: "", url: url},
+            found.push(kg_url_issue("dom-open-redirect", "DOM-based open redirect via query parameter " + p.name, "medium", "firm", #{x: "", url: page},
                 "parameter " + p.name + " → " + h.sink + " " + h.arg,
-                "Client-side code navigates to the parameter's value, so links on this site can send victims to any host (and javascript: URLs may run script).",
+                "Proof: " + url + ". Client-side code navigates to the parameter's value, so links on this site can send victims to any host (and javascript: URLs may run script).",
                 "601", "Navigate only to relative paths or an allow-list of hosts; reject absolute, scheme-relative and javascript: URLs."));
         }
+    }
+    let tok = kg_token();
+    let url = kg_origin(ex) + kg_target(ex) + "#https://kage-redirect.example/" + tok;
+    let h = redirect_hit(kg_trace(url, tok, false));
+    if h != () {
+        found.push(kg_url_issue("dom-open-redirect", "DOM-based open redirect via the URL fragment", "medium", "firm", #{x: "", url: page},
+            "location.hash → " + h.sink + " " + h.arg,
+            "Proof: " + url + ". Client-side code navigates to the URL fragment, so links on this site can send victims to any host (and javascript: URLs may run script).",
+            "601", "Navigate only to relative paths or an allow-list of hosts; reject absolute, scheme-relative and javascript: URLs."));
     }
     found
 }

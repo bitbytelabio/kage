@@ -101,6 +101,9 @@ pub struct SiteMapQuery {
     pub hosts: Vec<String>,
     pub host: String,
     pub match_none: bool,
+    /// Scope view filter (as [`PageQuery::scope`]); ignored while the scope has no include
+    /// rules.
+    pub scope: ScopeFilter,
 }
 
 /// One node of the site map tree: a host, a directory (path prefix) or an endpoint
@@ -136,6 +139,10 @@ pub struct SiteMap {
     pub nodes: Vec<SiteMapNode>,
     /// The row cap was reached; the map is partial.
     pub truncated: bool,
+    /// Hosts with recorded rows but none in the scope view (sorted, at most
+    /// `SITEMAP_HIDDEN_HOSTS`); empty for [`ScopeFilter::All`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_hosts: Vec<String>,
 }
 
 /// Optional filters and sort order for `page` and `export_har`.

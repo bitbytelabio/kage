@@ -3,8 +3,8 @@
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, Version};
 
 use super::body::{
-    HttpBody, SharedTrailers, empty_body, full_body, full_body_with_trailers,
-    stream_to_http_body_with_trailers,
+    HttpBody, SharedTrailers, declare_trailers, empty_body, full_body, full_body_with_trailers,
+    stream_to_http_body_with_trailers, unsized_body,
 };
 use crate::addon::BodyStream;
 use crate::detect::{body_allowed_for_status, detect_content_type};
@@ -117,19 +117,35 @@ pub(crate) fn build_client_response(
             // Preserve HTTP/2 and chunked HTTP/1.1 trailers (e.g. gRPC grpc-status).
             // Drop Content-Length on HTTP/1.1 so hyper uses chunked encoding for trailers.
             resp.header.del("Transfer-Encoding");
-            if !multiplexed {
+            let body = full_body_with_trailers(bytes, buffered_trailers);
+            if multiplexed {
+                body
+            } else {
                 resp.header.del("Content-Length");
+                unsized_body(body)
             }
-            full_body_with_trailers(bytes, buffered_trailers)
         } else {
             // Recompute Content-Length from actual buffered body (e.g. after rewrites), unless
-            // an Intercept edit kept the one it typed.
+            // an Intercept edit kept the one it typed: then the body goes out unsized, so
+            // hyper frames it by that length instead of replacing it with the byte count.
             resp.header.del("Transfer-Encoding");
-            if !(resp.keep_length && resp.header.has("Content-Length")) {
-                resp.header
-                    .set("Content-Length", bytes.len().to_string().into_bytes());
+            let typed = resp
+                .keep_length
+                .then(|| resp.header.values("Content-Length").first())
+                .flatten()
+                .and_then(|v| String::from_utf8_lossy(v).trim().parse::<u64>().ok());
+            match typed {
+                Some(n) => {
+                    resp.header
+                        .set("Content-Length", n.to_string().into_bytes());
+                    unsized_body(full_body(bytes))
+                }
+                None => {
+                    resp.header
+                        .set("Content-Length", bytes.len().to_string().into_bytes());
+                    full_body(bytes)
+                }
             }
-            full_body(bytes)
         }
     };
 
@@ -159,6 +175,15 @@ pub(crate) fn build_client_response(
         }
     }
 
+    // HTTP/1.1 chunked trailers: hyper writes only the fields `Trailer` declares.
+    if !multiplexed
+        && !is_head
+        && body_allowed_for_status(resp.status_code)
+        && let Some(t) = resp.trailers.as_ref().filter(|t| !t.is_empty())
+    {
+        declare_trailers(out_headers, t.iter().map(|(k, _)| k));
+    }
+
     out
 }
 
@@ -179,4 +204,102 @@ pub(crate) fn proxy_auth_required_response() -> Response<HttpBody> {
         .body(full_body("\n"))
         // INFALLIBLE: static status and ASCII headers.
         .expect("407 response")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// Serves `resp` over one HTTP/1.1 keep-alive connection to the pipelined `requests`; the
+    /// raw bytes the client received.
+    fn serve(resp: FlowResponse, requests: &str) -> String {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let (mut client, srv) = tokio::io::duplex(1 << 16);
+            let server = tokio::spawn(async move {
+                let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                    let resp = resp.clone();
+                    async move {
+                        Ok::<_, Infallible>(build_client_response(
+                            req.method().as_str(),
+                            resp,
+                            None,
+                            None,
+                            None,
+                            Version::HTTP_11,
+                        ))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(true)
+                    .serve_connection(TokioIo::new(srv), svc)
+                    .await;
+            });
+            client.write_all(requests.as_bytes()).await.expect("write");
+            // The connection stays open (a half-close ends hyper's responses early): read
+            // until it goes quiet.
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(Ok(n)) =
+                tokio::time::timeout(std::time::Duration::from_millis(300), client.read(&mut buf))
+                    .await
+            {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            server.abort();
+            String::from_utf8(out).expect("utf-8")
+        })
+    }
+
+    const TWO_GETS: &str = "GET /a HTTP/1.1\r\nHost: t\r\n\r\nGET /b HTTP/1.1\r\nHost: t\r\n\r\n";
+
+    fn typed(length: &str, body: &str) -> FlowResponse {
+        let mut h = Headers::new();
+        h.set("Content-Length", length.as_bytes().to_vec());
+        h.set("Content-Type", b"text/plain".to_vec());
+        let mut resp = FlowResponse::with_body(200, h, body.as_bytes().to_vec());
+        resp.keep_length = true;
+        resp
+    }
+
+    #[test]
+    fn keep_length_response_frames_by_typed_content_length() {
+        let out = serve(typed("3", "abcdef"), TWO_GETS);
+        assert_eq!(out.matches("HTTP/1.1 200").count(), 2, "{out}");
+        assert_eq!(out.matches("content-length: 3\r\n").count(), 2, "{out}");
+        assert!(out.contains("\r\n\r\nabcHTTP/1.1 200"), "{out}");
+        assert!(out.ends_with("\r\n\r\nabc"), "{out}");
+    }
+
+    #[test]
+    fn keep_length_unparsable_content_length_is_recomputed() {
+        let out = serve(typed("abc", "abcdef"), "GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        assert!(out.contains("content-length: 6\r\n"), "{out}");
+        assert!(out.ends_with("\r\n\r\nabcdef"), "{out}");
+    }
+
+    #[test]
+    fn buffered_trailers_reach_http1_client_chunked() {
+        let mut resp = FlowResponse::with_body(200, Headers::new(), b"hello".to_vec());
+        let mut t = Headers::new();
+        t.set("x-checksum", b"1".to_vec());
+        resp.trailers = Some(t);
+        let out = serve(resp, "GET / HTTP/1.1\r\nHost: t\r\nTE: trailers\r\n\r\n");
+        assert!(out.contains("transfer-encoding: chunked\r\n"), "{out}");
+        assert!(out.contains("trailer: x-checksum\r\n"), "{out}");
+        assert!(!out.contains("content-length"), "{out}");
+        assert!(out.ends_with("0\r\nx-checksum: 1\r\n\r\n"), "{out}");
+    }
 }

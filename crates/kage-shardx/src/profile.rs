@@ -209,6 +209,9 @@ impl FingerprintLibrary {
     }
 
     pub fn load(&self, fingerprint_id: &str) -> Result<Profile> {
+        if !valid_library_name(fingerprint_id) {
+            return Err(anyhow!("invalid fingerprint id '{fingerprint_id}'"));
+        }
         let fingerprint_id = retired_successor(fingerprint_id).unwrap_or(fingerprint_id);
         let path = self
             .runtime
@@ -373,6 +376,17 @@ pub(crate) fn config_claims_mobile(config: &Value) -> bool {
 /// subgroup sizes for the same claimed GPU (the template's win). The template is found by
 /// `_meta.gpu_preset_id`, else by `name`; a profile with no template is left as it is.
 /// SDK equivalent of the launcher's `adopt_value`.
+/// Whether `name` is a fingerprint-library file stem: non-empty, not `.`/`..`, ASCII
+/// alphanumerics and `._-` only (no separator, so it stays inside the library folder).
+pub(crate) fn valid_library_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
 pub(crate) fn adopt_library_fields(config: &mut Value, fingerprints_dir: &Path) {
     let key = [config.pointer("/_meta/gpu_preset_id"), config.get("name")]
         .into_iter()
@@ -384,10 +398,7 @@ pub(crate) fn adopt_library_fields(config: &mut Value, fingerprints_dir: &Path) 
     let src = successor
         .map(str::to_owned)
         .or(key)
-        .filter(|k| {
-            k.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-        })
+        .filter(|k| valid_library_name(k))
         .and_then(|k| fs::read_to_string(fingerprints_dir.join(format!("{k}.json"))).ok())
         .and_then(|t| serde_json::from_str::<Value>(&t).ok());
     // A phone's fixes need no template; the version takes the template's when there is one.
@@ -770,6 +781,19 @@ pub fn user_data_dir(runtime: &Runtime, profile_id: &str, base: Option<&Path>) -
     let d = root.join(profile_id);
     fs::create_dir_all(&d)?;
     Ok(d)
+}
+
+#[cfg(test)]
+mod library_name_tests {
+    use super::valid_library_name;
+
+    #[test]
+    fn library_names_never_leave_the_folder() {
+        for bad in ["", ".", "..", "../manifest", "/etc/passwd", "a/b", "a\\b"] {
+            assert!(!valid_library_name(bad), "{bad:?}");
+        }
+        assert!(valid_library_name("macos-m2_air.15"));
+    }
 }
 
 #[cfg(test)]

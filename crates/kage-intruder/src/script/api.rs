@@ -25,6 +25,9 @@ use crate::record::{ReqRecord, TableRow};
 use crate::template::{expand, literal, random_string, substitute_random};
 use kage_wire::bytes::{latin1_decode, wire_bytes};
 
+/// Largest queue `delay` option, in ms (an hour): its deadline is `now + delay`.
+const MAX_DELAY_MS: i64 = 3_600_000;
+
 type Fallible<T> = Result<T, Box<EvalAltResult>>;
 
 /// Most bytes `read_file` or a single `read_lines` line may hold (matches Rhai's string cap).
@@ -425,7 +428,13 @@ impl QueueOpts {
                         return Err(wrong("a string or an array of strings"));
                     }
                 }
-                "delay" => o.delay_ms = int(0)? as u64,
+                "delay" => {
+                    let d = int(0)?;
+                    if d > MAX_DELAY_MS {
+                        return Err(wrong(&format!("an int from 0 to {MAX_DELAY_MS}")));
+                    }
+                    o.delay_ms = d as u64;
+                }
                 "fix_content_length" => {
                     o.fix_content_length = value.as_bool().map_err(|_| wrong("a bool"))?
                 }

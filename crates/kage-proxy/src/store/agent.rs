@@ -110,6 +110,9 @@ pub(crate) struct ScopeState {
     pub rules: ScopeRules,
     pub epoch: i64,
     synced_rowid: AtomicI64,
+    /// Committed exchange deletions since this state was installed: a sync that read rows
+    /// before one must not advance the watermark past rowids SQLite hands out again.
+    deletions: std::sync::atomic::AtomicU64,
     /// Whether first sights are announced (false during the initial rebuild).
     announce: std::sync::atomic::AtomicBool,
     verdicts: Mutex<HashMap<String, HostVerdict>>,
@@ -262,6 +265,7 @@ impl Traffic {
                     rules,
                     epoch,
                     synced_rowid: AtomicI64::new(0),
+                    deletions: std::sync::atomic::AtomicU64::new(0),
                     announce: std::sync::atomic::AtomicBool::new(false),
                     verdicts: Mutex::new(HashMap::new()),
                     sync_lock: Mutex::new(()),
@@ -275,6 +279,24 @@ impl Traffic {
             st.announce.store(true, Ordering::Relaxed);
         }
         Ok(epoch)
+    }
+
+    /// Rewinds the scope watermark after a committed exchange deletion (the caller holds
+    /// `wmu`): SQLite hands out rowids above the new `MAX(rowid)` again, and exchanges recorded
+    /// under them must still be indexed.
+    pub(crate) fn scope_rows_deleted(&self) {
+        let Some(st) = self.scope.load_full() else {
+            return;
+        };
+        // 0 (a full rescan) is always correct if the read fails.
+        let max: i64 = self
+            .db
+            .query_row("SELECT COALESCE(MAX(rowid),0) FROM exchanges", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        st.synced_rowid.fetch_min(max, Ordering::Relaxed);
+        st.deletions.fetch_add(1, Ordering::Release);
     }
 
     /// The installed scope rules and epoch.
@@ -302,6 +324,7 @@ impl Traffic {
         let _one = st.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut new_hosts = Vec::new();
         loop {
+            let generation = st.deletions.load(Ordering::Acquire);
             let from = st.synced_rowid.load(Ordering::Relaxed);
             let rows: Vec<(i64, String, String, String)> = self.db.with_conn(|c| {
                 let mut stmt = c.prepare(
@@ -331,6 +354,11 @@ impl Traffic {
                 .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &st))
             {
                 return Ok(new_hosts);
+            }
+            // A deletion committed since the read: the rows may be gone and the watermark was
+            // rewound; read again from it.
+            if st.deletions.load(Ordering::Acquire) != generation {
+                continue;
             }
             let mut tx = self.db.begin()?;
             let now = unix_now();

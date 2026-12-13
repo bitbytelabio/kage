@@ -213,7 +213,7 @@ pub fn analyze_tokens_with<S: AsRef<str>>(tokens: &[S], all_bits: bool) -> Token
     let encoding = detect_encoding(&alphabet, &toks);
     let alphabet_vec: Vec<char> = alphabet.iter().copied().collect();
 
-    let char_level = char_level(&toks, &alphabet_vec);
+    let char_level = char_level(&toks, encoding);
     let (bit_level, stream) = bit_level(&toks, encoding, &alphabet_vec, all_bits);
     let fips = (stream.len() >= FIPS_BLOCK_BITS).then(|| fips(&stream));
     let numeric = (encoding == Encoding::Decimal)
@@ -349,20 +349,42 @@ fn detect_encoding(alphabet: &BTreeSet<char>, toks: &[Vec<char>]) -> Encoding {
     Encoding::Raw
 }
 
-fn char_level(toks: &[Vec<char>], alphabet: &[char]) -> CharLevel {
-    let k = alphabet.len().max(1);
-    let max_len = toks.iter().map(Vec::len).max().unwrap_or(0);
+fn char_level(toks: &[Vec<char>], encoding: Encoding) -> CharLevel {
+    // Base64 padding is framing, not data.
+    let padded = matches!(encoding, Encoding::Base64 | Encoding::Base64url);
+    let data = |t: &[char]| -> usize {
+        if padded {
+            t.len() - t.iter().rev().take_while(|c| **c == '=').count()
+        } else {
+            t.len()
+        }
+    };
+    let max_len = toks.iter().map(|t| data(t)).max().unwrap_or(0);
+    let columns: Vec<BTreeMap<char, usize>> = (0..max_len)
+        .map(|pos| {
+            let mut counts = BTreeMap::new();
+            for t in toks {
+                if pos < data(t) {
+                    *counts.entry(t[pos]).or_default() += 1;
+                }
+            }
+            counts
+        })
+        .collect();
+    // Uniformity is judged against the symbols seen where tokens vary: a constant position
+    // (prefix, delimiter, version digit) holds no entropy and its symbol is no candidate
+    // elsewhere.
+    let symbols: BTreeSet<char> = columns
+        .iter()
+        .filter(|c| c.len() > 1)
+        .flat_map(|c| c.keys().copied())
+        .collect();
+    let k = symbols.len().max(1);
     let mut detail = Vec::with_capacity(max_len);
     let mut entropy = 0.0;
     let mut passed = 0;
     let mut reliable = true;
-    for pos in 0..max_len {
-        let mut counts: BTreeMap<char, usize> = BTreeMap::new();
-        for t in toks {
-            if let Some(c) = t.get(pos) {
-                *counts.entry(*c).or_default() += 1;
-            }
-        }
+    for (pos, counts) in columns.iter().enumerate() {
         let samples: usize = counts.values().sum();
         if samples < 2 {
             continue;
@@ -804,6 +826,40 @@ mod tests {
                 t
             })
             .collect()
+    }
+
+    #[test]
+    fn delimiters_and_prefixes_do_not_fail_random_positions() {
+        let mut s = 7u64;
+        let uuids: Vec<String> = (0..1000)
+            .map(|_| {
+                let (a, b) = (splitmix(&mut s), splitmix(&mut s));
+                let h = format!("{a:016x}{b:016x}");
+                let variant = ['8', '9', 'a', 'b'][(b >> 60) as usize & 3];
+                format!(
+                    "{}-{}-4{}-{variant}{}-{}",
+                    &h[0..8],
+                    &h[8..12],
+                    &h[13..16],
+                    &h[17..20],
+                    &h[20..32]
+                )
+            })
+            .collect();
+        let r = analyze_tokens(&uuids);
+        assert_eq!(r.encoding, Encoding::Raw);
+        assert_eq!(r.alphabet_size, 17);
+        assert!(r.char_level.passed >= 26, "{:?}", r.char_level);
+        assert!(r.entropy_bits >= 100.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "excellent");
+
+        let sids: Vec<String> = random_hex(1000, 32)
+            .into_iter()
+            .map(|h| format!("sid_{h}"))
+            .collect();
+        let r = analyze_tokens(&sids);
+        assert!(r.entropy_bits >= 100.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "excellent");
     }
 
     #[test]

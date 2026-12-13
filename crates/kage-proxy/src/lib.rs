@@ -12,7 +12,6 @@ mod export;
 mod intercept;
 mod internal_page;
 mod listener;
-mod natural_key;
 mod net;
 mod net_rules;
 mod pace;
@@ -81,7 +80,6 @@ pub use listener::wireguard::{
     DEFAULT_WIREGUARD_ADDR, WIREGUARD_TUNNEL_ADDR, WireGuardConfig, WireGuardPeer,
     WireGuardPeerStatus, WireGuardStatus, system_dns_upstream,
 };
-pub use natural_key::template_path;
 pub use net::{
     AsyncConn, BoxConn, CancellationToken, DialError, DialFn, RouteFn, Udp4ResolverFn,
     direct_dialer, gated_dialer, gated_udp4_resolver, routed_dialer, system_udp4_resolver,

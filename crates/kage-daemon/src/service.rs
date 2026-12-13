@@ -345,6 +345,7 @@ impl Kage for Service {
                         job: None,
                         rps: None,
                         scan_threshold: None,
+                        browser: None,
                     },
                     &r.r#fn,
                     args,
@@ -440,6 +441,7 @@ impl Kage for Service {
                 job: None,
                 rps: None,
                 scan_threshold: None,
+                browser: None,
             };
             let res = d.engine.exec(st, cx, &r.source, &opts, print);
             drop(state);
@@ -491,48 +493,22 @@ impl Kage for Service {
             }
             _ => false,
         };
-        // Subscribe before replaying so nothing falls in between.
-        let mut live = self.d.events.subscribe();
+        // Subscribe before replaying so nothing falls in between. A live watch starts at the
+        // newest persisted event: catching up after a lag resumes there, not at the start.
+        let (mut live, head) = if r.since_seq == 0 {
+            self.d.events.subscribe_from_head()
+        } else {
+            (self.d.events.subscribe(), r.since_seq.max(0))
+        };
         let (tx, rx) = mpsc::channel::<Result<Event, Status>>(512);
         let d = Arc::clone(&self.d);
         tokio::spawn(async move {
-            let to_rpc = |e: &BusEvent| Event {
-                seq: e.seq,
-                kind: e.kind.clone(),
-                line: if e.seq > 0 {
-                    format!("{} seq={}", e.line, e.seq)
-                } else {
-                    e.line.clone()
-                },
-                json: e.json.clone(),
-                ts: e.ts,
-            };
-            let mut last = r.since_seq.max(0);
+            let wanted = |e: &BusEvent| e.wanted(&r.types, scope_all, r.exchanges, r.rows);
+            let mut last = head;
             // Replay persisted events after `since_seq` (every kept one when it is negative); 0 starts
             // live.
-            if r.since_seq != 0 {
-                loop {
-                    let d2 = Arc::clone(&d);
-                    let after = last;
-                    let batch =
-                        tokio::task::spawn_blocking(move || d2.traffic.events_after(after, 500))
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .unwrap_or_default();
-                    if batch.is_empty() {
-                        break;
-                    }
-                    for e in batch {
-                        last = e.seq;
-                        let be = BusEvent::from_stored(e);
-                        if be.wanted(&r.types, scope_all, r.exchanges, r.rows)
-                            && tx.send(Ok(to_rpc(&be))).await.is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
+            if r.since_seq != 0 && !replay_stored(&d.traffic, &mut last, &wanted, &tx).await {
+                return;
             }
             loop {
                 tokio::select! {
@@ -546,7 +522,7 @@ impl Kage for Service {
                             if e.seq > 0 {
                                 last = e.seq;
                             }
-                            if e.wanted(&r.types, scope_all, r.exchanges, r.rows) && tx.send(Ok(to_rpc(&e))).await.is_err() {
+                            if wanted(&e) && tx.send(Ok(to_rpc_event(&e))).await.is_err() {
                                 return;
                             }
                         }
@@ -564,20 +540,9 @@ impl Kage for Service {
                                     return;
                                 }
                             }
-                            // Catch up from the store.
-                            let d2 = Arc::clone(&d);
-                            let after = last;
-                            let batch = tokio::task::spawn_blocking(move || d2.traffic.events_after(after, 4096))
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
-                                .unwrap_or_default();
-                            for e in batch {
-                                last = e.seq;
-                                let be = BusEvent::from_stored(e);
-                                if be.wanted(&r.types, scope_all, r.exchanges, r.rows) && tx.send(Ok(to_rpc(&be))).await.is_err() {
-                                    return;
-                                }
+                            // Catch up from the store, however far behind.
+                            if !replay_stored(&d.traffic, &mut last, &wanted, &tx).await {
+                                return;
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -941,9 +906,85 @@ impl Drop for InflightGuard {
     }
 }
 
+/// A bus event as a watcher receives it.
+fn to_rpc_event(e: &BusEvent) -> Event {
+    Event {
+        seq: e.seq,
+        kind: e.kind.clone(),
+        line: if e.seq > 0 {
+            format!("{} seq={}", e.line, e.seq)
+        } else {
+            e.line.clone()
+        },
+        json: e.json.clone(),
+        ts: e.ts,
+    }
+}
+
+/// Sends the stored events after `*last` (batches of 500 until caught up) that `wanted` keeps,
+/// advancing `*last`; `false` once the watcher hung up.
+async fn replay_stored(
+    traffic: &Arc<kage_proxy::Traffic>,
+    last: &mut i64,
+    wanted: impl Fn(&BusEvent) -> bool,
+    tx: &mpsc::Sender<Result<Event, Status>>,
+) -> bool {
+    loop {
+        let (t, after) = (Arc::clone(traffic), *last);
+        let batch = tokio::task::spawn_blocking(move || t.events_after(after, 500))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        if batch.is_empty() {
+            return true;
+        }
+        for e in batch {
+            *last = e.seq;
+            let be = BusEvent::from_stored(e);
+            if wanted(&be) && tx.send(Ok(to_rpc_event(&be))).await.is_err() {
+                return false;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ScanOutcome, holds_any, holds_any_bounded};
+
+    #[tokio::test]
+    async fn replay_stored_pages_past_one_batch() {
+        let dir = std::env::temp_dir().join(format!("kaged-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let traffic =
+            kage_proxy::Traffic::open(&dir, kage_proxy::TrafficOptions::new("127.0.0.1:0"))
+                .expect("traffic");
+        let base = traffic.last_event_seq().expect("head");
+        for i in 0..1203 {
+            traffic
+                .append_event("job", "", &format!("KAGE-EVENT job {i}"), "{}")
+                .expect("append");
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
+        let mut last = base;
+        assert!(super::replay_stored(&traffic, &mut last, |_| true, &tx).await);
+        assert_eq!(last, base + 1203);
+        let mut seqs = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            seqs.push(e.expect("event").seq);
+        }
+        assert_eq!(seqs, ((base + 1)..=(base + 1203)).collect::<Vec<_>>());
+        let mut last = base + 1000;
+        assert!(super::replay_stored(&traffic, &mut last, |_| true, &tx).await);
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 203);
+        let _ = traffic.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn holds_any_finds_escaped_and_respects_limit() {

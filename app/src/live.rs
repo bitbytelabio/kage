@@ -9,10 +9,7 @@ use std::{
 };
 
 use base64::Engine as _;
-use kage_rpc::{
-    paths::create_dir_0700,
-    v1::{CallReq, Empty, OpenSessionReq, SessionRef, WatchReq, kage_client::KageClient},
-};
+use kage_rpc::v1::{CallReq, Empty, OpenSessionReq, SessionRef, WatchReq, kage_client::KageClient};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
@@ -568,44 +565,47 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
 }
 
 async fn import(api: &mut Api, data: &Path, pack: &Path) -> Result<Value, String> {
-    let Some(file) = pack.file_name() else {
+    if pack.file_name().is_none() {
         return Err("Choose an existing .kpack file.".into());
-    };
-    // kaged only reads files inside the project.
-    let copy = data.join("imports").join(file);
-    let (from, to) = (pack.to_owned(), copy.clone());
-    spawn_blocking(move || {
-        create_dir_0700(to.parent().unwrap_or(&to))?;
-        fs::copy(from, to)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    }
+    // kaged only reads files inside the project: a pack already there is read in place (a
+    // copy onto itself would truncate it), any other is staged under a name of its own.
+    let (dir, src) = (data.to_owned(), pack.to_owned());
+    let (file, copied) = spawn_blocking(move || super::transfer::stage(&dir, &src))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     let first = call(
         api,
         false,
         "pack.import",
-        json!({"file": copy, "scope": true}),
+        json!({"file": file.display().to_string(), "scope": true}),
     )
     .await;
-    match first {
+    let result = match first {
         Err(e) if e.contains("outside") || e.contains("confin") => {
             let pack = pack.to_owned();
-            let bytes = spawn_blocking(move || fs::read(pack))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            call(
-                api,
-                false,
-                "pack.import",
-                json!({"data": data, "scope": true}),
-            )
-            .await
+            match spawn_blocking(move || fs::read(pack)).await {
+                Ok(Ok(bytes)) => {
+                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    call(
+                        api,
+                        false,
+                        "pack.import",
+                        json!({"data": data, "scope": true}),
+                    )
+                    .await
+                }
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
         }
         result => result,
+    };
+    if copied {
+        let _ = spawn_blocking(move || fs::remove_file(file)).await;
     }
+    result
 }
 
 fn count(report: &Value, key: &str) -> i64 {

@@ -22,6 +22,18 @@ pub(crate) struct Probes {
     pub made: Vec<(String, String, String)>,
 }
 
+impl Probes {
+    /// The created probes as sends return them: `[{probe: kage://oast/<nonce>, domain}]`.
+    pub(crate) fn handles(&self) -> serde_json::Value {
+        serde_json::Value::Array(
+            self.made
+                .iter()
+                .map(|(_, n, d)| serde_json::json!({"probe": format!("kage://oast/{n}"), "domain": d}))
+                .collect(),
+        )
+    }
+}
+
 /// Creates one probe per distinct `{{oast…}}` placeholder across `texts`.
 pub(crate) async fn oast_probes(cx: &Cx, texts: &[&str]) -> Result<Probes, CallError> {
     let mut p = Probes::default();

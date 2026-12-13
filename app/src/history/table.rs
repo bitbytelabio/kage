@@ -942,6 +942,8 @@ struct ServerSearch {
     q: String,
     opts: TextOpts,
     scope_in: bool,
+    /// The scope revision the search ran under (in-scope searches restart on a scope edit).
+    scope_rev: u64,
     /// Where the next page starts; `None` at the end (or before the first page).
     next: Option<String>,
     /// A page arrived: `next == None` means the end of history.
@@ -951,6 +953,16 @@ struct ServerSearch {
     /// Pages fetched without the user scrolling.
     calls: u8,
     error: Option<String>,
+}
+
+impl ServerSearch {
+    /// Whether this search is `q`/`opts`/`scope_in` under scope revision `scope_rev`.
+    fn same(&self, q: &str, opts: &TextOpts, scope_in: bool, scope_rev: u64) -> bool {
+        self.q == q
+            && self.opts == *opts
+            && self.scope_in == scope_in
+            && self.scope_rev == scope_rev
+    }
 }
 
 /// One `rewrite.trace` line.
@@ -1700,36 +1712,46 @@ impl HistoryPane {
         }
         self.table.update(cx, |t, cx| {
             let d = t.delegate_mut();
-            let RowSource::Server(rows) = &d.source else {
+            let RowSource::Server(rows) = &mut d.source else {
                 return;
             };
-            let gone: HashSet<u64> = rows
-                .iter()
-                .filter(|r| {
-                    hosts
-                        .as_ref()
-                        .is_none_or(|h| h.contains(&traffic::hostname(&r.url)))
-                })
-                .map(|r| r.n)
-                .collect();
-            d.remove_rows(&gone, cx);
+            prune_server_rows(rows, hosts.as_deref());
+            let ns: Vec<u64> = (1..=rows.len() as u64).collect();
+            d.set_rows(ns, cx);
             cx.notify();
         });
+        // The selected exchange may be gone: `sync_selection` then empties its viewers.
+        self.reselect(cx);
     }
 
-    /// Switches to "All history" (`Some((q, opts, in_scope_only))`): kaged runs `q` over every
-    /// recorded exchange, paged; new traffic is not added. `None` lists `Traffic` again.
+    /// kaged connected: an "All history" search that failed or never ran fetches again.
+    pub(in crate::desktop) fn retry_server(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.server.as_mut() else {
+            return;
+        };
+        if s.task.is_some() || (s.started && s.error.is_none()) {
+            return;
+        }
+        s.error = None;
+        s.calls = 0;
+        self.pump_pending = true;
+        cx.notify();
+    }
+
+    /// Switches to "All history" (`Some((q, opts, in_scope_only, scope_rev))`): kaged runs `q`
+    /// over every recorded exchange, paged; new traffic is not added. `None` lists `Traffic`
+    /// again.
     pub(in crate::desktop) fn set_server(
         &mut self,
-        search: Option<(String, TextOpts, bool)>,
+        search: Option<(String, TextOpts, bool, u64)>,
         cx: &mut Context<Self>,
     ) {
         match search {
-            Some((q, opts, scope_in)) => {
+            Some((q, opts, scope_in, scope_rev)) => {
                 if self
                     .server
                     .as_ref()
-                    .is_some_and(|s| s.q == q && s.opts == opts && s.scope_in == scope_in)
+                    .is_some_and(|s| s.same(&q, &opts, scope_in, scope_rev))
                 {
                     return;
                 }
@@ -1737,6 +1759,7 @@ impl HistoryPane {
                     q,
                     opts,
                     scope_in,
+                    scope_rev,
                     next: None,
                     started: false,
                     scanned: 0,
@@ -2059,7 +2082,16 @@ impl HistoryPane {
         self.trace_task = None;
         fill(&self.note, "", window, cx);
         self.note_shown.clear();
-        self.table.update(cx, |t, cx| t.clear_selection(cx));
+        // A new project: "All history" of the old one goes with its rows and marks.
+        self.server = None;
+        self.shown = None;
+        self.table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            d.source = RowSource::Traffic;
+            d.marked.clear();
+            d.anchor = None;
+            t.clear_selection(cx);
+        });
         self.request.update(cx, |v, cx| v.load(None, window, cx));
         self.response.update(cx, |v, cx| v.load(None, window, cx));
         if let Some(rhai) = &mut self.rhai {
@@ -2574,6 +2606,15 @@ impl Render for HistoryPane {
 
 /// Whether the note input should show the row's note `row`: it changed from the one shown and
 /// the input still holds that one (nothing typed over it).
+/// Drops "All history" rows of deleted hosts (`None`: every host) and renumbers the rest
+/// (row `n` is result `n`).
+fn prune_server_rows(rows: &mut Vec<Row>, hosts: Option<&[String]>) {
+    rows.retain(|r| hosts.is_some_and(|h| !h.contains(&traffic::hostname(&r.url))));
+    for (i, r) in rows.iter_mut().enumerate() {
+        r.n = i as u64 + 1;
+    }
+}
+
 fn note_refill(shown: &str, typed: &str, row: &str) -> bool {
     row != shown && typed.trim() == shown
 }
@@ -2583,6 +2624,39 @@ mod tests {
     use super::*;
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
+
+    #[test]
+    fn server_rows_drop_deleted_hosts_and_renumber() {
+        let mut rs = rows(1, 8);
+        prune_server_rows(&mut rs, Some(&["h1.test".to_owned(), "h3.test".to_owned()]));
+        assert!(rs.iter().all(|r| {
+            let h = traffic::hostname(&r.url);
+            h != "h1.test" && h != "h3.test"
+        }));
+        assert_eq!(rs.len(), 4);
+        assert_eq!(rs.iter().map(|r| r.n).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        prune_server_rows(&mut rs, None);
+        assert!(rs.is_empty(), "everything deleted");
+    }
+
+    #[test]
+    fn server_search_restarts_on_scope_edit() {
+        let search = ServerSearch {
+            q: "origin:proxy".into(),
+            opts: TextOpts::default(),
+            scope_in: true,
+            scope_rev: 3,
+            next: None,
+            started: true,
+            scanned: 0,
+            task: None,
+            calls: 0,
+            error: None,
+        };
+        assert!(search.same("origin:proxy", &TextOpts::default(), true, 3));
+        assert!(!search.same("origin:proxy", &TextOpts::default(), true, 4));
+        assert!(!search.same("origin:proxy", &TextOpts::default(), false, 3));
+    }
 
     #[test]
     fn note_refills_only_untouched_input() {

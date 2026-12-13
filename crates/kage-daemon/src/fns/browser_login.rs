@@ -755,6 +755,8 @@ fn spawn_recorder(
     let (steps, last_url) = (Arc::clone(steps), Arc::clone(last_url));
     tokio::spawn(async move {
         let mut acted = false;
+        // The top frame's id (from its first navigation): in-document navigations name it.
+        let mut main_frame = String::new();
         let mut n_secret = 0u32;
         let mut warned_cap = false;
         loop {
@@ -806,29 +808,50 @@ fn spawn_recorder(
                     }
                 }
                 "Page.frameNavigated" if e.params["frame"]["parentId"].is_null() => {
+                    e.params["frame"]["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .clone_into(&mut main_frame);
                     let url = e.params["frame"]["url"]
                         .as_str()
                         .unwrap_or_default()
                         .to_owned();
-                    if acted {
-                        let path = url::Url::parse(&url)
-                            .map(|u| u.path().to_owned())
-                            .unwrap_or_else(|_| url.clone());
-                        let mut st = lock(&steps);
-                        if st.len() < MAX_RECORDED_STEPS {
-                            st.push(BrowserStep::WaitUrl {
-                                contains: path,
-                                timeout_ms: STEP_WAIT.as_millis().try_into().unwrap_or(15_000),
-                            });
-                        }
-                        acted = false;
-                    }
-                    *lock(&last_url) = url;
+                    record_navigation(url, &mut acted, &steps, &last_url);
+                }
+                // A single-page app's route change (history API, fragment) on the top frame.
+                "Page.navigatedWithinDocument"
+                    if !main_frame.is_empty()
+                        && e.params["frameId"].as_str() == Some(main_frame.as_str()) =>
+                {
+                    let url = e.params["url"].as_str().unwrap_or_default().to_owned();
+                    record_navigation(url, &mut acted, &steps, &last_url);
                 }
                 _ => {}
             }
         }
     })
+}
+
+/// A top-level navigation while recording: a `WaitUrl` step for it when an action led there.
+fn record_navigation(
+    url: String,
+    acted: &mut bool,
+    steps: &Mutex<Vec<BrowserStep>>,
+    last_url: &Mutex<String>,
+) {
+    if std::mem::take(acted) {
+        let path = url::Url::parse(&url)
+            .map(|u| u.path().to_owned())
+            .unwrap_or_else(|_| url.clone());
+        let mut st = lock(steps);
+        if st.len() < MAX_RECORDED_STEPS {
+            st.push(BrowserStep::WaitUrl {
+                contains: path,
+                timeout_ms: STEP_WAIT.as_millis().try_into().unwrap_or(15_000),
+            });
+        }
+    }
+    *lock(last_url) = url;
 }
 
 /// Drops a profile's recording when its browser exits unexpectedly so `record_start` never
@@ -1045,4 +1068,29 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 /// Recordings of a daemon (none at start).
 pub(crate) fn recordings() -> Mutex<HashMap<String, Recording>> {
     Mutex::new(HashMap::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_navigation_waits_only_after_an_action() {
+        let (steps, last) = (Mutex::new(Vec::new()), Mutex::new(String::new()));
+        let mut acted = false;
+        record_navigation("https://t/a".into(), &mut acted, &steps, &last);
+        assert!(lock(&steps).is_empty());
+        assert_eq!(*lock(&last), "https://t/a");
+        acted = true;
+        record_navigation("https://t/dashboard?x=1".into(), &mut acted, &steps, &last);
+        assert!(!acted, "the action is spent");
+        let st = lock(&steps);
+        assert_eq!(st.len(), 1);
+        assert!(
+            matches!(&st[0], BrowserStep::WaitUrl { contains, .. } if contains == "/dashboard"),
+            "{:?}",
+            st[0]
+        );
+        assert_eq!(*lock(&last), "https://t/dashboard?x=1");
+    }
 }

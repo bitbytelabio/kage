@@ -5,6 +5,7 @@
 //! Host rules use the scope syntax: an exact host, `*.suffix`, a CIDR, any of those with
 //! `:port`, or a URL prefix.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use kage_scope::{ScopeFile, ScopeRules};
@@ -214,7 +215,7 @@ impl Traffic {
     }
 
     /// Prepares a listener's upstream UDP socket: bound to the macOS `--tun` device's
-    /// interface while one runs.
+    /// interface while one runs (only for targets [`binds_to_tun_if`] accepts).
     pub(crate) fn bind_upstream_udp(&self, s: &tokio::net::UdpSocket) -> std::io::Result<()> {
         #[cfg(target_os = "macos")]
         {
@@ -271,6 +272,12 @@ impl Traffic {
         });
         Ok(bound)
     }
+}
+
+/// Whether traffic to `target` goes out through the macOS `--tun` interface binding: the
+/// IPv4-only device routes neither loopback nor IPv6.
+pub(crate) fn binds_to_tun_if(target: SocketAddr) -> bool {
+    target.is_ipv4() && !target.ip().is_loopback()
 }
 
 #[cfg(test)]

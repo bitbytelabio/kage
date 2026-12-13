@@ -461,21 +461,23 @@ impl Oast {
         }))
     }
 
-    /// Stored hits of `nonce` (or every probe's) with id > `after`.
+    /// Stored hits of `purpose` probes, of `nonce` (or every probe), with id > `after`. The
+    /// purpose filters before the limit: other probes' hits never fill a page.
     pub(crate) fn hits(
         &self,
         nonce: Option<&str>,
+        purpose: &str,
         after: i64,
         limit: usize,
     ) -> Result<Vec<Hit>, CallError> {
         let c = self.state.conn();
         let mut stmt = c
             .prepare(
-                "SELECT h.id,h.nonce,h.protocol,h.remote,p.purpose,p.label,p.session,h.raw_request,h.smtp_from,h.exchange,p.threshold,h.ts FROM oast_hits h JOIN oast_probes p ON p.nonce=h.nonce WHERE (?1 IS NULL OR h.nonce=?1) AND h.id>?2 ORDER BY h.id LIMIT ?3",
+                "SELECT h.id,h.nonce,h.protocol,h.remote,p.purpose,p.label,p.session,h.raw_request,h.smtp_from,h.exchange,p.threshold,h.ts FROM oast_hits h JOIN oast_probes p ON p.nonce=h.nonce WHERE (?1 IS NULL OR h.nonce=?1) AND p.purpose=?4 AND h.id>?2 ORDER BY h.id LIMIT ?3",
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(params![nonce, after, limit as i64], |r| {
+            .query_map(params![nonce, after, limit as i64, purpose], |r| {
                 Ok(Hit {
                     id: r.get(0)?,
                     nonce: r.get(1)?,
@@ -589,7 +591,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].nonce, nonce);
         assert!(hits[0].ts > 0);
-        let stored = o.hits(Some(&nonce), 0, 10).expect("hits");
+        let stored = o.hits(Some(&nonce), "probe", 0, 10).expect("hits");
         assert_eq!(stored[0].ts, hits[0].ts, "the stored time reads back");
         assert_eq!(stored[0].json()["t"], json!(hits[0].ts));
 
@@ -604,6 +606,33 @@ mod tests {
                 .is_empty()
         );
         assert!(!o.active().await);
+    }
+
+    #[test]
+    fn hits_filter_purpose_before_the_limit() {
+        let f = Fixture::new("purpose");
+        let o = f.oast();
+        {
+            let c = f.state.conn();
+            for (nonce, purpose) in [("m", "mail"), ("p", "probe")] {
+                c.execute(
+                    "INSERT INTO oast_probes(nonce,domain,purpose,created) VALUES(?,?,?,1)",
+                    params![nonce, format!("{nonce}.oast.test"), purpose],
+                )
+                .expect("probe");
+            }
+            for nonce in ["m", "m", "m", "p"] {
+                c.execute(
+                    "INSERT INTO oast_hits(nonce,protocol,ts) VALUES(?,'dns',1)",
+                    params![nonce],
+                )
+                .expect("hit");
+            }
+        }
+        let probes = o.hits(None, "probe", 0, 2).expect("hits");
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].nonce, "p");
+        assert_eq!(o.hits(None, "mail", 0, 2).expect("hits").len(), 2);
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use crate::daemon::Cx;
 
 /// The `data` argument as bytes, base64-decoded when `b64` is set.
 fn input(a: &Args<'_>) -> Result<Vec<u8>, CallError> {
-    let data = a.req_str("data")?;
+    let data = a.req_text("data")?;
     if a.bool("b64")? {
         STANDARD
             .decode(data.trim())
@@ -148,11 +148,29 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn ops_list_every_recipe_helper_with_its_data_position() {
         let ops = kage_hook::codec_api::recipe_ops();
         assert!(ops.len() >= 104, "{} ops", ops.len());
         assert!(ops.contains(&("base58_encode", 0)));
         assert!(ops.contains(&("aes_cbc_encrypt", 2)));
+    }
+
+    #[test]
+    fn empty_data_is_an_empty_input() {
+        assert_eq!(
+            input(&Args::new("codec.decode", &json!({"data": ""}))).expect("text"),
+            b""
+        );
+        assert_eq!(
+            input(&Args::new(
+                "codec.decode",
+                &json!({"data": "", "b64": true})
+            ))
+            .expect("base64"),
+            b""
+        );
     }
 }

@@ -155,6 +155,8 @@ impl Vault {
             .secrets
             .iter()
             .filter(|it| !have.iter().any(|(k, l)| *k == it.kind && *l == it.label))
+            // A derived value is never stored from outside (secret_set refuses the kind).
+            .filter(|it| it.kind != crate::store::DERIVED_KIND)
         {
             let mut meta = it.meta.clone();
             if let Some(o) = meta.as_object_mut() {

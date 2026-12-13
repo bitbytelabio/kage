@@ -192,7 +192,7 @@ pub(crate) fn report_json(tokens: &[String], full: bool) -> Value {
 /// Removes what spells out the analysed tokens: the alphabet, and which value a biased bit
 /// leans to (a bit every token shares is that bit of every token). The bias stays, as
 /// `bias` = |2·ones − 1|.
-fn redact_report(v: &mut Value) {
+pub(crate) fn redact_report(v: &mut Value) {
     if let Some(o) = v.as_object_mut() {
         o.remove("alphabet");
     }
@@ -208,6 +208,19 @@ fn redact_report(v: &mut Value) {
             }
         }
     }
+}
+
+/// The summary a finished sequencer job stores: counts, rating and the redacted report (the
+/// tokens themselves stay in its rows, for `seq.analyze --job`).
+pub(crate) fn job_summary(tokens: &[String]) -> Value {
+    let mut report = report_json(tokens, false);
+    redact_report(&mut report);
+    json!({
+        "tokens": tokens.len(),
+        "entropy_bits": report["entropy_bits"],
+        "rating": report["rating"],
+        "report": report,
+    })
 }
 
 /// Starts a `sequencer` job: replays `--from` `count` times and keeps each response's token.
@@ -320,19 +333,12 @@ pub(crate) fn start_job(
         let cx3 = cx0.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let tokens = from_job(&cx3, id).unwrap_or_default();
-            let report = report_json(&tokens, false);
             let state = if live.cancel.is_cancelled() {
                 "cancelled"
             } else {
                 "done"
             };
-            let summary = json!({
-                "tokens": tokens.len(),
-                "entropy_bits": report["entropy_bits"],
-                "rating": report["rating"],
-                "report": report,
-            });
-            super::jobs::finish(&cx3.d, id, &cx3.s.id, state, "", summary);
+            super::jobs::finish(&cx3.d, id, &cx3.s.id, state, "", job_summary(&tokens));
         })
         .await;
     });
@@ -406,6 +412,20 @@ mod tests {
 
     fn ex(v: Value) -> Extract {
         Extract::from_args(&Args::new("t", &v)).unwrap()
+    }
+
+    #[test]
+    fn job_summary_hides_alphabet_and_ones() {
+        let toks: Vec<String> = (0..64).map(|i| format!("aa{i:04x}")).collect();
+        let v = job_summary(&toks);
+        assert_eq!(v["tokens"], 64);
+        assert!(v["report"].get("alphabet").is_none(), "{v}");
+        let failing = v
+            .pointer("/report/bit_level/failing")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(failing.iter().all(|p| p.get("ones").is_none()), "{v}");
     }
 
     #[test]

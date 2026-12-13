@@ -100,11 +100,29 @@ pub struct ScopeCheck {
     pub exclude: Option<String>,
 }
 
-fn norm_host(h: &str) -> String {
+/// `h` without whitespace, IPv6 brackets and trailing dots.
+fn trim_host(h: &str) -> &str {
     h.trim()
         .trim_matches(|c| c == '[' || c == ']')
         .trim_end_matches('.')
-        .to_ascii_lowercase()
+}
+
+/// Canonical ASCII form of a trimmed host: ASCII lowercased; non-ASCII through IDNA (UTS #46,
+/// as `target::normalize_host`) to punycode. `None` when not valid IDNA.
+fn ascii_host(h: &str) -> Option<String> {
+    if h.is_ascii() {
+        return Some(h.to_ascii_lowercase());
+    }
+    let a = idna::domain_to_ascii(h).ok()?;
+    // `。` maps to a trailing `.`.
+    Some(a.trim_end_matches('.').to_owned())
+}
+
+/// Host as compared against rules; invalid IDNA falls back to Unicode lowercase (matching no
+/// exact rule).
+fn norm_host(h: &str) -> String {
+    let t = trim_host(h);
+    ascii_host(t).unwrap_or_else(|| t.to_lowercase())
 }
 
 fn default_port(scheme: &str) -> Option<u16> {
@@ -160,11 +178,12 @@ fn parse_host_pat(h: &str, raw: &str) -> Result<HostPat, RuleError> {
         rule: raw.to_owned(),
         reason,
     };
-    let h = norm_host(h);
+    let h = trim_host(h);
     if h.is_empty() {
         return Err(err("empty host"));
     }
     if h.contains('/') {
+        let h = h.to_ascii_lowercase();
         let masked = parse_netip_prefix_masked(&h).ok_or_else(|| err("bad CIDR"))?;
         let (a, b) = masked.split_once('/').ok_or_else(|| err("bad CIDR"))?;
         let ip: IpAddr = a.parse().map_err(|_| err("bad CIDR"))?;
@@ -182,10 +201,18 @@ fn parse_host_pat(h: &str, raw: &str) -> Result<HostPat, RuleError> {
         if suffix.is_empty() || suffix.contains('*') {
             return Err(err("bad wildcard"));
         }
-        return Ok(HostPat::Wildcard(suffix.to_owned()));
+        let suffix = ascii_host(suffix).ok_or_else(|| err("invalid IDNA host"))?;
+        if suffix.is_empty() {
+            return Err(err("bad wildcard"));
+        }
+        return Ok(HostPat::Wildcard(suffix));
     }
     if h.contains('*') {
         return Err(err("only a leading `*.` wildcard is supported"));
+    }
+    let h = ascii_host(h).ok_or_else(|| err("invalid IDNA host"))?;
+    if h.is_empty() {
+        return Err(err("empty host"));
     }
     // IP literals compare as addresses, so `::ffff:10.0.0.5` matches `10.0.0.5`.
     if let Some(ip) = parse_netip_addr(&h) {
@@ -533,6 +560,31 @@ mod tests {
             enforce: false,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn idn_rules_match_punycode_urls() {
+        let r = scope(&["*.de"], &["münchen.de"]);
+        for url in [
+            "https://xn--mnchen-3ya.de/",
+            "https://münchen.de/",
+            "https://MÜNCHEN.DE./",
+        ] {
+            assert!(!r.url_in(url), "{url}");
+        }
+        assert!(r.url_in("https://berlin.de/"));
+        let r = scope(&["münchen.de"], &[]);
+        assert!(r.url_in("https://xn--mnchen-3ya.de/x"));
+        assert_eq!(r.host_verdict("xn--mnchen-3ya.de"), HostVerdict::In);
+        let r = scope(&["*.bücher.example"], &[]);
+        assert!(r.url_in("https://www.xn--bcher-kva.example/"));
+    }
+
+    #[test]
+    fn invalid_idna_rule_is_rejected() {
+        let e = ScopeRules::validate("bad\u{FFFD}.com").expect_err("invalid IDNA");
+        assert_eq!(e.reason, "invalid IDNA host");
+        assert!(ScopeRules::validate("*.bad\u{FFFD}.com").is_err());
     }
 
     #[test]

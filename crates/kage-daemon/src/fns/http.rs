@@ -3,11 +3,14 @@
 
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use kage_proxy::{
     BodySide, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, ReplayResult, WsReplayMessage,
     WsReplayRequest,
 };
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
 use super::blocking;
@@ -26,7 +29,7 @@ pub(crate) struct Draft {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    pub body: Vec<u8>,
     pub parent: String,
     pub raw: Option<String>,
     /// Built from recorded (target-written) text: no placeholder in it is filled in (a vault
@@ -38,7 +41,7 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
-    fn from_json(v: &Value) -> Self {
+    fn from_json(v: &Value) -> Result<Self, CallError> {
         let s = |k: &str| {
             v.get(k)
                 .and_then(Value::as_str)
@@ -46,21 +49,7 @@ impl Draft {
                 .to_owned()
         };
         let headers = match v.get("headers") {
-            Some(Value::Array(a)) => a
-                .iter()
-                .filter_map(|h| match h {
-                    Value::Array(kv) if kv.len() == 2 => Some((
-                        kv[0].as_str().unwrap_or_default().to_owned(),
-                        kv[1]
-                            .as_str()
-                            .map_or_else(|| kv[1].to_string(), str::to_owned),
-                    )),
-                    Value::String(line) => line
-                        .split_once(':')
-                        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())),
-                    _ => None,
-                })
-                .collect(),
+            Some(Value::Array(a)) => a.iter().filter_map(header_pair).collect(),
             Some(Value::Object(o)) => o
                 .iter()
                 .map(|(k, v)| {
@@ -72,11 +61,27 @@ impl Draft {
                 .collect(),
             _ => Vec::new(),
         };
-        Self {
-            method: s("method").to_uppercase(),
+        let body = match (
+            v.get("body"),
+            v.get("body_base64")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ) {
+            (Some(Value::String(b)), true) => STANDARD
+                .decode(b.trim())
+                .map_err(|_| CallError::usage("req.body_base64: body is not valid base64"))?,
+            _ => s("body").into_bytes(),
+        };
+        let method = s("method").to_uppercase();
+        Ok(Self {
+            method: if method.is_empty() {
+                "GET".to_owned()
+            } else {
+                method
+            },
             url: s("url"),
             headers,
-            body: s("body"),
+            body,
             parent: s("parent"),
             raw: v.get("raw").and_then(Value::as_str).map(str::to_owned),
             recorded: v.get("recorded").and_then(Value::as_bool).unwrap_or(false),
@@ -90,12 +95,65 @@ impl Draft {
                         .collect()
                 })
                 .unwrap_or_default(),
-        }
+        })
     }
 
     fn set_header(&mut self, name: &str, value: &str) {
         self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
         self.headers.push((name.to_owned(), value.to_owned()));
+    }
+}
+
+/// Framing and hop headers a structured replay never copies from a recording: the sender
+/// frames the body it sends.
+pub(super) fn replayed_header(name: &str) -> bool {
+    ![
+        "host",
+        "proxy-connection",
+        "content-length",
+        "transfer-encoding",
+    ]
+    .iter()
+    .any(|h| name.trim().eq_ignore_ascii_case(h))
+}
+
+/// The headers of a recorded request head a structured replay copies (see [`replayed_header`]).
+pub(super) fn recorded_headers(req_head: &str) -> Vec<(String, String)> {
+    req_head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .filter(|(k, _)| replayed_header(k))
+        .collect()
+}
+
+/// Writes `body` into a request JSON: text as `body`, other bytes as base64 with
+/// `body_base64: true`.
+pub(crate) fn body_fields(body: &[u8], out: &mut Value) {
+    match std::str::from_utf8(body) {
+        Ok(t) => out["body"] = Value::from(t),
+        Err(_) => {
+            out["body"] = Value::from(STANDARD.encode(body));
+            out["body_base64"] = Value::Bool(true);
+        }
+    }
+}
+
+/// One header of a JSON header list: `[name, value]` (a non-string value as its JSON text) or a
+/// `"Name: value"` line; `None` otherwise.
+pub(super) fn header_pair(h: &Value) -> Option<(String, String)> {
+    match h {
+        Value::Array(kv) if kv.len() == 2 => Some((
+            kv[0].as_str()?.to_owned(),
+            kv[1]
+                .as_str()
+                .map_or_else(|| kv[1].to_string(), str::to_owned),
+        )),
+        Value::String(line) => line
+            .split_once(':')
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())),
+        _ => None,
     }
 }
 
@@ -122,20 +180,44 @@ pub(super) fn header_list(a: &Args<'_>, k: &str) -> Vec<(String, String)> {
     }
 }
 
+/// The keys of a request map (`Request::to_json` of kage-script).
+const REQUEST_KEYS: &[&str] = &[
+    "method",
+    "url",
+    "headers",
+    "body",
+    "body_base64",
+    "parent",
+    "raw",
+    "recorded",
+    "placeholders",
+];
+
 /// `http.send(#{from: id, path: "/x"})`: a first-argument map that is not a request (no
-/// `url`/`raw`) carries options.
+/// `url`/`raw`) carries options; a request map's keys that no request has (`persona`,
+/// `timeout`, …) are options too, while its request keys stay the request.
 fn flatten_req_opts(mut v: Value) -> Value {
-    let is_opts = v
-        .get("req")
-        .and_then(Value::as_object)
-        .is_some_and(|r| !r.contains_key("url") && !r.contains_key("raw"));
-    if is_opts
-        && let Some(Value::Object(r)) = v.as_object_mut().and_then(|m| m.remove("req"))
-        && let Some(m) = v.as_object_mut()
-    {
-        for (k, val) in r {
-            m.entry(k).or_insert(val);
-        }
+    let Some(m) = v.as_object_mut() else {
+        return v;
+    };
+    let Some(Value::Object(r)) = m.get_mut("req") else {
+        return v;
+    };
+    let request = r.contains_key("url") || r.contains_key("raw");
+    let keys: Vec<String> = r
+        .keys()
+        .filter(|k| !request || !REQUEST_KEYS.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    let moved: Vec<(String, Value)> = keys
+        .into_iter()
+        .filter_map(|k| r.remove(&k).map(|val| (k, val)))
+        .collect();
+    if !request {
+        m.remove("req");
+    }
+    for (k, val) in moved {
+        m.entry(k).or_insert(val);
     }
     v
 }
@@ -143,7 +225,7 @@ fn flatten_req_opts(mut v: Value) -> Value {
 /// Builds the draft from `req`, `from` (+ patches) or `url`.
 pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
     let mut d = if let Some(r) = a.get("req") {
-        Draft::from_json(r)
+        Draft::from_json(r)?
     } else if a.get("from").is_some() {
         let h = ex_id(a, "from")?;
         let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
@@ -151,21 +233,11 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
             cx.d.traffic
                 .read_body(&h.id, BodySide::Req, false, 0, 0)
                 .map_err(proxy_err)?;
-        let headers = parts
-            .req_head
-            .lines()
-            .skip(1)
-            .filter_map(|l| l.split_once(':'))
-            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-            .filter(|(k, _)| {
-                !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("proxy-connection")
-            })
-            .collect();
         Draft {
             method: parts.meta.method,
             url: parts.meta.url,
-            headers,
-            body: String::from_utf8_lossy(&body.data).into_owned(),
+            headers: recorded_headers(&parts.req_head),
+            body: body.data,
             parent: h.id,
             raw: None,
             recorded: true,
@@ -219,6 +291,13 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
         }
         d.url = u.to_string();
     }
+    // A new body is framed by the sender: a recorded length or chunked coding would lie.
+    if a.get("body").is_some() {
+        d.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("content-length")
+                && !k.eq_ignore_ascii_case("transfer-encoding")
+        });
+    }
     for (k, v) in header_list(a, "set_header") {
         d.set_header(&k, &mine(v)?);
     }
@@ -226,7 +305,7 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
         d.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&k));
     }
     if let Some(b) = a.get("body") {
-        d.body = mine(b.as_str().map_or_else(|| b.to_string(), str::to_owned))?;
+        d.body = mine(b.as_str().map_or_else(|| b.to_string(), str::to_owned))?.into_bytes();
     }
     if let Some(r) = a.str("raw") {
         let e = mine(r.clone())?;
@@ -498,7 +577,8 @@ pub(crate) async fn send_draft(
         let texts: Vec<&str> = d.placeholders.iter().map(String::as_str).collect();
         oast_probes(cx, &texts).await?
     } else {
-        let mut texts: Vec<&str> = vec![&d.url, &d.body];
+        let mut texts: Vec<&str> = vec![&d.url];
+        texts.extend(std::str::from_utf8(&d.body).ok());
         texts.extend(d.headers.iter().map(|(_, v)| v.as_str()));
         if let Some(r) = &d.raw {
             texts.push(r);
@@ -528,7 +608,11 @@ pub(crate) async fn send_draft(
             (d.url, d.body, headers)
         } else {
             let url = ex(&d.url)?;
-            let body = ex(&d.body)?;
+            // A body that is not text is sent byte-exact, never expanded.
+            let body = match std::str::from_utf8(&d.body) {
+                Ok(t) => ex(t)?.into_bytes(),
+                Err(_) => d.body.clone(),
+            };
             let mut headers = Vec::with_capacity(d.headers.len());
             for (k, v) in &d.headers {
                 headers.push(ReplayHeader {
@@ -543,6 +627,11 @@ pub(crate) async fn send_draft(
             Some(r) => Some(wire_raw(r, &ex(r)?).into_bytes()),
             None => None,
         };
+        let url = if raw.is_some() {
+            raw_dial_url(&url)
+        } else {
+            url
+        };
         let mode = if raw.is_some() && mode == ReplayMode::Proxy {
             ReplayMode::Raw
         } else {
@@ -553,7 +642,7 @@ pub(crate) async fn send_draft(
                 method: d.method.clone(),
                 url,
                 headers,
-                body: body.into_bytes(),
+                body,
                 apply_rules: hooks,
                 mode,
                 http_version: http,
@@ -672,6 +761,41 @@ pub(crate) async fn send_draft(
         );
     }
     Ok((res, probes, url))
+}
+
+/// Bytes `http::Uri` refuses in a path or query (plus the WHATWG path set); `%`, `?` and `#`
+/// are kept.
+const RAW_TARGET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'<')
+    .add(b'>')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
+/// The URL a raw send dials and records: only its scheme and authority choose the connection
+/// (the raw bytes go out as written), so a target `http::Uri` refuses is percent-encoded, and
+/// one still refused (too long) falls back to the origin.
+fn raw_dial_url(url: &str) -> String {
+    let url = url.trim();
+    if url.parse::<http::Uri>().is_ok() {
+        return url.to_owned();
+    }
+    let at = url.find("://").map_or(0, |s| s + 3);
+    let end = url[at..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| at + i);
+    let (origin, rest) = url.split_at(end);
+    let encoded = format!("{origin}{}", utf8_percent_encode(rest, RAW_TARGET));
+    if encoded.parse::<http::Uri>().is_ok() {
+        encoded
+    } else {
+        format!("{origin}/")
+    }
 }
 
 /// `raw` split at its first empty line: the head (with its last line break) and the body after
@@ -836,7 +960,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 out["parent"] = json!(parent);
             }
             if !probes.made.is_empty() {
-                out["oast"] = json!(probes.made.iter().map(|(_, n, d)| json!({"probe": format!("kage://oast/{n}"), "domain": d})).collect::<Vec<_>>());
+                out["oast"] = probes.handles();
             }
             let cx2 = cx.clone();
             let (scope, diff) = blocking(cx2, move |cx| {
@@ -1019,8 +1143,7 @@ fn ws_messages(a: &Args<'_>) -> Result<Vec<WsReplayMessage>, CallError> {
         )));
     }
     let decode = |i: usize, s: &str| {
-        use base64::Engine as _;
-        base64::engine::general_purpose::STANDARD
+        STANDARD
             .decode(s.trim())
             .map_err(|_| CallError::usage(format!("messages[{i}] is not valid base64")))
     };
@@ -1079,6 +1202,94 @@ fn id_empty(v: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_raw_dial_url_encodes_what_http_uri_refuses() {
+        let cases = [
+            (
+                "https://a.test/?q=<script>alert(1)</script>",
+                "https://a.test/?q=%3Cscript%3Ealert(1)%3C/script%3E".to_owned(),
+            ),
+            (
+                "https://a.test/a`b\"c?x=\"y\"",
+                "https://a.test/a%60b%22c?x=%22y%22".to_owned(),
+            ),
+            (
+                " https://a.test/api/{id}?t={{7*7}} ",
+                "https://a.test/api/{id}?t={{7*7}}".to_owned(),
+            ),
+            (
+                &*format!("https://a.test/{}", "a".repeat(70_000)),
+                "https://a.test/".to_owned(),
+            ),
+        ];
+        for (input, want) in cases {
+            let got = raw_dial_url(input);
+            assert_eq!(got, want);
+            assert!(got.parse::<http::Uri>().is_ok(), "{got}");
+        }
+    }
+
+    #[test]
+    fn draft_body_base64_keeps_bytes() {
+        let d = Draft::from_json(&json!({"url": "http://a/", "body": "H4sI", "body_base64": true}))
+            .expect("valid base64");
+        assert_eq!(d.body, [0x1f, 0x8b, 0x08]);
+        assert_eq!(
+            Draft::from_json(&json!({"body": "!!", "body_base64": true}))
+                .expect_err("invalid")
+                .message,
+            "req.body_base64: body is not valid base64"
+        );
+    }
+
+    #[test]
+    fn recorded_framing_headers_are_dropped() {
+        assert_eq!(
+            recorded_headers(
+                "POST /x HTTP/1.1\nHost: a\nContent-Length: 5\nTransfer-Encoding: chunked\nX-A: 1\n"
+            ),
+            [("X-A".to_owned(), "1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn single_map_send_flattens_options() {
+        assert_eq!(
+            flatten_req_opts(json!({"req": {"url": "https://t/", "persona": "alice"}})),
+            json!({"req": {"url": "https://t/"}, "persona": "alice"})
+        );
+        assert_eq!(
+            flatten_req_opts(
+                json!({"req": {"url": "https://t/", "headers": [["A", "1"]], "timeout": 5}})
+            ),
+            json!({"req": {"url": "https://t/", "headers": [["A", "1"]]}, "timeout": 5}),
+            "the request keeps its headers"
+        );
+        assert_eq!(
+            flatten_req_opts(json!({"req": {"from": "1-a", "path": "/x"}})),
+            json!({"from": "1-a", "path": "/x"})
+        );
+        let req = json!({"req": {"method": "GET", "url": "https://t/", "headers": [], "body": "", "parent": ""}});
+        assert_eq!(flatten_req_opts(req.clone()), req);
+        assert_eq!(
+            Draft::from_json(&json!({"url": "https://t/"}))
+                .expect("draft")
+                .method,
+            "GET"
+        );
+    }
+
+    #[test]
+    fn draft_headers_take_pairs_and_lines() {
+        let d = Draft::from_json(&json!({"headers": [["A", "1"], "B: 2", ["C", 3], [4, "x"], 5]}))
+            .expect("draft");
+        let owned = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        assert_eq!(
+            d.headers,
+            [owned("A", "1"), owned("B", "2"), owned("C", "3")]
+        );
+    }
 
     #[test]
     fn ws_messages_take_strings_and_maps() {

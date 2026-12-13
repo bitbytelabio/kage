@@ -1091,7 +1091,9 @@ fn json_string(s: &str) -> String {
 }
 
 /// The new decoded value of `p`'s root after writing `payload` at its deepest nest level.
-fn new_root_value(p: &Point, root_value: &str, payload: &str) -> String {
+/// The root value with `payload` written into the point's deepest leaf. `raw` writes `payload`
+/// as-is into that leaf; every enclosing level stays encoded.
+fn new_root_value(p: &Point, root_value: &str, payload: &str, raw: bool) -> String {
     if p.nest.is_empty() {
         return payload.to_owned();
     }
@@ -1112,8 +1114,14 @@ fn new_root_value(p: &Point, root_value: &str, payload: &str) -> String {
     }
     // Bottom up: each level's leaf gets the new value of the level below it.
     let mut value = payload.to_owned();
+    // Only the first (deepest) iteration writes as-is.
+    let mut raw_leaf = raw;
     for (n, text) in p.nest.iter().zip(texts).rev() {
-        let token = leaf_token(n.leaf, &value);
+        let token = if std::mem::take(&mut raw_leaf) {
+            value
+        } else {
+            leaf_token(n.leaf, &value)
+        };
         let replaced = format!(
             "{}{token}{}",
             text.get(..n.start).unwrap_or_default(),
@@ -1206,11 +1214,12 @@ fn insert(msg: &str, id: &str, payload: &str, raw: bool) -> Result<String, Strin
     // so a rebuilt UTF-8 value does not turn its other non-ASCII text into Latin-1 bytes.
     let utf8 = matches!(p.enc, RootEnc::Json { .. } | RootEnc::Xml(_))
         || (!p.nest.is_empty() && decodes_utf8(p.enc, raw_root));
-    let value = new_root_value(&p, &root_value, payload);
+    let value = new_root_value(&p, &root_value, payload, raw);
     let mut out = Vec::with_capacity(bytes.len() + value.len() + 8);
     out.extend_from_slice(&bytes[..p.start]);
     out.extend_from_slice(p.prefix.as_bytes());
-    out.extend(encode_root(p.enc, &value, raw, utf8));
+    // A nested point's root value is a document: it stays encoded for its place.
+    out.extend(encode_root(p.enc, &value, raw && p.nest.is_empty(), utf8));
     out.extend_from_slice(&bytes[p.end..]);
     let text = latin1_decode(&out);
     if !p.in_body {
@@ -1256,7 +1265,8 @@ pub fn insertion_points(msg: &str) -> Vec<InsertionPoint> {
 }
 
 /// `msg` with `payload` written into point `id`, encoded for its place unless `raw`; a body
-/// point fixes `Content-Length`.
+/// point fixes `Content-Length`. On a nested point `raw` writes the payload as-is into the
+/// innermost leaf; the enclosing document, base64 and root value stay encoded.
 pub fn insert_payload(msg: &str, id: &str, payload: &str, raw: bool) -> Result<String, String> {
     insert(msg, id, payload, raw)
 }
@@ -1536,6 +1546,43 @@ mod tests {
             .decode(form_decode(value.as_bytes()))
             .expect("base64");
         assert_eq!(xml, br#"<r id="8"/>"#);
+    }
+
+    #[test]
+    fn nested_raw_writes_only_the_innermost_leaf() {
+        let value_of = |out: &str, key: &str| -> String {
+            out.split(key)
+                .nth(1)
+                .and_then(|s| s.split(' ').next())
+                .expect("query value")
+                .to_owned()
+        };
+        // XML in a query value: the payload is raw XML, the query value stays form-encoded.
+        let q: String = form_urlencoded::byte_serialize(b"<a><b>1</b></a>").collect();
+        let msg = format!("GET /?x={q} HTTP/1.1\r\nHost: t\r\n\r\n");
+        let out = insert(&msg, "query:x>xml:/a/b", "<t>]]>", true).expect("insert");
+        let value = value_of(&out, "x=");
+        assert!(!value.contains(['<', '&']), "{value}");
+        assert_eq!(form_decode(value.as_bytes()), "<a><b><t>]]></b></a>");
+
+        // JSON in a JSON string: the payload is a raw object, the outer string stays escaped.
+        let msg = "POST / HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"filter\":\"{\\\"where\\\":{\\\"name\\\":\\\"x\\\"}}\"}";
+        let out =
+            insert(msg, "json:/filter>json:/where/name", r#"{"$ne":1}"#, true).expect("insert");
+        assert!(
+            out.ends_with(r#"{"filter":"{\"where\":{\"name\":{\"$ne\":1}}}"}"#),
+            "{out}"
+        );
+
+        // XML in base64 in a query value: base64 and the query value stay encoded.
+        let b64 = base64::engine::general_purpose::STANDARD.encode(r#"<r id="7"/>"#);
+        let q: String = form_urlencoded::byte_serialize(b64.as_bytes()).collect();
+        let msg = format!("GET /?s={q} HTTP/1.1\r\nHost: t\r\n\r\n");
+        let out = insert(&msg, "query:s>b64>xml:/r/@id", "8\"x", true).expect("insert");
+        let xml = base64::engine::general_purpose::STANDARD
+            .decode(form_decode(value_of(&out, "s=").as_bytes()))
+            .expect("base64");
+        assert_eq!(xml, br#"<r id="8"x"/>"#);
     }
 
     #[test]
