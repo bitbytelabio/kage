@@ -15,21 +15,21 @@ fn check(ex) {
         return found;
     }
     let path = kg_path(ex);
-    let file = regex_find("[^/]+$", path);
-    if file == () || !regex_is_match("^[^./]+\\.[A-Za-z0-9]{1,5}$", file) {
+    let fname = regex_find("[^/]+$", path);
+    if fname == () || !regex_is_match("^[^./]+\\.[A-Za-z0-9]{1,5}$", fname) {
         return found;
     }
-    let dot = file.index_of(".");
-    let stem = file.sub_string(0, dot);
-    let ext = file.sub_string(dot + 1);
-    let dir = path.sub_string(0, path.len() - file.len());
+    let dot = fname.index_of(".");
+    let stem = fname.sub_string(0, dot);
+    let ext = fname.sub_string(dot + 1);
+    let dir = path.sub_string(0, path.len() - fname.len());
     let t = kg_token();
     let ctrl = kg_get(ex, dir + "kg" + t + "." + ext);
     let ctrl_same = ctrl.status >= 200 && ctrl.status < 300;
     let candidates = [
-        file + ".bak", file + "~", file + ".old", "." + file + ".swp", file + ".orig", file + ".save",
-        stem + ".bak", file + ".backup", file + ".tmp", file + ".1", "Copy%20of%20" + file, file + ".txt",
-        file + ".zip", stem + ".old"
+        fname + ".bak", fname + "~", fname + ".old", "." + fname + ".swp", fname + ".orig", fname + ".save",
+        stem + ".bak", fname + ".backup", fname + ".tmp", fname + ".1", "Copy%20of%20" + fname, fname + ".txt",
+        fname + ".zip", stem + ".old"
     ];
     for c in kg_take(candidates) {
         let r = kg_get(ex, dir + c);

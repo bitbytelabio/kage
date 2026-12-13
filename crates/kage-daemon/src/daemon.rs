@@ -512,7 +512,6 @@ pub(crate) async fn start_one(
     c: &crate::config::ListenerConfig,
 ) -> Result<Started, String> {
     let err = |what: &str, e: kage_proxy::Error| format!("{what}: {e}");
-    let mut hint = None;
     let bound = match c.kind.as_str() {
         "socks5" => tr
             .start_socks5(Socks5Config {
@@ -523,20 +522,13 @@ pub(crate) async fn start_one(
             .await
             .map_err(|e| err("socks5", e))?,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        "transparent" => {
-            let bound = tr
-                .start_transparent_tcp(kage_proxy::TransparentTcpConfig {
-                    addr: c.listen.clone(),
-                    ..kage_proxy::TransparentTcpConfig::default()
-                })
-                .await
-                .map_err(|e| err("transparent", e))?;
-            #[cfg(target_os = "macos")]
-            {
-                hint = Some(pf_hint(&bound));
-            }
-            bound
-        }
+        "transparent" => tr
+            .start_transparent_tcp(kage_proxy::TransparentTcpConfig {
+                addr: c.listen.clone(),
+                ..kage_proxy::TransparentTcpConfig::default()
+            })
+            .await
+            .map_err(|e| err("transparent", e))?,
         #[cfg(target_os = "linux")]
         "transparent_udp" => tr
             .start_transparent_udp(kage_proxy::TransparentUdpConfig {
@@ -579,6 +571,11 @@ pub(crate) async fn start_one(
         }
         k => return Err(format!("{k} listeners are not supported on this system")),
     };
+    // macOS transparent listeners need pf rules the operator adds.
+    #[cfg(target_os = "macos")]
+    let hint = (c.kind == "transparent").then(|| pf_hint(&bound));
+    #[cfg(not(target_os = "macos"))]
+    let hint = None;
     Ok(Started { bound, hint })
 }
 

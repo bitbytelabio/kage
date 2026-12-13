@@ -38,7 +38,10 @@ fn binding(name: &str, args: Option<&JsonObject>) -> [u8; 32] {
     h.update(name.as_bytes());
     h.update([0]);
     match args {
-        Some(a) => h.update(serde_json::to_vec(a).unwrap_or_default()),
+        Some(a) => h.update(
+            serde_json::to_vec(&canonical(&serde_json::Value::Object(a.clone())))
+                .unwrap_or_default(),
+        ),
         None => h.update(b"{}"),
     }
     h.finalize().into()

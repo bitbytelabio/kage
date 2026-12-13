@@ -124,8 +124,8 @@ fn check(ex) {
     let send_ct = if ct == "" { "application/xml" } else { ct };
 
     // The whole document replaced.
-    let file = "<?xml version=\"1.0\"?><!DOCTYPE " + name + " [" + ent + "]><" + name + ">&kgx;</" + name + ">";
-    let r = scan.probe(ex.id, "", "", #{body: file, content_type: send_ct});
+    let whole = "<?xml version=\"1.0\"?><!DOCTYPE " + name + " [" + ent + "]><" + name + ">&kgx;</" + name + ">";
+    let r = scan.probe(ex.id, "", "", #{body: whole, content_type: send_ct});
     let m = regex_find(file_re(), r.body);
     if m != () {
         return [kg_issue("xxe", "XML external entity injection", "high", "certain", #{kind: "body", name: "xml"}, r,

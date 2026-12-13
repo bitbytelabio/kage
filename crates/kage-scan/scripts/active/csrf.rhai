@@ -34,11 +34,11 @@ fn check(ex) {
         let garbage = "kg" + kg_token() + kg_token();
         let r = scan.probe(ex.id, p.id, garbage);
         if accepted(base, r) {
-            let issue = kg_issue("csrf-token-not-verified", "Anti-CSRF token not verified", "medium", "firm", p, r,
+            let hit = kg_issue("csrf-token-not-verified", "Anti-CSRF token not verified", "medium", "firm", p, r,
                 "token replaced by " + garbage + " was accepted",
                 "A garbage anti-CSRF token left the request accepted, so the token is not checked and any site can submit this request for a logged-in user.",
                 "352", remediation);
-            found.push(issue);
+            found.push(hit);
             return found;
         }
     }
