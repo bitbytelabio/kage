@@ -11,6 +11,10 @@ description = "The history query language shared by kaged and the desktop: key:v
 pest = { workspace = true }
 pest_derive = { workspace = true }
 regex = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

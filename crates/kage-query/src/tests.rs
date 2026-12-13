@@ -393,3 +393,86 @@ fn proto_ip_and_tls_terms() {
         }
     ));
 }
+
+/// Whether the history filter of `settings` and typed `user` text keeps `x`.
+fn filter_keeps(settings: &filter::FilterSettings, user: &str, x: &X) -> bool {
+    let text = filter::combine(&settings.query(), user);
+    let query = Query::parse(&text, settings.text_opts()).expect("filter parses");
+    query.eval(x, &mut |_| None) == Tri::Yes
+}
+
+fn row(method: &'static str, url: &'static str, status: i32, ct: &'static str, len: i64) -> X {
+    X {
+        method,
+        url,
+        status,
+        ct,
+        len,
+        ..X::default()
+    }
+}
+
+#[test]
+fn filter_defaults_hide_css_and_keep_html() {
+    let d = filter::FilterSettings::default();
+    assert!(!filter_keeps(
+        &d,
+        "",
+        &row("GET", "https://a/s", 200, "text/css", 1)
+    ));
+    assert!(filter_keeps(
+        &d,
+        "",
+        &row("GET", "https://a/", 200, "text/html", 1)
+    ));
+    assert!(
+        filter_keeps(&d, "", &row("GET", "https://a/api", 0, "", 0)),
+        "Unknown always passes"
+    );
+    assert!(
+        filter_keeps(
+            &d,
+            "host:a OR x",
+            &row("GET", "https://a/", 200, "text/html", 1)
+        ),
+        "the user's OR stays inside its parentheses"
+    );
+    assert!(!filter_keeps(
+        &d,
+        "host:a OR x",
+        &row("GET", "https://a/s", 200, "text/css", 1)
+    ));
+    assert_eq!(d.summary(), "Hiding CSS, Images, Fonts");
+}
+
+#[test]
+fn filter_extension_lists() {
+    let mut s = filter::FilterSettings {
+        show_only: true,
+        ..filter::FilterSettings::default()
+    };
+    assert!(filter_keeps(
+        &s,
+        "",
+        &row("GET", "https://a/x.php", 200, "text/html", 0)
+    ));
+    assert!(!filter_keeps(
+        &s,
+        "",
+        &row("GET", "https://a/x", 200, "text/html", 0)
+    ));
+    s.show_only = false;
+    s.hide = true;
+    s.hide_ext = ".JS, png".into();
+    assert!(!filter_keeps(
+        &s,
+        "",
+        &row("GET", "https://a/x.js", 200, "", 0)
+    ));
+    assert!(filter_keeps(
+        &s,
+        "",
+        &row("GET", "https://a/x.php", 200, "text/html", 0)
+    ));
+    assert!(s.summary().ends_with("Hiding .js, .png"));
+}

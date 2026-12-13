@@ -149,9 +149,37 @@ pub fn pretty_json(body: &str) -> Option<String> {
     serde_json::to_string_pretty(&v).ok()
 }
 
+/// The length of the longest run of byte `b` in `s`, 0 when `s` has none.
+pub fn longest_run(s: &str, b: u8) -> usize {
+    s.as_bytes()
+        .split(|c| *c != b)
+        .map(<[u8]>::len)
+        .max()
+        .unwrap_or(0)
+}
+
+/// A Markdown code fence for `text`: backticks, at least three and one more than the longest
+/// run in `text`, so nothing inside can close it. Only the fence is returned; the caller
+/// writes it on the lines before and after `text`.
+pub fn md_fence(text: &str) -> String {
+    "`".repeat(longest_run(text, b'`').max(2) + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_fences_outrun_the_text() {
+        assert_eq!(longest_run("", b'`'), 0);
+        assert_eq!(longest_run("a`b``c```d``", b'`'), 3);
+        assert_eq!(longest_run("````", b'`'), 4);
+        assert_eq!(longest_run("aaa", b'`'), 0);
+        assert_eq!(md_fence("plain"), "```");
+        assert_eq!(md_fence("one ` and ``"), "```");
+        assert_eq!(md_fence("```rust\nx\n```"), "````");
+        assert_eq!(md_fence("a`````b"), "``````");
+    }
 
     #[test]
     fn fences_cannot_be_closed_from_inside() {
