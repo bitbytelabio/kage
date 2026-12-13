@@ -224,6 +224,14 @@ const DATA_ARG: &[(&str, usize)] = &[
     ("chacha20_poly1305_decrypt", 2),
 ];
 
+/// The data argument's position for helper `name` (see [`DATA_ARG`]).
+pub(crate) fn data_arg(name: &str) -> usize {
+    DATA_ARG
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(0, |(_, i)| *i)
+}
+
 /// Inverses whose arguments do not apply to the inverse (a separator, a prefix, a format).
 const INVERSE_DROP_ARGS: &[(&str, &str)] = &[
     ("hex_encode", "hex_decode"),

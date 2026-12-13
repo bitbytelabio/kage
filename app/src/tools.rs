@@ -190,6 +190,7 @@ impl ToolEntity {
             Self::Organizer(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             Self::Discover(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             Self::Scripts(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Decoder(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             _ => (),
         }
     }

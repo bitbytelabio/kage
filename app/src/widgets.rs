@@ -419,6 +419,26 @@ pub(super) fn hexdump(bytes: &[u8]) -> String {
     out
 }
 
+/// The bytes of a [`hexdump`] (as edited): per line, the 48-column hex part after the
+/// offset; `Err` holds the first line (1-based) with a token that is not two hex digits.
+pub(super) fn parse_hexdump(text: &str) -> Result<Vec<u8>, usize> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let hex: String = line.chars().skip(10).take(48).collect();
+        for token in hex.split_whitespace() {
+            let byte = (token.len() == 2)
+                .then(|| u8::from_str_radix(token, 16).ok())
+                .flatten()
+                .ok_or(n + 1)?;
+            out.push(byte);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +456,14 @@ mod tests {
         );
         assert_eq!(lines[1], format!("00000010  0a{}  .", " ".repeat(46)));
         assert_eq!(hexdump(b""), "");
+    }
+
+    #[test]
+    fn hexdump_round_trips() {
+        for n in [0usize, 15, 16, 17, 300] {
+            let bytes: Vec<u8> = (0..n).map(|i| (i * 37 % 256) as u8).collect();
+            assert_eq!(parse_hexdump(&hexdump(&bytes)), Ok(bytes), "{n} bytes");
+        }
+        assert_eq!(parse_hexdump("00000000  0g"), Err(1));
     }
 }

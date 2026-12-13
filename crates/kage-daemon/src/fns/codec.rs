@@ -68,6 +68,18 @@ fn recipe_fn(
 
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
+        FnDesc::new("codec.ops", Effect::Reads)
+            .doc("The helpers a codec.bake / codec.unbake recipe may name: {items:[{name, data_arg}]}; data_arg is the position of the data among the step's arguments (0 = first; keys, patterns and IVs come before it).")
+            .returns("map"),
+        |_cx: Cx, _v| async move {
+            let items: Vec<Value> = kage_hook::codec_api::recipe_ops()
+                .into_iter()
+                .map(|(name, data_arg)| json!({"name": name, "data_arg": data_arg}))
+                .collect();
+            Ok(json!({"meta": {"total": items.len()}, "items": items}))
+        },
+    );
+    r.register(
         FnDesc::new("codec.decode", Effect::Reads)
             .doc("Smart decode: peels encoding layers (gzip, percent, HTML entities, unicode escapes, base64/base64url, hex, …; at most 8) and returns {data, recipe, binary}. `codec.bake(encoded, recipe)` with the reverse recipe re-encodes.")
             .arg("data", "string", "the input (text, or base64 with b64)")
@@ -132,4 +144,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             Ok(json!({"items": items}))
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ops_list_every_recipe_helper_with_its_data_position() {
+        let ops = kage_hook::codec_api::recipe_ops();
+        assert!(ops.len() >= 104, "{} ops", ops.len());
+        assert!(ops.contains(&("base58_encode", 0)));
+        assert!(ops.contains(&("aes_cbc_encrypt", 2)));
+    }
 }

@@ -33,6 +33,15 @@ pub fn smart_decode(data: &[u8]) -> (Vec<u8>, Vec<&'static str>) {
     (bytes, recipe)
 }
 
+/// Every helper a recipe may name, with the position of its data argument (0 unless the
+/// helper takes a key, pattern or IV first).
+pub fn recipe_ops() -> Vec<(&'static str, usize)> {
+    crate::bake::RECIPE_OPS
+        .iter()
+        .map(|&name| (name, crate::bake::data_arg(name)))
+        .collect()
+}
+
 /// Pipes `data` through `recipe` (a JSON array of helper names or `[name, args…]`), or runs it
 /// backwards when `reverse` is set, on the sandboxed hook engine and its budgets.
 ///
