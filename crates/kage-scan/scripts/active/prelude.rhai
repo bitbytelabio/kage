@@ -72,9 +72,19 @@ fn kg_xss(category, opts, n) {
 // The first of `items` whose code, sent as `prefix + code`, comes back verbatim in an HTML
 // response: #{r, item}, or () when none does.
 fn kg_xss_reflects(ex, p, prefix, items) {
+    kg_xss_reflects_in(ex, p, prefix, items, "")
+}
+
+// Like `kg_xss_reflects`, but the body before the code's first occurrence must match regex
+// `before` (anchored at its end), so the code lands in the context it was chosen for.
+fn kg_xss_reflects_in(ex, p, prefix, items, before) {
     for it in items {
         let r = scan.probe(ex.id, p.id, prefix + it.code);
-        if kg_html(r) && r.body.contains(it.code) {
+        if !kg_html(r) {
+            continue;
+        }
+        let i = r.body.index_of(it.code);
+        if i >= 0 && (before == "" || regex_is_match(before + "$", r.body.sub_string(0, i))) {
             return #{r: r, item: it};
         }
     }

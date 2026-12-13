@@ -643,13 +643,20 @@ fn xss_cheatsheet_vectors_file_their_rules() {
                 "<html><head><script src=\"https://unpkg.com/vue@2.6.14/dist/vue.js\"></script></head><body><div id=app>{}</div></body></html>",
                 v.replace("{{", "").replace("}}", "")
             ),
+            // HTML-escaped but not URL-encoded in a link's query: not a javascript: URL.
+            "/qhref" => format!(
+                "<html><body><a href=\"?p=2&amp;q={}\">next</a></body></html>",
+                html_escape(&v)
+            ),
             "/plain" => format!("<p>{}</p>", html_escape(&v)),
             _ => return (404, "text/plain", "nope".to_owned()),
         };
         (200, "text/html", body)
     });
     let (tag, proxy) = (tag(&p), p.proxy());
-    let paths = ["imgonly", "jsstr", "attr", "href", "ng", "vue", "plain"];
+    let paths = [
+        "imgonly", "jsstr", "attr", "href", "ng", "vue", "qhref", "plain",
+    ];
     let mut ids = Vec::new();
     for path in paths {
         fetch(&proxy, &tag, &app.url(&format!("/{path}?v=a")));
@@ -697,8 +704,10 @@ fn xss_cheatsheet_vectors_file_their_rules() {
         "{shown}"
     );
     assert!(
-        !found.iter().any(|(_, url)| url.contains("/plain")),
-        "the benign page got findings: {found:?}"
+        !found
+            .iter()
+            .any(|(_, url)| url.contains("/plain") || url.contains("/qhref")),
+        "a benign page got findings: {found:?}"
     );
 }
 

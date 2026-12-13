@@ -311,6 +311,15 @@ mod tests {
         for v in VECTORS.iter().filter(|v| v.category == "events") {
             assert!(!v.code.contains("<*"), "{:?}", v.code);
             assert!(!v.tag.is_empty() && !v.event.is_empty(), "{:?}", v.code);
+            assert!(
+                v.tag
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && v.code.to_ascii_lowercase().contains(&format!("<{}", v.tag)),
+                "element {:?} is not a tag of {:?}",
+                v.tag,
+                v.code
+            );
         }
     }
 

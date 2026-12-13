@@ -10,7 +10,7 @@ fn tag_bypass(ex, p, t) {
     if kg_strength() == "low" {
         return ();
     }
-    let tags = scan.xss_cheatsheet("events", #{browser: "chrome", interaction: false, hash: false}).tags;
+    let tags = scan.xss_cheatsheet("events", #{browser: "chrome", interaction: false, hash: false, max: 1}).tags;
     if kg_strength() == "medium" && tags.len() > 15 {
         tags.truncate(15);
     }
@@ -50,8 +50,9 @@ fn check(ex) {
         let in_script = reflected && regex_is_match("(?is)<script[^>]*>[^<]*" + t, r.body);
 
         // A filter drops or refuses arbitrary tags (rather than encoding them): try the tags it
-        // may let through.
-        if !in_script && !r.body.contains("&lt;" + t) {
+        // may let through. A reflection that lost the tag's `x>` encoded it some other way
+        // (%3C, &#60;), which no tag passes.
+        if !in_script && !r.body.contains("&lt;" + t) && (!reflected || r.body.contains(t + "x>")) {
             let shows = reflected || scan.probe(ex.id, p.id, p.value + t).body.contains(t);
             if shows {
                 let hit = tag_bypass(ex, p, t);
@@ -77,9 +78,10 @@ fn check(ex) {
             }
             let q = regex_find("['\"`][^'\"`\\n]*" + t, r.body);
             if q != () && q.starts_with("'") {
-                let hit = kg_xss_reflects(ex, p, p.value,
+                let hit = kg_xss_reflects_in(ex, p, p.value,
                     kg_xss("restricted-characters", #{context: "js_string_single", hash: false}, 8)
-                        + kg_xss("waf-bypass-global-obj", #{context: "js_string_single"}, 4));
+                        + kg_xss("waf-bypass-global-obj", #{context: "js_string_single"}, 4),
+                    "(?is)<script[^>]*>[^<]*'[^'\\n]*");
                 if hit != () {
                     found.push(kg_issue("xss-script", "Reflected cross-site scripting (JavaScript string breakout)", "high", "firm", p, hit.r,
                         "vector " + hit.item.description + " → " + kg_around(hit.r.body, hit.item.code),
@@ -102,8 +104,14 @@ fn check(ex) {
             }
             let bypass = ();
             for it in kg_xss("restricted-characters", #{context: "attribute_href"}, 8) {
+                // Probes encode `%`, so `%09javascript:` comes back as a relative URL.
+                if it.code.contains("%") {
+                    continue;
+                }
+                // The variant must start the attribute value, not sit in a query string.
                 let rh = scan.probe(ex.id, p.id, it.code);
-                if kg_html(rh) && (rh.body.contains("=\"" + it.code) || rh.body.contains("='" + it.code) || rh.body.contains("=" + it.code)) {
+                let i = rh.body.index_of(it.code);
+                if kg_html(rh) && i >= 0 && regex_is_match(url_attr + "$", rh.body.sub_string(0, i)) {
                     bypass = #{r: rh, item: it};
                     break;
                 }
@@ -118,17 +126,21 @@ fn check(ex) {
         }
 
         if reflected && !in_script {
-            let ctx = if regex_is_match("(?i)<[a-z][^<>]*\\son[a-z]+\\s*=\\s*\"[^\"]*'[^'\"]*" + t, r.body) {
-                "event_handler_js_string_single"
-            } else if regex_is_match("(?i)<[a-z][^<>]*=\\s*\"[^\"<>]*" + t, r.body) {
-                "attribute_double"
-            } else if regex_is_match("(?i)<[a-z][^<>]*=[^\\s\"'<>`=]*" + t, r.body) {
-                "attribute_unquoted"
-            } else {
-                ""
-            };
-            if ctx != "" {
-                let hit = kg_xss_reflects(ex, p, p.value, kg_xss("restricted-characters", #{context: ctx}, 6));
+            // Each context's regex matches the markup before the value.
+            let contexts = [
+                ["event_handler_js_string_single", "(?i)<[a-z][^<>]*\\son[a-z]+\\s*=\\s*\"[^\"]*'[^'\"]*"],
+                ["attribute_double", "(?i)<[a-z][^<>]*=\\s*\"[^\"<>]*"],
+                ["attribute_unquoted", "(?i)<[a-z][^<>]*=[^\\s\"'<>`=]*"],
+            ];
+            let ctx = ();
+            for c in contexts {
+                if regex_is_match(c[1] + t, r.body) {
+                    ctx = c;
+                    break;
+                }
+            }
+            if ctx != () {
+                let hit = kg_xss_reflects_in(ex, p, p.value, kg_xss("restricted-characters", #{context: ctx[0]}, 6), ctx[1]);
                 if hit != () {
                     found.push(kg_issue("xss-attribute", "Reflected cross-site scripting (attribute breakout)", "high", "firm", p, hit.r,
                         "vector " + hit.item.description + " → " + kg_around(hit.r.body, hit.item.code),

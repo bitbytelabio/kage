@@ -23,6 +23,10 @@ fn check(ex) {
         if !kg_html(g) || g.body.contains("&lt;" + t) {
             continue;
         }
+        // A value that never comes back cannot leak the page.
+        if !g.body.contains(t) && !scan.probe(ex.id, p.id, p.value + t).body.contains(t) {
+            continue;
+        }
         // Plain tag injection without a CSP is the xss check's finding.
         if g.body.contains(tag) && kg_header(g, "content-security-policy") == "" {
             continue;

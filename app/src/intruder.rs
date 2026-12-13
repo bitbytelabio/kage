@@ -2067,8 +2067,13 @@ impl Render for IntruderView {
                                 })),
                         )
                     })
-                    .child(widgets::label("Target:", cx))
-                    .child(div().w(px(220.)).child(widgets::input(&a.target, "Target", cx)))
+                    // Label and field wrap as one.
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(widgets::label("Target:", cx))
+                            .child(div().w(px(220.)).child(widgets::input(&a.target, "Target", cx))),
+                    )
                     .child(self.personas.dropdown(
                         "intruder-persona",
                         &a.persona,

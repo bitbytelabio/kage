@@ -314,17 +314,26 @@ fn xss_vectors(slug: &str, file: &str, path: &Path) -> Vec<Vector> {
                 for t in tags {
                     let tag = string(t, "tag");
                     let mut code = string(t, "code");
-                    let element = if tag == "*" {
+                    if tag == "*" {
                         code = code.replace("<*", "<xss").replace("</*", "</xss");
-                        if code.contains("<xss") {
-                            "xss".to_owned()
-                        } else {
-                            first_start_tag(&code)
-                                .unwrap_or_else(|| panic!("{file}: {event}: no tag in {code:?}"))
-                        }
-                    } else {
+                    }
+                    let plain = tag.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && tag.bytes().all(|b| b.is_ascii_alphanumeric());
+                    let heading = tag.len() == 2
+                        && tag.starts_with(['h', 'H'])
+                        && matches!(tag.as_bytes()[1], b'1'..=b'6');
+                    let element = if tag == "*" && code.contains("<xss") {
+                        "xss".to_owned()
+                    } else if heading {
+                        tag.to_ascii_lowercase()
+                    } else if plain {
+                        // `img2`, `input4`: the data numbers repeated tags.
                         tag.trim_end_matches(|c: char| c.is_ascii_digit())
                             .to_ascii_lowercase()
+                    } else {
+                        // `*`, `custom tags`, `meta(blob)`: the vector's own first tag.
+                        first_start_tag(&code)
+                            .unwrap_or_else(|| panic!("{file}: {event}: no tag in {code:?}"))
                     };
                     let own = string(t, "description");
                     out.push(Vector {
