@@ -47,6 +47,25 @@ fn binding(name: &str, args: Option<&JsonObject>) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// `v` with every object's keys sorted, whatever serde_json's `preserve_order` (the desktop
+/// app turns it on for whole-workspace builds).
+fn canonical(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Object(m) => {
+            let mut e: Vec<_> = m.iter().collect();
+            e.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            Value::Object(
+                e.into_iter()
+                    .map(|(k, v)| (k.clone(), canonical(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(a) => Value::Array(a.iter().map(canonical).collect()),
+        _ => v.clone(),
+    }
+}
+
 /// What a call does next.
 pub(super) enum Gate {
     Go,
