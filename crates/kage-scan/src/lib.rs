@@ -940,6 +940,8 @@ pub const ACTIVE_CHECKS: &[ActiveCheck] = &[
     check!("php-cgi", Exchange, ["php-cgi-source", "php-cgi-rce"]),
     check!("fastjson", Exchange, ["fastjson"]),
     check!("proto-pollution", Exchange, ["proto-pollution"]),
+    check!("dom-xss", Exchange, ["dom-xss"]),
+    check!("dom-redirect", Exchange, ["dom-open-redirect"]),
     check!(
         "hidden-files",
         Host,
@@ -960,6 +962,11 @@ pub const ACTIVE_CHECKS: &[ActiveCheck] = &[
     check!("cloud-metadata", Host, ["cloud-metadata"]),
     check!("oob-headers", Host, ["ssrf-header", "httpoxy"]),
     check!("react2shell", Host, ["react2shell"]),
+    check!(
+        "postmessage",
+        Host,
+        ["postmessage-xss", "postmessage-redirect"]
+    ),
 ];
 
 /// How an out-of-band hit of a labelled probe (`{{oast:<rule>}}` or `{{oast:<rule>.<detail>}}`)
