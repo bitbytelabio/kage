@@ -1397,7 +1397,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("markers", "array", "intruder: several positions (texts in the request, each replaced at its first occurrence)"),
                 ("offsets", "array", "intruder: positions as byte ranges [[start, end], …] into raw, sorted and not overlapping (start = end: an insertion point); instead of marker/markers"),
                 ("attack", "string", "intruder: sniper (default; each position in turn), battering_ram (same payload everywhere), pitchfork (set i at position i, in step), cluster_bomb (every combination)"),
-                ("sets", "array", "intruder: one payload set per position (in --markers or --offsets order): an array, or a generator num:FROM..TO[:STEP[:WIDTH]], date:FROM..TO[:FORMAT][/STEPd], null:N, chars:SET:LEN, list:a,b, file:PATH"),
+                ("sets", "array", "intruder: one payload set per position (in --markers or --offsets order): an array, or a generator num:FROM..TO[:STEP[:WIDTH]], date:FROM..TO[:FORMAT][/STEPd], null:N, chars:SET:LEN, list:a,b, file:PATH, url:LIST[:TAG[:ATTACKER[:ALLOWED]]]"),
                 ("process", "array", "intruder: payload processing in order: prefix:X, suffix:X, replace:A=>B, encode:url|urlall|base64|base64url|hex|html, hash:md5|sha1|sha256, upper, lower, reverse"),
                 ("grep", "array", "intruder: regexes flagged per row (extra.grep)"),
                 ("extract", "array", "intruder: regexes captured per row (extra.extract, group 1)"),

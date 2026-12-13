@@ -499,6 +499,55 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }))
         },
     );
+    r.register(
+        FnDesc::new("scan.url_bypass", Effect::Reads)
+            .doc("URL validation bypass payloads from PortSwigger's URL cheat sheet: prefix + payload + suffix with <attacker> and <allowed> replaced (kept verbatim when not given). Returns {items: [{id, list, payload, description, tags}], lists, meta: {total}}; total counts matches before max.")
+            .example("scan.url_bypass(\"domain-allow-list-bypass\", #{tag: \"URL\", attacker: \"evil.example\", allowed: \"shop.example\", scheme: \"https://\", max: 10}).items")
+            .opt_arg("list", "string", "a list name from `lists`, or all (default)")
+            .returns("map")
+            .opts(&[
+                ("tag", "string", "URL, HOST or CORS: only payloads carrying it"),
+                ("attacker", "string", "replaces <attacker>"),
+                ("allowed", "string", "replaces <allowed>"),
+                ("scheme", "string", "prepended to payloads without a prefix of their own (e.g. https://)"),
+                ("max", "int", "at most this many, in list order"),
+            ]),
+        |_cx: Cx, v| async move {
+            use kage_scan::url_bypass;
+            let a = Args::new("scan.url_bypass", &v);
+            let list = a.str_or("list", "all");
+            let tag = url_bypass::tag(&a.str_or("tag", ""))
+                .ok_or_else(|| CallError::usage("tag is URL, HOST or CORS"))?;
+            let attacker = a.str("attacker");
+            let allowed = a.str("allowed");
+            let scheme = a.str_or("scheme", "");
+            let max = a.i64_or("max", i64::MAX)?;
+            if max < 1 {
+                return Err(CallError::usage("max must be at least 1"));
+            }
+            let matches: Vec<_> = url_bypass::select(&list, tag)
+                .map_err(CallError::usage)?
+                .collect();
+            let items: Vec<Value> = matches
+                .iter()
+                .take(usize::try_from(max).unwrap_or(usize::MAX))
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "list": p.list,
+                        "payload": p.render(attacker.as_deref(), allowed.as_deref(), &scheme),
+                        "description": p.description,
+                        "tags": p.tag_names(),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "items": items,
+                "lists": url_bypass::LISTS,
+                "meta": {"total": matches.len()},
+            }))
+        },
+    );
 }
 
 #[cfg(test)]

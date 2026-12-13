@@ -18,11 +18,27 @@ fn check(ex) {
         if kg_strength() != "low" {
             kg_blind(ex.id, p.id, "https://{{oast:ssrf-oob}}/", #{});
         }
-        let r = scan.probe(ex.id, p.id, "http://169.254.169.254/latest/meta-data/");
+        let plain = "http://169.254.169.254/latest/meta-data/";
+        let q = plain;
+        let r = scan.probe(ex.id, p.id, q);
         let m = regex_find(marker, r.body);
+        if m == () {
+            // Other providers' endpoints and encodings of the address from the cheat sheet.
+            for alt in kg_url_bypass("cloud-metadata-endpoints", #{}, 15) {
+                if alt == plain {
+                    continue;
+                }
+                r = scan.probe(ex.id, p.id, alt);
+                m = regex_find(marker, r.body);
+                if m != () {
+                    q = alt;
+                    break;
+                }
+            }
+        }
         if m != () {
             found.push(kg_issue("ssrf-metadata", "Server-side request forgery (cloud metadata reachable)", "critical", "certain", p, r,
-                kg_around(r.body, m),
+                if q == plain { kg_around(r.body, m) } else { "payload " + q + " → " + kg_around(r.body, m) },
                 "The server fetched the URL in the value and returned the cloud metadata service's answer.",
                 "918", "Fetch only allow-listed hosts; resolve and block private, loopback and link-local addresses; require IMDSv2."));
         }

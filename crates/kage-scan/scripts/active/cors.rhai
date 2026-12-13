@@ -53,10 +53,12 @@ fn check(ex) {
         }
     }
     let is_ip = host.starts_with("[") || regex_is_match("^[0-9.]+$", host);
+    let bypassed = false;
     if !is_ip {
         let prefix = scheme + "://" + host + "." + t + ".example" + port_part;
         let rp = scan.probe(ex.id, "", "", #{set_header: ["Origin: " + prefix]});
         if kg_header(rp, "access-control-allow-origin") == prefix {
+            bypassed = true;
             found.push(kg_req_issue("cors-origin-bypass", "CORS: origin matched by prefix", sev_of(rp), "firm", rp,
                 "Origin: " + prefix + " → Access-Control-Allow-Origin: " + prefix + (if cred_of(rp) { " (credentials)" } else { "" }),
                 "The server accepts origins that start with its own host name, so an attacker only needs a domain like " + host + "." + t + ".example.",
@@ -68,12 +70,34 @@ fn check(ex) {
         let suffix = scheme + "://" + t + host + port_part;
         let rs = scan.probe(ex.id, "", "", #{set_header: ["Origin: " + suffix]});
         if kg_header(rs, "access-control-allow-origin") == suffix {
+            bypassed = true;
             found.push(kg_req_issue("cors-origin-bypass", "CORS: origin matched by suffix", sev_of(rs), "firm", rs,
                 "Origin: " + suffix + " → Access-Control-Allow-Origin: " + suffix + (if cred_of(rs) { " (credentials)" } else { "" }),
                 "The server accepts origins that end with its own host name, so an attacker only needs a domain like " + t + host + ".",
                 "942", remediation));
             if cred_of(rs) {
                 return found;
+            }
+        }
+    }
+    // Cheat-sheet origins (medium and high strength) that parsers disagree on; skipped when
+    // the server reflects any origin (already reported) or a bypass was found above.
+    if acao != sent && !bypassed {
+        for o in kg_url_bypass("all", #{tag: "CORS", attacker: t + ".example", allowed: host, scheme: scheme + "://"}, 15) {
+            if o == "null" {
+                continue;
+            }
+            let sent_o = o + port_part;
+            let ro = scan.probe(ex.id, "", "", #{set_header: ["Origin: " + sent_o]});
+            if kg_header(ro, "access-control-allow-origin") == sent_o {
+                found.push(kg_req_issue("cors-origin-bypass", "CORS: origin allow-list bypassed", sev_of(ro), "firm", ro,
+                    "Origin: " + sent_o + " → Access-Control-Allow-Origin: " + sent_o + (if cred_of(ro) { " (credentials)" } else { "" }),
+                    "The server trusts an origin that only resembles its own host name, so an attacker who controls " + sent_o + " reads its responses.",
+                    "942", remediation));
+                if cred_of(ro) {
+                    return found;
+                }
+                break;
             }
         }
     }

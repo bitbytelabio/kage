@@ -34,7 +34,8 @@ pub(super) fn file_reader(
 /// `num:FROM..TO[:STEP[:WIDTH]]`, `date:YYYY-MM-DD..YYYY-MM-DD[:FORMAT][/STEPd]`
 /// (FORMAT tokens YYYY, MM, DD; e.g. `date:2024-01-01..2024-01-31:DD/MM/YYYY/7d`),
 /// `null:N` (N empty payloads), `file:PATH` (one per line), `list:a,b,c`, `chars:SET:LEN`
-/// (every string of LEN characters from SET).
+/// (every string of LEN characters from SET), `url:LIST[:TAG[:ATTACKER[:ALLOWED]]]`
+/// (PortSwigger URL cheat sheet; LIST `all` or a list name).
 pub(super) fn set_of(
     spec: &serde_json::Value,
     read: ReadFile<'_>,
@@ -55,7 +56,7 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
     let bad = |m: &str| CallError::usage(format!("payload set {spec:?}: {m}"));
     let (kind, rest) = spec
         .split_once(':')
-        .ok_or_else(|| bad("expected KIND:ARGS (num, date, null, file, list, chars)"))?;
+        .ok_or_else(|| bad("expected KIND:ARGS (num, date, null, file, list, chars, url)"))?;
     match kind {
         "num" => {
             let mut parts = rest.split(':');
@@ -228,8 +229,25 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
             }
             Ok(out)
         }
+        "url" => {
+            // ALLOWED comes last so it may hold `:port`. An empty or missing host keeps its
+            // `<attacker>` / `<allowed>` slot for a later `replace:` rule.
+            let mut parts = rest.splitn(4, ':');
+            let list = parts
+                .next()
+                .filter(|l| !l.is_empty())
+                .ok_or_else(|| bad("expected url:LIST[:TAG[:ATTACKER[:ALLOWED]]]"))?;
+            let tag = kage_scan::url_bypass::tag(parts.next().unwrap_or_default())
+                .ok_or_else(|| bad("TAG is URL, HOST, CORS or empty"))?;
+            let attacker = parts.next().filter(|s| !s.is_empty());
+            let allowed = parts.next().filter(|s| !s.is_empty());
+            Ok(kage_scan::url_bypass::select(list, tag)
+                .map_err(|e| bad(&e))?
+                .map(|p| p.render(attacker, allowed, ""))
+                .collect())
+        }
         _ => Err(bad(
-            "unknown generator (num, date, null, file, list, chars)",
+            "unknown generator (num, date, null, file, list, chars, url)",
         )),
     }
 }
@@ -496,6 +514,22 @@ mod tests {
         assert!(set_of(&json!("date:999999999999999-01-01..2024-01-01")).is_err());
         assert!(set_of(&json!("date:-999999999999999-01-01..999999999999999-01-01")).is_err());
         assert!(set_of(&json!("date:0001-01-01..9999-12-31")).is_err());
+    }
+
+    #[test]
+    fn url_cheatsheet_generator() {
+        let cors = set_of(&json!("url:loopback:CORS")).unwrap();
+        assert!(cors.iter().any(|p| p == "127.0.0.1"), "{cors:?}");
+        let filled = set_of(&json!(
+            "url:domain-allow-list-bypass:URL:evil.example:shop.example"
+        ))
+        .unwrap();
+        assert!(
+            filled.iter().any(|p| p == "shop.example:@evil.example"),
+            "{filled:?}"
+        );
+        assert!(set_of(&json!("url:nope")).is_err());
+        assert!(set_of(&json!("url:loopback:BAD")).is_err());
     }
 
     #[test]

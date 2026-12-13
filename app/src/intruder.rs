@@ -59,7 +59,18 @@ const ATTACKS: &[&str] = &[
     "Cluster bomb attack",
 ];
 const ATTACK_KEYS: [&str; 4] = ["sniper", "battering_ram", "pitchfork", "cluster_bomb"];
-const PAYLOAD_TYPES: &[&str] = &["Simple list", "Numbers", "Null payloads"];
+const PAYLOAD_TYPES: &[&str] = &["Simple list", "Numbers", "Null payloads", "URL bypass"];
+/// `url:` generator lists (the daemon rejects an unknown one with the real list).
+const URL_LISTS: &[&str] = &[
+    "all",
+    "cloud-metadata-endpoints",
+    "domain-allow-list-bypass",
+    "fake-relative-urls",
+    "ipv6",
+    "loopback",
+    "url-spliting-unicode-characters",
+];
+const URL_TAGS: &[&str] = &["Any tag", "URL", "HOST", "CORS"];
 static POSITIONS: [&str; 20] = [
     "Position 1",
     "Position 2",
@@ -252,6 +263,12 @@ struct PayloadSet {
     to: Entity<InputState>,
     step: Entity<InputState>,
     count: Entity<InputState>,
+    /// Index into [`URL_LISTS`].
+    url_list: usize,
+    /// Index into [`URL_TAGS`].
+    url_tag: usize,
+    attacker: Entity<InputState>,
+    allowed: Entity<InputState>,
 }
 
 impl PayloadSet {
@@ -273,10 +290,14 @@ impl PayloadSet {
             to: number("To", "10", window, cx),
             step: number("Step", "1", window, cx),
             count: number("Count", "10", window, cx),
+            url_list: 0,
+            url_tag: 0,
+            attacker: field("Attacker host", window, cx),
+            allowed: field("Allowed host", window, cx),
         }
     }
 
-    /// The set as `job.start` takes it: an array, or a `num:` / `null:` generator.
+    /// The set as `job.start` takes it: an array, or a `num:` / `null:` / `url:` generator.
     fn spec(&self, cx: &App) -> Result<Value, String> {
         let int = |f: &Entity<InputState>, name: &str| {
             f.read(cx)
@@ -304,12 +325,30 @@ impl PayloadSet {
                 }
                 Ok(json!(format!("num:{from}..{to}:{step}")))
             }
-            _ => {
+            2 => {
                 let n = int(&self.count, "Count")?;
                 if n <= 0 {
                     return Err("Count must be positive.".into());
                 }
                 Ok(json!(format!("null:{n}")))
+            }
+            _ => {
+                let attacker = self.attacker.read(cx).value();
+                let allowed = self.allowed.read(cx).value();
+                let (attacker, allowed) = (attacker.trim(), allowed.trim());
+                // `:` separates the generator's fields; only ALLOWED (the last) may hold one.
+                if attacker.contains(':') {
+                    return Err("Attacker host cannot contain ':'.".into());
+                }
+                let tag = if self.url_tag == 0 {
+                    ""
+                } else {
+                    URL_TAGS[self.url_tag]
+                };
+                Ok(json!(format!(
+                    "url:{}:{tag}:{attacker}:{allowed}",
+                    URL_LISTS[self.url_list]
+                )))
             }
         }
     }
@@ -1007,7 +1046,7 @@ impl IntruderView {
                         .child(widgets::input(&set.step, "Step", cx)),
                 )
                 .into_any_element(),
-            (Some(set), _) => h_flex()
+            (Some(set), 2) => h_flex()
                 .gap_2()
                 .child(widgets::label("Generate", cx))
                 .child(
@@ -1016,6 +1055,65 @@ impl IntruderView {
                         .child(widgets::input(&set.count, "Count", cx)),
                 )
                 .child(widgets::label("null payloads", cx))
+                .into_any_element(),
+            (Some(set), _) => v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(widgets::label("List", cx))
+                        .child(widgets::choice(
+                            "url-list",
+                            URL_LISTS,
+                            set.url_list,
+                            cx,
+                            move |view: &mut Self, i, _, cx| {
+                                let ix = view.active;
+                                if let Some(s) =
+                                    view.attacks.get_mut(ix).and_then(|a| a.sets.get_mut(position))
+                                {
+                                    s.url_list = i;
+                                }
+                                cx.notify();
+                            },
+                        ))
+                        .child(widgets::label("Tag", cx))
+                        .child(widgets::choice(
+                            "url-tag",
+                            URL_TAGS,
+                            set.url_tag,
+                            cx,
+                            move |view: &mut Self, i, _, cx| {
+                                let ix = view.active;
+                                if let Some(s) =
+                                    view.attacks.get_mut(ix).and_then(|a| a.sets.get_mut(position))
+                                {
+                                    s.url_tag = i;
+                                }
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .w(px(160.))
+                                .child(widgets::input(&set.attacker, "Attacker host", cx)),
+                        )
+                        .child(
+                            div()
+                                .w(px(160.))
+                                .child(widgets::input(&set.allowed, "Allowed host", cx)),
+                        ),
+                )
+                .child(widgets::label(
+                    "Empty hosts keep <attacker>/<allowed>; PortSwigger URL validation bypass cheat sheet.",
+                    cx,
+                ))
                 .into_any_element(),
         };
         let rules = a.process.iter().enumerate().map(|(i, rule)| {

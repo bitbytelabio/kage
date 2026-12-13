@@ -50,6 +50,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod url_bypass;
 pub mod wire;
 
 use std::collections::BTreeMap;

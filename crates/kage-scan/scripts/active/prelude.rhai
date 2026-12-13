@@ -39,6 +39,23 @@ fn kg_time(list) {
     if kg_strength() == "low" { [] } else { list }
 }
 
+// Payloads from the URL validation bypass cheat sheet (`scan.url_bypass(list, opts)`) a check
+// adds to its own: none at low strength, the first `n` at medium, all at high.
+fn kg_url_bypass(list, opts, n) {
+    let s = kg_strength();
+    if s == "low" {
+        return [];
+    }
+    if s == "medium" {
+        opts.max = n;
+    }
+    let payloads = [];
+    for i in scan.url_bypass(list, opts).items {
+        payloads.push(i.payload);
+    }
+    payloads
+}
+
 // `list` joined by `sep` (the engine has no array `join`).
 fn kg_join(list, sep) {
     let text = "";

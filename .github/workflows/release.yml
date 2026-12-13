@@ -127,6 +127,7 @@ jobs:
         with:
           ref: ${{ needs.release.outputs.tag }}
           persist-credentials: false
+          submodules: true
 
       - name: Install BoringSSL build deps (Linux)
         if: runner.os == 'Linux'

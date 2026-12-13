@@ -22,9 +22,10 @@
 //! Besides Rhai's standard functions, scripts can call `regex_is_match`, `regex_find`,
 //! `regex_find_all`, `regex_captures_all`, `regex_replace_all`, `json_encode`, `json_decode`,
 //! `base64_encode`, `base64_decode`, `base64url_encode`, `base64url_decode`, `hex_encode`,
-//! `hex_decode`, `url_encode`, `url_decode`, `query_parse`, `query_encode`, `sha256`,
-//! `sha256_hex`, `hmac_sha256`, `hmac_sha256_hex`, `md5`, `md5_hex`, `sha1`, `sha1_hex`,
-//! `sha512`, `sha512_hex`, `hmac_sha1`, `hmac_sha1_hex`, `hmac_sha512`, `hmac_sha512_hex`,
+//! `hex_decode`, `url_encode`, `url_decode`, `query_parse`, `query_encode`, `url_host`
+//! (the host of `href` resolved against `base` as a browser would), `sha256`, `sha256_hex`,
+//! `hmac_sha256`, `hmac_sha256_hex`, `md5`, `md5_hex`, `sha1`, `sha1_hex`, `sha512`,
+//! `sha512_hex`, `hmac_sha1`, `hmac_sha1_hex`, `hmac_sha512`, `hmac_sha512_hex`,
 //! `aes_gcm_encrypt`, `aes_gcm_decrypt`, `aes_cbc_encrypt`, `aes_cbc_decrypt`, `random_bytes`,
 //! `base32_encode`, `base32_decode`, `unix_time`, `totp`, `jwt_decode` and `jwt_sign`, plus
 //! `chacha20_poly1305_encrypt`, `chacha20_poly1305_decrypt` and `hkdf`. `rsa_encrypt`,

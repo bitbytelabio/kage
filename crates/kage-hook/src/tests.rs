@@ -196,6 +196,9 @@ fn stdlib_functions() {
             req.raw_query = query_encode(#{ a: q.a, b: q.b, c: () });
             req.path = regex_replace_all("/(\\w+)", req.path, "/v2/$1");
             req.set_header("X-Find", regex_find("\\d+", "ab123c"));
+            req.set_header("X-Host", url_host("https://a.test/x", "/\\kage.example/") + "|"
+                + url_host("https://a.test/x", "\tkage.example") + "|"
+                + url_host("https://a.test/", "") + "|" + url_host("nope", "x"));
             req.set_header("X-All", regex_find_all("\\d+", "a1b22c333").len().to_string());
             req.set_header("X-Match", `${regex_is_match("^GET$", req.method)}`);
             req.set_header("X-B64", base64_encode("hi?"));
@@ -215,6 +218,7 @@ fn stdlib_functions() {
     assert_eq!(req.raw_query, "a=1&a=2&b=x+y");
     assert_eq!(req.path, "/v2/api");
     assert_eq!(header("X-Find"), "123");
+    assert_eq!(header("X-Host"), "kage.example|a.test|a.test|");
     assert_eq!(header("X-All"), "3");
     assert_eq!(header("X-Match"), "true");
     assert_eq!(header("X-B64"), "aGk/");

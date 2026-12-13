@@ -199,6 +199,15 @@ pub(crate) fn register(engine: &mut Engine) {
             with_bytes(&data, "query_parse", query_parse)?
         })
         .register_fn("query_encode", query_encode)
+        // Browser (WHATWG) resolution, as for a Location header: backslashes, stripped
+        // tabs/newlines, `//host`. "" when unparsable or hostless.
+        .register_fn("url_host", |base: &str, href: &str| -> String {
+            url::Url::parse(base)
+                .and_then(|b| b.join(href))
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_default()
+        })
         .register_fn("sha256", |data: Dynamic| {
             with_bytes(&data, "sha256", |b| Sha256::digest(b).to_vec())
         })
