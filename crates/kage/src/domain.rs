@@ -822,6 +822,84 @@ mod tests {
     }
 
     #[test]
+    fn trailing_remote_token_file_and_project_are_global() {
+        let (out, g) =
+            globals(w("ws ls --remote 127.0.0.1:9 --token-file /t --project b")).unwrap();
+        assert_eq!(out, w("ws ls"));
+        assert_eq!(g.remote.as_deref(), Some("127.0.0.1:9"));
+        assert_eq!(g.token_file.as_deref(), Some(Path::new("/t")));
+        assert_eq!(g.project.as_deref(), Some("b"));
+        let (out, g) = globals(w("ws ls --remote=127.0.0.1:9")).unwrap();
+        assert_eq!(out, w("ws ls"));
+        assert_eq!(g.remote.as_deref(), Some("127.0.0.1:9"));
+        let e = globals(w("ws ls --remote")).err().unwrap();
+        assert_eq!(e.exit, exit::USAGE);
+        assert_eq!(e.message, "--remote needs a value");
+    }
+
+    #[test]
+    fn send_bools_files_and_list_specs_bind() {
+        let dir = std::env::temp_dir().join(format!("kage-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("r.json");
+        std::fs::write(&file, r#"{"url":"http://a.test/"}"#).unwrap();
+        let (_, v) = resolve(&w(&format!("send --req @{}", file.display())))
+            .unwrap()
+            .unwrap();
+        assert!(v.get("from").is_none(), "{v}");
+        assert_eq!(v["req"]["url"], "http://a.test/");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (_, v) = resolve(&w("send --hooks true X1")).unwrap().unwrap();
+        assert_eq!(
+            (v["from"].as_str(), v["hooks"].as_bool()),
+            (Some("X1"), Some(true))
+        );
+        let (_, v) = resolve(&w("send --hooks off X1")).unwrap().unwrap();
+        assert_eq!(
+            (v["from"].as_str(), v["hooks"].as_bool()),
+            (Some("X1"), Some(false))
+        );
+
+        let (_, v) = resolve(&w("persona set p --headers Accept-Encoding:gzip,br"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["headers"], serde_json::json!(["Accept-Encoding:gzip,br"]));
+        let (_, v) = resolve(&w("job start intruder --sets list:a,b"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["sets"], serde_json::json!(["list:a,b"]));
+
+        let (_, v) = resolve(&w("import spec f --vars a=1,b=2"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["vars"], serde_json::json!({"a": "1", "b": "2"}));
+        let (_, v) = resolve(&["import", "spec", "f", "--vars", r#"{"a":1}"#].map(str::to_owned))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["vars"], serde_json::json!({"a": 1}));
+        let e = resolve(&w("import spec f --vars x")).unwrap_err();
+        assert_eq!(e.exit, exit::USAGE);
+    }
+
+    #[test]
+    fn effects_and_secrets_follow_the_arguments() {
+        use kage_script::Effect;
+        use serde_json::json;
+        let t = find("rewrite.test").unwrap();
+        assert_eq!(t.effect_of(&json!({"from": "x"})), Effect::Reads);
+        assert_eq!(
+            t.effect_of(&json!({"from": "x", "reveal": true})),
+            Effect::Mutates
+        );
+        let r = find("issue.report").unwrap();
+        assert_eq!(r.effect_of(&json!({})), Effect::Reads);
+        assert_eq!(r.effect_of(&json!({"out": "r.md"})), Effect::Mutates);
+        assert!(find("grpc.ls").unwrap().takes_secrets);
+        assert!(find("grpc.describe").unwrap().takes_secrets);
+    }
+
+    #[test]
     fn b64_values_read_bytes() {
         let dir = std::env::temp_dir().join(format!("kage-b64-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

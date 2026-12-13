@@ -354,4 +354,39 @@ mod tests {
         assert_eq!(fail.args["state"], "open");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    fn plan(name: &str, yaml: &str) -> Result<Loaded, RpcError> {
+        let dir = std::env::temp_dir().join(format!("kage-plan-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("p.yaml");
+        std::fs::write(&file, yaml).unwrap();
+        let out = load(&file);
+        std::fs::remove_dir_all(&dir).unwrap();
+        out
+    }
+
+    #[test]
+    fn report_import_and_job_kinds_follow_the_api() {
+        let p = plan(
+            "ok",
+            "report: {format: md, host: a.test}\nimport: [{har: x.har, max: 5}]\njobs: [{kind: authz}]\n",
+        )
+        .unwrap();
+        let r = p.calls.iter().find(|c| c.func == "issue.report").unwrap();
+        assert_eq!(
+            (r.args["format"].as_str(), r.args["host"].as_str()),
+            (Some("md"), Some("a.test"))
+        );
+        let h = p.calls.iter().find(|c| c.func == "import.har").unwrap();
+        assert!(h.args["file"].as_str().unwrap().ends_with("x.har"));
+        assert_eq!(h.args["max"], 5);
+        assert!(
+            p.calls
+                .iter()
+                .any(|c| c.func == "job.start" && c.args["kind"] == "authz")
+        );
+        let e = plan("empty", "import: [{}]\n").err().unwrap();
+        assert_eq!(e.message, "import entry needs exactly one of spec or har");
+        assert!(plan("kind", "jobs: [{kind: nope}]\n").is_err());
+    }
 }

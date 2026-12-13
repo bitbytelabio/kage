@@ -153,5 +153,17 @@ mod tests {
     fn foreign_status_maps_by_grpc_code() {
         let e = RpcError::from_status(&Status::not_found("x"));
         assert_eq!((e.code.as_str(), e.exit), ("not_found", exit::NOT_FOUND));
+        for (c, code, ex) in [
+            (
+                Code::FailedPrecondition,
+                "failed_precondition",
+                exit::DAEMON,
+            ),
+            (Code::PermissionDenied, "permission_denied", exit::DAEMON),
+            (Code::DeadlineExceeded, "deadline", exit::CANCELLED),
+        ] {
+            let e = RpcError::from_status(&Status::new(c, "x"));
+            assert_eq!((e.code.as_str(), e.exit), (code, ex));
+        }
     }
 }
