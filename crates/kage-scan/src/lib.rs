@@ -50,6 +50,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod crawl;
+pub mod policy;
+pub mod report;
 pub mod url_bypass;
 pub mod wire;
 pub mod xss_cheatsheet;

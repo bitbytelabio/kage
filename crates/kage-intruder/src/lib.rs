@@ -93,6 +93,10 @@
 //!
 //! [`EXAMPLES`] holds the bundled example scripts (`scripts/*.rhai`); [`example`] looks one up
 //! by name.
+//!
+//! Besides scripts: [`payloads`] builds payload sets and processes them, [`classic`] plans the
+//! classic attacks over marked positions, and [`shape`] changes a recorded request the way an
+//! active-scan probe does.
 
 #![forbid(unsafe_code)]
 
@@ -100,6 +104,7 @@ mod bruteforce;
 mod bundled;
 #[cfg(feature = "proxy")]
 mod capture;
+pub mod classic;
 mod engine;
 mod error;
 mod filters;
@@ -107,9 +112,11 @@ mod fingerprint;
 mod gate;
 mod h2;
 mod log;
+pub mod payloads;
 mod record;
 mod scope;
 mod script;
+pub mod shape;
 mod template;
 
 pub use bundled::{EXAMPLES, WORDLISTS, example, wordlist};
