@@ -622,11 +622,6 @@ impl Desktop {
         };
         v_flex()
             .size_full()
-            .on_key_down(cx.listener(|app, e: &KeyDownEvent, _, cx| {
-                if app.recorded(&e.keystroke, cx) {
-                    cx.stop_propagation();
-                }
-            }))
             .child(
                 h_flex()
                     .h(px(44.))

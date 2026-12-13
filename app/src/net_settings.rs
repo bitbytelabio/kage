@@ -208,6 +208,18 @@ impl Desktop {
             "public": n.public,
             "persist": n.persist,
         });
+        let missing = if args["listen"] == "" {
+            Some("Enter the address to listen on (ip:port).")
+        } else if reverse_kind(kind) && n.target.read(cx).value().trim().is_empty() {
+            Some("Enter the target clients are forwarded to.")
+        } else {
+            None
+        };
+        if let Some(msg) = missing {
+            self.settings.net.listen_error = Some(msg.into());
+            cx.notify();
+            return;
+        }
         if reverse_kind(kind) {
             args["target"] = json!(n.target.read(cx).value().trim());
         }

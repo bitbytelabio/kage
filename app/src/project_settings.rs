@@ -91,10 +91,23 @@ pub(super) struct ProjectForms {
     picker: Option<Task<()>>,
     /// The shortcut (action name) the next keystroke sets.
     pub(super) recording: Option<&'static str>,
+    /// Takes the keystroke while recording, before any binding runs.
+    _intercept: Subscription,
 }
 
 impl ProjectForms {
-    pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        let owner = cx.weak_entity();
+        let intercept = cx.intercept_keystrokes(move |e, _, cx| {
+            let Some(app) = owner.upgrade() else {
+                return;
+            };
+            if app.read(cx).settings.project.recording.is_some()
+                && app.update(cx, |app, cx| app.recorded(&e.keystroke, cx))
+            {
+                cx.stop_propagation();
+            }
+        });
         Self {
             links: BTreeMap::new(),
             link_name: field("Link name", window, cx),
@@ -108,6 +121,7 @@ impl ProjectForms {
             save_error: None,
             picker: None,
             recording: None,
+            _intercept: intercept,
         }
     }
 }
@@ -264,6 +278,13 @@ impl Desktop {
             return;
         };
         let target = match project::check_new(&folder, &name) {
+            // Under the temporary projects folder it would be swept as temporary.
+            Ok(t) if t.parent().is_some_and(project::is_temporary) => {
+                f.save_error =
+                    Some("Choose a folder outside the temporary projects folder.".into());
+                cx.notify();
+                return;
+            }
             Ok(t) => t,
             Err(e) => {
                 f.save_error = Some(e.to_string());
@@ -282,10 +303,15 @@ impl Desktop {
             .await
             .map_err(|e| e.to_string())?;
             match copied {
-                Ok(data) => {
-                    daemon::ensure(data.clone(), false).await?;
-                    Ok(data)
-                }
+                Ok(data) => match daemon::ensure(data.clone(), false).await {
+                    Ok(()) => Ok(data),
+                    Err(e) => {
+                        // Leave nothing behind, so the same name works on a retry.
+                        let _ = fs::remove_dir_all(&data);
+                        daemon::ensure(temp.clone(), true).await?;
+                        Err(format!("Starting the new project failed: {e}"))
+                    }
+                },
                 Err(e) => {
                     let _ = fs::remove_dir_all(&target);
                     daemon::ensure(temp.clone(), true).await?;
@@ -419,9 +445,7 @@ impl Desktop {
     /// Rebinds every shortcut after the keymap or the tab order changed.
     pub(super) fn rebind(&mut self, cx: &mut Context<Self>) {
         self.store.queue();
-        cx.clear_key_bindings();
-        actions::bind_keys(cx, &self.store.prefs);
-        cx.set_menus(actions::menus());
+        actions::rebind_keys(cx, &self.store.prefs);
         cx.notify();
     }
 

@@ -844,9 +844,13 @@ impl TableDelegate for HistoryTable {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let col = self.cols[col_ix];
-        let c = Column::new(col.name(), col.name())
+        let mut c = Column::new(col.name(), col.name())
             .width(px(col.width()))
             .sortable();
+        // A rebuild (column shown or hidden) keeps the sort arrow of the sorted column.
+        if let Some((_, sort)) = self.sort.filter(|&(ix, _)| ix == col_ix) {
+            c = c.sort(sort);
+        }
         if col.numeric() { c.text_right() } else { c }
     }
 
@@ -875,7 +879,11 @@ impl TableDelegate for HistoryTable {
         let col = self.cols.remove(col_ix);
         self.cols.insert(to_ix, col);
         self.sort = sorted.and_then(|(c, s)| Some((self.cols.iter().position(|&x| x == c)?, s)));
-        let _ = self.pane.update(cx, |p, cx| p.columns_changed(cx));
+        // The table is leased while it calls this: the pane reads it once that is over.
+        let pane = self.pane.clone();
+        cx.defer(move |cx| {
+            let _ = pane.update(cx, |p, cx| p.columns_changed(cx));
+        });
     }
 
     fn render_tr(

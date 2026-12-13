@@ -324,19 +324,34 @@ impl Preferences {
             .collect()
     }
 
-    /// Moves `tool` by `by` places among the tabs (`isize::MIN`: to the front).
+    /// Moves `tool` by `by` places among the shown tabs (`isize::MIN`: to the front); hidden
+    /// tabs are stepped over.
     pub(super) fn move_tool(&mut self, tool: Tool, by: isize) {
         let mut order = ordered_tools(&self.tool_order);
         let Some(i) = order.iter().position(|&t| t == tool) else {
             return;
         };
-        let to = if by == isize::MIN {
-            0
-        } else {
-            i.saturating_add_signed(by).min(order.len() - 1)
+        if by == isize::MIN {
+            let t = order.remove(i);
+            order.insert(0, t);
+            self.tool_order = order;
+            return;
+        }
+        let visible = self.visible_tools();
+        let Some(v) = visible.iter().position(|&t| t == tool) else {
+            return;
         };
+        let to = v.saturating_add_signed(by).min(visible.len() - 1);
+        if to == v {
+            return;
+        }
         let t = order.remove(i);
-        order.insert(to, t);
+        let at = order
+            .iter()
+            .position(|&x| x == visible[to])
+            .unwrap_or(order.len());
+        // Right: after the neighbour it passes; left: before it.
+        order.insert(if to > v { at + 1 } else { at }, t);
         self.tool_order = order;
     }
 
@@ -501,6 +516,17 @@ mod tab_tests {
         );
         p.hidden_tools.push(Tool::Logger);
         assert!(!p.visible_tools().contains(&Tool::Logger));
+        let before_logger = p.visible_tools();
+        let comparer = before_logger
+            .iter()
+            .position(|&t| t == Tool::Comparer)
+            .unwrap();
+        p.move_tool(Tool::Comparer, 1);
+        assert_eq!(
+            p.visible_tools()[comparer + 1],
+            Tool::Comparer,
+            "one click passes the hidden Logger"
+        );
         assert_eq!(p.visible_tools().len(), Tool::ALL.len() - 1);
         assert_eq!(
             ordered_tools(&[Tool::Proxy, Tool::Proxy])[..2],

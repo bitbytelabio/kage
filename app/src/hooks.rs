@@ -103,8 +103,6 @@ struct HookMatchers {
     host: String,
     url_regex: String,
     status: Vec<String>,
-    scope: String,
-    direction: String,
     headers: Vec<Value>,
     body_regex: String,
     resp_headers: Vec<Value>,
@@ -125,10 +123,6 @@ fn header_lines(matchers: &[Value]) -> Vec<String> {
         .collect()
 }
 
-const HOOK_SCOPES: [(&str, &str); 3] = [("Any", ""), ("In scope", "in"), ("Out of scope", "out")];
-const HOOK_DIRECTIONS: [(&str, &str); 3] =
-    [("Both", ""), ("To server", "c2s"), ("To client", "s2c")];
-
 /// The matcher fields of the hook editor.
 #[derive(Clone, Debug, Default)]
 struct MatcherArgs {
@@ -136,8 +130,6 @@ struct MatcherArgs {
     methods: Vec<String>,
     url_regex: String,
     status: Vec<String>,
-    scope: &'static str,
-    direction: &'static str,
     headers: Vec<String>,
     body_regex: String,
     resp_header: Vec<String>,
@@ -147,16 +139,6 @@ struct MatcherArgs {
 impl HookMatchers {
     fn summary(&self) -> String {
         let mut parts = Vec::new();
-        match self.scope.as_str() {
-            "in" => parts.push("in scope".to_owned()),
-            "out" => parts.push("out of scope".to_owned()),
-            _ => (),
-        }
-        match self.direction.as_str() {
-            "c2s" => parts.push("to server".to_owned()),
-            "s2c" => parts.push("to client".to_owned()),
-            _ => (),
-        }
         if !self.headers.is_empty() {
             parts.push(format!(
                 "headers {}",
@@ -254,18 +236,17 @@ fn hook_args(
     many(&mut args, "methods", &m.methods, true);
     text(&mut args, "url_regex", &m.url_regex);
     many(&mut args, "status", &m.status, phase == "response");
-    text(&mut args, "scope", m.scope);
+    many(&mut args, "header", &m.headers, true);
+    // WebSocket hooks match the handshake only: no body.
     text(
         &mut args,
-        "direction",
+        "body_regex",
         if phase == "ws_message" {
-            m.direction
-        } else {
             ""
+        } else {
+            &m.body_regex
         },
     );
-    many(&mut args, "header", &m.headers, true);
-    text(&mut args, "body_regex", &m.body_regex);
     many(
         &mut args,
         "resp_header",
@@ -321,12 +302,10 @@ pub(super) struct HooksView {
     url_regex: Entity<InputState>,
     status: Entity<InputState>,
     note: Entity<InputState>,
-    /// Matchers: scope and direction (indexes), header lines, body regexes.
-    hook_scope: usize,
-    hook_direction: usize,
-    req_headers: Entity<InputState>,
+    /// Matchers: header lines, body regexes.
+    req_headers: Entity<EditorState>,
     body_regex: Entity<InputState>,
-    resp_headers: Entity<InputState>,
+    resp_headers: Entity<EditorState>,
     resp_body_regex: Entity<InputState>,
     test_seq: Entity<InputState>,
     test_summary: Option<String>,
@@ -440,11 +419,9 @@ impl HooksView {
             url_regex: field("URL regex", window, cx),
             status: field("404, 5xx", window, cx),
             note: field("Comment", window, cx),
-            hook_scope: 0,
-            hook_direction: 0,
-            req_headers: field("Header or Header: regex (; between)", window, cx),
+            req_headers: widgets::lines_field("Header or Header: regex, one per line", window, cx),
             body_regex: field("Request body regex", window, cx),
-            resp_headers: field("Header or Header: regex (; between)", window, cx),
+            resp_headers: widgets::lines_field("Header or Header: regex, one per line", window, cx),
             resp_body_regex: field("Response body regex", window, cx),
             test_seq: field("Message seq", window, cx),
             test_summary: None,
@@ -622,8 +599,6 @@ impl HooksView {
         self.editing = None;
         self.phase = 0;
         self.enabled = true;
-        self.hook_scope = 0;
-        self.hook_direction = 0;
         for input in [
             &self.name,
             &self.host,
@@ -631,12 +606,13 @@ impl HooksView {
             &self.url_regex,
             &self.status,
             &self.note,
-            &self.req_headers,
             &self.body_regex,
-            &self.resp_headers,
             &self.resp_body_regex,
         ] {
             fill(input, "", window, cx);
+        }
+        for state in [&self.req_headers, &self.resp_headers] {
+            widgets::fill_lines(state, "", window, cx);
         }
         fill(&self.priority, "0", window, cx);
         self.source
@@ -663,28 +639,25 @@ impl HooksView {
             (&self.url_regex, h.matchers.url_regex.clone()),
             (&self.status, h.matchers.status.join(", ")),
             (&self.note, h.note.clone()),
-            (
-                &self.req_headers,
-                header_lines(&h.matchers.headers).join("; "),
-            ),
             (&self.body_regex, h.matchers.body_regex.clone()),
-            (
-                &self.resp_headers,
-                header_lines(&h.matchers.resp_headers).join("; "),
-            ),
             (&self.resp_body_regex, h.matchers.resp_body_regex.clone()),
         ];
-        self.hook_scope = HOOK_SCOPES
-            .iter()
-            .position(|(_, s)| *s == h.matchers.scope)
-            .unwrap_or(0);
-        self.hook_direction = HOOK_DIRECTIONS
-            .iter()
-            .position(|(_, d)| *d == h.matchers.direction)
-            .unwrap_or(0);
         for (input, value) in values {
             fill(input, value, window, cx);
         }
+        let header_text = |m: &[Value]| header_lines(m).join("\n");
+        widgets::fill_lines(
+            &self.req_headers,
+            header_text(&h.matchers.headers),
+            window,
+            cx,
+        );
+        widgets::fill_lines(
+            &self.resp_headers,
+            header_text(&h.matchers.resp_headers),
+            window,
+            cx,
+        );
         self.source
             .update(cx, |e, cx| e.set_value(h.source, window, cx));
         cx.notify();
@@ -745,24 +718,14 @@ impl HooksView {
             .collect();
         let status = list(&text(&self.status));
         let source = self.source.read(cx).value().to_string();
-        let lines = |input: &Entity<InputState>| -> Vec<String> {
-            text(input)
-                .split(';')
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
         let matchers = MatcherArgs {
             host: text(&self.host),
             methods,
             url_regex: text(&self.url_regex),
             status,
-            scope: HOOK_SCOPES[self.hook_scope].1,
-            direction: HOOK_DIRECTIONS[self.hook_direction].1,
-            headers: lines(&self.req_headers),
+            headers: widgets::field_lines(&self.req_headers, cx),
             body_regex: text(&self.body_regex),
-            resp_header: lines(&self.resp_headers),
+            resp_header: widgets::field_lines(&self.resp_headers, cx),
             resp_body_regex: text(&self.resp_body_regex),
         };
         let mut args = hook_args(
@@ -915,6 +878,13 @@ impl HooksView {
                 .child(widgets::prop_label(label, cx))
                 .child(div().w(px(w)).child(widgets::input(input, label, cx)))
         };
+        let lines_row = |label: &'static str, state: &Entity<EditorState>| {
+            h_flex()
+                .gap_2()
+                .items_start()
+                .child(widgets::prop_label(label, cx))
+                .child(widgets::lines_input(state, label, 260., cx))
+        };
         v_flex()
             .size_full()
             .gap_2()
@@ -974,48 +944,12 @@ impl HooksView {
                     .when(phase == "response", |el| {
                         el.child(row("Status", &self.status, 120.))
                     })
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(widgets::prop_label("Scope", cx))
-                            .child(widgets::choice_list(
-                                "hook-scope",
-                                HOOK_SCOPES
-                                    .iter()
-                                    .map(|(l, _)| SharedString::from(*l))
-                                    .collect(),
-                                self.hook_scope,
-                                cx,
-                                |v: &mut Self, i, _, cx| {
-                                    v.hook_scope = i;
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .when(phase == "ws_message", |el| {
-                        el.child(
-                            h_flex()
-                                .gap_2()
-                                .child(widgets::prop_label("Direction", cx))
-                                .child(widgets::choice_list(
-                                    "hook-direction",
-                                    HOOK_DIRECTIONS
-                                        .iter()
-                                        .map(|(l, _)| SharedString::from(*l))
-                                        .collect(),
-                                    self.hook_direction,
-                                    cx,
-                                    |v: &mut Self, i, _, cx| {
-                                        v.hook_direction = i;
-                                        cx.notify();
-                                    },
-                                )),
-                        )
+                    .child(lines_row("Headers", &self.req_headers))
+                    .when(phase != "ws_message", |el| {
+                        el.child(row("Body regex", &self.body_regex, 160.))
                     })
-                    .child(row("Headers", &self.req_headers, 220.))
-                    .child(row("Body regex", &self.body_regex, 160.))
                     .when(phase == "response", |el| {
-                        el.child(row("Response headers", &self.resp_headers, 220.))
+                        el.child(lines_row("Response headers", &self.resp_headers))
                             .child(row("Response body regex", &self.resp_body_regex, 160.))
                     })
                     .child(
@@ -1286,7 +1220,6 @@ mod tests {
             "methods",
             "url_regex",
             "status",
-            "scope",
             "header",
             "body_regex",
         ] {
@@ -1296,7 +1229,7 @@ mod tests {
             host: "a.test".into(),
             methods: vec!["GET".into()],
             status: vec!["5xx".into()],
-            scope: "in",
+            body_regex: "tok".into(),
             headers: vec!["Authorization".into(), "X-Role: admin".into()],
             resp_header: vec!["Content-Type: json".into()],
             resp_body_regex: "err".into(),
@@ -1306,23 +1239,21 @@ mod tests {
         assert_eq!(set["host"], "a.test");
         assert_eq!(set["url_regex"], "", "an update clears an emptied matcher");
         assert_eq!(set["status"], json!(["5xx"]));
-        assert_eq!(set["scope"], "in");
         assert_eq!(set["header"], json!(["Authorization", "X-Role: admin"]));
         assert_eq!(set["resp_header"], json!(["Content-Type: json"]));
-        assert_eq!(
-            set["direction"], "",
-            "only WebSocket hooks have a direction"
-        );
+        assert_eq!(set["body_regex"], "tok");
+        let ws = hook_args("h", "ws_message", "src", 0, true, "", &m, true);
+        assert_eq!(ws["body_regex"], "", "WebSocket hooks take no body regex");
         let moved = hook_args("h", "request", "src", 0, true, "", &m, true);
         assert_eq!(moved["status"], json!([]), "a request hook keeps no status");
         assert_eq!(moved["resp_header"], json!([]));
         assert_eq!(moved["resp_body_regex"], "");
         let h: HookMatchers = serde_json::from_value(
-            json!({"headers": [{"name": "A"}, {"name": "B", "value_regex": "x"}], "scope": "out"}),
+            json!({"headers": [{"name": "A"}, {"name": "B", "value_regex": "x"}]}),
         )
         .unwrap();
         assert_eq!(header_lines(&h.headers), ["A", "B: x"]);
-        assert_eq!(h.summary(), "out of scope · headers A, B: x");
+        assert_eq!(h.summary(), "headers A, B: x");
         assert_eq!(
             test_summary(&json!({"changed": true, "dropped": true, "message": "hi"})),
             "Changed · message dropped · message: hi"

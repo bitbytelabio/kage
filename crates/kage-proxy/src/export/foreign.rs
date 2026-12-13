@@ -303,7 +303,8 @@ fn burp_item(
             let clean: String = t.chars().filter(|c| !c.is_whitespace()).collect();
             STANDARD
                 .decode(clean)
-                .map(Some)
+                // An empty element (no response recorded) is no message.
+                .map(|b| (!b.is_empty()).then_some(b))
                 .map_err(|e| format!("{name}: invalid base64: {e}"))
         } else {
             Ok((!t.is_empty()).then(|| t.as_bytes().to_vec()))
@@ -502,10 +503,16 @@ impl Traffic {
             return Err(invalid(format!("burp: file over {MAX_BURP} bytes")));
         }
         let text = std::str::from_utf8(raw).map_err(|_| invalid("burp: not UTF-8 XML"))?;
+        // Burp's DTD declares elements only; entities could expand a small file into
+        // gigabytes.
+        if text.contains("<!ENTITY") {
+            return Err(invalid("burp: entity declarations are not supported"));
+        }
         let doc = roxmltree::Document::parse_with_options(
             text,
             roxmltree::ParsingOptions {
                 allow_dtd: true,
+                nodes_limit: 4_000_000,
                 ..roxmltree::ParsingOptions::default()
             },
         )
@@ -672,6 +679,14 @@ mod tests {
             .import_burp(b"<log/>", HarImportOptions::default())
             .expect_err("not burp");
         assert_eq!(err.to_string(), "burp: not a Burp items export");
+        let bomb = br#"<?xml version="1.0"?><!DOCTYPE items [<!ENTITY a "aaaa"><!ENTITY b "&a;&a;&a;">]><items><item><request>&b;</request></item></items>"#;
+        let err = tr
+            .import_burp(bomb, HarImportOptions::default())
+            .expect_err("entities");
+        assert_eq!(
+            err.to_string(),
+            "burp: entity declarations are not supported"
+        );
         assert!(tr.import_mitm(b"{}", HarImportOptions::default()).is_err());
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
@@ -740,6 +755,7 @@ Location: /home
 ]]></response>
   </item>
   <item><url>https://b.test/x</url><host>b.test</host><port>443</port><protocol>https</protocol></item>
+  <item><url>https://b.test/t</url><host>b.test</host><port>443</port><protocol>https</protocol><request base64="true"><![CDATA[{req}]]></request><response base64="true"></response></item>
 </items>"#
         );
         let doc = roxmltree::Document::parse_with_options(
@@ -771,5 +787,9 @@ Location: /home
             burp_item(items[1]).1.err().as_deref(),
             Some("missing request")
         );
+        let timed_out = burp_item(items[2])
+            .1
+            .expect("a request without a response imports");
+        assert_eq!(timed_out.status, 0);
     }
 }

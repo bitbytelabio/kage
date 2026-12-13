@@ -192,6 +192,8 @@ fn summary(d: &Daemon, key: &str, reveal: bool) -> Value {
     };
     let mac = d.traffic.sessions().refresh_macro(key);
     let mut out = summary_json(key, generation, &state, mac.as_ref(), &show);
+    // As set (empty: the defaults), so an edit sends it back unchanged.
+    out["refresh_on"] = json!(stored(d, key).map(|s| s.refresh_on).unwrap_or_default());
     if reveal {
         // What `persona.set` takes back unchanged: the whole jar and the login macro.
         out["jar"] = json!(state.cookies);
@@ -448,7 +450,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("persona.show", Effect::Reads)
-            .doc("One persona (values redacted unless reveal). With reveal: `jar` (every cookie) and `macro` (the login macro as the persona.set options that recreate it).")
+            .doc("One persona (values redacted unless reveal) with refresh_on as set (empty: the defaults). With reveal: `jar` (every cookie) and `macro` (the login macro as the persona.set options that recreate it).")
             .arg("key", "string", "persona name")
             .returns("map")
             .opts(&[("reveal", "bool", "show values")])

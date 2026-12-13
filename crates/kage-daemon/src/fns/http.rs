@@ -1050,11 +1050,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let (mode, profile) = fingerprint_send(fp.as_deref(), &d, mode_of(&a)?)?;
             let endpoint = url::Url::parse(&d.url).map(|u| super::redirects::endpoint_of(&u)).unwrap_or_default();
             let follow = super::redirects::redirects_of(&cx, &a, &endpoint)?;
+            let origin = endpoint.clone();
             let mut draft = follow.as_ref().map(|_| d.clone());
             let persona = a.str("persona");
             let (http, hooks) = (http_of(&a)?, a.bool("hooks")?);
-            let opts = |profile: Option<String>| SendOpts { persona: persona.clone(), mode, http, hooks, origin: String::new(), timeout, rps: None, after_persona: None, raw_verbatim: false, refresh: true, profile };
-            let (mut res, probes, mut url) = send_draft(&cx, d, opts(profile.clone())).await?;
+            let opts = |profile: Option<String>, persona: Option<String>| SendOpts { persona, mode, http, hooks, origin: String::new(), timeout, rps: None, after_persona: None, raw_verbatim: false, refresh: true, profile };
+            let (mut res, probes, mut url) = send_draft(&cx, d, opts(profile.clone(), persona.clone())).await?;
             let mut hops = vec![Hop { id: res.exchange_id.clone(), status: res.status, url: url.clone() }];
             let mut follow_note = None;
             if let (Some(policy), Some(draft)) = (&follow, draft.as_mut()) {
@@ -1084,7 +1085,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         placeholders: draft.placeholders.clone(),
                         ..Draft::default()
                     };
-                    let (r, _, u) = send_draft(&cx, draft.clone(), opts(profile.clone())).await?;
+                    // The persona's headers go to its own origin only (its cookies are
+                    // domain-matched anyway).
+                    let same_origin = url::Url::parse(&draft.url)
+                        .is_ok_and(|u| super::redirects::endpoint_of(&u) == origin);
+                    let hop_persona = persona.clone().filter(|_| same_origin);
+                    let (r, _, u) = send_draft(&cx, draft.clone(), opts(profile.clone(), hop_persona)).await?;
                     hops.push(Hop { id: r.exchange_id.clone(), status: r.status, url: u.clone() });
                     (res, url) = (r, u);
                 }

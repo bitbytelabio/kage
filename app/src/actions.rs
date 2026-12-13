@@ -224,6 +224,21 @@ pub(super) fn bind_keys(cx: &mut App, prefs: &Preferences) {
     ]);
 }
 
+/// The key bindings registered before Kage's (the toolkit's).
+struct BaseKeys(Vec<KeyBinding>);
+
+impl Global for BaseKeys {}
+
+/// Replaces Kage's bindings after the keymap or the tab order changed, keeping the
+/// toolkit's.
+pub(super) fn rebind_keys(cx: &mut App, prefs: &Preferences) {
+    let base = cx.global::<BaseKeys>().0.clone();
+    cx.clear_key_bindings();
+    cx.bind_keys(base);
+    bind_keys(cx, prefs);
+    cx.set_menus(menus());
+}
+
 /// Whether `keys` is a keystroke a shortcut can use.
 pub(super) fn valid_keys(keys: &str) -> bool {
     !keys.is_empty()
@@ -312,7 +327,7 @@ fn on_window(cx: &mut App, f: fn(&Window)) {
 /// Items whose action no focused view handles are disabled by GPUI. AppKit adds Enter Full
 /// Screen to View, Dictation and Emoji to Edit, window tiling to Window and the search field
 /// to Help. Send Request (⌘↩) stays out: GPUI turns `enter` into an "E" key equivalent.
-pub(super) fn menus() -> Vec<Menu> {
+fn menus() -> Vec<Menu> {
     vec![
         Menu::new("Kage").items([
             MenuItem::action("About Kage", About),
@@ -399,6 +414,9 @@ pub(super) fn menus() -> Vec<Menu> {
 }
 
 pub(super) fn bind(cx: &mut App, prefs: &Preferences) {
+    // The toolkit's own bindings (inputs, tables, menus), restored by every rebind.
+    let base: Vec<KeyBinding> = cx.key_bindings().borrow().bindings().cloned().collect();
+    cx.set_global(BaseKeys(base));
     bind_keys(cx, prefs);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());

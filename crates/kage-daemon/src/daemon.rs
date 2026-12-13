@@ -1177,8 +1177,9 @@ async fn assist_loop(d: Arc<Daemon>) {
             let last = backed_up;
             backed_up = tokio::task::spawn_blocking(move || {
                 let count = d2.traffic.count().ok()?;
+                // A failed backup keeps the previous count, so the next interval retries.
                 if Some(count) != last {
-                    let _ = crate::fns::pack::backup_now(&d2);
+                    crate::fns::pack::backup_now(&d2).ok()?;
                 }
                 Some(count)
             })

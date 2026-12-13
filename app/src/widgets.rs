@@ -7,7 +7,7 @@ use gpui::{
         ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
         button::{Button, ButtonVariants, Toggle},
         h_flex,
-        input::{Input, InputState},
+        input::{Editor, EditorState, Input, InputState},
         menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
         v_flex,
     },
@@ -275,6 +275,66 @@ pub(super) fn sized_input(
 
 pub(super) fn input(field: &Entity<InputState>, name: &'static str, cx: &App) -> Input {
     sized_input(field, name, metrics(cx), ui_size(cx))
+}
+
+/// A small multi-line field: one item per line (header lines may hold `;`).
+pub(super) fn lines_field(
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<EditorState> {
+    cx.new(|cx| {
+        EditorState::new(window, cx)
+            .soft_wrap(false)
+            .placeholder(placeholder)
+    })
+}
+
+/// Shows a [`lines_field`] `w` wide, three lines tall.
+pub(super) fn lines_input(
+    state: &Entity<EditorState>,
+    name: &'static str,
+    w: f32,
+    cx: &App,
+) -> Div {
+    let t = cx.theme();
+    div()
+        .w(px(w))
+        .h(px(64.))
+        .rounded(t.radius)
+        .border_1()
+        .border_color(t.border)
+        .bg(metrics(cx).input_bg)
+        .overflow_hidden()
+        .child(
+            Editor::new(state)
+                .bordered(false)
+                .aria_label(name)
+                .h(relative(1.)),
+        )
+}
+
+/// Replaces a [`lines_field`]'s text.
+pub(super) fn fill_lines(
+    state: &Entity<EditorState>,
+    text: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text = text.into();
+    state.update(cx, |s, cx| s.set_value(text, window, cx));
+}
+
+/// The non-empty trimmed lines of a [`lines_field`].
+pub(super) fn field_lines(state: &Entity<EditorState>, cx: &App) -> Vec<String> {
+    state
+        .read(cx)
+        .value()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// A muted label before a control.

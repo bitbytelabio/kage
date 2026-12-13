@@ -93,7 +93,7 @@ fn type_label(m: &WsMsg) -> String {
         if !m.event_id.is_empty() {
             label.push_str(&format!(" · id {}", m.event_id));
         }
-        if let Some(retry) = m.retry {
+        if let Some(retry) = m.retry.filter(|&r| r > 0) {
             label.push_str(&format!(" · retry {retry}"));
         }
     }

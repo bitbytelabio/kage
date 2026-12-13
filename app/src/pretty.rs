@@ -581,8 +581,10 @@ pub(super) fn html_text(html: &str) -> String {
             break;
         };
         text.push_str(&html[i..open]);
-        let close = html[open..].find('>').map_or(html.len(), |c| open + c + 1);
-        let tag = &lower[open + 1..close.saturating_sub(1).max(open + 1)];
+        // The tag text ends at its `>`, or at the end of an unclosed tag (never mid-character).
+        let gt = html[open..].find('>').map(|c| open + c);
+        let close = gt.map_or(html.len(), |g| g + 1);
+        let tag = &lower[open + 1..gt.unwrap_or(html.len())];
         let name: String = tag
             .trim_start_matches('/')
             .chars()
@@ -843,6 +845,9 @@ mod html_text_tests {
     #[test]
     fn page_text_drops_scripts_and_lists_links() {
         let page = "<html><head><title>Hi &amp; bye</title><style>p{}</style><script>alert(1)</script></head>\n<body><h1>Head</h1><p>One   two<br>three</p>\n\n\n<noscript>no js</noscript><a href=\"/x?a=1&amp;b=2\">x</a> <A HREF='https://e.test'>e</A><!-- hidden --></body></html>";
+        for clipped in ["a<é", "a<", "<p>x</p><bé"] {
+            html_text(clipped); // an unclosed tag at the end never splits a character
+        }
         let text = html_text(page);
         assert_eq!(
             text,

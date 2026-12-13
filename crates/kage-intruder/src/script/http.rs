@@ -324,7 +324,10 @@ pub(super) fn set_body(msg: &str, body: &str) -> Result<String, String> {
 
 /// The request that follows `resp`'s redirect (301, 302, 303, 307, 308) from `req`, sent to
 /// `endpoint` (`scheme://host:port`): its absolute URL and text. 301/302/303 turn a non-HEAD
-/// request into a body-less GET; 307/308 keep the method and body. Cookies stay as they are.
+/// request into a body-less GET; 307/308 keep the method and body. Cookies stay as they are on
+/// the same origin; to another origin (or http from https) `Authorization`, `Cookie` and
+/// `Proxy-Authorization` are dropped, as browsers do. `{` and `}` from the Location are
+/// percent-encoded, so server text never forms a `{{placeholder}}`.
 pub fn redirect(req: &str, resp: &str, endpoint: &str) -> Option<(String, String)> {
     let resp = final_message(resp);
     let status: u16 = resp.split(' ').nth(1)?.trim().parse().ok()?;
@@ -346,18 +349,24 @@ pub fn redirect(req: &str, resp: &str, endpoint: &str) -> Option<(String, String
         return None;
     }
     next.set_fragment(None);
-    let target = &next[url::Position::BeforePath..url::Position::AfterQuery];
+    let braces = |s: &str| s.replace('{', "%7B").replace('}', "%7D");
+    let target = braces(&next[url::Position::BeforePath..url::Position::AfterQuery]);
     let authority = &next[url::Position::BeforeHost..url::Position::AfterPort];
     let to_get = matches!(status, 301..=303) && !method.eq_ignore_ascii_case("HEAD");
-    let mut out = set_request_line(req, if to_get { "GET" } else { method }, target).ok()?;
+    let mut out = set_request_line(req, if to_get { "GET" } else { method }, &target).ok()?;
     out = set_header(&out, "Host", authority).ok()?;
+    if next.origin() != base.origin() {
+        for name in ["Authorization", "Cookie", "Proxy-Authorization"] {
+            out = remove_header(&out, name).ok()?;
+        }
+    }
     if to_get {
         for name in ["Content-Length", "Content-Type", "Transfer-Encoding"] {
             out = remove_header(&out, name).ok()?;
         }
         out = set_body(&out, "").ok()?;
     }
-    Some((next.to_string(), out))
+    Some((braces(next.as_str()), out))
 }
 
 pub(super) fn register(engine: &mut Engine) {
@@ -402,6 +411,31 @@ mod tests {
 
     const REQ: &str = "POST /p?a=1 HTTP/1.1\r\nHost: t\r\nCookie: sid=1; x=2\r\nX-A: one\r\nx-a:  two \r\n\r\nbody";
     const RESP: &str = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nSet-Cookie: s=1; Path=/\r\nSet-Cookie: t=2\r\nset-cookie: s=3; HttpOnly\r\n\r\nhello";
+
+    #[test]
+    fn redirects_keep_credentials_on_their_origin_and_never_form_placeholders() {
+        let req =
+            "GET /a HTTP/1.1\r\nHost: t.test\r\nAuthorization: Bearer x\r\nCookie: sid=1\r\n\r\n";
+        let to = |loc: &str| format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\n\r\n");
+        let (url, same) = redirect(req, &to("/b?k={{secret:prod}}"), "https://t.test").unwrap();
+        assert_eq!(url, "https://t.test/b?k=%7B%7Bsecret:prod%7D%7D");
+        assert!(
+            same.starts_with("GET /b?k=%7B%7Bsecret:prod%7D%7D HTTP/1.1"),
+            "{same}"
+        );
+        assert!(same.contains("Authorization: Bearer x") && same.contains("Cookie: sid=1"));
+        for loc in [
+            "https://evil.test/",
+            "http://t.test/b",
+            "https://t.test:8443/",
+        ] {
+            let (_, other) = redirect(req, &to(loc), "https://t.test").unwrap();
+            assert!(
+                !other.contains("Authorization") && !other.contains("Cookie"),
+                "{loc}: {other}"
+            );
+        }
+    }
 
     #[test]
     fn readers() {

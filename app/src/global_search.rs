@@ -218,6 +218,8 @@ impl GlobalSearch {
         if self.regex || text.chars().count() >= 3 {
             self.load_exchanges(None, window, cx);
         } else {
+            // A reply still in flight would fill the list under the error.
+            self.exchange_task = None;
             self.error = Some("Exchanges: type at least 3 characters (or use Regex)".into());
         }
         let wanted = text.clone();
@@ -245,7 +247,11 @@ impl GlobalSearch {
             cx,
             false,
             "history.ls",
-            json!({"q": format!("note:{text:?}"), "limit": LIMIT}),
+            json!({
+                "q": format!("note:{text:?}"),
+                "scope": if self.in_scope { "in" } else { "all" },
+                "limit": LIMIT,
+            }),
             move |view: &mut Self, result: Result<HitPage, String>, _, cx| {
                 view.note_task = None;
                 if view.searched != wanted {

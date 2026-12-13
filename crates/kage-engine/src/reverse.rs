@@ -75,7 +75,7 @@ impl ReverseTarget {
 
 impl Proxy {
     /// Serves reverse-proxy clients accepted on `listener` until [`Proxy::close`] or `stop`
-    /// completes.
+    /// completes; `stop` also closes the connections it accepted.
     pub async fn serve_reverse(
         self: &Arc<Self>,
         listener: TcpListener,
@@ -85,12 +85,17 @@ impl Proxy {
         let target = Arc::new(target);
         let mut shutdown = self.shutdown_rx();
         let mut stop = std::pin::pin!(stop);
+        // Ends the accepted connections when the listener stops (not only on proxy close).
+        let (closed_tx, closed) = tokio::sync::watch::channel(false);
         loop {
             if *shutdown.borrow() {
                 return Ok(());
             }
             tokio::select! {
-                () = &mut stop => return Ok(()),
+                () = &mut stop => {
+                    let _ = closed_tx.send(true);
+                    return Ok(());
+                }
                 _ = shutdown.changed() => {}
                 res = listener.accept() => {
                     let (stream, remote) = match res {
@@ -103,7 +108,13 @@ impl Proxy {
                     };
                     let core = Arc::clone(&self.core);
                     let target = Arc::clone(&target);
-                    tokio::spawn(async move { reverse_conn(core, stream, remote, target).await });
+                    let mut closed = closed.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            () = reverse_conn(core, stream, remote, target) => {}
+                            _ = closed.wait_for(|&c| c) => {}
+                        }
+                    });
                 }
             }
         }

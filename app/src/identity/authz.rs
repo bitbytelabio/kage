@@ -318,7 +318,14 @@ impl AuthzPanel {
         if changed {
             self.debounce
                 .schedule(window, cx, 1000, |view: &mut Self, window, cx| {
-                    view.load_rows(window, cx)
+                    // Past the first page, a tick appends the new rows instead of dropping the
+                    // pages already loaded.
+                    if view.rows.len() as i64 > ROWS_PAGE {
+                        let last = view.rows.last().map(|r| r.n);
+                        view.fetch_rows(last, window, cx)
+                    } else {
+                        view.load_rows(window, cx)
+                    }
                 });
         }
         // Shows the newest matrix rather than an empty state.

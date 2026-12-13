@@ -55,6 +55,8 @@ const REVEALS: &[&str] = &[
     "vault.reveal",
     "passkey.export",
     "pack.export",
+    // A pack of every exchange, unredacted, in <project>/backups/.
+    "pack.backup",
     // Recorded credentials and bodies, unredacted, in a file or a replayable snippet.
     "export.har",
     "export.snippet",

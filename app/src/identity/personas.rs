@@ -658,6 +658,13 @@ impl PersonasPanel {
                     .collect();
                 view.form_headers
                     .update(cx, |s, cx| s.set_value(headers.join("\n"), window, cx));
+                let statuses: Vec<String> = v["refresh_on"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|s| s.to_string())
+                    .collect();
+                fill(&view.form_refresh_on, statuses.join(", "), window, cx);
                 let m = &v["macro"];
                 fill(
                     &view.form_refresh_from,

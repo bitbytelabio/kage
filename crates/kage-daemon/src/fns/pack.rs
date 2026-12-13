@@ -350,7 +350,26 @@ pub(crate) fn backup_now(d: &Daemon) -> Result<PathBuf, CallError> {
     let res = (|| -> Result<(PathBuf, Value), CallError> {
         let dir = crate::confine::project_root(d).join("backups");
         kage_rpc::paths::create_dir_0700(&dir).map_err(io)?;
-        let path = dir.join(format!("kage-{}.kpack", now()));
+        // Pruning deletes packs in it: never through a link out of the project.
+        if std::fs::symlink_metadata(&dir)
+            .map_err(io)?
+            .file_type()
+            .is_symlink()
+        {
+            return Err(CallError::usage(format!(
+                "{} is a symbolic link; backups are written to a real directory",
+                dir.display()
+            )));
+        }
+        // A second backup within the same second gets a suffix.
+        let stamp = now();
+        let path = (0..)
+            .map(|i| match i {
+                0 => dir.join(format!("kage-{stamp}.kpack")),
+                i => dir.join(format!("kage-{stamp}-{i}.kpack")),
+            })
+            .find(|p| !p.exists())
+            .unwrap_or_else(|| dir.join(format!("kage-{stamp}.kpack")));
         let spec = ExportSpec {
             hosts: d
                 .traffic
@@ -367,7 +386,10 @@ pub(crate) fn backup_now(d: &Daemon) -> Result<PathBuf, CallError> {
             scope: true,
             label: "auto-backup".to_owned(),
         };
-        let out = export_to(d, "", &spec, &PackOut::Path(path.clone()))?;
+        let out = export_to(d, "", &spec, &PackOut::Path(path.clone())).inspect_err(|_| {
+            // A partial pack would count as the newest backup when pruning.
+            let _ = std::fs::remove_file(&path);
+        })?;
         let keep = usize::try_from(d.config.get().backup.keep.max(1)).unwrap_or(7);
         prune_backups(&dir, keep).map_err(io)?;
         Ok((path, out["manifest"]["exchanges"].clone()))

@@ -569,6 +569,7 @@ impl RecorderPanel {
                 {
                     args["headers"] = current["headers"].clone();
                     args["cookies"] = current["jar"].clone();
+                    args["refresh_on"] = current["refresh_on"].clone();
                     for k in ["logged_in", "logged_out"] {
                         if !current["macro"][k].is_null() {
                             args[k] = current["macro"][k].clone();

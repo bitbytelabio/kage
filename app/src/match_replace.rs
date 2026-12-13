@@ -375,7 +375,10 @@ fn form_of(rule: &Rule) -> Option<Form> {
         && (phase == "response" || (m.resp_headers.is_empty() && m.resp_body_regex.is_empty()))
         && (phase != "response" || m.methods.is_empty())
         && (phase == "response" || m.status.is_empty())
-        && (phase == "ws_message" || m.direction.is_empty());
+        && (phase == "ws_message" || m.direction.is_empty())
+        // A canned response listed redacted (`<sensitive>`, `<N bytes>`) cannot be rebuilt
+        // from the form: the JSON editor keeps the placeholder.
+        && (kind != "respond" || serde_json::from_str::<Value>(&action.value).is_ok());
     if !representable {
         return None;
     }
@@ -539,13 +542,13 @@ pub(super) struct MatchReplaceView {
     url_regex: Entity<InputState>,
     note: Entity<InputState>,
     sensitive: bool,
-    req_headers: Entity<InputState>,
+    req_headers: Entity<EditorState>,
     body_regex: Entity<InputState>,
-    resp_headers: Entity<InputState>,
+    resp_headers: Entity<EditorState>,
     resp_body_regex: Entity<InputState>,
     /// Respond locally: status, header lines (`;`-separated) and the body file (base64).
     respond_status: Entity<InputState>,
-    respond_headers: Entity<InputState>,
+    respond_headers: Entity<EditorState>,
     respond_body: Option<(String, String)>,
     file_task: Option<Task<()>>,
     /// Index into [`PHASES`].
@@ -593,12 +596,16 @@ impl MatchReplaceView {
             url_regex: field("URL regex", window, cx),
             note: field("Comment", window, cx),
             sensitive: false,
-            req_headers: field("Header or Header: regex (; between)", window, cx),
+            req_headers: widgets::lines_field("Header or Header: regex, one per line", window, cx),
             body_regex: field("Request body regex", window, cx),
-            resp_headers: field("Header or Header: regex (; between)", window, cx),
+            resp_headers: widgets::lines_field("Header or Header: regex, one per line", window, cx),
             resp_body_regex: field("Response body regex", window, cx),
             respond_status: field("200", window, cx),
-            respond_headers: field("Content-Type: text/html; X-A: 1", window, cx),
+            respond_headers: widgets::lines_field(
+                "Content-Type: text/html, one per line",
+                window,
+                cx,
+            ),
             respond_body: None,
             file_task: None,
             phase: 0,
@@ -921,14 +928,14 @@ impl MatchReplaceView {
             &self.status,
             &self.url_regex,
             &self.note,
-            &self.req_headers,
             &self.body_regex,
-            &self.resp_headers,
             &self.resp_body_regex,
             &self.respond_status,
-            &self.respond_headers,
         ] {
             fill(input, "", window, cx);
+        }
+        for state in [&self.req_headers, &self.resp_headers, &self.respond_headers] {
+            widgets::fill_lines(state, "", window, cx);
         }
         self.sensitive = false;
         self.respond_body = None;
@@ -972,9 +979,9 @@ impl MatchReplaceView {
             enabled: self.enabled,
             note: text(&self.note),
             sensitive: self.sensitive,
-            req_headers: text(&self.req_headers).replace(';', "\n"),
+            req_headers: widgets::field_lines(&self.req_headers, cx).join("\n"),
             body_regex: text(&self.body_regex),
-            resp_headers: text(&self.resp_headers).replace(';', "\n"),
+            resp_headers: widgets::field_lines(&self.resp_headers, cx).join("\n"),
             resp_body_regex: text(&self.resp_body_regex),
         }
     }
@@ -985,7 +992,7 @@ impl MatchReplaceView {
         if form.kind == "respond" {
             form.value = respond_value(
                 &self.respond_status.read(cx).value(),
-                &self.respond_headers.read(cx).value().replace(';', "\n"),
+                &widgets::field_lines(&self.respond_headers, cx).join("\n"),
                 self.respond_body.as_ref().map_or("", |(_, b)| b.as_str()),
             );
         }
@@ -1114,20 +1121,20 @@ impl MatchReplaceView {
                 .filter_map(|h| Some(format!("{}: {}", h[0].as_str()?, h[1].as_str()?)))
                 .collect();
             fill(&self.respond_status, v["status"].to_string(), window, cx);
-            fill(&self.respond_headers, headers.join("; "), window, cx);
+            widgets::fill_lines(&self.respond_headers, headers.join("\n"), window, cx);
             if let Some(b) = v["body_b64"].as_str().filter(|b| !b.is_empty()) {
                 self.respond_body = Some(("current body".to_owned(), b.to_owned()));
             }
         }
         let extra = [
-            (&self.req_headers, form.req_headers.replace('\n', "; ")),
             (&self.body_regex, form.body_regex.clone()),
-            (&self.resp_headers, form.resp_headers.replace('\n', "; ")),
             (&self.resp_body_regex, form.resp_body_regex.clone()),
         ];
         for (input, value) in extra {
             fill(input, value, window, cx);
         }
+        widgets::fill_lines(&self.req_headers, form.req_headers.clone(), window, cx);
+        widgets::fill_lines(&self.resp_headers, form.resp_headers.clone(), window, cx);
         let values = [
             (&self.name, form.name),
             (&self.header, form.header),
@@ -1303,7 +1310,12 @@ impl MatchReplaceView {
                         el.child(widgets::label("Status", cx))
                             .child(input(&self.respond_status, "Respond status", 60.))
                             .child(widgets::label("Headers", cx))
-                            .child(input(&self.respond_headers, "Respond headers", 220.))
+                            .child(widgets::lines_input(
+                                &self.respond_headers,
+                                "Respond headers",
+                                260.,
+                                cx,
+                            ))
                             .child(
                                 widgets::button("mr-respond-body", "Body from file…", cx)
                                     .ghost()
@@ -1334,12 +1346,22 @@ impl MatchReplaceView {
                         .flex_wrap()
                         .gap_2()
                         .child(widgets::label("Request headers", cx))
-                        .child(input(&self.req_headers, "Request header matchers", 200.))
+                        .child(widgets::lines_input(
+                            &self.req_headers,
+                            "Request header matchers",
+                            260.,
+                            cx,
+                        ))
                         .child(widgets::label("Request body", cx))
                         .child(input(&self.body_regex, "Request body regex", 160.))
                         .when(phase == "response", |el| {
                             el.child(widgets::label("Response headers", cx))
-                                .child(input(&self.resp_headers, "Response header matchers", 200.))
+                                .child(widgets::lines_input(
+                                    &self.resp_headers,
+                                    "Response header matchers",
+                                    260.,
+                                    cx,
+                                ))
                                 .child(widgets::label("Response body", cx))
                                 .child(input(&self.resp_body_regex, "Response body regex", 160.))
                         }),

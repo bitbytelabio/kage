@@ -85,7 +85,12 @@ fn next_id(d: &Daemon) -> String {
 /// `net-warning` and skipped.
 pub(crate) async fn start_configured(d: &Daemon) {
     for c in d.config.get().proxy.listeners {
-        match start_one(&d.traffic, &c).await {
+        // A hand-edited entry gets the same checks as listen.add (loopback unless public).
+        let started = match check_add(&c.kind, &c.listen, &c.target, c.public) {
+            Ok(_) => start_one(&d.traffic, &c).await,
+            Err(e) => Err(e.message),
+        };
+        match started {
             Ok(s) => {
                 let l = Listener::new(next_id(d), &c, s, "config");
                 eprintln!("{} listening on {} (kage.toml)", l.kind, l.bound);
@@ -185,7 +190,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("listen.add", Effect::Mutates)
             .escalates("public", Effect::Sends)
-            .doc("Starts a listener beside the capture proxy and, unless persist=false, saves it in kage.toml so kaged starts it again. Kinds: reverse (target http(s)://host[:port]), tcp_reverse (target host:port), quic_reverse (target https://host[:port]), transparent (TCP; root/pf on macOS), transparent_udp (Linux TPROXY), dns (upstream ip:port, default the system resolver; net.dns_overrides apply) and socks5 (udp=true for UDP ASSOCIATE). A non-loopback address needs public=true, which asks for approval. One of each kind except reverse and tcp_reverse runs at a time.")
+            .doc("Starts a listener beside the capture proxy and, unless persist=false, saves it in kage.toml so kaged starts it again. Kinds: reverse (target http(s)://host[:port]), tcp_reverse (target host:port), quic_reverse (target https://host[:port]), transparent (TCP; root/pf on macOS), transparent_udp (Linux TPROXY), dns (upstream ip:port, default the system resolver; net.dns_overrides apply) and socks5 (udp=true for UDP ASSOCIATE). Adding a saved listener that is not running (it failed to start with kaged) starts it again. A non-loopback address needs public=true, which asks for approval. One of each kind except reverse and tcp_reverse runs at a time.")
             .example("listen.add(\"reverse\", \"127.0.0.1:8081\", #{target: \"http://127.0.0.1:9000\"})")
             .arg("kind", "string", "listener kind")
             .enum_values("kind", KINDS)
@@ -228,9 +233,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     "a {kind} listener is already running (listen.rm it first)"
                 )));
             }
-            if persist && cx.d.config.get().proxy.listeners.contains(&c) {
+            // Saved but not running (it failed to start with kaged): start it again.
+            let saved = persist && cx.d.config.get().proxy.listeners.contains(&c);
+            if saved && all.iter().any(|l| l.config() == c) {
                 return Err(CallError::usage(format!(
-                    "{kind} {} is already saved in kage.toml",
+                    "{kind} {} is already running",
                     c.listen
                 )));
             }
@@ -238,12 +245,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .await
                 .map_err(CallError::runtime)?;
             let l = Listener::new(next_id(&cx.d), &c, s, if persist { "config" } else { "rpc" });
-            if persist {
-                let saved = cx.d.config.update(|cfg| {
+            if persist && !saved {
+                let written = cx.d.config.update(|cfg| {
                     cfg.proxy.listeners.push(c.clone());
                     Ok(())
                 });
-                if let Err(e) = saved {
+                if let Err(e) = written {
                     stop(&cx.d, &l).await;
                     return Err(e);
                 }
@@ -279,9 +286,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     "listener {id} was started by a kaged flag; restart kaged without it"
                 )));
             }
-            let l = all.remove(i);
-            if l.source == "config" {
-                let c = l.config();
+            // kage.toml first: when it cannot be written the listener keeps running, listed.
+            if all[i].source == "config" {
+                let c = all[i].config();
                 cx.d.config.update(|cfg| {
                     if let Some(j) = cfg.proxy.listeners.iter().position(|x| *x == c) {
                         cfg.proxy.listeners.remove(j);
@@ -289,6 +296,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     Ok(())
                 })?;
             }
+            let l = all.remove(i);
             let stopped = stop(&cx.d, &l).await;
             let out = json!({"id": l.id, "kind": l.kind, "bound": l.bound, "stopped": stopped});
             cx.d.events.emit(
