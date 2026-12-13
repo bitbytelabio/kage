@@ -5,10 +5,13 @@ use std::{collections::HashMap, rc::Rc};
 use base64::Engine as _;
 use gpui::{
     component::{
-        ActiveTheme, Disableable,
+        ActiveTheme, Disableable, Selectable,
         button::ButtonVariants,
+        checkbox::Checkbox,
+        diff::{
+            Diff as DiffElement, DiffFile, DiffInlineUnit, DiffMode, DiffParseOptions, DiffState,
+        },
         h_flex,
-        input::{Editor, EditorState},
         table::{TableEvent, TableState},
         v_flex,
     },
@@ -72,11 +75,52 @@ fn summary(diff: &Diff) -> String {
     )
 }
 
+/// How two items are compared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    /// Line diff with changed words emphasized.
+    Words,
+    Lines,
+    /// Line diff of 16-byte hex lines, changed characters emphasized.
+    Bytes,
+}
+
+impl Unit {
+    fn wire(self) -> &'static str {
+        if self == Self::Bytes { "byte" } else { "line" }
+    }
+
+    fn inline(self) -> Option<DiffInlineUnit> {
+        match self {
+            Self::Words => Some(DiffInlineUnit::Word),
+            Self::Lines => None,
+            Self::Bytes => Some(DiffInlineUnit::Character),
+        }
+    }
+}
+
+/// What the ignore checkboxes drop before diffing (`compare.text` `ignore_*`).
+const IGNORES: [(&str, &str); 3] = [
+    ("ignore_ws", "Ignore whitespace"),
+    ("ignore_case", "Ignore case"),
+    ("ignore_headers", "Ignore headers"),
+];
+
 struct Comparison {
     header: String,
-    /// Line hunks (byte mode), drawn one colored row per line.
-    lines: Rc<Vec<SharedString>>,
-    word: bool,
+    unit: Unit,
+    /// Both sides were equal (after the ignores): nothing to show in the diff.
+    equal: bool,
+}
+
+/// A unified patch the diff element parses: `compare.text` hunks under a file header.
+fn patch(hunks: &[String]) -> Result<Vec<DiffFile>, String> {
+    if hunks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let patch = format!("--- a/first\n+++ b/second\n{}", hunks.concat());
+    DiffFile::parse_with(&patch, DiffParseOptions::new().truncated_hunks(true))
+        .map_err(|e| format!("diff line {}: {}", e.line(), e.message()))
 }
 
 pub(super) struct ComparerView {
@@ -85,7 +129,11 @@ pub(super) struct ComparerView {
     second: Entity<TableState<Grid>>,
     pick: [Option<usize>; 2],
     result: Option<Comparison>,
-    words: Entity<EditorState>,
+    diff: Entity<DiffState>,
+    /// The `IGNORES` checkboxes.
+    ignore: [bool; 3],
+    /// The last compared pair, for re-running when an ignore option changes.
+    pair: Option<(usize, usize)>,
     /// Compare and file loads.
     task: Option<Task<()>>,
     /// Items arriving from other tools, each loading on its own.
@@ -125,11 +173,13 @@ impl ComparerView {
             second,
             pick: [None, None],
             result: None,
-            words: cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .line_number(false)
-                    .soft_wrap(true)
+            diff: cx.new(|cx| {
+                DiffState::new([], cx)
+                    .with_mode(DiffMode::Split)
+                    .with_inline_unit(Some(DiffInlineUnit::Word))
             }),
+            ignore: [false; 3],
+            pair: None,
             task: None,
             adds: HashMap::new(),
             next_add: 0,
@@ -219,21 +269,36 @@ impl ComparerView {
         }
     }
 
-    fn compare(&mut self, word: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn compare(&mut self, unit: Unit, window: &mut Window, cx: &mut Context<Self>) {
         let [Some(a), Some(b)] = self.pick else {
+            return;
+        };
+        self.pair = Some((a, b));
+        self.run(unit, window, cx);
+    }
+
+    /// Diffs the last picked pair by `unit` with the current ignore options.
+    fn run(&mut self, unit: Unit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((a, b)) = self.pair else {
             return;
         };
         let (Some(a), Some(b)) = (self.items.get(a), self.items.get(b)) else {
             return;
         };
         let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
-        let args = json!({
+        let mut args = json!({
             "a": b64(&a.data),
             "b": b64(&b.data),
             "b64": true,
-            "unit": if word { "word" } else { "byte" },
-            "context": 3,
+            "unit": unit.wire(),
+            // The daemon's cap: longer unchanged spans collapse into hunk separators.
+            "context": 100,
         });
+        if unit != Unit::Bytes {
+            for (on, (key, _)) in self.ignore.iter().zip(IGNORES) {
+                args[key] = json!(on);
+            }
+        }
         let header_names = format!("{} ↔ {}", a.label, b.label);
         self.error = None;
         self.task = Some(shared::request(
@@ -242,28 +307,19 @@ impl ComparerView {
             false,
             "compare.text",
             args,
-            move |view: &mut Self, result: Result<Diff, String>, window, cx| {
+            move |view: &mut Self, result: Result<Diff, String>, _, cx| {
                 view.task = None;
-                match result {
-                    Ok(diff) => {
-                        let header = format!("{header_names} · {}", summary(&diff));
-                        if word {
-                            let text = diff.hunks.join("\n\n");
-                            view.words.update(cx, |e, cx| e.set_value(text, window, cx));
-                        }
-                        let lines: Vec<SharedString> = if word {
-                            Vec::new()
-                        } else {
-                            diff.hunks
-                                .iter()
-                                .flat_map(|h| h.lines())
-                                .map(|l| SharedString::from(l.to_owned()))
-                                .collect()
-                        };
+                let files = result.and_then(|diff| Ok((patch(&diff.hunks)?, diff)));
+                match files {
+                    Ok((files, diff)) => {
+                        view.diff.update(cx, |d, cx| {
+                            d.set_inline_unit(unit.inline(), cx);
+                            d.set_files(files, cx);
+                        });
                         view.result = Some(Comparison {
-                            header,
-                            lines: Rc::new(lines),
-                            word,
+                            header: format!("{header_names} · {}", summary(&diff)),
+                            unit,
+                            equal: diff.equal,
                         });
                     }
                     Err(e) => view.error = Some(e),
@@ -274,15 +330,27 @@ impl ComparerView {
     }
 
     fn result_view(&self, result: &Comparison, cx: &Context<Self>) -> Div {
-        let body = if result.word {
-            Editor::new(&self.words)
-                .bordered(false)
-                .readonly(true)
-                .aria_label("Word differences")
-                .h(relative(1.))
-                .into_any_element()
+        let t = cx.theme();
+        let split = self.diff.read(cx).mode() == DiffMode::Split;
+        let unit = result.unit;
+        let bytes = unit == Unit::Bytes;
+        let ignores = IGNORES.iter().enumerate().map(|(i, (key, label))| {
+            Checkbox::new(*key)
+                .label(*label)
+                .checked(self.ignore[i])
+                .disabled(bytes || self.task.is_some())
+                .on_click(cx.listener(move |view, on: &bool, window, cx| {
+                    view.ignore[i] = *on;
+                    view.run(unit, window, cx);
+                }))
+        });
+        let body = if result.equal {
+            widgets::empty("Identical", "No differences with these options.", cx).into_any_element()
         } else {
-            diff_lines("compare-lines", result.lines.clone(), cx).into_any_element()
+            DiffElement::new(&self.diff)
+                .line_number(true)
+                .header_visible(false)
+                .into_any_element()
         };
         v_flex()
             .size_full()
@@ -296,8 +364,51 @@ impl ComparerView {
                                 cx.notify();
                             })),
                     )
-                    .child(div().min_w_0().truncate().child(result.header.clone())),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .child(result.header.clone()),
+                    )
+                    .child(
+                        widgets::button("compare-split", "Split", cx)
+                            .ghost()
+                            .selected(split)
+                            .tooltip("Side by side, or one column")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let mode = if split {
+                                    DiffMode::Unified
+                                } else {
+                                    DiffMode::Split
+                                };
+                                view.diff.update(cx, |d, cx| d.set_mode(mode, cx));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        widgets::button("compare-prev", "Prev", cx)
+                            .ghost()
+                            .disabled(result.equal)
+                            .tooltip("Previous change")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.diff.update(cx, |d, cx| d.previous_change(cx));
+                            })),
+                    )
+                    .child(
+                        widgets::button("compare-next", "Next", cx)
+                            .ghost()
+                            .disabled(result.equal)
+                            .tooltip("Next change")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.diff.update(cx, |d, cx| d.next_change(cx));
+                            })),
+                    ),
             )
+            .child(h_flex().px_3().py_1().gap_4().children(ignores))
+            .when_some(self.error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger))
+            })
             .child(div().flex_1().min_h_0().child(body))
     }
 }
@@ -441,18 +552,14 @@ impl Render for ComparerView {
                     )
                     .child(div().flex_1())
                     .child(widgets::label("Compare …", cx))
-                    .child(
-                        widgets::button("compare-words", "Words", cx)
-                            .primary()
-                            .disabled(!ready)
-                            .on_click(cx.listener(|view, _, window, cx| view.compare(true, window, cx))),
-                    )
-                    .child(
-                        widgets::button("compare-bytes", "Bytes", cx)
-                            .primary()
-                            .disabled(!ready)
-                            .on_click(cx.listener(|view, _, window, cx| view.compare(false, window, cx))),
-                    ),
+                    .children([("Words", Unit::Words), ("Lines", Unit::Lines), ("Bytes", Unit::Bytes)].map(
+                        |(name, unit)| {
+                            widgets::button(name, name, cx)
+                                .primary()
+                                .disabled(!ready)
+                                .on_click(cx.listener(move |view, _, window, cx| view.compare(unit, window, cx)))
+                        },
+                    )),
             )
             .when_some(self.error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
             .child(if self.items.is_empty() {
@@ -498,6 +605,20 @@ mod tests {
                 ..Diff::default()
             }),
             "Identical · 3 bytes"
+        );
+    }
+
+    #[test]
+    fn hunks_parse_as_one_file() {
+        // `compare.text` line hunks, as similar writes them (no final newline on either side).
+        let hunks = [
+            "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n".to_owned(),
+        ];
+        let files = patch(&hunks).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(
+            patch(&[]).unwrap().is_empty(),
+            "equal sides parse to nothing"
         );
     }
 }

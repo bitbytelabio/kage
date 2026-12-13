@@ -33,6 +33,66 @@ fn hex_lines(bytes: &[u8]) -> String {
     out
 }
 
+/// What the `ignore_*` options make of a side before diffing.
+#[derive(Clone, Copy, Default)]
+struct Ignore {
+    ws: bool,
+    case: bool,
+    headers: bool,
+}
+
+impl Ignore {
+    fn any(self) -> bool {
+        self.ws || self.case || self.headers
+    }
+
+    /// `text` without what is ignored: the head up to the first blank line, case, and runs of
+    /// spaces and tabs (collapsed to one space; line ends trimmed).
+    fn apply<'a>(self, text: Cow<'a, str>) -> Cow<'a, str> {
+        if !self.any() {
+            return text;
+        }
+        let mut t: &str = &text;
+        if self.headers {
+            let crlf = t.find("\r\n\r\n").map(|i| i + 4);
+            let lf = t.find("\n\n").map(|i| i + 2);
+            t = match (crlf, lf) {
+                (Some(a), Some(b)) => &t[a.min(b)..],
+                (Some(a), None) | (None, Some(a)) => &t[a..],
+                (None, None) => "",
+            };
+        }
+        let mut out = if self.case {
+            t.to_lowercase()
+        } else {
+            t.to_owned()
+        };
+        if self.ws {
+            out = out
+                .split('\n')
+                .map(|line| {
+                    let mut l = String::with_capacity(line.len());
+                    let mut blank = false;
+                    for c in line.trim_end().chars() {
+                        if c == ' ' || c == '\t' {
+                            if !blank {
+                                l.push(' ');
+                            }
+                            blank = true;
+                        } else {
+                            l.push(c);
+                            blank = false;
+                        }
+                    }
+                    l
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        Cow::Owned(out)
+    }
+}
+
 /// Side `k` as bytes, base64-decoded with `b64`.
 fn side(a: &Args<'_>, k: &str, b64: bool) -> Result<Vec<u8>, CallError> {
     let raw = a.str(k).unwrap_or_default();
@@ -52,7 +112,7 @@ fn side(a: &Args<'_>, k: &str, b64: bool) -> Result<Vec<u8>, CallError> {
 pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("compare.text", Effect::Reads)
-            .doc("Diffs two texts (≤ 1 MiB each): by line (unified hunks), word (inline [-removed-]{+added+}) or byte (line diff of 16-byte hex lines). Returns equal, ratio (similarity 0..1), hunks (≤ 200), truncated, a_len and b_len (bytes).")
+            .doc("Diffs two texts (≤ 1 MiB each): by line (unified hunks), word (inline [-removed-]{+added+}) or byte (line diff of 16-byte hex lines). Returns equal, ratio (similarity 0..1), hunks (≤ 200), truncated, a_len and b_len (bytes). With ignore_* options the hunks show the normalized text.")
             .arg("a", "string", "the first text (base64 with b64)")
             .arg("b", "string", "the second text (base64 with b64)")
             .returns("map")
@@ -60,6 +120,9 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                 ("unit", "string", "line (default), word or byte"),
                 ("context", "int", "unchanged lines around each change (default 3, ≤ 100)"),
                 ("b64", "bool", "a and b are base64"),
+                ("ignore_ws", "bool", "collapse runs of spaces/tabs and trim line ends before diffing"),
+                ("ignore_case", "bool", "lowercase both sides before diffing"),
+                ("ignore_headers", "bool", "drop everything up to the first blank line (CRLF or LF) on both sides"),
             ])
             .enum_values("unit", &["line", "word", "byte"]),
         |cx: Cx, v| {
@@ -69,13 +132,21 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                 let b64 = a.bool("b64")?;
                 let (x, y) = (side(&a, "a", b64)?, side(&a, "b", b64)?);
                 let context = usize::try_from(a.i64_or("context", 3)?.clamp(0, 100)).unwrap_or(3);
+                let ignore = Ignore {
+                    ws: a.bool("ignore_ws")?,
+                    case: a.bool("ignore_case")?,
+                    headers: a.bool("ignore_headers")?,
+                };
                 let (unit, x_text, y_text): (_, Cow<'_, str>, Cow<'_, str>) =
                     match a.str_or("unit", "line").as_str() {
+                        "byte" if ignore.any() => {
+                            return Err(CallError::usage("ignore options do not apply to unit=byte"));
+                        }
                         "byte" => (Unit::Line, hex_lines(&x).into(), hex_lines(&y).into()),
                         u => (
                             if u == "word" { Unit::Word } else { Unit::Line },
-                            String::from_utf8_lossy(&x),
-                            String::from_utf8_lossy(&y),
+                            ignore.apply(String::from_utf8_lossy(&x)),
+                            ignore.apply(String::from_utf8_lossy(&y)),
                         ),
                     };
                 let td = text_diff(&x_text, &y_text, unit, context, MAX_HUNKS);
@@ -100,5 +171,38 @@ mod tests {
         let lines: Vec<&str> = two.lines().collect();
         assert_eq!(lines.len(), 2, "{two}");
         assert_eq!(lines[1], "00000010  ff");
+    }
+
+    fn equal(a: &str, b: &str, ignore: Ignore) -> bool {
+        let (a, b) = (ignore.apply(a.into()), ignore.apply(b.into()));
+        text_diff(&a, &b, Unit::Line, 3, MAX_HUNKS).equal
+    }
+
+    #[test]
+    fn ignore_options_normalize_both_sides() {
+        let ws = Ignore {
+            ws: true,
+            ..Ignore::default()
+        };
+        assert!(!equal("a b", "a  b", Ignore::default()));
+        assert!(equal("a b", "a  b", ws));
+        assert!(equal("a\tb  \nc", "a b\nc", ws));
+        let case = Ignore {
+            case: true,
+            ..Ignore::default()
+        };
+        assert!(!equal("A", "a", Ignore::default()));
+        assert!(equal("A", "a", case));
+        let headers = Ignore {
+            headers: true,
+            ..Ignore::default()
+        };
+        let (x, y) = (
+            "HTTP/1.1 200 OK\r\nDate: 1\r\n\r\nbody",
+            "HTTP/1.1 200 OK\r\nDate: 2\r\n\r\nbody",
+        );
+        assert!(!equal(x, y, Ignore::default()));
+        assert!(equal(x, y, headers));
+        assert!(equal("h: 1\n\nx", "h: 2\n\nx", headers), "LF heads too");
     }
 }
