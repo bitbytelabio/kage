@@ -6,7 +6,7 @@ use gpui::{
         ActiveTheme, Disableable,
         button::ButtonVariants,
         checkbox::Checkbox,
-        h_resizable,
+        h_flex, h_resizable,
         input::{Editor, EditorState, InputEvent, InputState},
         resizable_panel,
         table::{TableEvent, TableState},
@@ -29,11 +29,14 @@ use super::{
 };
 
 /// The sub-tabs, in order (the palette lists them as `Scripts › …`).
-pub(super) const TAB_NAMES: [&str; 4] = ["Exec", "Jobs", "Snippets", "Hooks"];
-const TABS: [&str; 4] = TAB_NAMES;
+pub(super) const TAB_NAMES: [&str; 6] =
+    ["Exec", "Jobs", "Snippets", "Environments", "Files", "Hooks"];
+const TABS: [&str; 6] = TAB_NAMES;
 const EXEC: usize = 0;
 const JOBS: usize = 1;
 const SNIPPETS: usize = 2;
+const ENVIRONMENTS: usize = 3;
+const FILES: usize = 4;
 
 const KINDS: [&str; 4] = ["exec", "job", "check", "hook"];
 const KIND_LABELS: [&str; 4] = ["Exec", "Job", "Scan check", "Hook"];
@@ -58,6 +61,39 @@ struct Snippet {
     kind: String,
     source: String,
     note: String,
+}
+
+/// An `environment.ls` reply.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct EnvList {
+    active: String,
+    items: Vec<EnvItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct EnvItem {
+    env: String,
+    vars: Vec<EnvVar>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct EnvVar {
+    name: String,
+    value: String,
+}
+
+/// A `file.ls` row.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct HostedFile {
+    name: String,
+    path: String,
+    size: u64,
+    lines: Option<u64>,
+    modified: i64,
 }
 
 /// `text` with `add` appended, the oldest bytes dropped past [`MAX_OUT`] (at a line start).
@@ -121,6 +157,23 @@ pub(super) struct ScriptsView {
     scan_from: Entity<InputState>,
     scan_host: Entity<InputState>,
     snippet_task: Option<Task<()>>,
+    // Environments.
+    envs: EnvList,
+    env: Option<String>,
+    env_new: Entity<InputState>,
+    var_name: Entity<InputState>,
+    var_value: Entity<InputState>,
+    var_table: Entity<TableState<Grid>>,
+    env_task: Option<Task<()>>,
+    // Files.
+    files: Vec<HostedFile>,
+    file_table: Entity<TableState<Grid>>,
+    file: Option<String>,
+    file_name: Entity<InputState>,
+    file_text: Entity<EditorState>,
+    /// The editor holds a new file (Save writes `file_name`), not a preview.
+    file_new: bool,
+    file_task: Option<Task<()>>,
     // Hooks.
     hooks: Entity<HooksView>,
     task: Option<Task<()>>,
@@ -175,6 +228,41 @@ impl ScriptsView {
             )
         });
         let ref_query = field("Search the API (history.ls, http.send, scan …)", window, cx);
+        let view = cx.weak_entity();
+        let var_table = grid::state(
+            Grid::new(&[("Name", 180.), ("Value", 360.)]).menu(std::rc::Rc::new(
+                move |key, menu, _, cx| {
+                    let Some(this) = view.upgrade() else {
+                        return menu;
+                    };
+                    let Some(name) = this.read(cx).env_vars().get(key).map(|v| v.name.clone())
+                    else {
+                        return menu;
+                    };
+                    let view = view.clone();
+                    menu.item(
+                        gpui::component::menu::PopupMenuItem::new("Delete")
+                            .danger()
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    view.update(cx, |v, cx| v.unset_var(name.clone(), window, cx));
+                            }),
+                    )
+                },
+            )),
+            window,
+            cx,
+        );
+        let file_table = grid::state(
+            Grid::new(&[
+                ("Name", 200.),
+                ("Size", 90.),
+                ("Lines", 80.),
+                ("Modified", 170.),
+            ]),
+            window,
+            cx,
+        );
         let subscriptions = vec![
             cx.subscribe_in(
                 &job_table,
@@ -198,6 +286,31 @@ impl ScriptsView {
                         && let Some(name) = view.snippets.get(key).map(|s| s.name.clone())
                     {
                         view.open_snippet(name, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &var_table,
+                window,
+                |view, table, e: &TableEvent, window, cx| {
+                    if let TableEvent::SelectRow(ix) = e
+                        && let Some(key) = table.read(cx).delegate().key(*ix)
+                        && let Some(var) = view.env_vars().get(key).cloned()
+                    {
+                        fill(&view.var_name, var.name, window, cx);
+                        fill(&view.var_value, var.value, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &file_table,
+                window,
+                |view, table, e: &TableEvent, window, cx| {
+                    if let TableEvent::SelectRow(ix) = e
+                        && let Some(key) = table.read(cx).delegate().key(*ix)
+                        && let Some(name) = view.files.get(key).map(|f| f.name.clone())
+                    {
+                        view.preview_file(name, window, cx);
                     }
                 },
             ),
@@ -243,6 +356,20 @@ impl ScriptsView {
             scan_from: field("Exchange id or handle", window, cx),
             scan_host: field("Host (optional)", window, cx),
             snippet_task: None,
+            envs: EnvList::default(),
+            env: None,
+            env_new: field("New environment", window, cx),
+            var_name: field("Name", window, cx),
+            var_value: field("Value", window, cx),
+            var_table,
+            env_task: None,
+            files: Vec::new(),
+            file_table,
+            file: None,
+            file_name: field("users.txt", window, cx),
+            file_text: readonly("text", window, cx),
+            file_new: false,
+            file_task: None,
             hooks: cx.new(|cx| HooksView::new(window, cx)),
             task: None,
             error: None,
@@ -253,6 +380,8 @@ impl ScriptsView {
 
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_snippets(window, cx);
+        self.refresh_envs(window, cx);
+        self.refresh_files(window, cx);
         self.hooks.update(cx, |v, cx| v.ready(window, cx));
     }
 
@@ -272,6 +401,15 @@ impl ScriptsView {
             .update(cx, |e, cx| e.set_value("", window, cx));
         self.snippets.clear();
         self.snippet = None;
+        self.envs = EnvList::default();
+        self.env = None;
+        self.env_task = None;
+        self.files.clear();
+        self.file = None;
+        self.file_new = false;
+        self.file_task = None;
+        self.file_text
+            .update(cx, |e, cx| e.set_value("", window, cx));
         self.error = None;
         self.notice = None;
         self.update_tables(cx);
@@ -367,7 +505,324 @@ impl ScriptsView {
                 None => cx.notify(),
             }
         });
+        let rows: Vec<GridRow> = self
+            .env_vars()
+            .iter()
+            .enumerate()
+            .map(|(i, v)| GridRow::new(i, [v.name.clone(), v.value.clone()]))
+            .collect();
+        self.var_table.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(rows);
+            cx.notify();
+        });
+        let rows: Vec<GridRow> = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                GridRow::new(
+                    i,
+                    [
+                        f.name.clone(),
+                        f.size.to_string(),
+                        f.lines.map(|l| l.to_string()).unwrap_or_default(),
+                        events::local_time(f.modified, "%H:%M:%S %-d %b %Y"),
+                    ],
+                )
+                .sort_key(1, i64::try_from(f.size).unwrap_or(i64::MAX))
+                .sort_key(
+                    2,
+                    f.lines.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX)),
+                )
+                .sort_key(3, f.modified)
+            })
+            .collect();
+        let selected = self
+            .file
+            .as_ref()
+            .and_then(|n| self.files.iter().position(|f| &f.name == n));
+        self.file_table.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(rows);
+            match selected.and_then(|k| t.delegate().index_of(k)) {
+                Some(ix) => t.set_selected_row(ix, cx),
+                None => cx.notify(),
+            }
+        });
         cx.notify();
+    }
+
+    // ---- Environments
+
+    /// The selected environment's variables.
+    fn env_vars(&self) -> &[EnvVar] {
+        self.env
+            .as_ref()
+            .and_then(|e| self.envs.items.iter().find(|i| &i.env == e))
+            .map_or(&[], |i| i.vars.as_slice())
+    }
+
+    /// An `environment` event: another client changed the environments.
+    pub(super) fn environments_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_envs(window, cx);
+    }
+
+    fn refresh_envs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.env_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "environment.ls",
+            json!({}),
+            |view: &mut Self, result: Result<EnvList, String>, _, cx| {
+                view.env_task = None;
+                match result {
+                    Ok(list) => {
+                        view.envs = list;
+                        if view
+                            .env
+                            .as_ref()
+                            .is_none_or(|e| view.envs.items.iter().all(|i| &i.env != e))
+                        {
+                            view.env = view
+                                .envs
+                                .items
+                                .iter()
+                                .find(|i| i.env == view.envs.active)
+                                .or(view.envs.items.first())
+                                .map(|i| i.env.clone());
+                        }
+                    }
+                    Err(e) => view.error = Some(e),
+                }
+                view.update_tables(cx);
+            },
+        ));
+    }
+
+    /// Runs an environment change in the read-write session, then reloads.
+    fn env_mutate(
+        &mut self,
+        f: &'static str,
+        args: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        self.task = Some(shared::request(
+            window,
+            cx,
+            true,
+            f,
+            args,
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.task = None;
+                match result {
+                    Ok(_) => view.refresh_envs(window, cx),
+                    Err(e) => view.error = Some(e),
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    fn add_env(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let env = self.env_new.read(cx).value().trim().to_owned();
+        if env.is_empty() {
+            return;
+        }
+        // An environment exists once it holds a variable: start it with an empty `base`.
+        fill(&self.env_new, "", window, cx);
+        self.env = Some(env.clone());
+        self.env_mutate(
+            "environment.set",
+            json!({"env": env, "name": "base", "value": ""}),
+            window,
+            cx,
+        );
+    }
+
+    fn save_var(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(env) = self.env.clone() else {
+            self.error = Some("Create or pick an environment first.".to_owned());
+            cx.notify();
+            return;
+        };
+        let name = self.var_name.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.error = Some("Enter a variable name.".to_owned());
+            cx.notify();
+            return;
+        }
+        let value = self.var_value.read(cx).value().to_string();
+        self.env_mutate(
+            "environment.set",
+            json!({"env": env, "name": name, "value": value}),
+            window,
+            cx,
+        );
+    }
+
+    fn unset_var(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(env) = self.env.clone() {
+            self.env_mutate(
+                "environment.unset",
+                json!({"env": env, "name": name}),
+                window,
+                cx,
+            );
+        }
+    }
+
+    // ---- Files
+
+    fn refresh_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "file.ls",
+            json!({}),
+            |view: &mut Self, result: Result<Items<HostedFile>, String>, _, cx| {
+                view.file_task = None;
+                match result {
+                    Ok(list) => view.files = list.items,
+                    Err(e) => view.error = Some(e),
+                }
+                view.update_tables(cx);
+            },
+        ));
+    }
+
+    fn preview_file(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.file = Some(name.clone());
+        self.file_new = false;
+        fill(&self.file_name, name.clone(), window, cx);
+        self.file_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "file.get",
+            json!({"name": name, "limit": 200}),
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.file_task = None;
+                let text = match result {
+                    Ok(v) => {
+                        let mut text: String = v["lines"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let total = v["total"].as_u64().unwrap_or(0);
+                        if total > 200 {
+                            text.push_str(&format!("\n… {} more lines", total - 200));
+                        }
+                        text
+                    }
+                    Err(e) => e,
+                };
+                view.file_text
+                    .update(cx, |e, cx| e.set_value(text, window, cx));
+            },
+        ));
+        cx.notify();
+    }
+
+    fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file = None;
+        self.file_new = true;
+        fill(&self.file_name, "", window, cx);
+        self.file_text
+            .update(cx, |e, cx| e.set_value("", window, cx));
+        self.update_tables(cx);
+    }
+
+    fn save_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = shared::hosted_name(self.file_name.read(cx).value().trim());
+        if name.is_empty() {
+            self.error = Some("Enter a file name.".to_owned());
+            cx.notify();
+            return;
+        }
+        let content = self.file_text.read(cx).value().to_string();
+        self.file_done(
+            shared::request(
+                window,
+                cx,
+                true,
+                "file.put",
+                json!({"name": name, "content": content}),
+                Self::file_saved,
+            ),
+            cx,
+        );
+    }
+
+    fn upload_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_task = Some(shared::pick_path(
+            window,
+            cx,
+            "Upload",
+            |view: &mut Self, path, window, cx| {
+                let task = shared::upload_hosted(window, cx, path, Self::file_saved);
+                view.file_done(task, cx);
+            },
+        ));
+    }
+
+    fn file_done(&mut self, task: Task<()>, cx: &mut Context<Self>) {
+        self.error = None;
+        self.task = Some(task);
+        cx.notify();
+    }
+
+    fn file_saved(
+        view: &mut Self,
+        result: Result<Value, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        view.task = None;
+        match result {
+            Ok(v) => {
+                view.file_new = false;
+                view.notice = Some(format!("Saved {}.", v["path"].as_str().unwrap_or_default()));
+                if let Some(name) = v["name"].as_str() {
+                    view.preview_file(name.to_owned(), window, cx);
+                }
+                view.refresh_files(window, cx);
+            }
+            Err(e) => view.error = Some(e),
+        }
+    }
+
+    fn delete_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.file.clone() else {
+            return;
+        };
+        self.file_done(
+            shared::request(
+                window,
+                cx,
+                true,
+                "file.rm",
+                json!({"name": name}),
+                |view: &mut Self, result: Result<Value, String>, window, cx| {
+                    view.task = None;
+                    match result {
+                        Ok(_) => {
+                            view.file = None;
+                            view.file_text
+                                .update(cx, |e, cx| e.set_value("", window, cx));
+                            view.refresh_files(window, cx);
+                        }
+                        Err(e) => view.error = Some(e),
+                    }
+                },
+            ),
+            cx,
+        );
     }
 
     // ---- Exec
@@ -1150,6 +1605,223 @@ impl ScriptsView {
     }
 }
 
+impl ScriptsView {
+    fn environments_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let t = cx.theme();
+        let size = window.viewport_size();
+        let busy = self.task.is_some();
+        let active = self.envs.active.clone();
+        let hover = t.list_hover;
+        let rows = self.envs.items.iter().map(|item| {
+            let env = item.env.clone();
+            let selected = self.env.as_ref() == Some(&env);
+            let use_env = env.clone();
+            h_flex()
+                .id(SharedString::from(format!("env-{env}")))
+                .h(widgets::metrics(cx).row + px(4.))
+                .px_2()
+                .gap_2()
+                .rounded(px(6.))
+                .when(selected, |el| el.bg(t.list_active))
+                .when(!selected, |el| el.hover(move |el| el.bg(hover)))
+                .child(
+                    gpui::component::radio::Radio::new(SharedString::from(format!(
+                        "env-use-{env}"
+                    )))
+                    .checked(active == env)
+                    .tooltip("Active: {{env:NAME}} reads it")
+                    .on_click(cx.listener(
+                        move |view, on: &bool, window, cx| {
+                            let target = if *on { use_env.clone() } else { String::new() };
+                            view.env_mutate("environment.use", json!({"env": target}), window, cx);
+                        },
+                    )),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(env.clone()))
+                .child(widgets::label(item.vars.len().to_string(), cx))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.env = Some(env.clone());
+                    view.update_tables(cx);
+                }))
+        });
+        let left = v_flex()
+            .size_full()
+            .child(widgets::toolbar(cx).child(widgets::heading("Environments", cx)))
+            .child(
+                v_flex()
+                    .id("env-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .gap_1()
+                    .children(rows)
+                    .when(self.envs.items.is_empty(), |el| {
+                        el.child(widgets::label("No environments yet.", cx))
+                    }),
+            )
+            .child(
+                widgets::toolbar(cx)
+                    .border_t_1()
+                    .border_color(t.border)
+                    .child(div().flex_1().child(widgets::input(
+                        &self.env_new,
+                        "New environment",
+                        cx,
+                    )))
+                    .child(
+                        widgets::button("env-add", "Add", cx)
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, window, cx| view.add_env(window, cx))),
+                    ),
+            );
+        let env = self.env.clone();
+        let right = v_flex()
+            .size_full()
+            .border_l_1()
+            .border_color(t.border)
+            .child(
+                widgets::toolbar(cx)
+                    .child(widgets::heading(env.clone().unwrap_or_else(|| "No environment".to_owned()), cx))
+                    .child(div().flex_1())
+                    .child(
+                        widgets::button("env-delete", "Delete environment", cx)
+                            .ghost()
+                            .disabled(busy || env.is_none())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if let Some(env) = view.env.take() {
+                                    view.env_mutate("environment.rm", json!({"env": env}), window, cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(
+                grid::table(&self.var_table, cx).accessibility_label("Environment variables"),
+            ))
+            .child(
+                widgets::toolbar(cx)
+                    .border_t_1()
+                    .border_color(t.border)
+                    .child(div().w(px(180.)).child(widgets::input(&self.var_name, "Name", cx)))
+                    .child(div().flex_1().child(widgets::input(&self.var_value, "Value", cx)))
+                    .child(
+                        widgets::button("var-save", "Save", cx)
+                            .primary()
+                            .disabled(busy || env.is_none())
+                            .on_click(cx.listener(|view, _, window, cx| view.save_var(window, cx))),
+                    ),
+            )
+            .child(
+                div().px_3().pb_2().child(widgets::label(
+                    "Use {{env:NAME}} (active environment) or {{env:ENV/NAME}} in any request you send.",
+                    cx,
+                )),
+            );
+        div().size_full().child(
+            h_resizable("scripts-envs")
+                .child(resizable_panel().size(size.width * 0.25).child(left))
+                .child(resizable_panel().child(right)),
+        )
+    }
+
+    fn files_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let t = cx.theme();
+        let size = window.viewport_size();
+        let busy = self.task.is_some();
+        let path = self
+            .file
+            .as_ref()
+            .and_then(|n| self.files.iter().find(|f| &f.name == n))
+            .map(|f| f.path.clone());
+        let table = if self.files.is_empty() {
+            widgets::empty(
+                "No hosted files yet",
+                "Upload wordlists here or with kage file put NAME @local.txt; Intruder's Runtime file payloads read them.",
+                cx,
+            )
+            .into_any_element()
+        } else {
+            grid::table(&self.file_table, cx)
+                .accessibility_label("Hosted files")
+                .into_any_element()
+        };
+        let left =
+            v_flex()
+                .size_full()
+                .child(
+                    widgets::toolbar(cx)
+                        .child(widgets::heading("Hosted files", cx))
+                        .child(div().flex_1())
+                        .child(
+                            widgets::button("file-upload", "Upload…", cx)
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|view, _, window, cx| view.upload_file(window, cx)),
+                                ),
+                        )
+                        .child(widgets::button("file-new", "New", cx).ghost().on_click(
+                            cx.listener(|view, _, window, cx| view.new_file(window, cx)),
+                        )),
+                )
+                .child(div().flex_1().min_h_0().child(table));
+        let right = v_flex()
+            .size_full()
+            .border_l_1()
+            .border_color(t.border)
+            .child(
+                widgets::toolbar(cx)
+                    .child(div().w(px(200.)).child(widgets::input(
+                        &self.file_name,
+                        "File name",
+                        cx,
+                    )))
+                    .when(self.file_new, |el| {
+                        el.child(
+                            widgets::button("file-save", "Save", cx)
+                                .primary()
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|view, _, window, cx| view.save_file(window, cx)),
+                                ),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        widgets::button("file-copy", "Copy path", cx)
+                            .ghost()
+                            .disabled(path.is_none())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if let Some(p) = path.clone() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(p));
+                                }
+                            })),
+                    )
+                    .child(
+                        widgets::button("file-delete", "Delete", cx)
+                            .ghost()
+                            .disabled(busy || self.file.is_none())
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.delete_file(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    Editor::new(&self.file_text)
+                        .bordered(false)
+                        .readonly(!self.file_new)
+                        .aria_label("File preview")
+                        .h(relative(1.)),
+                ),
+            );
+        div().size_full().child(
+            h_resizable("scripts-files")
+                .child(resizable_panel().size(size.width * 0.4).child(left))
+                .child(resizable_panel().child(right)),
+        )
+    }
+}
+
 /// Unix seconds now.
 fn chrono_now() -> i64 {
     std::time::SystemTime::now()
@@ -1165,6 +1837,8 @@ impl Render for ScriptsView {
             EXEC => self.exec_pane(window, cx).into_any_element(),
             JOBS => self.jobs_pane(window, cx).into_any_element(),
             SNIPPETS => self.snippets_pane(window, cx).into_any_element(),
+            ENVIRONMENTS => self.environments_pane(window, cx).into_any_element(),
+            FILES => self.files_pane(window, cx).into_any_element(),
             _ => div()
                 .size_full()
                 .child(self.hooks.clone())

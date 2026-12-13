@@ -161,6 +161,14 @@ CREATE TABLE IF NOT EXISTS organizer_collections (
   name    TEXT NOT NULL UNIQUE,
   created INTEGER NOT NULL
 );
+-- environment.*: variables {{env:NAME}} fills in; the active environment is kv env.active.
+CREATE TABLE IF NOT EXISTS env_vars (
+  env     TEXT NOT NULL,
+  name    TEXT NOT NULL,
+  value   TEXT NOT NULL DEFAULT '',
+  updated INTEGER NOT NULL,
+  PRIMARY KEY(env, name)
+);
 -- snippet.*: named Rhai sources (exec, job, check, hook).
 CREATE TABLE IF NOT EXISTS snippets (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -1743,3 +1743,70 @@ fn capture_pause_skips_proxied_traffic_only() {
     let bad = p.kage("cap", &["config", "set", "scan.passive_scope", "nope"]);
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn environments_fill_sends_and_hosted_files_feed_intruder() {
+    let p = Project::new("envfiles");
+    let app = Target::start(|_| (200, "text/plain", "ok".to_owned()));
+    let tag = p.json("e", &["session", "info"])["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fetch(&p.proxy(), &tag, &app.url("/login?u=guest"));
+    let ex = eventually(10, || {
+        lines(&p.ok("e", &["ls"]))
+            .into_iter()
+            .find(|r| r["url"].as_str().is_some_and(|u| u.contains("/login")))
+            .and_then(|r| r["id"].as_str().map(str::to_owned))
+    });
+    // No active environment: a usage error, nothing sent.
+    let sent_before = app.requests().len();
+    let out = p.kage("e", &["send", &ex, "--set-header", "X-T: {{env:token}}"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no active environment"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(app.requests().len(), sent_before, "refused before sending");
+    p.ok("e", &["environment", "set", "dev", "token", "abc"]);
+    p.ok("e", &["environment", "use", "dev"]);
+    p.ok("e", &["send", &ex, "--set-header", "X-T: {{env:token}}"]);
+    let last = app.requests().pop().expect("the send reached the target");
+    assert_eq!(last.header("X-T"), Some("abc"), "{last:?}");
+    let envs = lines(&p.ok("e", &["environment", "ls"]));
+    let meta = envs.last().expect("meta line");
+    assert_eq!(meta["meta"]["active"], "dev", "{envs:?}");
+
+    let local = p.root.join("users.txt");
+    std::fs::write(&local, "admin\nroot\nguest\n").unwrap();
+    let put = p.json(
+        "e",
+        &["file", "put", "users.txt", &format!("@{}", local.display())],
+    );
+    let path = put["path"].as_str().expect("absolute path").to_owned();
+    let listed = rows(&p.ok("e", &["file", "ls"]));
+    assert_eq!(listed[0]["lines"], 3, "{listed:?}");
+    let job = p.json(
+        "e",
+        &[
+            "job",
+            "start",
+            "intruder",
+            "--from",
+            &ex,
+            "--markers",
+            r#"["guest"]"#,
+            "--sets",
+            &json!([format!("file:{path}")]).to_string(),
+        ],
+    );
+    assert_eq!(job["planned"], 3, "{job}");
+    let bad = p.kage("e", &["file", "put", "../x", "y"]);
+    assert_eq!(bad.status.code(), Some(2));
+}

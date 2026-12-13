@@ -1,5 +1,6 @@
-//! Placeholder expansion at send time: `{{acct:…}}`, `{{secret:…}}` (vault), `{{oast}}` /
-//! `{{oast:label}}` (one probe per distinct placeholder), `{{mail:BOX}}` (mailbox address).
+//! Placeholder expansion at send time: `{{acct:…}}`, `{{secret:…}}` (vault), `{{env:NAME}}`
+//! (environment variables), `{{oast}}` / `{{oast:label}}` (one probe per distinct
+//! placeholder), `{{mail:BOX}}` (mailbox address).
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -87,8 +88,11 @@ pub(crate) fn expand_kinds(
     kinds: Kinds,
 ) -> Result<Expansion, CallError> {
     let mut cache: HashMap<String, Resolved> = HashMap::new();
+    // An environment lookup's own error (no active environment, variable not set).
+    let mut env_err: Option<CallError> = None;
     expand(text, |kind, arg| {
-        let vault = matches!(kind, "acct" | "secret");
+        // User-authored values: never filled into text the target wrote.
+        let vault = matches!(kind, "acct" | "secret" | "env");
         let wanted = match kinds {
             Kinds::All => true,
             Kinds::NoVault => !vault,
@@ -111,6 +115,14 @@ pub(crate) fn expand_kinds(
         }
         let r = match kind {
             "acct" | "secret" => cx.d.vault.resolve(kind, arg)?,
+            "env" => match super::environment::value(&cx.d.state.conn(), arg) {
+                Ok(v) => Ok(Resolved::plain(v)),
+                Err(e) => {
+                    let msg = e.message.clone();
+                    env_err.get_or_insert(e);
+                    Err(msg)
+                }
+            },
             "oast" => {
                 let ph = if arg.is_empty() {
                     "{{oast}}".to_owned()
@@ -145,8 +157,10 @@ pub(crate) fn expand_kinds(
         Some(r)
     })
     .map_err(|e| {
-        CallError::usage(e).with_hint(
-            "placeholders: {{acct:NAME.FIELD}}, {{secret:LABEL}}, {{oast[:label]}}, {{mail:BOX}}",
-        )
+        env_err.take().unwrap_or_else(|| {
+            CallError::usage(e).with_hint(
+                "placeholders: {{acct:NAME.FIELD}}, {{secret:LABEL}}, {{env:NAME}}, {{oast[:label]}}, {{mail:BOX}}",
+            )
+        })
     })
 }

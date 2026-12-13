@@ -219,6 +219,9 @@ impl ToolEntity {
         match (self, kind) {
             (Self::Proxy(v), "held") => v.update(cx, |v, cx| v.intercept_changed(window, cx)),
             (Self::Scripts(v), "tap") => v.update(cx, |v, cx| v.taps_changed(window, cx)),
+            (Self::Scripts(v), "environment") => {
+                v.update(cx, |v, cx| v.environments_changed(window, cx))
+            }
             (Self::Proxy(v), "browser") => v.update(cx, |v, cx| v.profiles_changed(window, cx)),
             (Self::Collaborator(v), "oast") => v.update(cx, |v, cx| v.changed(window, cx)),
             (Self::Browser(v), "browser") => v.update(cx, |v, cx| v.changed(window, cx)),

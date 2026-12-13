@@ -11,7 +11,9 @@ mod compare;
 mod config;
 mod crawl;
 mod crawl_browser;
+pub(crate) mod environment;
 pub(crate) mod expand;
+mod files;
 pub(crate) mod history;
 pub(crate) mod http;
 pub(crate) mod icpt;
@@ -155,6 +157,8 @@ pub(crate) fn build() -> Registry<Cx> {
     pool::register(&mut r);
     organizer::register(&mut r);
     snippet::register(&mut r);
+    environment::register(&mut r);
+    files::register(&mut r);
     compare::register(&mut r);
     r
 }

@@ -477,6 +477,90 @@ pub(super) fn pick_file<V: 'static>(
     })
 }
 
+/// Asks for a file and runs `done` with its path (nothing when cancelled); `prompt` labels
+/// the dialog's button.
+pub(super) fn pick_path<V: 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    prompt: &str,
+    done: impl FnOnce(&mut V, PathBuf, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()> {
+    let choice = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(prompt.to_owned().into()),
+    });
+    cx.spawn_in(window, async move |this, cx| {
+        let Ok(Ok(Some(paths))) = choice.await else {
+            return;
+        };
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
+        let _ = this.update_in(cx, |view, window, cx| {
+            done(view, path, window, cx);
+            cx.notify();
+        });
+    })
+}
+
+/// `name` with every character outside `[A-Za-z0-9._-]` replaced by `_` and no leading dot:
+/// a name `file.put` takes.
+pub(super) fn hosted_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.starts_with('.') {
+        out.replace_range(..1, "_");
+    }
+    out.truncate(128);
+    out
+}
+
+/// Uploads the local file `path` as a hosted file (`file.put`, its sanitized name); `done`
+/// gets `file.put`'s reply. Hosted files are UTF-8 text.
+pub(super) fn upload_hosted<V: 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    path: PathBuf,
+    done: impl FnOnce(&mut V, Result<Value, String>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()> {
+    let name = hosted_name(
+        &path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    spawn(
+        window,
+        cx,
+        move |mut api| async move {
+            let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            let content =
+                String::from_utf8(bytes).map_err(|_| "Hosted files are UTF-8 text".to_owned())?;
+            live::call::<Value>(
+                &mut api,
+                false,
+                "file.put",
+                serde_json::json!({"name": name, "content": content}),
+            )
+            .await
+        },
+        done,
+    )
+}
+
 /// A list reply: `{"items": [...]}`.
 #[derive(Deserialize)]
 pub(super) struct Items<T> {
