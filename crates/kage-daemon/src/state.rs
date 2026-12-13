@@ -186,7 +186,9 @@ CREATE TABLE IF NOT EXISTS organizer_items (
   note       TEXT NOT NULL DEFAULT '',
   session    TEXT NOT NULL DEFAULT '',
   created    INTEGER NOT NULL,
-  updated    INTEGER NOT NULL
+  updated    INTEGER NOT NULL,
+  color      TEXT NOT NULL DEFAULT '',     -- a history highlight name, '' for none
+  tags       TEXT NOT NULL DEFAULT '[]'    -- JSON array of strings
 );
 CREATE INDEX IF NOT EXISTS idx_organizer_items_collection ON organizer_items(collection, id);
 -- history.annotate: an exchange's highlight colour and note; a row never has both empty.
@@ -243,6 +245,23 @@ impl StateDb {
             conn.execute_batch(
                 "ALTER TABLE oast_probes ADD COLUMN threshold TEXT NOT NULL DEFAULT ''",
             )?;
+        }
+        for (col, ddl) in [
+            (
+                "color",
+                "ALTER TABLE organizer_items ADD COLUMN color TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "tags",
+                "ALTER TABLE organizer_items ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'",
+            ),
+        ] {
+            let has: bool = conn
+                .prepare("SELECT 1 FROM pragma_table_info('organizer_items') WHERE name=?")?
+                .exists([col])?;
+            if !has {
+                conn.execute_batch(ddl)?;
+            }
         }
         // Running jobs died with the last daemon; paused ones stay paused (job.resume).
         conn.execute("UPDATE jobs SET state='interrupted', finished=strftime('%s','now') WHERE state='running'", [])?;

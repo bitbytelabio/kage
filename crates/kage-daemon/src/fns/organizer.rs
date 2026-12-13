@@ -5,6 +5,7 @@ use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use super::history::HIGHLIGHTS;
 use super::rewrite::id_arg;
 use super::{blocking, history};
 use crate::daemon::Cx;
@@ -14,6 +15,9 @@ use crate::util::now;
 const STATUSES: [&str; 5] = ["new", "in_progress", "postponed", "done", "ignored"];
 /// The built-in collection every item without one belongs to.
 const INBOX: i64 = 0;
+/// Tags an item holds, and characters per tag.
+const MAX_TAGS: usize = 32;
+const MAX_TAG_CHARS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Item {
@@ -24,6 +28,60 @@ struct Item {
     note: String,
     created: i64,
     updated: i64,
+    color: String,
+    tags: Vec<String>,
+}
+
+/// An item's highlight colour and tags; `None` leaves the stored value.
+#[derive(Debug, Default, Clone, Copy)]
+struct Marks<'a> {
+    color: Option<&'a str>,
+    tags: Option<&'a [String]>,
+}
+
+fn check_color(color: &str) -> Result<(), CallError> {
+    if color.is_empty() || HIGHLIGHTS.contains(&color) {
+        Ok(())
+    } else {
+        Err(CallError::usage(format!(
+            "color must be one of {} or \"\", got {color:?}",
+            HIGHLIGHTS.join(", ")
+        )))
+    }
+}
+
+/// `tags` trimmed, without blanks and repeats, as stored (a JSON array).
+fn tags_json(tags: &[String]) -> Result<String, CallError> {
+    let mut out: Vec<&str> = Vec::with_capacity(tags.len());
+    for t in tags.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        if t.chars().count() > MAX_TAG_CHARS {
+            return Err(CallError::usage(format!(
+                "a tag is at most {MAX_TAG_CHARS} characters"
+            )));
+        }
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    if out.len() > MAX_TAGS {
+        return Err(CallError::usage(format!("at most {MAX_TAGS} tags")));
+    }
+    Ok(serde_json::to_string(&out).unwrap_or_else(|_| "[]".into()))
+}
+
+/// The `color` and `tags` options; `tags` may also be one comma-separated string.
+fn marks_args(a: &Args<'_>) -> Result<(Option<String>, Option<Vec<String>>), CallError> {
+    // `str` reads an empty string as absent: an empty colour clears it.
+    let color = a.get("color").map(|_| a.str_or("color", ""));
+    if let Some(c) = &color {
+        check_color(c)?;
+    }
+    let tags = match a.get("tags") {
+        None => None,
+        Some(Value::String(s)) => Some(s.split(',').map(str::to_owned).collect()),
+        Some(_) => Some(a.strings("tags")),
+    };
+    Ok((color, tags))
 }
 
 fn check_status(s: &str) -> Result<(), CallError> {
@@ -52,20 +110,25 @@ fn check_collection(c: &Connection, id: i64) -> Result<(), CallError> {
     found.ok_or_else(|| CallError::not_found(format!("no collection {id}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add(
     c: &Connection,
     exchange: &str,
     collection: i64,
     status: &str,
     note: &str,
+    marks: Marks<'_>,
     session: &str,
     ts: i64,
 ) -> Result<i64, CallError> {
     check_status(status)?;
     check_collection(c, collection)?;
+    let color = marks.color.unwrap_or("");
+    check_color(color)?;
+    let tags = tags_json(marks.tags.unwrap_or_default())?;
     c.execute(
-        "INSERT INTO organizer_items(collection,exchange,status,note,session,created,updated) VALUES(?,?,?,?,?,?,?)",
-        params![collection, exchange, status, note, session, ts, ts],
+        "INSERT INTO organizer_items(collection,exchange,status,note,session,created,updated,color,tags) VALUES(?,?,?,?,?,?,?,?,?)",
+        params![collection, exchange, status, note, session, ts, ts, color, tags],
     )
     .map_err(db_err)?;
     Ok(c.last_insert_rowid())
@@ -91,7 +154,7 @@ fn ls(
         .map_err(db_err)?;
     let mut stmt = c
         .prepare(&format!(
-            "SELECT id,collection,exchange,status,note,created,updated FROM organizer_items {WHERE} ORDER BY id DESC LIMIT ?3"
+            "SELECT id,collection,exchange,status,note,created,updated,color,tags FROM organizer_items {WHERE} ORDER BY id DESC LIMIT ?3"
         ))
         .map_err(db_err)?;
     let items = stmt
@@ -104,6 +167,8 @@ fn ls(
                 note: r.get(4)?,
                 created: r.get(5)?,
                 updated: r.get(6)?,
+                color: r.get(7)?,
+                tags: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
             })
         })
         .map_err(db_err)?
@@ -118,6 +183,7 @@ fn set(
     status: Option<&str>,
     note: Option<&str>,
     collection: Option<i64>,
+    marks: Marks<'_>,
     ts: i64,
 ) -> Result<(), CallError> {
     if let Some(s) = status {
@@ -126,10 +192,14 @@ fn set(
     if let Some(col) = collection {
         check_collection(c, col)?;
     }
+    if let Some(color) = marks.color {
+        check_color(color)?;
+    }
+    let tags = marks.tags.map(tags_json).transpose()?;
     let n = c
         .execute(
-            "UPDATE organizer_items SET status=COALESCE(?2,status), note=COALESCE(?3,note), collection=COALESCE(?4,collection), updated=?5 WHERE id=?1",
-            params![id, status, note, collection, ts],
+            "UPDATE organizer_items SET status=COALESCE(?2,status), note=COALESCE(?3,note), collection=COALESCE(?4,collection), color=COALESCE(?6,color), tags=COALESCE(?7,tags), updated=?5 WHERE id=?1",
+            params![id, status, note, collection, ts, marks.color, tags],
         )
         .map_err(db_err)?;
     if n == 0 {
@@ -195,6 +265,34 @@ fn collection_add(c: &Connection, name: &str, ts: i64) -> Result<i64, CallError>
     }
 }
 
+/// Renames collection `id` (the Inbox cannot be renamed).
+fn collection_set(c: &Connection, id: i64, name: &str) -> Result<(), CallError> {
+    if id <= INBOX {
+        return Err(CallError::usage("the Inbox cannot be renamed"));
+    }
+    let name = name.trim();
+    let len = name.chars().count();
+    if !(1..=100).contains(&len) {
+        return Err(CallError::usage(
+            "collection name must be 1 to 100 characters",
+        ));
+    }
+    if name.eq_ignore_ascii_case("inbox") {
+        return Err(CallError::usage("the Inbox is built in"));
+    }
+    check_collection(c, id)?;
+    match c.execute(
+        "UPDATE organizer_collections SET name=? WHERE id=?",
+        params![name, id],
+    ) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::ConstraintViolation => {
+            Err(CallError::usage(format!("collection {name:?} exists")))
+        }
+        Err(e) => Err(db_err(e)),
+    }
+}
+
 /// Deletes a collection, moving its items to the Inbox; returns how many moved.
 fn collection_rm(c: &Connection, id: i64) -> Result<usize, CallError> {
     if id <= INBOX {
@@ -223,6 +321,8 @@ fn item_json(cx: &Cx, it: &Item) -> Value {
         "note": it.note,
         "created": it.created,
         "updated": it.updated,
+        "color": it.color,
+        "tags": it.tags,
     });
     match cx.d.traffic.meta(&it.exchange) {
         Ok(m) => {
@@ -247,7 +347,7 @@ fn item_json(cx: &Cx, it: &Item) -> Value {
 pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("organizer.ls", Effect::Reads)
-            .doc("Exchanges kept for follow-up, newest first: id, collection (0 = Inbox), x (exchange id), status, note, created, updated, and the exchange's t, m, url, s, len (missing: true once the exchange is gone).")
+            .doc("Exchanges kept for follow-up, newest first: id, collection (0 = Inbox), x (exchange id), status, note, color, tags, created, updated, and the exchange's t, m, url, s, len (missing: true once the exchange is gone).")
             .returns("map")
             .opts(&[
                 ("collection", "int", "only this collection (0 = Inbox); default all"),
@@ -269,15 +369,18 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("organizer.add", Effect::Mutates)
-            .doc("Keeps a recorded exchange for follow-up, in a collection (default the Inbox) with a status (default new) and a note.")
+            .doc("Keeps a recorded exchange for follow-up, in a collection (default the Inbox) with a status (default new), a note, a highlight colour and tags.")
             .arg("exchange", "string", "exchange id or handle")
             .returns("map")
             .opts(&[
                 ("collection", "int", "collection id (default 0 = Inbox)"),
                 ("status", "string", "new, in_progress, postponed, done or ignored"),
                 ("note", "string", ""),
+                ("color", "string", "red|orange|yellow|green|cyan|blue|purple|pink|gray or empty"),
+                ("tags", "array", "the item's tags (or one comma-separated string)"),
             ])
-            .enum_values("status", &STATUSES),
+            .enum_values("status", &STATUSES)
+            .enum_values("color", HIGHLIGHTS),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("organizer.add", &v);
@@ -285,12 +388,15 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                 cx.d.traffic
                     .meta(&ex)
                     .map_err(|_| CallError::not_found(format!("no exchange {ex}")))?;
+                let (color, tags) = marks_args(&a)?;
+                let marks = Marks { color: color.as_deref(), tags: tags.as_deref() };
                 let id = add(
                     &cx.d.state.conn(),
                     &ex,
                     a.i64_or("collection", INBOX)?,
                     &a.str_or("status", "new"),
                     &a.str_or("note", ""),
+                    marks,
                     &cx.s.id,
                     now(),
                 )?;
@@ -301,7 +407,7 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("organizer.set", Effect::Mutates)
             .idempotent()
-            .doc("Edits a kept item: its status, note or collection.")
+            .doc("Edits a kept item: its status, note, collection, highlight colour or tags (only the fields passed change; \"\" clears the colour, [] the tags).")
             .arg("id", "int", "item id")
             .returns("map")
             .opts(&[
@@ -312,20 +418,25 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                 ),
                 ("note", "string", ""),
                 ("collection", "int", "collection id (0 = Inbox)"),
+                ("color", "string", "red|orange|yellow|green|cyan|blue|purple|pink|gray or empty"),
+                ("tags", "array", "replaces the item's tags (or one comma-separated string)"),
             ])
-            .enum_values("status", &STATUSES),
+            .enum_values("status", &STATUSES)
+            .enum_values("color", HIGHLIGHTS),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("organizer.set", &v);
                 let id = id_arg(&a)?;
                 // An empty note clears it; `str` reads an empty string as absent.
                 let note = a.get("note").map(|_| a.str_or("note", ""));
+                let (color, tags) = marks_args(&a)?;
                 set(
                     &cx.d.state.conn(),
                     id,
                     a.str("status").as_deref(),
                     note.as_deref(),
                     a.i64("collection")?,
+                    Marks { color: color.as_deref(), tags: tags.as_deref() },
                     now(),
                 )?;
                 Ok(json!({"id": id}))
@@ -376,6 +487,22 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
+        FnDesc::new("organizer.collection_set", Effect::Mutates)
+            .idempotent()
+            .doc("Renames an organizer collection (a unique name of 1 to 100 characters, not Inbox; the Inbox cannot be renamed).")
+            .arg("id", "int", "collection id")
+            .arg("name", "string", "the new name")
+            .returns("map"),
+        |cx: Cx, v| {
+            blocking(cx, move |cx| {
+                let a = Args::new("organizer.collection_set", &v);
+                let id = id_arg(&a)?;
+                collection_set(&cx.d.state.conn(), id, &a.req_str("name")?)?;
+                Ok(json!({"id": id}))
+            })
+        },
+    );
+    r.register(
         FnDesc::new("organizer.collection_rm", Effect::Mutates)
             .destructive()
             .doc("Deletes an organizer collection; its items move to the Inbox.")
@@ -409,14 +536,23 @@ mod tests {
     fn organizer_add_then_ls_and_set() {
         let s = db("add");
         let c = s.conn();
-        let id = add(&c, "1-1", INBOX, "new", "", "s", 10).expect("add");
+        let id = add(&c, "1-1", INBOX, "new", "", Marks::default(), "s", 10).expect("add");
         let (items, total) = ls(&c, None, None, 500).expect("ls");
         assert_eq!(total, 1);
         assert_eq!(items[0].id, id);
         assert_eq!(items[0].exchange, "1-1");
         assert_eq!(items[0].status, "new");
 
-        set(&c, id, Some("done"), Some("checked"), None, 20).expect("set");
+        set(
+            &c,
+            id,
+            Some("done"),
+            Some("checked"),
+            None,
+            Marks::default(),
+            20,
+        )
+        .expect("set");
         let (items, _) = ls(&c, Some(INBOX), Some("done"), 500).expect("ls done");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].note, "checked");
@@ -429,24 +565,32 @@ mod tests {
         let s = db("bad");
         let c = s.conn();
         assert_eq!(
-            add(&c, "1-1", INBOX, "open", "", "s", 1).unwrap_err().code,
+            add(&c, "1-1", INBOX, "open", "", Marks::default(), "s", 1)
+                .unwrap_err()
+                .code,
             "usage"
         );
-        let id = add(&c, "1-1", INBOX, "new", "", "s", 1).expect("add");
+        let id = add(&c, "1-1", INBOX, "new", "", Marks::default(), "s", 1).expect("add");
         assert_eq!(
-            set(&c, id, Some("bogus"), None, None, 2).unwrap_err().code,
+            set(&c, id, Some("bogus"), None, None, Marks::default(), 2)
+                .unwrap_err()
+                .code,
             "usage"
         );
         assert_eq!(
-            set(&c, id, None, None, Some(9), 2).unwrap_err().code,
+            set(&c, id, None, None, Some(9), Marks::default(), 2)
+                .unwrap_err()
+                .code,
             "not_found"
         );
         assert_eq!(
-            add(&c, "1-1", 9, "new", "", "s", 1).unwrap_err().code,
+            add(&c, "1-1", 9, "new", "", Marks::default(), "s", 1)
+                .unwrap_err()
+                .code,
             "not_found"
         );
         assert_eq!(
-            set(&c, id + 1, Some("done"), None, None, 2)
+            set(&c, id + 1, Some("done"), None, None, Marks::default(), 2)
                 .unwrap_err()
                 .code,
             "not_found"
@@ -467,9 +611,9 @@ mod tests {
         );
         assert_eq!(collection_add(&c, "INBOX", 2).unwrap_err().code, "usage");
         assert_eq!(collection_add(&c, "  ", 2).unwrap_err().code, "usage");
-        add(&c, "1-1", col, "new", "", "s", 1).expect("add a");
-        add(&c, "1-2", col, "new", "", "s", 1).expect("add b");
-        add(&c, "1-3", INBOX, "new", "", "s", 1).expect("add c");
+        add(&c, "1-1", col, "new", "", Marks::default(), "s", 1).expect("add a");
+        add(&c, "1-2", col, "new", "", Marks::default(), "s", 1).expect("add b");
+        add(&c, "1-3", INBOX, "new", "", Marks::default(), "s", 1).expect("add c");
         assert_eq!(
             collections(&c).expect("collections"),
             vec![(INBOX, "Inbox".to_owned(), 1), (col, "Auth".to_owned(), 2)]
@@ -481,5 +625,90 @@ mod tests {
         );
         assert_eq!(collection_rm(&c, col).unwrap_err().code, "not_found");
         assert_eq!(collection_rm(&c, INBOX).unwrap_err().code, "usage");
+    }
+
+    #[test]
+    fn organizer_color_tags_and_rename() {
+        let s = db("marks");
+        let c = s.conn();
+        let tags = vec![
+            " idor ".to_owned(),
+            "auth".into(),
+            "idor".into(),
+            String::new(),
+        ];
+        let marks = Marks {
+            color: Some("red"),
+            tags: Some(&tags),
+        };
+        let id = add(&c, "1-1", INBOX, "new", "", marks, "s", 1).expect("add");
+        let (items, _) = ls(&c, None, None, 10).expect("ls");
+        assert_eq!(items[0].color, "red");
+        assert_eq!(
+            items[0].tags,
+            ["idor", "auth"],
+            "trimmed, no blanks or repeats"
+        );
+
+        // Only the passed fields change; "" clears the colour.
+        set(
+            &c,
+            id,
+            None,
+            None,
+            None,
+            Marks {
+                color: Some(""),
+                tags: None,
+            },
+            2,
+        )
+        .expect("clear colour");
+        let (items, _) = ls(&c, None, None, 10).expect("ls");
+        assert_eq!(items[0].color, "");
+        assert_eq!(items[0].tags, ["idor", "auth"]);
+        let one = vec!["xss".to_owned()];
+        set(
+            &c,
+            id,
+            None,
+            None,
+            None,
+            Marks {
+                color: None,
+                tags: Some(&one),
+            },
+            3,
+        )
+        .expect("tags");
+        assert_eq!(ls(&c, None, None, 10).expect("ls").0[0].tags, ["xss"]);
+        assert_eq!(
+            set(
+                &c,
+                id,
+                None,
+                None,
+                None,
+                Marks {
+                    color: Some("teal"),
+                    tags: None
+                },
+                4
+            )
+            .unwrap_err()
+            .code,
+            "usage"
+        );
+
+        let a = collection_add(&c, "Auth", 1).expect("a");
+        collection_add(&c, "Taken", 1).expect("b");
+        collection_set(&c, a, "Login").expect("rename");
+        assert_eq!(collections(&c).expect("ls")[1], (a, "Login".to_owned(), 0));
+        assert_eq!(collection_set(&c, a, "Taken").unwrap_err().code, "usage");
+        assert_eq!(collection_set(&c, INBOX, "X").unwrap_err().code, "usage");
+        assert_eq!(
+            collection_set(&c, a + 10, "X").unwrap_err().code,
+            "not_found"
+        );
     }
 }

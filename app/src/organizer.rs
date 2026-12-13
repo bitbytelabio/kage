@@ -8,7 +8,7 @@ use gpui::{
         button::ButtonVariants,
         h_flex, h_resizable,
         input::{Editor, EditorState, InputEvent, InputState},
-        menu::{ContextMenuExt, PopupMenuItem},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
         resizable_panel,
         table::{TableEvent, TableState},
         v_flex, v_resizable,
@@ -30,7 +30,7 @@ use super::{
     preferences::Tool,
     shared::{self, Handoff, ToolEvent},
     theme::{CAPTION, Typeset},
-    widgets,
+    transfer, widgets,
 };
 
 const STATUSES: [&str; 5] = ["new", "in_progress", "postponed", "done", "ignored"];
@@ -66,6 +66,86 @@ struct Item {
     s: i64,
     len: i64,
     missing: bool,
+    /// A `widgets::HIGHLIGHTS` name, `""` for none.
+    color: String,
+    tags: Vec<String>,
+}
+
+impl Item {
+    /// The item search: URL, note, method and tags.
+    fn matches(&self, needle: &str) -> bool {
+        needle.is_empty()
+            || contains_ci(&self.url, needle)
+            || contains_ci(&self.note, needle)
+            || contains_ci(&self.m, needle)
+            || self.tags.iter().any(|t| contains_ci(t, needle))
+    }
+
+    /// The export columns (`EXPORT_COLS`).
+    fn fields(&self, collection: &str) -> [String; 11] {
+        [
+            self.id.to_string(),
+            collection.to_owned(),
+            self.status.clone(),
+            self.color.clone(),
+            self.tags.join(", "),
+            self.note.clone(),
+            self.m.clone(),
+            self.url.clone(),
+            self.s.to_string(),
+            self.len.to_string(),
+            self.x.clone(),
+        ]
+    }
+}
+
+const EXPORT_COLS: [&str; 11] = [
+    "id",
+    "collection",
+    "status",
+    "color",
+    "tags",
+    "note",
+    "method",
+    "url",
+    "status_code",
+    "length",
+    "exchange",
+];
+
+fn items_csv(rows: &[[String; 11]]) -> String {
+    let mut out = transfer::csv_line(&EXPORT_COLS);
+    out.push('\n');
+    for r in rows {
+        out.push_str(&transfer::csv_line(&r.each_ref().map(String::as_str)));
+        out.push('\n');
+    }
+    out
+}
+
+fn items_json(rows: &[[String; 11]]) -> String {
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            Value::Object(
+                EXPORT_COLS
+                    .iter()
+                    .zip(r)
+                    .map(|(k, v)| ((*k).to_owned(), json!(v)))
+                    .collect(),
+            )
+        })
+        .collect();
+    serde_json::to_string_pretty(&items).unwrap_or_default()
+}
+
+/// Typed tags: comma-separated, trimmed, without blanks.
+fn parse_tags(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -83,9 +163,16 @@ pub(super) struct OrganizerView {
     request: Entity<MessageView>,
     response: Entity<MessageView>,
     note: Entity<EditorState>,
+    /// The selected item's tags, comma-separated.
+    tags: Entity<InputState>,
     search: Entity<InputState>,
+    /// The item search (URL, note, method, tags).
+    item_search: Entity<InputState>,
     new_name: Entity<InputState>,
     naming: bool,
+    /// The collection the name input renames (`None`: it creates one).
+    renaming: Option<i64>,
+    save_task: Option<Task<()>>,
     task: Option<Task<()>>,
     list_task: Option<Task<()>>,
     /// Exchanges sent here not added yet, and the task adding the ones before them.
@@ -102,68 +189,115 @@ impl OrganizerView {
         let menu_send = sender(cx);
         let view_send = sender(cx);
         let view = cx.weak_entity();
-        let table = grid::state(
-            Grid::new(&[
-                ("#", 50.),
-                ("Time", 160.),
-                ("Method", 70.),
-                ("URL", 360.),
-                ("Status code", 90.),
-                ("Length", 80.),
-                ("Status", 100.),
-                ("Notes", 220.),
-            ])
-            .menu(Rc::new(move |key, mut menu, _, cx| {
-                let Some(this) = view.upgrade() else {
-                    return menu;
-                };
-                let this = this.read(cx);
-                let Some(item) = this.items.get(key) else {
-                    return menu;
-                };
-                let (id, x, url) = (item.id, item.x.clone(), item.url.clone());
-                for c in this.collections.iter().filter(|c| c.id != item.collection) {
-                    let view = view.clone();
-                    let target = c.id;
-                    menu = menu.item(PopupMenuItem::new(format!("Move to {}", c.name)).on_click(
-                        move |_, window, cx| {
-                            let _ = view.update(cx, |v, cx| {
-                                v.set(id, json!({"collection": target}), window, cx)
-                            });
-                        },
-                    ));
-                }
-                if !this.collections.is_empty() {
-                    menu = menu.separator();
-                }
-                for tool in [Tool::Repeater, Tool::Intruder] {
-                    let send = menu_send.clone();
-                    let handoff = Handoff::Exchange {
-                        id: x.clone(),
-                        url: url.clone(),
+        let table =
+            grid::state(
+                Grid::new(&[
+                    ("#", 50.),
+                    ("Time", 160.),
+                    ("Method", 70.),
+                    ("URL", 360.),
+                    ("Status code", 90.),
+                    ("Length", 80.),
+                    ("Status", 100.),
+                    ("Color", 80.),
+                    ("Tags", 140.),
+                    ("Notes", 220.),
+                ])
+                .menu(Rc::new(move |key, mut menu, window, cx| {
+                    let Some(this) = view.upgrade() else {
+                        return menu;
                     };
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("Send to {}", tool.label()))
-                            .disabled(x.is_empty())
-                            .on_click(move |_, window, cx| {
-                                send(ToolEvent::SendTo(tool, handoff.clone()), window, cx)
+                    let this = this.read(cx);
+                    let Some(item) = this.items.get(key) else {
+                        return menu;
+                    };
+                    let (id, x, url) = (item.id, item.x.clone(), item.url.clone());
+                    let current = item.color.clone();
+                    let others: Vec<(i64, String)> = this
+                        .collections
+                        .iter()
+                        .filter(|c| c.id != item.collection)
+                        .map(|c| (c.id, c.name.clone()))
+                        .collect();
+                    let any_collection = !this.collections.is_empty();
+                    let highlight = {
+                        let view = view.clone();
+                        PopupMenu::build(window, cx, move |mut sub, _, _| {
+                            let items = widgets::HIGHLIGHTS
+                                .iter()
+                                .map(|&(name, label)| (name, label))
+                                .chain([("", "None")]);
+                            for (name, label) in items {
+                                if name.is_empty() {
+                                    sub = sub.separator();
+                                }
+                                let view = view.clone();
+                                sub = sub.item(
+                                    PopupMenuItem::new(label)
+                                        .checked(!name.is_empty() && current == name)
+                                        .disabled(name.is_empty() && current.is_empty())
+                                        .on_click(move |_, window, cx| {
+                                            let _ = view.update(cx, |v, cx| {
+                                                v.set(id, json!({"color": name}), window, cx)
+                                            });
+                                        }),
+                                );
+                            }
+                            sub
+                        })
+                    };
+                    let tags_view = view.clone();
+                    menu = menu
+                        .item(PopupMenuItem::submenu("Highlight", highlight))
+                        .item(
+                            PopupMenuItem::new("Edit tags…").on_click(move |_, window, cx| {
+                                let _ = tags_view.update(cx, |v, cx| {
+                                    v.select(key, window, cx);
+                                    v.tags.focus_handle(cx).focus(window, cx);
+                                });
                             }),
-                    );
-                }
-                let view = view.clone();
-                menu.separator()
-                    .item(
-                        PopupMenuItem::new("Remove")
-                            .danger()
-                            .on_click(move |_, window, cx| {
+                        )
+                        .separator();
+                    for (target, name) in others {
+                        let view = view.clone();
+                        menu = menu.item(PopupMenuItem::new(format!("Move to {name}")).on_click(
+                            move |_, window, cx| {
+                                let _ = view.update(cx, |v, cx| {
+                                    v.set(id, json!({"collection": target}), window, cx)
+                                });
+                            },
+                        ));
+                    }
+                    if any_collection {
+                        menu = menu.separator();
+                    }
+                    for tool in [Tool::Repeater, Tool::Intruder] {
+                        let send = menu_send.clone();
+                        let handoff = Handoff::Exchange {
+                            id: x.clone(),
+                            url: url.clone(),
+                        };
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("Send to {}", tool.label()))
+                                .disabled(x.is_empty())
+                                .on_click(move |_, window, cx| {
+                                    send(ToolEvent::SendTo(tool, handoff.clone()), window, cx)
+                                }),
+                        );
+                    }
+                    let view = view.clone();
+                    menu.separator()
+                        .item(PopupMenuItem::new("Remove").danger().on_click(
+                            move |_, window, cx| {
                                 let _ = view.update(cx, |v, cx| v.remove(id, window, cx));
-                            }),
-                    )
-            })),
-            window,
-            cx,
-        );
+                            },
+                        ))
+                })),
+                window,
+                cx,
+            );
         let search = field("Search collections…", window, cx);
+        let item_search = field("Search URL, note, method, tags…", window, cx);
         let new_name = field("Collection name", window, cx);
         let subscriptions = vec![
             cx.subscribe_in(&table, window, |view, table, e: &TableEvent, window, cx| {
@@ -181,6 +315,11 @@ impl OrganizerView {
             cx.subscribe_in(&new_name, window, |view, _, e: &InputEvent, window, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
                     view.add_collection(window, cx);
+                }
+            }),
+            cx.subscribe(&item_search, |view, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    view.update_table(cx);
                 }
             }),
         ];
@@ -207,9 +346,13 @@ impl OrganizerView {
                     .soft_wrap(true)
                     .placeholder("Notes")
             }),
+            tags: field("Tags, comma-separated", window, cx),
             search,
+            item_search,
             new_name,
             naming: false,
+            renaming: None,
+            save_task: None,
             task: None,
             list_task: None,
             pending_adds: Vec::new(),
@@ -234,6 +377,9 @@ impl OrganizerView {
         self.add_task = None;
         self.error = None;
         self.naming = false;
+        self.renaming = None;
+        self.save_task = None;
+        fill(&self.tags, "", window, cx);
         self.request.update(cx, |v, cx| v.load(None, window, cx));
         self.response.update(cx, |v, cx| v.load(None, window, cx));
         self.note.update(cx, |n, cx| n.set_value("", window, cx));
@@ -284,13 +430,63 @@ impl OrganizerView {
         ));
     }
 
-    fn update_table(&mut self, cx: &mut Context<Self>) {
+    /// The items the status filter and the item search keep, by index.
+    fn shown(&self, cx: &App) -> Vec<usize> {
         let filter = self.status_filter.map(|i| STATUSES[i]);
-        let rows: Vec<GridRow> = self
-            .items
+        let needle = self.item_search.read(cx).value().trim().to_owned();
+        self.items
             .iter()
             .enumerate()
-            .filter(|(_, item)| filter.is_none_or(|s| item.status == s))
+            .filter(|(_, item)| filter.is_none_or(|s| item.status == s) && item.matches(&needle))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Export CSV… / Export JSON…: the items shown.
+    fn export(&mut self, csv: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rows: Vec<[String; 11]> = self
+            .shown(cx)
+            .into_iter()
+            .filter_map(|i| self.items.get(i))
+            .map(|item| {
+                let collection = self
+                    .collections
+                    .iter()
+                    .find(|c| c.id == item.collection)
+                    .map_or("Inbox", |c| c.name.as_str());
+                item.fields(collection)
+            })
+            .collect();
+        let name = if csv {
+            "organizer.csv"
+        } else {
+            "organizer.json"
+        };
+        self.save_task = Some(shared::save_as(
+            window,
+            cx,
+            name,
+            move |_| async move {
+                Ok(if csv {
+                    items_csv(&rows)
+                } else {
+                    items_json(&rows)
+                })
+            },
+            |view: &mut Self, result, _, _| {
+                view.save_task = None;
+                if let Err(e) = result {
+                    view.error = Some(format!("Export: {e}"));
+                }
+            },
+        ));
+    }
+
+    fn update_table(&mut self, cx: &mut Context<Self>) {
+        let rows: Vec<GridRow> = self
+            .shown(cx)
+            .into_iter()
+            .map(|i| (i, &self.items[i]))
             .map(|(i, item)| {
                 GridRow::new(
                     i,
@@ -310,9 +506,16 @@ impl OrganizerView {
                         },
                         item.len.to_string(),
                         status_label(&item.status).to_owned(),
+                        if item.color.is_empty() {
+                            String::new()
+                        } else {
+                            format!("● {}", item.color)
+                        },
+                        item.tags.join(", "),
                         item.note.lines().next().unwrap_or_default().to_owned(),
                     ],
                 )
+                .tone(widgets::highlight_color(&item.color))
                 .sort_key(1, item.t)
             })
             .collect();
@@ -339,6 +542,7 @@ impl OrganizerView {
         self.selected = Some(item.id);
         let x = (!item.x.is_empty() && !item.missing).then(|| item.x.clone());
         let note = item.note.clone();
+        fill(&self.tags, item.tags.join(", "), window, cx);
         self.request
             .update(cx, |v, cx| v.load(x.clone(), window, cx));
         self.response.update(cx, |v, cx| v.load(x, window, cx));
@@ -402,21 +606,30 @@ impl OrganizerView {
         self.mutate("organizer.rm", json!({"id": id.to_string()}), window, cx);
     }
 
+    /// Enter in the name input: creates a collection, or renames the one `renaming` names.
     fn add_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.new_name.read(cx).value().trim().to_owned();
+        let renaming = self.renaming.take();
+        self.naming = false;
         if name.is_empty() {
-            self.naming = false;
             cx.notify();
             return;
         }
         fill(&self.new_name, "", window, cx);
-        self.naming = false;
-        self.mutate(
-            "organizer.collection_add",
-            json!({"name": name}),
-            window,
-            cx,
-        );
+        match renaming {
+            Some(id) => self.mutate(
+                "organizer.collection_set",
+                json!({"id": id.to_string(), "name": name}),
+                window,
+                cx,
+            ),
+            None => self.mutate(
+                "organizer.collection_add",
+                json!({"name": name}),
+                window,
+                cx,
+            ),
+        }
     }
 
     /// Runs a change in the read-write session, then reloads.
@@ -490,20 +703,36 @@ impl OrganizerView {
                     return row.into_any_element();
                 }
                 let view = cx.weak_entity();
+                let name = c.name.clone();
                 row.context_menu(move |menu, _, _| {
-                    let view = view.clone();
-                    menu.item(PopupMenuItem::new("Delete collection").danger().on_click(
-                        move |_, window, cx| {
-                            let _ = view.update(cx, |v, cx| {
-                                v.mutate(
-                                    "organizer.collection_rm",
-                                    json!({"id": id.to_string()}),
-                                    window,
-                                    cx,
-                                )
+                    let (rename, view) = (view.clone(), view.clone());
+                    let name = name.clone();
+                    menu.item(
+                        PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+                            let name = name.clone();
+                            let _ = rename.update(cx, |v, cx| {
+                                v.renaming = Some(id);
+                                v.naming = true;
+                                fill(&v.new_name, &name, window, cx);
+                                v.new_name.focus_handle(cx).focus(window, cx);
+                                cx.notify();
                             });
-                        },
-                    ))
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Delete collection").danger().on_click(
+                            move |_, window, cx| {
+                                let _ = view.update(cx, |v, cx| {
+                                    v.mutate(
+                                        "organizer.collection_rm",
+                                        json!({"id": id.to_string()}),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            },
+                        ),
+                    )
                 })
                 .into_any_element()
             });
@@ -519,6 +748,7 @@ impl OrganizerView {
                         widgets::button("collection-new", "New", cx)
                             .ghost()
                             .on_click(cx.listener(|view, _, window, cx| {
+                                view.renaming = None;
                                 view.naming = true;
                                 view.new_name.focus_handle(cx).focus(window, cx);
                                 cx.notify();
@@ -526,7 +756,15 @@ impl OrganizerView {
                     ),
             )
             .when(self.naming, |el| {
-                el.child(widgets::input(&self.new_name, "New collection name", cx))
+                el.child(widgets::input(
+                    &self.new_name,
+                    if self.renaming.is_some() {
+                        "Rename collection (Enter)"
+                    } else {
+                        "New collection name (Enter)"
+                    },
+                    cx,
+                ))
             })
             .child(widgets::input(&self.search, "Search collections", cx).cleanable(true))
             .child(
@@ -570,6 +808,13 @@ impl OrganizerView {
                     ),
             )
             .child(
+                h_flex().gap_2().child(widgets::label("Tags", cx)).child(
+                    div()
+                        .flex_1()
+                        .child(widgets::input(&self.tags, "Item tags", cx)),
+                ),
+            )
+            .child(
                 h_flex()
                     .gap_2()
                     .child(widgets::label("Status", cx))
@@ -592,7 +837,8 @@ impl OrganizerView {
                             .on_click(cx.listener(|view, _, window, cx| {
                                 if let Some(id) = view.selected {
                                     let note = view.note.read(cx).value().to_string();
-                                    view.set(id, json!({"note": note}), window, cx);
+                                    let tags = parse_tags(&view.tags.read(cx).value());
+                                    view.set(id, json!({"note": note, "tags": tags}), window, cx);
                                 }
                             })),
                     ),
@@ -624,6 +870,23 @@ impl Render for OrganizerView {
                 view.update_table(cx);
             },
         );
+        let export_view = cx.weak_entity();
+        let export = widgets::button("organizer-export", "Export", cx)
+            .ghost()
+            .disabled(self.items.is_empty() || self.save_task.is_some())
+            .dropdown_menu(move |menu, _, _| {
+                let (a, b) = (export_view.clone(), export_view.clone());
+                menu.item(
+                    PopupMenuItem::new("Export CSV…").on_click(move |_, window, cx| {
+                        let _ = a.update(cx, |v, cx| v.export(true, window, cx));
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("Export JSON…").on_click(move |_, window, cx| {
+                        let _ = b.update(cx, |v, cx| v.export(false, window, cx));
+                    }),
+                )
+            });
         let table = if self.items.is_empty() {
             widgets::empty(
                 if self.collection == 0 {
@@ -646,7 +909,11 @@ impl Render for OrganizerView {
                 widgets::toolbar(cx)
                     .child(widgets::heading(title, cx))
                     .child(div().w(px(8.)))
-                    .child(pills),
+                    .child(pills)
+                    .child(div().flex_1().min_w_0().child(
+                        widgets::input(&self.item_search, "Search items", cx).cleanable(true),
+                    ))
+                    .child(export),
             )
             .when_some(self.error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
@@ -723,5 +990,20 @@ mod tests {
         .unwrap();
         assert_eq!(item.status, "done");
         assert!(!item.missing);
+        assert!(item.tags.is_empty(), "a daemon from before tags");
+        let item: Item = serde_json::from_str(
+            r#"{"id":2,"x":"e2","status":"new","note":"","m":"POST","url":"http://a/login","color":"red","tags":["idor","auth"]}"#,
+        )
+        .unwrap();
+        assert!(item.matches("IDOR") && item.matches("login") && item.matches("post"));
+        assert!(!item.matches("xss"));
+        assert_eq!(parse_tags(" a, ,b ,"), ["a", "b"]);
+        let rows = [item.fields("Inbox")];
+        let csv = items_csv(&rows);
+        assert!(csv.starts_with("id,collection,status,color,tags,"), "{csv}");
+        assert!(csv.contains("\"idor, auth\""), "{csv}");
+        let json: Value = serde_json::from_str(&items_json(&rows)).unwrap();
+        assert_eq!(json[0]["color"], "red");
+        assert_eq!(json[0]["exchange"], "e2");
     }
 }
